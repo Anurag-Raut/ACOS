@@ -77,7 +77,7 @@ Verified measurements from `DENSITY20` (`results/handoff/DENSITY20/README.md`), 
 | Component | Scope | Measured / Budgeted Cost | Notes |
 |---|---|---|---|
 | Read-only AOSP page pool (`framework.jar` 20 MiB, `boot-framework.art/.oat`, fonts 15.4 MiB, `libart`/`libhwui`/`libandroid_runtime`/`libgui`, APK DEX) | **Host-shared (once)** | **~190 MiB once** | Shared via Linux page cache (`shared-fixed` cached boot image, ADR-0026) |
-| `acos-netd` relay (`1 pasta` + relay netns) | **Host-shared (once)** | **~26 MiB once** | Flat from N=1 to N=20; started only when `network` module is used |
+| `acos-netd` relay (`1 pasta` + relay netns) | **Host-shared (once)** | **~26 MiB once** | Flat from N=1 to N=20; started only when `network` module is used, in its own systemd scope; one per installed ACOS build |
 | `acos-webview` broker (`chrome-headless-shell`) | **Host-shared (lazy once)** | **~130–140 MiB once** | 0 MiB when unused; started on first session connect in its own systemd scope |
 | Software GLES (`angle-swiftshader`) | **Host-shared RO `.so`** | **0 MiB RAM when unused** (32 MB disk) | Bind-mounted read-only; loaded into guest only if app opens GLES/EGL |
 | Guest App Process private RAM (Exec mode) | **Per-Session** | **~37.0 MiB/session** | Boot-image CoW 10.2, malloc/GC anon 9.8, Dalvik heap 7.1, shared-lib CoW 4.5, odex 3.8 |

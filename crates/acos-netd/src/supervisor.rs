@@ -141,6 +141,13 @@ fn wait_for_new_netns(pid: i32) -> bool {
     }
 }
 
+/// The binary this supervisor runs, for its helper processes. The link in `/proc`
+/// also works after a rebuild or an upgrade replaced the file, and the supervisor
+/// outlives both.
+fn own_binary() -> PathBuf {
+    PathBuf::from(format!("/proc/{}/exe", std::process::id()))
+}
+
 /// The supervisor's state. One instance per host.
 pub struct Relay {
     state_dir: PathBuf,
@@ -258,7 +265,7 @@ impl Relay {
         }
         let sock = self.fabric_sock();
         let _ = std::fs::remove_file(&sock);
-        let exe = std::env::current_exe().map_err(io_err)?;
+        let exe = own_binary();
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -901,13 +908,7 @@ impl Relay {
             }
             return Err(io_err(e));
         }
-        let exe = std::env::current_exe().map_err(|e| {
-            unsafe {
-                libc::close(read_fd);
-                libc::close(write_fd);
-            }
-            io_err(e)
-        })?;
+        let exe = own_binary();
         let t0 = Instant::now();
         let mut cmd = Command::new(exe);
         cmd.arg("joined-exec")
@@ -1449,7 +1450,7 @@ impl Relay {
             // The session's own loopback listener: bind 127.0.0.1:port inside
             // the session netns (a separate borrow: `start_forwarder` needs
             // `&self.state_dir` too).
-            let exe = std::env::current_exe().map_err(io_err)?;
+            let exe = own_binary();
             let state_dir = self.state_dir.clone();
             let log = std::fs::OpenOptions::new()
                 .create(true)
@@ -1496,7 +1497,7 @@ impl Relay {
                 return Ok(path.to_string_lossy().into_owned());
             }
         }
-        let exe = std::env::current_exe().map_err(io_err)?;
+        let exe = own_binary();
         let state_dir = self.state_dir.clone();
         let log = std::fs::OpenOptions::new()
             .create(true)

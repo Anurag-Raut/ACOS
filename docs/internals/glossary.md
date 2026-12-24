@@ -5,7 +5,7 @@ Canonical vocabulary for ACOS architecture, code, and documentation. Use these t
 | Term | Canonical Meaning | Avoid / Deprecated |
 |---|---|---|
 | **Host** | The single Linux machine running ACOS (**always 1 per machine**). Runs the Linux kernel, holds the shared read-only AOSP page pool, and hosts Host-shared daemons (`acos-netd`, `acos-webview`, optional Host Zygote). | Do **not** call the per-session Rust daemon "the host" or "Rust host". |
-| **Host-Shared Service** | A singleton daemon or read-only resource allocated **once per Host** and safely shared across all concurrent Sessions (e.g., `acos-netd`, `acos-webview`, read-only AOSP page pool, `angle-swiftshader` `.so`). | — |
+| **Host-Shared Service** | A singleton daemon or read-only resource allocated **once per Host** (daemons: once per ACOS build in use) and safely shared across all concurrent Sessions (e.g., `acos-netd`, `acos-webview`, read-only AOSP page pool, `angle-swiftshader` `.so`). | — |
 | **Session** | One isolated virtual Android device on the Host. Owns private `/data`, `bwrap` namespaces, seccomp/Landlock confinement, one Session Controller, one primary Guest App Process, optional per-session `netns`/`veth`, and optional Chromium `BrowserContext`. Many Sessions run in parallel on one Host. | "emulator", "VM" (ACOS does not boot a VM) |
 | **Session Controller** | The per-session Rust control plane (`acos-services` + `acos-wm` + `acos-binder-peer` + `acos-art` launcher) that answers Binder transactions, composites windows, enforces settle rules, and serves CLI/MCP requests for one Session. | ~~"Rust host"~~, ~~"host daemon"~~ |
 | **Guest App Process** | One Android PID (`dalvikvm64` + `framework.jar` + app DEX/native `.so`) executing inside a Session's `bwrap` sandbox. | — |

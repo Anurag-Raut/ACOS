@@ -99,3 +99,27 @@ fn the_supervisor_leaves_the_cgroup_of_its_starter() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A rebuild or an upgrade replaces the file while the supervisor runs. Its host
+/// port forwarder and its joined processes still have to start.
+#[test]
+fn a_replaced_binary_does_not_break_the_running_supervisor() {
+    let (_guard, dir) = state("replaced");
+    let binary = dir.join("acos-netd");
+    std::fs::copy(env!("CARGO_BIN_EXE_acos-netd"), &binary).expect("copy");
+    std::env::set_var("ACOS_NETD_BIN", &binary);
+    let mut client = match Client::ensure_up() {
+        Ok(client) => client,
+        Err(error) => {
+            eprintln!("SKIP a_replaced_binary_does_not_break_the_running_supervisor: {error:?}");
+            return;
+        }
+    };
+    std::fs::remove_file(&binary).expect("replace the binary");
+    let port = client.host_port(18_081, true, None).map(|_| ());
+    let attached = client.spawn("s", vec!["/bin/sleep".into(), "30".into()], None, None);
+    let _ = client.shutdown();
+    port.expect("host port");
+    attached.expect("a session with a host port attaches");
+    let _ = std::fs::remove_dir_all(dir);
+}

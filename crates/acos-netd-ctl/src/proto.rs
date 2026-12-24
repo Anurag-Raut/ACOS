@@ -222,9 +222,8 @@ pub struct SessionInfo {
 /// Who the supervisor is: its binary path and a content build id.
 ///
 /// The build id is a hash of the executable's bytes, so a rebuilt binary at the
-/// same path is a *different* identity: a stale supervisor that can no longer
-/// exec its own fabric (its `/proc/self/exe` was replaced) is detectable, and
-/// `acos-netd` can be replaced without a manual `kill`.
+/// same path is a *different* identity, and `acos-netd` can be replaced without a
+/// manual `kill`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SupervisorInfo {
     pub pid: i32,

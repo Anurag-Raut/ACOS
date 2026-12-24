@@ -108,9 +108,8 @@ pub fn netd_bin() -> PathBuf {
 /// FNV-1a 64 of a file's bytes, as 16 hex digits; `None` when it cannot be read.
 ///
 /// A content hash is the identity that matters: the same path rebuilt is a
-/// different binary, and a supervisor built from it can no longer exec its own
-/// fabric (its `/proc/self/exe` was replaced). `mtime`/size would also change,
-/// but a hash is not fooled by a restored mtime.
+/// different binary. `mtime`/size would also change, but a hash is not fooled by a
+/// restored mtime.
 #[must_use]
 pub fn file_build_id(path: &std::path::Path) -> Option<String> {
     use std::io::Read;
@@ -180,9 +179,8 @@ pub struct Client {
 impl Client {
     /// Connect to an already-running supervisor.
     ///
-    /// A supervisor left over from **another build** (a rebuild at the same path
-    /// under a fixed `ACOS_NETD_STATE`, or a binary that no longer exists) cannot
-    /// exec its fabric, so it is replaced, but only while it has no session. With
+    /// A supervisor of **another build** (only possible under a fixed
+    /// `ACOS_NETD_STATE`) is replaced, but only while it has no session. With
     /// a live session the answer is [`ErrorCode::SupervisorBusy`]: every guest
     /// dies with its supervisor, so a replacement would kill the sessions of
     /// somebody else.
@@ -818,16 +816,9 @@ fn supervisor_command() -> std::process::Command {
 /// Why a running supervisor must be replaced, or `None` when it is this build.
 ///
 /// The comparison is **content**, not path: a rebuild at the same path is a
-/// different identity, and a binary that has been deleted cannot be exec'd at
-/// all (`current_exe()` of the running supervisor points at a `(deleted)` file).
+/// different identity, and the same bytes at another path are not.
 #[must_use]
 pub fn stale_reason(running: &crate::proto::SupervisorInfo) -> Option<String> {
-    if !std::path::Path::new(&running.exe).exists() {
-        return Some(format!(
-            "its binary {} no longer exists (it cannot exec its fabric)",
-            running.exe
-        ));
-    }
     let (exe, build) = expected_identity();
     match (&build, &running.build_id) {
         (Some(want), Some(have)) if want != have => Some(format!(
