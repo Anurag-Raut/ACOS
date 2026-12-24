@@ -76,8 +76,9 @@ pub mod zygote_prod;
 
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::os::unix::process::CommandExt;
 use std::process::Command;
 
 pub use capture::{TailBuffer, DEFAULT_LOG_CAP, DEFAULT_STREAM_CAP};
@@ -382,6 +383,79 @@ impl Classpaths {
     }
 }
 
+/// The framework overlay version a `framework.jar` carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameworkOverlay {
+    V3,
+    Older(u32),
+    Missing,
+}
+
+const FRAMEWORK_OVERLAY_V3: &[u8] = b"acos-framework-overlay/v3";
+const FRAMEWORK_OVERLAY_PREFIX: &[u8] = b"acos-framework-overlay/v";
+const FRAMEWORK_OVERLAY_HELPERS: &[&[u8]] = &[
+    b"Landroid/graphics/HardwareBitmapOverlay;",
+    b"Landroid/view/TextureViewOverlay;",
+];
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let first = *needle.first()?;
+    let mut offset = 0;
+    while offset + needle.len() <= haystack.len() {
+        let position = haystack[offset..].iter().position(|&b| b == first)? + offset;
+        if position + needle.len() > haystack.len() {
+            return None;
+        }
+        if &haystack[position..position + needle.len()] == needle {
+            return Some(position);
+        }
+        offset = position + 1;
+    }
+    None
+}
+
+fn detect_framework_overlay(bytes: &[u8]) -> FrameworkOverlay {
+    if find_subslice(bytes, FRAMEWORK_OVERLAY_V3).is_some() {
+        return FrameworkOverlay::V3;
+    }
+    if let Some(position) = find_subslice(bytes, FRAMEWORK_OVERLAY_PREFIX) {
+        let rest = &bytes[position + FRAMEWORK_OVERLAY_PREFIX.len()..];
+        let mut version = 0u32;
+        let mut digits = 0usize;
+        for &byte in rest.iter().take(10) {
+            if !byte.is_ascii_digit() {
+                break;
+            }
+            version = version
+                .saturating_mul(10)
+                .saturating_add(u32::from(byte - b'0'));
+            digits += 1;
+        }
+        if digits > 0 {
+            return FrameworkOverlay::Older(version);
+        }
+    }
+    if FRAMEWORK_OVERLAY_HELPERS
+        .iter()
+        .any(|marker| find_subslice(bytes, marker).is_some())
+    {
+        return FrameworkOverlay::Older(0);
+    }
+    FrameworkOverlay::Missing
+}
+
+/// Read the ACOS framework overlay marker from one `framework.jar`.
+pub fn framework_overlay_at(jar: &Path) -> Result<FrameworkOverlay> {
+    if !jar.is_file() {
+        return Err(Error::Layout(format!(
+            "framework.jar not found at {}",
+            jar.display()
+        )));
+    }
+    let bytes = fs::read(jar)?;
+    Ok(detect_framework_overlay(&bytes))
+}
+
 /// The extracted, read-only ART sysroot plus the writable per-session data dir.
 #[derive(Debug, Clone)]
 pub struct ArtRoot {
@@ -431,6 +505,85 @@ impl ArtRoot {
             data,
             modules,
         })
+    }
+
+    pub fn framework_overlay_jar(&self) -> PathBuf {
+        self.sysroot.join("system/framework/framework.jar")
+    }
+
+    /// Read the framework overlay marker, caching the result by jar identity.
+    pub fn framework_overlay(&self) -> Result<FrameworkOverlay> {
+        let jar = self.framework_overlay_jar();
+        if !jar.is_file() {
+            return Err(Error::Layout(format!(
+                "framework.jar not found at {}",
+                jar.display()
+            )));
+        }
+        let meta = fs::metadata(&jar)?;
+        let stamp_path = self.data.join("framework-overlay.stamp");
+        let key = format!(
+            "{} {} {} {} {} {}",
+            meta.dev(),
+            meta.ino(),
+            meta.size(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            jar.display()
+        );
+        let cached = fs::read_to_string(&stamp_path).unwrap_or_default();
+        let mut lines = cached.lines();
+        let cached_key = lines.next().unwrap_or("");
+        let cached_val = lines.next().unwrap_or("");
+        if cached_key == key {
+            match cached_val {
+                "3" => return Ok(FrameworkOverlay::V3),
+                "stock" => return Ok(FrameworkOverlay::Missing),
+                other => {
+                    if let Some(version) = other.strip_prefix("old:") {
+                        if let Ok(version) = version.parse::<u32>() {
+                            return Ok(FrameworkOverlay::Older(version));
+                        }
+                    }
+                }
+            }
+        }
+        let bytes = fs::read(&jar)?;
+        let value = detect_framework_overlay(&bytes);
+        let encoded = match value {
+            FrameworkOverlay::V3 => "3".to_string(),
+            FrameworkOverlay::Older(version) => format!("old:{version}"),
+            FrameworkOverlay::Missing => "stock".to_string(),
+        };
+        let _ = publish_atomic(&stamp_path, format!("{key}\n{encoded}\n").as_bytes());
+        Ok(value)
+    }
+
+    /// Refuse a stock or older-overlay framework jar before a guest starts.
+    pub fn validate_framework_overlay(&self) -> Result<()> {
+        let jar = self.framework_overlay_jar();
+        match self.framework_overlay()? {
+            FrameworkOverlay::V3 => Ok(()),
+            FrameworkOverlay::Older(version) => {
+                let label = if version == 0 {
+                    "an older framework overlay".to_string()
+                } else {
+                    format!("framework overlay v{version}")
+                };
+                Err(Error::Layout(format!(
+                    "{} in {} is too old: missing framework overlay v3 (TextureView in software windows); \
+                     rebuild the sysroot with tools/fetch/art-sysroot.sh or reinstall ACOS from a v3 sysroot",
+                    label,
+                    jar.display()
+                )))
+            }
+            FrameworkOverlay::Missing => Err(Error::Layout(format!(
+                "stock framework.jar at {} has no ACOS framework overlay: missing framework overlay v3 \
+                 (TextureView in software windows); rebuild the sysroot with tools/fetch/art-sysroot.sh \
+                 or reinstall ACOS from a v3 sysroot",
+                jar.display()
+            ))),
+        }
     }
 
     // ---- layout -----------------------------------------------------------
@@ -1806,13 +1959,17 @@ impl<'a> Sandbox<'a> {
     /// shared storage helper in front of `bwrap` when this process has one.
     pub fn command(&self, program: &str, argv: &[String]) -> Result<Command> {
         let mut view = None;
-        let command = self.bwrap_command(program, argv, &mut view)?;
-        Ok(match (&self.shared_mount, view) {
-            (Some((helper, dir)), Some((package, view_root))) => {
-                shared_mount::wrap(&command, helper, dir, &view_root, &package)
-            }
-            _ => command,
-        })
+        let mut command = self.bwrap_command(program, argv, &mut view)?;
+        if let (Some((helper, dir)), Some((package, view_root))) = (&self.shared_mount, view) {
+            command = shared_mount::wrap(&command, helper, dir, &view_root, &package);
+        }
+        unsafe {
+            command.pre_exec(|| {
+                crate::watchdog::relax_child_limits();
+                Ok(())
+            });
+        }
+        Ok(command)
     }
 
     fn bwrap_command(
@@ -4366,6 +4523,146 @@ mod tests {
         );
         assert_eq!(acos_services::extras::storage_view_for(&package), None);
         assert!(!run.path().join("seccomp/landlock.run.plan").exists());
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    fn overlay_root(tag: &str, jar: &[u8]) -> ArtRoot {
+        let dir = scratch_dir(&format!("overlay-{tag}"));
+        let sysroot = dir.join("sysroot");
+        fs::create_dir_all(sysroot.join("system/framework")).unwrap();
+        fs::write(sysroot.join("system/framework/framework.jar"), jar).unwrap();
+        ArtRoot {
+            repo_root: dir.clone(),
+            sysroot,
+            data: dir.join("data"),
+            modules: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn framework_overlay_v3_is_accepted() {
+        let root = overlay_root(
+            "v3",
+            b"dex\0acos-framework-overlay/v3\0Landroid/graphics/HardwareBitmapOverlay;\0",
+        );
+        assert_eq!(root.framework_overlay().unwrap(), FrameworkOverlay::V3);
+        root.validate_framework_overlay().unwrap();
+        let _ = fs::remove_dir_all(&root.repo_root);
+    }
+
+    #[test]
+    fn framework_overlay_older_and_stock_are_refused() {
+        let older = overlay_root(
+            "v2",
+            b"dex\0acos-framework-overlay/v2\0Landroid/graphics/HardwareBitmapOverlay;\0",
+        );
+        assert_eq!(
+            older.framework_overlay().unwrap(),
+            FrameworkOverlay::Older(2)
+        );
+        let error = older
+            .validate_framework_overlay()
+            .expect_err("overlay v2 must be refused");
+        let text = error.to_string();
+        assert!(text.contains("v2"), "got {text}");
+        assert!(text.contains("v3"), "got {text}");
+        let _ = fs::remove_dir_all(&older.repo_root);
+
+        let stock = overlay_root("stock", b"dex\0android/app/Activity;\0");
+        assert_eq!(
+            stock.framework_overlay().unwrap(),
+            FrameworkOverlay::Missing
+        );
+        let error = stock
+            .validate_framework_overlay()
+            .expect_err("stock framework.jar must be refused");
+        let text = error.to_string();
+        assert!(text.contains("stock framework.jar"), "got {text}");
+        assert!(text.contains("v3"), "got {text}");
+        let _ = fs::remove_dir_all(&stock.repo_root);
+    }
+
+    #[test]
+    fn sandbox_commands_relax_the_launcher_data_limit() {
+        use std::os::unix::fs::PermissionsExt;
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let data = scratch_dir("relax-child");
+        for d in ["system/environ", "app", "overlay", "lib", "shim", "linkerconfig"] {
+            fs::create_dir_all(data.join(d)).unwrap();
+        }
+        fs::write(
+            data.join("system/environ/classpath"),
+            "export BOOTCLASSPATH /apex/a.jar:/system/framework/framework.jar\n\
+             export DEX2OATBOOTCLASSPATH /apex/a.jar\n",
+        )
+        .unwrap();
+        for f in ["acos.properties", "apex-info-list.xml", "shim/libartshim.so"] {
+            fs::write(data.join(f), "x").unwrap();
+        }
+        let root = ArtRoot {
+            repo_root: data.clone(),
+            sysroot: data.join("sysroot"),
+            data: data.clone(),
+            modules: Vec::new(),
+        };
+        let fake_bin = data.join("bin");
+        fs::create_dir_all(&fake_bin).unwrap();
+        let fake_bwrap = fake_bin.join("bwrap");
+        fs::write(&fake_bwrap, "#!/bin/sh\nulimit -d\n").unwrap();
+        fs::set_permissions(&fake_bwrap, fs::Permissions::from_mode(0o755)).unwrap();
+        let old_path = std::env::var_os("PATH");
+        let old_path_joined = format!(
+            "{}:{}",
+            fake_bin.display(),
+            old_path.as_deref().unwrap_or_default().to_string_lossy()
+        );
+        std::env::set_var("PATH", &old_path_joined);
+
+        let mut original = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_DATA, &mut original) },
+            0
+        );
+        let low = (64 * 1024 * 1024u64).min(original.rlim_max / 2);
+        let lowered = libc::rlimit {
+            rlim_cur: low as libc::rlim_t,
+            rlim_max: original.rlim_max,
+        };
+        assert_eq!(
+            unsafe { libc::setrlimit(libc::RLIMIT_DATA, &lowered) },
+            0
+        );
+        let direct = Command::new("sh")
+            .args(["-c", "ulimit -d"])
+            .output()
+            .unwrap();
+        let through = root
+            .sandbox()
+            .command("/system/bin/prog", &[])
+            .unwrap()
+            .output()
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::setrlimit(libc::RLIMIT_DATA, &original) },
+            0
+        );
+        match old_path {
+            Some(path) => std::env::set_var("PATH", path),
+            None => std::env::remove_var("PATH"),
+        }
+        assert!(direct.status.success());
+        assert!(through.status.success());
+        let direct_limit = String::from_utf8_lossy(&direct.stdout)
+            .trim()
+            .to_string();
+        let through_limit = String::from_utf8_lossy(&through.stdout)
+            .trim()
+            .to_string();
+        assert_eq!(direct_limit, (low / 1024).to_string());
+        assert_ne!(through_limit, direct_limit);
         let _ = fs::remove_dir_all(&data);
     }
 }

@@ -301,16 +301,24 @@ pub fn resolve(root: &ArtRoot) -> Result<Resolution> {
                 report,
             })
         }
-        (Mode::Lz4, None) => Ok(Resolution {
-            image: None,
-            report: BootImageReport::lz4(Some(format!("{ENV_BOOT_IMAGE}=lz4"))),
-        }),
+        (Mode::Lz4, None) => {
+            validate_lz4_image(root)?;
+            Ok(Resolution {
+                image: None,
+                report: BootImageReport::lz4(Some(format!("{ENV_BOOT_IMAGE}=lz4"))),
+            })
+        }
         (Mode::SharedFixed, None) => match ensure_fixed(root) {
             Ok(plan) => Ok(Resolution {
                 report: plan.report.clone(),
                 image: Some(plan),
             }),
             Err(error) if !explicit_knob => {
+                if let Err(lz4_error) = validate_lz4_image(root) {
+                    return Err(Error::Layout(format!(
+                        "{error}; fallback lz4 boot image is unusable: {lz4_error}"
+                    )));
+                }
                 // The default must never be less available than LZ4 was: fall
                 // back, log it, and say so in the launch reply.
                 let reason = format!("shared-fixed build failed: {error}");
@@ -360,6 +368,37 @@ fn require_cached(report: BootImageReport) -> Result<BootImageReport> {
             report.line()
         )))
     }
+}
+
+/// Refuse a sysroot LZ4 boot image that predates the ACOS image format.
+pub fn validate_lz4_image(root: &ArtRoot) -> Result<()> {
+    validate_lz4_at(&root.sysroot)
+}
+
+fn validate_lz4_at(sysroot: &Path) -> Result<()> {
+    let dir = sysroot.join("bootimg");
+    let manifest = dir.join("MANIFEST.txt");
+    let art = dir.join("x86_64/boot.art");
+    let oat = dir.join("x86_64/boot.oat");
+    let manifest_text = fs::read_to_string(&manifest).ok();
+    let suffix = format!(", format {IMAGE_FORMAT_VERSION}");
+    let format_ok = manifest_text
+        .as_deref()
+        .is_some_and(|text| text.lines().any(|line| line.trim_end().ends_with(&suffix)));
+    if format_ok && art.is_file() && oat.is_file() {
+        return Ok(());
+    }
+    let found = match manifest_text {
+        Some(text) => text.trim().lines().last().unwrap_or("empty manifest").to_string(),
+        None => "no usable MANIFEST.txt".to_string(),
+    };
+    Err(Error::Layout(format!(
+        "lz4 boot image at {} is missing or old ({found}); this build needs format {IMAGE_FORMAT_VERSION} \
+         with the ACOS VarHandle repair. Rebuild it with `acos-art build-image --out {} --force` \
+         (or run tools/fetch/art-sysroot.sh).",
+        dir.display(),
+        dir.display()
+    )))
 }
 
 impl Resolution {
@@ -1315,6 +1354,45 @@ mod tests {
         let dir = scratch("missing").join("absent");
         let err = validate_dir(&dir).expect_err("missing boot.art must be refused");
         assert!(err.to_string().contains("no x86_64/boot.art"), "got {err}");
+    }
+
+    fn lz4_sysroot(tag: &str, manifest: Option<&str>) -> PathBuf {
+        let sysroot = scratch(tag).join("sysroot");
+        let bootimg = sysroot.join("bootimg");
+        fs::create_dir_all(bootimg.join("x86_64")).unwrap();
+        fs::write(bootimg.join("x86_64/boot.art"), b"art").unwrap();
+        fs::write(bootimg.join("x86_64/boot.oat"), b"oat").unwrap();
+        if let Some(text) = manifest {
+            fs::write(bootimg.join("MANIFEST.txt"), text).unwrap();
+        }
+        sysroot
+    }
+
+    #[test]
+    fn a_format_2_lz4_image_is_accepted() {
+        let sysroot = lz4_sysroot(
+            "lz4-ok",
+            Some("boot image for android-34 x86_64 built unix:1 from 35 boot classpath jars, format 2\n"),
+        );
+        validate_lz4_at(&sysroot).unwrap();
+    }
+
+    #[test]
+    fn an_old_or_missing_lz4_image_is_refused() {
+        for (tag, manifest) in [
+            (
+                "lz4-old",
+                Some("boot image for android-34 x86_64 built unix:1 from 35 boot classpath jars\n"),
+            ),
+            ("lz4-absent", None),
+        ] {
+            let sysroot = lz4_sysroot(tag, manifest);
+            let err = validate_lz4_at(&sysroot).expect_err("old lz4 image must be refused");
+            assert!(matches!(err, Error::Layout(_)), "got {err}");
+            let text = err.to_string();
+            assert!(text.contains("lz4 boot image"), "got {text}");
+            assert!(text.contains("format 2"), "got {text}");
+        }
     }
 
     #[test]

@@ -316,6 +316,19 @@ fn real_main() -> Result<ExitCode> {
     }
 
     let root = ArtRoot::resolve(sysroot, data)?;
+    if matches!(
+        cmd.as_str(),
+        "run"
+            | "verify"
+            | "build-image"
+            | "warm-boot-image"
+            | "render-app"
+            | "session"
+            | "launch"
+            | "instrument"
+    ) {
+        root.validate_framework_overlay()?;
+    }
     match cmd.as_str() {
         "run" => {
             if dex.is_empty() {
@@ -573,6 +586,7 @@ fn real_main() -> Result<ExitCode> {
             doctor(&root);
             Ok(ExitCode::SUCCESS)
         }
+
         "janitor" => {
             // Same sweep every run performs at startup, callable on its own so a
             // host can reap an orphaned run root without starting a guest.
@@ -818,6 +832,16 @@ fn doctor(root: &ArtRoot) {
             .map(|d| d.to_string())
             .unwrap_or("MISSING".into())
     );
+    match root.framework_overlay() {
+        Ok(acos_art::FrameworkOverlay::V3) => println!("framework over  v3"),
+        Ok(acos_art::FrameworkOverlay::Older(version)) => println!(
+            "framework over  v{version} (MISSING framework overlay v3: run tools/fetch/art-sysroot.sh)"
+        ),
+        Ok(acos_art::FrameworkOverlay::Missing) => println!(
+            "framework over  MISSING (stock framework.jar; needs framework overlay v3)"
+        ),
+        Err(error) => println!("framework over  ERROR ({error})"),
+    }
     let dalvik = root
         .sysroot
         .join("system/apex/com.android.art/bin/dalvikvm64");

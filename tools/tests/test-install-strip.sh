@@ -30,6 +30,13 @@ mkdir -p "$REPO/tools/release" "$REPO/.cache/art/sysroot" "$APPS" \
     "$REPO/crates/acos-art/guest/java" "$TARGET/release"
 cp "$ROOT/tools/release/install.sh" "$REPO/tools/release/"
 printf '[workspace.package]\nversion = "0.0.1"\n' >"$REPO/Cargo.toml"
+mkdir -p "$REPO/.cache/art/sysroot/system/framework" \
+    "$REPO/.cache/art/sysroot/bootimg/x86_64"
+printf 'dex\0acos-framework-overlay/v3\0' >"$REPO/.cache/art/sysroot/system/framework/framework.jar"
+printf 'boot image for android-34 x86_64 built unix:1 from 35 boot classpath jars, format 2\n' \
+    >"$REPO/.cache/art/sysroot/bootimg/MANIFEST.txt"
+echo art >"$REPO/.cache/art/sysroot/bootimg/x86_64/boot.art"
+echo oat >"$REPO/.cache/art/sysroot/bootimg/x86_64/boot.oat"
 for apk in com.android.webview com.acos.launcher com.android.settings \
     com.android.permissioncontroller com.android.systemui; do
     echo fake >"$APPS/$apk.apk"
@@ -43,9 +50,31 @@ cc -x c -o "$TARGET/release/acos-art" - <<'FAKE'
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 extern char **environ;
+static int build_image(int argc, char **argv) {
+    if (getenv("FAKE_LZ4_FAIL")) return 1;
+    const char *out = NULL;
+    for (int i = 2; i + 1 < argc; i++)
+        if (!strcmp(argv[i], "--out")) out = argv[i + 1];
+    if (!out) return 2;
+    char path[4096];
+    snprintf(path, sizeof path, "%s/x86_64", out);
+    mkdir(out, 0755);
+    mkdir(path, 0755);
+    snprintf(path, sizeof path, "%s/x86_64/boot.art", out);
+    FILE *f = fopen(path, "w"); if (!f) return 2; fputs("art", f); fclose(f);
+    snprintf(path, sizeof path, "%s/x86_64/boot.oat", out);
+    f = fopen(path, "w"); if (!f) return 2; fputs("oat", f); fclose(f);
+    snprintf(path, sizeof path, "%s/MANIFEST.txt", out);
+    f = fopen(path, "w"); if (!f) return 2;
+    fputs("boot image for android-34 x86_64 built unix:1 from 35 boot classpath jars, format 2\n", f);
+    fclose(f);
+    return 0;
+}
 int main(int argc, char **argv) {
     const char *cache = getenv("FAKE_BOOT_CACHE"), *log = getenv("FAKE_BOOT_LOG");
+    if (argc >= 2 && !strcmp(argv[1], "build-image")) return build_image(argc, argv);
     if (argc < 2 || strcmp(argv[1], "warm-boot-image")) return puts("acos-art") < 0;
     if (log) {
         FILE *f = fopen(log, "w");
@@ -177,5 +206,86 @@ rm -f "$WORK/boot.env"
 FAKE_BOOT_LOG="$WORK/boot.env" run_install "$boot" --no-boot-image >"$WORK/out" 2>&1
 check "--no-boot-image skips the step" test ! -e "$WORK/boot.env"
 check "--no-boot-image is reported" grep -q '^boot image: not built (--no-boot-image)' "$WORK/out"
+
+# Old LZ4 boot image: rebuild it at install time, and refuse when the rebuild fails.
+LZ4_MANIFEST="$REPO/.cache/art/sysroot/bootimg/MANIFEST.txt"
+cp "$LZ4_MANIFEST" "$WORK/lz4-manifest.saved"
+printf 'boot image for android-34 x86_64 built unix:1 from 35 boot classpath jars\n' >"$LZ4_MANIFEST"
+run_install "$WORK/lz4fix" >"$WORK/out" 2>&1
+check "an old LZ4 image is rebuilt" grep -qx 'lz4 boot image: rebuilt (format 2)' "$WORK/out"
+check "the installed LZ4 image is format 2" \
+    grep -qs ', format 2$' "$WORK/lz4fix/share/acos/0.0.1/.cache/art/sysroot/bootimg/MANIFEST.txt"
+printf 'boot image for android-34 x86_64 built unix:1 from 35 boot classpath jars\n' >"$LZ4_MANIFEST"
+if FAKE_LZ4_FAIL=1 ACOS_NET_PASTA=/nonexistent "$REPO/tools/release/install.sh" \
+    --prefix "$WORK/lz4bad" --from-target "$TARGET" >"$WORK/out" 2>&1; then
+    fail "a failed LZ4 rebuild must refuse the install"
+fi
+check "a failed LZ4 rebuild is reported" grep -qF 'building the lz4 boot image failed' "$WORK/out"
+check "a failed LZ4 rebuild leaves no version" test ! -e "$WORK/lz4bad/share/acos/0.0.1"
+check "a failed LZ4 rebuild leaves no staging tree" \
+    test -z "$(find "$WORK/lz4bad/share/acos" -maxdepth 1 -name '.0.0.1.staging.*' 2>/dev/null)"
+cp "$WORK/lz4-manifest.saved" "$LZ4_MANIFEST"
+
+# Framework overlay: an older or stock framework.jar is refused before the swap.
+FRAMEWORK_JAR="$REPO/.cache/art/sysroot/system/framework/framework.jar"
+cp "$FRAMEWORK_JAR" "$WORK/framework.saved"
+printf 'dex\0acos-framework-overlay/v2\0Landroid/graphics/HardwareBitmapOverlay;\0' >"$FRAMEWORK_JAR"
+refuses "older framework overlay" "missing framework overlay v3" \
+    run_install "$WORK/old-overlay"
+check "older overlay leaves no version" test ! -e "$WORK/old-overlay/share/acos/0.0.1"
+printf 'dex\0android/app/Activity;\0' >"$FRAMEWORK_JAR"
+refuses "stock framework.jar" "stock framework.jar: missing framework overlay v3" \
+    run_install "$WORK/stock-jar"
+check "stock jar leaves no version" test ! -e "$WORK/stock-jar/share/acos/0.0.1"
+cp "$WORK/framework.saved" "$FRAMEWORK_JAR"
+
+# Wrapper follows `current` at each start; switching current starts the old version.
+SWITCH="$WORK/switch-target/release"
+mkdir -p "$SWITCH"
+printf '#!/bin/sh\necho acos:$ACOS_HOME\n' >"$SWITCH/acos"
+printf '#!/bin/sh\necho acos-mcp:$ACOS_HOME\n' >"$SWITCH/acos-mcp"
+printf '#!/bin/sh\necho acos-netd:$ACOS_HOME\n' >"$SWITCH/acos-netd"
+printf '#!/bin/sh\necho acos-webview:$ACOS_HOME\n' >"$SWITCH/acos-webview"
+cat >"$SWITCH/acos-art" <<'FAKEART'
+#!/bin/sh
+if [ "$1" = "build-image" ]; then
+    out=
+    while [ $# -gt 0 ]; do
+        [ "$1" = "--out" ] && out=$2
+        shift
+    done
+    mkdir -p "$out/x86_64"
+    echo art >"$out/x86_64/boot.art"
+    echo oat >"$out/x86_64/boot.oat"
+    echo 'boot image for android-34 x86_64 built unix:1 from 35 boot classpath jars, format 2' >"$out/MANIFEST.txt"
+    exit 0
+fi
+if [ "$1" = "warm-boot-image" ]; then
+    if [ -n "${FAKE_WARM_SLEEP:-}" ]; then
+        touch "$FAKE_WARM_SLEEP"
+        sleep 30
+    fi
+    echo 'boot_image: mode=shared-fixed cache=hit dir=/x input=1'
+fi
+exit 0
+FAKEART
+chmod +x "$SWITCH"/*
+switch_install() {
+    ACOS_NET_PASTA=/nonexistent "$REPO/tools/release/install.sh" \
+        --prefix "$WORK/switch" --from-target "$WORK/switch-target" "$@" >/dev/null
+}
+switch_install --version 0.0.1
+check "wrapper starts 0.0.1" test "$("$WORK/switch/bin/acos")" = "acos:$WORK/switch/share/acos/0.0.1"
+switch_install --version 0.0.2
+check "wrapper starts 0.0.2 after upgrade" test "$("$WORK/switch/bin/acos")" = "acos:$WORK/switch/share/acos/0.0.2"
+check "the old version directory remains" test -x "$WORK/switch/share/acos/0.0.1/bin/acos"
+ln -s 0.0.1 "$WORK/switch/share/acos/.current.test"
+mv -Tf "$WORK/switch/share/acos/.current.test" "$WORK/switch/share/acos/current"
+check "switching current starts the old version" test "$("$WORK/switch/bin/acos")" = "acos:$WORK/switch/share/acos/0.0.1"
+mkdir -p "$WORK/custom/bin"
+printf '#!/bin/sh\necho custom:$ACOS_HOME\n' >"$WORK/custom/bin/acos"
+chmod +x "$WORK/custom/bin/acos"
+check "an explicit ACOS_HOME wins" \
+    test "$(ACOS_HOME="$WORK/custom" "$WORK/switch/bin/acos")" = "custom:$WORK/custom"
 
 echo "test-install-strip: ok ($CHECKS checks)"
