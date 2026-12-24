@@ -10,7 +10,7 @@ engine: native-preferred
 fallback: forbid
 api_level: 34
 isolation: process
-display: {mode: offscreen, width: 1080, height: 3600, density_dpi: 420}
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
 capabilities:
   - lifecycle
   - ui.text
