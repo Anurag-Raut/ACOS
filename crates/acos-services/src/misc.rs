@@ -739,14 +739,21 @@ impl A11yState {
         crate::input_channel::monotonic_nanos() / 1_000_000
     }
 
-    /// The token a gesture is published on.
+    /// The window and window-local origin a touch gesture starts in.
     ///
-    /// AOSP's `MotionEventInjector` injects into the display, and the display
-    /// dispatch picks the window under the touch point. ACOS publishes per
-    /// window channel, and the window a touch belongs to is the one holding
-    /// input focus (an accessibility overlay is `FLAG_NOT_FOCUSABLE`), so that
-    /// is the target — the same choice [`Self::back_token`] makes for keys.
-    pub fn gesture_token(&self) -> Result<acos_parcel::BinderId> {
+    /// AOSP's `MotionEventInjector` injects into the display and the display
+    /// dispatch picks the window under the touch point (`findTouchedWindowAt`).
+    /// ACOS publishes per window channel, so when the session has a layer stack
+    /// the target is the touchable window under `(x, y)` with the point in its
+    /// own space. A point with no touchable live window under it has no target:
+    /// the caller answers the gesture as cancelled instead of sending it to
+    /// some other window. A bare host with no layer stack keeps the focused
+    /// window fallback.
+    pub fn gesture_target(
+        &self,
+        x: f32,
+        y: f32,
+    ) -> Result<(acos_parcel::BinderId, (i32, i32))> {
         let Some(input) = self.input.as_ref() else {
             return Err(ServiceError::ModuleRejected {
                 module: "accessibility",
@@ -755,8 +762,20 @@ impl A11yState {
                     .to_string(),
             });
         };
+        if input.has_window_stack() {
+            let target = input.touch_target(x, y).ok_or_else(|| {
+                ServiceError::ModuleRejected {
+                    module: "accessibility",
+                    detail: format!(
+                        "dispatchGesture: no touchable window at ({x}, {y})"
+                    ),
+                }
+            })?;
+            return Ok((target.token, target.origin));
+        }
         input
             .focused_token()
+            .map(|token| (token, (0, 0)))
             .ok_or_else(|| ServiceError::ModuleRejected {
                 module: "accessibility",
                 detail: "dispatchGesture: no focused window input channel yet".to_string(),

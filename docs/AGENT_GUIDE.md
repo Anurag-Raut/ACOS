@@ -1604,6 +1604,10 @@ What a bound service gets, and how to see it:
 * **Screenshots and gestures.** `takeScreenshot` returns the composited frame
   (333 ms between requests; a `FLAG_SECURE` window answers the secure-window
   error code) and `dispatchGesture` is paced over the stroke's own timeline.
+  A gesture goes to the touchable window under its first point (never a focused
+  window elsewhere); one with no touchable live window under that point is
+  cancelled (`onPerformGestureResult(sequence, false)`), publishes no events,
+  and reports `accepted: false` in the module status.
 * **Service process death.** When the bound service's process dies the module unbinds it:
   `status.service_bound` is false, its overlay windows and references are gone, and the events
   apps send afterwards are `not_bound`. It is bound again only when the enable set changes.
