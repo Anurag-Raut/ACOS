@@ -1030,6 +1030,11 @@ pub struct AtmsState {
     /// adopting tag-0's initial guest activity token also registers it in AMS's
     /// task stack for later `NEW_TASK` / Launcher switches.
     pub primary_activity: Option<(String, String)>,
+    /// Paused activities a clear-top start finished, destroyed when the next
+    /// activity resumes.
+    destroy_after_resume: Vec<u64>,
+    /// Cancelled requests whose caller has not resumed yet.
+    pending_results: Vec<crate::ams::ResultRoute>,
     pub expected_guest_activities: std::collections::VecDeque<(String, i32)>,
     /// Host-minted activity tokens (`acos.launch` mint code 4) the guest has
     /// not reported back yet. Only these (and guest-tagged tokens or recorded
@@ -1094,6 +1099,8 @@ impl AtmsState {
             refs: crate::refs::GuestRefs::new(),
             primary_package: None,
             primary_activity: None,
+            destroy_after_resume: Vec::new(),
+            pending_results: Vec::new(),
             expected_guest_activities: std::collections::VecDeque::new(),
             host_minted_activity_tokens: std::collections::BTreeSet::new(),
             auto_pip_pending: std::collections::BTreeSet::new(),
@@ -2117,12 +2124,11 @@ impl AtmsState {
         }
     }
 
-    /// Record the caller of a start that depends on it before it runs: a
-    /// `NEW_TASK | CLEAR_TASK` start, or one with `START_FLAG_ONLY_IF_NEEDED`.
+    /// Record the caller of a start before it runs.
     ///
     /// An activity that starts another from `onCreate` has reported no callback
-    /// yet, so its task does not hold it: the clear would miss it, and it could
-    /// not be compared with the started component. The start's `resultTo` names it.
+    /// yet, so its task does not hold it: the start would have no source, and a
+    /// clear would miss it. The start's `resultTo` names it.
     ///
     /// An adoption can use up a pending launch, so a start with a flag word ACOS
     /// refuses fails here, before it changes anything.
@@ -2132,7 +2138,6 @@ impl AtmsState {
         method: &MethodInfo,
         args: &[Value],
     ) -> Result<()> {
-        const NEW_TASK_CLEAR_TASK: i32 = 0x1000_8000;
         let Some(positions) = crate::ams::start_activity_args(interface, &method.name) else {
             return Ok(());
         };
@@ -2145,10 +2150,9 @@ impl AtmsState {
         };
         let start_flags = args.get(positions.flags).and_then(Value::as_int).unwrap_or(0);
         crate::ams::check_start_flags(start_flags, intent_flags)?;
-        if intent_flags & NEW_TASK_CLEAR_TASK == NEW_TASK_CLEAR_TASK
-            || start_flags & crate::ams::START_FLAG_ONLY_IF_NEEDED != 0
-        {
-            self.adopt_activity(binder_u64(args.get(positions.result_to)));
+        let caller = binder_u64(args.get(positions.result_to));
+        if caller != 0 {
+            self.adopt_activity(caller);
         }
         Ok(())
     }
@@ -2640,6 +2644,9 @@ impl AtmsState {
                     self.top_of_task(token);
                 }
                 self.enqueue_pending_finishes();
+                if !self.activities[index].finished {
+                    self.after_activity_resumed(token);
+                }
                 self.recompute_orientation_for_top();
                 return Ok(());
             }
@@ -2654,6 +2661,9 @@ impl AtmsState {
         // A launch that a task clear overtook is only destroyable now that its
         // real token is known.
         self.enqueue_pending_finishes();
+        if !self.activities[index].finished {
+            self.after_activity_resumed(token);
+        }
         self.recompute_orientation_for_top();
         Ok(())
     }
@@ -2955,6 +2965,7 @@ impl AtmsState {
             };
             let destroyed = record.lifecycle == ActivityLifecycle::Destroyed;
             let resumed = record.resumed || record.lifecycle == ActivityLifecycle::Resumed;
+            let after_resume = self.ams.cleared_by_top.remove(&token) && resumed;
             record.finished = true;
             record.result_to = 0;
             for other in &mut self.activities {
@@ -2980,13 +2991,78 @@ impl AtmsState {
                     },
                 );
             }
-            self.queue_lifecycle(
-                tag,
-                token,
-                ClientTransactionItem::DestroyActivity { finished: true },
-            );
+            if after_resume {
+                self.destroy_after_resume.push(token);
+            } else {
+                self.queue_lifecycle(
+                    tag,
+                    token,
+                    ClientTransactionItem::DestroyActivity { finished: true },
+                );
+            }
             self.mark_process_active(tag);
         }
+        for route in std::mem::take(&mut self.ams.cancelled_results) {
+            let caller = route.result_to;
+            self.pending_results.push(route);
+            if self.activities.iter().any(|a| a.token == caller && a.resumed) {
+                self.send_pending_results(caller);
+            }
+        }
+    }
+
+    /// The successor of a cleared activity resumed: destroy the activity
+    /// (`ActivityTaskSupervisor.processStoppingAndFinishingActivities`) and hand
+    /// `token` the cancelled results it still waits for.
+    fn after_activity_resumed(&mut self, token: u64) {
+        for cleared in std::mem::take(&mut self.destroy_after_resume) {
+            self.queue_lifecycle(
+                self.activity_tag(cleared),
+                cleared,
+                ClientTransactionItem::DestroyActivity { finished: true },
+            );
+        }
+        self.send_pending_results(token);
+    }
+
+    fn send_pending_results(&mut self, token: u64) {
+        if let Some(item) = self.take_pending_results(token) {
+            self.pending_lifecycle_calls.push(PendingLifecycleCall {
+                tag: self.activity_tag(token),
+                token,
+                item: ClientTransactionItem::ResumeActivity,
+                method: "scheduleTransaction".into(),
+                args: vec![Value::TypedObject(crate::client_transaction::client_transaction(
+                    Some(acos_parcel::BinderId(token)),
+                    None,
+                    vec![item],
+                ))],
+            });
+        }
+    }
+
+    /// The `ActivityResultItem` of the cancelled requests of `token`, if any.
+    pub(crate) fn take_pending_results(&mut self, token: u64) -> Option<Parcelable> {
+        let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_results)
+            .into_iter()
+            .partition(|route| route.result_to == token);
+        self.pending_results = waiting;
+        if ready.is_empty() {
+            return None;
+        }
+        Some(crate::client_transaction::activity_result_item(
+            ready
+                .iter()
+                .map(|route| {
+                    crate::client_transaction::result_info(
+                        route.result_who.as_deref(),
+                        route.request_code,
+                        0,
+                        None,
+                    )
+                })
+                .collect(),
+        ))
     }
 
     /// Queue one lifecycle item for process `tag`'s `IApplicationThread`.

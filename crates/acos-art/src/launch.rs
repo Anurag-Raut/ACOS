@@ -2796,6 +2796,17 @@ pub(crate) fn launch_session(
             if let Ok(l) = acos_services::manifest_resolve::launch_activity(&opts.apk, &opts.intent) {
                 let cls = l.target.unwrap_or(l.component);
                 let _ = host.seed_primary_activity(&package, &cls);
+                if let (Some(state), Ok(intent)) = (
+                    host.atms(),
+                    acos_services::client_transaction::launch_intent(&package, &cls, &opts.intent),
+                ) {
+                    state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .ams
+                        .primary_launch_intent =
+                        Some(acos_services::ams::IntentFacts::from_parcelable(&intent));
+                }
             }
         }
         // K3d: the PMS publishes the APK path the **guest** can open

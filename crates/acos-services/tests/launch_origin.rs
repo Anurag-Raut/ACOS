@@ -155,7 +155,7 @@ fn the_primary_seed_does_not_make_the_host_deliver_the_guests_launch() {
     );
     // The host's own start (the shade) is still deliverable for the same tag.
     atms.ams
-        .start_activity_from_host(&intent(PACKAGE, ACTIVITY), 0, 0, -1)
+        .start_activity_from_host(&intent(PACKAGE, ACTIVITY), 0x0800_0000, 0, -1)
         .expect("accepted");
     assert!(
         atms.ams

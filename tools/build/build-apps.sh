@@ -341,6 +341,10 @@ build_apk intent-probe
 # component and starts a second activity with the four URI grant flags.
 build_apk start-flags-probe
 
+# task-start-probe logs the lifecycle order of the starts that choose a task or
+# an instance (CLEAR_TOP, NEW_TASK, launch modes) and of PendingIntent.send.
+build_apk task-start-probe
+
 # pms-parcel is the REL3P fixture: it calls
 # getPackageInfo(own package, GET_SIGNATURES|GET_META_DATA|GET_PERMISSIONS =
 # 0x100024c0) and shows the signature / requested-permission counts the

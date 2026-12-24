@@ -9460,7 +9460,8 @@ public final class LaunchMain {
     /**
      * Mirror `ActivityRecord` and `ActivityStarter.adjustLaunchFlagsToDocumentMode`
      * for a locally launched Activity: add the manifest `excludeFromRecents`
-     * flag and the manifest `documentLaunchMode` flags the app's Intent exposes.
+     * flag, the manifest `documentLaunchMode` flags, and the `NEW_TASK` flag of a
+     * `singleTask` or `singleInstance` start.
      */
     static void applyManifestLaunchFlags(android.content.Intent intent,
             android.content.ComponentName target, boolean hasResultTo) {
@@ -9482,7 +9483,8 @@ public final class LaunchMain {
             } else if (documentMode == 3) {
                 flags &= ~(0x0008_0000 | 0x0800_0000);
             }
-            if ((flags & 0x0008_0000) != 0 && !hasResultTo) {
+            if (((flags & 0x0008_0000) != 0 && !hasResultTo)
+                    || ai.launchMode == 2 || ai.launchMode == 3) {
                 flags |= 0x1000_0000;
             }
             intent.setFlags(flags);

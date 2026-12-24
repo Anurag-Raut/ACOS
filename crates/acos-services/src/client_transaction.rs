@@ -933,13 +933,14 @@ impl AtmsState {
                 return None;
             }
         };
-        let item = new_intent_item(vec![referrer_intent(intent, None)], true);
+        let mut items: Vec<Parcelable> = self.take_pending_results(token).into_iter().collect();
+        items.push(new_intent_item(vec![referrer_intent(intent, None)], true));
         self.log_event(
             "ActivityManagerNewIntent",
             acos_protocol::LogLevel::Debug,
             format!("tag={tag} token={token:#x} NewIntentItem(resume=true)"),
         );
-        Some(client_transaction(Some(BinderId(token)), None, vec![item]))
+        Some(client_transaction(Some(BinderId(token)), None, items))
     }
 
     /// MPROC7: record that the activity `token` waits for the result of the

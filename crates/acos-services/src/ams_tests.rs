@@ -255,7 +255,7 @@
     }
 
     #[test]
-    fn single_task_reuse_queues_a_resume_for_a_background_task_only() {
+    fn single_task_reuse_brings_its_task_to_front_and_delivers_on_new_intent() {
         let mut state = AmsState::new();
         let mut db = db_with_fixture();
         db.packages[0].activities.push(DeclaredComponent {
@@ -281,14 +281,15 @@
             "dev.acos.fixtures.svcprovider",
             "dev.acos.fixtures.svcprovider.MainActivity",
         );
-        main.flags = 0x1000_0000;
+        main.flags = NEW_TASK | MULTIPLE_TASK;
         state.start_activity(&main, 0, 0, 0).unwrap();
         assert_eq!(state.tasks.len(), 2);
         let detail_task = state.tasks[0].id;
         assert_eq!(state.start_activity(&detail, 0, 0, 0).unwrap(), START_TASK_TO_FRONT);
-        assert_eq!(state.take_pending_resumes(), vec![detail_token]);
+        assert!(state.take_pending_resumes().is_empty(), "the NewIntentItem resumes it");
         assert_eq!(state.tasks.last().map(|t| t.id), Some(detail_task));
         assert_eq!(state.new_intents.len(), 1);
+        assert_eq!(state.new_intents[0].0, detail_token);
     }
 
     #[test]
@@ -4269,7 +4270,7 @@
         let first = shell_start(&mut state, "MainActivity", None).expect("start");
         assert_eq!(first.start_result, START_SUCCESS);
         let again = shell_start(&mut state, "MainActivity", None).expect("again");
-        assert_eq!(again.start_result, START_TASK_TO_FRONT);
+        assert_eq!(again.start_result, START_DELIVERED_TO_TOP);
         assert!(state.pending_resumes.is_empty(), "the front task is already resumed");
         let detail = shell_start(&mut state, "Detail", None).expect("detail");
         assert_eq!(detail.start_result, START_SUCCESS);

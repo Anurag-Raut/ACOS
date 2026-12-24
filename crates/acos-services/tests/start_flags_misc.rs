@@ -13,6 +13,7 @@ use acos_services::intents::IntentState;
 
 const NEW_TASK: i32 = 0x1000_0000;
 const CLEAR_TOP: i32 = 0x0400_0000;
+const SINGLE_TOP: i32 = 0x2000_0000;
 const MULTIPLE_TASK: i32 = 0x0800_0000;
 const NEW_DOCUMENT: i32 = 0x0008_0000;
 const RETAIN_IN_RECENTS: i32 = 0x0000_2000;
@@ -108,16 +109,28 @@ fn component_intent(class: &str, flags: i32) -> IntentFacts {
     }
 }
 
+/// The front activity, which is the source of an app's own start (`0`: none).
+fn front_activity(ams: &AmsState) -> u64 {
+    ams.tasks
+        .iter()
+        .rev()
+        .flat_map(|task| task.activities.iter().rev())
+        .copied()
+        .find(|token| ams.activities.iter().any(|a| a.token == *token && !a.finished))
+        .unwrap_or(0)
+}
+
 fn start_on(
     ams: &mut AmsState,
     intent: &IntentFacts,
     result_to: u64,
     request_code: i32,
 ) -> i32 {
+    let source = if result_to == 0 { front_activity(ams) } else { result_to };
     ams.start_activity_origin_tagged(
         intent,
         0,
-        result_to,
+        source,
         request_code,
         None,
         LaunchOrigin::Guest,
@@ -136,16 +149,16 @@ fn brought_to_front_is_set_only_when_another_task_comes_front() {
     assert_eq!(start(&mut ams, MAIN, NEW_TASK), START_SUCCESS);
     let main_task = ams.tasks[0].id;
     let main_token = ams.activities[0].token;
-    assert_eq!(start(&mut ams, OTHER, NEW_TASK), START_SUCCESS);
+    assert_eq!(start(&mut ams, OTHER, NEW_TASK | MULTIPLE_TASK), START_SUCCESS);
     let other_task = ams.tasks[1].id;
     let _ = ams.take_pending_launches();
     ams.new_intents.clear();
     ams.pending_new_intents.clear();
 
-    // MAIN's task is not front: NEW_TASK|CLEAR_TOP reuses its root and marks
+    // MAIN's task is not front: NEW_TASK|CLEAR_TOP|SINGLE_TOP reuses its root and marks
     // the intent delivered to it with BROUGHT_TO_FRONT.
     assert_eq!(
-        start(&mut ams, MAIN, NEW_TASK | CLEAR_TOP),
+        start(&mut ams, MAIN, NEW_TASK | CLEAR_TOP | SINGLE_TOP),
         START_TASK_TO_FRONT
     );
     assert_eq!(ams.tasks.last().unwrap().id, main_task);
@@ -166,7 +179,7 @@ fn brought_to_front_is_set_only_when_another_task_comes_front() {
     ams.new_intents.clear();
     ams.pending_new_intents.clear();
     assert_eq!(
-        start(&mut ams, MAIN, NEW_TASK | CLEAR_TOP),
+        start(&mut ams, MAIN, NEW_TASK | CLEAR_TOP | SINGLE_TOP),
         START_DELIVERED_TO_TOP
     );
     assert_eq!(ams.new_intents[0].0, main_token);
@@ -301,12 +314,8 @@ fn launch_adjacent_is_cleared_without_new_task_or_source_activity() {
     // No source activity (host / non-activity context): ignored even with
     // NEW_TASK.
     assert_eq!(
-        start_on(
-            &mut ams,
-            &component_intent(OTHER, NEW_TASK | LAUNCH_ADJACENT),
-            0,
-            -1
-        ),
+        ams.start_activity(&component_intent(OTHER, NEW_TASK | LAUNCH_ADJACENT), 0, 0, -1)
+            .expect("start"),
         START_SUCCESS
     );
     assert_eq!(
