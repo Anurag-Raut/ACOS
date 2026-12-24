@@ -94,7 +94,7 @@ automatically and report `stop_reason`, with hard caps of 120000 ms, 3600
 frames and 256 MiB (larger values are `INVALID_ARGUMENT`). APNG requires one
 frame size; a size change (for example a `FLAG_SECURE` placeholder or rotation)
 is an honest structured error while the PNG frames and manifest are kept (use
-`frames` or `mp4` for such recordings). `dropped` counts observed C1 `frame_seq`
+`frames` or `mp4` for such recordings). `dropped` counts observed C1 buffer
 gaps between recorded frames; drops after the last received frame are not
 observable from the stream. A scenario `record: stop` reports its `frames` and
 `duration_ms` in the step evidence, fails on zero frames, and supports
@@ -635,7 +635,7 @@ Notes that save a run:
   default route is the frozen Rust VM, which verifies far less. The **MCP**
   session tools are not like that: they run real ART by default (see Limits).
   Use `--engine art` on the CLI for anything you intend to trust.
-* `--stable-for <seconds>` / `acos_launch {stable_for_ms}` waits after the first frame and fails `APP_CRASHED` if the app dies in that window (off by default); check `acos session status` again before you report a pass.
+* `--stable-for <seconds>` / `acos_launch {stable_for_ms}` waits after the first frame and fails `APP_CRASHED` if the app dies in that window (off by default). After the wait it reads the screen again, so `tree`, `frame` and `settle` describe the end of the wait; check `acos session status` again before you report a pass.
 * `--service id[:profile][,config]` attaches a service module to the session
   (repeatable; `core` is always attached first at `real`). It needs a session
   host, so use `--engine art` (or `--keep`); the bare in-process Rust VM has no
@@ -1705,7 +1705,12 @@ starts on the pinned window or its menu drags the window within the display
 insets and snaps it to the closest horizontal edge; a swipe outside an open
 menu dismisses it. The launcher consumes these gestures before guest input and
 reports `gesture.handled_by: "pip"` with `settle.bound: "host-pip"`; a disabled
-action is consumed and leaves the menu open. `close_pip` and the close menu
+action is consumed and leaves the menu open. The reply waits for the screen that
+shows the result. An action and expand wait for a draw of the app after the
+gesture, close waits until the window is gone, and a menu or move gesture binds
+a tree and a picture taken after it. If that does not happen in time, the reply
+says `settled: false`, `settle.bound: "timeout"` and the `settle.reason` (for
+example `no-draw-after-action` when the app does not react to the action). `close_pip` and the close menu
 item fire the enabled custom close action (`setCloseAction`) before finishing.
 
 On the Home key, a resumed fullscreen activity with
@@ -2045,7 +2050,7 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   fails on 0 frames and asserts `expect.min_frames` / `expect.min_duration_ms`
   when supplied. APNG refuses mixed frame sizes with an honest structured error
   and keeps the PNG frames and manifest. `dropped` counts observed C1
-  `frame_seq` gaps between recorded frames; drops after the last received frame
+  buffer gaps between recorded frames; drops after the last received frame
   are not observable from the stream. No recording attached means no live-view
   subscriber and zero added work on the frame path.
 * **Live view (`acos view`) is interactive for normal sessions, watch-only for verify runs, and zero-cost when unused (ADR-0027 + ADR-0033).** A live

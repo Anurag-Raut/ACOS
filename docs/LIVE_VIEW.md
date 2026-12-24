@@ -100,8 +100,8 @@ encoded image bytes (no length prefix of their own: the rest of the payload).
 
 | field | meaning |
 |---|---|
-| `seq` | the C1 store counter (monotonic; advances for **every** buffer the guest posts) |
-| `generation` | the C1 layer generation of the captured buffer |
+| `seq` | the C1 composite revision (monotonic; advances for every buffer the guest posts, and for every layer that goes away, hides, moves or gets another alpha, crop or z) |
+| `generation` | the C1 store counter at the capture (advances only when a buffer is posted) |
 | `w`,`h` | the encoded image size (`display * scale`, rounded) |
 | `format` | `"jpeg"` or `"png"` |
 | `ts_ms` | host wall clock at capture (ms since the Unix epoch) |
@@ -410,7 +410,7 @@ acos view: http://127.0.0.1:54321/?t=<token>
   opens no stream. The hub keeps at most one encoded frame per live session.
 * **Watching one session.** The page opens two streams for the clicked session:
   `/api/frames/<session_id>` (one `multipart/x-mixed-replace` MJPEG response of
-  the producer's PNG/JPEG frames, with `X-Frame-Seq`/`X-Frame-Size` and only the
+  the producer's PNG/JPEG frames, with `X-Frame-Seq`/`X-Frame-Generation`/`X-Frame-Size` and only the
   newest frame, so a slow browser skips frames) and `/api/events/<session_id>`
   (SSE: one `state` event — registry entry + `hello` (both carrying optional `has_home`) + `connected` — then one `ev` per `E`
   message, a `lag` event when the bounded ring dropped history, and a

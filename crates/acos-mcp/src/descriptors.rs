@@ -597,7 +597,7 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                 "timeout_ms": {"type": "integer", "minimum": 1, "description": "Wall-clock ceiling for the launch (defaults to the server call budget)."},
                 "stable_for_ms": {
                     "type": "integer", "minimum": 0, "maximum": 600000,
-                    "description": "Wait this many milliseconds after the first frame before returning the launch pass; if the app process dies in the window the reply is the normal APP_CRASHED failure. 0 or omitted adds no wait. ART engine only."
+                    "description": "Wait this many milliseconds after the first frame, then read the screen again: the tree, frame and settle of the reply describe the end of the wait. If the app process dies in the window the reply is the normal APP_CRASHED failure. 0 or omitted adds no wait. ART engine only."
                 },
                 "replace": {
                     "type": "boolean",

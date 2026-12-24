@@ -244,6 +244,9 @@ versionName `1.0`, minSdk `26`, targetSdk `34`, one launcher activity
 | `btn_enter` | call `enterPictureInPictureMode` with 16:9 params |
 | `btn_plain` | start `PlainActivity` |
 
+The long launch extra `reaction_delay_ms` delays the reaction of `PipActivity` to
+a remote action. A negative value means that it never reacts.
+
 `PlainActivity` has `plain_state` and `plain_enter`; its `enterPictureInPictureMode`
 call throws the stock `IllegalStateException`.
 
@@ -255,9 +258,11 @@ Log tag **`AcosPip`** records `enter result=…`, `leaveEnter result=…`,
 
 Scenarios: `scenarios/pip-lifecycle.yaml` (params, app enter, callbacks,
 bounds, menu tap/actions, drag/snap, expand, close), `scenarios/pip-home-auto.yaml`
-(Home auto-enter, legacy `onUserLeaveHint`, expand, `close_pip`), and negative
-twins `scenarios/negative/negative-pip-non-pip-wrong.yaml` and
-`scenarios/negative/negative-pip-bad-ratio-wrong.yaml`.
+(Home auto-enter, legacy `onUserLeaveHint`, expand, `close_pip`),
+`scenarios/pip-late-action.yaml` (an action with an 800 ms late reaction), and
+negative twins `scenarios/negative/negative-pip-non-pip-wrong.yaml`,
+`scenarios/negative/negative-pip-bad-ratio-wrong.yaml` and
+`scenarios/negative/negative-pip-action-no-reaction.yaml`.
 
 Manifest facts: package `dev.acos.fixtures.pip`, versionCode `1`,
 versionName `1.0`, minSdk `26`, targetSdk `34`, launcher activity `.PipActivity`,

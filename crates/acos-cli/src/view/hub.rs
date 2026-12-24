@@ -222,8 +222,10 @@ impl Entry {
 pub struct Frame {
     /// Hub-local monotonic index (survives a producer counter reset).
     pub index: u64,
-    /// The producer's C1 store counter.
+    /// The producer's composite revision.
     pub seq: u64,
+    /// The producer's C1 store counter.
+    pub generation: u64,
     pub w: u32,
     pub h: u32,
     pub format: String,
@@ -1559,6 +1561,10 @@ impl Slot {
         state.frame = Some(Arc::new(Frame {
             index: state.frame_index,
             seq: header.get("seq").and_then(Value::as_u64).unwrap_or(0),
+            generation: header
+                .get("generation")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
             w: header.get("w").and_then(Value::as_u64).unwrap_or(0) as u32,
             h: header.get("h").and_then(Value::as_u64).unwrap_or(0) as u32,
             format,

@@ -704,7 +704,7 @@ variable-frame-rate H.264 MP4 through `ffmpeg` on `PATH` (absent ffmpeg is
 recording may run per session; a second `start` is `INVALID_ARGUMENT`.
 `start` waits for the initial captured frame (bounded 5 s; failure is an honest
 timeout) and `stop` drains pending frames before finalising. `dropped` counts
-observed C1 `frame_seq` gaps between recorded frames; drops after the last
+observed C1 buffer gaps between recorded frames; drops after the last
 received frame are not observable from the stream. In a scenario, a
 `record: stop` fails on zero frames and supports `expect: {min_frames: N,
 min_duration_ms: M}` alongside the JSON subset. The optional

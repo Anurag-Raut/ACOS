@@ -459,7 +459,7 @@
         let identity = |seq: u64, md5: &str| FrameIdentity {
             seq: Some(seq),
             frame_number: Some(seq),
-            md5: Some(md5.to_string()),
+            app_pixels: Some(md5.to_string()),
         };
         // GATEFIX (F1): a placeholder verdict also needs the wait to have
         // observed the skeleton for the whole content window, so the evidence of
@@ -494,12 +494,12 @@
             &FrameIdentity {
                 seq: Some(1),
                 frame_number: Some(1),
-                md5: None,
+                app_pixels: None,
             },
             &FrameIdentity {
                 seq: Some(2),
                 frame_number: Some(2),
-                md5: None,
+                app_pixels: None,
             },
         );
         assert_eq!(
@@ -510,12 +510,12 @@
             &FrameIdentity {
                 seq: Some(1),
                 frame_number: Some(1),
-                md5: None,
+                app_pixels: None,
             },
             &FrameIdentity {
                 seq: Some(1),
                 frame_number: Some(1),
-                md5: None,
+                app_pixels: None,
             },
         );
         assert_eq!(
@@ -1613,6 +1613,7 @@ done
                 buffer_generation: None,
                 frame_number: None,
                 md5: md5.to_string(),
+                app_pixels: md5.to_string(),
                 png: None,
                 tree,
                 signature,
@@ -1624,7 +1625,7 @@ done
         };
         let before_tree = tree(Bounds::new(0, 0, 100, 100), "Counter");
         let baseline = InputBaseline {
-            md5: "m1".to_string(),
+            app_pixels: "m1".to_string(),
             tree_signature: tree_signature(&before_tree),
             content_signature: acos_verify::settle::content_signature(&before_tree),
         };

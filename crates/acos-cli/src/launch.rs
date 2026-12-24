@@ -168,8 +168,9 @@ pub struct LaunchArgs {
     #[arg(long, value_name = "light|dark")]
     pub theme: Option<String>,
 
-    /// After the first frame, wait this many seconds and fail with APP_CRASHED
-    /// if the app process dies in the window. Off by default (no added time).
+    /// After the first frame, wait this many seconds, then answer with the
+    /// screen as it is at the end. Fail with APP_CRASHED if the app process dies
+    /// in the window. Off by default (no added time).
     #[arg(long, value_name = "SECONDS")]
     pub stable_for: Option<u64>,
 }
