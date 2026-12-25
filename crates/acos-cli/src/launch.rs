@@ -72,6 +72,12 @@ pub struct LaunchArgs {
     #[arg(long)]
     pub keep: bool,
 
+    /// Session id to launch into, so several apps stay live at the same time.
+    /// Give the same id to `acos observe`, `acos tap` and the other session
+    /// commands. Needs a daemon session (`--engine art` or `--keep`).
+    #[arg(long, value_name = "ID", default_value = "s_cli")]
+    pub session: String,
+
     #[arg(long, help = "Restart the task of a live session with this id and APK (app data preserved).")]
     pub replace: bool,
 
@@ -405,6 +411,21 @@ pub fn run(args: LaunchArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
+    if args.session != "s_cli" && !(args.keep || flutter || rn || art) {
+        let envelope = Envelope::failure(
+            request_id,
+            ProtocolBackend::AcosNative,
+            Fidelity::NativeRuntime,
+            ProtocolError::new(
+                ErrorCode::InvalidArgument,
+                "--session names a live daemon session",
+            )
+            .with_hint("Add `--engine art` or `--keep` so the launch goes through the session daemon.")
+            .with_details(json!({"field": "session", "value": args.session})),
+            Metrics::wall_ms(0),
+        );
+        return finish_daemon(&envelope, args.json);
+    }
     if args.replace && !(args.keep || flutter || rn || art) {
         let envelope = Envelope::failure(
             request_id,
@@ -523,7 +544,7 @@ fn run_keep(
     // The daemon's path check rejects `..`, so send a canonical absolute path.
     let apk = std::fs::canonicalize(&args.apk).unwrap_or_else(|_| args.apk.clone());
     let mut daemon_args = json!({
-        "base": {"request_id": request_id, "session_id": "s_cli"},
+        "base": {"request_id": request_id, "session_id": args.session},
         "apk": apk.display().to_string(),
         "native": native,
         "flutter": flutter,

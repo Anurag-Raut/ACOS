@@ -791,6 +791,15 @@ pub fn classify_session_exit(artifacts: &Path) -> Option<(ErrorCode, Value)> {
     Some((code, facts))
 }
 
+/// The error `acos-art` printed before it stopped, when it names a known code
+/// (`acos-art: MEMORY_CGROUP_UNAVAILABLE: ...`): the code, its art name and the text.
+pub fn launcher_refusal(stderr: &str) -> Option<(ErrorCode, &str, &str)> {
+    stderr.lines().rev().find_map(|line| {
+        let (code, message) = line.strip_prefix("acos-art: ")?.split_once(": ")?;
+        is_known_art_code(code).then(|| (map_art_code(code), code, message))
+    })
+}
+
 /// Classify a lost session from the harness child's own exit status, for the
 /// case where the launcher was killed before it could write
 /// `session-exit.json` (W53, applied in W55).
@@ -1367,6 +1376,21 @@ mod tests {
                 .is_some_and(|details| details.get(acos_protocol::TASK_FINISHED_DETAIL).is_none()));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_launcher_that_refuses_to_start_names_its_own_reason() {
+        let stderr = "acos-art: guards rss_max=2048MiB\n\
+                      acos-art: MEMORY_CGROUP_UNAVAILABLE: systemd-run cannot create a scope: bus\n";
+        assert_eq!(
+            launcher_refusal(stderr),
+            Some((
+                ErrorCode::ConfinementUnavailable,
+                "MEMORY_CGROUP_UNAVAILABLE",
+                "systemd-run cannot create a scope: bus"
+            ))
+        );
+        assert_eq!(launcher_refusal("acos-art: tool failed: aapt2\n"), None);
     }
 
     /// ABIGATE: an ABI refusal before the guest keeps its inventory where the

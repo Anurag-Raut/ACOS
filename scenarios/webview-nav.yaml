@@ -50,7 +50,7 @@ steps:
       timeout_ms: 20000
   - assert_text:
       selector: {id: status}
-      text: {contains: "nav error#1 url=file:///android_asset/nav-missing.html code=-2"}
+      text: {contains: "nav error#1 url=file:///android_asset/nav-missing.html code=-1 message=net::ERR_FILE_NOT_FOUND"}
       timeout_ms: 20000
   - assert_text:
       selector: {id: status}
@@ -58,7 +58,7 @@ steps:
       timeout_ms: 20000
   - assert_text:
       selector: {id: status}
-      text: {contains: "nav summary finishes=4 errors=1"}
+      text: {contains: "nav summary finishes=4 errors=1 started=3"}
       timeout_ms: 20000
   - assert_text:
       selector: {id: status}

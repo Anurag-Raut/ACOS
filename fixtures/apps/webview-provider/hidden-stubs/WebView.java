@@ -31,10 +31,28 @@ public class WebView extends android.view.View {
         public void super_setLayoutParams(android.view.ViewGroup.LayoutParams p0) {  }
         public void super_startActivityForResult(android.content.Intent p0, int p1) {  }
     }
-    public interface VisualStateCallback {}
-    public interface FindListener {}
-    public interface PictureListener {}
-    public class HitTestResult {}
+    public static final int RENDERER_PRIORITY_IMPORTANT = 2;
+    public abstract static class VisualStateCallback {
+        public abstract void onComplete(long requestId);
+    }
+    public interface FindListener {
+        void onFindResultReceived(int active, int count, boolean done);
+    }
+    public interface PictureListener {
+        void onNewPicture(WebView view, android.graphics.Picture picture);
+    }
+    public static class HitTestResult {
+        public static final int PHONE_TYPE = 2;
+        public static final int GEO_TYPE = 3;
+        public static final int EMAIL_TYPE = 4;
+        public static final int IMAGE_TYPE = 5;
+        public static final int SRC_ANCHOR_TYPE = 7;
+        public static final int SRC_IMAGE_ANCHOR_TYPE = 8;
+        public static final int EDIT_TEXT_TYPE = 9;
+        public HitTestResult() {}
+        public void setType(int type) {}
+        public void setExtra(String extra) {}
+    }
     public class WebViewTransport {
         private WebView mWebview;
         public WebViewTransport() {}

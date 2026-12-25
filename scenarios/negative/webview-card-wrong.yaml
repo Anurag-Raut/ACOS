@@ -1,0 +1,35 @@
+version: 1
+name: webview-card-wrong
+description: >-
+  Wrong twin of webview-card: the card must not get a height that its page does not have.
+app: fixtures/build/apps/webview-api-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 768
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webviewapi/.MainActivity
+      extras: {arm: card}
+      clear_state: true
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "card 1 height 640 fits"}
+      timeout_ms: 12000

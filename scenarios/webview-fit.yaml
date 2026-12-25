@@ -1,0 +1,38 @@
+version: 1
+name: webview-fit
+description: >-
+  A wrap_content WebView in a ScrollView takes the height of its page, and a WebView that is never in a window still loads and runs its page.
+app: fixtures/build/apps/webview-api-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 768
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webviewapi/.MainActivity
+      extras: {arm: fit}
+      clear_state: true
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "fit height 500"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "detached title \"off screen\""}
+      timeout_ms: 20000

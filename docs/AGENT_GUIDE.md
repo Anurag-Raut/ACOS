@@ -154,9 +154,9 @@ shell's, and a relative path is `INVALID_ARGUMENT` with
 every fresh launch its own unique `artifacts_dir` plus attached `modules`
 list (step replies carry compact `modules_summary: {attached, total}`; call
 `acos_services` when you need the full catalog). Plain
-`acos_launch {"apk": "..."}` boots React Native APKs natively on ART (`"rn": true`
-is legacy-only and emits a non-fatal `RN_FLAG_UNNECESSARY_ON_ART` warning on
-ART). Pass `"label": "..."` and, if you will park the session, `"idle_ttl_s": N`:
+`acos_launch {"apk": "..."}` boots React Native APKs natively on ART (`"rn"`,
+`"native"` and `"flutter"` are legacy-only; ART ignores them and adds a
+`…_FLAG_UNNECESSARY_ON_ART` warning). Pass `"label": "..."` and, if you will park the session, `"idle_ttl_s": N`:
 the server destroys its own sessions after the idle TTL (default 600 s,
 `ACOS_SESSION_IDLE_TTL_S`) and the next call on an expired one returns
 `SESSION_NOT_FOUND` with `details.reason=idle_ttl_expired` and the TTL.
@@ -2419,7 +2419,7 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   | `setJavaScriptEnabled`, `setUserAgentString` | any | `view.create` / `Emulation.setScriptExecutionDisabled`, `view.setUserAgent` |
   | `setCacheMode` | integer `LOAD_DEFAULT` (-1), `LOAD_NO_CACHE` (2) | `Network.setCacheDisabled` (false / true); non-integer/null is `BAD_REQUEST` |
   | `setLoadsImagesAutomatically`, `setBlockNetworkImage` | any | `Network.setBlockedURLs` image patterns |
-  | `setBlockNetworkLoads` | any | `Network.setBlockedURLs` `http(s)://*` + `Fetch` fail `BlockedByClient` for main-frame `http(s)` |
+  | `setBlockNetworkLoads` | any | `Fetch` pauses each `http(s)` request: the app's `shouldInterceptRequest` answers first, everything else fails with `BlockedByClient` |
   | `setUseWideViewPort`, `setLoadWithOverviewMode` | any | `Emulation.setDeviceMetricsOverride` (`mobile`) / `Emulation.setPageScaleFactor` |
   | `setTextZoom` | positive percent | `text-size-adjust` style injected per document + `Emulation.setDeviceMetricsOverride` `textLayoutMode: mobile` |
   | `setStandardFontFamily`, `setFixedFontFamily`, `setSansSerifFontFamily`, `setSerifFontFamily`, `setCursiveFontFamily`, `setFantasyFontFamily` | any string, once per WebView | `Page.setFontFamilies` (CDP permits one call per target; a later different value is rejected, the same value is accepted) |
@@ -2433,9 +2433,25 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   | `setDownloadListener` | any listener | provider stores the `DownloadListener`; CDP `Browser.setDownloadBehavior` (`deny`) + `downloadWillBegin` send the broker's download event to the provider, which calls `onDownloadStart(url, userAgent, contentDisposition, mimeType, contentLength)` |
   | `CookieManager` (singleton) | `setAcceptCookie(bool)`, `setAcceptThirdPartyCookies(view, bool)`, `setCookie`, `getCookie`, `removeAllCookies`, `removeAllCookie`, `removeSessionCookies`, `removeSessionCookie`, `removeExpiredCookie`, `hasCookies`, `flush` | mapped to the session's Chromium `BrowserContext` through `Storage.*Cookies` with the context id. `setAcceptThirdPartyCookies` defaults to `false` and is applied per view/target (measured isolated across two Sessions on one shared engine with `Network.setCookieControls`; `Network.enable` is called once per view only when a network/cookie setting needs it). `setCookie` parses RFC 1123/850/asctime HTTP-date `Expires=` with `Max-Age` taking precedence; `hasCookies` ignores expired cookies; `parse_cookie_url` strips ports from bracketed IPv6 hosts; cookie ops on a stale engine generation return `NO_VIEW`. `setAcceptCookie(false)` applies to every page, popup and later WebView of the Session, and never to another Session: requests carry no cookie (the engine writes an empty `Cookie:` header), `Set-Cookie` is discarded, `document.cookie` and `cookieStore` read empty and `navigator.cookieEnabled` is `false`. The app's own `setCookie`/`getCookie`/remove calls keep working on the stored cookies, as on Android, and `setAcceptCookie(true)` gives them back to open pages without a reload. While cookies are off, the features whose requests the engine cannot strip are refused: WebSocket (the page gets an `error` event), and service worker, shared worker, nested worker and speculation rules (`NotSupportedError` with `ACOS UNSUPPORTED: …`, or no request). `setAcceptCookie(false)` itself throws with `UNSUPPORTED` when a service or shared worker already started in the Session. The context is ephemeral, so `flush()` is a no-op that reports `persisted: false, ephemeral: true` |
   | `canGoBack`, `canGoForward`, `goBack`, `goForward`, `copyBackForwardList` | — | `view.history` wire op over CDP `Page.getNavigationHistory` / `navigateToHistoryEntry`; the initial `about:blank` entry is hidden when real history exists. `copyBackForwardList()` returns a read-only `WebBackForwardList` of the engine entries (URL, title, current index and item; out-of-range `getItemAtIndex` returns `null`; `getOriginalUrl` returns the entry URL and `getFavicon` returns `null`) |
-  | `getProgress` | — | progress is `0` while loading and `100` after the engine reports `navigation.finished`; `loadUrl`/`loadData` before layout are queued until `view.create` (never `NO_VIEW`); navigation tickets order only the `Page.navigate` command dispatch, not the load-completion wait, so a later explicit load starts promptly behind a stalled initial popup or `view.create` URL and wins, while two app `loadUrl`/`loadData` calls stay serialised as in stock WebView |
-  | `WebViewDatabase` (singleton) | — | the provider saves no form data, passwords or HTTP-auth credentials: `hasFormData`, `hasUsernamePassword` and `hasHttpAuthUsernamePassword` answer `false`, `getHttpAuthUsernamePassword` answers `null`, and the `clear*` methods have nothing to remove. `setHttpAuthUsernamePassword` throws `UnsupportedOperationException` |
+  | `getProgress` | — | progress is `10` when the new page starts and `100` when it is finished, and `onProgressChanged` gets both; `loadUrl`/`loadData` before layout are queued until `view.create` (never `NO_VIEW`); navigation tickets order only the `Page.navigate` command dispatch, not the load-completion wait, so a later explicit load starts promptly behind a stalled initial popup or `view.create` URL and wins, while two app `loadUrl`/`loadData` calls stay serialised as in stock WebView |
+  | `WebViewDatabase` (singleton) | — | the provider saves no form data or passwords: `hasFormData` and `hasUsernamePassword` answer `false`. HTTP-auth credentials that the app sets are kept for the life of the process and given back; the engine does not use them |
   | `WebViewFactoryProvider.Statics` | — | `getDefaultUserAgent` returns the shared engine UA; `findAddress` returns `null`; `setWebContentsDebuggingEnabled` accepted; `clearClientCertPreferences` runs its callback; `parseFileChooserResult` uses stock intent parsing; safe-browsing `initSafeBrowsing`/`setSafeBrowsingWhitelist` answer `false`; `getSafeBrowsingPrivacyPolicyUrl` returns a non-null policy URL. `getWebViewClassLoader` returns the provider class loader, so `WebViewFeature.isFeatureSupported` answers `false` honestly |
+
+  The rest of the `WebView` API works as on Android, with these limits:
+
+  | area | works | limit |
+  |---|---|---|
+  | Size | `getContentHeight`, `getContentWidth`, `getScale`, `wrap_content`, a WebView that is not attached yet | — |
+  | Drawing | `postVisualStateCallback`, `onPageCommitVisible`, `capturePicture` | the picture is the last frame |
+  | Loading | extra headers, `postUrl`, `loadDataWithBaseURL` with the base URL as the origin and the history URL in `getUrl()`, `javascript:` URLs, `saveWebArchive` | — |
+  | Callbacks | page start, progress, title, console, resources, HTTP errors, `onReceivedError`, visited history, scale, close window, alert / confirm / prompt / before-unload dialogs | no SSL error, HTTP-auth or client-certificate callbacks, no favicon |
+  | History | `saveState`, `restoreState`, `clearHistory`, `goBackOrForward` | restored entries load again from the network |
+  | JavaScript | interface results keep their type; `evaluateJavascript` | — |
+  | Input | hardware keys, mouse wheel, long press, the View's own focus | — |
+  | Find | `findAllAsync`, `findNext`, `clearMatches` | a match must be inside one text node; no `showFindDialog` |
+  | Timers | `onPause` stops frames | `pauseTimers` does not stop the timers of the page |
+  | Storage | `WebStorage` delete and usage | no `getOrigins` |
+  | Not available | — | file chooser, geolocation prompt, permission requests, full screen, printing, translation, tracing |
 
   The guest wire `hello` is bound to the connection's gate-assigned Session: a
   non-empty `session` that differs is rejected with `BAD_REQUEST` and a later

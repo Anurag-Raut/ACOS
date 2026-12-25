@@ -2822,6 +2822,7 @@ impl Peer {
                     package_name: package.clone(),
                     launch_mode: 0,
                     document_launch_mode: 0,
+                    declared: Default::default(),
                     max_recents: 0,
                     // ActivityInfo.FLAG_HARDWARE_ACCELERATED, the API default.
                     flags: 0x200,

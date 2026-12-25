@@ -5802,6 +5802,7 @@ impl ServiceHost {
                 package_name: package.to_string(),
                 launch_mode: 0,
                 document_launch_mode: 0,
+                declared: Default::default(),
                 max_recents: 0,
                 flags: 0,
                 theme: 0,

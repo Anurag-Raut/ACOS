@@ -17,6 +17,10 @@ public class WebViewChromiumFactoryProvider implements android.webkit.WebViewFac
     private AcosServiceWorkerController mServiceWorkerController;
     private AcosStatics mStatics;
     private final AcosWebViewDatabase mDatabase = new AcosWebViewDatabase();
+    private final AcosWebStorage mWebStorage = new AcosWebStorage();
+    private final AcosGeolocationPermissions mGeolocation =
+            new AcosGeolocationPermissions();
+    private final AcosWebIconDatabase mIcons = new AcosWebIconDatabase();
 
     WebViewChromiumFactoryProvider(android.webkit.WebViewDelegate delegate) {
         mDelegate = delegate;
@@ -73,8 +77,7 @@ public class WebViewChromiumFactoryProvider implements android.webkit.WebViewFac
     }
     @Override
     public android.webkit.GeolocationPermissions getGeolocationPermissions() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewFactoryProvider.getGeolocationPermissions()Landroid/webkit/GeolocationPermissions;");
+        return mGeolocation;
     }
     @Override
     public android.webkit.PacProcessor getPacProcessor() {
@@ -101,13 +104,11 @@ public class WebViewChromiumFactoryProvider implements android.webkit.WebViewFac
     }
     @Override
     public android.webkit.WebIconDatabase getWebIconDatabase() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewFactoryProvider.getWebIconDatabase()Landroid/webkit/WebIconDatabase;");
+        return mIcons;
     }
     @Override
     public android.webkit.WebStorage getWebStorage() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewFactoryProvider.getWebStorage()Landroid/webkit/WebStorage;");
+        return mWebStorage;
     }
     @Override
     public java.lang.ClassLoader getWebViewClassLoader() {

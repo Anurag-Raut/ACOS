@@ -475,6 +475,8 @@ build_apk gms-fcm-probe
 # provider discovery, load, JS) into its UI tree and logcat tag WVProbe.
 build_apk webview-probe "$APPS_DIR/webview-probe/assets:assets"
 build_apk webview-settings-probe
+# WebView calls and callbacks (scenarios/webview-api*.yaml).
+build_apk webview-api-probe
 
 # widget-probe is the W-WIDGET fixture: AppWidgetProvider lifecycle, configure
 # activity, RemoteViewsService collection and RemoteCollectionItems adapter.

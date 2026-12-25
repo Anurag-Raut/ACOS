@@ -508,6 +508,65 @@ pub struct ActivityInfo {
     pub parent_activity_name: String,
     /// `<activity>` `<meta-data>` (`Component.metaData`); see [`GET_META_DATA`].
     pub meta_data: Vec<MetaDataEntry>,
+    /// What else the `<activity>` declares.
+    pub declared: ActivityDeclaration,
+}
+
+/// `ActivityInfo` fields that most callers leave at the platform default.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActivityDeclaration {
+    /// `configChanges`: what the activity handles itself. AppCompat reads it to
+    /// decide between a new configuration and a new activity.
+    pub config_changes: i32,
+    /// `screenOrientation` (`SCREEN_ORIENTATION_UNSPECIFIED` is -1).
+    pub screen_orientation: i32,
+    /// The permission a caller needs.
+    pub permission: Option<String>,
+    /// `taskAffinity`; `None` when the manifest sets it to nothing.
+    pub task_affinity: Option<String>,
+    /// The activity that an `<activity-alias>` stands for.
+    pub target_activity: Option<String>,
+}
+
+impl Default for ActivityDeclaration {
+    fn default() -> Self {
+        Self {
+            config_changes: 0,
+            screen_orientation: -1,
+            permission: None,
+            task_affinity: None,
+            target_activity: None,
+        }
+    }
+}
+
+impl ActivityDeclaration {
+    /// An alias takes over the `configChanges` and orientation of its target.
+    fn from_manifest(
+        component: &acos_apk::manifest::Component,
+        manifest: &acos_apk::Manifest,
+    ) -> Self {
+        let target = component.target_activity.as_deref().and_then(|target| {
+            manifest
+                .activities
+                .iter()
+                .find(|c| c.target_activity.is_none() && c.name == target)
+        });
+        let source = target.unwrap_or(component);
+        let affinity = source
+            .task_affinity
+            .clone()
+            .unwrap_or_else(|| manifest.package.clone());
+        Self {
+            config_changes: crate::manifest_resolve::get_activity_config_changes(
+                source.config_changes.unwrap_or(0),
+            ),
+            screen_orientation: source.screen_orientation.unwrap_or(-1),
+            permission: component.permission.clone(),
+            task_affinity: (!affinity.is_empty()).then_some(affinity),
+            target_activity: component.target_activity.clone(),
+        }
+    }
 }
 
 impl ActivityInfo {
@@ -549,14 +608,14 @@ impl ActivityInfo {
                 Value::Int(self.theme),
                 Value::Int(self.launch_mode),
                 Value::Int(self.document_launch_mode),
-                Value::Str8(None), // permission
-                Value::Str8(None), // taskAffinity
-                Value::Str8(None), // targetActivity
+                Value::Str8(self.declared.permission.clone()),
+                Value::Str8(self.declared.task_affinity.clone()),
+                Value::Str8(self.declared.target_activity.clone()),
                 Value::Str8(None), // launchToken
                 Value::Int(self.flags),
                 Value::Int(0), // privateFlags
-                Value::Int(0), // screenOrientation
-                Value::Int(0), // configChanges
+                Value::Int(self.declared.screen_orientation),
+                Value::Int(self.declared.config_changes),
                 Value::Int(0), // softInputMode
                 Value::Int(0), // uiOptions
                 Value::Str8(opt(
@@ -1473,8 +1532,9 @@ impl InstalledPackage {
                     label_res: label.res,
                     non_localized_label: label.literal,
                     exported: c.exported.unwrap_or(false),
-                    parent_activity_name: String::new(),
+                    parent_activity_name: c.parent_activity_name.clone().unwrap_or_default(),
                     meta_data: c.meta_data.clone(),
+                    declared: ActivityDeclaration::from_manifest(c, &manifest),
                 }
             })
             .collect();
@@ -1953,6 +2013,7 @@ impl PmsState {
                 package_name: app.package_name.clone(),
                 launch_mode: 0,
                 document_launch_mode: 0,
+                declared: Default::default(),
                 max_recents: 0,
                 flags: 0,
                 theme: 0,
@@ -3693,6 +3754,7 @@ impl ServiceObject for PmsService {
                         package_name: declared.package.clone(),
                         launch_mode: 0,
                         document_launch_mode: 0,
+                        declared: Default::default(),
                         max_recents: 0,
                         flags: 0,
                         theme: 0,
@@ -4284,6 +4346,7 @@ impl ServiceObject for PmsService {
                             package_name: declared.package.clone(),
                             launch_mode: 0,
                             document_launch_mode: 0,
+                            declared: Default::default(),
                             max_recents: 0,
                             flags: 0,
                             theme: 0,

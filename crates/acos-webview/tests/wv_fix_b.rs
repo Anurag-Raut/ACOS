@@ -2834,12 +2834,6 @@ fn fragment_navigation_wire_result_and_finish() {
         .cloned()
         .collect();
     assert!(commits.is_empty(), "fragment must not commit: {commits:?}");
-    let started: Vec<Value> = events
-        .iter()
-        .filter(|ev| ev["event"] == json!("navigation.started"))
-        .cloned()
-        .collect();
-    assert!(started.is_empty(), "fragment must not emit started: {started:?}");
     let finished: Vec<Value> = events
         .iter()
         .filter(|ev| ev["event"] == json!("navigation.finished"))

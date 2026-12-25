@@ -77,6 +77,7 @@ fn installed(package: &str, class: &str) -> (AppInfo, ActivityInfo) {
         package_name: package.to_string(),
         launch_mode: 0,
         document_launch_mode: 0,
+        declared: Default::default(),
         max_recents: 0,
         flags: 0x200,
         theme: 0,

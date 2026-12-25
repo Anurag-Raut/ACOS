@@ -981,7 +981,7 @@ fn systemd_scope_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| {
         let unit = format!("acos-webview-probe-{}", std::process::id());
-        let mut child = match Command::new("systemd-run")
+        let mut child = match acos_sandbox::systemd_run("systemd-run")
             .args([
                 "--user",
                 "--scope",
@@ -1056,7 +1056,10 @@ fn spawn_broker(
     endpoint: &Path,
 ) -> Result<(i32, std::process::Child)> {
     let plan = spawn_plan(bin, cfg, endpoint, spawn_scope());
-    let mut cmd = Command::new(&plan.program);
+    let mut cmd = match plan.scope {
+        SpawnScope::TransientScope => acos_sandbox::systemd_run(&plan.program),
+        SpawnScope::SetsidOnly => Command::new(&plan.program),
+    };
     cmd.args(&plan.args)
         .env_remove(GATE_ENV)
         // The teardown of the session that starts the broker must not kill it

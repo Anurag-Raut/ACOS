@@ -1,0 +1,50 @@
+version: 1
+name: webview-keys
+description: >-
+  Key events reach the focused field of a page, and Back reaches the key listener of the app.
+app: fixtures/build/apps/webview-api-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 768
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webviewapi/.MainActivity
+      extras: {arm: keys}
+      clear_state: true
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "keys ready"}
+      timeout_ms: 20000
+  - wait_for:
+      selector: {text: {contains: "value a7"}}
+      timeout_ms: 20000
+  - key: {key: delete}
+  - wait_for:
+      selector: {text: {exact: "value a"}}
+      timeout_ms: 20000
+  - key: {key: enter}
+  - wait_for:
+      selector: {text: {contains: "enter a"}}
+      timeout_ms: 20000
+  - key: {key: back}
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "back reached the key listener"}
+      timeout_ms: 20000

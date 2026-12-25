@@ -13,6 +13,10 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     private final WebViewChromiumScrollDelegate mScrollDelegate =
             new WebViewChromiumScrollDelegate(this);
     private final WebViewChromiumCore mCore;
+    private android.view.textclassifier.TextClassifier mTextClassifier;
+    private int mRendererPriority = WebView.RENDERER_PRIORITY_IMPORTANT;
+    private boolean mPriorityWaivedWhenHidden;
+    private WebViewRenderProcessClient mRenderProcessClient;
 
     WebViewChromium(WebViewChromiumCore core) {
         mCore = core;
@@ -32,8 +36,7 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public boolean canGoBackOrForward(int p0) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.canGoBackOrForward(I)Z");
+        return mCore.canGoBackOrForward(p0);
     }
     @Override
     public boolean canGoForward() {
@@ -41,18 +44,15 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public boolean canZoomIn() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.canZoomIn()Z");
+        return mCore.canZoomIn();
     }
     @Override
     public boolean canZoomOut() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.canZoomOut()Z");
+        return mCore.canZoomOut();
     }
     @Override
     public android.graphics.Picture capturePicture() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.capturePicture()Landroid/graphics/Picture;");
+        return mCore.capturePicture();
     }
     @Override
     public void clearCache(boolean p0) {
@@ -60,28 +60,23 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public void clearFormData() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.clearFormData()V");
+
     }
     @Override
     public void clearHistory() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.clearHistory()V");
+        mCore.clearHistory();
     }
     @Override
     public void clearMatches() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.clearMatches()V");
+        mCore.tools().clearMatches();
     }
     @Override
     public void clearSslPreferences() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.clearSslPreferences()V");
+
     }
     @Override
     public void clearView() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.clearView()V");
+        mCore.loadUrl("about:blank");
     }
     @Override
     public android.webkit.WebBackForwardList copyBackForwardList() {
@@ -102,13 +97,11 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public void documentHasImages(android.os.Message p0) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.documentHasImages(Landroid/os/Message;)V");
+        mCore.tools().documentHasImages(p0);
     }
     @Override
     public void dumpViewHierarchyWithProperties(java.io.BufferedWriter p0, int p1) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.dumpViewHierarchyWithProperties(Ljava/io/BufferedWriter;I)V");
+
     }
     @Override
     public void evaluateJavaScript(java.lang.String p0, android.webkit.ValueCallback p1) {
@@ -116,68 +109,57 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public int findAll(java.lang.String p0) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.findAll(Ljava/lang/String;)I");
+        mCore.tools().findAll(p0);
+        return 0;
     }
     @Override
     public void findAllAsync(java.lang.String p0) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.findAllAsync(Ljava/lang/String;)V");
+        mCore.tools().findAll(p0);
     }
     @Override
     public android.view.View findHierarchyView(java.lang.String p0, int p1) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.findHierarchyView(Ljava/lang/String;I)Landroid/view/View;");
+        return null;
     }
     @Override
     public void findNext(boolean p0) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.findNext(Z)V");
+        mCore.tools().findNext(p0);
     }
     @Override
     public void flingScroll(int p0, int p1) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.flingScroll(II)V");
+        mCore.tools().flingScroll(mCore.webView().getContext(), p0, p1);
     }
     @Override
     public void freeMemory() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.freeMemory()V");
+
     }
     @Override
     public android.net.http.SslCertificate getCertificate() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.getCertificate()Landroid/net/http/SslCertificate;");
+        return mCore.tools().certificate(mCore.currentUrl());
     }
     @Override
     public int getContentHeight() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.getContentHeight()I");
+        return mCore.contentHeight();
     }
     @Override
     public int getContentWidth() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.getContentWidth()I");
+        return mCore.contentWidth();
     }
     @Override
     public android.graphics.Bitmap getFavicon() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.getFavicon()Landroid/graphics/Bitmap;");
+        return null;
     }
     @Override
     public android.webkit.WebView.HitTestResult getHitTestResult() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.getHitTestResult()Landroid/webkit/WebView$HitTestResult;");
+        return mCore.tools().hitTestResult();
     }
     @Override
     public java.lang.String[] getHttpAuthUsernamePassword(java.lang.String p0, java.lang.String p1) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.getHttpAuthUsernamePassword(Ljava/lang/String;Ljava/lang/String;)[Ljava/lang/String;");
+        return WebViewDatabase.getInstance(mCore.webView().getContext())
+                .getHttpAuthUsernamePassword(p0, p1);
     }
     @Override
     public java.lang.String getOriginalUrl() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.getOriginalUrl()Ljava/lang/String;");
+        return mCore.originalUrl();
     }
     @Override
     public int getProgress() {
@@ -185,18 +167,15 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public boolean getRendererPriorityWaivedWhenNotVisible() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.getRendererPriorityWaivedWhenNotVisible()Z");
+        return mPriorityWaivedWhenHidden;
     }
     @Override
     public int getRendererRequestedPriority() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.getRendererRequestedPriority()I");
+        return mRendererPriority;
     }
     @Override
     public float getScale() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.getScale()F");
+        return mCore.pageScale() * mCore.density();
     }
     @Override
     public android.webkit.WebViewProvider.ScrollDelegate getScrollDelegate() {
@@ -208,8 +187,10 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public android.view.textclassifier.TextClassifier getTextClassifier() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.getTextClassifier()Landroid/view/textclassifier/TextClassifier;");
+        return mTextClassifier != null ? mTextClassifier
+                : mCore.webView().getContext()
+                        .getSystemService(android.view.textclassifier.TextClassificationManager.class)
+                        .getTextClassifier();
     }
     @Override
     public java.lang.String getTitle() {
@@ -217,8 +198,7 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public java.lang.String getTouchIconUrl() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.getTouchIconUrl()Ljava/lang/String;");
+        return null;
     }
     @Override
     public java.lang.String getUrl() {
@@ -230,8 +210,7 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public int getVisibleTitleHeight() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.getVisibleTitleHeight()I");
+        return 0;
     }
     @Override
     public android.webkit.WebChromeClient getWebChromeClient() {
@@ -243,18 +222,20 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public android.webkit.WebViewRenderProcess getWebViewRenderProcess() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.getWebViewRenderProcess()Landroid/webkit/WebViewRenderProcess;");
+        return new WebViewRenderProcess() {
+            @Override
+            public boolean terminate() {
+                return false;
+            }
+        };
     }
     @Override
     public android.webkit.WebViewRenderProcessClient getWebViewRenderProcessClient() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.getWebViewRenderProcessClient()Landroid/webkit/WebViewRenderProcessClient;");
+        return mRenderProcessClient;
     }
     @Override
     public android.view.View getZoomControls() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.getZoomControls()Landroid/view/View;");
+        return null;
     }
     @Override
     public void goBack() {
@@ -262,8 +243,7 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public void goBackOrForward(int p0) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.goBackOrForward(I)V");
+        mCore.goBackOrForward(p0);
     }
     @Override
     public void goForward() {
@@ -275,23 +255,19 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public void insertVisualStateCallback(long p0, android.webkit.WebView.VisualStateCallback p1) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.insertVisualStateCallback(JLandroid/webkit/WebView$VisualStateCallback;)V");
+        mCore.insertVisualStateCallback(p0, p1);
     }
     @Override
     public void invokeZoomPicker() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.invokeZoomPicker()V");
+
     }
     @Override
     public boolean isPaused() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.isPaused()Z");
+        return mCore.paused();
     }
     @Override
     public boolean isPrivateBrowsingEnabled() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.isPrivateBrowsingEnabled()Z");
+        return mCore.privateBrowsing();
     }
     @Override
     public void loadData(java.lang.String p0, java.lang.String p1, java.lang.String p2) {
@@ -307,47 +283,40 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public void loadUrl(java.lang.String p0, java.util.Map p1) {
-        mCore.loadUrl(p0);
+        mCore.loadUrl(p0, p1, null, false);
     }
     @Override
     public void notifyFindDialogDismissed() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.notifyFindDialogDismissed()V");
+        mCore.tools().clearMatches();
     }
     @Override
     public void onPause() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.onPause()V");
+        mCore.setPaused(true);
     }
     @Override
     public void onResume() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.onResume()V");
+        mCore.setPaused(false);
     }
     @Override
     public boolean overlayHorizontalScrollbar() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.overlayHorizontalScrollbar()Z");
+        return true;
     }
     @Override
     public boolean overlayVerticalScrollbar() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.overlayVerticalScrollbar()Z");
+        return false;
     }
     @Override
     public boolean pageDown(boolean p0) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.pageDown(Z)Z");
+        return mCore.tools().page(1, p0);
     }
     @Override
     public boolean pageUp(boolean p0) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.pageUp(Z)Z");
+        return mCore.tools().page(-1, p0);
     }
     @Override
     public void pauseTimers() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.pauseTimers()V");
+        android.util.Log.w(WebViewChromiumCore.TAG,
+                "pauseTimers: ACOS keeps the page timers running");
     }
     @Override
     public void postMessageToMainFrame(android.webkit.WebMessage p0, android.net.Uri p1) {
@@ -355,8 +324,11 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public void postUrl(java.lang.String p0, byte[] p1) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.postUrl(Ljava/lang/String;[B)V");
+        if (android.webkit.URLUtil.isNetworkUrl(p0)) {
+            mCore.loadUrl(p0, null, p1 == null ? new byte[0] : p1, false);
+        } else {
+            mCore.loadUrl(p0);
+        }
     }
     @Override
     public void reload() {
@@ -368,58 +340,47 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public void requestFocusNodeHref(android.os.Message p0) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.requestFocusNodeHref(Landroid/os/Message;)V");
+        mCore.tools().requestFocusNodeHref(p0);
     }
     @Override
     public void requestImageRef(android.os.Message p0) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.requestImageRef(Landroid/os/Message;)V");
+        mCore.tools().requestImageRef(p0);
     }
     @Override
     public boolean restorePicture(android.os.Bundle p0, java.io.File p1) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.restorePicture(Landroid/os/Bundle;Ljava/io/File;)Z");
+        return false;
     }
     @Override
     public android.webkit.WebBackForwardList restoreState(android.os.Bundle p0) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.restoreState(Landroid/os/Bundle;)Landroid/webkit/WebBackForwardList;");
+        return mCore.restoreState(p0);
     }
     @Override
     public void resumeTimers() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.resumeTimers()V");
+        // `pauseTimers` stops nothing, so there is nothing to start.
     }
     @Override
     public void savePassword(java.lang.String p0, java.lang.String p1, java.lang.String p2) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.savePassword(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V");
+
     }
     @Override
     public boolean savePicture(android.os.Bundle p0, java.io.File p1) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.savePicture(Landroid/os/Bundle;Ljava/io/File;)Z");
+        return false;
     }
     @Override
     public android.webkit.WebBackForwardList saveState(android.os.Bundle p0) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.saveState(Landroid/os/Bundle;)Landroid/webkit/WebBackForwardList;");
+        return mCore.saveState(p0);
     }
     @Override
     public void saveWebArchive(java.lang.String p0) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.saveWebArchive(Ljava/lang/String;)V");
+        mCore.saveWebArchive(p0, false, null);
     }
     @Override
     public void saveWebArchive(java.lang.String p0, boolean p1, android.webkit.ValueCallback p2) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.saveWebArchive(Ljava/lang/String;ZLandroid/webkit/ValueCallback;)V");
+        mCore.saveWebArchive(p0, p1, p2);
     }
     @Override
     public void setCertificate(android.net.http.SslCertificate p0) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.setCertificate(Landroid/net/http/SslCertificate;)V");
+
     }
     @Override
     public void setDownloadListener(android.webkit.DownloadListener p0) {
@@ -427,28 +388,24 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public void setFindListener(android.webkit.WebView.FindListener p0) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.setFindListener(Landroid/webkit/WebView$FindListener;)V");
+        mCore.tools().setFindListener(p0);
     }
     @Override
     public void setHorizontalScrollbarOverlay(boolean p0) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.setHorizontalScrollbarOverlay(Z)V");
+
     }
     @Override
     public void setHttpAuthUsernamePassword(java.lang.String p0, java.lang.String p1, java.lang.String p2, java.lang.String p3) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.setHttpAuthUsernamePassword(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V");
+        WebViewDatabase.getInstance(mCore.webView().getContext())
+                .setHttpAuthUsernamePassword(p0, p1, p2, p3);
     }
     @Override
     public void setInitialScale(int p0) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.setInitialScale(I)V");
+        mCore.setInitialScale(p0);
     }
     @Override
     public void setMapTrackballToArrowKeys(boolean p0) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.setMapTrackballToArrowKeys(Z)V");
+
     }
     @Override
     public void setNetworkAvailable(boolean p0) {
@@ -456,23 +413,20 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public void setPictureListener(android.webkit.WebView.PictureListener p0) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.setPictureListener(Landroid/webkit/WebView$PictureListener;)V");
+        mCore.setPictureListener(p0);
     }
     @Override
     public void setRendererPriorityPolicy(int p0, boolean p1) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.setRendererPriorityPolicy(IZ)V");
+        mRendererPriority = p0;
+        mPriorityWaivedWhenHidden = p1;
     }
     @Override
     public void setTextClassifier(android.view.textclassifier.TextClassifier p0) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.setTextClassifier(Landroid/view/textclassifier/TextClassifier;)V");
+        mTextClassifier = p0;
     }
     @Override
     public void setVerticalScrollbarOverlay(boolean p0) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.setVerticalScrollbarOverlay(Z)V");
+
     }
     @Override
     public void setWebChromeClient(android.webkit.WebChromeClient p0) {
@@ -484,8 +438,7 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public void setWebViewRenderProcessClient(java.util.concurrent.Executor p0, android.webkit.WebViewRenderProcessClient p1) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.setWebViewRenderProcessClient(Ljava/util/concurrent/Executor;Landroid/webkit/WebViewRenderProcessClient;)V");
+        mRenderProcessClient = p1;
     }
     @Override
     public boolean showFindDialog(java.lang.String p0, boolean p1) {
@@ -498,17 +451,14 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public boolean zoomBy(float p0) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.zoomBy(F)Z");
+        return mCore.zoomBy(p0);
     }
     @Override
     public boolean zoomIn() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.zoomIn()Z");
+        return mCore.canZoomIn() && mCore.zoomBy(1.25f);
     }
     @Override
     public boolean zoomOut() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.zoomOut()Z");
+        return mCore.canZoomOut() && mCore.zoomBy(0.8f);
     }
 }

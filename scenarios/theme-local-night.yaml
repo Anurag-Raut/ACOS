@@ -1,0 +1,40 @@
+version: 1
+name: theme-local-night
+description: >-
+  An Activity that starts with its own night override, as AppCompat's
+  setDefaultNightMode does, and then changes the mode at runtime: its resources
+  follow each change, and the app's own configuration stays as it was. The
+  package manager says that the Activity handles uiMode itself: AppCompat asks
+  for that, and restarts the Activity when the answer is no.
+app: fixtures/build/apps/theme-config-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.themeconfigprobe/.MainActivity
+      intent_action: dev.acos.fixtures.themeconfigprobe.ACTION_LOCAL_NIGHT
+      clear_state: true
+  - assert_text:
+      selector: {id: label}
+      text: {exact: "local night=true bg=ff101820 app=false cb=0 handles=true"}
+      timeout_ms: 10000
+  - tap: {selector: {id: inc}}
+  - assert_log:
+      tag: AcosThemeConfig
+      since_previous_step: false
+      patterns:
+        - "local night=false bg=ffffffff app=false cb=0 handles=true"
+  - assert_text:
+      selector: {id: label}
+      text: {exact: "local night=false bg=ffffffff app=false cb=0 handles=true"}
+      timeout_ms: 10000
+  - tap: {selector: {id: inc}}
+  - assert_text:
+      selector: {id: label}
+      text: {exact: "local night=true bg=ff101820 app=false cb=0 handles=true"}
+      timeout_ms: 10000

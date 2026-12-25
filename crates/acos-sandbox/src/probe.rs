@@ -65,13 +65,37 @@ fn unprivileged_userns_available() -> bool {
     }
 }
 
+/// The `systemd-run` command `program`, able to reach the user's service manager.
+///
+/// `systemd-run --user` looks for it under `$XDG_RUNTIME_DIR`. A caller that gives
+/// ACOS a private runtime directory hides it there, so this command alone gets
+/// the login session's own directory back.
+pub fn systemd_run(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    if let Some(dir) = systemd_runtime_dir() {
+        command.env("XDG_RUNTIME_DIR", dir);
+    }
+    command
+}
+
+/// The runtime directory `systemd-run` needs, when `$XDG_RUNTIME_DIR` is not it.
+fn systemd_runtime_dir() -> Option<std::path::PathBuf> {
+    let has_manager = |dir: &std::path::Path| dir.join("systemd/private").exists();
+    if std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|dir| has_manager(dir.as_ref())) {
+        return None;
+    }
+    // SAFETY: `getuid` takes no arguments and cannot fail.
+    let login = std::path::PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() }));
+    has_manager(&login).then_some(login)
+}
+
 /// Probe whether a transient systemd user scope (`systemd-run --user --scope`)
 /// can be created for optional cgroup-v2 memory/PID limits.
 ///
 /// This *does* spawn a helper process, so it is deliberately not part of
 /// [`probe`]; it is reported by `acos sandbox-probe` and is never required.
 pub fn systemd_user_scope_available() -> bool {
-    std::process::Command::new("systemd-run")
+    systemd_run("systemd-run")
         .args(["--user", "--scope", "-q", "true"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

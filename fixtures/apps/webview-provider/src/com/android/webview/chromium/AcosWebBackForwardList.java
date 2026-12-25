@@ -12,8 +12,10 @@ final class AcosWebBackForwardList extends WebBackForwardList {
         private final int mId;
         private final String mUrl;
         private final String mTitle;
+        private final String mOriginalUrl;
 
-        AcosWebHistoryItem(int id, String url, String title) {
+        AcosWebHistoryItem(int id, String url, String title, String originalUrl) {
+            mOriginalUrl = originalUrl;
             mId = id;
             mUrl = url;
             mTitle = title;
@@ -30,7 +32,7 @@ final class AcosWebBackForwardList extends WebBackForwardList {
 
         @Override
         public String getOriginalUrl() {
-            return mUrl;
+            return mOriginalUrl;
         }
 
         @Override

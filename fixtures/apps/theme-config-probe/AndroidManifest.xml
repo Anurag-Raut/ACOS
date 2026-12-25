@@ -21,6 +21,10 @@
             </intent-filter>
         </activity>
         <activity
+            android:name=".LocalNightActivity"
+            android:configChanges="uiMode"
+            android:exported="false" />
+        <activity
             android:name=".AlphaActivity"
             android:theme="@style/AlphaTheme"
             android:exported="false" />

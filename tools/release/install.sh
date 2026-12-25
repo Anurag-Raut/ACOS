@@ -284,99 +284,46 @@ else
     die "$FRAMEWORK_JAR is the stock framework.jar: missing framework overlay v3 (TextureView in software windows); run tools/fetch/art-sysroot.sh --force and reinstall"
 fi
 
-# ------------------------------------------------- the WebView provider APK
-# The `webview` module (ADR-0031) installs `com.android.webview` as a system app,
-# so the installed tree must *carry* that APK: an installed ACOS has no checkout
-# to build it from, and "run build-apps.sh first" is exactly the separate step a
-# fresh install must not need. The image build
-# (`tools/fetch/extract-bootclasspath.sh`) ships it under `system-apps/`, the copy
-# above carries it, and this block is the belt-and-braces: if the source image
-# predates that (or the copy lost it), build it into the install root with the
-# one build implementation.
-PROVIDER_REL=".cache/boot/android-34/system-apps/com.android.webview.apk"
-ensure_webview_provider() {
-    if [ -f "$DEST/$PROVIDER_REL" ]; then
-        printf 'webview provider: %s (%s bytes)\n' "$PROVIDER_REL" \
-            "$(stat -c '%s' "$DEST/$PROVIDER_REL")"
-        return 0
-    fi
-    printf 'webview provider: missing from the image, building it into the install\n'
-    [ -x "$REPO/tools/build/build-webview-provider.sh" ] ||
-        die "the image has no $PROVIDER_REL and $REPO/tools/build/build-webview-provider.sh is missing"
-    mkdir -p "$DEST/$(dirname -- "$PROVIDER_REL")"
-    "$REPO/tools/build/build-webview-provider.sh" --out "$DEST/$PROVIDER_REL" ||
-        die "building the WebView provider into $DEST failed"
-    [ -f "$DEST/$PROVIDER_REL" ] ||
-        die "the WebView provider build produced no APK at $DEST/$PROVIDER_REL"
-    printf 'webview provider: %s (%s bytes, built at install)\n' "$PROVIDER_REL" \
-        "$(stat -c '%s' "$DEST/$PROVIDER_REL")"
-}
-ensure_webview_provider
-
-# ------------------------------------------------- system-app APKs (v0.6.0)
-# System-app modules (`system.launcher`, `system.settings`, `system.permissions`,
-# `system.notifications`) resolve their guest APKs from `$ACOS_HOME/.cache/boot/
-# android-34/system-apps/<pkg>.apk` first, mirroring the WebView provider above.
-# An installed prefix has no checkout `fixtures/build/apps/`, so stage all four
-# into `$DEST/.cache/boot/android-34/system-apps/` (building any missing ones
-# once with `tools/build/build-apps.sh`) and fail closed if any is absent.
+# ------------------------------------------------- the WebView provider and system apps
+# The `webview` module (ADR-0031) and the system-app modules (`system.launcher`,
+# `system.settings`, `system.permissions`, `system.notifications`) install guest
+# APKs of this repository. An installed ACOS has no checkout to build them from,
+# so the install carries them.
+#
+# They are always built from the sources of this checkout. The image keeps copies
+# too, but those are as old as the image: the WebView provider and the
+# `acos-webview` binary speak one private protocol, so an older provider must
+# never go next to a newer binary.
 SYSTEM_APPS_DIR_REL=".cache/boot/android-34/system-apps"
+PROVIDER_REL="$SYSTEM_APPS_DIR_REL/com.android.webview.apk"
 SYSTEM_APP_SPECS=(
     "launcher:com.acos.launcher.apk"
     "settings:com.android.settings.apk"
     "permissioncontroller:com.android.permissioncontroller.apk"
     "systemui:com.android.systemui.apk"
 )
-ensure_system_apps() {
-    local spec src_name pkg_apk dst_rel src
-    local -a missing_dest=()
-    local -a missing_build=()
-
-    for spec in "${SYSTEM_APP_SPECS[@]}"; do
-        src_name=${spec%%:*}
-        pkg_apk=${spec#*:}
-        dst_rel="$SYSTEM_APPS_DIR_REL/$pkg_apk"
-        if [ -f "$DEST/$dst_rel" ]; then
-            printf 'system app: %s (%s bytes)\n' "$dst_rel" \
-                "$(stat -c '%s' "$DEST/$dst_rel")"
-            continue
-        fi
-        missing_dest+=("$spec")
-        src=$(readlink -f -- "$REPO/fixtures/build/apps/${src_name}.apk" 2>/dev/null || true)
-        if [ -z "$src" ] || [ ! -f "$src" ]; then
-            missing_build+=("$src_name")
-        fi
-    done
-
-    if [ "${#missing_dest[@]}" -eq 0 ]; then
-        return 0
-    fi
-
-    if [ "${#missing_build[@]}" -gt 0 ]; then
-        printf 'system apps: building missing fixtures (%s)\n' "${missing_build[*]}"
-        [ -x "$REPO/tools/build/build-apps.sh" ] ||
-            die "missing system-app APKs (${missing_build[*]}) and $REPO/tools/build/build-apps.sh is missing"
-        ACOS_APP_ONLY="${missing_build[*]}" "$REPO/tools/build/build-apps.sh" ||
-            die "building system-app APKs (${missing_build[*]}) failed"
-    fi
-
+install_guest_apps() {
+    local spec src dst names=""
     mkdir -p "$DEST/$SYSTEM_APPS_DIR_REL"
-    for spec in "${missing_dest[@]}"; do
-        src_name=${spec%%:*}
-        pkg_apk=${spec#*:}
-        dst_rel="$SYSTEM_APPS_DIR_REL/$pkg_apk"
-        src=$(readlink -f -- "$REPO/fixtures/build/apps/${src_name}.apk" 2>/dev/null || true)
-        [ -n "$src" ] && [ -f "$src" ] ||
-            die "system app $src_name APK still missing at $REPO/fixtures/build/apps/${src_name}.apk after build"
-        install -m 0644 -- "$src" "$DEST/$dst_rel" ||
-            die "failed to stage $src -> $DEST/$dst_rel"
-        [ -f "$DEST/$dst_rel" ] ||
-            die "staged system app missing at $DEST/$dst_rel"
-        printf 'system app: %s (%s bytes, staged from %s)\n' "$dst_rel" \
-            "$(stat -c '%s' "$DEST/$dst_rel")" "$src"
+    rm -f -- "$DEST/$PROVIDER_REL"
+    "$REPO/tools/build/build-webview-provider.sh" --out "$DEST/$PROVIDER_REL" ||
+        die "building the WebView provider into $DEST failed"
+    [ -f "$DEST/$PROVIDER_REL" ] || die "the WebView provider build produced no $PROVIDER_REL"
+    printf 'webview provider: %s (%s bytes)\n' "$PROVIDER_REL" "$(stat -c '%s' "$DEST/$PROVIDER_REL")"
+
+    for spec in "${SYSTEM_APP_SPECS[@]}"; do names="$names ${spec%%:*}"; done
+    ACOS_APP_ONLY="${names# }" "$REPO/tools/build/build-apps.sh" ||
+        die "building the system apps (${names# }) failed"
+    for spec in "${SYSTEM_APP_SPECS[@]}"; do
+        src=$(readlink -f -- "$REPO/fixtures/build/apps/${spec%%:*}.apk" || true)
+        dst="$DEST/$SYSTEM_APPS_DIR_REL/${spec#*:}"
+        [ -f "$src" ] || die "the build produced no fixtures/build/apps/${spec%%:*}.apk"
+        rm -f -- "$dst"
+        install -m 0644 -- "$src" "$dst" || die "failed to stage $src -> $dst"
+        printf 'system app: %s (%s bytes)\n' "${dst#"$DEST"/}" "$(stat -c '%s' "$dst")"
     done
 }
-ensure_system_apps
+install_guest_apps
 
 # ------------------------------------------------- ADR-0030's transport (pasta)
 # The `network` module's `real` profile runs the session's traffic through one

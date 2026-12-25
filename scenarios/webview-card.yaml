@@ -1,0 +1,78 @@
+version: 1
+name: webview-card
+description: >-
+  A view that takes its height from getContentHeight() in overridden draw calls, with network loads blocked. It opens, closes and opens three times in one process, gets its image from the app under the base URL, and hears postVisualStateCallback.
+app: fixtures/build/apps/webview-api-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 768
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webviewapi/.MainActivity
+      extras: {arm: card}
+      clear_state: true
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "card 1 image https://cards.example.invalid/dot.svg"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "card 1 visible https://cards.example.invalid/"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "card 1 drawn"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "card 1 height 240 fits"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "card 2 image https://cards.example.invalid/dot.svg"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "card 2 visible https://cards.example.invalid/"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "card 2 drawn"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "card 2 height 240 fits"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "card 3 image https://cards.example.invalid/dot.svg"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "card 3 visible https://cards.example.invalid/"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "card 3 drawn"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "card 3 height 240 fits"}
+      timeout_ms: 20000

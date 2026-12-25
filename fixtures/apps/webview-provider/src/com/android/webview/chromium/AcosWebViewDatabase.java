@@ -3,12 +3,14 @@ package com.android.webview.chromium;
 import android.webkit.WebViewDatabase;
 
 /**
- * The provider saves no passwords, form data or HTTP-auth credentials, so every
- * query answers empty and every clear has nothing to remove. Storing
- * credentials is refused, as `WebView.setHttpAuthUsernamePassword` is.
+ * HTTP-auth credentials that the app stores, in memory. The provider saves no
+ * passwords and no form data, so those queries answer empty.
  */
 @SuppressWarnings("deprecation")
 final class AcosWebViewDatabase extends WebViewDatabase {
+    private final java.util.Map<java.util.List<String>, String[]> mHttpAuth =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
     @Override
     public boolean hasUsernamePassword() {
         return false;
@@ -19,22 +21,24 @@ final class AcosWebViewDatabase extends WebViewDatabase {
 
     @Override
     public boolean hasHttpAuthUsernamePassword() {
-        return false;
+        return !mHttpAuth.isEmpty();
     }
 
     @Override
-    public void clearHttpAuthUsernamePassword() {}
+    public void clearHttpAuthUsernamePassword() {
+        mHttpAuth.clear();
+    }
 
     @Override
     public void setHttpAuthUsernamePassword(
             String host, String realm, String username, String password) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewDatabase.setHttpAuthUsernamePassword: HTTP-auth credentials are not stored");
+        mHttpAuth.put(java.util.List.of(String.valueOf(host), String.valueOf(realm)),
+                new String[] {username, password});
     }
 
     @Override
     public String[] getHttpAuthUsernamePassword(String host, String realm) {
-        return null;
+        return mHttpAuth.get(java.util.List.of(String.valueOf(host), String.valueOf(realm)));
     }
 
     @Override

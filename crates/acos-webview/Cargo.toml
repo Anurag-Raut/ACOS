@@ -15,6 +15,7 @@ name = "acos-webview"
 path = "src/main.rs"
 
 [dependencies]
+acos-sandbox = { path = "../acos-sandbox" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

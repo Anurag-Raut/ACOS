@@ -35,6 +35,9 @@ pub type SessionId = u64;
 pub const DEFAULT_TASK_ID: i32 = 10;
 
 pub const ADD_OKAY: i32 = 0;
+/// Added to `ADD_OKAY` while the device is in touch mode: a new window then gives
+/// no view the focus by itself.
+pub const ADD_FLAG_IN_TOUCH_MODE: i32 = 0x1;
 pub const ADD_BAD_APP_TOKEN: i32 = -1;
 pub const ADD_BAD_SUBWINDOW_TOKEN: i32 = -2;
 pub const ADD_NOT_APP_TOKEN: i32 = -3;

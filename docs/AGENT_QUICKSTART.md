@@ -105,7 +105,10 @@ The result is the ACOS envelope as text (plus `structuredContent` on protocol
 > back to the old one-shot in-process session otherwise; `--apk` keeps the
 > one-shot path. Set `ACOS_NO_DAEMON=1` to disable the daemon entirely, and
 > `ACOS_SESSION_IDLE_SECS` / `ACOS_RUNTIME_DIR` / `ACOS_SESSION_SOCKET` to
-> tune it. Native sessions run in the same confined child the MCP server uses
+> tune it. A private daemon needs only `ACOS_RUNTIME_DIR` (its folder) or
+> `ACOS_SESSION_SOCKET` (its socket). `acos launch app.apk --engine art --session
+> two` starts a second live session beside the first; give the same `--session`
+> to the other commands. Native sessions run in the same confined child the MCP server uses
 > (`acos --confined-child`).
 >
 > **Startup prewarm (P8).** When `acos serve` is the ART engine it reads the
