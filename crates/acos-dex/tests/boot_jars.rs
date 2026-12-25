@@ -24,17 +24,13 @@ fn boot_jars_dir() -> Option<PathBuf> {
     cache.is_dir().then_some(cache)
 }
 
-/// Locate the built `dexdump` example next to the current test binary
-/// (`target/<profile>/deps/<test>` -> `target/<profile>/examples/dexdump`).
+/// Locate the built `dexdump` example in the profile directory
+/// (`target/<profile>/examples/dexdump`) above the current test binary.
 fn example_binary() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let profile_dir = exe.parent()?.parent()?;
-    let candidate = profile_dir.join("examples").join("dexdump");
-    if candidate.is_file() {
-        Some(candidate)
-    } else {
-        None
-    }
+    exe.ancestors()
+        .map(|dir| dir.join("examples/dexdump"))
+        .find(|candidate| candidate.is_file())
 }
 
 /// Extract the `classes*.dex` entries of one jar. An unreadable or malformed
