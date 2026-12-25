@@ -17,7 +17,7 @@ ACOS keeps **everything inside the app process stock AOSP** and replaces **every
 | Kernel & virtualization | Separate QEMU VM + guest Android kernel per device | Shared Linux **Host** kernel + unprivileged `bwrap` namespaces (user/mount/pid/net), seccomp, Landlock |
 | App execution | Stock `dalvikvm64` (ART), `framework.jar`, `libandroid_runtime`, `libhwui` (Skia), Bionic `libc`, app `.so` | **Stock AOSP binaries** extracted from API-34 system image (`tools/fetch/extract-bootclasspath.sh`); `framework.jar` gets a reproducible DEX overlay for `Bitmap.Config.HARDWARE` window draws while app-owned canvases keep the stock throw (`tools/build/build-framework-overlay.sh`) |
 | Binder IPC | Kernel `/dev/binder` driver | **Userspace `/dev/binder` shim** (`crates/acos-art/shim/artshim.c`, `LD_PRELOAD`) translating `open/ioctl/mmap` over a Unix socket (`acos-binder-peer`) |
-| System services (`system_server`, `servicemanager`) | Heavy Java `system_server` + ~100 services per VM | Per-session Rust **Session Controller** (`acos-services`): `core` services + 34 attachable modules (`off` by default) |
+| System services (`system_server`, `servicemanager`) | Heavy Java `system_server` + ~100 services per VM | Per-session Rust **Session Controller** (`acos-services`): `core` services + 35 attachable modules (`off` by default) |
 | Window compositor (`SurfaceFlinger`) | Full `SurfaceFlinger` + GPU pipeline per VM | C1 software compositor in Rust (`acos-wm`) + `acos-sfgeom` AOSP geometry, CPU Skia (`libhwui`) |
 | Network (`netd`, Wi-Fi/radio stack) | Full guest network stack + QEMU SLIRP per VM | **One Host-shared `acos-netd`** (`pasta` + relay netns) multiplexing isolated per-session netns + `veth` |
 | WebView (`com.android.webview`) | Heavy per-device Android System WebView renderer (~150–250 MiB/VM) | **One Host-shared `acos-webview`** (`chrome-headless-shell`) serving isolated per-session `BrowserContext`s |
@@ -131,7 +131,7 @@ Every Android system service outside the always-on `core` bundle is an **attacha
 - **Multi-process & launch origin (MERGEFIX2):** Primary app launches (`PendingLaunch.origin = Guest`) are materialized by the guest's `ActivityThread`; Host-initiated launches (`PendingLaunch.origin = Host`, such as notification `PendingIntent` taps or permission dialogs) are delivered by the Session Controller (`AmsState::pending_launch_for_tag`) so two `Activity` instances never collide. The host pauses the top of the same process before it delivers such a launch, resume or `onNewIntent`. The guest keeps the foreground order for its own launches, and asks the host for the order (`acos.launch` code 5) when an activity it did not start resumes and when the foreground activity finishes, because a start can put another task under the new activity.
 - **Notification shade, heads-up and opt-in status bar strip (W-SHADE):** `system.notifications` serves the shade through the lazy `com.android.systemui` app and opens a heads-up for `IMPORTANCE_HIGH` posts. The status bar strip is opt-in (`config: {status_bar: true}` or control `status_bar`), off by default, and C1 draws it from scripted session state in the capture path. C1 finds the window chrome on the parent window layer when the buffer sits on a BLAST child layer.
 
-The complete generated table of `core` and all 34 attachable modules, budgets, and control operations lives in [`../MODULES.md`](../MODULES.md).
+The complete generated table of `core` and all 35 attachable modules, budgets, and control operations lives in [`../MODULES.md`](../MODULES.md).
 
 ---
 

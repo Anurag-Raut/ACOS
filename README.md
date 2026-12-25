@@ -294,7 +294,7 @@ tools/guard/guarded.sh --mem 4G --time 900 -- cargo clippy --workspace -- -D war
 | [`docs/AGENT_GUIDE.md`](docs/AGENT_GUIDE.md) | Complete operating guide for AI agents (also served via `acos_help` / `acos guide`) |
 | [`docs/AGENT_QUICKSTART.md`](docs/AGENT_QUICKSTART.md) | Step-by-step launch → observe → act → verify walkthrough |
 | [`docs/MCP.md`](docs/MCP.md) | MCP server setup, path confinement, and closed-schema tool reference |
-| [`docs/MODULES.md`](docs/MODULES.md) | Generated registry of `core` and all 34 attachable modules & controls |
+| [`docs/MODULES.md`](docs/MODULES.md) | Generated registry of `core` and all 35 attachable modules & controls |
 | [`docs/LIVE_VIEW.md`](docs/LIVE_VIEW.md) | Live stream protocol v1 and interactive `acos view` browser hub |
 | [`docs/SECURITY.md`](docs/SECURITY.md) | Confinement invariants and auditable `ACOS_*` knobs |
 | [`results/metrics/README.md`](results/metrics/README.md) | Per-release metrics ledger and emulator comparison |

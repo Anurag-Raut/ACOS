@@ -26,7 +26,7 @@ Use these exact terms across code, docs, and commit messages (see [`docs/interna
 | Crate | Responsibility |
 |---|---|
 | `crates/acos-art` | ART launcher, `bwrap` mini-Android sysroot, `artshim.c` userspace `/dev/binder` LD_PRELOAD shim, `LaunchMain.java` guest harness, production Zygote (`zygote_prod`), live view producer |
-| `crates/acos-services` | Per-session Rust Android system services (`core` + 34 attachable modules, `ModuleRegistry::standard()`, AMS/ATMS/PMS/WMS/IME/Content/Settings/Permissions/Notifications/Sensors/Location/etc.) |
+| `crates/acos-services` | Per-session Rust Android system services (`core` + 35 attachable modules, `ModuleRegistry::standard()`, AMS/ATMS/PMS/WMS/IME/Content/Settings/Permissions/Notifications/Sensors/Location/etc.) |
 | `crates/acos-wm` | C1 software compositor, window z-order layers, insets (`report` default), frame capture |
 | `crates/acos-binder-peer` | Userspace Binder protocol bridge (`BC_*`/`BR_*` peer) between guest `artshim.so` and Session Controller |
 | `crates/acos-parcel` / `crates/acos-aidl` | Android Binder `Parcel` wire codec and AIDL definitions |
