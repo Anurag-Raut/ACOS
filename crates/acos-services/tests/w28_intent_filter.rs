@@ -11,7 +11,8 @@
 //!   presence+`writeStringList` pairs for categories / data schemes / static
 //!   data types / data types / mime groups, then presence+count+payload groups
 //!   for scheme-specific parts (`PatternMatcher`), authorities
-//!   (`IntentFilter$AuthorityEntry`) and paths, then
+//!   (`IntentFilter$AuthorityEntry`) and paths (each a plain `int` count,
+//!   with no presence marker), then
 //!   priority / hasStaticPartialTypes / hasDynamicPartialTypes / autoVerify /
 //!   instantAppVisibility / order, then optional `PersistableBundle` extras.
 //!   `Landroid/content/IntentFilter;-><init>(Landroid/os/Parcel;)V` reads the
@@ -124,12 +125,10 @@ fn write_rich_filter(p: &mut Parcel) {
     p.write_int32(1);
     p.write_int32(1);
     p.write_string16("images").expect("mime group");
-    // dataSchemeSpecificParts: presence, count, PatternMatcher payloads
-    p.write_int32(1);
+    // dataSchemeSpecificParts: count (no presence marker), PatternMatcher payloads
     p.write_int32(1);
     write_pattern(p, "example.com/path", 1, &[1, 2, 3]);
-    // dataAuthorities: presence, count, AuthorityEntry payloads
-    p.write_int32(1);
+    // dataAuthorities: count (no presence marker), AuthorityEntry payloads
     p.write_int32(2);
     for (host, orig, wild, port) in [
         ("example.com", "example.com", 0, -1),
@@ -140,8 +139,7 @@ fn write_rich_filter(p: &mut Parcel) {
         p.write_int32(wild);
         p.write_int32(port);
     }
-    // dataPaths: presence, count, PatternMatcher payloads
-    p.write_int32(1);
+    // dataPaths: count (no presence marker), PatternMatcher payloads
     p.write_int32(2);
     write_pattern(p, "/articles/.*", 2, &[]);
     write_pattern(p, "prefix:", 1, &[7]);
@@ -217,16 +215,18 @@ fn the_intent_filter_codec_matches_the_image_spec() {
             "field {i} is a presence+writeStringList pair"
         );
     }
-    assert!(matches!(
+    assert_eq!(
         spec.fields[6],
-        FieldOp::Cond(&[FieldOp::CountedNested("android.os.PatternMatcher")])
-    ));
-    assert!(matches!(
+        FieldOp::CountedNested("android.os.PatternMatcher")
+    );
+    assert_eq!(
         spec.fields[7],
-        FieldOp::Cond(&[FieldOp::CountedNested(
-            "android.content.IntentFilter$AuthorityEntry"
-        )])
-    ));
+        FieldOp::CountedNested("android.content.IntentFilter$AuthorityEntry")
+    );
+    assert_eq!(
+        spec.fields[8],
+        FieldOp::CountedNested("android.os.PatternMatcher")
+    );
     assert!(matches!(
         spec.fields[15],
         FieldOp::Cond(&[FieldOp::PersistableBundle])

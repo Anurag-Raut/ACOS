@@ -1946,12 +1946,12 @@ pub static SPECS: &[ParcelableSpec] = &[
     //   ... the same presence+list pair for mDataSchemes, mStaticDataTypes,
     //       mDataTypes and mMimeGroups (this build has both type lists and
     //       mime groups; the r75 tag does not)
-    //   if (mDataSchemeSpecificParts != null) writeInt(1), count, each
-    //       PatternMatcher.writeToParcel(dest, flags); else writeInt(0)
-    //   if (mDataAuthorities != null)         writeInt(1), count, each
-    //       IntentFilter$AuthorityEntry.writeToParcel(dest); else writeInt(0)
-    //   if (mDataPaths != null)               writeInt(1), count, each
-    //       PatternMatcher.writeToParcel(dest, flags); else writeInt(0)
+    //   writeInt(N), each PatternMatcher.writeToParcel(dest, flags) for
+    //       mDataSchemeSpecificParts (N = 0 for null or empty)
+    //   writeInt(N), each IntentFilter$AuthorityEntry.writeToParcel(dest) for
+    //       mDataAuthorities (N = 0 for null or empty)
+    //   writeInt(N), each PatternMatcher.writeToParcel(dest, flags) for
+    //       mDataPaths (N = 0 for null or empty)
     //   writeInt(mPriority)
     //   writeInt(mHasStaticPartialTypes)        // boolean written as int
     //   writeInt(mHasDynamicPartialTypes)
@@ -1964,7 +1964,10 @@ pub static SPECS: &[ParcelableSpec] = &[
     // There is no required permission, title or group id on this wire (the tag
     // has them; the image does not). `writeStringArray` and `writeStringList`
     // share one wire shape, so the action array and the optional lists are the
-    // same `int count` + `String16` sequence.
+    // same `int count` + `String16` sequence. The three pattern/authority lists
+    // have no presence marker: the image bytecode jumps around a single
+    // `writeInt(size)` in both the null and the non-null branch
+    // (classes.dex `IntentFilter.writeToParcel` 0x0063-0x00c3).
     ParcelableSpec {
         class: "android.os.PatternMatcher",
         fields: &[
@@ -1993,11 +1996,9 @@ pub static SPECS: &[ParcelableSpec] = &[
             FieldOp::Cond(&[FieldOp::StringList]), // mStaticDataTypes
             FieldOp::Cond(&[FieldOp::StringList]), // mDataTypes
             FieldOp::Cond(&[FieldOp::StringList]), // mMimeGroups
-            FieldOp::Cond(&[FieldOp::CountedNested("android.os.PatternMatcher")]),
-            FieldOp::Cond(&[FieldOp::CountedNested(
-                "android.content.IntentFilter$AuthorityEntry",
-            )]),
-            FieldOp::Cond(&[FieldOp::CountedNested("android.os.PatternMatcher")]),
+            FieldOp::CountedNested("android.os.PatternMatcher"),
+            FieldOp::CountedNested("android.content.IntentFilter$AuthorityEntry"),
+            FieldOp::CountedNested("android.os.PatternMatcher"),
             FieldOp::Int,                                 // mPriority
             FieldOp::Int,                                 // mHasStaticPartialTypes
             FieldOp::Int,                                 // mHasDynamicPartialTypes
