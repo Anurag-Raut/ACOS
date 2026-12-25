@@ -2756,6 +2756,20 @@ pub static SPECS: &[ParcelableSpec] = &[
         // against the image's `UserHandle(Parcel)`.
         verification: Verification::Curated,
     },
+    ParcelableSpec {
+        class: "android.content.pm.IncrementalStatesInfo",
+        fields: &[FieldOp::Bool, FieldOp::Float, FieldOp::Long],
+        verification: Verification::Full,
+    },
+    ParcelableSpec {
+        class: "android.content.pm.LauncherActivityInfoInternal",
+        fields: &[
+            FieldOp::Typed("android.content.pm.ActivityInfo"),
+            FieldOp::Typed("android.content.pm.IncrementalStatesInfo"),
+            FieldOp::Typed("android.os.UserHandle"),
+        ],
+        verification: Verification::Full,
+    },
     // `android.os.WorkSource.writeToParcel` (`WorkSource.java:1165-1179`):
     // `mNum`, `int[] mUids`, `String[] mNames`, then the `mChains` pre-allocation
     // count (`-1` for null) and, when non-null, `writeParcelableList(mChains)`.
