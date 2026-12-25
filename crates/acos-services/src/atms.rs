@@ -7777,6 +7777,28 @@ impl AtmsService {
             // caller is found by its kernel pid; a caller the host has no record of
             // leaves `outState` as the framework constructed it (AOSP
             // `if (proc != null)`), which is the default-constructed info below.
+            (AtmsInterface::ActivityManager, "isBackgroundRestricted") => {
+                let package = args.first().and_then(Value::as_str).unwrap_or_default();
+                let calling_uid = acos_parcel::calling_uid();
+                let package_uid = state
+                    .ams
+                    .manifests
+                    .package(package)
+                    .map(|record| record.uid)
+                    .or_else(|| {
+                        (package == crate::pms::PLATFORM_PACKAGE)
+                            .then_some(crate::permissions::SYSTEM_UID as i32)
+                    });
+                if package_uid != i32::try_from(calling_uid).ok() {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        format!(
+                            "Uid {calling_uid} cannot query restriction state for package {package}"
+                        ),
+                    ));
+                }
+                vec![Value::Bool(false)]
+            }
             (AtmsInterface::ActivityManager, "getMyMemoryState") => {
                 let pid = acos_parcel::calling_pid();
                 let process = if pid == 0 {
