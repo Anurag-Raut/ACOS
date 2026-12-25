@@ -10,6 +10,11 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+static COMPILE_LOCK: Mutex<()> = Mutex::new(());
+static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use acos_dex::DexFile;
 use acos_runtime::Runtime;
@@ -39,11 +44,31 @@ pub struct Tools {
 pub fn tools() -> Option<Tools> {
     let javac = which("javac")?;
     let sdk = std::env::var("ANDROID_HOME")
-        .or_else(|_| std::env::var("ANDROID_SDK_ROOT"))
-        .unwrap_or_else(|_| format!("{}/Android/Sdk", std::env::var("HOME").unwrap_or_default()));
-    let d8 = PathBuf::from(format!("{sdk}/build-tools/35.0.0/d8"));
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("ANDROID_SDK_ROOT")
+                .ok()
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| format!("{}/Android/Sdk", std::env::var("HOME").unwrap_or_default()));
+    let preferred_d8 = PathBuf::from(format!("{sdk}/build-tools/35.0.0/d8"));
+    let d8 = if preferred_d8.is_file() {
+        preferred_d8
+    } else {
+        let mut candidates: Vec<PathBuf> = std::fs::read_dir(format!("{sdk}/build-tools"))
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path().join("d8"))
+            .filter(|p| p.is_file())
+            .collect();
+        candidates.sort();
+        candidates.pop().or_else(|| which("d8"))?
+    };
     let android_jar = PathBuf::from(format!("{sdk}/platforms/android-34/android.jar"));
-    if !d8.is_file() || !android_jar.is_file() {
+    if !android_jar.is_file() {
         return None;
     }
     Some(Tools {
@@ -86,6 +111,9 @@ fn is_fresh(artifact: &Path, deps: &[PathBuf]) -> bool {
     let Ok(a) = std::fs::metadata(artifact) else {
         return false;
     };
+    if a.len() == 0 {
+        return false;
+    }
     let Ok(at) = a.modified() else { return false };
     deps.iter().all(|d| {
         std::fs::metadata(d)
@@ -97,6 +125,7 @@ fn is_fresh(artifact: &Path, deps: &[PathBuf]) -> bool {
 
 /// Build the signature-only `@hide` stub jar once per test process.
 fn stub_jar(tools: &Tools) -> Option<PathBuf> {
+    let _guard = COMPILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = repo_root();
     let out = root.join("target/tmp/acos-runtime/stubs");
     let jar = out.join("hidden-stubs.jar");
@@ -109,11 +138,17 @@ fn stub_jar(tools: &Tools) -> Option<PathBuf> {
     if is_fresh(&jar, &sources) {
         return Some(jar);
     }
-    let stubs = out.join("classes");
-    std::fs::create_dir_all(&stubs).ok()?;
     if sources.is_empty() {
         return None;
     }
+    let staging = out.join(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        STAGING_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let stubs = staging.join("classes");
+    let tmp_jar = staging.join("hidden-stubs.jar");
+    std::fs::create_dir_all(&stubs).ok()?;
     let ok = Command::new(&tools.javac)
         .args(["--release", "11", "-encoding", "UTF-8", "-cp"])
         .arg(&tools.android_jar)
@@ -121,21 +156,30 @@ fn stub_jar(tools: &Tools) -> Option<PathBuf> {
         .arg(&stubs)
         .args(&sources)
         .status()
-        .ok()?
-        .success();
+        .ok()
+        .map(|s| s.success())
+        .unwrap_or(false);
     if !ok {
+        let _ = std::fs::remove_dir_all(&staging);
         return None;
     }
     let ok = Command::new("jar")
         .arg("cf")
-        .arg(&jar)
+        .arg(&tmp_jar)
         .args(["-C"])
         .arg(&stubs)
         .arg(".")
         .status()
-        .ok()?
-        .success();
-    if !ok {
+        .ok()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok || !tmp_jar.is_file() {
+        let _ = std::fs::remove_dir_all(&staging);
+        return None;
+    }
+    let renamed = std::fs::rename(&tmp_jar, &jar).is_ok();
+    let _ = std::fs::remove_dir_all(&staging);
+    if !renamed {
         return None;
     }
     Some(jar)
@@ -145,6 +189,8 @@ fn stub_jar(tools: &Tools) -> Option<PathBuf> {
 /// (and the `@hide` stubs) are `--lib`s for d8 only, never bundled.
 pub fn compile_case(names: &[&str]) -> Option<PathBuf> {
     let tools = tools()?;
+    let stubs = stub_jar(&tools)?;
+    let _guard = COMPILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = repo_root();
     let out = root.join("target/tmp/acos-runtime").join(names.join("-"));
     let dex = out.join("classes.dex");
@@ -155,13 +201,18 @@ pub fn compile_case(names: &[&str]) -> Option<PathBuf> {
                 .join(format!("{n}.java"))
         })
         .collect();
-    let stubs = stub_jar(&tools)?;
     let mut deps = sources.clone();
     deps.push(stubs.clone());
     if is_fresh(&dex, &deps) {
         return Some(dex);
     }
-    let classes = out.join("classes");
+    let staging = out.join(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        STAGING_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let classes = staging.join("classes");
+    let tmp_dex = staging.join("classes.dex");
     std::fs::create_dir_all(&classes).ok()?;
     let ok = Command::new(&tools.javac)
         .args(["--release", "11", "-encoding", "UTF-8", "-cp"])
@@ -174,15 +225,18 @@ pub fn compile_case(names: &[&str]) -> Option<PathBuf> {
         .arg(&classes)
         .args(&sources)
         .status()
-        .ok()?
-        .success();
+        .ok()
+        .map(|s| s.success())
+        .unwrap_or(false);
     if !ok {
+        let _ = std::fs::remove_dir_all(&staging);
         return None;
     }
     let mut class_files: Vec<PathBuf> = Vec::new();
     collect_class_files(&classes, &mut class_files);
     class_files.sort();
     if class_files.is_empty() {
+        let _ = std::fs::remove_dir_all(&staging);
         return None;
     }
     let ok = Command::new(&tools.d8)
@@ -191,12 +245,19 @@ pub fn compile_case(names: &[&str]) -> Option<PathBuf> {
         .arg("--lib")
         .arg(&stubs)
         .args(["--min-api", "26", "--output"])
-        .arg(&out)
+        .arg(&staging)
         .args(&class_files)
         .status()
-        .ok()?
-        .success();
-    if !ok || !dex.is_file() {
+        .ok()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok || !tmp_dex.is_file() {
+        let _ = std::fs::remove_dir_all(&staging);
+        return None;
+    }
+    let renamed = std::fs::rename(&tmp_dex, &dex).is_ok();
+    let _ = std::fs::remove_dir_all(&staging);
+    if !renamed {
         return None;
     }
     Some(dex)
