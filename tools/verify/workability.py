@@ -280,7 +280,7 @@ def audit_scenario_apps(root=ROOT):
         total += 1
         if os.path.isabs(raw):
             absolute += 1
-            if not os.path.isfile(raw):
+            if not (os.path.isfile(raw) or os.path.isdir(raw)):
                 errors.append(
                     {"scenario": rel, "app": raw, "error": "absolute app path does not exist"}
                 )
@@ -304,7 +304,7 @@ def audit_scenario_apps(root=ROOT):
                         "error": "relative app path escapes repo root",
                     }
                 )
-            elif not any(os.path.isfile(cand) for cand in candidates):
+            elif not any(os.path.isfile(cand) or os.path.isdir(cand) for cand in candidates):
                 errors.append(
                     {"scenario": rel, "app": raw, "error": "relative app path does not exist"}
                 )
