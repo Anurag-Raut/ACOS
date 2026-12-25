@@ -21,6 +21,10 @@ pub const PLAYBACK_FIRST_USE_AUTO: &str = "first media.playback transaction";
 /// `wifi` or `servicediscovery` service lookup.
 pub const WIFI_FIRST_USE_AUTO: &str = "first wifi service lookup";
 
+/// The exact `auto` reason recorded when `system.launcherapps` attaches on its
+/// first `launcherapps` service lookup.
+pub const LAUNCHER_APPS_FIRST_USE_AUTO: &str = "first launcher apps service lookup";
+
 pub fn dangerous_permission_reason(manifest: &Manifest) -> Option<String> {
     let declared_dangerous: Vec<&str> = manifest
         .permissions
