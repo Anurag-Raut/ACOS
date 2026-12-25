@@ -750,6 +750,13 @@ pub fn install_with_handles_and_insets(
         crate::extras::RESTRICTIONS_DESCRIPTOR,
         Box::new(crate::extras::RestrictionsService::new()),
     );
+    host.register_dynamic_named(
+        "uri_grants",
+        crate::uri_grants::DESCRIPTOR,
+        Box::new(crate::uri_grants::UriGrantsService::new(Arc::clone(
+            &pms_shared,
+        ))),
+    );
     let contentservice = Arc::clone(&settings);
     let content_shared = Arc::clone(&shared);
     host.register("content", "android.content.IContentService", move |_w| {

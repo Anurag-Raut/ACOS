@@ -1543,6 +1543,20 @@ pub static SPECS: &[ParcelableSpec] = &[
         verification: Verification::Curated,
     },
     ParcelableSpec {
+        class: "android.content.UriPermission",
+        fields: &[
+            FieldOp::Named("android.net.Uri"),
+            FieldOp::Int,
+            FieldOp::Long,
+        ],
+        verification: Verification::Full,
+    },
+    ParcelableSpec {
+        class: "android.app.GrantedUriPermission",
+        fields: &[FieldOp::Named("android.net.Uri"), FieldOp::Str16],
+        verification: Verification::Full,
+    },
+    ParcelableSpec {
         class: "android.app.job.JobInfo$TriggerContentUri",
         // `TriggerContentUri.writeToParcel` (API 34 framework dex): the Uri's
         // bare payload (`mUri.writeToParcel`), then `writeInt(mFlags)`.
