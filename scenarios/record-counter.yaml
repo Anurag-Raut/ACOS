@@ -13,7 +13,7 @@ budgets: {memory_mib: 512, wall_ms: 120000}
 steps:
   - launch: {activity: dev.acos.fixtures.counter/.MainActivity, clear_state: true}
   - wait_for: {selector: {id: count}, timeout_ms: 5000}
-  - record: {action: start, max_fps: 10, scale: 0.5, format: frames}
+  - record: {action: start, max_fps: 30, scale: 0.5, format: frames}
   - tap: {selector: {id: inc}, expect_change: true}
   - assert_text: {selector: {id: count}, text: {exact: "1"}}
   - tap: {selector: {id: inc}, expect_change: true}
