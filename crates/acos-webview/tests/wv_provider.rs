@@ -177,6 +177,22 @@ fn wait_eval_contains(guest: &WireGuest, view: i64, script: &str, needle: &str) 
     }
 }
 
+/// A POST body can arrive after the headers.
+fn read_whole_request(stream: &mut TcpStream, mut request: String) -> String {
+    let wanted = request
+        .lines()
+        .find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:")?.trim().parse().ok())
+        .unwrap_or(0usize);
+    let mut buf = [0u8; 4096];
+    while request.split_once("\r\n\r\n").is_none_or(|(_, body)| body.len() < wanted) {
+        match stream.read(&mut buf) {
+            Ok(n) if n > 0 => request.push_str(&String::from_utf8_lossy(&buf[..n])),
+            _ => break,
+        }
+    }
+    request
+}
+
 struct HttpServer {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
@@ -203,7 +219,9 @@ impl HttpServer {
                         let request = String::from_utf8_lossy(&buf[..n]).to_string();
                         let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
                         thread_paths.lock().unwrap().push(path.clone());
-                        let (mime, body) = if path.starts_with("/img.png") {
+                        let (mime, body) = if path == "/echo" {
+                            ("text/plain", read_whole_request(&mut stream, request))
+                        } else if path.starts_with("/img.png") {
                             ("image/png", "img".to_string())
                         } else if path.starts_with("/s.js") {
                             ("application/javascript", "window.__ran = true;".to_string())
@@ -1558,4 +1576,130 @@ fn clear_cache_simultaneous_contexts_stay_isolated() {
         assert_eq!(err["code"], json!("NO_VIEW"), "{err}");
     }
     shared.finish();
+}
+
+#[test]
+fn page_requests_carry_the_headers_the_body_and_the_base_url_of_the_app() {
+    if !require_w2_engine("page_requests_carry_the_headers_the_body_and_the_base_url_of_the_app") {
+        return;
+    }
+    let (root, g, guest) = setup("loads");
+    let server = HttpServer::start();
+    let echo = server.url("/echo");
+    let load = |params: Value| {
+        guest.call("view.loadUrl", params).expect("load");
+        eval(&guest, "document.body.innerText")
+    };
+    guest
+        .call("view.settings", json!({"view": 1, "settings": {"javascriptEnabled": true}}))
+        .expect("settings");
+
+    for intercepted in [false, true] {
+        guest
+            .call("view.setInterceptAll", json!({"view": 1, "enabled": intercepted}))
+            .expect("intercept");
+        let plain = load(json!({"view": 1, "url": echo, "headers": {"X-App": "one"}}));
+        assert!(plain.starts_with("GET /echo"), "{plain}");
+        assert!(plain.contains("X-App: one"), "intercepted={intercepted}: {plain}");
+        let posted = load(json!({"view": 1, "url": echo, "postB64": "YT0xJmI9Mg=="}));
+        assert!(posted.starts_with("POST /echo"), "intercepted={intercepted}: {posted}");
+        assert!(posted.ends_with("a=1&b=2"), "intercepted={intercepted}: {posted}");
+        assert!(!posted.contains("X-App"), "headers of an older load: {posted}");
+    }
+
+    guest
+        .call(
+            "view.loadData",
+            json!({
+                "view": 1, "data": "<title>local</title><a href='next'>next</a>",
+                "mime": "text/html", "encoding": "utf8",
+                "baseUrl": "https://cards.example.invalid/deck/one",
+            }),
+        )
+        .expect("loadData");
+    assert_eq!(
+        eval(&guest, "[location.origin, document.querySelector('a').href].join(' ')"),
+        "https://cards.example.invalid https://cards.example.invalid/deck/next"
+    );
+    teardown(root, guest, g);
+}
+
+#[test]
+fn blocked_network_loads_still_ask_the_app() {
+    if !require_w2_engine("blocked_network_loads_still_ask_the_app") {
+        return;
+    }
+    let (root, g, guest) = setup("blocked");
+    let server = HttpServer::start();
+    guest
+        .call(
+            "view.settings",
+            json!({"view": 1, "settings": {"javascriptEnabled": true, "blockNetworkLoads": true}}),
+        )
+        .expect("settings");
+    guest
+        .call("view.setInterceptAll", json!({"view": 1, "enabled": true}))
+        .expect("intercept");
+    guest.set_intercept_file(
+        &server.url("/app.js"),
+        json!({
+            "action": "fulfill", "status": 200, "mime": "application/javascript",
+            "bodyB64": "d2luZG93LmZyb21BcHAgPSB0cnVlOw==",
+        }),
+    );
+    guest
+        .call(
+            "view.loadData",
+            json!({
+                "view": 1, "mime": "text/html", "encoding": "utf8",
+                "baseUrl": server.url("/page"),
+                "data": "<script src='app.js'></script><script src='s.js'></script>",
+            }),
+        )
+        .expect("loadData");
+    assert_eq!(
+        eval(&guest, "[window.fromApp === true, window.__ran === true].join(' ')"),
+        "true false"
+    );
+    assert_eq!(server.paths(), Vec::<String>::new(), "a blocked request left the engine");
+    teardown(root, guest, g);
+}
+
+#[test]
+fn an_open_dialog_keeps_the_view_usable_until_the_app_answers() {
+    if !require_w2_engine("an_open_dialog_keeps_the_view_usable_until_the_app_answers") {
+        return;
+    }
+    let (root, g, guest) = setup("dialog");
+    guest
+        .call("view.settings", json!({"view": 1, "settings": {"javascriptEnabled": true}}))
+        .expect("settings");
+    guest
+        .call(
+            "view.loadData",
+            json!({
+                "view": 1, "mime": "text/html", "encoding": "utf8",
+                "data": "<script>setTimeout(() => { window.answer = confirm('Delete?'); }, 50)</script>",
+            }),
+        )
+        .expect("loadData");
+    guest.render(1);
+    let dialog = guest
+        .wait_event("js.dialog", Duration::from_secs(5))
+        .expect("js.dialog");
+    assert_eq!(dialog["kind"], json!("confirm"));
+    assert_eq!(dialog["message"], json!("Delete?"));
+
+    let started = Instant::now();
+    guest.render(1);
+    guest
+        .call("input.setFocus", json!({"view": 1, "focused": false}))
+        .expect("focus");
+    assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+
+    guest
+        .call("view.answerDialog", json!({"view": 1, "accept": true}))
+        .expect("answer");
+    wait_eval_contains(&guest, 1, "String(window.answer)", "true");
+    teardown(root, guest, g);
 }
