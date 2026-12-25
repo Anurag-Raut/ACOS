@@ -115,6 +115,8 @@ pub enum TestStatus {
     Error,
     Ignored,
     AssumptionFailed,
+    /// The runner only listed the test and did not run it.
+    Listed,
     /// The test started and never reported a result.
     NoResult,
 }
@@ -160,10 +162,22 @@ impl Report {
         self.tests.iter().filter(|t| t.status == status).count()
     }
 
-    /// Build the report from the watcher's events.
+    /// Build the report from the watcher's events. `args` are the `-e` pairs of the
+    /// request: with a [`listing_argument`] a success of the runner is only a name.
     #[must_use]
-    pub fn new(plan: &Plan, outcome: RunOutcome, events: &[WatcherEvent]) -> Self {
-        let (tests, expected) = test_records(events);
+    pub fn new(
+        plan: &Plan,
+        outcome: RunOutcome,
+        events: &[WatcherEvent],
+        args: &[(String, String)],
+    ) -> Self {
+        let (mut tests, expected) = test_records(events);
+        let listing = listing_argument(args);
+        if listing.is_some() {
+            for test in tests.iter_mut().filter(|test| test.status == TestStatus::Passed) {
+                test.status = TestStatus::Listed;
+            }
+        }
         let code = events.iter().rev().find_map(|event| match event {
             WatcherEvent::Finished { code, .. } => Some(*code),
             WatcherEvent::Status { .. } => None,
@@ -180,7 +194,15 @@ impl Report {
             raw: events.iter().map(|event| event.text(true)).collect(),
             pretty: events.iter().map(|event| event.text(false)).collect(),
         };
-        report.reason = report.failure_reason(events);
+        report.reason = report.failure_reason(events).or_else(|| {
+            listing.map(|argument| {
+                format!(
+                    "listed, not run: with `-e {argument} true` the runner names {} tests and \
+                     runs none",
+                    report.tests.len()
+                )
+            })
+        });
         report.passed = report.reason.is_none();
         report
     }
@@ -249,11 +271,26 @@ impl Report {
             }
             Some(_) => {}
         }
-        if self.count(TestStatus::Passed) == 0 {
+        if self.count(TestStatus::Passed) + self.count(TestStatus::Listed) == 0 {
             return Some("no test passed: every test was ignored or not applicable".into());
         }
         None
     }
+}
+
+/// The runner argument that makes `AndroidJUnitRunner` report each test as a
+/// success without a run, when `args` turn one on.
+///
+/// `TestRequestBuilder.addFromRunnerArgs` calls `setSkipExecution` for these two.
+/// The other arguments of `RunnerArgs` select tests, and then `numtests` counts only
+/// the selected tests, or they stop the result callbacks, which is never a pass.
+fn listing_argument(args: &[(String, String)]) -> Option<&'static str> {
+    ["log", "listTestsForOrchestrator"].into_iter().find(|name| {
+        args.iter()
+            .rev()
+            .find(|(key, _)| key == name)
+            .is_some_and(|(_, value)| value.eq_ignore_ascii_case("true"))
+    })
 }
 
 /// Turn the status callbacks into one record per test, plus `numtests`.
@@ -1050,5 +1087,57 @@ mod tests {
             .map(|s| (s.event_time, s.down_time, s.action, s.x(0), s.y(0)))
             .collect();
         assert_eq!(read, [(11, 10, 2, 105.0, 206.0), (12, 10, 2, 107.0, 208.0)]);
+    }
+
+    fn test_status(code: i32, keys: &[(&str, &str)]) -> WatcherEvent {
+        WatcherEvent::Status {
+            code,
+            results: keys
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
+        }
+    }
+
+    fn finished_report(statuses: &[WatcherEvent], args: &[(&str, &str)]) -> Report {
+        let mut events = statuses.to_vec();
+        events.push(WatcherEvent::Finished {
+            code: RESULT_OK,
+            results: TextBundle::new(),
+        });
+        let args: Vec<(String, String)> = args
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        let plan = Plan {
+            package: "p.test".into(),
+            class: "R".into(),
+            target_package: "p".into(),
+        };
+        Report::new(&plan, RunOutcome::Finished, &events, &args)
+    }
+
+    const NAMED: [(&str, &str); 3] = [("class", "A"), ("test", "a"), ("numtests", "1")];
+
+    #[test]
+    fn a_runner_that_only_lists_the_tests_is_never_a_pass() {
+        let green = [test_status(1, &NAMED), test_status(0, &NAMED)];
+        for args in [
+            &[("log", "true")][..],
+            &[("log", "TRUE")],
+            &[("log", "false"), ("log", "true")],
+            &[("listTestsForOrchestrator", "true")],
+        ] {
+            let report = finished_report(&green, args);
+            assert!(!report.passed, "{args:?}");
+            assert_eq!(report.tests[0].status, TestStatus::Listed);
+            assert_eq!(report.count(TestStatus::Passed), 0);
+            assert!(report.reason.unwrap().starts_with("listed, not run"));
+        }
+        for args in [&[][..], &[("log", "false")], &[("log", "1")], &[("numShards", "2")]] {
+            let report = finished_report(&green, args);
+            assert!(report.passed, "{args:?}: {:?}", report.reason);
+            assert_eq!(report.tests[0].status, TestStatus::Passed);
+        }
     }
 }

@@ -41,7 +41,7 @@ fn finished(code: i32) -> WatcherEvent {
 }
 
 fn report(outcome: RunOutcome, events: &[WatcherEvent]) -> Report {
-    Report::new(&plan(), outcome, events)
+    Report::new(&plan(), outcome, events, &[])
 }
 
 #[test]
