@@ -95,5 +95,5 @@ steps:
       timeout_ms: 15000
   - assert_text:
       selector: {id: status}
-      text: {contains: "missing error=net::ERR_FAILED"}
+      text: {contains: "missing error=net::ERR_FILE_NOT_FOUND"}
       timeout_ms: 15000
