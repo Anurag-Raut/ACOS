@@ -2635,7 +2635,7 @@ function flattenTreeNodes(tree, activity, pkg, disp) {
   const MAX_MIRROR_NODES = 1500;
   const keyCounts = new Map();
 
-  function walk(node, depth, parentPath, siblingIdx) {
+  function walk(node, depth, parentPath, siblingIdx, rootIdx) {
     if (!node || typeof node !== "object" || out.length >= MAX_MIRROR_NODES) return false;
     if (node.visible === false) return false;
     const nodePath = parentPath ? parentPath + "/" + siblingIdx : String(siblingIdx);
@@ -2662,6 +2662,7 @@ function flattenTreeNodes(tree, activity, pkg, disp) {
       keyCounts.set(baseKey, occ + 1);
       const isPassword = !!node.password;
       rec = {
+        root: rootIdx,
         key: occ === 0 ? baseKey : (baseKey + "#" + occ),
         class: cls,
         resource_id: rid,
@@ -2683,7 +2684,7 @@ function flattenTreeNodes(tree, activity, pkg, disp) {
     let anyVisibleChild = false;
     if (Array.isArray(node.children)) {
       for (let i = 0; i < node.children.length; i++) {
-        if (walk(node.children[i], depth + 1, nodePath, i)) anyVisibleChild = true;
+        if (walk(node.children[i], depth + 1, nodePath, i, rootIdx)) anyVisibleChild = true;
       }
     }
     if (rec && anyVisibleChild) rec.isLeaf = false;
@@ -2691,7 +2692,7 @@ function flattenTreeNodes(tree, activity, pkg, disp) {
   }
 
   for (let i = 0; i < roots.length; i++) {
-    walk(roots[i], 0, "", i);
+    walk(roots[i], 0, "", i, i);
   }
   return out;
 }
@@ -2728,8 +2729,10 @@ function renderMirrorDom() {
     area: (n.bounds[2] - n.bounds[0]) * (n.bounds[3] - n.bounds[1]),
     depth: n.depth,
     order: n.order,
+    root: n.root,
   }));
   zOrder.sort((a, b) => {
+    if (a.root !== b.root) return a.root - b.root;
     if (a.area !== b.area) return b.area - a.area;
     if (a.depth !== b.depth) return a.depth - b.depth;
     return a.order - b.order;
@@ -2972,6 +2975,7 @@ function findDeepestNodeAt(pt) {
   }
   if (!hits.length) return null;
   hits.sort((a, b) => {
+    if (a.root !== b.root) return b.root - a.root;
     const areaA = (a.bounds[2] - a.bounds[0]) * (a.bounds[3] - a.bounds[1]);
     const areaB = (b.bounds[2] - b.bounds[0]) * (b.bounds[3] - b.bounds[1]);
     if (areaA !== areaB) return areaA - areaB;
