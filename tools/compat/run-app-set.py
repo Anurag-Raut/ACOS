@@ -1250,16 +1250,12 @@ def prove_endless_animation(samples):
 
 def sample_endless_animation_frames(acos, env, entry, timeout):
     samples = []
-    started = time.monotonic()
     for index in range(ENDLESS_ANIMATION_FRAME_COUNT):
         if index:
-            target = started + (
-                ENDLESS_ANIMATION_MIN_SPAN_SECS * index
+            time.sleep(
+                ENDLESS_ANIMATION_MIN_SPAN_SECS
                 / (ENDLESS_ANIMATION_FRAME_COUNT - 1)
             )
-            wait = target - time.monotonic()
-            if wait > 0:
-                time.sleep(wait)
         path = screenshot_path(env, entry.get("name"))
         path.unlink(missing_ok=True)
         _rc, sample_env, _err, sample_to = run_cli(

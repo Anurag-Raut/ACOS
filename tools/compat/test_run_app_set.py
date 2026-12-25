@@ -324,6 +324,35 @@ class EndlessAnimationProofTest(unittest.TestCase):
                                 self._frame(tmp, "f%d.png" % i, marks), {}))
             self.assertIsNone(mod.prove_endless_animation(samples))
 
+    def test_sample_spacing_counts_from_the_first_observation(self):
+        clock = [0.0]
+        calls = []
+
+        def monotonic():
+            return clock[0]
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        def cli(_acos, args, _env, _timeout):
+            calls.append(clock[0])
+            if len(calls) == 1:
+                clock[0] += 1.5
+            env = {"ok": True, "status": "pass",
+                   "result": settled({"tree": {"nodes": [self.NODE]}})}
+            return 0, env, "", False
+
+        with mock.patch.object(mod.time, "monotonic", monotonic), \
+                mock.patch.object(mod.time, "sleep", sleep), \
+                mock.patch.object(mod, "run_cli", side_effect=cli), \
+                tempfile.TemporaryDirectory() as tmp:
+            samples = mod.sample_endless_animation_frames(
+                "acos", {"ACOS_RUNTIME_DIR": tmp}, {"name": "x"}, 30)
+        self.assertEqual(len(samples), 3)
+        self.assertEqual(calls, [0.0, 2.5, 3.5])
+        self.assertGreaterEqual(calls[-1] - calls[0],
+                                mod.ENDLESS_ANIMATION_MIN_SPAN_SECS)
+
     def test_moving_node_covering_half_the_screen_is_rejected(self):
         large = {"class": "android.widget.ImageView", "bounds": "[0,0][200,160]",
                  "visible": True}
