@@ -7460,6 +7460,9 @@ fn lean_launch_result(result: &mut Value, verbose: bool) {
     }
     object.remove("boot_image");
     object.remove("evidence");
+    if object.get("display").is_some_and(|display| display["requested"].is_null()) {
+        object.remove("display");
+    }
 }
 
 fn lean_art_result(result: &mut Value, tool: &str, verbose: bool) {

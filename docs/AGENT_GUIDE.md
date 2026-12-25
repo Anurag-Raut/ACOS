@@ -2276,7 +2276,8 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   are non-negative with their total less than the height, and omitted density
   or insets default to `420`, `128`, and `63`); on a live ART session it is
   launch-time and a differing value is refused until `acos_destroy` then
-  relaunch. Malformed or out-of-range specs return `INVALID_ARGUMENT` with
+  relaunch. The reply has `display.requested` and `display.effective` when you
+  ask for a display. Malformed or out-of-range specs return `INVALID_ARGUMENT` with
   `details.field` set to `display` or `density` before any session is created
   or replaced. Plain
   `acos_launch {"apk": "..."}` boots React Native APKs on real ART (`"rn": true`

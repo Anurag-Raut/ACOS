@@ -737,8 +737,10 @@
                                    "sha256_12": "abababababab", "size_bytes": 10},
                            "engine": "art", "fidelity": "art-reference", "warnings": []},
             "boot_image": {"boot_image": "x".repeat(200)},
+            "display": {"requested": null, "effective": {"width": 1080}},
         });
         lean_launch_result(&mut result, false);
+        assert!(result.get("display").is_none());
         assert_eq!(result["modules"].as_array().unwrap().len(), 3);
         assert_eq!(result["modules_off"], json!(1));
         assert_eq!(result["modules_total"], json!(4));
@@ -751,6 +753,11 @@
             json!("abababababab")
         );
         assert!(result["provenance"]["apk"].get("sha256").is_none());
+
+        let mut requested = json!({"modules": modules,
+            "settle": {"settled": true}, "display": {"requested": {"width": 720}}});
+        lean_launch_result(&mut requested, false);
+        assert_eq!(requested["display"]["requested"]["width"], json!(720));
 
         let mut verbose_result = json!({"modules": modules, "boot_image": {"x": 1}});
         lean_launch_result(&mut verbose_result, true);
