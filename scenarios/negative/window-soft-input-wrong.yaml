@@ -1,0 +1,31 @@
+version: 1
+name: negative-window-soft-input-wrong
+description: >-
+  Negative twin of window-soft-input: the alias entry and PanActivity values
+  are observed, then the scenario wrongly asserts the alias mode for
+  PanActivity and must fail with ASSERTION_FAILED.
+app: fixtures/build/apps/text-input.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 1024, wall_ms: 180000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.textinput/.MainActivity
+      intent_action: dev.acos.fixtures.textinput.ACTION_SOFT_INPUT_PROBE
+      clear_state: true
+  - wait_for:
+      selector: {id: soft_label, text: {contains: "component=dev.acos.fixtures.textinput.ResizeAlias"}}
+      timeout_ms: 15000
+  - tap:
+      selector: {id: soft_next}
+  - wait_for:
+      selector: {id: soft_label, text: {contains: "component=dev.acos.fixtures.textinput.PanActivity"}}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: soft_label}
+      text: {exact: "activity=pan component=dev.acos.fixtures.textinput.PanActivity pm=0x12 win=0x12"}

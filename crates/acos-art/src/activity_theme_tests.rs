@@ -17,6 +17,8 @@ fn launcher(
         alias,
         config_changes: 0,
         activity_config_changes: Vec::new(),
+        soft_input_mode: 0,
+        activity_soft_input_modes: Vec::new(),
         theme,
         activity_themes,
         candidates: vec![component.to_string()],

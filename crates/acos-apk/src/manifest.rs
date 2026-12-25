@@ -312,6 +312,8 @@ pub struct Component {
     pub supports_picture_in_picture: Option<bool>,
     /// `android:configChanges` on an `<activity>`, as declared.
     pub config_changes: Option<i32>,
+    /// `android:windowSoftInputMode` on an `<activity>`, as declared.
+    pub soft_input_mode: Option<i32>,
     /// `android:screenOrientation` on an `<activity>`.
     pub screen_orientation: Option<i32>,
     /// `android:taskAffinity` on an `<activity>`; an empty value stays empty.
@@ -1026,6 +1028,7 @@ fn parse_component(
         auto_remove_from_recents: bool_attr_resolved(node, "autoRemoveFromRecents", res),
         supports_picture_in_picture: bool_attr_resolved(node, "supportsPictureInPicture", res),
         config_changes: int_attr_resolved(node, "configChanges", res),
+        soft_input_mode: int_attr_resolved(node, "windowSoftInputMode", res),
         screen_orientation: int_attr_resolved(node, "screenOrientation", res),
         task_affinity: attr_string_resolved(node, "taskAffinity", res),
         parent_activity_name: attr_string_resolved(node, "parentActivityName", res)
@@ -2853,6 +2856,28 @@ mod launcher_tests {
         let blank = Manifest::parse(&blank).expect("manifest");
         assert_eq!(blank.application.permission, None);
         assert_eq!(blank.receivers[0].permission, None);
+    }
+
+    #[test]
+    fn window_soft_input_mode_is_parsed_from_the_manifest_int() {
+        let dom = document(vec![
+            node(
+                "activity",
+                vec![
+                    attr("name", TypedValue::String(".Resize".into())),
+                    attr("windowSoftInputMode", TypedValue::IntDec(0x12)),
+                ],
+                Vec::new(),
+            ),
+            node(
+                "activity",
+                vec![attr("name", TypedValue::String(".Plain".into()))],
+                Vec::new(),
+            ),
+        ]);
+        let manifest = Manifest::parse(&dom).expect("manifest");
+        assert_eq!(manifest.activities[0].soft_input_mode, Some(0x12));
+        assert_eq!(manifest.activities[1].soft_input_mode, None);
     }
 
     #[test]

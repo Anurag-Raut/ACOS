@@ -1,0 +1,52 @@
+version: 1
+name: window-soft-input
+description: >-
+  Carry the declared android:windowSoftInputMode through PackageManager
+  ActivityInfo and the guest window attributes for the launcher activity,
+  an activity-alias, another activity started from it, and the alias target
+  activity.
+app: fixtures/build/apps/text-input.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 180000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.textinput/.MainActivity
+      intent_action: dev.acos.fixtures.textinput.ACTION_SOFT_INPUT_PROBE
+      clear_state: true
+  - wait_for:
+      selector: {id: soft_label, text: {contains: "component=dev.acos.fixtures.textinput.ResizeAlias"}}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: soft_label}
+      text: {exact: "activity=resize component=dev.acos.fixtures.textinput.ResizeAlias pm=0x12 win=0x12"}
+  - tap:
+      selector: {id: soft_next}
+  - wait_for:
+      selector: {id: soft_label, text: {contains: "component=dev.acos.fixtures.textinput.PanActivity"}}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: soft_label}
+      text: {exact: "activity=pan component=dev.acos.fixtures.textinput.PanActivity pm=0x24 win=0x24"}
+  - tap:
+      selector: {id: soft_next}
+  - wait_for:
+      selector: {id: soft_label, text: {contains: "component=dev.acos.fixtures.textinput.ResizeActivity"}}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: soft_label}
+      text: {exact: "activity=resize component=dev.acos.fixtures.textinput.ResizeActivity pm=0x12 win=0x12"}
+  - assert_log:
+      tag: AcosSoftInput
+      since_previous_step: false
+      ordered: true
+      patterns:
+        - "activity=main component=dev.acos.fixtures.textinput.MainActivity pm=0x0 win=0x0"
+        - "activity=resize component=dev.acos.fixtures.textinput.ResizeAlias pm=0x12 win=0x12"
+        - "activity=pan component=dev.acos.fixtures.textinput.PanActivity pm=0x24 win=0x24"
+        - "activity=resize component=dev.acos.fixtures.textinput.ResizeActivity pm=0x12 win=0x12"
+  - assert_no_crash: {}

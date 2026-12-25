@@ -1,7 +1,10 @@
 package dev.acos.fixtures.textinput;
 
 import android.app.Activity;
+import android.content.ComponentName;
+import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.ActivityInfo;
 import android.os.Bundle;
 import android.util.Log;
 import android.view.View;
@@ -30,6 +33,27 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        Intent launch = getIntent();
+        if (launch != null && SoftInputActivity.ACTION_PROBE.equals(launch.getAction())) {
+            int pmMode = -1;
+            try {
+                ActivityInfo info = getPackageManager().getActivityInfo(getComponentName(), 0);
+                pmMode = info.softInputMode;
+            } catch (Exception e) {
+                Log.e(SoftInputActivity.TAG, "activityInfo component=" + getComponentName() + " error=" + e);
+            }
+            int winMode = getWindow().getAttributes().softInputMode;
+            Log.i(SoftInputActivity.TAG,
+                    "activity=main component=" + getComponentName().getClassName()
+                            + " pm=0x" + Integer.toHexString(pmMode)
+                            + " win=0x" + Integer.toHexString(winMode));
+            Intent aliasIntent = new Intent();
+            aliasIntent.setComponent(new ComponentName(
+                    this, "dev.acos.fixtures.textinput.ResizeAlias"));
+            startActivity(aliasIntent);
+            finish();
+            return;
+        }
         Log.i(TAG, "onCreate");
         setContentView(R.layout.main);
         input = (EditText) findViewById(R.id.input);

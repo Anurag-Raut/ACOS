@@ -18,5 +18,17 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity
+            android:name=".ResizeActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize|stateHidden" />
+        <activity
+            android:name=".PanActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustPan|stateVisible" />
+        <activity-alias
+            android:name=".ResizeAlias"
+            android:targetActivity=".ResizeActivity"
+            android:exported="false" />
     </application>
 </manifest>

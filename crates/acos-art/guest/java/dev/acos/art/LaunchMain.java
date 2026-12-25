@@ -9174,6 +9174,28 @@ public final class LaunchMain {
     }
 
     /**
+     * The declared per-activity `android:windowSoftInputMode` from the manifest
+     * table (`ACOSLAUNCH_ACTIVITY_SOFT_INPUT_MODES`), falling back to the
+     * launcher entry's own value and then to the platform default 0.
+     */
+    static int activitySoftInputMode(String activity, boolean launcherEntry) {
+        String table = System.getenv("ACOSLAUNCH_ACTIVITY_SOFT_INPUT_MODES");
+        if (table != null) {
+            for (String entry : table.split(",")) {
+                int eq = entry.lastIndexOf('=');
+                if (eq <= 0 || !entry.substring(0, eq).equals(activity)) continue;
+                try {
+                    return Integer.parseInt(entry.substring(eq + 1));
+                } catch (NumberFormatException bad) {
+                    break;
+                }
+            }
+        }
+        if (launcherEntry) return (int) envLong("ACOSLAUNCH_SOFT_INPUT_MODE", 0);
+        return 0;
+    }
+
+    /**
      * T2: the declared per-activity `android:theme` resource id from the
      * manifest table (`ACOSLAUNCH_ACTIVITY_THEMES`). A missing entry or a
      * declared `0` lets `ActivityInfo.getThemeResource()` fall back to
@@ -9204,8 +9226,19 @@ public final class LaunchMain {
         setFieldForce(cls, ai, "packageName", sPkg);
         setFieldForce(cls, ai, "taskAffinity", sPkg);
         boolean first = activity.equals(sActivity);
-        setFieldForce(cls, ai, "targetActivity",
-                first && !sTargetActivity.isEmpty() ? sTargetActivity : null);
+        String targetActivity = first && !sTargetActivity.isEmpty() ? sTargetActivity : null;
+        if (targetActivity == null && sAppBase != null) {
+            try {
+                android.content.pm.ActivityInfo pmInfo = sAppBase.getPackageManager()
+                        .getActivityInfo(new ComponentName(sPkg, activity), 0);
+                if (pmInfo != null && pmInfo.targetActivity != null
+                        && !pmInfo.targetActivity.isEmpty()) {
+                    targetActivity = pmInfo.targetActivity;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        setFieldForce(cls, ai, "targetActivity", targetActivity);
         setFieldForce(cls, ai, "permission", null);
         setFieldForce(cls, ai, "launchMode", 0);
         setFieldForce(cls, ai, "theme", activityTheme(activity, first));
@@ -9223,7 +9256,7 @@ public final class LaunchMain {
         // when a display rotation has to decide re-create vs
         // `onConfigurationChanged`.
         setFieldForce(cls, ai, "configChanges", activityConfigChanges(activity, first));
-        setFieldForce(cls, ai, "softInputMode", 0);
+        setFieldForce(cls, ai, "softInputMode", activitySoftInputMode(activity, first));
         setFieldForce(cls, ai, "uiOptions", 0);
         setFieldForce(cls, ai, "exported", true);
         setFieldForce(cls, ai, "enabled", true);
