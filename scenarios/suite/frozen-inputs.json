@@ -12,7 +12,7 @@
   "scenarios/suite/T01-install-wrong.yaml": "a7066374c768c03b50b7f8701e405ee437ea58399e10631b49369d44523b1617",
   "scenarios/suite/T02-state-good.yaml": "bac65f5f770e7e8338fadf6e5e8511e3ed213c1a7fbdfd175751ab654676da20",
   "scenarios/suite/T02-state-wrong.yaml": "4e05142cc7629bdf33a7620ca00e2dab9c47763939426efa037ed0d7cd687459",
-  "scenarios/suite/T03-render-good.yaml": "4d80a26fa9a2a757d46fd84c2fa8ffd0be97dcf9284f9ca7e09912d7af827050",
+  "scenarios/suite/T03-render-good.yaml": "48817f87e7df23249dfdfe0eacfb9737228f59dfb8629d9ea152d88983d5b803",
   "scenarios/suite/T03-render-wrong.yaml": "644cbe86f603b023776a640a4958d8ce95948d71998f3983ab1b73d127f2efd3",
   "scenarios/suite/T04-text-good.yaml": "54469483597a8247fc17ed8757eb3c91cf113620f081cd1037cad49fe26b2654",
   "scenarios/suite/T04-text-wrong.yaml": "39398d89be3ec151219ac9ba8d2e801ac2e7c18ce5ab5dfc9bf572b2e082522d",

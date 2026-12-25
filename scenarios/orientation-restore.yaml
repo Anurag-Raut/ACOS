@@ -65,7 +65,7 @@ steps:
   - wait_for:
       selector:
         id: status
-        text: {regex: '^ACOSPROBE b orient event=resume token=0x[0-9a-f]+ pid=[1-9][0-9]* req=0 cb=0 state=0 w=914 h=411 pxw=2400 pxh=889 rot=1 ori=land$'}
+        text: {regex: '^ACOSPROBE b orient event=config token=0x[0-9a-f]+ pid=[1-9][0-9]* req=0 cb=1 state=0 w=914 h=411 pxw=2400 pxh=889 rot=1 ori=land$'}
       timeout_ms: 10000
 
   - back: {}
