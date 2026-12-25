@@ -651,11 +651,11 @@ pub fn run(args: VerifyArgs) -> ExitCode {
     }
 
     let mut _verify_extract_guard: Option<VerifyExtractDir> = None;
-    let (resolved_apk, resolved_splits) = if raw_splits.is_empty()
+    let (resolved_apk, resolved_splits, resolved_split_report) = if raw_splits.is_empty()
         && resolved_apk_input.is_file()
         && !acos_apk::is_archive_path(&resolved_apk_input)
     {
-        (resolved_apk_input.clone(), Vec::new())
+        (resolved_apk_input.clone(), Vec::new(), None)
     } else {
         let mut inputs = Vec::with_capacity(1 + raw_splits.len());
         inputs.push(resolved_apk_input.clone());
@@ -718,7 +718,16 @@ pub fn run(args: VerifyArgs) -> ExitCode {
         ) {
             Ok(resolved) => {
                 _verify_extract_guard = extract_dir;
-                (resolved.apks.base, resolved.apks.splits)
+                let report = serde_json::json!({
+                    "base": resolved.apks.base.display().to_string(),
+                    "selected": resolved.apks.selected,
+                    "skipped": resolved.apks.skipped,
+                });
+                (
+                    resolved.apks.base,
+                    resolved.apks.splits,
+                    Some(report),
+                )
             }
             Err(err) => {
                 let code = ErrorCode::from_str_opt(err.code()).unwrap_or(ErrorCode::Internal);
@@ -749,14 +758,13 @@ pub fn run(args: VerifyArgs) -> ExitCode {
 
     let request = VerifyRequest {
         base: RequestBase::new(request_id.clone()),
-        apk: if args.apk.is_some() || !resolved_splits.is_empty() || resolved_apk != resolved_apk_input {
-            Some(resolved_apk.display().to_string())
-        } else {
-            None
-        },
-        splits: if !resolved_splits.is_empty() {
+        apk: args
+            .apk
+            .as_ref()
+            .map(|path| path.display().to_string()),
+        splits: if !args.splits.is_empty() {
             Some(
-                resolved_splits
+                args.splits
                     .iter()
                     .map(|p| p.display().to_string())
                     .collect(),
@@ -1018,8 +1026,8 @@ pub fn run(args: VerifyArgs) -> ExitCode {
                 }) as Box<dyn FnOnce(&crate::engine::art::ArtSession) + Send>;
                 let (deferred, meta) = crate::engine::art::DeferredArtSession::new(
                     crate::engine::art::DeferredArtStart {
-                        apk: resolved_apk,
-                        split_apks: resolved_splits,
+                        apk: resolved_apk.clone(),
+                        split_apks: resolved_splits.clone(),
                         extra_apks,
                         artifacts: artifacts.clone(),
                         animations: animations.to_string(),
@@ -1105,7 +1113,13 @@ pub fn run(args: VerifyArgs) -> ExitCode {
     // and read it after the teardown asked the launcher once more.
     let mut live_module_rows = backend.module_rows();
     let mut guarded = crate::trust::TrustGuard::new(Box::new(backend), trust);
-    let mut envelope = acos_verify::verify(&request, &mut guarded);
+    let resolved_inputs = acos_verify::ResolvedInputs {
+        apk: resolved_apk,
+        splits: resolved_splits,
+        split_report: resolved_split_report,
+    };
+    let mut envelope =
+        acos_verify::verify_with_resolved(&request, &mut guarded, resolved_inputs);
     // W46: tear the session down *before* annotating, so the launcher's own
     // `session-exit.json` exists when the verdict artifacts are written. The
     // record is evidence for a pass as well as for a failure (a clean run ends

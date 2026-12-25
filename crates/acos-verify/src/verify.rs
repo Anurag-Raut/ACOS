@@ -18,9 +18,29 @@ use crate::clock::{Clock, SystemClock};
 use crate::error::VerifyError;
 use crate::executor::{run_scenario, RunOptions};
 
+/// Package inputs already resolved by a front door that also started the session.
+#[derive(Debug, Clone)]
+pub struct ResolvedInputs {
+    /// Resolved base APK path.
+    pub apk: PathBuf,
+    /// Resolved split APK paths.
+    pub splits: Vec<PathBuf>,
+    /// Structured split selection report for provenance.
+    pub split_report: Option<serde_json::Value>,
+}
+
 /// Run `verify` with the host clock.
 pub fn verify(request: &VerifyRequest, backend: &mut dyn Backend) -> Envelope {
     verify_with_clock(request, backend, &SystemClock)
+}
+
+/// Run `verify` with package inputs resolved by the caller.
+pub fn verify_with_resolved(
+    request: &VerifyRequest,
+    backend: &mut dyn Backend,
+    resolved: ResolvedInputs,
+) -> Envelope {
+    verify_impl(request, backend, &SystemClock, Some(resolved))
 }
 
 /// Run `verify` with an explicit clock (tests use a [`crate::clock::FixedClock`]).
@@ -28,6 +48,15 @@ pub fn verify_with_clock(
     request: &VerifyRequest,
     backend: &mut dyn Backend,
     clock: &dyn Clock,
+) -> Envelope {
+    verify_impl(request, backend, clock, None)
+}
+
+fn verify_impl(
+    request: &VerifyRequest,
+    backend: &mut dyn Backend,
+    clock: &dyn Clock,
+    resolved_inputs: Option<ResolvedInputs>,
 ) -> Envelope {
     let request_id = request.base.request_id.clone();
 
@@ -151,7 +180,9 @@ pub fn verify_with_clock(
 
     let mut _extract_guard: Option<TempSplitDir> = None;
     let (apk, splits, split_report) =
-        if raw_splits.is_empty() && apk_input.is_file() && !is_archive_path(&apk_input) {
+        if let Some(resolved) = resolved_inputs {
+            (resolved.apk, resolved.splits, resolved.split_report)
+        } else if raw_splits.is_empty() && apk_input.is_file() && !is_archive_path(&apk_input) {
             (apk_input.clone(), Vec::new(), None)
         } else {
             let mut inputs = Vec::with_capacity(1 + raw_splits.len());
