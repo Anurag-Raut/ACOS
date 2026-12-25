@@ -82,8 +82,8 @@ steps:
       timeout_ms: 20000
       ordered: true
       patterns:
-        - '^heads-up created rows=1 keys=8:heads-up$'
-        - '^heads-up timer key=8:heads-up delay=5700$'
+        - '^heads-up created rows=1 keys=dev.acos.fixtures.notifpermprobe:0:8:heads-up$'
+        - '^heads-up timer key=dev.acos.fixtures.notifpermprobe:0:8:heads-up delay=5700$'
   - assert_text:
       selector: {text: {exact: "Heads-up title"}}
       text: {exact: "Heads-up title"}
@@ -119,7 +119,7 @@ steps:
       tag: AcosSystemUI
       timeout_ms: 20000
       patterns:
-        - '^closed reason=swipe_up heads_up=8:heads-up$'
+        - '^closed reason=swipe_up heads_up=dev.acos.fixtures.notifpermprobe:0:8:heads-up$'
   - wait_for:
       selector: {id: state, text: {exact: "resume=1 pause=0 stop=0 focus=true"}}
       timeout_ms: 20000
@@ -153,7 +153,7 @@ steps:
       tag: AcosSystemUI
       timeout_ms: 30000
       patterns:
-        - '^tapped key=8:heads-up action=-1$'
+        - '^tapped key=dev.acos.fixtures.notifpermprobe:0:8:heads-up action=-1$'
   - assert_log:
       tag: AcosNotifProbe
       since_previous_step: false

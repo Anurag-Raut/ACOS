@@ -59,8 +59,8 @@ steps:
       timeout_ms: 20000
       ordered: true
       patterns:
-        - '^heads-up created rows=1 keys=8:heads-up$'
-        - '^heads-up timer key=8:heads-up delay=5700$'
+        - '^heads-up created rows=1 keys=dev.acos.fixtures.notifpermprobe:0:8:heads-up$'
+        - '^heads-up timer key=dev.acos.fixtures.notifpermprobe:0:8:heads-up delay=5700$'
   - assert_text:
       selector: {text: {exact: "Heads-up title"}}
       text: {exact: "Heads-up title"}
@@ -92,8 +92,8 @@ steps:
       timeout_ms: 20000
       ordered: true
       patterns:
-        - '^heads-up replaced rows=1 keys=11:heads-up-second$'
-        - '^heads-up timer key=11:heads-up-second delay=5700$'
+        - '^heads-up replaced rows=1 keys=dev.acos.fixtures.notifpermprobe:0:11:heads-up-second$'
+        - '^heads-up timer key=dev.acos.fixtures.notifpermprobe:0:11:heads-up-second delay=5700$'
   - service_ctl:
       module: system.notifications
       op: list
@@ -107,10 +107,10 @@ steps:
             - id: 11
               tag: heads-up-second
           heads_up:
-            - key: 11:heads-up-second
+            - key: dev.acos.fixtures.notifpermprobe:0:11:heads-up-second
               full_screen_intent: false
               critical_call: false
-          top_heads_up: 11:heads-up-second
+          top_heads_up: dev.acos.fixtures.notifpermprobe:0:11:heads-up-second
 
   - swipe:
       from: {x: 540, y: 280}
@@ -120,7 +120,7 @@ steps:
       tag: AcosSystemUI
       timeout_ms: 20000
       patterns:
-        - '^closed reason=swipe_up heads_up=11:heads-up-second$'
+        - '^closed reason=swipe_up heads_up=dev.acos.fixtures.notifpermprobe:0:11:heads-up-second$'
   - wait_for:
       selector: {id: state, text: {exact: "resume=1 pause=0 stop=0 focus=true"}}
       timeout_ms: 20000

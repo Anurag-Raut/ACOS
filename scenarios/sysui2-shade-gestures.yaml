@@ -82,7 +82,7 @@ steps:
   - assert_log:
       tag: AcosSystemUI
       patterns:
-        - '^shade created rows=1 keys=7:probe-notification$'
+        - '^shade created rows=1 keys=dev.acos.fixtures.notifpermprobe:0:7:probe-notification$'
       timeout_ms: 20000
 
   - swipe:
@@ -139,7 +139,7 @@ steps:
         value:
           shade:
             rows: 1
-            keys: ["7:probe-notification"]
+            keys: ["dev.acos.fixtures.notifpermprobe:0:7:probe-notification"]
             start_result: 0
   - wait_for:
       selector: {id: shade_row_0}

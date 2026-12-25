@@ -87,16 +87,16 @@ steps:
           shade:
             rows: 10
             keys:
-              - "101:std"
-              - "102:bigtext"
-              - "103:bigpicture"
-              - "104:inbox"
-              - "105:msg"
-              - "106:progress"
-              - "107:custom"
-              - "108:group-child"
-              - "109:group-summary"
-              - "110:ongoing"
+              - "dev.acos.fixtures.notifpermprobe:0:101:std"
+              - "dev.acos.fixtures.notifpermprobe:0:102:bigtext"
+              - "dev.acos.fixtures.notifpermprobe:0:103:bigpicture"
+              - "dev.acos.fixtures.notifpermprobe:0:104:inbox"
+              - "dev.acos.fixtures.notifpermprobe:0:105:msg"
+              - "dev.acos.fixtures.notifpermprobe:0:106:progress"
+              - "dev.acos.fixtures.notifpermprobe:0:107:custom"
+              - "dev.acos.fixtures.notifpermprobe:0:108:group-child"
+              - "dev.acos.fixtures.notifpermprobe:0:109:group-summary"
+              - "dev.acos.fixtures.notifpermprobe:0:110:ongoing"
             start_result: 0
 
   - wait_for:
@@ -126,7 +126,7 @@ steps:
       timeout_ms: 30000
       ordered: true
       patterns:
-        - '^tapped key=101:std action=0$'
+        - '^tapped key=dev.acos.fixtures.notifpermprobe:0:101:std action=0$'
         - '^TargetActivity opened from=action-101 action=dev\.acos\.fixtures\.notifpermprobe\.ACTION$'
 
   - service_ctl:
@@ -203,7 +203,7 @@ steps:
       timeout_ms: 30000
       ordered: true
       patterns:
-        - '^reply key=105:msg action=0 text=hi there$'
+        - '^reply key=dev.acos.fixtures.notifpermprobe:0:105:msg action=0 text=hi there$'
         - '^ReplyActivity reply=hi there from=reply-105$'
 
   - service_ctl:
@@ -273,7 +273,7 @@ steps:
       since_previous_step: false
       timeout_ms: 30000
       patterns:
-        - '^dismissed key=101:std$'
+        - '^dismissed key=dev.acos.fixtures.notifpermprobe:0:101:std$'
   - service_ctl:
       module: system.notifications
       op: list
@@ -337,7 +337,7 @@ steps:
         value:
           shade:
             rows: 1
-            keys: ["110:ongoing"]
+            keys: ["dev.acos.fixtures.notifpermprobe:0:110:ongoing"]
             start_result: 0
   - wait_for:
       selector: {id: shade_row_0}
@@ -353,7 +353,7 @@ steps:
       since_previous_step: false
       timeout_ms: 30000
       patterns:
-        - '^dismiss refused key=110:ongoing reason=ongoing$'
+        - '^dismiss refused key=dev.acos.fixtures.notifpermprobe:0:110:ongoing reason=ongoing$'
   - assert_text:
       selector: {text: {contains: "Ongoing title"}}
       text: {contains: "Ongoing title"}

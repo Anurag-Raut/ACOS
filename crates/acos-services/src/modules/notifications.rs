@@ -75,7 +75,7 @@ pub const SHADE_COMPONENT: &str = "com.android.systemui/.ShadeActivity";
 pub const SHADE_ACTIVITY: &str = "com.android.systemui.ShadeActivity";
 /// SYSUI1: the control op that opens the shade.
 pub const OPEN_SHADE: &str = "open_shade";
-/// SYSUI2: launch extra — one key per row, `"<id>:<tag>"` (`tag` may be empty).
+/// SYSUI2: launch extra — one key per row, `"<package>:<user>:<id>:<tag>"` (`tag` may be empty).
 pub const SHADE_EXTRA_KEYS: &str = "acos.shade.keys";
 /// SYSUI2: launch extra — one `android.title` per row.
 pub const SHADE_EXTRA_TITLES: &str = "acos.shade.titles";
@@ -205,6 +205,8 @@ pub struct PostedAction {
 pub struct PostedNotification {
     /// The posting package.
     pub package: String,
+    /// The posting user (`enqueueNotificationWithTag`'s `userId`).
+    pub user_id: i32,
     /// `NotificationManager.notify(id, …)`.
     pub id: i32,
     /// `notify(tag, id, …)`.
@@ -362,7 +364,7 @@ pub struct FiredNotification {
 /// One active heads-up entry, ranked by the stock `HeadsUpEntry.compareTo`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActiveHeadsUp {
-    /// The posted notification key (`<id>:<tag>`).
+    /// The posted notification key (`<package>:<user>:<id>:<tag>`).
     pub key: String,
     /// Monotonic post sequence (newest wins after the stock classes).
     pub seq: u64,
@@ -457,6 +459,7 @@ impl NotificationStore {
         // (package, tag, id) — `NotificationManagerService.enqueueNotification`.
         self.posted.retain(|posted| {
             !(posted.package == notification.package
+                && posted.user_id == notification.user_id
                 && posted.id == notification.id
                 && posted.tag == notification.tag)
         });
@@ -845,6 +848,7 @@ impl ServiceObject for NotificationsService {
                 let package = string(0);
                 let tag = args.get(2).and_then(WireValue::as_str).map(str::to_string);
                 let id = int(3);
+                let user_id = int(5);
                 let payload = args
                     .get(4)
                     .and_then(WireValue::as_parcelable)
@@ -870,7 +874,7 @@ impl ServiceObject for NotificationsService {
                     });
                 }
                 let importance = store.channel_importance(&package, facts.channel.as_deref());
-                let key = format!("{}:{}", id, tag.clone().unwrap_or_default());
+                let key = shade_key_for(&package, user_id, id, tag.as_deref());
                 let full_screen_intent = facts.full_screen_intent;
                 let critical_call = (facts.template.as_deref() == Some(CALL_STYLE_TEMPLATE)
                     && facts.call_type == Some(1))
@@ -878,6 +882,7 @@ impl ServiceObject for NotificationsService {
                         && facts.category.as_deref() == Some("call"));
                 let posted = store.post(PostedNotification {
                     package: package.clone(),
+                    user_id,
                     id,
                     tag,
                     channel: facts.channel,
@@ -1484,17 +1489,30 @@ impl Module for NotificationsModule {
     }
 }
 
-/// The shade row key of a posted notification: `"<id>:<tag>"` (`tag` may be
-/// empty; a notification posted without one still gets a stable key).
-fn shade_key(posted: &PostedNotification) -> String {
-    format!("{}:{}", posted.id, posted.tag.clone().unwrap_or_default())
+/// The shade row key of a notification: `"<package>:<user>:<id>:<tag>"`
+/// (`tag` may be empty). Package and user scope the key so two apps posting
+/// the same id/tag cannot address each other's rows.
+fn shade_key_for(package: &str, user_id: i32, id: i32, tag: Option<&str>) -> String {
+    format!("{package}:{user_id}:{id}:{}", tag.unwrap_or_default())
 }
 
-/// Parse a shade row key back into `(id, tag)`.
-fn shade_key_parts(key: &str) -> Option<(i32, Option<String>)> {
-    let (id, tag) = key.split_once(':')?;
-    let id = id.trim().parse::<i32>().ok()?;
+fn shade_key(posted: &PostedNotification) -> String {
+    shade_key_for(&posted.package, posted.user_id, posted.id, posted.tag.as_deref())
+}
+
+/// Parse a shade row key back into `(package, user, id, tag)`.
+fn shade_key_parts(key: &str) -> Option<(String, i32, i32, Option<String>)> {
+    let mut parts = key.splitn(4, ':');
+    let package = parts.next()?;
+    if package.is_empty() {
+        return None;
+    }
+    let user_id = parts.next()?.parse::<i32>().ok()?;
+    let id = parts.next()?.parse::<i32>().ok()?;
+    let tag = parts.next()?;
     Some((
+        package.to_string(),
+        user_id,
         id,
         if tag.is_empty() {
             None
@@ -1725,13 +1743,18 @@ fn shade_result_fires(
     let Some(crate::ams::Extra::String(key)) = facts.extras.get(SHADE_EXTRA_TAPPED) else {
         return Vec::new();
     };
-    let Some((id, tag)) = shade_key_parts(key) else {
+    let Some((package, user_id, id, tag)) = shade_key_parts(key) else {
         return Vec::new();
     };
     let Some(posted) = store
         .posted
         .iter()
-        .find(|posted| posted.id == id && posted.tag.as_deref() == tag.as_deref())
+        .find(|posted| {
+            posted.package == package
+                && posted.user_id == user_id
+                && posted.id == id
+                && posted.tag.as_deref() == tag.as_deref()
+        })
         .cloned()
     else {
         return Vec::new();
@@ -1813,6 +1836,8 @@ fn shade_result_fires(
 mod tests {
     use super::*;
 
+    const TEST_PACKAGE: &str = "dev.acos.fixtures.notifpermprobe";
+
     fn posted(
         id: i32,
         tag: Option<&str>,
@@ -1820,8 +1845,21 @@ mod tests {
         content_sender: Option<u64>,
         actions: Vec<PostedAction>,
     ) -> PostedNotification {
+        posted_by(TEST_PACKAGE, 0, id, tag, flags, content_sender, actions)
+    }
+
+    fn posted_by(
+        package: &str,
+        user_id: i32,
+        id: i32,
+        tag: Option<&str>,
+        flags: i32,
+        content_sender: Option<u64>,
+        actions: Vec<PostedAction>,
+    ) -> PostedNotification {
         PostedNotification {
-            package: "dev.acos.fixtures.notifpermprobe".into(),
+            package: package.into(),
+            user_id,
             id,
             tag: tag.map(str::to_string),
             channel: None,
@@ -1868,6 +1906,10 @@ mod tests {
         facts
     }
 
+    fn mod_key(package: &str, user_id: i32, id: i32, tag: Option<&str>) -> String {
+        shade_key_for(package, user_id, id, tag)
+    }
+
     #[test]
     fn shade_tap_fires_content_sender_and_cancels_dismissible() {
         let store = Arc::new(Mutex::new(NotificationStore::new("pkg")));
@@ -1876,7 +1918,7 @@ mod tests {
             .expect("lock")
             .posted
             .push(posted(7, Some("probe"), 0, Some(42), Vec::new()));
-        let fires = shade_result_fires(&store, &shade_facts("tap", Some("7:probe"), Some(-1)));
+        let fires = shade_result_fires(&store, &shade_facts("tap", Some(&mod_key(TEST_PACKAGE, 0, 7, Some("probe"))), Some(-1)));
         assert_eq!(fires.len(), 1);
         assert_eq!(fires[0].sender, 42);
         assert!(fires[0].fill_in.is_none());
@@ -1891,7 +1933,7 @@ mod tests {
             .expect("lock")
             .posted
             .push(posted(8, None, FLAG_ONGOING_EVENT, Some(43), Vec::new()));
-        let fires = shade_result_fires(&store, &shade_facts("tap", Some("8:"), None));
+        let fires = shade_result_fires(&store, &shade_facts("tap", Some(&mod_key(TEST_PACKAGE, 0, 8, None)), None));
         assert_eq!(fires.len(), 1);
         assert_eq!(fires[0].sender, 43);
         assert_eq!(store.lock().expect("lock").posted.len(), 1);
@@ -1905,8 +1947,8 @@ mod tests {
             .expect("lock")
             .posted
             .push(posted(9, Some("t"), 0, None, Vec::new()));
-        assert!(shade_result_fires(&store, &shade_facts("tap", Some("404:"), None)).is_empty());
-        assert!(shade_result_fires(&store, &shade_facts("tap", Some("9:t"), None)).is_empty());
+        assert!(shade_result_fires(&store, &shade_facts("tap", Some(&mod_key(TEST_PACKAGE, 0, 404, None)), None)).is_empty());
+        assert!(shade_result_fires(&store, &shade_facts("tap", Some(&mod_key(TEST_PACKAGE, 0, 9, Some("t"))), None)).is_empty());
         assert_eq!(store.lock().expect("lock").posted.len(), 1);
     }
 
@@ -1924,7 +1966,7 @@ mod tests {
                 Some(50),
                 vec![action(0, 51, &[]), action(1, 52, &[])],
             ));
-        let fires = shade_result_fires(&store, &shade_facts("action", Some("10:"), Some(1)));
+        let fires = shade_result_fires(&store, &shade_facts("action", Some(&mod_key(TEST_PACKAGE, 0, 10, None)), Some(1)));
         assert_eq!(fires.len(), 1);
         assert_eq!(fires[0].sender, 52);
         assert!(fires[0].fill_in.is_none());
@@ -1939,8 +1981,8 @@ mod tests {
             .expect("lock")
             .posted
             .push(posted(11, None, 0, Some(60), vec![action(0, 61, &[])]));
-        assert!(shade_result_fires(&store, &shade_facts("action", Some("11:"), Some(3))).is_empty());
-        assert!(shade_result_fires(&store, &shade_facts("action", Some("11:"), None)).is_empty());
+        assert!(shade_result_fires(&store, &shade_facts("action", Some(&mod_key(TEST_PACKAGE, 0, 11, None)), Some(3))).is_empty());
+        assert!(shade_result_fires(&store, &shade_facts("action", Some(&mod_key(TEST_PACKAGE, 0, 11, None)), None)).is_empty());
     }
 
     #[test]
@@ -1951,7 +1993,7 @@ mod tests {
             .expect("lock")
             .posted
             .push(posted(12, None, 0, Some(70), vec![action(0, 71, &["reply_key"])]));
-        let mut facts = shade_facts("reply", Some("12:"), Some(0));
+        let mut facts = shade_facts("reply", Some(&mod_key(TEST_PACKAGE, 0, 12, None)), Some(0));
         facts.extras.insert(
             SHADE_EXTRA_REPLY_KEY.to_string(),
             crate::ams::Extra::String("reply_key".into()),
@@ -1983,7 +2025,7 @@ mod tests {
             .expect("lock")
             .posted
             .push(posted(13, None, 0, Some(80), vec![action(0, 81, &["reply_key"])]));
-        let mut unknown = shade_facts("reply", Some("13:"), Some(0));
+        let mut unknown = shade_facts("reply", Some(&mod_key(TEST_PACKAGE, 0, 13, None)), Some(0));
         unknown.extras.insert(
             SHADE_EXTRA_REPLY_KEY.to_string(),
             crate::ams::Extra::String("other".into()),
@@ -1993,7 +2035,7 @@ mod tests {
             crate::ams::Extra::String("hi".into()),
         );
         assert!(shade_result_fires(&store, &unknown).is_empty());
-        let mut missing_text = shade_facts("reply", Some("13:"), Some(0));
+        let mut missing_text = shade_facts("reply", Some(&mod_key(TEST_PACKAGE, 0, 13, None)), Some(0));
         missing_text.extras.insert(
             SHADE_EXTRA_REPLY_KEY.to_string(),
             crate::ams::Extra::String("reply_key".into()),
@@ -2013,12 +2055,94 @@ mod tests {
                 .posted
                 .push(posted(15, Some("locked"), FLAG_ONGOING_EVENT, Some(91), Vec::new()));
         }
-        assert!(shade_result_fires(&store, &shade_facts("dismiss", Some("15:locked"), None)).is_empty());
+        assert!(shade_result_fires(&store, &shade_facts("dismiss", Some(&mod_key(TEST_PACKAGE, 0, 15, Some("locked"))), None)).is_empty());
         assert_eq!(store.lock().expect("lock").posted.len(), 2);
-        assert!(shade_result_fires(&store, &shade_facts("dismiss", Some("14:normal"), None)).is_empty());
+        assert!(shade_result_fires(&store, &shade_facts("dismiss", Some(&mod_key(TEST_PACKAGE, 0, 14, Some("normal"))), None)).is_empty());
         let remaining = store.lock().expect("lock");
         assert_eq!(remaining.posted.len(), 1);
         assert_eq!(remaining.posted[0].id, 15);
+    }
+
+    #[test]
+    fn shade_keys_scope_package_and_user_for_same_id_and_tag() {
+        let store = Arc::new(Mutex::new(NotificationStore::new("")));
+        let first = posted_by(
+            "dev.acos.fixtures.first",
+            0,
+            1,
+            Some("same"),
+            0,
+            Some(100),
+            vec![action(0, 101, &[])],
+        );
+        let second = posted_by(
+            "dev.acos.fixtures.second",
+            0,
+            1,
+            Some("same"),
+            0,
+            Some(200),
+            vec![action(0, 201, &["reply"])],
+        );
+        let first_key = shade_key(&first);
+        let second_key = shade_key(&second);
+        assert_ne!(first_key, second_key);
+        assert_eq!(
+            shade_key_parts(&second_key),
+            Some((
+                "dev.acos.fixtures.second".to_string(),
+                0,
+                1,
+                Some("same".to_string())
+            ))
+        );
+        assert_ne!(
+            shade_key_parts(&mod_key("dev.acos.fixtures.second", 10, 1, Some("same"))),
+            shade_key_parts(&second_key)
+        );
+        {
+            let mut store = store.lock().expect("lock");
+            store.posted.push(first.clone());
+            store.posted.push(second.clone());
+        }
+        // An unscoped legacy key or a key for another package must not match.
+        assert!(shade_result_fires(
+            &store,
+            &shade_facts("action", Some("1:same"), Some(0))
+        )
+        .is_empty());
+        assert!(shade_result_fires(
+            &store,
+            &shade_facts(
+                "action",
+                Some(&mod_key("dev.acos.fixtures.third", 0, 1, Some("same"))),
+                Some(0)
+            )
+        )
+        .is_empty());
+
+        let fires = shade_result_fires(&store, &shade_facts("action", Some(&second_key), Some(0)));
+        assert_eq!(fires.len(), 1);
+        assert_eq!(fires[0].sender, 201, "action goes to the second package");
+
+        let mut reply = shade_facts("reply", Some(&second_key), Some(0));
+        reply.extras.insert(
+            SHADE_EXTRA_REPLY_KEY.to_string(),
+            crate::ams::Extra::String("reply".into()),
+        );
+        reply.extras.insert(
+            SHADE_EXTRA_REPLY_TEXT.to_string(),
+            crate::ams::Extra::String("hello".into()),
+        );
+        let fires = shade_result_fires(&store, &reply);
+        assert_eq!(fires.len(), 1);
+        assert_eq!(fires[0].sender, 201, "reply goes to the second package");
+        assert!(fires[0].fill_in.is_some());
+
+        assert!(shade_result_fires(&store, &shade_facts("dismiss", Some(&second_key), None)).is_empty());
+        let remaining = store.lock().expect("lock");
+        assert_eq!(remaining.posted.len(), 1);
+        assert_eq!(remaining.posted[0].package, "dev.acos.fixtures.first");
     }
 
     #[test]
