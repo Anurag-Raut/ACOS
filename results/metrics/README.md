@@ -60,7 +60,7 @@ verified).
 | Verified tasks / GiB-min | 62.84² | 62.84² | 62.84² | 62.84² | 62.84² | 281.28 (diag.)¹⁴ | 274.14 (diag.)¹⁶ | not re-measured⁶ | 281.26¹⁹ | 292.46 (INCONCLUSIVE)²² | 271.25 | 268.53 | 298.06 |
 | Service modules | n/a³ | 24 | 28 | 29 | 31 | 32⁷ | 32⁷ | 32⁷ | 32⁷ | 33 (core + 32)²³ | 33 (core + 32)²⁶ | 35 (core + 34)²⁸ | 36 (core + 35)²⁹ |
 | Scenario YAML files at tag | 165 | 213 | 237 | 246 | 259⁴ | 305¹² | 361¹⁷ | 274⁸ | 376²⁰ | 408²³ | 444²⁶ | 508²⁸ | 656²⁹ |
-| Release matrix (`false_pass`) | 33 rows (0) | 34 rows (0) | 43 rows (0) | not run | not run | 72 rows (0)¹³ | 99 rows (0)¹⁸ | not run | Tier 1 46 items (0)²¹ | Tier 1 46 items (0)²⁴ | Tier 1 46 items (0)²⁶ | Tier 1 46 items (0)²⁸ | TIER1 |
+| Release matrix (`false_pass`) | 33 rows (0) | 34 rows (0) | 43 rows (0) | not run | not run | 72 rows (0)¹³ | 99 rows (0)¹⁸ | not run | Tier 1 46 items (0)²¹ | Tier 1 46 items (0)²⁴ | Tier 1 46 items (0)²⁶ | Tier 1 46 items (0)²⁸ | Tier 1 46 items (0)²⁹ |
 | Emulator gate | 12/12 better | 12/12 better | 12/12 better | not run | not run | not run | not run¹⁵ | 12/12 better⁹ | not run | not run²⁴ | not run²⁶ | not run²⁸ | not run²⁹ |
 | Release gate | RELGATE3 PASS | RELGATE4 + RELFIX4 PASS | RELGATE5 FAIL → RELGATE6 PASS | per-PR only | per-PR only | RC gate `e822fc38b` + clean-host `752ae89f3`, local¹³ | clean-host `60b0956c4`, local¹⁵ (2 initial failures fixed on `v080/gate-2fixes`) | METRICS-REFRESH A/B PASS | Metrics + Tier 1 PASS¹⁹ | INCONCLUSIVE²² | PASS | 2 regressions, owner accepted²⁸ | 1 regression, owner accepted²⁹ |
 

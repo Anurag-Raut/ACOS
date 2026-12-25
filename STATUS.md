@@ -1,6 +1,6 @@
 # ACOS — Status
 
-**As of 2026-12-25, HEAD `b0d824e59` (v0.11.0 release candidate, `release/0.11.0`)**
+**As of 2026-12-25, HEAD `ade27574a` (v0.11.0 release candidate, `release/0.11.0`)**
 
 ## v0.11.0 release candidate (2026-12-25)
 
