@@ -1019,3 +1019,195 @@ fn an_engine_mismatch_names_both_engines() {
     assert!(warning.message.contains("used `art`"), "{warning:?}");
     assert!(engine_mismatch_warning("art", "art").is_none());
 }
+
+#[test]
+fn every_step_type_rejects_an_unknown_key() {
+    let head = "version: 1\nname: unknown\napp: a.apk\nisolation: process\ndisplay: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}\nsteps:\n";
+    let cases = [
+        ("launch", "{activity: .MainActivity, bogus: true}"),
+        ("wait_for", "{selector: {id: a}, bogus: true}"),
+        ("wait", "{ms: 10, bogus: true}"),
+        ("tap", "{x: 1, y: 1, bogus: true}"),
+        ("long_press", "{x: 1, y: 1, bogus: true}"),
+        ("swipe", "{direction: up, bogus: true}"),
+        ("scroll_until", "{selector: {id: a}, direction: up, bogus: true}"),
+        ("type", "{text: hi, bogus: true}"),
+        ("key", "{key: back, bogus: true}"),
+        ("back", "{bogus: true}"),
+        ("rotate", "{orientation: portrait, bogus: true}"),
+        (
+            "assert_text",
+            "{selector: {id: a}, text: {exact: hi}, bogus: true}",
+        ),
+        ("assert_visible", "{selector: {id: a}, bogus: true}"),
+        ("assert_not_visible", "{selector: {id: a}, bogus: true}"),
+        (
+            "assert_state",
+            "{selector: {id: a}, visible: true, bogus: true}",
+        ),
+        ("assert_windows", "{order: [application], bogus: true}"),
+        ("assert_log", "{patterns: ['x'], bogus: true}"),
+        ("assert_no_crash", "{bogus: true}"),
+        (
+            "assert_screenshot",
+            "{baseline: x.png, tolerance: 0.1, bogus: true}",
+        ),
+        (
+            "assert_region",
+            "{x: 0, y: 0, w: 1, h: 1, hash: ab, bogus: true}",
+        ),
+        ("capture", "{name: shot, bogus: true}"),
+        ("record", "{action: status, bogus: true}"),
+        ("reset", "{scope: app, bogus: true}"),
+        ("set_network", "{offline: true, bogus: true}"),
+        (
+            "set_permission",
+            "{permission: android.permission.INTERNET, state: grant, bogus: true}",
+        ),
+        ("set_locale", "{locale: en-US, bogus: true}"),
+        ("set_density", "{density_dpi: 420, bogus: true}"),
+        ("set_theme", "{theme: dark, bogus: true}"),
+        (
+            "set_time",
+            "{timestamp: '2035-01-01T00:00:00Z', bogus: true}",
+        ),
+        ("call_activity_method", "{method: hook, bogus: true}"),
+        ("service_ctl", "{module: ui, op: set_theme, bogus: true}"),
+        ("dev_server", "{op: stop, bogus: true}"),
+        ("assert_tree", "{record: a, bogus: true}"),
+        ("assert_js_error", "{none: true, bogus: true}"),
+    ];
+    for (kind, body) in cases {
+        let yaml = format!("{head}  - {kind}: {body}\n");
+        let error = Scenario::from_yaml_str(&yaml)
+            .expect_err(&format!("{kind} must reject an unknown key"));
+        assert!(
+            error.errors.iter().any(|e| {
+                e.code == ErrorCode::InvalidScenario
+                    && e.path.contains(&format!("steps[0].{kind}"))
+                    && e.message.contains("unknown field `bogus`")
+                    && e.message.contains(&format!("steps[0].{kind}"))
+            }),
+            "{kind}: {:?}",
+            error.errors
+        );
+    }
+}
+
+#[test]
+fn scenario_and_nested_input_types_reject_unknown_keys() {
+    let head = "version: 1\nname: unknown\napp: a.apk\nisolation: process\ndisplay: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}\n";
+    let cases = [
+        (
+            format!("{head}bogus: true\nsteps:\n  - wait: {{ms: 1}}\n"),
+            "$.bogus",
+        ),
+        (
+            format!("{head}output: {{bogus: true}}\nsteps:\n  - wait: {{ms: 1}}\n"),
+            "$.output.bogus",
+        ),
+        (
+            format!(
+                "{head}expectation: fail\nexpect_error: {{code: TIMEOUT, bogus: true}}\nsteps:\n  - wait: {{ms: 1}}\n"
+            ),
+            "$.expect_error.bogus",
+        ),
+        (
+            format!("{head}steps:\n  - bogus_step: {{}}\n"),
+            "steps[0].bogus_step",
+        ),
+        (
+            format!("{head}steps:\n  - wait: {{ms: 1}}\n    bogus: true\n"),
+            "steps[0].bogus",
+        ),
+        (
+            format!(
+                "{head}steps:\n  - wait_for:\n      selector: {{id: a, bogus: true}}\n"
+            ),
+            "steps[0].wait_for.selector.bogus",
+        ),
+        (
+            format!(
+                "{head}steps:\n  - assert_text:\n      selector: {{id: a}}\n      text: {{exact: hi, bogus: true}}\n"
+            ),
+            "steps[0].assert_text.text.bogus",
+        ),
+        (
+            format!(
+                "{head}steps:\n  - assert_screenshot:\n      baseline: x.png\n      tolerance: 0.1\n      region_masks:\n        - bounds: [0, 0, 1, 1]\n          bogus: true\n"
+            ),
+            "steps[0].assert_screenshot.region_masks[0].bogus",
+        ),
+        (
+            format!(
+                "{head}steps:\n  - set_network:\n      rules:\n        - url: a\n          status: 200\n          bogus: true\n"
+            ),
+            "steps[0].set_network.rules[0].bogus",
+        ),
+        (
+            format!(
+                "{head}steps:\n  - launch:\n      extras:\n        x: {{type: int, value: 1, bogus: true}}\n"
+            ),
+            "steps[0].launch.extras.x.bogus",
+        ),
+    ];
+    for (yaml, expected_path) in cases {
+        let error = Scenario::from_yaml_str(&yaml)
+            .expect_err(&format!("{expected_path} must be rejected"));
+        assert!(
+            error.errors.iter().any(|e| {
+                e.code == ErrorCode::InvalidScenario
+                    && e.path == expected_path
+                    && e.message.contains("unknown field")
+            }),
+            "{expected_path}: {:?}",
+            error.errors
+        );
+    }
+}
+
+#[test]
+fn wait_for_text_beside_selector_names_the_right_form() {
+    let yaml = "version: 1\nname: wrong\napp: a.apk\nisolation: process\ndisplay: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}\nsteps:\n  - wait_for:\n      selector: {id: label}\n      text: {contains: hello}\n      timeout_ms: 100\n";
+    let error = Scenario::from_yaml_str(yaml).expect_err("text beside selector is rejected");
+    let error = error
+        .errors
+        .iter()
+        .find(|e| e.path == "steps[0].wait_for.text")
+        .expect("error names the step and key");
+    assert_eq!(error.code, ErrorCode::InvalidScenario);
+    assert!(error.message.contains("unknown field `text`"), "{}", error.message);
+    assert!(error.message.contains("steps[0].wait_for"), "{}", error.message);
+    assert!(
+        error.message.contains("selector: {id: ..., text: {...}}"),
+        "{}",
+        error.message
+    );
+    let good = "version: 1\nname: good\napp: a.apk\nisolation: process\ndisplay: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}\nsteps:\n  - wait_for: {selector: {id: label, text: {contains: hello}}, timeout_ms: 100}\n";
+    let scenario = Scenario::from_yaml_str(good).expect("text inside selector is valid");
+    assert!(scenario.validate().is_ok(), "{:?}", scenario.validate());
+}
+
+#[test]
+fn protocol_input_types_and_schemas_reject_unknown_keys() {
+    use acos_protocol::schema::schema_value;
+    let base = r#"{"request_id": "r1"}"#;
+    let request = format!(r#"{{"base": {base}, "path": "a.dex", "bogus": true}}"#);
+    let error = serde_json::from_str::<acos_protocol::commands::RunDexRequest>(&request)
+        .expect_err("unknown request key is rejected");
+    assert!(error.to_string().contains("bogus"), "{error}");
+    let schema = schema_value::<acos_protocol::commands::RunDexRequest>();
+    assert_eq!(schema["additionalProperties"], serde_json::json!(false));
+    for (name, schema) in [
+        ("scenario", schema_value::<Scenario>()),
+        ("action-request", schema_value::<acos_protocol::commands::ActionRequest>()),
+        ("assert-request", schema_value::<acos_protocol::commands::AssertRequest>()),
+        ("observe-request", schema_value::<acos_protocol::commands::ObserveRequest>()),
+    ] {
+        assert_eq!(
+            schema["additionalProperties"],
+            serde_json::json!(false),
+            "{name} must close its top-level object"
+        );
+    }
+}

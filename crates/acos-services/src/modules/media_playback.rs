@@ -3,14 +3,14 @@ use std::fs::File;
 use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use acos_aidl::MethodInfo;
 use acos_parcel::{BinderId, Parcel, ParcelFd};
 use serde_json::{json, Value as JsonValue};
 use sha2::{Digest, Sha256};
 
-use crate::ams::{Extra, IntentFacts};
+use crate::ams::IntentFacts;
 use crate::error::{Result, ServiceError};
 use crate::exception::write_no_exception;
 use crate::host::{CallResult, CompositorSlot, NodeRegistrar, PendingDelivery, ServiceHost, ServiceObject};
@@ -20,6 +20,9 @@ use crate::module::{
 };
 use crate::refs::GuestRefs;
 use crate::value::Value;
+
+mod effects;
+mod sink;
 
 pub const MODULE_ID: &str = "media.playback";
 
@@ -45,6 +48,7 @@ pub const AUDIO_FOCUS_DISPATCHER_DESCRIPTOR: &str = "android.media.IAudioFocusDi
 const CBLK_HEADER_BYTES: usize = 0xe8;
 const CBLK_OFF_SERVER: u64 = 0x00;
 const CBLK_OFF_FUTEX: u64 = 0x08;
+const CBLK_OFF_START_THRESHOLD: u64 = 0xac;
 const CBLK_OFF_FLAGS: u64 = 0xb0;
 const CBLK_OFF_FRONT: u64 = 0xb8;
 const CBLK_OFF_REAR: u64 = 0xbc;
@@ -52,7 +56,6 @@ const CBLK_OFF_STATIC_SEQ: u64 = 0xdc;
 const CBLK_OFF_STATIC_POS: u64 = 0xe0;
 const CBLK_OFF_STATIC_LOOP: u64 = 0xe4;
 const CBLK_FLAG_INVALID: u32 = 0x04;
-const CBLK_FLAG_FUTEX_WAKE: u32 = 0x100;
 
 const MAX_EVENTS: usize = 128;
 const MAX_TRANSFER_BYTES: usize = 16 * 1024 * 1024;
@@ -61,9 +64,12 @@ const MAX_CAPTURED_PCM_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CODEC_CLIENTS: usize = 64;
 const EX_SERVICE_SPECIFIC: i32 = -8;
 const STATUS_NO_INIT: i32 = -19;
+const STATUS_NAME_NOT_FOUND: i32 = -2;
 const STATUS_BAD_VALUE: i32 = -22;
+const STATUS_INVALID_OPERATION: i32 = -38;
 const DEFAULT_SAMPLE_RATE: i32 = 48_000;
-const DEFAULT_STREAM_FRAMES: usize = 4096;
+const OUTPUT_FRAMES: usize = 960;
+const OUTPUT_LATENCY_MS: i32 = 20;
 const PRIMARY_OUTPUT_HANDLE: i32 = 2;
 const SPEAKER_DEVICE_ID: i32 = 1;
 const STREAM_COUNT: usize = 12;
@@ -98,9 +104,15 @@ const TX_AF_STREAM_MUTE: u32 = 16;
 const TX_AF_SET_MODE: u32 = 17;
 const TX_AF_GET_PARAMETERS: u32 = 22;
 const TX_AF_REGISTER_CLIENT: u32 = 23;
+const TX_AF_GET_INPUT_BUFFER_SIZE: u32 = 24;
 const TX_AF_NEW_AUDIO_UNIQUE_ID: u32 = 35;
 const TX_AF_ACQUIRE_AUDIO_SESSION_ID: u32 = 36;
 const TX_AF_RELEASE_AUDIO_SESSION_ID: u32 = 37;
+const TX_AF_QUERY_NUMBER_EFFECTS: u32 = 38;
+const TX_AF_QUERY_EFFECT: u32 = 39;
+const TX_AF_GET_EFFECT_DESCRIPTOR: u32 = 40;
+const TX_AF_CREATE_EFFECT: u32 = 41;
+const TX_AF_CREATE_RECORD: u32 = 2;
 const TX_AF_GET_PRIMARY_OUTPUT_SAMPLING_RATE: u32 = 45;
 const TX_AF_GET_PRIMARY_OUTPUT_FRAME_COUNT: u32 = 46;
 const TX_AF_GET_AUDIO_HW_SYNC_FOR_SESSION: u32 = 53;
@@ -127,6 +139,7 @@ const TX_AP_IS_DIRECT_OUTPUT_SUPPORTED: u32 = 42;
 const TX_AP_LIST_AUDIO_PORTS: u32 = 43;
 const TX_AP_LIST_DECLARED_DEVICE_PORTS: u32 = 44;
 const TX_AP_GET_AUDIO_PORT: u32 = 45;
+const TX_AP_LIST_AUDIO_PATCHES: u32 = 48;
 const TX_AP_REGISTER_CLIENT: u32 = 50;
 const TX_AP_SET_AUDIO_PORT_CALLBACKS_ENABLED: u32 = 51;
 const TX_AP_SET_AUDIO_VOLUME_GROUP_CALLBACKS_ENABLED: u32 = 52;
@@ -266,6 +279,8 @@ fn manifest_ref() -> &'static ModuleManifest {
 enum TrackState {
     Stopped,
     Playing,
+    /// Stopped by the client: the rest of the buffer still plays.
+    Stopping,
     Paused,
     Released,
 }
@@ -275,6 +290,7 @@ impl TrackState {
         match self {
             Self::Stopped => "stopped",
             Self::Playing => "playing",
+            Self::Stopping => "stopping",
             Self::Paused => "paused",
             Self::Released => "released",
         }
@@ -301,6 +317,8 @@ struct AudioTrackRecord {
     id: u32,
     port_id: i32,
     session_id: i32,
+    /// Its client called `acquireAudioSessionId`.
+    holds_session: bool,
     owner_pid: i32,
     stream_type: i32,
     sample_rate: i32,
@@ -313,11 +331,8 @@ struct AudioTrackRecord {
     state: TrackState,
     cblk_file: Option<File>,
     static_file: Option<(File, u64, usize)>,
-    static_captured: bool,
-    static_state_seq: u32,
     frames_written: u64,
     non_silent_frames: u64,
-    server_head: u32,
     head_advanced: bool,
     underruns: u64,
     read_errors: u64,
@@ -327,7 +342,7 @@ struct AudioTrackRecord {
     pcm_hasher: Sha256,
     captured_pcm: VecDeque<u8>,
     captured_pcm_dropped: u64,
-    last_tick_at: Option<Instant>,
+    clock: sink::SinkClock,
 }
 
 const MAX_TRACK_CAPTURED_PCM_BYTES: usize = 512 * 1024;
@@ -467,28 +482,7 @@ impl AudioTrackRecord {
         self.static_file = None;
         self.captured_pcm.clear();
         self.state = TrackState::Released;
-    }
-
-    fn static_capture_job(&self) -> Option<(File, u64, usize)> {
-        if self.mode != TrackMode::Static || self.static_captured {
-            return None;
-        }
-        let (file, offset, len) = self.static_file.as_ref()?;
-        let expected = self.frame_count.saturating_mul(self.frame_size).min(*len);
-        let cloned = file.try_clone().ok()?;
-        Some((cloned, *offset, expected))
-    }
-
-    fn finish_static_capture(&mut self, capture: &mut PcmCapture, result: std::io::Result<Vec<u8>>) {
-        match result {
-            Ok(bytes) => {
-                self.ingest_pcm_bytes(capture, &bytes);
-                self.static_captured = true;
-            }
-            Err(_) => {
-                self.read_errors = self.read_errors.saturating_add(1);
-            }
-        }
+        self.clock.active = false;
     }
 
     fn pcm_format(&self) -> PcmFormat {
@@ -595,101 +589,6 @@ impl AudioTrackRecord {
         }
     }
 
-    fn pump(&mut self, capture: &mut PcmCapture) {
-        if self.state != TrackState::Playing || self.cblk_file.is_none() {
-            return;
-        }
-        match self.mode {
-            TrackMode::Static => self.advance_static_head(),
-            TrackMode::Stream => self.pump_stream(capture),
-        }
-        self.last_tick_at = Some(Instant::now());
-    }
-
-    fn advance_static_head(&mut self) {
-        if !self.static_captured {
-            return;
-        }
-        let target = u32::try_from(self.frame_count).unwrap_or(u32::MAX);
-        if self.server_head < target {
-            self.server_head = target;
-            self.static_state_seq = self.static_state_seq.wrapping_add(2);
-            self.write_cblk_u32(CBLK_OFF_SERVER, self.server_head);
-            self.write_cblk_u32(CBLK_OFF_STATIC_POS, self.server_head);
-            self.write_cblk_u32(CBLK_OFF_STATIC_LOOP, 0);
-            self.write_cblk_u32(CBLK_OFF_STATIC_SEQ, self.static_state_seq);
-            self.write_cblk_u32(CBLK_OFF_FRONT, 1);
-            self.head_advanced = true;
-        }
-    }
-
-    fn read_fifo(&self, front: u32, to_read: usize) -> (Vec<u8>, usize) {
-        let Some(file) = self.cblk_file.as_ref() else {
-            return (Vec::new(), 0);
-        };
-        let fs = self.frame_size;
-        let mask = self.frame_count - 1;
-        let idx = (front as usize) & mask;
-        let first = to_read.min(self.frame_count - idx);
-        let mut linear = vec![0u8; to_read * fs];
-        let first_off = (CBLK_HEADER_BYTES + idx * fs) as u64;
-        if file.read_exact_at(&mut linear[..first * fs], first_off).is_err() {
-            return (Vec::new(), 0);
-        }
-        let mut frames_read = first;
-        if to_read > first
-            && file
-                .read_exact_at(&mut linear[first * fs..to_read * fs], CBLK_HEADER_BYTES as u64)
-                .is_ok()
-        {
-            frames_read = to_read;
-        }
-        linear.truncate(frames_read * fs);
-        (linear, frames_read)
-    }
-
-    fn pump_stream(&mut self, capture: &mut PcmCapture) {
-        if self.frame_count == 0 || !self.frame_count.is_power_of_two() {
-            return;
-        }
-        let rear = self.read_cblk_u32(CBLK_OFF_REAR);
-        let front = self.read_cblk_u32(CBLK_OFF_FRONT);
-        let avail = rear.wrapping_sub(front) as usize;
-        let to_read = avail.min(self.frame_count);
-        if to_read == 0 {
-            let now = Instant::now();
-            if let Some(prev) = self.last_tick_at {
-                let dt_ms = now.saturating_duration_since(prev).as_millis() as u64;
-                if dt_ms >= 25 && self.frames_written > u64::from(self.server_head) {
-                    self.server_head = self.frames_written.min(u64::from(u32::MAX)) as u32;
-                    self.write_cblk_u32(CBLK_OFF_SERVER, self.server_head);
-                    self.head_advanced = true;
-                }
-            }
-            return;
-        }
-        let (bytes, frames_read) = self.read_fifo(front, to_read);
-        if frames_read < to_read {
-            self.read_errors = self.read_errors.saturating_add(1);
-        }
-        if frames_read == 0 {
-            return;
-        }
-        self.ingest_pcm_bytes(capture, &bytes);
-        let advanced = frames_read as u32;
-        self.write_cblk_u32(CBLK_OFF_FRONT, front.wrapping_add(advanced));
-        self.server_head = self.server_head.wrapping_add(advanced);
-        self.write_cblk_u32(CBLK_OFF_SERVER, self.server_head);
-        self.head_advanced = true;
-        if let Some(file) = self.cblk_file.as_ref() {
-            let _ = acos_shm::set_bit_and_wake(file, CBLK_OFF_FUTEX, 1, 1);
-        }
-        let flags = self.read_cblk_u32(CBLK_OFF_FLAGS);
-        if flags & CBLK_FLAG_FUTEX_WAKE != 0 {
-            self.write_cblk_u32(CBLK_OFF_FLAGS, flags & !CBLK_FLAG_FUTEX_WAKE);
-        }
-    }
-
     fn rms_db(&self) -> f64 {
         rms_db_of(self.sum_sq, self.sample_count)
     }
@@ -714,7 +613,7 @@ impl AudioTrackRecord {
             "state": self.state.as_str(),
             "frames_written": self.frames_written,
             "non_silent_frames": self.non_silent_frames,
-            "server_head": self.server_head,
+            "server_head": self.clock.released,
             "head_advanced": self.head_advanced,
             "peak_pcm": self.peak_pcm,
             "rms_db": self.rms_db(),
@@ -853,30 +752,26 @@ impl CodecClientRecord {
 struct MediaPlaybackState {
     profile: Profile,
     detached: bool,
-    mode: i32,
+    /// The Session's one owner of stream volume, mute and audio mode, shared
+    /// with the core `audio` service and `media.session`.
+    shared: SharedAudio,
     ringer_mode_external: i32,
     ringer_mode_internal: i32,
     master_volume: f32,
-    master_mute: bool,
     speakerphone_on: bool,
     bluetooth_sco_on: bool,
     bluetooth_a2dp_on: bool,
-    stream_volumes: [i32; STREAM_COUNT],
-    stream_min_volumes: [i32; STREAM_COUNT],
-    stream_max_volumes: [i32; STREAM_COUNT],
-    stream_mutes: [bool; STREAM_COUNT],
     tracks: Vec<AudioTrackRecord>,
     next_track_id: u32,
     next_unique_id: i32,
-    next_session_id: i32,
+    /// `acquireAudioSessionId` counts per session and process.
+    session_refs: BTreeMap<(i32, i32), u32>,
     next_port_id: i32,
     focus_stack: Vec<FocusClient>,
-    players: crate::misc::PlayerTracker,
+    effects: effects::EffectTable,
     refs: GuestRefs,
-    sound_effects: Vec<(i32, i32)>,
     events: VecDeque<JsonValue>,
     injected_errors: BTreeMap<String, i32>,
-    pending_broadcasts: Vec<IntentFacts>,
     last_attr: OutputAttrSummary,
     active_outputs: i32,
     capture: PcmCapture,
@@ -888,43 +783,27 @@ struct MediaPlaybackState {
 }
 
 impl MediaPlaybackState {
-    fn new(profile: Profile) -> Self {
-        let mut volumes = [10i32; STREAM_COUNT];
-        let max_volumes = [15i32; STREAM_COUNT];
-        let min_volumes = [0i32; STREAM_COUNT];
-        volumes[0] = 5;
-        volumes[1] = 7;
-        volumes[2] = 7;
-        volumes[3] = 10;
-        volumes[4] = 7;
-        volumes[5] = 7;
+    fn new(profile: Profile, shared: SharedAudio) -> Self {
         Self {
             profile,
             detached: false,
-            mode: 0,
+            shared,
             ringer_mode_external: 2,
             ringer_mode_internal: 2,
             master_volume: 1.0,
-            master_mute: false,
             speakerphone_on: false,
             bluetooth_sco_on: false,
             bluetooth_a2dp_on: false,
-            stream_volumes: volumes,
-            stream_min_volumes: min_volumes,
-            stream_max_volumes: max_volumes,
-            stream_mutes: [false; STREAM_COUNT],
             tracks: Vec::new(),
             next_track_id: 1,
             next_unique_id: 100,
-            next_session_id: 1,
+            session_refs: BTreeMap::new(),
             next_port_id: 10,
             focus_stack: Vec::new(),
-            players: crate::misc::PlayerTracker::default(),
+            effects: effects::EffectTable::default(),
             refs: GuestRefs::new(),
-            sound_effects: Vec::new(),
             events: VecDeque::new(),
             injected_errors: BTreeMap::new(),
-            pending_broadcasts: Vec::new(),
             last_attr: OutputAttrSummary::default(),
             active_outputs: 0,
             capture: PcmCapture::new(profile == Profile::Real),
@@ -941,16 +820,17 @@ impl MediaPlaybackState {
         for track in &mut self.tracks {
             track.clear_stats();
         }
+        self.effects.reset();
         self.capture.clear();
         self.retired = RetiredTotals::default();
         self.events.clear();
-        self.sound_effects.clear();
         self.injected_errors.clear();
         self.scripted_video_frames = 0;
         self.scripted_frame_source = None;
     }
 
     fn release_track(&mut self, track_id: u32) -> bool {
+        self.pump_playing();
         let Some(track) = self
             .tracks
             .iter_mut()
@@ -961,10 +841,12 @@ impl MediaPlaybackState {
         track.release_resources();
         self.push_event("track_release", json!({ "track_id": track_id }));
         self.prune_released();
+        self.publish_music_active();
         true
     }
 
     fn release_tracks_where(&mut self, kind: &str, pred: impl Fn(&AudioTrackRecord) -> bool) -> usize {
+        self.pump_playing();
         let ids: Vec<u32> = self
             .tracks
             .iter()
@@ -978,7 +860,50 @@ impl MediaPlaybackState {
             self.push_event(kind, json!({ "track_id": id }));
         }
         self.prune_released();
+        self.publish_music_active();
         ids.len()
+    }
+
+    /// Count one `acquireAudioSessionId` of the calling process. An
+    /// `AudioTrack` makes this call right after its creation.
+    fn acquire_audio_session(&mut self, session: i32) {
+        let pid = acos_parcel::calling_pid();
+        *self.session_refs.entry((session, pid)).or_insert(0) += 1;
+        let new = |t: &&mut AudioTrackRecord| {
+            t.session_id == session && t.owner_pid == pid && !t.holds_session
+        };
+        if let Some(track) = self.tracks.iter_mut().find(new) {
+            track.holds_session = true;
+        }
+    }
+
+    /// Drop one `acquireAudioSessionId` of the calling process. The destructor
+    /// of an `AudioTrack` stops the track and then makes this call; an
+    /// `AudioEffect` makes it too. A track is gone when the process holds the
+    /// session fewer times than it has tracks in it: this is the oldest track
+    /// that does not play.
+    fn release_audio_session(&mut self, session: i32) {
+        let pid = acos_parcel::calling_pid();
+        let Some(count) = self.session_refs.get_mut(&(session, pid)) else {
+            self.release_tracks_where("track_release", |t| t.session_id == session);
+            return;
+        };
+        *count -= 1;
+        let count = *count as usize;
+        if count == 0 {
+            self.session_refs.remove(&(session, pid));
+        }
+        let mut holders: Vec<&AudioTrackRecord> = self
+            .tracks
+            .iter()
+            .filter(|t| t.session_id == session && t.owner_pid == pid && t.holds_session)
+            .filter(|t| t.state != TrackState::Released)
+            .collect();
+        if holders.len() > count {
+            holders.sort_by_key(|t| t.state == TrackState::Playing);
+            let gone = holders[0].id;
+            self.release_track(gone);
+        }
     }
 
     fn prune_released(&mut self) {
@@ -999,6 +924,12 @@ impl MediaPlaybackState {
             self.retired.absorb(&old);
             released -= 1;
         }
+    }
+
+    fn live_track(&mut self, track_id: u32) -> Option<&mut AudioTrackRecord> {
+        self.tracks
+            .iter_mut()
+            .find(|t| t.id == track_id && t.state != TrackState::Released)
     }
 
     fn focus_binder_in_use(&self, id: BinderId) -> bool {
@@ -1033,8 +964,10 @@ impl MediaPlaybackState {
         self.injected_errors.remove(target)
     }
 
-    fn is_music_active(&self) -> bool {
-        self.tracks.iter().any(|t| t.state == TrackState::Playing)
+    /// Tell the shared audio state whether a track plays now
+    /// (`IAudioService.isMusicActive` and the `musicOnly` volume keys).
+    fn publish_music_active(&self) {
+        lock_audio(&self.shared).set_music_active(self.any_playing());
     }
 
     fn pump_playing(&mut self) {
@@ -1043,20 +976,31 @@ impl MediaPlaybackState {
             capture,
             ..
         } = self;
+        let now = sink::sink_now();
+        let was_active = tracks.iter().any(AudioTrackRecord::is_active);
         for track in tracks.iter_mut() {
-            track.pump(capture);
+            track.pump(capture, now);
+        }
+        if was_active && !self.any_playing() {
+            self.publish_music_active();
         }
     }
 
     fn any_playing(&self) -> bool {
-        self.tracks.iter().any(|t| t.state == TrackState::Playing)
+        self.tracks.iter().any(AudioTrackRecord::is_active)
     }
 
-    fn stream_index(&self, stream: i32) -> usize {
-        if (0..STREAM_COUNT as i32).contains(&stream) {
-            stream as usize
-        } else {
-            STREAM_MUSIC as usize
+    /// The profile's label. It names every effect that was enabled while the
+    /// samples were measured, because no effect changes a sample here.
+    fn fidelity(&self) -> String {
+        let base = fidelity_label(self.profile);
+        if self.effects.note().is_none() {
+            return base.to_string();
+        }
+        let mark = format!("effects-unprocessed:{}", effects::DYNAMICS_PROCESSING);
+        match base.strip_suffix(')') {
+            Some(open) => format!("{open},{mark})"),
+            None => format!("{base}({mark})"),
         }
     }
 
@@ -1081,14 +1025,14 @@ impl MediaPlaybackState {
             total_underruns = total_underruns.saturating_add(track.underruns);
             total_read_errors = total_read_errors.saturating_add(track.read_errors);
             any_head_advanced |= track.head_advanced;
-            if track.state == TrackState::Playing {
+            if track.is_active() {
                 active_tracks += 1;
             }
         }
         let combined_sha256 = self.capture.sha256_hex();
         let tracks_json: Vec<JsonValue> = self.tracks.iter().map(AudioTrackRecord::to_json).collect();
         json!({
-            "fidelity": fidelity_label(self.profile),
+            "fidelity": self.fidelity(),
             "has_audio_frames": total_frames > 0,
             "has_non_silent_audio": total_non_silent > 0,
             "head_advanced": any_head_advanced,
@@ -1104,6 +1048,8 @@ impl MediaPlaybackState {
             "retired_tracks": self.retired.tracks,
             "live_fds": self.live_fds(),
             "tracks": tracks_json,
+            "effects": self.effects.to_json(),
+            "effects_note": self.effects.note(),
         })
     }
 
@@ -1120,7 +1066,7 @@ impl MediaPlaybackState {
             .map(CodecClientRecord::to_json)
             .collect();
         json!({
-            "fidelity": fidelity_label(self.profile),
+            "fidelity": self.fidelity(),
             "active_count": active.len(),
             "active": active,
             "seen_total": self.codec_clients.len(),
@@ -1146,10 +1092,10 @@ impl MediaPlaybackState {
         json!({
             "module": MODULE_ID,
             "profile": self.profile.as_str(),
-            "fidelity": fidelity_label(self.profile),
-            "mode": self.mode,
-            "is_music_active": self.is_music_active(),
-            "stream_volumes": self.stream_volumes,
+            "fidelity": self.fidelity(),
+            "mode": lock_audio(&self.shared).mode(),
+            "is_music_active": self.any_playing(),
+            "stream_volumes": lock_audio(&self.shared).stream_volumes(),
             "focus_owner": focus_owner,
             "focus_stack_len": self.focus_stack.len(),
             "events_count": self.events.len(),
@@ -1166,6 +1112,8 @@ impl MediaPlaybackState {
             "has_video_frames": video_frames > 0,
             "has_at_least_3_video_frames": video_frames >= 3,
             "codecs": active_codecs,
+            "effects": audio["effects"],
+            "effects_note": audio["effects_note"],
             "audio": audio,
         })
     }
@@ -1271,6 +1219,14 @@ fn encode_wav_bytes(pcm: &[u8], format: PcmFormat) -> Vec<u8> {
 }
 
 fn lock(state: &Arc<Mutex<MediaPlaybackState>>) -> MutexGuard<'_, MediaPlaybackState> {
+    state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+type SharedAudio = Arc<Mutex<crate::misc::AudioState>>;
+
+fn lock_audio(state: &SharedAudio) -> MutexGuard<'_, crate::misc::AudioState> {
     state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1554,6 +1510,9 @@ fn read_optional_shared_file_region(
             let borrowed = p.borrowed_file_descriptor(raw_fd).ok_or_else(|| {
                 rejected("createTrack: shared buffer descriptor is not owned by the request")
             })?;
+            if !ParcelFd::is_shared_memory(borrowed) {
+                return Err(rejected("createTrack: shared buffer is not shared memory"));
+            }
             let duped = ParcelFd::dup(borrowed).map_err(|e| {
                 rejected(format!("createTrack: cannot duplicate shared buffer descriptor: {e}"))
             })?;
@@ -1637,6 +1596,14 @@ fn channel_count_from_layout(tag: i32, mask: i32) -> usize {
     bits.clamp(1, 8)
 }
 
+/// `AudioSystem::calculateMinFrameCount` for this output: two mixer buffers.
+fn min_stream_frames(sample_rate: i32) -> usize {
+    let rate = usize::try_from(sample_rate).unwrap_or(1);
+    let output_rate = DEFAULT_SAMPLE_RATE as usize;
+    let source = OUTPUT_FRAMES.saturating_mul(rate) / output_rate;
+    2 * if rate == output_rate { source } else { source.saturating_add(2) }
+}
+
 fn sample_format_info(pcm_type: i8) -> (usize, bool) {
     match pcm_type {
         0 => (8, false),
@@ -1662,50 +1629,80 @@ fn build_focus_delivery(target: BinderId, focus_change: i32, client_id: &str) ->
     }
 }
 
-fn build_volume_broadcast(stream: i32, value: i32, prev_value: i32) -> IntentFacts {
-    let mut extras = BTreeMap::new();
-    extras.insert(
-        "android.media.EXTRA_VOLUME_STREAM_TYPE".to_string(),
-        Extra::Int(stream),
-    );
-    extras.insert(
-        "android.media.EXTRA_VOLUME_STREAM_VALUE".to_string(),
-        Extra::Int(value),
-    );
-    extras.insert(
-        "android.media.EXTRA_PREV_VOLUME_STREAM_VALUE".to_string(),
-        Extra::Int(prev_value),
-    );
-    extras.insert(
-        "android.media.EXTRA_VOLUME_STREAM_TYPE_ALIAS".to_string(),
-        Extra::Int(stream),
-    );
-    IntentFacts {
-        action: Some("android.media.VOLUME_CHANGED_ACTION".to_string()),
-        data: None,
-        mime_type: None,
-        identifier: None,
-        flags: 0x0400_0000,
-        package: None,
-        component: None,
-        source_bounds: None,
-        categories: Vec::new(),
-        selector: None,
-        clip_data: None,
-        content_user_hint: -2,
-        extras,
+/// `IAudioService` methods that need audio output or focus. The core `audio`
+/// service refuses them, so the first one attaches `media.playback`.
+const FIRST_USE_AUDIO_METHODS: &[&str] = &[
+    "portEvent",
+    "recorderEvent",
+    "releaseRecorder",
+    "trackRecorder",
+    "loadSoundEffects",
+    "unloadSoundEffects",
+    "isSpatializerEnabled",
+    "isSpatializerAvailable",
+    "isSpatializerAvailableForDevice",
+    "canBeSpatialized",
+    "hasHeadTracker",
+    "isHeadTrackerEnabled",
+    "isHeadTrackerAvailable",
+    "getSpatializerImmersiveAudioLevel",
+    "registerSpatializerCallback",
+    "unregisterSpatializerCallback",
+    "registerSpatializerHeadTrackingCallback",
+    "unregisterSpatializerHeadTrackingCallback",
+    "registerHeadTrackerAvailableCallback",
+    "registerSpatializerOutputCallback",
+    "unregisterSpatializerOutputCallback",
+    "isMicrophoneMuted",
+    "setMicrophoneMute",
+    "setMicrophoneMuteFromSwitch",
+    "getRingerModeExternal",
+    "getRingerModeInternal",
+    "setRingerModeExternal",
+    "setRingerModeInternal",
+    "isValidRingerMode",
+    "isSpeakerphoneOn",
+    "setSpeakerphoneOn",
+    "isBluetoothScoOn",
+    "setBluetoothScoOn",
+    "stopBluetoothSco",
+    "isBluetoothA2dpOn",
+    "setBluetoothA2dpOn",
+    "isCameraSoundForced",
+    "getUiSoundsStreamType",
+    "isVolumeControlUsingVolumeGroups",
+    "isStreamAffectedByRingerMode",
+    "requestAudioFocus",
+    "unregisterAudioFocusClient",
+    "getCurrentAudioFocus",
+];
+
+/// Whether transaction `code` on the service `descriptor` needs
+/// `media.playback`: any app transaction on a media service, and only the
+/// [`FIRST_USE_AUDIO_METHODS`] on `IAudioService`.
+#[must_use]
+pub fn is_first_use_op(descriptor: &str, code: u32) -> bool {
+    if !(1..=0x00ff_ffff).contains(&code) {
+        return false;
     }
+    descriptor != AUDIO_SERVICE_DESCRIPTOR
+        || acos_aidl::lookup(descriptor, code)
+            .is_some_and(|method| FIRST_USE_AUDIO_METHODS.contains(&method.name.as_str()))
 }
 
+/// The attached `audio` service: focus, routing and recorder tracking are
+/// answered here, everything else by the core service on the shared state.
 struct AudioServiceNode {
     state: Arc<Mutex<MediaPlaybackState>>,
+    core: crate::misc::AudioService,
     queued_deliveries: Vec<PendingDelivery>,
 }
 
 impl AudioServiceNode {
-    fn new(state: Arc<Mutex<MediaPlaybackState>>) -> Self {
+    fn new(state: Arc<Mutex<MediaPlaybackState>>, core: crate::misc::AudioService) -> Self {
         Self {
             state,
+            core,
             queued_deliveries: Vec::new(),
         }
     }
@@ -1727,12 +1724,10 @@ impl ServiceObject for AudioServiceNode {
         if interface != AUDIO_SERVICE_DESCRIPTOR {
             return Ok(false);
         }
-        let mut st = lock(&self.state);
-        if st.detached {
+        if lock(&self.state).detached {
             return Err(unsupported(interface, code, "detached"));
         }
-        let st = &mut *st;
-        if crate::misc::handle_audio_player_raw(&mut st.players, &mut st.refs, code, data, reply)? {
+        if self.core.raw_transact(interface, code, data, reply)? {
             return Ok(true);
         }
         match code {
@@ -1754,31 +1749,11 @@ impl ServiceObject for AudioServiceNode {
         }
         let mut deliveries = Vec::new();
         let reply = match method.name.as_str() {
+            // No SCO link exists, so there is none to stop.
+            "stopBluetoothSco" => Vec::new(),
             "portEvent" | "recorderEvent" | "releaseRecorder" => Vec::new(),
             "trackRecorder" => vec![Value::Int(1)],
-            "areNavigationRepeatSoundEffectsEnabled" => vec![Value::Bool(false)],
-            "playSoundEffect" => {
-                let effect = args.first().and_then(Value::as_int).unwrap_or(0);
-                let user = args.get(1).and_then(Value::as_int).unwrap_or(0);
-                st.sound_effects.push((effect, user));
-                st.push_event(
-                    "sound_effect",
-                    json!({ "effect": effect, "user": user }),
-                );
-                Vec::new()
-            }
-            "playSoundEffectVolume" | "loadSoundEffects" | "unloadSoundEffects" => Vec::new(),
-            "isMasterMute" => vec![Value::Bool(st.master_mute)],
-            "setMasterMute" => {
-                st.master_mute = args.first().and_then(Value::as_bool).unwrap_or(false);
-                Vec::new()
-            }
-            "isStreamMute" => {
-                let idx = st.stream_index(args.first().and_then(Value::as_int).unwrap_or(STREAM_MUSIC));
-                vec![Value::Bool(st.stream_mutes[idx])]
-            }
-            "isMusicActive" => vec![Value::Bool(st.is_music_active())],
-            "isVolumeFixed" => vec![Value::Bool(false)],
+            "loadSoundEffects" | "unloadSoundEffects" => Vec::new(),
             "isSpatializerEnabled"
             | "isSpatializerAvailable"
             | "isSpatializerAvailableForDevice"
@@ -1796,64 +1771,6 @@ impl ServiceObject for AudioServiceNode {
             | "unregisterSpatializerOutputCallback" => Vec::new(),
             "isMicrophoneMuted" => vec![Value::Bool(false)],
             "setMicrophoneMute" | "setMicrophoneMuteFromSwitch" => Vec::new(),
-            "getMode" => vec![Value::Int(st.mode)],
-            "setMode" => {
-                let mode = args.first().and_then(Value::as_int).unwrap_or(0);
-                st.mode = mode;
-                st.push_event("set_mode", json!({ "mode": mode }));
-                Vec::new()
-            }
-            "getStreamMinVolume" => {
-                let idx = st.stream_index(args.first().and_then(Value::as_int).unwrap_or(STREAM_MUSIC));
-                vec![Value::Int(st.stream_min_volumes[idx])]
-            }
-            "getStreamMaxVolume" => {
-                let idx = st.stream_index(args.first().and_then(Value::as_int).unwrap_or(STREAM_MUSIC));
-                vec![Value::Int(st.stream_max_volumes[idx])]
-            }
-            "getStreamVolume" | "getLastAudibleStreamVolume" => {
-                let idx = st.stream_index(args.first().and_then(Value::as_int).unwrap_or(STREAM_MUSIC));
-                vec![Value::Int(st.stream_volumes[idx])]
-            }
-            "setStreamVolume" | "setStreamVolumeWithAttribution" => {
-                let stream = args.first().and_then(Value::as_int).unwrap_or(STREAM_MUSIC);
-                let idx = st.stream_index(stream);
-                let index = args.get(1).and_then(Value::as_int).unwrap_or(st.stream_volumes[idx]);
-                let prev = st.stream_volumes[idx];
-                let clamped = index.clamp(st.stream_min_volumes[idx], st.stream_max_volumes[idx]);
-                st.stream_volumes[idx] = clamped;
-                st.push_event(
-                    "volume",
-                    json!({ "stream": stream, "index": clamped, "prev": prev }),
-                );
-                if clamped != prev {
-                    st.pending_broadcasts
-                        .push(build_volume_broadcast(stream, clamped, prev));
-                }
-                Vec::new()
-            }
-            "adjustStreamVolume" | "adjustStreamVolumeWithAttribution" => {
-                let stream = args.first().and_then(Value::as_int).unwrap_or(STREAM_MUSIC);
-                let idx = st.stream_index(stream);
-                let dir = args.get(1).and_then(Value::as_int).unwrap_or(0);
-                let prev = st.stream_volumes[idx];
-                let delta = match dir {
-                    1 => 1,
-                    -1 => -1,
-                    _ => 0,
-                };
-                let next = (prev + delta).clamp(st.stream_min_volumes[idx], st.stream_max_volumes[idx]);
-                st.stream_volumes[idx] = next;
-                st.push_event(
-                    "volume",
-                    json!({ "stream": stream, "index": next, "prev": prev, "direction": dir }),
-                );
-                if next != prev {
-                    st.pending_broadcasts
-                        .push(build_volume_broadcast(stream, next, prev));
-                }
-                Vec::new()
-            }
             "getRingerModeExternal" => vec![Value::Int(st.ringer_mode_external)],
             "getRingerModeInternal" => vec![Value::Int(st.ringer_mode_internal)],
             "setRingerModeExternal" => {
@@ -2009,7 +1926,34 @@ impl ServiceObject for AudioServiceNode {
                 vec![Value::Int(gain)]
             }
             _ => {
-                return Err(unsupported(interface, method.code, &method.name));
+                let settings = |st: &MediaPlaybackState| {
+                    let audio = lock_audio(&st.shared);
+                    (audio.mode(), audio.stream_volumes())
+                };
+                let before = settings(&st);
+                let result = self.core.call(interface, method, args)?;
+                let after = settings(&st);
+                if after.0 != before.0 {
+                    st.push_event("set_mode", json!({ "mode": after.0 }));
+                }
+                for (stream, (prev, index)) in before.1.iter().zip(after.1).enumerate() {
+                    if *prev != index {
+                        st.push_event(
+                            "volume",
+                            json!({ "stream": stream, "index": index, "prev": prev }),
+                        );
+                    }
+                }
+                if method.name == "playSoundEffect" {
+                    st.push_event(
+                        "sound_effect",
+                        json!({
+                            "effect": args.first().and_then(Value::as_int).unwrap_or(0),
+                            "user": args.get(1).and_then(Value::as_int).unwrap_or(0),
+                        }),
+                    );
+                }
+                return Ok(result);
             }
         };
         Ok(CallResult { reply, deliveries })
@@ -2020,18 +1964,30 @@ impl ServiceObject for AudioServiceNode {
     }
 
     fn drain_broadcasts(&mut self) -> Vec<IntentFacts> {
-        std::mem::take(&mut lock(&self.state).pending_broadcasts)
+        self.core.drain_broadcasts()
     }
 
     fn drain_retained(&mut self) -> Vec<BinderId> {
-        lock(&self.state).refs.drain_retained()
+        let mut ids = self.core.drain_retained();
+        ids.append(&mut lock(&self.state).refs.drain_retained());
+        ids
     }
 
     fn drain_released(&mut self) -> Vec<BinderId> {
-        lock(&self.state).refs.drain_released()
+        let mut ids = self.core.drain_released();
+        ids.append(&mut lock(&self.state).refs.drain_released());
+        ids
     }
 
     fn release_all_refs(&mut self) -> Vec<BinderId> {
+        let mut ids = self.core.release_all_refs();
+        ids.append(&mut self.release_scope_refs());
+        ids
+    }
+
+    /// Detach gives back only the focus references: player and dispatcher
+    /// registrations stay with the core service that takes over again.
+    fn release_scope_refs(&mut self) -> Vec<BinderId> {
         lock(&self.state).refs.release_all()
     }
 
@@ -2039,9 +1995,9 @@ impl ServiceObject for AudioServiceNode {
         if pid <= 0 {
             return Vec::new();
         }
+        let mut released = self.core.process_died(pid);
         let mut st = lock(&self.state);
         let st = &mut *st;
-        st.players.release_for_pid(pid, &mut st.refs);
         let old_top = st.focus_stack.last().map(|f| f.client_id.clone());
         let mut removed = Vec::new();
         st.focus_stack.retain(|f| {
@@ -2053,7 +2009,8 @@ impl ServiceObject for AudioServiceNode {
             }
         });
         if removed.is_empty() {
-            return st.refs.drain_released();
+            released.append(&mut st.refs.drain_released());
+            return released;
         }
         for old in &removed {
             st.release_focus_refs(old);
@@ -2073,7 +2030,8 @@ impl ServiceObject for AudioServiceNode {
                 json!({ "client_id": old.client_id, "pid": pid }),
             );
         }
-        st.refs.drain_released()
+        released.append(&mut st.refs.drain_released());
+        released
     }
 }
 
@@ -2106,6 +2064,7 @@ impl AudioFlingerService {
         }
         let mut attr = OutputAttrSummary::default();
         let mut req_frame_count = 0i64;
+        let mut session_id = 0;
         let mut shared_buf = None;
         let parsed = if data.read_parcelable_marker()? {
             read_parcelable_bounded(data, |p, end| {
@@ -2126,6 +2085,8 @@ impl AudioFlingerService {
                     if let Ok(req_fc) = p.read_int64() {
                         req_frame_count = req_frame_count.max(req_fc);
                     }
+                    p.set_data_position(end - 4);
+                    session_id = p.read_int32()?;
                 }
                 Ok(())
             })
@@ -2148,6 +2109,13 @@ impl AudioFlingerService {
         } else {
             DEFAULT_SAMPLE_RATE
         };
+        if session_id < 0 {
+            return self.reject_track(
+                reply,
+                STATUS_BAD_VALUE,
+                &format!("createTrack: session {session_id} is not an audio session"),
+            );
+        }
         let requested_frames = usize::try_from(req_frame_count.max(0)).unwrap_or(usize::MAX);
         if requested_frames
             .checked_mul(frame_size)
@@ -2182,24 +2150,13 @@ impl AudioFlingerService {
                     region_frames.max(1)
                 }
             }
-            _ => match requested_frames
-                .max(DEFAULT_STREAM_FRAMES)
-                .checked_next_power_of_two()
-            {
-                Some(fc) => fc,
-                None => {
-                    return self.reject_track(
-                        reply,
-                        STATUS_BAD_VALUE,
-                        "createTrack: stream ring frame count overflows",
-                    )
-                }
-            },
+            _ => requested_frames.max(min_stream_frames(sample_rate)),
         };
         let cblk_bytes = match mode {
             TrackMode::Static => Some(CBLK_HEADER_BYTES),
             TrackMode::Stream => frame_count
-                .checked_mul(frame_size)
+                .checked_next_power_of_two()
+                .and_then(|frames| frames.checked_mul(frame_size))
                 .filter(|bytes| *bytes <= MAX_TRANSFER_BYTES)
                 .and_then(|bytes| bytes.checked_add(CBLK_HEADER_BYTES)),
         };
@@ -2236,14 +2193,17 @@ impl AudioFlingerService {
         st.next_track_id = st.next_track_id.saturating_add(1);
         let port_id = st.next_port_id;
         st.next_port_id = st.next_port_id.saturating_add(1);
-        let session_id = st.next_session_id;
-        st.next_session_id = st.next_session_id.saturating_add(1);
+        if session_id == 0 {
+            session_id = st.next_unique_id;
+            st.next_unique_id = st.next_unique_id.saturating_add(1);
+        }
         let stream_type = stream_type_from_usage(attr.usage);
 
         let track_record = AudioTrackRecord {
             id: track_id,
             port_id,
             session_id,
+            holds_session: false,
             owner_pid: acos_parcel::calling_pid(),
             stream_type,
             sample_rate,
@@ -2256,11 +2216,8 @@ impl AudioFlingerService {
             state: TrackState::Stopped,
             cblk_file: Some(cblk_file),
             static_file,
-            static_captured: false,
-            static_state_seq: 0,
             frames_written: 0,
             non_silent_frames: 0,
-            server_head: 0,
             head_advanced: false,
             underruns: 0,
             read_errors: 0,
@@ -2270,8 +2227,9 @@ impl AudioFlingerService {
             pcm_hasher: Sha256::new(),
             captured_pcm: VecDeque::new(),
             captured_pcm_dropped: 0,
-            last_tick_at: None,
+            clock: sink::SinkClock::default(),
         };
+        track_record.init_cblk();
         st.tracks.push(track_record);
         st.push_event(
             "track_create",
@@ -2304,7 +2262,7 @@ impl AudioFlingerService {
             p.write_int32(session_id);
             p.write_int32(sample_rate);
             p.write_int32(stream_type);
-            p.write_int64(960);
+            p.write_int64(OUTPUT_FRAMES as i64);
             p.write_int32(sample_rate);
             write_audio_channel_layout(p, attr.channel_tag, attr.channel_mask);
             write_audio_format_description(
@@ -2313,7 +2271,7 @@ impl AudioFlingerService {
                 attr.pcm_type,
                 &attr.format_encoding,
             )?;
-            p.write_int32(20);
+            p.write_int32(OUTPUT_LATENCY_MS);
             p.write_int32(PRIMARY_OUTPUT_HANDLE);
             p.write_int32(port_id);
             p.write_strong_binder(track_binder);
@@ -2359,11 +2317,11 @@ impl ServiceObject for AudioFlingerService {
             | TX_AF_GET_PRIMARY_OUTPUT_FRAME_COUNT
             | TX_AF_FRAME_COUNT_HAL => {
                 write_status_ok(reply);
-                reply.write_int64(960);
+                reply.write_int64(OUTPUT_FRAMES as i64);
             }
             TX_AF_LATENCY => {
                 write_status_ok(reply);
-                reply.write_int32(20);
+                reply.write_int32(OUTPUT_LATENCY_MS);
             }
             TX_AF_SET_MASTER_VOLUME => {
                 let vol = data.read_float()?;
@@ -2372,7 +2330,7 @@ impl ServiceObject for AudioFlingerService {
             }
             TX_AF_SET_MASTER_MUTE => {
                 let muted = data.read_bool()?;
-                lock(&self.state).master_mute = muted;
+                lock_audio(&lock(&self.state).shared).set_master_muted(muted);
                 write_status_ok(reply);
             }
             TX_AF_MASTER_VOLUME => {
@@ -2381,7 +2339,7 @@ impl ServiceObject for AudioFlingerService {
                 reply.write_float(vol);
             }
             TX_AF_MASTER_MUTE => {
-                let muted = lock(&self.state).master_mute;
+                let muted = lock_audio(&lock(&self.state).shared).master_muted();
                 write_status_ok(reply);
                 reply.write_bool(muted);
             }
@@ -2394,32 +2352,31 @@ impl ServiceObject for AudioFlingerService {
             }
             TX_AF_STREAM_MUTE => {
                 let stream = data.read_int32()?;
-                let muted = {
-                    let st = lock(&self.state);
-                    let idx = st.stream_index(stream);
-                    st.stream_mutes[idx]
-                };
+                let muted = lock_audio(&lock(&self.state).shared).stream_muted(stream)?;
                 write_status_ok(reply);
                 reply.write_bool(muted);
             }
             TX_AF_SET_MODE => {
                 let mode = data.read_int32()?;
-                lock(&self.state).mode = mode;
+                lock_audio(&lock(&self.state).shared).set_mode_value(mode);
                 write_status_ok(reply);
             }
             TX_AF_GET_PARAMETERS => {
                 write_status_ok(reply);
                 reply.write_string16("")?;
             }
+            TX_AF_ACQUIRE_AUDIO_SESSION_ID => {
+                let session = data.read_int32()?;
+                lock(&self.state).acquire_audio_session(session);
+                write_status_ok(reply);
+            }
             TX_AF_REGISTER_CLIENT
-            | TX_AF_ACQUIRE_AUDIO_SESSION_ID
             | TX_AF_GET_AUDIO_POLICY_CONFIG => {
                 write_status_ok(reply);
             }
             TX_AF_RELEASE_AUDIO_SESSION_ID => {
                 let session = data.read_int32()?;
-                lock(&self.state)
-                    .release_tracks_where("track_release", |t| t.session_id == session);
+                lock(&self.state).release_audio_session(session);
                 write_status_ok(reply);
             }
             TX_AF_NEW_AUDIO_UNIQUE_ID => {
@@ -2436,6 +2393,41 @@ impl ServiceObject for AudioFlingerService {
                 write_status_ok(reply);
                 reply.write_int32(0);
             }
+            // AudioFlinger answers 0 bytes when no input device takes the
+            // configuration; this Session has no microphone.
+            TX_AF_GET_INPUT_BUFFER_SIZE => {
+                write_status_ok(reply);
+                reply.write_int64(0);
+            }
+            // The effect library of the null sink is one control-only effect.
+            TX_AF_QUERY_NUMBER_EFFECTS => {
+                write_status_ok(reply);
+                reply.write_int32(1);
+            }
+            TX_AF_QUERY_EFFECT | TX_AF_GET_EFFECT_DESCRIPTOR => {
+                let known = if code == TX_AF_QUERY_EFFECT {
+                    data.read_int32()? == 0
+                } else {
+                    let uuid = effects::read_uuid(data)?;
+                    effects::is_dynamics_processing(effects::read_uuid(data)?, uuid)
+                };
+                if known {
+                    write_status_ok(reply);
+                    effects::write_effect_descriptor(reply)?;
+                } else {
+                    write_service_specific(reply, "no such audio effect", STATUS_NAME_NOT_FOUND)?;
+                }
+            }
+            TX_AF_CREATE_EFFECT => {
+                return effects::create_effect(&self.state, &self.nodes, data, reply)
+            }
+            TX_AF_CREATE_RECORD => {
+                return Err(unsupported(
+                    interface,
+                    code,
+                    "createRecord: the Session has no microphone",
+                ))
+            }
             _ => return Err(unsupported(interface, code, format!("tx_{code}"))),
         }
         Ok(true)
@@ -2443,11 +2435,7 @@ impl ServiceObject for AudioFlingerService {
 
     fn next_delivery_deadline(&self) -> Option<Instant> {
         let st = lock(&self.state);
-        if !st.detached && st.any_playing() {
-            Some(Instant::now() + std::time::Duration::from_millis(10))
-        } else {
-            None
-        }
+        st.tracks.iter().filter_map(AudioTrackRecord::next_tick).min()
     }
 
     fn advance_timed(&mut self, _now: Instant) {
@@ -2460,9 +2448,33 @@ impl ServiceObject for AudioFlingerService {
     fn process_died(&mut self, pid: i32) -> Vec<BinderId> {
         let mut st = lock(&self.state);
         if pid > 0 {
+            st.session_refs.retain(|(_, owner), _| *owner != pid);
             st.release_tracks_where("track_owner_died", |t| t.owner_pid == pid);
+            st.effects.process_died(pid);
         }
-        Vec::new()
+        st.effects.refs().drain_released()
+    }
+
+    fn drain_raw_deliveries(&mut self) -> Vec<PendingDelivery> {
+        lock(&self.state).effects.drain_deliveries()
+    }
+
+    fn drain_retained(&mut self) -> Vec<BinderId> {
+        lock(&self.state).effects.refs().drain_retained()
+    }
+
+    fn drain_released(&mut self) -> Vec<BinderId> {
+        lock(&self.state).effects.refs().drain_released()
+    }
+
+    fn release_all_refs(&mut self) -> Vec<BinderId> {
+        let mut st = lock(&self.state);
+        st.effects.clear();
+        st.effects.refs().drain_released()
+    }
+
+    fn release_scope_refs(&mut self) -> Vec<BinderId> {
+        self.release_all_refs()
     }
 }
 
@@ -2504,7 +2516,8 @@ impl ServiceObject for AudioTrackNode {
                         let size = if t.mode == TrackMode::Static {
                             CBLK_HEADER_BYTES
                         } else {
-                            CBLK_HEADER_BYTES + t.frame_count.saturating_mul(t.frame_size)
+                            CBLK_HEADER_BYTES
+                                + t.frame_count.next_power_of_two().saturating_mul(t.frame_size)
                         };
                         let file = t.cblk_file.as_ref()?;
                         ParcelFd::dup(file.as_fd()).ok().map(|fd| (fd, size))
@@ -2525,42 +2538,17 @@ impl ServiceObject for AudioTrackNode {
                     st.push_event("error", json!({ "target": "start", "code": err_code }));
                     return Ok(true);
                 }
-                let job = st
-                    .tracks
-                    .iter()
-                    .find(|t| t.id == self.track_id && t.state != TrackState::Released)
-                    .and_then(AudioTrackRecord::static_capture_job);
-                drop(st);
-                let captured = job.map(|(file, offset, len)| {
-                    let mut buf = vec![0u8; len];
-                    file.read_exact_at(&mut buf, offset).map(|()| buf)
-                });
-                let mut st = lock(&self.state);
-                let MediaPlaybackState {
-                    tracks,
-                    capture,
-                    ..
-                } = &mut *st;
-                if let Some(track) = tracks
-                    .iter_mut()
-                    .find(|t| t.id == self.track_id && t.state != TrackState::Released)
-                {
-                    if let Some(result) = captured {
-                        track.finish_static_capture(capture, result);
-                    }
-                    track.state = TrackState::Playing;
-                    track.pump(capture);
+                st.pump_playing();
+                if let Some(track) = st.live_track(self.track_id) {
+                    track.start(sink::sink_now());
                 }
+                st.publish_music_active();
                 st.push_event("track_start", json!({ "track_id": self.track_id }));
                 write_status_ok(reply);
                 reply.write_int32(0);
             }
             TX_TRACK_STOP | TX_TRACK_PAUSE => {
-                let (next, kind) = if code == TX_TRACK_STOP {
-                    (TrackState::Stopped, "track_stop")
-                } else {
-                    (TrackState::Paused, "track_pause")
-                };
+                let now = sink::sink_now();
                 let MediaPlaybackState {
                     tracks,
                     capture,
@@ -2570,61 +2558,41 @@ impl ServiceObject for AudioTrackNode {
                     .iter_mut()
                     .find(|t| t.id == self.track_id && t.state != TrackState::Released)
                 {
-                    track.pump(capture);
-                    track.state = next;
+                    if code == TX_TRACK_STOP {
+                        track.stop(capture, now);
+                    } else {
+                        track.pause(capture, now);
+                    }
                 }
+                st.publish_music_active();
+                let kind = if code == TX_TRACK_STOP { "track_stop" } else { "track_pause" };
                 st.push_event(kind, json!({ "track_id": self.track_id }));
                 write_status_ok(reply);
             }
             TX_TRACK_FLUSH => {
-                if let Some(track) = st
-                    .tracks
-                    .iter_mut()
-                    .find(|t| t.id == self.track_id && t.state != TrackState::Released)
-                {
-                    if track.mode == TrackMode::Stream && track.state != TrackState::Playing {
-                        let rear = track.read_cblk_u32(CBLK_OFF_REAR);
-                        track.write_cblk_u32(CBLK_OFF_FRONT, rear);
-                    }
+                if let Some(track) = st.live_track(self.track_id) {
+                    track.flush(sink::sink_now());
                 }
+                st.publish_music_active();
                 st.push_event("track_flush", json!({ "track_id": self.track_id }));
                 write_status_ok(reply);
             }
             TX_TRACK_SIGNAL => {
-                let MediaPlaybackState {
-                    tracks,
-                    capture,
-                    ..
-                } = &mut *st;
-                if let Some(track) = tracks.iter_mut().find(|t| t.id == self.track_id) {
-                    track.pump(capture);
-                }
+                st.pump_playing();
                 write_status_ok(reply);
             }
+            // AudioFlinger answers this only for a direct or offloaded track.
+            // A mixed track has its timestamp in the control block.
             TX_TRACK_GET_TIMESTAMP => {
-                let mut pos = 0i32;
-                let MediaPlaybackState {
-                    tracks,
-                    capture,
-                    ..
-                } = &mut *st;
-                if let Some(track) = tracks.iter_mut().find(|t| t.id == self.track_id) {
-                    track.pump(capture);
-                    pos = track.server_head as i32;
-                }
-                let now_ns = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_nanos());
-                let sec = (now_ns / 1_000_000_000) as i64;
-                let nsec = (now_ns % 1_000_000_000) as i32;
                 write_status_ok(reply);
+                reply.write_int32(STATUS_INVALID_OPERATION);
+                reply.write_parcelable_marker(true);
                 write_parcelable_sized(reply, |p| {
-                    p.write_int32(pos);
-                    p.write_int64(sec);
-                    p.write_int32(nsec);
+                    p.write_int32(0);
+                    p.write_int64(0);
+                    p.write_int32(0);
                     Ok(())
                 })?;
-                reply.write_int32(0);
             }
             TX_TRACK_ATTACH_AUX_EFFECT => {
                 let _ = data.read_int32();
@@ -2688,6 +2656,10 @@ impl AudioPolicyService {
 }
 
 impl ServiceObject for AudioPolicyService {
+    fn drain_broadcasts(&mut self) -> Vec<IntentFacts> {
+        lock_audio(&lock(&self.state).shared).drain_broadcasts()
+    }
+
     fn serves_raw(&self, interface: &str, _method: &str) -> bool {
         interface == AUDIO_POLICY_DESCRIPTOR
     }
@@ -2720,8 +2692,7 @@ impl ServiceObject for AudioPolicyService {
             }
             TX_AP_SET_PHONE_STATE => {
                 let phone_state = data.read_int32()?;
-                let mut st = lock(&self.state);
-                st.mode = phone_state;
+                lock_audio(&lock(&self.state).shared).set_mode_value(phone_state);
                 write_status_ok(reply);
             }
             TX_AP_GET_OFFLOAD_SUPPORT => {
@@ -2733,7 +2704,7 @@ impl ServiceObject for AudioPolicyService {
                 reply.write_bool(false);
             }
             TX_AP_GET_PHONE_STATE => {
-                let mode = lock(&self.state).mode;
+                let mode = lock_audio(&lock(&self.state).shared).mode();
                 write_status_ok(reply);
                 reply.write_int32(mode);
             }
@@ -2797,10 +2768,10 @@ impl ServiceObject for AudioPolicyService {
                 let stream = data.read_int32()?;
                 let index = data.read_int32()?;
                 let mut st = lock(&self.state);
-                let idx = st.stream_index(stream);
-                let prev = st.stream_volumes[idx];
-                let clamped = index.clamp(st.stream_min_volumes[idx], st.stream_max_volumes[idx]);
-                st.stream_volumes[idx] = clamped;
+                let (prev, clamped) = {
+                    let mut audio = lock_audio(&st.shared);
+                    (audio.stream_volume(stream)?, audio.set_stream_volume(stream, index)?)
+                };
                 st.push_event(
                     "volume",
                     json!({ "stream": stream, "index": clamped, "prev": prev }),
@@ -2809,10 +2780,7 @@ impl ServiceObject for AudioPolicyService {
             }
             TX_AP_GET_STREAM_VOLUME_INDEX => {
                 let stream = data.read_int32()?;
-                let vol = {
-                    let st = lock(&self.state);
-                    st.stream_volumes[st.stream_index(stream)]
-                };
+                let vol = lock_audio(&lock(&self.state).shared).stream_volume(stream)?;
                 write_status_ok(reply);
                 reply.write_int32(vol);
             }
@@ -2832,12 +2800,14 @@ impl ServiceObject for AudioPolicyService {
                     let st = lock(&self.state);
                     st.tracks
                         .iter()
-                        .any(|t| t.state == TrackState::Playing && t.stream_type == stream)
+                        .any(|t| t.is_active() && t.stream_type == stream)
                 };
                 write_status_ok(reply);
                 reply.write_bool(active);
             }
-            TX_AP_LIST_AUDIO_PORTS | TX_AP_LIST_DECLARED_DEVICE_PORTS => {
+            TX_AP_LIST_AUDIO_PORTS
+            | TX_AP_LIST_DECLARED_DEVICE_PORTS
+            | TX_AP_LIST_AUDIO_PATCHES => {
                 write_status_ok(reply);
                 reply.write_int32(1);
                 reply.write_parcelable_marker(true);
@@ -3183,10 +3153,16 @@ impl Module for MediaPlaybackModule {
                 config.to_json()
             )));
         }
-        let state = Arc::new(Mutex::new(MediaPlaybackState::new(profile)));
+        let shared = host.audio_state().unwrap_or_default();
+        let state = Arc::new(Mutex::new(MediaPlaybackState::new(profile, Arc::clone(&shared))));
         let audio_state = Arc::clone(&state);
+        let permissions = host.permission_store();
         host.register(AUDIO_SERVICE_NAME, AUDIO_SERVICE_DESCRIPTOR, move |_| {
-            Box::new(AudioServiceNode::new(Arc::clone(&audio_state))) as Box<dyn ServiceObject>
+            let core = crate::misc::AudioService::with_permissions(
+                Arc::clone(&shared),
+                permissions.clone(),
+            );
+            Box::new(AudioServiceNode::new(Arc::clone(&audio_state), core)) as Box<dyn ServiceObject>
         });
         let flinger_state = Arc::clone(&state);
         let nodes = host.node_registrar();
@@ -3249,7 +3225,10 @@ impl Module for MediaPlaybackModule {
                 track.release_resources();
             }
             st.tracks.clear();
+            st.publish_music_active();
             st.focus_stack.clear();
+            st.session_refs.clear();
+            st.effects.clear();
             st.capture.clear();
             st.codec_clients.clear();
         }
@@ -3370,25 +3349,30 @@ impl Module for MediaPlaybackModule {
                     None => 0,
                     Some(v) => v.as_i64().and_then(|n| i32::try_from(n).ok()).ok_or_else(|| rejected("set_volume: `flags` must be integer"))?,
                 };
-                let (prev, next, intent) = {
+                let (prev, next, intents) = {
                     let mut st = lock(&shared);
-                    let idx = stream as usize;
-                    let min_v = st.stream_min_volumes[idx];
-                    let max_v = st.stream_max_volumes[idx];
+                    let mut audio = lock_audio(&st.shared);
+                    let min_v = audio.stream_min_volume(stream)?;
+                    let max_v = audio.stream_max_volume(stream)?;
                     if index < min_v || index > max_v {
                         return Err(rejected(format!(
                             "set_volume: index {index} out of range [{min_v}, {max_v}]"
                         )));
                     }
-                    let prev = st.stream_volumes[idx];
-                    st.stream_volumes[idx] = index;
+                    let prev = audio.stream_volume(stream)?;
+                    audio.set_stream_volume(stream, index)?;
+                    let intents = audio.drain_broadcasts();
+                    drop(audio);
                     st.push_event(
                         "volume_ctl",
                         json!({ "stream": stream, "index": index, "prev": prev }),
                     );
-                    (prev, index, build_volume_broadcast(stream, index, prev))
+                    (prev, index, intents)
                 };
-                let delivered = host.broadcast_intent(&intent).unwrap_or(0);
+                let mut delivered = 0;
+                for intent in &intents {
+                    delivered += host.broadcast_intent(intent).unwrap_or(0);
+                }
                 Ok(json!({
                     "stream": stream,
                     "index": next,
@@ -3491,7 +3475,7 @@ impl Module for MediaPlaybackModule {
                             .ok_or_else(|| rejected("capture_audio: `track_id` must be integer"))?,
                     ),
                 };
-                let (pcm_bytes, format, truncated) = {
+                let (pcm_bytes, format, truncated, effects, effects_note) = {
                     let mut st = lock(&shared);
                     if st.profile != Profile::Real {
                         return Err(rejected("capture_audio is only supported in real profile"));
@@ -3502,7 +3486,8 @@ impl Module for MediaPlaybackModule {
                             return Err(rejected(format!("capture_audio: unknown track_id {tid}")));
                         };
                         let bytes: Vec<u8> = track.captured_pcm.iter().copied().collect();
-                        (bytes, track.pcm_format(), track.captured_pcm_dropped > 0)
+                        let dropped = track.captured_pcm_dropped > 0;
+                        (bytes, track.pcm_format(), dropped, st.effects.to_json(), st.effects.note())
                     } else {
                         if st.capture.mixed_formats {
                             return Err(rejected(
@@ -3517,7 +3502,8 @@ impl Module for MediaPlaybackModule {
                             is_float: false,
                             frame_size: 2,
                         });
-                        (bytes, format, st.capture.dropped_bytes > 0)
+                        let dropped = st.capture.dropped_bytes > 0;
+                        (bytes, format, dropped, st.effects.to_json(), st.effects.note())
                     }
                 };
                 let wav = encode_wav_bytes(&pcm_bytes, format);
@@ -3541,6 +3527,8 @@ impl Module for MediaPlaybackModule {
                     "sample_format": if format.is_float { "float" } else { "pcm" },
                     "frames": pcm_bytes.len() / format.frame_size.max(1),
                     "truncated": truncated,
+                    "effects": effects,
+                    "effects_note": effects_note,
                 }))
             }
             "events" => {
@@ -3587,9 +3575,13 @@ impl Module for MediaPlaybackModule {
                 .state
                 .as_ref()
                 .map(|s| lock(s).status_json_with_video(host_video_frames));
+            let label = self.state.as_ref().map_or_else(
+                || fidelity_label(self.profile).to_string(),
+                |s| lock(s).fidelity(),
+            );
             report.reason = Some(match self.profile {
-                Profile::Real => "real(swcodec,null-audio-sink): in-process APEX Codec2/Extractor/MediaPlayer bridge and AudioFlinger/AudioTrack PCM sink active".to_string(),
-                Profile::Scripted => "scripted: simulated audio policy/flinger/track sink and focus".to_string(),
+                Profile::Real => format!("{label}: in-process APEX Codec2/Extractor/MediaPlayer bridge and AudioFlinger/AudioTrack PCM sink active"),
+                Profile::Scripted => format!("{label}: simulated audio policy/flinger/track sink and focus"),
                 Profile::Stub => "stub: fixed answers only; focus always granted without tracking, createTrack answers NO_INIT (no PCM sink, no live descriptors)".to_string(),
                 Profile::Off => unreachable!(),
                 Profile::Microg => unreachable!(),
@@ -3605,6 +3597,14 @@ mod tests {
     use super::*;
     use crate::core_module::CoreModule;
     use crate::module::ModuleRegistry;
+
+    mod effects;
+    mod sink;
+
+    fn audio_node(state: &Arc<Mutex<MediaPlaybackState>>) -> AudioServiceNode {
+        let core = crate::misc::AudioService::new(Arc::clone(&lock(state).shared));
+        AudioServiceNode::new(Arc::clone(state), core)
+    }
 
     #[test]
     fn manifest_is_valid() {
@@ -3807,8 +3807,10 @@ mod tests {
         start_req.write_interface_token(AUDIO_TRACK_DESCRIPTOR).unwrap();
         start_req.set_data_position(0);
         let mut start_rep = Parcel::new();
+        cblk_file.write_all_at(&1u32.to_le_bytes(), CBLK_OFF_START_THRESHOLD).unwrap();
         host.transact(track_id, TX_TRACK_START, &mut start_req, &mut start_rep, 0)
             .unwrap();
+        play_for(&mut host, 20);
 
         let metrics = reg.control(&mut host, MODULE_ID, "audio", &json!({})).unwrap();
         assert_eq!(metrics["has_audio_frames"], true);
@@ -3869,7 +3871,7 @@ mod tests {
         (reg, host)
     }
 
-    fn create_track_request(frame_count: i64) -> Parcel {
+    fn create_track_request(frame_count: i64, session: i32) -> Parcel {
         let mut req = Parcel::new();
         let _ = req.write_interface_token(AUDIO_FLINGER_DESCRIPTOR);
         req.write_parcelable_marker(true);
@@ -3880,7 +3882,8 @@ mod tests {
             p.write_int32(0);
             p.write_int64(frame_count);
             p.write_int64(0);
-            p.write_int64(0);
+            p.write_int32(0);
+            p.write_int32(session);
             Ok(())
         })
         .unwrap();
@@ -3894,8 +3897,12 @@ mod tests {
     }
 
     fn create_track_raw(host: &mut ServiceHost, frame_count: i64) -> Parcel {
+        create_track_in_session(host, frame_count, 0)
+    }
+
+    fn create_track_in_session(host: &mut ServiceHost, frame_count: i64, session: i32) -> Parcel {
         let af = host.check_service(AUDIO_FLINGER_NAME).unwrap().unwrap();
-        let mut req = create_track_request(frame_count);
+        let mut req = create_track_request(frame_count, session);
         let mut rep = Parcel::new();
         host.transact(af, TX_AF_CREATE_TRACK, &mut req, &mut rep, 0)
             .unwrap();
@@ -3904,7 +3911,10 @@ mod tests {
     }
 
     fn create_track(host: &mut ServiceHost, frame_count: i64) -> CreatedTrack {
-        let mut rep = create_track_raw(host, frame_count);
+        read_created_track(&mut create_track_raw(host, frame_count))
+    }
+
+    fn read_created_track(rep: &mut Parcel) -> CreatedTrack {
         assert_eq!(rep.read_int32().unwrap(), 0);
         assert!(rep.read_parcelable_marker().unwrap());
         let _len = rep.read_int32().unwrap();
@@ -3917,8 +3927,8 @@ mod tests {
         let _st = rep.read_int32().unwrap();
         let _affc = rep.read_int64().unwrap();
         let _afsr = rep.read_int32().unwrap();
-        let _ = read_audio_channel_layout(&mut rep).unwrap();
-        let _ = read_audio_format_description(&mut rep).unwrap();
+        let _ = read_audio_channel_layout(rep).unwrap();
+        let _ = read_audio_format_description(rep).unwrap();
         let _lat = rep.read_int32().unwrap();
         let _out = rep.read_int32().unwrap();
         let _port = rep.read_int32().unwrap();
@@ -3952,7 +3962,15 @@ mod tests {
         host.transact(track, code, &mut req, &mut rep, 0).unwrap();
     }
 
+    fn acquire_session(host: &mut ServiceHost, session_id: i32) {
+        session_tx(host, TX_AF_ACQUIRE_AUDIO_SESSION_ID, session_id);
+    }
+
     fn release_session(host: &mut ServiceHost, session_id: i32) {
+        session_tx(host, TX_AF_RELEASE_AUDIO_SESSION_ID, session_id);
+    }
+
+    fn session_tx(host: &mut ServiceHost, code: u32, session_id: i32) {
         let af = host.check_service(AUDIO_FLINGER_NAME).unwrap().unwrap();
         let mut req = Parcel::new();
         let _ = req.write_interface_token(AUDIO_FLINGER_DESCRIPTOR);
@@ -3960,8 +3978,41 @@ mod tests {
         req.write_int32(1);
         req.set_data_position(0);
         let mut rep = Parcel::new();
-        host.transact(af, TX_AF_RELEASE_AUDIO_SESSION_ID, &mut req, &mut rep, 0)
-            .unwrap();
+        host.transact(af, code, &mut req, &mut rep, 0).unwrap();
+    }
+
+    #[test]
+    fn tracks_that_share_a_session_end_one_by_one() {
+        let (mut reg, mut host) = attached(Profile::Real);
+        let session = 700;
+        let tracks: Vec<BinderId> = (0..2)
+            .map(|_| {
+                let mut rep = create_track_in_session(&mut host, 0, session);
+                acquire_session(&mut host, session);
+                read_created_track(&mut rep).binder
+            })
+            .collect();
+        track_tx(&mut host, tracks[0], TX_TRACK_START);
+        create_track_in_session(&mut host, 0, session);
+        release_session(&mut host, session);
+        let audio = reg.control(&mut host, MODULE_ID, "audio", &json!({})).unwrap();
+        let states: Vec<_> = audio["tracks"].as_array().unwrap().iter().map(|t| &t["state"]).collect();
+        assert_eq!(states, ["playing", "released", "stopped"], "the track that stopped is gone");
+    }
+
+    #[test]
+    fn a_second_owner_of_the_audio_session_does_not_stop_its_track() {
+        let (mut reg, mut host) = attached(Profile::Real);
+        let track = create_track(&mut host, 4096);
+        acquire_session(&mut host, track.session_id);
+        track_tx(&mut host, track.binder, TX_TRACK_START);
+        acquire_session(&mut host, track.session_id);
+        release_session(&mut host, track.session_id);
+        let audio = reg.control(&mut host, MODULE_ID, "audio", &json!({})).unwrap();
+        assert_eq!(audio["active_tracks"], 1, "the effect left, the track plays");
+        release_session(&mut host, track.session_id);
+        let audio = reg.control(&mut host, MODULE_ID, "audio", &json!({})).unwrap();
+        assert_eq!(audio["active_tracks"], 0, "the last owner ends the track");
     }
 
     fn pattern_pcm(frames: usize) -> Vec<u8> {
@@ -3977,6 +4028,15 @@ mod tests {
     fn write_fifo(cblk: &File, pcm: &[u8], frames: u32) {
         cblk.write_all_at(pcm, CBLK_HEADER_BYTES as u64).unwrap();
         cblk.write_all_at(&frames.to_le_bytes(), CBLK_OFF_REAR).unwrap();
+        cblk.write_all_at(&1u32.to_le_bytes(), CBLK_OFF_START_THRESHOLD).unwrap();
+    }
+
+    /// Move the clock of the sink and run the timed turns of the peer loop.
+    fn play_for(host: &mut ServiceHost, ms: u64) {
+        for _ in 0..ms / 10 {
+            super::sink::TEST_CLOCK.with(|c| c.set(c.get() + Duration::from_millis(10)));
+            host.take_timed_deliveries();
+        }
     }
 
     fn read_u32(cblk: &File, offset: u64) -> u32 {
@@ -4008,6 +4068,7 @@ mod tests {
         assert!(pcm.len() > 2 * 1024 * 1024);
         write_fifo(&cblk, &pcm, frames as u32);
         track_tx(&mut host, track.binder, TX_TRACK_START);
+        play_for(&mut host, 16_600);
 
         let expected = format_hex(&Sha256::digest(&pcm));
         let metrics = reg.control(&mut host, MODULE_ID, "audio", &json!({})).unwrap();
@@ -4036,6 +4097,7 @@ mod tests {
         assert_eq!(read_u32(&cblk, CBLK_OFF_SERVER), 0);
 
         track_tx(&mut host, track.binder, TX_TRACK_START);
+        play_for(&mut host, 20);
         let metrics = reg.control(&mut host, MODULE_ID, "audio", &json!({})).unwrap();
         assert_eq!(metrics["frames_written"], 256);
         assert_eq!(read_u32(&cblk, CBLK_OFF_FRONT), 256);
@@ -4078,8 +4140,8 @@ mod tests {
         assert_eq!(rep.read_int32().unwrap(), 0);
         assert_eq!(rep.read_int32().unwrap(), STATUS_NO_INIT);
 
-        let state = Arc::new(Mutex::new(MediaPlaybackState::new(Profile::Stub)));
-        let mut node = AudioServiceNode::new(Arc::clone(&state));
+        let state = Arc::new(Mutex::new(MediaPlaybackState::new(Profile::Stub, SharedAudio::default())));
+        let mut node = audio_node(&state);
         let granted = node
             .call(
                 AUDIO_SERVICE_DESCRIPTOR,
@@ -4115,6 +4177,7 @@ mod tests {
         let cblk = track_cblk(&mut host, track.binder);
         write_fifo(&cblk, &pattern_pcm(128), 128);
         track_tx(&mut host, track.binder, TX_TRACK_START);
+        play_for(&mut host, 20);
         track_tx(&mut host, track.binder, TX_TRACK_STOP);
         release_session(&mut host, track.session_id);
 
@@ -4165,6 +4228,7 @@ mod tests {
         let cblk = track_cblk(&mut host, track.binder);
         write_fifo(&cblk, &pattern_pcm(64), 64);
         track_tx(&mut host, track.binder, TX_TRACK_START);
+        play_for(&mut host, 20);
         track_tx(&mut host, track.binder, TX_TRACK_PAUSE);
 
         let audio_binder = host.check_service(AUDIO_SERVICE_NAME).unwrap().unwrap();
@@ -4196,6 +4260,7 @@ mod tests {
 
         write_fifo(&cblk, &pattern_pcm(96), 64 + 32);
         track_tx(&mut host, track.binder, TX_TRACK_START);
+        play_for(&mut host, 20);
         let metrics = reg.control(&mut host, MODULE_ID, "audio", &json!({})).unwrap();
         assert_eq!(metrics["frames_written"], 32);
         assert_eq!(metrics["tracks"][0]["server_head"], 96);
@@ -4203,8 +4268,8 @@ mod tests {
 
     #[test]
     fn spatializer_queries_answer_unavailable_and_callbacks_register() {
-        let state = Arc::new(Mutex::new(MediaPlaybackState::new(Profile::Real)));
-        let mut node = AudioServiceNode::new(Arc::clone(&state));
+        let state = Arc::new(Mutex::new(MediaPlaybackState::new(Profile::Real, SharedAudio::default())));
+        let mut node = audio_node(&state);
         for name in ["isSpatializerEnabled", "isSpatializerAvailable", "canBeSpatialized"] {
             let out = node
                 .call(AUDIO_SERVICE_DESCRIPTOR, &method(name), &[])
@@ -4226,7 +4291,7 @@ mod tests {
     }
 
     #[test]
-    fn manifest_attaches_at_launch_because_the_codec_bridge_loads_at_launch() {
+    fn a_named_profile_attaches_at_launch_only() {
         assert_eq!(manifest_ref().attach, AttachMode::AtLaunch);
     }
 
@@ -4237,7 +4302,7 @@ mod tests {
         assert_eq!(before["active_count"], 0);
         assert!(before.get("available").is_none());
         {
-            let state = Arc::new(Mutex::new(MediaPlaybackState::new(Profile::Real)));
+            let state = Arc::new(Mutex::new(MediaPlaybackState::new(Profile::Real, SharedAudio::default())));
             let mut st = lock(&state);
             st.upsert_codec_client(7, 2, 10000, "c2.android.avc.decoder".into(), "started", Some((false, false, 64, 64)));
             let j = st.codecs_json();
@@ -4250,8 +4315,8 @@ mod tests {
 
     #[test]
     fn focus_abandon_matches_exact_client_and_keeps_shared_refs() {
-        let state = Arc::new(Mutex::new(MediaPlaybackState::new(Profile::Real)));
-        let mut node = AudioServiceNode::new(Arc::clone(&state));
+        let state = Arc::new(Mutex::new(MediaPlaybackState::new(Profile::Real, SharedAudio::default())));
+        let mut node = audio_node(&state);
         let shared_dispatcher = BinderId(0x77);
         let request = |node: &mut AudioServiceNode, client: &str, token: u64| {
             node.call(
@@ -4333,8 +4398,8 @@ mod tests {
 
     #[test]
     fn dead_focus_owner_is_removed_and_focus_returns_to_previous_owner() {
-        let state = Arc::new(Mutex::new(MediaPlaybackState::new(Profile::Real)));
-        let mut node = AudioServiceNode::new(Arc::clone(&state));
+        let state = Arc::new(Mutex::new(MediaPlaybackState::new(Profile::Real, SharedAudio::default())));
+        let mut node = audio_node(&state);
         let request = |node: &mut AudioServiceNode, client: &str, token: u64, disp: u64| {
             node.call(
                 AUDIO_SERVICE_DESCRIPTOR,
@@ -4418,6 +4483,7 @@ mod tests {
         assert!(cblk.set_len(8).is_err());
         write_fifo(&cblk, &pattern_pcm(64), 64);
         track_tx(&mut host, track.binder, TX_TRACK_START);
+        play_for(&mut host, 20);
         let metrics = reg
             .control(&mut host, MODULE_ID, "audio", &json!({ "drain": true }))
             .unwrap();
@@ -4488,7 +4554,7 @@ mod tests {
 
     #[test]
     fn codec_client_ids_are_scoped_to_the_owning_process() {
-        let state = Arc::new(Mutex::new(MediaPlaybackState::new(Profile::Real)));
+        let state = Arc::new(Mutex::new(MediaPlaybackState::new(Profile::Real, SharedAudio::default())));
         let as_pid = |pid: i32, name: &str, st: &str| {
             acos_parcel::push_calling_identity(10_100, pid);
             lock(&state).upsert_codec_client(7, 1, 10_100, name.into(), st, None);
@@ -4535,7 +4601,7 @@ mod tests {
 
     #[test]
     fn codec_client_records_die_with_their_process() {
-        let state = Arc::new(Mutex::new(MediaPlaybackState::new(Profile::Real)));
+        let state = Arc::new(Mutex::new(MediaPlaybackState::new(Profile::Real, SharedAudio::default())));
         acos_parcel::push_calling_identity(10_100, 4242);
         lock(&state).upsert_codec_client(7, 1, 10_100, "c2.android.avc.decoder".into(), "created", None);
         acos_parcel::registry::pop_calling_identity();

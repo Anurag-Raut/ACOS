@@ -1,9 +1,9 @@
 //! PERF-REL3c acceptance: a launch opens its source APK once.
 //!
-//! The ART launch reads one APK for its native-library install and for the
-//! manifest facts (launcher, labels, budget, config changes). This test runs that
-//! sequence against the built `hello-jni` fixture (x86_64 native code) and checks
-//! the open counter after each step.
+//! The ART launch reads one APK for its native-library install, for the manifest
+//! facts (launcher, labels, budget, config changes) and for the package and
+//! activity managers. This test runs that sequence against the built `hello-jni`
+//! fixture (x86_64 native code) and checks the open counter after each step.
 //!
 //! One `#[test]` on purpose: the open counter and the caches are process-wide.
 
@@ -11,9 +11,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use acos_services::apk_facts::{clear_cache, launch_facts, open_count, open_shared, prime_from};
+use acos_services::atms::AtmsService;
 use acos_services::manifest_resolve::{launch_budget, launcher_activity};
 use acos_services::native_libs::{install_from, NativeLibInstall};
 use acos_services::pms::manifest_labels;
+use acos_services::ServiceHost;
 
 const HELLO_JNI: &str = "fixtures/build/apps/hello-jni.apk";
 
@@ -21,6 +23,17 @@ fn repo(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .join(rel)
+}
+
+/// Seed the activity manager's component table the way the launcher does.
+fn seed_atms(host: &mut ServiceHost, apk: &Path) {
+    host.ensure("android.app.IActivityTaskManager")
+        .expect("activity task manager")
+        .as_any_mut()
+        .and_then(|any| any.downcast_mut::<AtmsService>())
+        .expect("AtmsService")
+        .seed_manifest_from_apk(apk)
+        .expect("seed the component table");
 }
 
 /// Scratch under the cargo target dir (never /tmp).
@@ -45,6 +58,8 @@ fn a_launch_opens_its_source_apk_once() {
     let dir = scratch("hello-jni");
     let apk = dir.join("app.apk");
     fs::copy(&fixture, &apk).unwrap();
+    let mut host = ServiceHost::standard();
+    let mut late_host = ServiceHost::standard();
     clear_cache();
 
     let before = open_count();
@@ -84,7 +99,18 @@ fn a_launch_opens_its_source_apk_once() {
         "the whole launch opened the APK once"
     );
 
-    // Step 4: the cache keeps facts, not bytes. Once the launch drops its open,
+    // Step 4: the package and activity managers install from the same open.
+    host.install_package_from_apk_as(&apk, Some("/data/app/app.apk"))
+        .expect("install into the package manager");
+    seed_atms(&mut host, &apk);
+    assert!(host.package_uid("dev.acos.fixtures.hellojni").is_some());
+    assert_eq!(
+        open_count(),
+        before + 1,
+        "PMS and ATMS do not re-open the APK"
+    );
+
+    // Step 5: the cache keeps facts, not bytes. Once the launch drops its open,
     // facts still answer without a read...
     drop(source);
     assert_eq!(launcher_activity(&apk).unwrap(), launcher);
@@ -98,4 +124,12 @@ fn a_launch_opens_its_source_apk_once() {
         "no bytes were retained by the cache"
     );
     drop(again);
+
+    // Negative twin: with no open held, each manager's read is counted.
+    late_host
+        .install_package_from_apk_as(&apk, None)
+        .expect("install without a held open");
+    assert_eq!(open_count(), before + 3, "the package manager read the file");
+    seed_atms(&mut late_host, &apk);
+    assert_eq!(open_count(), before + 4, "the activity manager read the file");
 }

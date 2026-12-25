@@ -1,7 +1,7 @@
     use super::{
-    display_override_arg,
-        idle_kill_seconds_arg, keep_log_record, launch_intent_arg, log_level_rank,
-        parse_extra_argument,
+        display_override_arg, idle_kill_seconds_arg, keep_log_record, launch_intent_arg,
+        log_level_rank, parse_assert_mode_and_expect, parse_extra_argument,
+        validate_assert_settle,
     };
     use acos_protocol::LogLevel;
     use serde_json::json;
@@ -737,8 +737,10 @@
                                    "sha256_12": "abababababab", "size_bytes": 10},
                            "engine": "art", "fidelity": "art-reference", "warnings": []},
             "boot_image": {"boot_image": "x".repeat(200)},
+            "display": {"requested": null, "effective": {"width": 1080}},
         });
         lean_launch_result(&mut result, false);
+        assert!(result.get("display").is_none());
         assert_eq!(result["modules"].as_array().unwrap().len(), 3);
         assert_eq!(result["modules_off"], json!(1));
         assert_eq!(result["modules_total"], json!(4));
@@ -751,6 +753,11 @@
             json!("abababababab")
         );
         assert!(result["provenance"]["apk"].get("sha256").is_none());
+
+        let mut requested = json!({"modules": modules,
+            "settle": {"settled": true}, "display": {"requested": {"width": 720}}});
+        lean_launch_result(&mut requested, false);
+        assert_eq!(requested["display"]["requested"]["width"], json!(720));
 
         let mut verbose_result = json!({"modules": modules, "boot_image": {"x": 1}});
         lean_launch_result(&mut verbose_result, true);
@@ -1242,8 +1249,9 @@
         });
         unsettled["first_frame"]["settled"] = json!(false);
         lean_launch_result(&mut unsettled, false);
-        assert_eq!(unsettled["modules"].as_array().unwrap().len(), 32);
-        assert!(unsettled.get("modules_off").is_none());
+        assert_eq!(unsettled["modules"].as_array().unwrap().len(), 1);
+        assert_eq!(unsettled["modules_off"], json!(31));
+        assert_eq!(unsettled["modules_total"], json!(32));
         assert!(unsettled.get("boot_image").is_some());
         assert!(unsettled.get("evidence").is_some());
         assert!(unsettled["settle"]["meaning"].is_string());
@@ -1257,8 +1265,9 @@
         placeholder["first_frame"]["placeholder"] = json!(true);
         placeholder["settle"]["settled"] = json!(true);
         lean_launch_result(&mut placeholder, false);
-        assert_eq!(placeholder["modules"].as_array().unwrap().len(), 32);
-        assert!(placeholder.get("modules_off").is_none());
+        assert_eq!(placeholder["modules"].as_array().unwrap().len(), 1);
+        assert_eq!(placeholder["modules_off"], json!(31));
+        assert_eq!(placeholder["modules_total"], json!(32));
         assert!(placeholder.get("boot_image").is_some());
         assert!(placeholder["first_frame"]["placeholder"].is_boolean());
         assert!(placeholder["settle"]["meaning"].is_string());
@@ -1720,6 +1729,7 @@
             event_waits: 1,
             settled: true,
             bound: Some("strict-event".to_string()),
+            frame_block: None,
             nodes,
             placeholder,
             suspect: false,
@@ -1910,6 +1920,50 @@
             err.to_string().contains("tree-only mode"),
             "content+pixels must be refused, got {err}"
         );
+    }
+
+    #[test]
+    fn daemon_assert_rejects_invalid_settle_mode_and_missing_expect() {
+        for settle in [json!("fast"), json!("quick"), json!(true), json!(null)] {
+            let error = validate_assert_settle(&json!({"settle": settle}))
+                .expect_err("invalid settle must be rejected");
+            assert_eq!(error.code(), ErrorCode::InvalidArgument, "{settle}");
+        }
+        assert!(validate_assert_settle(&json!({})).is_ok());
+        assert!(validate_assert_settle(&json!({"settle": "strict"})).is_ok());
+
+        for mode in [json!("fuzzy"), json!(true), json!(null)] {
+            let error = parse_assert_mode_and_expect(&json!({
+                "mode": mode,
+                "id": "status",
+                "expect": "ready"
+            }))
+            .expect_err("invalid mode must be rejected");
+            assert_eq!(error.code(), ErrorCode::InvalidArgument, "{mode}");
+        }
+        assert_eq!(
+            parse_assert_mode_and_expect(&json!({"id": "status", "expect": "ready"})).unwrap(),
+            ("exact".to_string(), "ready".to_string())
+        );
+        assert_eq!(
+            parse_assert_mode_and_expect(&json!({
+                "mode": "regex",
+                "id": "status",
+                "expect": "^ready$"
+            }))
+            .unwrap(),
+            ("regex".to_string(), "^ready$".to_string())
+        );
+
+        for args in [
+            json!({"id": "status"}),
+            json!({"id": "status", "expect": 5}),
+            json!({"id": "status", "expect": null, "text": "ready"}),
+        ] {
+            let error = parse_assert_mode_and_expect(&args)
+                .expect_err("missing or non-string expect must be rejected");
+            assert_eq!(error.code(), ErrorCode::InvalidArgument, "{args}");
+        }
     }
 
     /// SE2b finding 2: a content-mode `acos_assert` must take a **new** content
@@ -2560,6 +2614,118 @@
         .expect_err("not a directory");
         assert_eq!(error.code(), ErrorCode::InvalidArgument);
 
+        let shared_host = allowed_dir.join("shared.txt");
+        std::fs::write(&shared_host, b"shared-bytes").unwrap();
+        let put = files_verb(
+            &session,
+            &json!({
+                "op": "shared_put",
+                "path": "Download/notes.txt",
+                "host_path": shared_host,
+            }),
+            &allowed,
+        )
+        .expect("shared_put");
+        assert_eq!(put["scope"], "shared");
+        assert_eq!(put["guest_path"], "/storage/emulated/0/Download/notes.txt");
+        assert_eq!(put["bytes"], 12);
+        assert_eq!(put["overwritten"], false);
+        let duplicate = files_verb(
+            &session,
+            &json!({
+                "op": "shared_put",
+                "path": "Download/notes.txt",
+                "host_path": shared_host,
+            }),
+            &allowed,
+        )
+        .expect_err("existing shared file without overwrite");
+        assert_eq!(duplicate.code(), ErrorCode::InvalidArgument);
+        let replaced = files_verb(
+            &session,
+            &json!({
+                "op": "shared_put",
+                "path": "Download/notes.txt",
+                "host_path": shared_host,
+                "overwrite": true,
+            }),
+            &allowed,
+        )
+        .expect("shared_put overwrite");
+        assert_eq!(replaced["overwritten"], true);
+        let nested = files_verb(
+            &session,
+            &json!({
+                "op": "shared_put",
+                "path": "Pictures/album/pic.bin",
+                "host_path": shared_host,
+            }),
+            &allowed,
+        )
+        .expect("shared_put nested");
+        assert_eq!(nested["guest_path"], "/storage/emulated/0/Pictures/album/pic.bin");
+        let listed = files_verb(
+            &session,
+            &json!({"op": "shared_ls", "path": "Download"}),
+            &allowed,
+        )
+        .expect("shared_ls");
+        assert_eq!(listed["count"], 1);
+        assert_eq!(listed["entries"][0]["name"], "notes.txt");
+        let root = files_verb(&session, &json!({"op": "shared_ls", "path": "."}), &allowed)
+            .expect("shared_ls root");
+        assert!(root["count"].as_u64().unwrap_or(0) >= 12);
+        let read_back = files_verb(
+            &session,
+            &json!({"op": "shared_read", "path": "Download/notes.txt"}),
+            &allowed,
+        )
+        .expect("shared_read");
+        assert_eq!(read_back["content"], "shared-bytes");
+        let removed = files_verb(
+            &session,
+            &json!({"op": "shared_rm", "path": "Download/notes.txt"}),
+            &allowed,
+        )
+        .expect("shared_rm");
+        assert_eq!(removed["removed"], true);
+        assert_eq!(removed["kind"], "file");
+        let missing = files_verb(
+            &session,
+            &json!({"op": "shared_read", "path": "Download/notes.txt"}),
+            &allowed,
+        )
+        .expect_err("removed shared file");
+        assert_eq!(missing.code(), ErrorCode::ElementNotFound);
+
+        for bad in ["../escape", "/storage/emulated/0/Download/x", "Download//x", "Download/./x"] {
+            let error = files_verb(
+                &session,
+                &json!({"op": "shared_ls", "path": bad}),
+                &allowed,
+            )
+            .expect_err("bad shared path");
+            assert_eq!(error.code(), ErrorCode::UnsafePath, "path {bad}: {error}");
+        }
+        let error = files_verb(
+            &session,
+            &json!({
+                "op": "shared_put",
+                "path": "Download/x",
+                "host_path": outside,
+            }),
+            &allowed,
+        )
+        .expect_err("shared host path outside roots");
+        assert_eq!(error.code(), ErrorCode::UnsafePath);
+        let error = files_verb(
+            &session,
+            &json!({"op": "shared_ls", "path": ".", "host_path": shared_host}),
+            &allowed,
+        )
+        .expect_err("host_path on shared_ls");
+        assert_eq!(error.code(), ErrorCode::InvalidArgument);
+
         drop(session);
         let _ = held.session.lock().unwrap().close();
         std::env::remove_var("ACOS_ART_BIN");
@@ -2806,6 +2972,74 @@
     }
 
     #[test]
+    fn dead_guest_allows_a_different_apk_in_the_same_session_id() {
+        use crate::engine::art::tests::{art_bin_env_lock, fake_art_binary};
+
+        let dir = fb2_scratch("serve-launch-dead-different-apk");
+        let script = fake_art_binary(&dir);
+        let apk_a = dir.join("first.apk");
+        let apk_b = dir.join("second.apk");
+        std::fs::write(&apk_a, b"not-a-real-apk-a").unwrap();
+        std::fs::write(&apk_b, b"not-a-real-apk-b").unwrap();
+        let _art_bin = art_bin_env_lock();
+        std::env::set_var("ACOS_ART_BIN", &script);
+        let engine = test_serve_engine(dir.join("art-sessions"));
+        let ctx = test_call_ctx(&dir);
+        let base = json!({"request_id": "r1", "session_id": "s_switch"});
+
+        let first = engine.call(
+            "acos_launch",
+            &json!({"base": base, "apk": apk_a, "settle": "fast", "pixels": false}),
+            &ctx,
+        );
+        assert!(first.ok(), "{first:?}");
+
+        let live_refusal = engine.call(
+            "acos_launch",
+            &json!({"base": base, "apk": apk_b, "settle": "fast", "pixels": false}),
+            &ctx,
+        );
+        assert_eq!(
+            live_refusal.error().unwrap().code,
+            ErrorCode::InvalidArgument,
+            "{live_refusal:?}"
+        );
+        let message = &live_refusal.error().unwrap().message;
+        assert!(message.contains("acos session destroy"), "{message}");
+        assert_eq!(
+            live_refusal.error().unwrap().hint.as_str().contains("acos session destroy"),
+            true
+        );
+        assert_eq!(
+            engine.held("s_switch").expect("held").apk,
+            std::fs::canonicalize(&apk_a).unwrap()
+        );
+
+        let held = engine.held("s_switch").expect("held");
+        held.session.lock().unwrap().close().expect("close old guest");
+
+        let replaced = engine.call(
+            "acos_launch",
+            &json!({"base": base, "apk": apk_b, "settle": "fast", "pixels": false}),
+            &ctx,
+        );
+        assert!(replaced.ok(), "{replaced:?}");
+        let result = replaced.result().unwrap();
+        assert_eq!(
+            result["replaced_guest"]["previous_apk"],
+            json!(std::fs::canonicalize(&apk_a).unwrap().display().to_string()),
+            "{result}"
+        );
+        assert_eq!(
+            engine.held("s_switch").expect("held").apk,
+            std::fs::canonicalize(&apk_b).unwrap()
+        );
+        engine.held("s_switch").unwrap().session.lock().unwrap().close().expect("close");
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn live_relaunch_is_honest_and_replace_restarts_the_task() {
         use crate::engine::art::tests::{art_bin_env_lock, fake_art_binary};
 
@@ -2871,6 +3105,75 @@
         let destroyed = engine.call("acos_destroy", &json!({"base": base}), &ctx);
         assert!(destroyed.ok(), "{destroyed:?}");
         assert!(!app_data.exists(), "destroy removes session app-data");
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The app shows "Second" while the launch waits. The reply is about the
+    /// screen at the end of the wait, on a fresh, a reused and a replaced guest.
+    #[test]
+    fn a_stable_for_launch_answers_with_the_screen_at_its_end() {
+        use crate::engine::art::tests::art_bin_env_lock;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = fb2_scratch("serve-stable-for");
+        let script = dir.join("fake-acos-art-stable.sh");
+        let node = |text: &str| {
+            format!(
+                r#"{{"class":"android.widget.TextView","text":"{text}","bounds":"[0,0][100,100]","visible":true,"window":"main"}}"#
+            )
+        };
+        let reply = |seq: u32, text: &str| {
+            format!(
+                r#"{{"ok":true,"cmd":"tree","frame_seq":{seq},"probe_seq":{seq},"pixels":false,"settle":{{"mode":"strict","settled":true,"bound":"strict-event"}},"tree":{{"nodes":[{}]}}}}"#,
+                node(text)
+            )
+        };
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 echo '{}'\n\
+                 start=$(date +%s%N)\n\
+                 while IFS= read -r line; do\n\
+                   case \"$line\" in\n\
+                     *'\"cmd\":\"tree\"'*)\n\
+                       if [ $(( $(date +%s%N) - start )) -lt 200000000 ]; then echo '{}'; else echo '{}'; fi ;;\n\
+                     *'\"cmd\":\"close\"'*) echo '{}'; exit 0 ;;\n\
+                     *) echo '{}' ;;\n\
+                   esac\n\
+                 done\n",
+                r#"{"ok":true,"cmd":"ready","package":"dev.test","activity":"dev.test/.Main","width":1080,"height":2400,"density":420}"#,
+                reply(1, "First"),
+                reply(2, "Second"),
+                r#"{"ok":true,"cmd":"close"}"#,
+                r#"{"ok":false,"code":"UNSUPPORTED_ANDROID_API","error":"unsupported"}"#,
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let apk = dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+        let _art_bin = art_bin_env_lock();
+        std::env::set_var("ACOS_ART_BIN", &script);
+        let engine = test_serve_engine(dir.join("art-sessions"));
+        let ctx = test_call_ctx(&dir);
+        let launch = |id: &str, extra: Value| {
+            let mut args = json!({
+                "base": {"request_id": "r1", "session_id": id}, "apk": apk, "pixels": false,
+            });
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let reply = engine.call("acos_launch", &args, &ctx);
+            assert!(reply.ok(), "{reply:?}");
+            reply.result().unwrap()["tree"].to_string()
+        };
+        assert!(launch("s_plain", json!({})).contains("First"));
+        assert!(launch("s_stable", json!({"stable_for_ms": 400})).contains("Second"));
+        assert!(launch("s_plain", json!({"stable_for_ms": 400})).contains("Second"));
+        assert!(launch("s_plain", json!({"replace": true, "stable_for_ms": 400}))
+            .contains("Second"));
         std::env::remove_var("ACOS_ART_BIN");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3932,6 +4235,286 @@ done\n",
             let details = protocol.details.expect("details");
             assert_eq!(details["field"], json!("display"), "{bad}");
         }
+    }
+
+    /// PiP: observe/observe_tree attach the launcher's `pip` snapshot only
+    /// while a task is pinned, cache it on the session, and clear it when a
+    /// later tree or screenshot reply has no `pip` key. Non-PiP replies keep
+    /// their shape.
+    #[test]
+    fn observe_attaches_pip_snapshot_only_while_pinned_and_clears_when_absent() {
+        use crate::engine::art::tests::art_bin_env_lock;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fb2_scratch("serve-observe-pip");
+        let png = dir.join("tiny.png");
+        std::fs::write(&png, crate::engine::fake::TINY_PNG).unwrap();
+        let pip_path = dir.join("pip.json");
+        let script = dir.join("fake-acos-art-pip.sh");
+        let body = r#"#!/bin/sh
+echo '{"ok":true,"cmd":"ready","package":"dev.test","activity":"dev.test/.Main","width":1080,"height":2400,"density":420}'
+seq=0
+pipf='__PIP__'
+png='__PNG__'
+while IFS= read -r line; do
+  case "$line" in
+    *'"cmd":"tree"'*)
+      seq=$((seq+1))
+      extra=''
+      if [ -f "$pipf" ]; then extra=",\"pip\":$(cat "$pipf")"; fi
+      printf '{"ok":true,"cmd":"tree","frame_seq":%d,"probe_seq":%d,"md5":"m%d","png":"%s","settle":{"mode":"strict","settled":true,"bound":"strict-event"},"tree":{"nodes":[{"class":"android.widget.TextView","text":"PiP","bounds":"[0,0][100,100]","visible":true,"window":"main"}]}%s}\n' "$seq" "$seq" "$seq" "$png" "$extra"
+      ;;
+    *'"cmd":"screenshot"'*)
+      seq=$((seq+1))
+      extra=''
+      if [ -f "$pipf" ]; then extra=",\"pip\":$(cat "$pipf")"; fi
+      printf '{"ok":true,"cmd":"screenshot","frame_seq":%d,"md5":"m%d","png":"%s","width":1080,"height":2400%s}\n' "$seq" "$seq" "$png" "$extra"
+      ;;
+    *'"cmd":"close"'*)
+      echo '{"ok":true,"cmd":"close"}'
+      exit 0
+      ;;
+    *)
+      echo '{"ok":false,"code":"BAD_REQUEST","error":"no"}'
+      ;;
+  esac
+done
+"#
+        .replace("__PIP__", &pip_path.display().to_string())
+        .replace("__PNG__", &png.display().to_string());
+        std::fs::write(&script, body).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        let apk = dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+        let artifacts = dir.join("artifacts");
+        std::fs::create_dir_all(&artifacts).unwrap();
+        let allowed = [dir.clone()];
+
+        let _guard = art_bin_env_lock();
+        std::env::set_var("ACOS_ART_BIN", &script);
+        let mut session = ArtSession::start(&apk, &dir).expect("fake session starts");
+
+        let pinned = r#"{"mode":"pinned","active":true,"task_id":7}"#;
+        std::fs::write(&pip_path, pinned).unwrap();
+        let result = observe_tree(&mut session, &artifacts, &allowed, &json!({}))
+            .expect("observe_tree while pinned");
+        assert_eq!(result["pip"]["mode"], "pinned");
+        assert_eq!(result["pip"]["task_id"], 7);
+        assert_eq!(session.last_pip(), Some(&json!({
+            "mode": "pinned",
+            "active": true,
+            "task_id": 7,
+        })));
+
+        std::fs::remove_file(&pip_path).unwrap();
+        let result = observe_tree(&mut session, &artifacts, &allowed, &json!({}))
+            .expect("observe_tree after unpin");
+        assert!(result.get("pip").is_none(), "{result}");
+        assert!(session.last_pip().is_none());
+
+        std::fs::write(&pip_path, r#"{"mode":"pinned","active":true,"task_id":8}"#).unwrap();
+        let result = observe(&mut session, &artifacts, &allowed, &json!({"tree": true}))
+            .expect("observe tree while pinned");
+        assert_eq!(result["pip"]["task_id"], 8, "{result}");
+        std::fs::remove_file(&pip_path).unwrap();
+        let result = observe(&mut session, &artifacts, &allowed, &json!({"tree": true}))
+            .expect("observe tree after unpin");
+        assert!(result.get("pip").is_none(), "{result}");
+
+        std::fs::write(&pip_path, r#"{"mode":"pinned","active":true,"task_id":9}"#).unwrap();
+        let result = observe(&mut session, &artifacts, &allowed, &json!({}))
+            .expect("observe frame-only while pinned");
+        assert_eq!(result["pip"]["task_id"], 9, "{result}");
+        assert!(result.get("tree").is_none());
+        std::fs::remove_file(&pip_path).unwrap();
+        let result = observe(&mut session, &artifacts, &allowed, &json!({}))
+            .expect("observe frame-only after unpin");
+        assert!(result.get("pip").is_none(), "{result}");
+        assert!(session.last_pip().is_none());
+
+        let _ = session.close();
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn observe_screenshot_reports_same_as_previous_from_frame_hash() {
+        use crate::engine::art::tests::art_bin_env_lock;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fb2_scratch("serve-observe-same");
+        let png = dir.join("tiny.png");
+        std::fs::write(&png, crate::engine::fake::TINY_PNG).unwrap();
+        let md5_path = dir.join("md5.txt");
+        std::fs::write(&md5_path, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+        let script = dir.join("fake-acos-art-same.sh");
+        let body = r#"#!/bin/sh
+echo '{"ok":true,"cmd":"ready","package":"dev.test","activity":"dev.test/.Main","width":1080,"height":2400,"density":420}'
+seq=0
+md5f='__MD5__'
+png='__PNG__'
+while IFS= read -r line; do
+  case "$line" in
+    *'"cmd":"tree"'*)
+      seq=$((seq+1))
+      md5=$(cat "$md5f")
+      printf '{"ok":true,"cmd":"tree","frame_seq":%d,"probe_seq":%d,"md5":"%s","png":"%s","settle":{"mode":"strict","settled":true,"bound":"strict-event"},"tree":{"nodes":[{"class":"android.widget.TextView","text":"Same","bounds":"[0,0][100,100]","visible":true,"window":"main"}]}}\n' "$seq" "$seq" "$md5" "$png"
+      ;;
+    *'"cmd":"screenshot"'*)
+      seq=$((seq+1))
+      md5=$(cat "$md5f")
+      printf '{"ok":true,"cmd":"screenshot","frame_seq":%d,"md5":"%s","png":"%s","width":1080,"height":2400}\n' "$seq" "$md5" "$png"
+      ;;
+    *'"cmd":"close"'*)
+      echo '{"ok":true,"cmd":"close"}'
+      exit 0
+      ;;
+    *)
+      echo '{"ok":false,"code":"BAD_REQUEST","error":"no"}'
+      ;;
+  esac
+done
+"#
+        .replace("__MD5__", &md5_path.display().to_string())
+        .replace("__PNG__", &png.display().to_string());
+        std::fs::write(&script, body).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        let apk = dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+        let artifacts = dir.join("artifacts");
+        std::fs::create_dir_all(&artifacts).unwrap();
+        let allowed = [dir.clone()];
+
+        let _guard = art_bin_env_lock();
+        std::env::set_var("ACOS_ART_BIN", &script);
+        let mut session = ArtSession::start(&apk, &dir).expect("fake session starts");
+
+        let first = observe_tree(
+            &mut session,
+            &artifacts,
+            &allowed,
+            &json!({"screenshot": true}),
+        )
+        .expect("first screenshot");
+        assert_eq!(first["same_as_previous"], json!(false), "{first}");
+        assert_eq!(first["screenshot"]["same_as_previous"], json!(false), "{first}");
+        let second = observe_tree(
+            &mut session,
+            &artifacts,
+            &allowed,
+            &json!({"screenshot": true}),
+        )
+        .expect("same screenshot");
+        assert_eq!(second["same_as_previous"], json!(true), "{second}");
+        assert_eq!(second["screenshot"]["same_as_previous"], json!(true), "{second}");
+
+        std::fs::write(&md5_path, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap();
+        let changed = observe_tree(
+            &mut session,
+            &artifacts,
+            &allowed,
+            &json!({"screenshot": true}),
+        )
+        .expect("changed screenshot");
+        assert_eq!(changed["same_as_previous"], json!(false), "{changed}");
+
+        std::fs::write(&md5_path, "cccccccccccccccccccccccccccccccc").unwrap();
+        let frame_first = observe(
+            &mut session,
+            &artifacts,
+            &allowed,
+            &json!({"screenshot": true}),
+        )
+        .expect("first frame screenshot");
+        assert_eq!(frame_first["same_as_previous"], json!(false), "{frame_first}");
+        let frame_same = observe(
+            &mut session,
+            &artifacts,
+            &allowed,
+            &json!({"screenshot": true}),
+        )
+        .expect("same frame screenshot");
+        assert_eq!(frame_same["same_as_previous"], json!(true), "{frame_same}");
+
+        let _ = session.close();
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_reports_display_artifacts_and_unsupported_calls() {
+        use crate::engine::art::tests::art_bin_env_lock;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fb2_scratch("serve-status-unsupported");
+        let script = dir.join("fake-status-art.sh");
+        let body = r#"#!/bin/sh
+echo '{"ok":true,"cmd":"ready","package":"dev.test","activity":"dev.test/.Main","width":1125,"height":2436,"density":480}'
+while IFS= read -r line; do
+  case "$line" in
+    *'"cmd":"key"'*)
+      echo '{"ok":false,"cmd":"key","code":"UNSUPPORTED_ANDROID_API","error":"refused","unsupported":{"code":"UNSUPPORTED_ANDROID_API","call":"android.view.Fake#refuse","detail":"not implemented"}}'
+      ;;
+    *'"cmd":"close"'*)
+      echo '{"ok":true,"cmd":"close"}'
+      exit 0
+      ;;
+    *)
+      echo '{"ok":false,"code":"BAD_REQUEST","error":"unexpected"}'
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&script, body).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        let apk = dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+        let _guard = art_bin_env_lock();
+        std::env::set_var("ACOS_ART_BIN", &script);
+
+        let mut fresh = ArtSession::start(&apk, &dir).expect("fake session starts");
+        let initial = status_value(&fresh);
+        assert_eq!(initial["unsupported"], json!([]), "{initial}");
+        assert_eq!(
+            initial["display"],
+            json!({"width": 1125, "height": 2436, "density": 480}),
+            "{initial}"
+        );
+        assert_eq!(
+            initial["artifacts_dir"],
+            json!(std::fs::canonicalize(&dir).unwrap().display().to_string()),
+            "{initial}"
+        );
+        fresh.close().expect("close");
+
+        let mut session = ArtSession::start(&apk, &dir).expect("fake session starts");
+        let error = session.key("back").expect_err("unsupported key must fail");
+        assert_eq!(error.code(), ErrorCode::UnsupportedAndroidApi);
+        let status = status_value(&session);
+        let calls = status["unsupported"].as_array().expect("unsupported array");
+        assert_eq!(calls.len(), 1, "{status}");
+        assert_eq!(calls[0]["call"], json!("android.view.Fake#refuse"));
+        session.close().expect("close");
+
+        std::env::set_var("ACOS_ART_BIN", &script);
+        let mut with_log = ArtSession::start(&apk, &dir).expect("fake session starts");
+        let log = dir.join("art-frames").join("unsupported.jsonl");
+        std::fs::write(
+            &log,
+            "{\"kind\":\"UNSUPPORTED_ANDROID_API\",\"descriptor\":\"android.os.IFake\",\"code\":7,\"method\":\"refuse\",\"error\":\"UNSUPPORTED_ANDROID_API\",\"message\":\"not implemented\"}\n",
+        )
+        .unwrap();
+        let status = status_value(&with_log);
+        assert_eq!(status["unsupported"][0]["method"], json!("refuse"), "{status}");
+        assert!(with_log.key("back").is_err());
+        let status = status_value(&with_log);
+        assert_eq!(status["unsupported"].as_array().unwrap().len(), 2, "{status}");
+        with_log.close().expect("close");
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 

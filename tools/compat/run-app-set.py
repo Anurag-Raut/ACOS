@@ -75,6 +75,9 @@ def read_manifest(path):
     return rows
 
 
+FETCH_SHA_MISMATCH = "sha256 mismatch after fetch"
+
+
 def resolve_apk(entry, apk_dir, fetch):
     url = entry["url"]
     if url.startswith(("http://", "https://")):
@@ -94,7 +97,7 @@ def resolve_apk(entry, apk_dir, fetch):
             shutil.copyfileobj(resp, out, length=1024 * 1024)
         if entry["sha256"] and sha256_file(part) != entry["sha256"]:
             part.unlink(missing_ok=True)
-            return None, "sha256 mismatch after fetch"
+            return None, FETCH_SHA_MISMATCH
         part.replace(target)
         return target, None
     except Exception as exc:
@@ -244,10 +247,52 @@ def full_tree_nodes(envelope):
     nodes = []
     if isinstance(path, str):
         try:
-            collect_nodes(json.loads(Path(path).read_text()), nodes)
+            tree = json.loads(Path(path).read_text())
         except (OSError, ValueError):
             return []
+        collect_nodes(tree, nodes)
+        attach_windows(nodes, tree)
     return nodes
+
+
+def attach_windows(nodes, tree):
+    """Set `_window` to `(z, rect)` on each node, from the `windows` list of `tree`."""
+    windows = {}
+    for window in (tree.get("windows") if isinstance(tree, dict) else None) or []:
+        bounds = window.get("bounds")
+        if isinstance(window.get("z"), int) and isinstance(bounds, list) and len(bounds) == 4:
+            windows[window.get("id")] = (window["z"], tuple(bounds))
+    for node in nodes:
+        node["_window"] = windows.get(node.get("window_id"))
+    return nodes
+
+
+def paint_check_tree(envelope):
+    """Return `(nodes, problem)` for the paint check.
+
+    A reply over the size cap holds one compact page, so the complete tree is read from
+    `tree_path`. `problem` says why the nodes are not the complete tree, else it is None.
+    """
+    result = (envelope or {}).get("result")
+    result = result if isinstance(result, dict) else {}
+    inline = result.get("tree")
+    inline = inline if isinstance(inline, dict) else {}
+    compact = inline.get("compact") is True
+    nodes = full_tree_nodes(envelope)
+    problem = None
+    disk = {}
+    if nodes:
+        disk = json.loads(Path(result["tree_path"]).read_text())
+        disk = disk if isinstance(disk, dict) else {}
+    else:
+        nodes = attach_windows(tree_nodes(envelope), inline)
+        if compact:
+            problem = "the reply is one compact page and the complete tree is not readable"
+    if (result.get("tree_guest_truncated") is True or inline.get("guest_truncated") is True
+            or disk.get("truncated") is True
+            or (inline.get("truncated") is True and not compact)):
+        problem = "the guest truncated the tree"
+    return nodes, problem
 
 
 BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
@@ -300,6 +345,8 @@ def _png_rows(path):
     bpp = 3 if color_type == 2 else 4
     raw = zlib.decompress(bytes(idat))
     stride = width * bpp
+    if not width or not height or len(raw) < height * (stride + 1):
+        raise ValueError("incomplete PNG")
     prev = bytearray(stride)
     rows = []
     off = 0
@@ -340,6 +387,14 @@ TEXT_MIN_INK_PIXELS = 32
 TEXT_MIN_EDGE_PIXELS = 8
 TEXT_MIN_EDGE_FRACTION = 0.005
 EDGE_LUMA_DELTA = 48
+# 8 dp at the Session's default 420 dpi. No line of text is this short.
+MIN_GLYPH_LINE_PX = 21
+
+TARGET_WAIT_SECS = 6.0
+TARGET_POLL_SECS = 0.25
+PLACEHOLDER_SETTLE_TIMEOUT_MS = 3000
+ENDLESS_ANIMATION_FRAME_COUNT = 3
+ENDLESS_ANIMATION_MIN_SPAN_SECS = 2.0
 
 
 def _clip_rect(rect, width, height):
@@ -478,10 +533,6 @@ def pixel_region_stats(image, rect, masks=None):
 def node_bounds(node):
     if node.get("visible") is False or node.get("occluded") is True:
         return None
-    return _raw_bounds(node)
-
-
-def _raw_bounds(node):
     for key in ("visible_bounds", "bounds"):
         rect = parse_bounds(node.get(key))
         if rect is not None:
@@ -558,6 +609,75 @@ def _intersect_rects(a, b):
     return x1, y1, x2, y2
 
 
+def _is_labelled(node):
+    desc = node.get("content_desc")
+    return bool(_node_text(node)) or (isinstance(desc, str) and bool(desc.strip()))
+
+
+LAYOUT_CLASS_RE = re.compile(
+    r"(Layout|ViewGroup|Container|Wrapper|Provider|ScrollView|RecyclerView|ReactSurfaceView)$"
+    r"|^android\.view\.View$")
+IMAGE_CLASS_RE = re.compile(r"(Image\w*|Surface\w*|Texture\w*|Video\w*)View$")
+
+
+def _is_layout_container(node):
+    """Return True for an unlabelled, non-clickable node that only groups other nodes."""
+    if _is_labelled(node) or node.get("clickable") or is_webview_node(node):
+        return False
+    return bool(node.get("children")) or bool(
+        LAYOUT_CLASS_RE.search(str(node.get("class") or "")))
+
+
+def _contains(outer, inner):
+    return (outer[0] <= inner[0] and outer[1] <= inner[1]
+            and outer[2] >= inner[2] and outer[3] >= inner[3])
+
+
+def covered_by_window(node, nodes, image):
+    """Return True when the painted content of a higher window covers the text of `node`.
+
+    The text must lie inside the box around the labelled nodes of the higher window. The
+    window bounds prove nothing, because a small card can be in a transparent full-screen
+    window. One of these nodes must have ink of its own. Ink where a lower window has
+    content is ignored, because a transparent window lets that content show through.
+    """
+    rect = node_bounds(node)
+    window = node.get("_window")
+    if rect is None or window is None:
+        return False
+    for top in {n["_window"] for n in nodes if n.get("_window")}:
+        if top[0] <= window[0]:
+            continue
+        labels = []
+        below = []
+        for other in nodes:
+            bounds = node_bounds(other)
+            if bounds is None or not other.get("_window"):
+                continue
+            if other["_window"] == top:
+                if (_is_labelled(other) and not is_webview_node(other)
+                        and other.get("virtual") is not True and not _contains(bounds, top[1])):
+                    labels.append(bounds)
+            elif other["_window"][0] < top[0] and (
+                    _is_labelled(other) or not _is_layout_container(other) and (
+                        IMAGE_CLASS_RE.search(str(other.get("class") or ""))
+                        or not (other.get("clickable") or _contains(bounds, top[1])))):
+                below.append(bounds)
+        if not labels or not _contains(
+                (min(b[0] for b in labels), min(b[1] for b in labels),
+                 max(b[2] for b in labels), max(b[3] for b in labels)), rect):
+            continue
+        for bounds in labels:
+            clipped = _clip_rect(bounds, image[0], image[1])
+            if clipped is None:
+                continue
+            stats = pixel_region_stats(image, clipped, below)
+            area = (clipped[2] - clipped[0]) * (clipped[3] - clipped[1])
+            if stats is not None and stats[0] >= area * 0.5 and _box_has_ink(stats):
+                return True
+    return False
+
+
 def _text_is_uniform(stats):
     _total, distinct, fraction, ink, _edges = stats
     return distinct < TEXT_MIN_DISTINCT_COLORS or (
@@ -569,7 +689,68 @@ def _box_has_ink(stats):
     return edges >= TEXT_MIN_EDGE_PIXELS and edges >= total * TEXT_MIN_EDGE_FRACTION
 
 
-def uniform_regions(nodes, shot_path):
+# Return True when `node` is only the uncovered strip of a text that other nodes
+# cover, so the strip cannot hold readable ink. Compose cuts covered areas out of
+# the bounds it reports. All of these must hold in the complete tree:
+#   1. The strip is shorter than one line of text.
+#   2. A later node starts exactly where the strip is cut, and spans its width.
+#   3. Another later node contains the strip and extends past that cut.
+#   4. Another labelled node in the same window has ink, so the screen is painted.
+# Rules 2 and 3 use only nodes that are not ancestors or descendants.
+def covered_text_strip(node, full_nodes, image):
+    strip = node_bounds(node)
+    if strip is None or strip[3] - strip[1] >= MIN_GLYPH_LINE_PX:
+        return False
+    matches = [
+        i for i, other in enumerate(full_nodes)
+        if _node_visible(other) and _node_text(other) == _node_text(node)
+        and node_bounds(other) == strip
+    ]
+    if len(matches) != 1:
+        return False
+    index = matches[0]
+    window = full_nodes[index].get("window_id")
+    ancestors = _ancestors(full_nodes, index)
+    x1, y1, x2, y2 = strip
+    later = []
+    for i in range(index + 1, len(full_nodes)):
+        other = full_nodes[i]
+        rect = node_bounds(other)
+        if (rect is not None and other.get("window_id") == window
+                and rect[0] <= x1 and rect[2] >= x2
+                and index not in _ancestors(full_nodes, i)):
+            later.append(rect)
+    cut_below = (any(r[1] == y2 and r[3] - y2 >= MIN_GLYPH_LINE_PX for r in later)
+                 and any(r[1] <= y1 and r[3] >= y2 + MIN_GLYPH_LINE_PX for r in later))
+    cut_above = (any(r[3] == y1 and y1 - r[1] >= MIN_GLYPH_LINE_PX for r in later)
+                 and any(r[3] >= y2 and r[1] <= y1 - MIN_GLYPH_LINE_PX for r in later))
+    if not cut_below and not cut_above:
+        return False
+    for i, other in enumerate(full_nodes):
+        if i == index or i in ancestors or other.get("window_id") != window:
+            continue
+        if (is_webview_node(other) or other.get("virtual") is True
+                or _webview_owner(full_nodes, i) is not None):
+            continue
+        desc = other.get("content_desc")
+        if not _node_text(other) and not (isinstance(desc, str) and desc.strip()):
+            continue
+        rect = node_bounds(other)
+        if rect is None or rect[3] - rect[1] < MIN_GLYPH_LINE_PX:
+            continue
+        stats = pixel_region_stats(image, rect)
+        if stats is not None and _box_has_ink(stats):
+            return True
+    return False
+
+
+# Check native text and WebViews for paint. Return None or a (code, reason) pair.
+# `full_nodes` is the complete tree when `nodes` is a compact list. Text that
+# `covered_text_strip` skips is appended to `unchecked`. The tree cannot prove that
+# the cover is opaque, so such text yields TEXT_UNVERIFIED when all else passes.
+def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_window=None):
+    unchecked = [] if unchecked is None else unchecked
+    other_window = [] if other_window is None else other_window
     image = _png_rows(shot_path)
     width, height = image[0], image[1]
     owners = {
@@ -604,7 +785,11 @@ def uniform_regions(nodes, shot_path):
                 "WebView present but no unoccluded on-screen region was checked")
             continue
         ancestors = _ancestors(nodes, index)
+        # Only nodes that paint their own content are masks. A layout container is not:
+        # a tree has many transparent ones over a painted page. Its background can still
+        # paint over part of the page, so page text there is not evidence.
         masks = []
+        container_masks = []
         for other_index, other in enumerate(nodes):
             if other_index == index or not isinstance(other, dict):
                 continue
@@ -612,7 +797,7 @@ def uniform_regions(nodes, shot_path):
                 continue
             if other.get("virtual") is True and owners.get(other_index) == index:
                 continue
-            other_rect = _raw_bounds(other)
+            other_rect = node_bounds(other)
             if other_rect is not None:
                 dilated = (
                     other_rect[0] - WEBVIEW_INSET_MAX_PX,
@@ -620,8 +805,13 @@ def uniform_regions(nodes, shot_path):
                     other_rect[2] + WEBVIEW_INSET_MAX_PX,
                     other_rect[3] + WEBVIEW_INSET_MAX_PX,
                 )
-                if _rects_intersect(dilated, clipped):
+                if not _rects_intersect(dilated, clipped):
+                    continue
+                if not _is_layout_container(other):
                     masks.append(dilated)
+                elif (not _contains(other_rect, clipped)
+                        or other.get("window_id") != node.get("window_id")):
+                    container_masks.append(dilated)
         text_ok = False
         for other_index, other in enumerate(nodes):
             if not isinstance(other, dict):
@@ -640,7 +830,7 @@ def uniform_regions(nodes, shot_path):
             if box_clipped is None:
                 continue
             box_area = (box_clipped[2] - box_clipped[0]) * (box_clipped[3] - box_clipped[1])
-            stats = pixel_region_stats(image, box_clipped, masks)
+            stats = pixel_region_stats(image, box_clipped, masks + container_masks)
             if stats is None or stats[0] <= 0:
                 continue
             if stats[0] < box_area * 0.5:
@@ -692,6 +882,12 @@ def uniform_regions(nodes, shot_path):
         if stats is None:
             continue
         if _text_is_uniform(stats):
+            if covered_by_window(node, full_nodes or nodes, image):
+                other_window.append("%s rect %s" % (label, node.get("bounds")))
+                continue
+            if covered_text_strip(node, full_nodes or nodes, image):
+                unchecked.append("%s rect %s" % (label, node.get("bounds")))
+                continue
             _total, distinct, fraction, ink, edges = stats
             native_failures[index] = "%s rect %s is uniform (%d colours, %.2f%% non-dominant, %d ink px, %d edge px)" % (
                 label, node.get("bounds"), distinct, fraction * 100.0, ink, edges)
@@ -740,6 +936,12 @@ def uniform_regions(nodes, shot_path):
     for code, reason in host_results:
         if code == "WEBVIEW_UNVERIFIED":
             return code, reason
+    if unchecked:
+        return "TEXT_UNVERIFIED", "%d covered text(s) not checked, first: %s" % (
+            len(unchecked), unchecked[0])
+    full_stats = pixel_region_stats(image, (0, 0, width, height))
+    if full_stats is not None and full_stats[1] < 2:
+        return "UNIFORM_SCREEN", "screenshot %dx%d is one colour" % (width, height)
     return None
 
 CHROMIUM_ERROR_MARKERS = (
@@ -796,7 +998,7 @@ def chromium_error_page(nodes):
                 return found
     return None
 
-def blank_webview_outcome(nodes, shot_path):
+def blank_webview_outcome(nodes, shot_path, full_nodes=None, unchecked=None, other_window=None):
     if _old_tree_webview_uncertain(nodes):
         return "degraded", "WEBVIEW_UNVERIFIED", (
             "tree has WebView-like classes without the webview marker")
@@ -804,8 +1006,8 @@ def blank_webview_outcome(nodes, shot_path):
     if error_text is not None:
         return "degraded", "CHROMIUM_ERROR_PAGE", "Chromium error page text %r" % error_text
     try:
-        result = uniform_regions(nodes, shot_path)
-    except (OSError, ValueError, zlib.error) as exc:
+        result = uniform_regions(nodes, shot_path, full_nodes, unchecked, other_window)
+    except (OSError, ValueError, zlib.error, struct.error) as exc:
         return "degraded", "SCREENSHOT_FAILED", "%s: %s" % (type(exc).__name__, exc)
     if result is not None:
         return "degraded", result[0], result[1]
@@ -822,6 +1024,269 @@ def has_placeholder_frame(value):
     if isinstance(value, list):
         return any(has_placeholder_frame(v) for v in value)
     return False
+
+
+def settle_unsettled_problem(result, label):
+    if not isinstance(result, dict):
+        return "%s has no result" % label
+    settle = result.get("settle")
+    if not isinstance(settle, dict):
+        return "%s has no settle block" % label
+    settled = settle.get("settled")
+    if not isinstance(settled, bool):
+        return "%s settle block has no settled flag" % label
+    if settled:
+        return None
+    endless = (
+        settle.get("animating") is True
+        or bool(settle.get("infinite_animators"))
+        or bool(settle.get("active_view_animations"))
+    )
+    if endless:
+        return None
+    reason = settle.get("reason") or settle.get("frame_block") or "unsettled"
+    return "%s is not settled (%s)" % (label, reason)
+
+
+def reobserve_placeholder_problem(envelope, node_count, placeholder):
+    if placeholder:
+        return "placeholder frame after a second observation"
+    if node_count == 0:
+        return "empty tree after a second observation"
+    return settle_unsettled_problem((envelope or {}).get("result"),
+                                    "the second observation")
+
+
+def result_has_bound_frame(result):
+    if not isinstance(result, dict):
+        return False
+    settle = result.get("settle")
+    frame = result.get("frame")
+    screenshot = result.get("screenshot")
+    frame_seq = frame.get("frame_seq") if isinstance(frame, dict) else None
+    return (
+        isinstance(settle, dict)
+        and settle.get("frame_bound") is not False
+        and isinstance(frame, dict)
+        and isinstance(frame_seq, int)
+        and not isinstance(frame_seq, bool)
+        and frame_seq > 0
+        and isinstance(frame.get("md5"), str)
+        and bool(frame.get("md5"))
+        and frame.get("meaningful") is not False
+        and frame.get("placeholder") is not True
+        and isinstance(screenshot, dict)
+        and isinstance(screenshot.get("frame_seq"), int)
+        and not isinstance(screenshot.get("frame_seq"), bool)
+        and screenshot.get("frame_seq") > 0
+        and isinstance(screenshot.get("width"), int)
+        and not isinstance(screenshot.get("width"), bool)
+        and screenshot.get("width") > 0
+        and isinstance(screenshot.get("height"), int)
+        and not isinstance(screenshot.get("height"), bool)
+        and screenshot.get("height") > 0
+        and isinstance(screenshot.get("bytes"), int)
+        and not isinstance(screenshot.get("bytes"), bool)
+        and screenshot.get("bytes") > 0
+    )
+
+
+def last_observation_only_unsettled(envelope):
+    result = (envelope or {}).get("result")
+    if not isinstance(result, dict):
+        return False
+    if not result_has_bound_frame(result):
+        return False
+    if has_placeholder_frame(result):
+        return False
+    settle = result.get("settle")
+    if not isinstance(settle, dict) or settle.get("settled") is not False:
+        return False
+    if (settle.get("animating") is True
+            or bool(settle.get("infinite_animators"))
+            or bool(settle.get("active_view_animations"))):
+        return False
+    return True
+
+
+def last_observation_problem(envelope):
+    result = (envelope or {}).get("result")
+    if not isinstance(result, dict):
+        return "the last observation has no result"
+    settle = result.get("settle")
+    if not isinstance(settle, dict):
+        return "the last observation has no settle block"
+    settled = settle.get("settled")
+    if not isinstance(settled, bool):
+        return "the last observation settle block has no settled flag"
+    if not result_has_bound_frame(result):
+        return "the last observation has no bound frame"
+    return settle_unsettled_problem(result, "the last observation")
+
+
+def normalized_tree_nodes(nodes):
+    normalized = []
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        cls = node.get("class")
+        text = node.get("text")
+        desc = node.get("content_desc")
+        bounds = node.get("bounds")
+        normalized.append((
+            cls if isinstance(cls, str) else "",
+            text.strip() if isinstance(text, str) else "",
+            desc.strip() if isinstance(desc, str) else "",
+            bounds if isinstance(bounds, str) else "",
+            _node_visible(node),
+        ))
+    return normalized
+
+
+def _descendants(nodes, index):
+    return [
+        other for other in range(len(nodes))
+        if other != index and index in _ancestors(nodes, other)
+    ]
+
+
+def _endless_animation_node(nodes, index, width, height):
+    node = nodes[index]
+    if not isinstance(node, dict) or not _node_visible(node):
+        return None
+    rect = node_bounds(node)
+    if rect is None:
+        return None
+    clipped = _clip_rect(rect, width, height)
+    if clipped is None:
+        return None
+    area = (clipped[2] - clipped[0]) * (clipped[3] - clipped[1])
+    if area * 2 >= width * height:
+        return None
+    if _node_text(node):
+        return None
+    descendants = _descendants(nodes, index)
+    if any(_node_text(nodes[other]) for other in descendants):
+        return None
+    cls = str(node.get("class") or "")
+    short = cls.rsplit(".", 1)[-1]
+    if short in ("ImageView", "SurfaceView", "TextureView", "ProgressBar"):
+        return clipped, rect, node
+    if short == "View" and not descendants:
+        return clipped, rect, node
+    return None
+
+
+def changed_pixel_bbox(images):
+    if not images:
+        return None
+    width, height, bpp, rows = images[0]
+    changed = False
+    min_x, min_y = width, height
+    max_x = max_y = -1
+    for other in images[1:]:
+        if other[0] != width or other[1] != height or other[2] != bpp:
+            return None
+        other_rows = other[3]
+        for y in range(height):
+            base = rows[y]
+            row = other_rows[y]
+            if row == base:
+                continue
+            for x in range(width):
+                off = x * bpp
+                if row[off:off + bpp] != base[off:off + bpp]:
+                    changed = True
+                    if x < min_x:
+                        min_x = x
+                    if x > max_x:
+                        max_x = x
+                    if y < min_y:
+                        min_y = y
+                    if y > max_y:
+                        max_y = y
+    if not changed:
+        return None
+    return min_x, min_y, max_x + 1, max_y + 1
+
+
+def prove_endless_animation(samples):
+    if len(samples) != ENDLESS_ANIMATION_FRAME_COUNT:
+        return None
+    trees = [normalized_tree_nodes(nodes) for nodes, _path, _env in samples]
+    if any(tree != trees[0] for tree in trees[1:]):
+        return None
+    try:
+        images = [_png_rows(path) for _nodes, path, _env in samples]
+    except (OSError, ValueError, zlib.error, struct.error):
+        return None
+    bbox = changed_pixel_bbox(images)
+    if bbox is None:
+        return None
+    if any(changed_pixel_bbox(pair) is None for pair in zip(images, images[1:])):
+        return None
+    width, height = images[0][0], images[0][1]
+    nodes = samples[-1][0]
+    candidates = []
+    for index, _node in enumerate(nodes):
+        eligible = _endless_animation_node(nodes, index, width, height)
+        if eligible is None:
+            continue
+        clipped, rect, node = eligible
+        if _contains(clipped, bbox):
+            area = (clipped[2] - clipped[0]) * (clipped[3] - clipped[1])
+            candidates.append((area, index, node, rect))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    _area, _index, node, rect = candidates[0]
+    bounds = node.get("bounds")
+    if not isinstance(bounds, str) or parse_bounds(bounds) is None:
+        bounds = "[%d,%d][%d,%d]" % rect
+    return {
+        "node": str(node.get("class") or ""),
+        "bounds": bounds,
+        "frames": len(samples),
+    }
+
+
+def sample_endless_animation_frames(acos, env, entry, timeout):
+    samples = []
+    for index in range(ENDLESS_ANIMATION_FRAME_COUNT):
+        if index:
+            time.sleep(
+                ENDLESS_ANIMATION_MIN_SPAN_SECS
+                / (ENDLESS_ANIMATION_FRAME_COUNT - 1)
+            )
+        path = screenshot_path(env, entry.get("name"))
+        path.unlink(missing_ok=True)
+        _rc, sample_env, _err, sample_to = run_cli(
+            acos, ["session", "observe", "--session", "s_cli", "--screenshot",
+                   str(path), "--tree", "--full", "--json"], env,
+            min(timeout, 120))
+        ok, _code, _message = env_status(sample_env, sample_to)
+        if not ok:
+            return None
+        result = sample_env.get("result")
+        if not result_has_bound_frame(result) or has_placeholder_frame(result):
+            return None
+        nodes, problem = paint_check_tree(sample_env)
+        if problem is not None:
+            return None
+        samples.append((nodes, path, sample_env))
+    return samples
+
+
+def endless_animation_last_problem(sample):
+    _nodes, path, sample_env = sample
+    nodes, problem = paint_check_tree(sample_env)
+    bad = initial_outcome(len(nodes), has_placeholder_frame(
+        sample_env.get("result", sample_env)))
+    if bad is not None:
+        return bad
+    if problem:
+        return "degraded", "TEXT_UNVERIFIED", problem
+    return blank_webview_outcome(nodes, path, None, [], [])
 
 
 def initial_outcome(node_count, placeholder):
@@ -938,26 +1403,73 @@ def process_has_runtime(pid, runtime):
     return ("ACOS_RUNTIME_DIR=" + str(runtime)).encode() in env.split(b"\0")
 
 
-def stop_daemon(pids, runtime):
-    for pid in pids:
-        if not pid or not process_has_runtime(pid, runtime):
-            continue
+def serve_pids(runtime):
+    """Return the PIDs of every `acos serve` that uses this sweep's runtime directory.
+
+    A launch client that times out can auto-start a daemon without reporting its PID.
+    """
+    pids = set()
+    for proc in Path("/proc").glob("[0-9]*"):
         try:
-            os.kill(int(pid), signal.SIGTERM)
+            argv = (proc / "cmdline").read_bytes().split(b"\0")
         except OSError:
             continue
-    deadline = time.time() + 5.0
-    while time.time() < deadline:
-        alive = [p for p in pids if p and process_has_runtime(p, runtime)]
-        if not alive:
-            break
-        time.sleep(0.1)
-    for pid in pids:
-        if pid and process_has_runtime(pid, runtime):
-            try:
-                os.kill(int(pid), signal.SIGKILL)
-            except OSError:
-                pass
+        if b"serve" in argv[1:] and process_has_runtime(proc.name, runtime):
+            pids.add(int(proc.name))
+    return pids
+
+
+def stop_daemon(pids, runtime):
+    """Stop this sweep's daemons: SIGTERM, then SIGKILL after 5 s. Wait for the exit."""
+    pids = {pid for pid in set(pids) | serve_pids(runtime) if pid}
+    for sig, wait_secs in ((signal.SIGTERM, 5.0), (signal.SIGKILL, 2.0)):
+        for pid in pids:
+            if process_has_runtime(pid, runtime):
+                try:
+                    os.kill(int(pid), sig)
+                except OSError:
+                    pass
+        deadline = time.time() + wait_secs
+        while any(process_has_runtime(pid, runtime) for pid in pids):
+            if time.time() >= deadline:
+                break
+            time.sleep(0.1)
+        else:
+            return
+
+
+def start_daemon(acos, env, pids):
+    _rc, reply, _err, _timed_out = run_cli(
+        acos, ["serve", "--detach", "--json", "--engine", "art",
+               "--idle-timeout", "120"], env, 60)
+    if isinstance(reply, dict):
+        for key in ("pid", "daemon_pid"):
+            if reply.get(key):
+                pids.add(int(reply[key]))
+
+
+def launch_may_be_pending(code, timed_out):
+    """Return True when a failed launch can still register its Session later.
+
+    The daemon finishes a launch after its client is gone, and `session destroy`
+    answers `already_absent` until then.
+    """
+    return timed_out or "TIMEOUT" in str(code) or code in ("NO_JSON", "INTERNAL")
+
+
+def end_session(acos, env, pids, pending=False):
+    """Destroy the Session. Restart the daemon if a launch is pending or destroy fails."""
+    if not pending:
+        try:
+            _rc, reply, _err, timed_out = run_cli(
+                acos, ["session", "destroy", "--session", "s_cli", "--json"], env, 60)
+            if env_status(reply, timed_out)[0]:
+                return
+        except Exception:
+            pass
+    stop_daemon(pids, env["ACOS_RUNTIME_DIR"])
+    pids.clear()
+    start_daemon(acos, env, pids)
 
 
 def screenshot_path(env, app_name):
@@ -1443,6 +1955,53 @@ def record_envelope(evidence, envelope, code, message):
                     evidence[key] = value
 
 
+# Return "hit", "built", "fallback" or another state that `acos-art` recorded in
+# live-session.json. The lean launch reply omits it. Return None when unknown.
+def boot_image_cache_state(path):
+    try:
+        steps = json.loads(path.read_text())["steps"]
+        for step in steps:
+            if isinstance(step.get("boot_image"), dict):
+                return step["boot_image"].get("cache")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return None
+
+
+def uses_shared_fixed_image(env):
+    mode = env.get("ACOS_ART_BOOT_IMAGE", "shared-fixed").strip().lower()
+    return mode == "shared-fixed" and "ACOS_SHARED_BOOT_IMAGE" not in env
+
+
+def warm_boot_image(acos, apk, env, timeout, pids):
+    """Launch and destroy one unmeasured Session, so no measured app builds the image.
+
+    Only `acos-art` can validate the image. The warm-up is complete when the returned
+    `boot_image_cache` is `hit` or `built`, even if the app itself failed.
+    """
+    evidence = {}
+    start = time.perf_counter()
+    try:
+        _rc, launch_env, err, timed_out = run_cli(
+            acos, ["launch", str(apk), "--engine", "art", "--keep", "--json"], env, timeout)
+        ok, code, message = env_status(launch_env, timed_out)
+        result = launch_env.get("result") if isinstance(launch_env, dict) else None
+        result = result if isinstance(result, dict) else {}
+        if result.get("daemon_pid"):
+            pids.add(int(result["daemon_pid"]))
+        end_session(acos, env, pids, not ok and launch_may_be_pending(code, timed_out))
+        collect_exit_evidence(evidence, launch_env, result.get("artifacts_dir"))
+        message = message or err
+    except Exception as exc:
+        ok, code, message = False, "HARNESS_ERROR", "%s: %s" % (type(exc).__name__, exc)
+    return {
+        "apk": Path(apk).name, "ok": ok, "code": code,
+        "message": None if ok else one_line(message),
+        "wall_ms": int(round((time.perf_counter() - start) * 1000)),
+        "boot_image_cache": evidence.get("boot_image_cache"),
+    }
+
+
 def collect_exit_evidence(evidence, launch_env, artifacts_dir, result=None):
     candidates = []
     if artifacts_dir:
@@ -1470,6 +2029,9 @@ def collect_exit_evidence(evidence, launch_env, artifacts_dir, result=None):
     if doc is None:
         return
     evidence["session_exit_path"] = str(chosen)
+    cache = boot_image_cache_state(chosen.with_name("live-session.json"))
+    if cache:
+        evidence["boot_image_cache"] = cache
     evidence["peak_rss_mib"] = peak_rss_mib(doc)
     for key in ("guest_exit", "guest_signal", "guest_crash"):
         value = doc.get(key)
@@ -1580,33 +2142,65 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
     if not ok:
         record_envelope(evidence, launch_env, code, message or launch_err)
         result = classify(code, message, "crash")
-        try:
-            run_cli(acos, ["session", "destroy", "--session", "s_cli", "--json"],
-                    env, 60)
-        except Exception:
-            pass
+        end_session(acos, env, pids, launch_may_be_pending(code, launch_to))
         collect_exit_evidence(evidence, launch_env, artifacts_dir, result=result)
         return result, code, one_line(message or launch_err)
+    launch_result = launch_env.get("result") or {}
+    # `relaunch` and `restarted_finished_task` restart the guest but keep its app data.
+    if any(launch_result.get(key) is True for key in (
+            "reused_live_session", "relaunch", "restarted_finished_task")):
+        evidence["first_frame_ms"] = None
+        end_session(acos, env, pids)
+        return "degraded", "SESSION_REUSED", "launch returned the Session of an earlier launch"
 
-    launch_placeholder = has_placeholder_frame(launch_env.get("result", launch_env))
+    reobserve_placeholder = has_placeholder_frame(launch_env.get("result", launch_env))
+    placeholder = False
+    if reobserve_placeholder:
+        evidence["second_observation_needed"] = True
     final_result = None
-    try:
-        rc, obs_env, obs_err, obs_to = run_cli(
-            acos, ["session", "observe", "--session", "s_cli", "--tree", "--full",
-                   "--json"], env, min(timeout, 120))
+
+    # Observe the full tree. Return (bad outcome or None, tap selectors).
+    def observe_targets():
+        nonlocal placeholder, reobserve_placeholder
+        obs_args = ["session", "observe", "--session", "s_cli", "--tree", "--full",
+                    "--json"]
+        if reobserve_placeholder:
+            obs_args += ["--settle-timeout-ms", str(PLACEHOLDER_SETTLE_TIMEOUT_MS)]
+        _rc, obs_env, obs_err, obs_to = run_cli(
+            acos, obs_args, env, min(timeout, 120))
         ok, code, message = env_status(obs_env, obs_to)
         if not ok:
             record_envelope(evidence, obs_env, code, message or obs_err)
-            final_result = classify(code, message, "degraded")
-            return final_result, code, one_line(message or obs_err)
-
-        placeholder = launch_placeholder or has_placeholder_frame(obs_env.get("result", obs_env))
+            return (classify(code, message, "degraded"), code,
+                    one_line(message or obs_err)), []
+        obs_placeholder = has_placeholder_frame(obs_env.get("result", obs_env))
         nodes = tree_nodes(obs_env)
+        if reobserve_placeholder:
+            reobserve_placeholder = False
+            problem = reobserve_placeholder_problem(obs_env, len(nodes), obs_placeholder)
+            if problem is not None:
+                return ("degraded", "PLACEHOLDER_CONTENT", problem), []
+        placeholder = placeholder or obs_placeholder
         bad = initial_outcome(len(nodes), placeholder)
+        if bad is not None:
+            return bad, []
+        return None, clickable_targets(nodes, full_tree_nodes(obs_env))
+
+    try:
+        bad, targets = observe_targets()
+        if bad is None and not targets:
+            # An entrance animation can hide every target. Poll for a bounded time.
+            wait_start = time.monotonic()
+            polls = 0
+            while bad is None and not targets and time.monotonic() - wait_start < TARGET_WAIT_SECS:
+                time.sleep(TARGET_POLL_SECS)
+                bad, targets = observe_targets()
+                polls += 1
+            evidence["target_polls"] = polls
+            evidence["target_wait_ms"] = int(round((time.monotonic() - wait_start) * 1000))
         if bad is not None:
             final_result = bad[0]
             return bad
-        targets = clickable_targets(nodes, full_tree_nodes(obs_env))
         taps = 0
         for _ in range(2):
             if not targets:
@@ -1623,57 +2217,130 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
             taps += 1
             if taps == 2:
                 break
-            rc, obs_env, obs_err, obs_to = run_cli(
-                acos, ["session", "observe", "--session", "s_cli", "--tree", "--full",
-                       "--json"], env, min(timeout, 120))
-            ok, code, message = env_status(obs_env, obs_to)
-            if not ok:
-                record_envelope(evidence, obs_env, code, message or obs_err)
-                final_result = classify(code, message, "degraded")
-                return final_result, code, one_line(message or obs_err)
-            placeholder = placeholder or has_placeholder_frame(
-                obs_env.get("result", obs_env))
-            nodes = tree_nodes(obs_env)
-            bad = initial_outcome(len(nodes), placeholder)
+            bad, targets = observe_targets()
             if bad is not None:
                 final_result = bad[0]
                 return bad
-            targets = clickable_targets(nodes, full_tree_nodes(obs_env))
-        if not placeholder:
-            shot_path = screenshot_path(env, entry.get("name"))
-            shot_path.unlink(missing_ok=True)
-            rc, shot_env, shot_err, shot_to = run_cli(
-                acos, ["session", "observe", "--session", "s_cli", "--screenshot",
-                       str(shot_path), "--tree", "--full", "--json"], env,
-                min(timeout, 120))
-            ok, code, message = env_status(shot_env, shot_to)
-            if not ok:
-                record_envelope(evidence, shot_env, code, message or shot_err)
+        shot_path = screenshot_path(env, entry.get("name"))
+        shot_path.unlink(missing_ok=True)
+        rc, shot_env, shot_err, shot_to = run_cli(
+            acos, ["session", "observe", "--session", "s_cli", "--screenshot",
+                   str(shot_path), "--tree", "--full", "--json"], env,
+            min(timeout, 120))
+        ok, code, message = env_status(shot_env, shot_to)
+        if not ok:
+            record_envelope(evidence, shot_env, code, message or shot_err)
+            final_result = "degraded"
+            return "degraded", classify(code, message, "degraded"), one_line(
+                message or shot_err)
+        observation_problem = last_observation_problem(shot_env)
+        unsettled_only = (
+            observation_problem is not None and last_observation_only_unsettled(shot_env))
+        if observation_problem is not None and not unsettled_only:
+            final_result = "degraded"
+            return "degraded", "OBSERVATION_UNSETTLED", observation_problem
+        placeholder = placeholder or has_placeholder_frame(
+            shot_env.get("result", shot_env))
+        shot_nodes = tree_nodes(shot_env)
+        bad = initial_outcome(len(shot_nodes), placeholder)
+        if bad is not None:
+            final_result = bad[0]
+            return bad
+        unchecked = []
+        other_window = []
+        paint_nodes, problem = paint_check_tree(shot_env)
+        bad = blank_webview_outcome(
+            paint_nodes, shot_path, None, unchecked, other_window)
+        if unchecked:
+            evidence["native_text_unchecked"] = unchecked
+        if other_window:
+            evidence["native_text_in_covered_window"] = other_window
+        if bad is None and problem:
+            bad = "degraded", "TEXT_UNVERIFIED", problem
+        if bad is not None:
+            final_result = bad[0]
+            return bad
+        if unsettled_only:
+            samples = sample_endless_animation_frames(acos, env, entry, timeout)
+            animation = prove_endless_animation(samples) if samples else None
+            if animation is None or endless_animation_last_problem(samples[-1]) is not None:
                 final_result = "degraded"
-                return "degraded", classify(code, message, "degraded"), one_line(
-                    message or shot_err)
-            placeholder = placeholder or has_placeholder_frame(
-                shot_env.get("result", shot_env))
-            shot_nodes = tree_nodes(shot_env)
-            bad = initial_outcome(len(shot_nodes), placeholder)
-            if bad is not None:
-                final_result = bad[0]
-                return bad
-            bad = blank_webview_outcome(shot_nodes, shot_path)
-            if bad is not None:
-                final_result = bad[0]
-                return bad
-            nodes = shot_nodes
-        outcome = final_outcome(len(nodes), placeholder, taps)
+                return "degraded", "OBSERVATION_UNSETTLED", observation_problem
+            evidence["endless_animation"] = animation
+        outcome = final_outcome(len(shot_nodes), placeholder, taps)
+        if unsettled_only:
+            outcome = outcome[0], outcome[1], "%s; endless animation: %s %s (%d frames)" % (
+                outcome[2], animation["node"], animation["bounds"], animation["frames"])
         final_result = outcome[0]
         return outcome
     finally:
-        try:
-            run_cli(acos, ["session", "destroy", "--session", "s_cli", "--json"],
-                    env, 60)
-        except Exception:
-            pass
+        end_session(acos, env, pids)
         collect_exit_evidence(evidence, launch_env, artifacts_dir, result=final_result)
+
+
+def run_attempts(acos, entry, apk, env, timeout, pids, retries, image):
+    """Run one app up to `retries` + 1 times and stop at the first `works`.
+
+    Return the last attempt's record, with the first result and every earlier attempt.
+    An attempt that built the boot image is recorded in `image["warmups"]` and is run
+    again, at most once per app. If it crashed, the crash stays the first result. A
+    `hang` before the image is ready is marked, unless the image falls back to LZ4.
+    """
+    failed = []
+    rebuilt = False
+    while True:
+        evidence = {}
+        try:
+            result, code, cause = run_app(acos, entry, apk, env, timeout, pids, evidence)
+        except Exception as exc:
+            result, code, cause = "crash", "HARNESS_ERROR", one_line("%s: %s" % (type(exc).__name__, exc))
+        attempt = {"result": result, "code": code or None, "cause": one_line(cause)}
+        attempt.update(evidence)
+        state = evidence.get("boot_image_cache")
+        image["ready"] = image["ready"] or state in ("hit", "built")
+        if state == "built" and not rebuilt:
+            rebuilt = True
+            image["warmups"].append(dict(
+                attempt, apk=Path(apk).name, ok=result == "works", measured_attempt=True))
+            if result == "crash":
+                failed.append(attempt)
+                retries += 1
+            continue
+        if result == "hang" and not image["ready"] and not any(
+                w["boot_image_cache"] == "fallback" for w in image["warmups"]):
+            attempt["boot_image_unready"] = True
+        if result == "works" or len(failed) >= retries:
+            break
+        failed.append(attempt)
+    record = dict(attempt)
+    record["first_attempt_result"] = (failed or [attempt])[0]["result"]
+    record["attempt_count"] = len(failed) + 1
+    if failed:
+        record["failed_attempts"] = failed
+    return record
+
+
+# Count `works` rows on the first attempt and after retries. An app that never
+# ran (SHA256_MISMATCH) stays in the total as a failure.
+def sweep_summary(records, retries):
+    total = len(records)
+    first = sum(r.get("first_attempt_result") == "works" for r in records)
+    final = sum(r["result"] == "works" for r in records)
+    return {
+        "apps": total,
+        "retries": retries,
+        "first_attempt_works": first,
+        "first_attempt_pass_rate": round(first / total, 4) if total else None,
+        "final_works": final,
+        "final_pass_rate": round(final / total, 4) if total else None,
+        "app_hangs": sum(r["result"] == "hang" and not r.get("boot_image_unready")
+                         for r in records),
+        "boot_image_unready": sum(r.get("boot_image_unready") is True for r in records),
+        "text_unverified": sum(r.get("code") == "TEXT_UNVERIFIED" for r in records),
+        "works_only_after_retry": [
+            r["name"] for r in records
+            if r["result"] == "works" and r.get("first_attempt_result") != "works"],
+    }
 
 
 def main(argv=None):
@@ -1684,7 +2351,7 @@ def main(argv=None):
             "Modes:\n"
             "  Online run:  run-app-set.py [--acos PATH] [--manifest TSV] [--apk-dir DIR]\n"
             "               [--fetch] [--controls] [--only SUBSTR,...] [--json-out FILE]\n"
-            "               [--timeout SEC] [--keep-scratch]\n"
+            "               [--timeout SEC] [--retries N] [--keep-scratch]\n"
             "  Offline reclassify (no launch, no fetch):\n"
             "               run-app-set.py --reclassify INPUT.json --evidence-root ROOT\n"
             "               --json-out OUTPUT.json\n"
@@ -1707,9 +2374,13 @@ def main(argv=None):
                         help="root directory containing compat-run/132572/sessions/<id> for --reclassify")
     parser.add_argument("--timeout", type=int, default=180,
                         help="per-app launch timeout in seconds (default: 180)")
+    parser.add_argument("--retries", type=int, default=0,
+                        help="extra attempts for an app that does not work; the first result is always recorded (default: 0)")
     parser.add_argument("--keep-scratch", action="store_true",
                         help="keep temporary runtime and artifact scratch directory after run")
     args = parser.parse_args(argv)
+    if args.retries < 0:
+        parser.error("--retries must be 0 or more")
 
     if args.reclassify:
         if not args.evidence_root or not args.json_out:
@@ -1738,69 +2409,88 @@ def main(argv=None):
     env = dict(os.environ)
     env["ACOS_RUNTIME_DIR"] = str(runtime)
     env["ACOS_CACHE_DIR"] = str(scratch / "cache")
+    # Every sweep on this checkout shares one boot image, which is read-only to
+    # guests. It is outside the scratch directory. App data stays per Session.
+    boot_cache = Path(env.get("ACOS_BOOT_IMAGE_CACHE")
+                      or REPO / ".cache" / "compat-boot-image").absolute()
+    boot_cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    env["ACOS_BOOT_IMAGE_CACHE"] = str(boot_cache)
     env["ACOS_SERVE_ARTIFACTS"] = str(scratch / "sessions")
-    env.pop("ACOS_NO_DAEMON", None)
+    # These select another daemon, or the Session directories of another Zygote.
+    for key in list(env):
+        if key in ("ACOS_NO_DAEMON", "ACOS_SESSION_SOCKET") or key.startswith("ACOS_ZYGOTE_"):
+            del env[key]
     pids = set()
-    rows = []
     records = []
+    skipped = []
+    image = {"ready": not uses_shared_fixed_image(env), "warmups": []}
     print("| App | Framework | Result | First failure code | Cause |")
     print("|---|---|---|---|---|")
     try:
         if acos.is_file():
-            rc, det, err, to = run_cli(
-                acos, ["serve", "--detach", "--json", "--engine", "art",
-                       "--idle-timeout", "120"], env, 60)
-            if isinstance(det, dict):
-                for key in ("pid", "daemon_pid"):
-                    if det.get(key):
-                        pids.add(int(det[key]))
-            if not pids:
-                sock = Path(env["ACOS_RUNTIME_DIR"]) / "session.sock"
-                if sock.exists():
-                    pass
+            start_daemon(acos, env, pids)
         for entry in entries:
             apk, problem = resolve_apk(entry, args.apk_dir, args.fetch)
-            if apk is None:
+            if apk is None and problem != FETCH_SHA_MISMATCH:
                 print("compat: skip %s: %s" % (entry["name"], problem or "APK missing"),
                       file=sys.stderr)
+                skipped.append(entry["name"])
                 continue
-            if entry["sha256"]:
+            mismatch = problem
+            if apk is not None and entry["sha256"]:
                 got = sha256_file(apk)
                 if got != entry["sha256"]:
-                    rows.append((entry, "unsupported", "SHA256_MISMATCH",
-                                 "manifest sha256 %s != %s" % (entry["sha256"][:12], got[:12])))
-                    records.append({
-                        "name": entry["name"], "framework": entry["framework"],
-                        "license": entry.get("license", ""), "sha256": entry["sha256"],
-                        "result": "unsupported", "code": "SHA256_MISMATCH",
-                        "cause": "manifest sha256 %s != %s" % (entry["sha256"][:12], got[:12]),
-                    })
-                    continue
-            evidence = {}
-            try:
-                result, code, cause = run_app(acos, entry, apk, env, args.timeout, pids, evidence)
-            except Exception as exc:
-                result, code, cause = "crash", "HARNESS_ERROR", one_line("%s: %s" % (type(exc).__name__, exc))
-            rows.append((entry, result, code, cause))
+                    mismatch = "manifest sha256 %s != %s" % (entry["sha256"][:12], got[:12])
+            if mismatch:
+                records.append({
+                    "name": entry["name"], "framework": entry["framework"],
+                    "license": entry.get("license", ""), "sha256": entry["sha256"],
+                    "result": "unsupported", "code": "SHA256_MISMATCH", "cause": mismatch,
+                })
+                print("| %s | %s | unsupported | SHA256_MISMATCH | %s |" % (
+                    entry["name"].replace("|", "/"), entry["framework"].replace("|", "/"),
+                    mismatch), flush=True)
+                continue
+            if not image["ready"]:
+                warmup = warm_boot_image(acos, apk, env, args.timeout, pids)
+                image["warmups"].append(warmup)
+                image["ready"] = warmup["boot_image_cache"] in ("hit", "built")
             record = {
                 "name": entry["name"], "framework": entry["framework"],
                 "license": entry.get("license", ""), "sha256": entry["sha256"],
-                "result": result, "code": code or None, "cause": one_line(cause),
             }
-            record.update(evidence)
+            record.update(run_attempts(
+                acos, entry, apk, env, args.timeout, pids, args.retries, image))
             records.append(record)
+            cause = record["cause"]
+            if record["attempt_count"] > 1:
+                cause = "%s (attempt %d; first: %s)" % (
+                    cause, record["attempt_count"], record["first_attempt_result"])
+            if record.get("boot_image_unready"):
+                cause += " (boot image not ready)"
             print("| %s | %s | %s | %s | %s |" % (
                 entry["name"].replace("|", "/"), entry["framework"].replace("|", "/"),
-                result, code or "-", one_line(cause)),
+                record["result"], record["code"] or "-", cause),
                 flush=True)
     finally:
         stop_daemon(pids, runtime)
         if not args.keep_scratch:
             shutil.rmtree(scratch, ignore_errors=True)
+    summary = sweep_summary(records, args.retries)
+    summary["skipped"] = skipped
+    print("\nFirst attempt: %d/%d works. After up to %d retries: %d/%d works. "
+          "App hangs: %d. Timed out before the boot image was ready: %d. "
+          "TEXT_UNVERIFIED: %d. Skipped (not in the totals): %d." % (
+              summary["first_attempt_works"], summary["apps"], args.retries,
+              summary["final_works"], summary["apps"],
+              summary["app_hangs"], summary["boot_image_unready"],
+              summary["text_unverified"], len(skipped)))
     if args.json_out:
         out = Path(args.json_out)
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps({"apps": records}, indent=2) + "\n")
+        out.write_text(json.dumps({
+            "summary": summary, "boot_image_warmups": image["warmups"], "apps": records,
+        }, indent=2) + "\n")
     return 0
 
 

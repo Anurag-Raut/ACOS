@@ -123,14 +123,16 @@ python3 tools/tests/test-workability.py
 | `tools/bench/isolated/systemd-run` | Minimal `systemd-run --user --scope` shim for the container; creates cgroup v2 scopes and applies memory, PID and OOM properties. |
 | `tools/bench/isolated/Dockerfile` | Defines the Arch Linux base image (`acos-iso-base`) used by `tools/bench/isolated/run.sh`. |
 | `tools/bench/run-metrics.py` | Unified metrics runner (`--tier pr\|release\|ab\|modules`) emitting `acos-metrics-report/1` (release tiers) or `acos-module-metrics-report/1` (`modules` tier), with `--compare`, `--accept-baseline`, `--emit-release` and host-gate waiting. |
-| `tools/bench/test_run_metrics.py` | Unit tests for the unified runner, module manifest and sample validation and the live module sampler. Use it as the measurement gate for MA and MG8. |
+| `tools/build/make-large-apk.py` | Builds the signed ~100 MiB padded copy of `counter.apk` (`fixtures/build/apps/counter-large.apk`, never committed) for `run-metrics.py --arm large-apk`. |
+| `tools/bench/test_run_metrics.py` | Unit tests for the unified runner, the large-APK and first-launch arms, module manifest and sample validation and the live module sampler. Use it as the measurement gate for MA and MG8. |
 | `tools/bench/test_metrics_truth.py` | Unit tests for metrics truth, warm sampling and baseline rendering. |
 | `tools/bench/metrics_compare.py` | Compares two report JSONs with statistical and practical thresholds into four states (`PASS`, `WARN`, `REGRESSION`, `INCONCLUSIVE`), exit codes 0/0/1/2. |
 | `tools/bench/agent_efficiency.py` | Live MCP budget suite for help size, counter replies, covered-node ratio, tree caps and MCP-vs-CLI inspection overhead. |
 | `tools/bench/render_metrics_md.py` | Renders an accepted report into `results/metrics/vX.Y.Z.md` and updates the trend table and snapshot links in `results/metrics/README.md`. |
 | `tools/bench/acos_bench.py` | Phase benchmark harness (latency, cold, memory, loop1/5/10) merged into reports by the runner. |
 | `tools/bench/benchlib.py` | Shared statistics (`iqr`, `mad`, `trimmed_mean`, `summary`, `mann_whitney_u`, `bootstrap_diff_ci`), host gate and JSON helpers. |
-| `tools/compat/run-app-set.py` | Real-app compatibility report over the manifest `tools/compat/apps.tsv` (inspect → launch → observe → up to 2 taps; report only, exit 0). Result values: `works` (non-empty non-placeholder tree and ≥1 tap OK), `launched` (tree present, no tappable targets), `degraded` (empty/placeholder tree or backend error), `hang`, `unsupported`, `crash`. |
+| `tools/compat/run-app-set.py` | Real-app compatibility report over the manifest `tools/compat/apps.tsv` (inspect → launch → observe → up to 2 taps; report only, exit 0). Result values: `works` (non-empty non-placeholder tree and ≥1 tap OK), `launched` (tree present, no tappable targets), `degraded` (empty/placeholder tree or backend error), `hang`, `unsupported`, `crash`. When no target is visible, the runner polls for up to 6 s. The paint check reads the complete tree. Widely spaced labels in a transparent window can still be read as a blank screen, so check the screenshot before you trust `blank`. Text that the runner cannot check, or an incomplete tree, gives `degraded`/`TEXT_UNVERIFIED`, never `works`. A Session with earlier app data gives `degraded`/`SESSION_REUSED`. All sweeps share one boot image in `.cache/compat-boot-image` (override: `ACOS_BOOT_IMAGE_CACHE`); an unmeasured warm-up launch validates or builds it first. An attempt that still builds the image counts as a warm-up and runs again once. `--retries N` repeats an app that does not work; `summary` in the JSON always reports the first-attempt and final pass rates, the app hangs, the timeouts before the boot image was ready (`boot_image_unready`), the `TEXT_UNVERIFIED` count and the skipped apps (not in the rates). |
+| `tools/compat/run-emulator-set.py` | Stock API 34 emulator counterpart of `run-app-set.py` over the same manifest (install → launch → settle → screenshot → uiautomator tree → up to 2 taps → crash/ANR check from logcat → uninstall). It imports the classification helpers from `run-app-set.py`. Use `--serial` (default `emulator-5556`), `--adb-port` (default 5154), `--out` for raw evidence and `--emulator-pid-file` for the emulator host RSS. It sets the three animation scales to 0 so `uiautomator dump` reaches idle on animated screens. Nodes with invalid bounds or non-clickable text shorter than one glyph line (21 px) are not visible, which drops uiautomator bounds slivers and matches the ACOS covered-text strip threshold. Launch uses the package `resolve-activity` result and waits for the `Displayed` logcat line, so launch redirects and permission dialogs do not block. WebView pages are verified from the screenshot because a uiautomator tree has no virtual page nodes; Chromium error text, blank text regions and blank WebView rectangles still fail. A `screencap` failure names `FLAG_SECURE` when the window blocks screenshots. Non-`works` apps run once more (`--retries`, default 1) and keep the first attempt in `attempt_history`. |
 | `tools/compat/apps.tsv` | Text manifest (name, framework, F-Droid version URL, sha256) of the 9 real F-Droid apps and one local control app. |
 
 ```bash
@@ -149,6 +151,43 @@ python3 tools/tests/test-metrics-compare.py
 python3 tools/tests/test-agent-efficiency.py
 python3 tools/bench/test_metrics_truth.py
 python3 tools/bench/test_run_metrics.py
+```
+
+### Large-APK arm
+
+`--arm large-apk` measures the cost of APK size. The release fixtures are
+smaller than 25 KB, so the standard tiers cannot show it. The arm launches the padded APK and
+its base `counter.apk` in ABBA order. It records strict launch time, APK-ready
+time and Session Controller peak RSS for both, and `size_cost` holds the median
+differences. It writes its own `acos-large-apk-report/1` report, so the standard
+74 metrics and their baselines do not change. `--compare` accepts only an earlier
+report of this arm with the same two APKs. `--reps` sets the outer repetitions
+(default 3) and `--latency-reps` the launches per APK (default 10).
+
+```bash
+tools/build/make-large-apk.py            # on the Host: needs the Android SDK and Java
+tools/bench/metrics.sh --arm large-apk --out .cache/metrics/large-apk.json
+```
+
+To measure an older build, pass both `--acos` and `--acos-art`.
+
+### First-launch arm
+
+`--arm first-launch` measures what `install.sh` moves out of the first launch.
+Each repetition installs into a new prefix (about 1.7 GB, deleted afterwards),
+evicts the page cache and launches `counter.apk` once from that prefix. Its
+`acos-first-launch-report/1` report holds two metrics outside the standard 74:
+
+- `m3_first_launch_after_install_ms`: spawn the installed `acos serve` to the
+  first correct screen. A launch without `boot_image.cache=hit` gives no sample.
+- `install_boot_image_ms`: the boot-image step of `install.sh`.
+
+`m3_cold_start_ms` and `m9_apk_ready_cold_ms` keep their definitions. The arm
+needs `javac`, so run it on the Host and not in the metrics container. `--reps`
+sets the number of installs (default 5).
+
+```bash
+tools/bench/metrics.sh --arm first-launch --acos target/release/acos --out .cache/metrics/first-launch.json
 ```
 
 ### Module workload tier (MI)
@@ -254,6 +293,12 @@ Run `python3 tools/bench/test_run_metrics.py` before MA and MG8 measurement
 dispatches. Both slices gate on successful sampler tests. They also require
 `python3 tools/bench/test_metrics_truth.py` and
 `python3 tools/tests/test-metrics-compare.py` to pass.
+
+## Release tooling
+
+| Script | What it does |
+|---|---|
+| `tools/tests/test-install-strip.sh` | Smoke test for `tools/release/install.sh` with tiny ELF binaries: `--strip` and `--symbols-dir` (installed copies are stripped, originals stay untouched, archived symbols match their SHA-256) and the boot-image step (environment, order, failure, `--no-boot-image`). |
 
 ## Fixture tooling
 

@@ -662,6 +662,7 @@
 
     fn sample(seq: u64, generation: u64) -> ProbeSample {
         ProbeSample {
+            activity: None,
             seq,
             tree: serde_json::json!({"nodes": []}),
             at_ms: 1_000,
@@ -903,3 +904,16 @@
             "a starved probe must be named with its pending age"
         );
     }
+
+#[test]
+fn probe_activity_is_parsed_and_empty_is_none() {
+    let state = drain(
+        "ACOSPROBE {\"seq\":1,\"activity\":\"dev.acos.fixtures.counter.MainActivity\",\"tree\":{\"nodes\":[]}}\n",
+    );
+    assert_eq!(
+        state.latest.expect("sample").activity.as_deref(),
+        Some("dev.acos.fixtures.counter.MainActivity")
+    );
+    let empty = drain("ACOSPROBE {\"seq\":2,\"activity\":\"\",\"tree\":{\"nodes\":[]}}\n");
+    assert_eq!(empty.latest.expect("sample").activity, None);
+}

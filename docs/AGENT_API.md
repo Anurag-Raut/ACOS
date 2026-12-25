@@ -247,9 +247,9 @@ it.
 
 | scope | effect | honest reporting |
 |---|---|---|
-| `task` | recreate the task only | `state_reset:false` on shared tasks; data stays |
-| `app` | clear app data and relaunch | `data_cleared:true` |
-| `data` | clear app data/caches | `data_cleared:true` |
+| `task` | recreate the task only | data, runtime permissions and app-ops stay |
+| `app` | clear app data and relaunch | `data_cleared:true`; runtime permissions reset, app-ops stay |
+| `data` | clear app data/caches | `data_cleared:true`; runtime permissions reset, app-ops stay |
 | `all` | everything the session owns | destroy/recreate semantics |
 
 The CLI `acos session reset` defaults to `task`; the raw daemon `acos_reset`
@@ -493,7 +493,10 @@ optional `settle` argument (`strict` default, `fast` navigation,
   `strict_rule:"event"`. Every strict input reply also states
   `settle.pixels_changed:true|false` against the pre-action capture (a
   no-visual-change tap is reported, not failed; `acos verify` records it in the
-  step's `settle` evidence). Since the owner decision of 2026-11-12 the
+  step's `settle` evidence). A strict timeout without a pre-action capture
+  reports `settle.pixels_changed: null`, never `true`; so does a step that leaves
+  no window to compare (`bound:"window-gone"`). The clock of the opt-in status
+  bar strip is in the picture but never counts as a change. Since the owner decision of 2026-11-12 the
   pixel-unchanged guard is **off by default**: the four conditions above already
   prove the draw is after the action, and requiring different pixels only
   produced false timeouts. `ACOS_STRICT_SETTLE_PIXEL_GUARD=on` restores the P11
@@ -661,9 +664,10 @@ Both tree verbs accept P1's `settle` argument:
   wait for the frame rule of §8.6.1.
 
 When the frame rule is not met for the returned tree (a fast tree, or a strict
-timeout), `settle` also has `frame_bound: false` and `frame_block` with one of
-the reasons of §8.6.1. A tree-only reply then has no `buffer_generation` or
-`frame_number`: no stored frame shows that tree.
+timeout), `settle` reports `settled: false`, `bound: "timeout"`, `reason`,
+`frame_bound: false` and `frame_block` with one of the reasons of §8.6.1. A
+tree-only reply then has no `buffer_generation` or `frame_number`: no stored
+frame shows that tree.
 
 A strict tree request uses the event rule from §8.6.1: it waits for a fresh
 settled sample after request entry (`bound:"strict-event"`,
@@ -720,7 +724,11 @@ for every tree verb remains `strict`, so existing callers see no change.
 
 Fast readiness is: the Activity is resumed, the first traversal was drawn, C1
 has stored a buffer for it, **and** the probe sample the reply binds is bound to
-that store generation. Nothing is inferred from a timer.
+that store generation. Nothing is inferred from a timer. The first draw is often
+still on its way to C1, so a fast launch or reset waits for it (normally one or
+two frames, at most 750 ms or `settle_timeout_ms`). If the frame does not arrive
+in that time, `settle` and `first_frame` report `settled: false` and
+`frame_block` with the reason.
 
 `pixels` selects the reply's frame evidence:
 
@@ -772,8 +780,8 @@ independent ways out, cheapest first:
    `buffer_generation`); it does **not** run a settle rule and does not wait for
    the app to stop drawing. Use it whenever you only need to see the screen.
 2. **`settle:"fast"` on a tree verb is immediate.** It binds the newest probe
-   sample (and, for launch/reset, the first differing traversal) without a
-   settle wait. The frame may be mid-animation, so it is for inspection and
+   sample without a settle wait. A launch or a reset waits only for the frame of
+   its first traversal (§8.6.3). The frame may be mid-animation, so it is for inspection and
    navigation, never for assertions.
 3. **`strict` + `settle_timeout_ms`** when you want the strongest observation
    but a bounded wait. `settle_timeout_ms` is accepted by `acos_launch`,
@@ -2340,9 +2348,11 @@ lifecycle order is visible). An empty buffer is a valid `pass` with
 
 * `status` → `pass`, `result.{launched,package,apk,stage_reached,published_frames,live}`.
 * `reset` → `pass`, recreates the task state (`state_reset: true`).
-  `acos session reset` defaults to `--scope task` (app data preserved,
-  `data_cleared:false`); pass `--scope app|data|all` for clean state (v0.8.0
-  migration: existing clean-state automation must use `--scope all`).
+  `acos session reset` defaults to `--scope task` (app data, runtime
+  permissions and app-ops preserved, `data_cleared:false`); pass
+  `--scope app|data|all` for clean state (v0.8.0 migration: existing clean-state
+  automation must use `--scope all`). Clearing scopes reset runtime permissions
+  like stock `pm clear` and keep special app-op modes such as all-files access.
   `--keep-data` is an alias for `--scope task`. The in-process guest VFS and
   log sink are process-global, so `data_cleared` is honestly `false` until the
   per-session VFS lands.
@@ -2362,7 +2372,7 @@ ffmpeg is a structured `UNSUPPORTED_BACKEND` naming ffmpeg). Replies report
 and `stop_reason`, plus paths. Resource limits `max_duration_ms` (default and
 hard cap 120000), `max_frames` (default and hard cap 3600) and `max_bytes`
 (default and hard cap 256 MiB) stop a recording automatically; larger values
-are `INVALID_ARGUMENT`. `dropped` counts observed C1 `frame_seq` gaps between
+are `INVALID_ARGUMENT`. `dropped` counts observed C1 buffer gaps between
 recorded frames (drops after the last received frame are not observable from
 the stream). `start` waits for the initial frame; `stop` drains pending frames.
 A scenario `record: stop` fails on zero frames and supports
@@ -2386,7 +2396,7 @@ tools hold their state across `tools/call` requests:
 | `acos_key` | — | `{code}` |
 | `acos_swipe` | — | `{from,to,duration_ms}` |
 | `acos_logs` | — | guest log buffer |
-| `acos_files` | — | `push`/`pull`/`ls`/`rm`/`read` inside the app's private data directory |
+| `acos_files` | — | `push`/`pull`/`ls`/`rm`/`read` inside the app's private data directory; `shared_put`/`shared_ls`/`shared_read`/`shared_rm` on the shared volume |
 | `acos_status` | — | launched/stage/frames |
 | `acos_reset` | `reset` | recreate task state |
 | `acos_destroy` | `destroy` | drop the session |

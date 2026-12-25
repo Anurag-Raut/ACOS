@@ -1059,6 +1059,9 @@ fn spawn_broker(
     let mut cmd = Command::new(&plan.program);
     cmd.args(&plan.args)
         .env_remove(GATE_ENV)
+        // The teardown of the session that starts the broker must not kill it
+        // (`HOST_DAEMON_ENV` in `acos-cli`).
+        .env("ACOS_HOST_DAEMON", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null());
     if let Some(log) = &cfg.log {

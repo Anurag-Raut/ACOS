@@ -10,15 +10,20 @@
 //! row below is the bytes a live ART run of the probe handed the module: it
 //! fails on that tree and on any decoder that guesses a field order.
 
-use acos_parcel::Parcel;
+use acos_parcel::{BinderId, Parcel};
 use acos_services::a11y_config::{
     A11yServiceConfig, CAPABILITY_CAN_PERFORM_GESTURES, CAPABILITY_CAN_TAKE_SCREENSHOT,
 };
 use acos_services::a11y_native::{
     self, GRAPHIC_BUFFER_MAGIC, PIXEL_FORMAT_RGBA_8888, SCREENSHOT_USAGE, TAKE_SCREENSHOT_SUCCESS,
 };
-use acos_services::misc::A11yState;
-use acos_services::value::Value;
+use acos_services::host::{PendingDelivery, ServiceHost};
+use acos_services::input_channel::{InputMessage, LoopbackConsumer};
+use acos_services::misc::{
+    A11yPendingBind, A11yService, A11yState,
+};
+use acos_services::value::{Parcelable, Value};
+use std::sync::{Arc, Mutex};
 
 // ---------------------------------------------------------------------------
 // dispatchGesture: a captured parcel from a live ART run
@@ -89,7 +94,7 @@ fn the_captured_gesture_parcel_decodes_exactly() {
     assert_eq!(events[0].time_ms, 0);
     assert_eq!(events[1].time_ms, 40);
 
-    let channel = a11y_native::channel_events(&events, 1_000_000, 0);
+    let channel = a11y_native::channel_events(&events, 1_000_000, 0, (0, 0));
     assert_eq!(channel.len(), 2);
     assert_eq!(channel[0].event_time, 1_000_000);
     assert_eq!(
@@ -97,10 +102,49 @@ fn the_captured_gesture_parcel_decodes_exactly() {
         "40 ms on the guest clock"
     );
     assert_eq!(channel[0].down_time, 1_000_000);
-    // Coordinates ride in the window transform (the image's measured
-    // `InputMessage` contract, I2).
+    // The window-local point rides in the transform, the display point in the
+    // raw transform, and the pointer axes are relative to the first pointer so
+    // `getX/getY` applies the position once (the image's measured contract, I2).
     assert_eq!(channel[0].transform.tx, 540.0);
     assert_eq!(channel[0].transform.ty, 1392.0);
+    assert_eq!(channel[0].raw_transform.tx, 540.0);
+    assert_eq!(channel[0].raw_transform.ty, 1392.0);
+    assert_eq!(channel[0].x(0), 0.0);
+    assert_eq!(channel[0].y(0), 0.0);
+    assert_eq!(channel[1].x(0), 0.0);
+    assert_eq!(channel[1].y(0), 0.0);
+}
+
+#[test]
+fn a_gesture_in_a_window_keeps_its_point_once_and_controls_are_relative() {
+    let events = vec![
+        a11y_native::GestureEvent {
+            action: 0,
+            time_ms: 0,
+            points: vec![(120.0, 200.0)],
+        },
+        a11y_native::GestureEvent {
+            action: 2,
+            time_ms: 16,
+            points: vec![(120.0, 200.0), (160.0, 260.0)],
+        },
+    ];
+    let channel = a11y_native::channel_events(&events, 2_000_000, 0, (20, 40));
+    assert_eq!(channel[0].transform.tx, 100.0);
+    assert_eq!(channel[0].transform.ty, 160.0);
+    assert_eq!(channel[0].raw_transform.tx, 120.0);
+    assert_eq!(channel[0].raw_transform.ty, 200.0);
+    assert_eq!(channel[0].x(0), 0.0);
+    assert_eq!(channel[0].y(0), 0.0);
+    assert_eq!(channel[1].transform.tx, 100.0);
+    assert_eq!(channel[1].transform.ty, 160.0);
+    assert_eq!(channel[1].raw_transform.tx, 120.0);
+    assert_eq!(channel[1].raw_transform.ty, 200.0);
+    assert_eq!(channel[1].pointers.len(), 2);
+    assert_eq!(channel[1].x(0), 0.0);
+    assert_eq!(channel[1].y(0), 0.0);
+    assert_eq!(channel[1].x(1), 40.0);
+    assert_eq!(channel[1].y(1), 60.0);
 }
 
 #[test]
@@ -448,8 +492,297 @@ fn the_screenshot_and_gesture_gates_read_the_services_own_declaration() {
 #[test]
 fn an_unbound_host_has_no_gesture_target_and_no_screenshot_frame() {
     let state = A11yState::new();
-    assert!(state.gesture_token().is_err(), "no input channels");
+    assert!(
+        state.gesture_target(10.0, 20.0).is_err(),
+        "no input channels"
+    );
     // `ERROR_TAKE_SCREENSHOT_INVALID_DISPLAY` — never pixels that do not exist.
     assert_eq!(a11y_native::capture_frame(&state).expect_err("none"), 4);
     assert!(!a11y_native::secure_window_visible(&state));
+}
+
+// ---------------------------------------------------------------------------
+// dispatchGesture: target routing and honest completion
+// ---------------------------------------------------------------------------
+
+const GESTURE_MANAGER: &str = "android.view.accessibility.IAccessibilityManager";
+const GESTURE_CONNECTION: &str = "android.accessibilityservice.IAccessibilityServiceConnection";
+const GESTURE_PACKAGE: &str = "dev.acos.fixtures.a11yprobe";
+const GESTURE_WINDOW: BinderId = BinderId(0x7101);
+const GESTURE_CLIENT: u64 = 0x41 << 32 | 0x41;
+
+fn gesture_a11y_state(host: &mut ServiceHost) -> Arc<Mutex<A11yState>> {
+    host.ensure(GESTURE_MANAGER)
+        .expect("A11yService")
+        .as_any_mut()
+        .and_then(|any| any.downcast_mut::<A11yService>())
+        .expect("A11yService")
+        .state()
+}
+
+fn gesture_host() -> (
+    ServiceHost,
+    acos_services::window_session::input_dispatch::InputHost,
+    LoopbackConsumer,
+    (i32, i32, i32, i32),
+) {
+    let mut host = ServiceHost::standard();
+    let state = gesture_a11y_state(&mut host);
+    {
+        let mut state = state.lock().expect("a11y state");
+        state.enable_services(&[format!("{GESTURE_PACKAGE}/.ProbeService")])
+            .expect("enable the probe accessibility service");
+        state.service_config = Some(A11yServiceConfig {
+            capabilities: CAPABILITY_CAN_PERFORM_GESTURES,
+            ..A11yServiceConfig::default()
+        });
+        state.bind_service(
+            &A11yPendingBind {
+                component: format!("{GESTURE_PACKAGE}/.ProbeService"),
+                package: GESTURE_PACKAGE.to_string(),
+                class: format!("{GESTURE_PACKAGE}.ProbeService"),
+                token: 0x1A11_0000_0000_0002,
+                seq: 0,
+                info: Parcelable::Null,
+            },
+            GESTURE_CLIENT,
+            1,
+            0,
+            0,
+        );
+    }
+    let wms = state
+        .lock()
+        .expect("a11y state")
+        .windows
+        .clone()
+        .expect("the host wires the LAYER1 window stack");
+    let frame = {
+        let mut wms = wms.lock().expect("wms");
+        let session = wms.allocate_session();
+        let mut params =
+            acos_wm::codec::LayoutParams::application(GESTURE_PACKAGE, "Probe");
+        params.type_ = acos_wm::layers::TYPE_APPLICATION;
+        params.width = 400;
+        params.height = 400;
+        let added = wms
+            .wm
+            .add_to_display_as_user(session, GESTURE_WINDOW, params, 0)
+            .expect("add window");
+        assert_eq!(added.result, acos_wm::wms::ADD_OKAY);
+        let frame = wms
+            .wm
+            .windows
+            .get(&GESTURE_WINDOW.0)
+            .expect("window record")
+            .frame;
+        (frame.left, frame.top, frame.right, frame.bottom)
+    };
+    let input = state
+        .lock()
+        .expect("a11y state")
+        .input
+        .clone()
+        .expect("the host wires the session's input channels");
+    let fd = {
+        let mut dispatch = input.state().lock().expect("input state");
+        dispatch
+            .register_window(GESTURE_WINDOW, "activity")
+            .expect("register window");
+        dispatch
+            .set_focus(Some(GESTURE_WINDOW))
+            .expect("focus window");
+        dispatch
+            .duplicate_client_fd(GESTURE_WINDOW)
+            .expect("client fd")
+    };
+    let guest = LoopbackConsumer::new(fd);
+    (host, input, guest, frame)
+}
+
+/// Write a `dispatchGesture(sequence, slice, displayId)` request and transact
+/// it on the host's accessibility connection node. `empty` sends a zero-step
+/// slice; otherwise the slice is one press step and one release step at
+/// `(x, y)`.
+fn dispatch_gesture_request(
+    host: &mut ServiceHost,
+    sequence: i32,
+    x: f32,
+    y: f32,
+    empty: bool,
+) -> Parcel {
+    let connection = host.accessibility_connection_node();
+    let mut data = Parcel::new();
+    data.write_interface_token(GESTURE_CONNECTION)
+        .expect("interface token");
+    data.write_int32(sequence);
+    data.write_int32(1); // ParceledListSlice typed-object present
+    if empty {
+        data.write_int32(0);
+    } else {
+        data.write_int32(2); // press and release steps
+        data.write_string16(a11y_native::GESTURE_STEP_CLASS)
+            .expect("step class");
+        for start_end in [
+            a11y_native::TOUCH_POINT_START,
+            a11y_native::TOUCH_POINT_END,
+        ] {
+            data.write_int32(1); // typed GestureStep present
+            data.write_int64(0); // timeSinceGestureStart
+            data.write_int32(1); // one touch point
+            data.write_string16(a11y_native::TOUCH_POINT_CLASS)
+                .expect("touch point class");
+            data.write_int32(0); // strokeId
+            data.write_int32(-1); // continuedStrokeId
+            data.write_int32(start_end);
+            data.write_float(x);
+            data.write_float(y);
+        }
+    }
+    data.write_int32(0); // displayId
+    data.set_data_position(0);
+    let mut reply = Parcel::new();
+    host.transact(connection, 33, &mut data, &mut reply, 0)
+        .expect("dispatchGesture transaction");
+    reply.set_data_position(0);
+    reply
+}
+
+fn gesture_result_deliveries(deliveries: &[PendingDelivery]) -> Vec<(i32, bool)> {
+    let mut out = Vec::new();
+    for delivery in deliveries {
+        if delivery.method != "onPerformGestureResult" {
+            continue;
+        }
+        assert_eq!(delivery.interface, acos_services::a11y_bind::SERVICE_CLIENT);
+        assert_eq!(
+            delivery.code,
+            acos_services::a11y_bind::SERVICE_CLIENT_ON_PERFORM_GESTURE_RESULT
+        );
+        let mut data = delivery.data.clone();
+        data.set_data_position(0);
+        for _ in 0..3 {
+            data.read_int32().expect("interface token header");
+        }
+        assert_eq!(
+            data.read_string16().expect("interface token").as_deref(),
+            Some(acos_services::a11y_bind::SERVICE_CLIENT)
+        );
+        let sequence = data.read_int32().expect("sequence");
+        let completed = data.read_int32().expect("completed") != 0;
+        out.push((sequence, completed));
+    }
+    out
+}
+
+#[test]
+fn a_gesture_under_a_window_reaches_it_and_completes() {
+    let (mut host, input, mut guest, frame) = gesture_host();
+    let x = (frame.0 + frame.2) as f32 / 2.0;
+    let y = (frame.1 + frame.3) as f32 / 2.0;
+
+    let mut reply = dispatch_gesture_request(&mut host, 7, x, y, false);
+    assert_eq!(reply.read_int32().expect("exception"), 0, "no exception");
+    assert!(
+        gesture_result_deliveries(&host.take_deliveries()).is_empty(),
+        "completion waits for the paced stroke, not the request"
+    );
+
+    let timed = host.take_timed_deliveries();
+    let results = gesture_result_deliveries(&timed);
+    assert_eq!(results, vec![(7, true)]);
+
+    let state = gesture_a11y_state(&mut host);
+    let record = state
+        .lock()
+        .expect("a11y state")
+        .gestures
+        .last()
+        .cloned()
+        .expect("gesture record");
+    assert_eq!(record.sequence, 7);
+    assert!(record.accepted);
+    assert!(record.delivered);
+    assert_eq!(record.events, 2, "DOWN and UP");
+
+    let mut motions = Vec::new();
+    while let Some(message) = guest.recv().expect("recv") {
+        if let InputMessage::Motion { event, .. } = message {
+            motions.push(event);
+        }
+    }
+    assert_eq!(motions.len(), 2, "the targeted window gets both events");
+    assert_eq!(motions[0].action, 0, "ACTION_DOWN");
+    assert_eq!(motions[1].action, 1, "ACTION_UP");
+    for motion in &motions {
+        assert_eq!(motion.transform.tx, x - frame.0 as f32);
+        assert_eq!(motion.transform.ty, y - frame.1 as f32);
+        assert_eq!(motion.raw_transform.tx, x);
+        assert_eq!(motion.raw_transform.ty, y);
+        assert_eq!(motion.x(0), 0.0);
+        assert_eq!(motion.y(0), 0.0);
+    }
+    let _ = input;
+}
+
+#[test]
+fn a_gesture_with_no_window_under_its_point_is_cancelled() {
+    let (mut host, input, mut guest, frame) = gesture_host();
+    let x = frame.2 as f32 + 100.0;
+    let y = frame.3 as f32 + 100.0;
+
+    let mut reply = dispatch_gesture_request(&mut host, 9, x, y, false);
+    assert_eq!(reply.read_int32().expect("exception"), 0, "no exception");
+    let results = gesture_result_deliveries(&host.take_deliveries());
+    assert_eq!(
+        results,
+        vec![(9, false)],
+        "a gesture no window receives ends cancelled, never completed"
+    );
+
+    let mut motions = 0;
+    while let Some(message) = guest.recv().expect("recv") {
+        if matches!(message, InputMessage::Motion { .. }) {
+            motions += 1;
+        }
+    }
+    assert_eq!(motions, 0, "the focused window does not get an untargeted touch");
+
+    let state = gesture_a11y_state(&mut host);
+    let state = state.lock().expect("a11y state");
+    let record = state.gestures.last().cloned().expect("gesture record");
+    assert_eq!(record.sequence, 9);
+    assert!(!record.accepted);
+    assert!(!record.delivered);
+    assert!(
+        record
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("no touchable window")),
+        "the reason names the missed hit test: {:?}",
+        record.reason
+    );
+    let _ = input;
+}
+
+#[test]
+fn an_empty_gesture_is_cancelled_not_left_in_flight() {
+    let (mut host, _input, mut guest, frame) = gesture_host();
+    let x = (frame.0 + frame.2) as f32 / 2.0;
+    let y = (frame.1 + frame.3) as f32 / 2.0;
+
+    let mut reply = dispatch_gesture_request(&mut host, 11, x, y, true);
+    assert_eq!(reply.read_int32().expect("exception"), 0, "no exception");
+    assert_eq!(
+        gesture_result_deliveries(&host.take_deliveries()),
+        vec![(11, false)]
+    );
+    assert!(host.next_timed_deadline().is_none(), "nothing left to pace");
+    let mut motions = 0;
+    while let Some(message) = guest.recv().expect("recv") {
+        if matches!(message, InputMessage::Motion { .. }) {
+            motions += 1;
+        }
+    }
+    assert_eq!(motions, 0);
 }

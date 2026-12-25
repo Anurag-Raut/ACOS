@@ -366,8 +366,8 @@ fn serve_inner(
             }
         }
         // The poll set: the optional legacy listener, wake pipes (control,
-        // delivery, listener registry), authorized listeners, then one entry
-        // per connection.
+        // delivery, listener registry), the shared storage mounts, authorized
+        // listeners, then one entry per connection.
         let mut wake_fds: Vec<RawFd> = [control_fd, delivery_fd].into_iter().flatten().collect();
         if let Some(registry) = &listeners {
             wake_fds.push(registry.read_fd());
@@ -377,7 +377,8 @@ fn serve_inner(
         } else {
             None
         };
-        let listener_base = 1 + wake_fds.len();
+        let mounts_index = 1 + wake_fds.len();
+        let listener_base = mounts_index + 1;
         let conn_base = listener_base + if enforcing { active_listeners.len() } else { 0 };
         let mut fds: Vec<libc::pollfd> = Vec::with_capacity(conn_base + conns.len());
         if !enforcing && listener >= 0 {
@@ -400,6 +401,11 @@ fn serve_inner(
                 revents: 0,
             });
         }
+        fds.push(libc::pollfd {
+            fd: peer.shared_mounts().map_or(-1, |mounts| mounts.poll_fd()),
+            events: libc::POLLIN,
+            revents: 0,
+        });
         if enforcing {
             for entry in &active_listeners {
                 fds.push(libc::pollfd {
@@ -444,6 +450,11 @@ fn serve_inner(
                 unsafe { libc::close(c.fd) };
             }
             return Err(e);
+        }
+        if fds[mounts_index].revents & libc::POLLIN != 0 {
+            if let Some(mounts) = peer.shared_mounts() {
+                mounts.pump();
+            }
         }
         // A wake is the launcher (stop, or a live-control request) or a
         // producer that queued a `system -> app` delivery no transaction will

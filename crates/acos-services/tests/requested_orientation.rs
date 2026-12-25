@@ -375,7 +375,7 @@ fn invalid_caller_is_rejected_with_security_exception() {
 }
 
 #[test]
-fn stale_finished_destroyed_and_unknown_tokens_are_rejected() {
+fn stale_finished_destroyed_unknown_and_null_tokens_are_ignored() {
     let state = attached_state();
     let mut service = controller(&state);
     let finished = ensure_activity(&state, TAG_A, 0x15, CLASS_A);
@@ -398,88 +398,56 @@ fn stale_finished_destroyed_and_unknown_tokens_are_rejected() {
         record.lifecycle = ActivityLifecycle::Destroyed;
     }
 
-    let error = set_orientation(
+    set_orientation(
         &mut service,
         finished,
         SCREEN_ORIENTATION_PORTRAIT,
         UID_A,
         PID_A,
     )
-    .expect_err("finished token must be rejected");
-    assert_eq!(error.exception_code(), EX_ILLEGAL_STATE);
-    assert!(
-        matches!(
-            &error,
-            ServiceError::IllegalState { component, detail }
-                if *component == "atms" && detail.contains("is not live")
-        ),
-        "unexpected error: {error:?}"
-    );
+    .expect("finished token must be ignored");
     assert_eq!(
         get_orientation(&mut service, finished, UID_A, PID_A).expect("finished getter"),
         SCREEN_ORIENTATION_UNSPECIFIED
     );
 
-    let error = set_orientation(
+    set_orientation(
         &mut service,
         destroyed,
         SCREEN_ORIENTATION_LANDSCAPE,
         UID_B,
         PID_B,
     )
-    .expect_err("destroyed token must be rejected");
-    assert_eq!(error.exception_code(), EX_ILLEGAL_STATE);
-    assert!(
-        matches!(
-            &error,
-            ServiceError::IllegalState { component, detail }
-                if *component == "atms" && detail.contains("is not live")
-        ),
-        "unexpected error: {error:?}"
-    );
+    .expect("destroyed token must be ignored");
     assert_eq!(
         get_orientation(&mut service, destroyed, UID_B, PID_B).expect("destroyed getter"),
         SCREEN_ORIENTATION_UNSPECIFIED
     );
 
-    let error = set_orientation(
+    set_orientation(
         &mut service,
         0x7777,
         SCREEN_ORIENTATION_PORTRAIT,
         UID_A,
         PID_A,
     )
-    .expect_err("unknown token must be rejected");
-    assert_eq!(error.exception_code(), EX_ILLEGAL_STATE);
-    assert!(
-        matches!(
-            &error,
-            ServiceError::IllegalState { component, detail }
-                if *component == "atms" && detail.contains("no activity for token")
-        ),
-        "unexpected error: {error:?}"
-    );
+    .expect("unknown token must be ignored");
     assert_eq!(
         get_orientation(&mut service, 0x7777, UID_A, PID_A).expect("unknown getter"),
         SCREEN_ORIENTATION_UNSPECIFIED
     );
 
-    let error = set_orientation(
+    set_orientation(
         &mut service,
         0,
         SCREEN_ORIENTATION_PORTRAIT,
         UID_A,
         PID_A,
     )
-    .expect_err("null token must be rejected on set");
-    assert_eq!(error.exception_code(), EX_ILLEGAL_STATE);
-    assert!(
-        matches!(
-            &error,
-            ServiceError::IllegalState { detail, .. } if detail.contains("no activity for token")
-        ),
-        "unexpected error: {error:?}"
-    );
+    .expect("null token must be ignored");
+    let state = state.lock().unwrap();
+    assert!(state.activity_orientations.is_empty());
+    assert!(state.orientation_targets.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -1456,16 +1424,8 @@ fn wire_requested_orientation_negative_controls_return_android_exceptions() {
         activity,
         SCREEN_ORIENTATION_PORTRAIT,
     );
-    let error = result.expect_err("finished token must fail");
-    assert_eq!(error.exception_code(), EX_ILLEGAL_STATE);
-    let (code, message) = reply_exception(&mut reply);
-    assert_eq!(code, EX_ILLEGAL_STATE);
-    assert!(
-        message
-            .as_deref()
-            .is_some_and(|m| m.contains("is not live")),
-        "unexpected exception message: {message:?}"
-    );
+    result.expect("finished token is ignored");
+    assert_eq!(reply_exception(&mut reply).0, 0);
 
     // Unknown token on set.
     let (result, mut reply) = wire_set(
@@ -1476,18 +1436,10 @@ fn wire_requested_orientation_negative_controls_return_android_exceptions() {
         0x6666,
         SCREEN_ORIENTATION_PORTRAIT,
     );
-    let error = result.expect_err("unknown token must fail");
-    assert_eq!(error.exception_code(), EX_ILLEGAL_STATE);
-    let (code, message) = reply_exception(&mut reply);
-    assert_eq!(code, EX_ILLEGAL_STATE);
-    assert!(
-        message
-            .as_deref()
-            .is_some_and(|m| m.contains("no activity for token")),
-        "unexpected exception message: {message:?}"
-    );
+    result.expect("unknown token is ignored");
+    assert_eq!(reply_exception(&mut reply).0, 0);
 
-    // None of the rejected calls saved a request.
+    // None of the rejected or ignored calls saved a request.
     let (result, _) = wire_get(&mut host, controller_binder, UID_A, PID_A, activity);
     assert_eq!(result.expect("finished getter returns default"), SCREEN_ORIENTATION_UNSPECIFIED);
     let saved = state.lock().unwrap().activity_orientations.get(&activity).copied();

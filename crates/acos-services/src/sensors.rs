@@ -1507,19 +1507,12 @@ pub struct SensorServer {
     waker: Arc<SensorWaker>,
     clock: Option<HubClock>,
     slots: Vec<Arc<ConnectionSlot>>,
+    registrar: Option<crate::host::NodeRegistrar>,
     /// `getSensorList`/`getDynamicSensorList` calls with their package argument.
     list_calls: Vec<String>,
     /// `createSensorEventConnection` calls, `(opPackage, mode)`.
     connection_calls: Vec<(String, i32)>,
 }
-
-/// How many `ISensorEventConnection` nodes a session can have open at once.
-///
-/// `SystemSensorManager` creates one `SensorEventQueue` per listener thread
-/// (`BaseEventQueue`), so a handful is enough; a session that asks for more gets
-/// a structured error rather than a silently shared tube (two queues reading one
-/// `BitTube` would steal each other's events).
-pub const CONNECTION_POOL_SIZE: usize = 8;
 
 impl SensorServer {
     /// A node with no feed, no connections and an unbound slot pool (the node
@@ -1531,6 +1524,7 @@ impl SensorServer {
             waker,
             clock: None,
             slots: Vec::new(),
+            registrar: None,
             list_calls: Vec::new(),
             connection_calls: Vec::new(),
         }
@@ -1608,7 +1602,7 @@ impl SensorServer {
     }
 
     fn open_connection(&mut self, method: &str) -> SResult<BinderId> {
-        let Some(slot) = self
+        let reusable = self
             .slots
             .iter()
             .enumerate()
@@ -1620,14 +1614,27 @@ impl SensorServer {
                         .destroyed
                 })
             })
-            .map(|(index, slot)| (index, Arc::clone(slot)))
-        else {
-            return Err(ServiceError::ResourceLimit {
-                what: format!("{SENSOR_SERVER_DESCRIPTOR}::{method} event connections"),
-                limit: self.slots.len(),
-            });
+            .map(|(index, slot)| (index, Arc::clone(slot)));
+        let (index, slot) = match reusable {
+            Some(found) => found,
+            None => {
+                let registrar = self.registrar.clone().ok_or_else(|| ServiceError::ResourceLimit {
+                    what: format!("{SENSOR_SERVER_DESCRIPTOR}::{method} event connections"),
+                    limit: self.slots.len(),
+                })?;
+                let index = self.slots.len();
+                let slot = Arc::new(ConnectionSlot::new());
+                let build_slot = Arc::clone(&slot);
+                let hub = Arc::clone(&self.hub);
+                let waker = Arc::clone(&self.waker);
+                registrar.register_with(SENSOR_EVENT_CONNECTION_DESCRIPTOR, move |binder| {
+                    build_slot.bind(binder);
+                    Box::new(SensorEventConnectionService::new(build_slot, hub, waker))
+                });
+                self.slots.push(Arc::clone(&slot));
+                (index, slot)
+            }
         };
-        let (index, slot) = slot;
         let state = {
             let mut hub = self
                 .hub
@@ -1971,55 +1978,18 @@ impl SensorEventConnectionService {
     }
 }
 
-/// Register the `sensorservice` node and its connection pool on `host`.
+/// Register the `sensorservice` node on `host`; connections are created on
+/// demand and share `hub`.
 ///
 /// The node is published with **no** feed: the stock answer of a device without
 /// sensors (an empty list). A module installs a feed into the same node, so the
 /// binder identity an app already holds stays valid across a hot attach.
 pub fn install(host: &mut ServiceHost, hub: Arc<Mutex<SensorHub>>) -> Arc<Mutex<SensorHub>> {
-    install_with_pool(host, hub, CONNECTION_POOL_SIZE)
-}
-
-/// One installed sensor service: the shared hub (the module's handle to the
-/// feed) and the writer's waker.
-#[derive(Clone, Debug)]
-pub struct Installed {
-    /// The hub the node and every connection share.
-    pub hub: Arc<Mutex<SensorHub>>,
-    /// The writer thread's wake handle.
-    pub waker: Arc<SensorWaker>,
-}
-
-/// [`install`] with an explicit connection-pool size (tests).
-pub fn install_with_pool(
-    host: &mut ServiceHost,
-    hub: Arc<Mutex<SensorHub>>,
-    pool: usize,
-) -> Arc<Mutex<SensorHub>> {
-    install_full(host, hub, pool).hub
-}
-
-/// [`install_with_pool`], also returning the writer's waker.
-pub fn install_full(host: &mut ServiceHost, hub: Arc<Mutex<SensorHub>>, pool: usize) -> Installed {
     let waker = Arc::new(SensorWaker::default());
-    let mut slots = Vec::with_capacity(pool);
-    for _ in 0..pool {
-        let slot = Arc::new(ConnectionSlot::new());
-        let binder = host.register_dynamic(
-            SENSOR_EVENT_CONNECTION_DESCRIPTOR,
-            Box::new(SensorEventConnectionService::new(
-                Arc::clone(&slot),
-                Arc::clone(&hub),
-                Arc::clone(&waker),
-            )),
-        );
-        slot.bind(binder);
-        slots.push(slot);
-    }
     let mut server = SensorServer::new(Arc::clone(&hub), Arc::clone(&waker));
-    server.slots = slots;
+    server.registrar = Some(host.node_registrar());
     // `sensorservice` is reached through `ServiceManager`, so the node is
     // published by name. It has no `acos-aidl` table: `raw_transact` serves it.
     host.register_dynamic_named(SERVICE_NAME, SENSOR_SERVER_DESCRIPTOR, Box::new(server));
-    Installed { hub, waker }
+    hub
 }

@@ -26,8 +26,7 @@ steps:
   - set_theme:
       theme: light
   - wait_for:
-      selector: {id: label}
-      text: {contains: "night=false"}
+      selector: {id: label, text: {contains: "night=false"}}
       timeout_ms: 10000
   - assert_region:
       x: 500

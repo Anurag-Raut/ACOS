@@ -1,0 +1,43 @@
+version: 1
+name: webview-animation
+description: >-
+  Negative twin for webview-animation: the page reaches its blue final colour,
+  so expecting the animation to stay stuck fails.
+app: fixtures/build/apps/webview-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 768
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webview/.MainActivity
+      extras: {arm: anim}
+      clear_state: true
+  - wait_for:
+      selector: {id: status}
+      timeout_ms: 8000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "anim done"}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "anim stuck"}
+      timeout_ms: 4000

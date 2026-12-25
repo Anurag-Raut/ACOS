@@ -48,6 +48,8 @@ pub const HELP_TOOL: &str = "acos_help";
 /// Server-local in-process session tool names (served by
 /// [`crate::session_backend::SessionBackend`], not by the `acos` subprocess).
 ///
+/// `acos_test` runs `acos test --json` and holds no session.
+///
 /// `acos_doctor` is also server-local: it delegates to `acos doctor --json`,
 /// but its report is a JSON object rather than an ACOS envelope, so it is
 /// handled in the same dispatch path.
@@ -65,6 +67,7 @@ pub const SESSION_TOOL_NAMES: &[&str] = &[
     "acos_files",
     "acos_status",
     "acos_doctor",
+    "acos_test",
     "acos_services",
     "acos_service_ctl",
     "acos_annotations",
@@ -385,6 +388,61 @@ fn with_reply_arguments(mut schema: Value, paging: bool, settle: bool) -> Value 
 /// server layer adds on top of the protocol request (top-level `session_id`, the
 /// reply-shaping/settle pair). One helper for both `tools/list` and the
 /// dispatcher's argument check, so the two cannot drift.
+/// An `acos_action` action takes the arguments of the tool for its verb
+/// (`acos_tap`, `acos_swipe`, `acos_key`, `acos_text`), not only the protocol's
+/// own form. Publish them, so the unknown-argument check knows them.
+fn with_action_verb_arguments(schema: &mut Value) {
+    let Some(branches) = schema
+        .pointer_mut("/definitions/Action/oneOf")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for branch in branches {
+        let kind = branch
+            .pointer("/properties/kind/enum/0")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let own = match kind.as_str() {
+            "tap" | "long_press" => json!({
+                "id": {"type": "string", "description": "Short form of `selector.id`."},
+                "text": {"type": "string", "description": "Exact text of the target."},
+                "content_desc": {"type": "string", "description": "Exact content description."},
+                "index": {"type": "integer", "minimum": 0, "description": "Which match (0-based)."},
+                "bounds": {"type": "string", "description": "`[left,top][right,bottom]`."},
+            }),
+            "swipe" => json!({
+                "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
+                "distance": {"type": "number", "description": "Pixels, with `direction`."},
+                "fling": {"type": "boolean"},
+                "until": {"type": "object", "description": "Selector to scroll to."},
+                "max_attempts": {"type": "integer", "minimum": 1},
+            }),
+            "key" => json!({
+                "code": {"type": ["integer", "string"], "description": "Key code or name."},
+            }),
+            "type" | "back" => json!({}),
+            _ => continue,
+        };
+        let shared = json!({
+            "settle": {"type": "string"},
+            "diff": {"type": ["boolean", "string"]},
+            "expect_change": {"type": "boolean"},
+        });
+        if let Some(properties) = branch.get_mut("properties").and_then(Value::as_object_mut) {
+            for more in [own, shared] {
+                for (name, property) in more.as_object().into_iter().flatten() {
+                    properties.entry(name.clone()).or_insert_with(|| property.clone());
+                }
+            }
+        }
+        if matches!(kind.as_str(), "swipe" | "key") {
+            branch["required"] = json!(["kind"]);
+        }
+    }
+}
+
 fn protocol_tool_schema(tool_name: &str, mut schema: Value) -> Value {
     if SESSION_ADDRESSED_PROTOCOL_TOOLS.contains(&tool_name) {
         schema = with_session_id(schema);
@@ -393,6 +451,9 @@ fn protocol_tool_schema(tool_name: &str, mut schema: Value) -> Value {
     let settle = SETTLE_PROTOCOL_TOOLS.contains(&tool_name);
     if paging || settle {
         schema = with_reply_arguments(schema, paging, settle);
+    }
+    if tool_name == "acos_action" {
+        with_action_verb_arguments(&mut schema);
     }
     if tool_name == "acos_observe" {
         if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
@@ -503,7 +564,8 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
         "properties": {
             "request_id": {"type": "string"},
             "session_id": {"type": "string"}
-        }
+        },
+        "additionalProperties": false
     });
     // ARGS: a closed object. An unknown argument is a caller error, not a flag
     // to ignore: `acos_observe_tree {"screenshot": true}` on a build without it
@@ -551,9 +613,10 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              CLI's `acos_net` verb: same name, same arguments, closed schema. Needs the \
              session to have the network module on; a session without a relay netns \
              answers `networked:false` (status) and a dead relay is `NETWORK_UNAVAILABLE`, \
-             never a silent offline. Common errors: SESSION_NOT_FOUND, NETWORK_UNAVAILABLE, \
-             INVALID_ARGUMENT (unknown argument, unknown action, unknown preset, port out \
-             of range).",
+             never a silent offline. `status` also reports `blocked` (`names`, `count`) \
+             from the module's opt-in name block list. Common errors: SESSION_NOT_FOUND, \
+             NETWORK_UNAVAILABLE, INVALID_ARGUMENT (unknown argument, unknown action, unknown \
+             preset, port out of range).",
             acos_netd::net_ctl::net_ctl_schema(),
         ),
         "acos_launch" => (
@@ -590,6 +653,10 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                     "description": "Compact-screen page cursor from a previous reply's `tree_next_cursor`."
                 },
                 "timeout_ms": {"type": "integer", "minimum": 1, "description": "Wall-clock ceiling for the launch (defaults to the server call budget)."},
+                "stable_for_ms": {
+                    "type": "integer", "minimum": 0, "maximum": 600000,
+                    "description": "Wait this many milliseconds after the first frame, then read the screen again: the tree, frame and settle of the reply describe the end of the wait. If the app process dies in the window the reply is the normal APP_CRASHED failure. 0 or omitted adds no wait. ART engine only."
+                },
                 "replace": {
                     "type": "boolean",
                     "description": "E3: on a live session with the same APK, restart the guest \
@@ -691,6 +758,7 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                                  "type": {"type": "string", "enum": ["string", "int", "long", "float", "double", "boolean", "string_array", "parcelable"]},
                                  "value": {}
                              },
+                             "additionalProperties": false,
                              "description": "explicit type: pins long vs int and float vs double; a \
                                              `parcelable` extra is refused with UNSUPPORTED_ANDROID_API \
                                              naming the key and class"}
@@ -1066,12 +1134,16 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                 "from": {
                     "type": "object",
                     "description": "Gesture start point `{x,y}` in display pixels.",
-                    "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}}
+                    "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}},
+                    "required": ["x", "y"],
+                    "additionalProperties": false
                 },
                 "to": {
                     "type": "object",
                     "description": "Gesture end point `{x,y}` in display pixels.",
-                    "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}}
+                    "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}},
+                    "required": ["x", "y"],
+                    "additionalProperties": false
                 },
                 "direction": {
                     "type": "string",
@@ -1095,7 +1167,15 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                     "type": "object",
                     "description": "Selector to scroll into view (`id`/`content_desc`/`text`); the \
                                     call repeats the swipe up to `max_attempts` and reports \
-                                    `until.found` only from a settled observation."
+                                    `until.found` only from a settled observation.",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "content_desc": {"type": "string"},
+                        "text": {"type": "string"},
+                        "index": {"type": "integer", "minimum": 0},
+                        "bounds": {"type": "string"}
+                    },
+                    "additionalProperties": false
                 },
                 "max_attempts": {
                     "type": "integer",
@@ -1113,8 +1193,6 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                                     holds. `changes.baseline:\"none\"` means the session held no \
                                     pre-action tree (no diff is invented)."
                 },
-                "from": {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}}, "required": ["x", "y"]},
-                "to": {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}}, "required": ["x", "y"]},
                 "duration_ms": {"type": "integer", "minimum": 1},
                 "settle": {
                     "type": "string", "enum": ["fast", "strict", "content"],
@@ -1159,7 +1237,8 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
         ),
         "acos_files" => (
             "Seed and inspect the held app's private data directory (the Android \
-             `/data/data/<package>` equivalent) without an emulator or `adb run-as`. `op` is \
+             `/data/data/<package>` equivalent) or the Session's shared storage volume \
+             (`/storage/emulated/0`) without an emulator or `adb run-as`. `op` is \
              `push` (copy `host_path` to data-relative `path`), `pull` (copy `path` to \
              `host_path`), `ls` (list one directory), `rm` (remove one file or empty directory) \
              or `read` (return a file's bytes and sha256, with UTF-8 text inline only when it is \
@@ -1171,23 +1250,30 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              `shared_prefs/` or `databases/` of a running app returns `live_cache_warning`: the \
              live SharedPreferencesImpl/SQLite cache will not see it; repeat with \
              `restart_task: true` (restart the task, keep app data) or call \
-             `acos_reset {scope: \"task\"}`. Common errors: SESSION_NOT_FOUND, UNSAFE_PATH (path \
-             or host_path outside the roots), ELEMENT_NOT_FOUND (missing path), INVALID_ARGUMENT \
-             (an existing file without `overwrite: true`).",
+             `acos_reset {scope: \"task\"}`. The shared-storage ops act as the shell \
+             (`com.android.shell`) on the same Session volume: `shared_put` copies `host_path` \
+             to `path` relative to the shared root (creating parent directories; existing files \
+             need `overwrite: true`), `shared_ls` lists one shared directory (`path` empty or \
+             `.` for the root), `shared_read` returns a shared file's bytes/sha256 and inline \
+             text, and `shared_rm` removes a shared file or empty directory. `..`, absolute \
+             paths and `host_path` for any op except push/pull/shared_put are refused. Common \
+             errors: SESSION_NOT_FOUND, UNSAFE_PATH (path or host_path outside the roots), \
+             ELEMENT_NOT_FOUND (missing path), INVALID_ARGUMENT (an existing file without \
+             `overwrite: true`).",
             {
                 let mut schema = with_base(json!({
                 "op": {
                     "type": "string",
-                    "enum": ["push", "pull", "ls", "rm", "read"],
-                    "description": "`push`/`pull` copy between `host_path` and `path`; `ls` lists one data directory; `rm` removes one file or empty directory; `read` returns bytes+sha256 with small text inline."
+                    "enum": ["push", "pull", "ls", "rm", "read", "shared_put", "shared_ls", "shared_read", "shared_rm"],
+                    "description": "`push`/`pull` copy between `host_path` and private `path`; `ls` lists one private data directory; `rm` removes one private file or empty directory; `read` returns private bytes+sha256 with small text inline. `shared_put` copies `host_path` into shared storage, `shared_ls` lists one shared directory, `shared_read` reads one shared file, and `shared_rm` removes one shared file or empty directory."
                 },
                 "path": {
                     "type": "string",
-                    "description": "Path relative to the app's private data directory, rooted at `files/`, `shared_prefs/`, `databases/`, `cache/` or `no_backup/`. `..`, absolute paths and symlinks are refused."
+                    "description": "For private ops, path relative to the app's private data directory, rooted at `files/`, `shared_prefs/`, `databases/`, `cache/` or `no_backup/`. For shared ops, path relative to the shared storage root (`/storage/emulated/0`), such as `Download/report.txt` (empty or `.` lists the root). `..`, absolute paths and symlinks are refused."
                 },
                 "host_path": {
                     "type": "string",
-                    "description": "Absolute host path under ACOS_ALLOWED_ROOTS (required by push/pull, refused by ls/rm/read)."
+                    "description": "Absolute host path under ACOS_ALLOWED_ROOTS (required by push/pull/shared_put, refused by ls/rm/read/shared_ls/shared_read/shared_rm)."
                 },
                 "overwrite": {
                     "type": "boolean",
@@ -1265,8 +1351,9 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              `INVALID_ARGUMENT` and clients should check `error.details.art_code` for \
              `START_NOT_FOUND`; `flags` may hold only `FLAG_ACTIVITY_NEW_TASK` `0x10000000`, \
              `FLAG_ACTIVITY_SINGLE_TOP` `0x20000000`, `FLAG_ACTIVITY_CLEAR_TOP` `0x4000000` and \
-             `FLAG_ACTIVITY_CLEAR_TASK` `0x8000` (clears the app's task with `NEW_TASK`, ignored \
-             without it), else `UNSUPPORTED_ANDROID_API`); \
+             `FLAG_ACTIVITY_CLEAR_TASK` `0x8000` (clears the app's task), else \
+             `UNSUPPORTED_ANDROID_API`; a link always starts with `NEW_TASK`, so it joins the \
+             app's task); \
              `pick_file` (`{path?, cancel?, display_name?, mime_type?, writable?, capture_seq?}`) \
              fulfills a captured file/photo picker via `content://com.acos.picker/...` or cancels \
              it with `RESULT_CANCELED`; it answers only picker captures. `pick_file` and \
@@ -1349,7 +1436,26 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                 },
                 "nodes": {
                     "type": "array",
-                    "items": {"type": "object"},
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "class": {"type": "string"},
+                            "resource_id": {"type": "string"},
+                            "text": {"type": "string"},
+                            "content_desc": {"type": "string"},
+                            "package": {"type": "string"},
+                            "activity": {"type": "string"},
+                            "window": {"type": "string"},
+                            "clickable": {"type": "boolean"},
+                            "enabled": {"type": "boolean"},
+                            "scrollable": {"type": "boolean"},
+                            "bounds": {"anyOf": [
+                                {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4},
+                                {"type": "string"}
+                            ]}
+                        }
+                    },
                     "description": "`add`: matched Android UI node metadata snapshots (class, resource_id, text, content_desc, bounds, clickable)."
                 },
                 "activity": {
@@ -1442,6 +1548,34 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              concrete `fix` string. The tool returns `fail` with `ASSERTION_FAILED` when any \
              required check fails, with the full report under `result.checks`.",
             host_only(json!({})),
+        ),
+        "acos_test" => (
+            "Run a project's own instrumented tests (JUnit4 with AndroidJUnitRunner, Espresso) from \
+             the app APK and its androidTest APK, as `am instrument -w -r` does. Both APKs are \
+             installed in a new session; no live session is needed or changed. Returns one record \
+             per test (`class`, `method`, `status`, `stack`), `counts`, and the raw `am` text. \
+             `ok:true` needs a finished run, at least one passed test, no failure, and a result for \
+             each announced test. A failing test is ASSERTION_FAILED, a dead process APP_CRASHED, \
+             the time limit TIMEOUT, a refused start INVALID_ARGUMENT with the platform's text. \
+             `UiAutomation` and UiAutomator are not supported: a test that asks for them fails with \
+             the reason.",
+            {
+                let mut schema = host_only(json!({
+                    "apk": {"type": "string", "description": "Absolute path of the app APK under test. Omit it for a test APK that instruments itself (a library module)."},
+                    "test_apk": {"type": "string", "description": "Absolute path of the test APK (`app-debug-androidTest.apk`)."},
+                    "runner": {"type": "string", "description": "`package/class` or a runner class. Default: the only `<instrumentation>` of the test APK."},
+                    "args": {
+                        "type": "object",
+                        "additionalProperties": {"type": "string"},
+                        "description": "Runner arguments, as `am instrument -e KEY VALUE`, for example `{\"class\": \"com.example.FooTest#bar\"}`."
+                    },
+                    "artifacts": {"type": "string", "description": "Absolute output directory for `instrumentation.json`, `am-instrument.txt` and the launcher log. Default: a directory of the server."},
+                    "animations": {"type": "string", "enum": ["on", "off"], "description": "Android's three animation scales. `off` is Gradle's `animationsDisabled`. Default `on`."},
+                    "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "Time limit of the run. Default: the call's own time budget."}
+                }));
+                schema["required"] = json!(["test_apk"]);
+                schema
+            },
         ),
         _ => ("In-process session tool.", with_base(json!({}))),
     }
@@ -1643,6 +1777,35 @@ mod tests {
         }))
         .expect("reset verbose accepted");
         assert!(reset.verbose == Some(true));
+    }
+
+    #[test]
+    fn an_action_takes_the_arguments_of_its_verb_and_no_other() {
+        let schema = tool_schema("acos_action").expect("schema");
+        let check = |action: Value| {
+            crate::args::check("acos_action", &json!({"session_id": "s", "action": action}), &schema)
+        };
+        for action in [
+            json!({"kind": "tap", "text": "Increment"}),
+            json!({"kind": "tap", "id": "inc", "index": 1, "settle": "fast"}),
+            json!({"kind": "tap", "selector": {"text": {"exact": "Increment"}}}),
+            json!({"kind": "long_press", "content_desc": "More", "duration_ms": 700}),
+            json!({"kind": "swipe", "direction": "up", "until": {"text": "Last"}}),
+            json!({"kind": "swipe", "from": {"x": 1, "y": 2}, "to": {"x": 3, "y": 4}, "fling": true}),
+            json!({"kind": "key", "code": 4}),
+            json!({"kind": "key", "key": "enter"}),
+            json!({"kind": "type", "text": "a", "expect_change": true}),
+            json!({"kind": "back", "diff": false}),
+        ] {
+            assert!(check(action.clone()).is_none(), "{action}");
+        }
+        for action in [
+            json!({"kind": "tap", "txt": "Increment"}),
+            json!({"kind": "swipe", "direction": "up", "attempts": 3}),
+            json!({"kind": "key", "code": 4, "repeat": 2}),
+        ] {
+            assert!(check(action.clone()).is_some(), "{action}");
+        }
     }
 
     #[test]

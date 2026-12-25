@@ -580,13 +580,16 @@ fn assert_host_owned_record(
     assert_eq!(record.token, 0);
     assert_eq!(record.owner_tag, None);
     assert_eq!(record.app_thread, 0);
-    assert!(record.created && record.bound && record.published);
-    assert_eq!(record.binder, node.0);
+    assert_eq!(record.bindings.len(), 1);
+    let binding = &record.bindings[0];
+    assert!(record.created && binding.requested && binding.received);
+    assert_eq!(binding.binder, node.0);
     let expected: Vec<ServiceConnection> = connections
         .iter()
         .map(|(binder, auto_create)| ServiceConnection {
             binder: *binder,
             auto_create: *auto_create,
+            binding: 0,
         })
         .collect();
     assert_eq!(record.connections, expected);
@@ -4078,18 +4081,29 @@ fn schedule_receiver_intent(delivery: &PendingDelivery) -> IntentFacts {
     IntentFacts::from_parcelable(&intent)
 }
 
+/// Finish the running receiver of the app, as its `ActivityThread` does.
+fn finish_receiver(session: &mut SessionModules) {
+    with_atms(session, |state| {
+        acos_parcel::registry::push_calling_identity(FIXTURE_UID as u32, 1);
+        state.ams.finish_receiver(0, 0, None, None, false);
+        acos_parcel::registry::pop_calling_identity();
+    });
+}
+
 fn take_schedule_receiver_deliveries(
     session: &mut SessionModules,
 ) -> Vec<(BinderId, IntentFacts)> {
-    session
-        .host_mut()
-        .take_deliveries()
-        .into_iter()
-        .map(|delivery| {
-            let target = delivery.target;
-            (target, schedule_receiver_intent(&delivery))
-        })
-        .collect()
+    let mut all = Vec::new();
+    loop {
+        let deliveries = session.host_mut().take_deliveries();
+        if deliveries.is_empty() {
+            return all;
+        }
+        for delivery in deliveries {
+            all.push((delivery.target, schedule_receiver_intent(&delivery)));
+            finish_receiver(session);
+        }
+    }
 }
 
 fn string_extra<'a>(intent: &'a IntentFacts, key: &str) -> Option<&'a str> {
@@ -4547,6 +4561,7 @@ fn push_skips_unrelated_queue_traffic_and_dynamic_receivers_need_guest_binder_an
     assert_eq!(status_count(&mut session, "pushes"), 1);
     assert_eq!(status_count(&mut session, "pending_acks"), 1);
 
+    finish_receiver(&mut session);
     let dynamic = guest_binder(0, 0x5001);
     let non_guest = BinderId(0x55);
     let denied_private = guest_binder(0, 0x5002);

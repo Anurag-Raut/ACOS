@@ -79,20 +79,66 @@ fn edit_distance(a: &str, b: &str) -> usize {
 /// fixing the argument — with `details.unknown` and `details.valid`, and a hint
 /// that lists the valid names.
 pub fn check(tool: &str, args: &Value, schema: &Value) -> Option<Envelope> {
-    let object = args.as_object()?;
-    let properties = schema.get("properties").and_then(Value::as_object)?;
-    let mut unknown: Vec<&str> = object
-        .keys()
-        .filter(|name| !properties.contains_key(name.as_str()))
-        .map(String::as_str)
-        .collect();
+    let mut unknown = std::collections::BTreeMap::new();
+    collect_unknown(schema, schema, args, "", &mut unknown);
     if unknown.is_empty() {
         return None;
     }
-    unknown.sort_unstable();
-    let mut valid: Vec<String> = properties.keys().cloned().collect();
-    valid.sort();
+    let all_top_level = unknown
+        .keys()
+        .all(|path| !path.contains('.') && !path.contains('['));
+    if all_top_level {
+        let unknown_names: Vec<&str> = unknown.keys().map(String::as_str).collect();
+        let valid: Vec<String> = schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .map(|properties| properties.keys().cloned().collect())
+            .unwrap_or_default();
+        return Some(unknown_envelope(tool, &unknown_names, &valid, None));
+    }
+    let names: Vec<String> = unknown.keys().cloned().collect();
+    let (path, (key, valid)) = unknown.iter().next().expect("non-empty");
+    let message = format!(
+        "unknown argument{} for `{tool}`: {}",
+        if names.len() == 1 { "" } else { "s" },
+        names
+            .iter()
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let mut valid_sorted = valid.clone();
+    valid_sorted.sort();
+    let hint = format!(
+        "`{path}` is not a declared field (`{key}` is unknown). Valid fields at that object: {}. An unknown argument is rejected instead of ignored.",
+        valid_sorted
+            .iter()
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let error = ProtocolError::new(ErrorCode::InvalidArgument, message)
+        .with_hint(hint)
+        .with_details(json!({
+            "tool": tool,
+            "unknown": names,
+            "path": path,
+            "key": key,
+            "valid": valid_sorted,
+            "field": "arguments",
+        }));
+    Some(Envelope::failure(
+        "req_invalid_argument",
+        ProtocolBackend::AcosNative,
+        Fidelity::StaticAnalysis,
+        error,
+        Metrics::wall_ms(0),
+    ))
+}
 
+fn unknown_envelope(tool: &str, unknown: &[&str], valid: &[String], path: Option<&str>) -> Envelope {
+    let mut valid_sorted: Vec<String> = valid.to_vec();
+    valid_sorted.sort();
     let mut message = format!(
         "unknown argument{} for `{tool}`: {}",
         if unknown.len() == 1 { "" } else { "s" },
@@ -104,34 +150,199 @@ pub fn check(tool: &str, args: &Value, schema: &Value) -> Option<Envelope> {
     );
     if let Some(guess) = unknown
         .iter()
-        .find_map(|name| suggestion(name, &valid).map(|guess| (*name, guess)))
+        .find_map(|name| suggestion(name, &valid_sorted).map(|guess| (*name, guess)))
     {
         message.push_str(&format!(" (did you mean `{}`?)", guess.1));
     }
+    let hint = format!(
+        "Valid arguments for `{tool}`: {}. An unknown argument is rejected instead of ignored: \
+         a call that silently drops an argument looks like a success for work that never \
+         happened.",
+        valid_sorted
+            .iter()
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let mut details = json!({
+        "tool": tool,
+        "unknown": unknown,
+        "valid": valid_sorted,
+        "field": "arguments",
+    });
+    if let Some(path) = path {
+        details["path"] = json!(path);
+    }
     let error = ProtocolError::new(ErrorCode::InvalidArgument, message)
-        .with_hint(format!(
-            "Valid arguments for `{tool}`: {}. An unknown argument is rejected instead of ignored: \
-             a call that silently drops an argument looks like a success for work that never \
-             happened.",
-            valid
-                .iter()
-                .map(|name| format!("`{name}`"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ))
-        .with_details(json!({
-            "tool": tool,
-            "unknown": unknown,
-            "valid": valid,
-            "field": "arguments",
-        }));
-    Some(Envelope::failure(
+        .with_hint(hint)
+        .with_details(details);
+    Envelope::failure(
         "req_invalid_argument",
         ProtocolBackend::AcosNative,
         Fidelity::StaticAnalysis,
         error,
         Metrics::wall_ms(0),
-    ))
+    )
+}
+
+fn resolve_schema<'a>(root: &'a Value, schema: &'a Value) -> &'a Value {
+    if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+        let pointer = reference.strip_prefix('#').unwrap_or(reference);
+        if let Some(target) = root.pointer(pointer) {
+            return resolve_schema(root, target);
+        }
+    }
+    schema
+}
+
+fn json_type_matches(value: &Value, expected: &str) -> bool {
+    match expected {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "boolean" => value.is_boolean(),
+        "integer" => value.is_i64() || value.is_u64(),
+        "number" => value.is_number(),
+        "null" => value.is_null(),
+        _ => true,
+    }
+}
+
+fn schema_type_matches(value: &Value, schema: &Value) -> bool {
+    match schema.get("type") {
+        Some(Value::String(expected)) => json_type_matches(value, expected),
+        Some(Value::Array(expected)) => expected
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|expected| json_type_matches(value, expected)),
+        _ => true,
+    }
+}
+
+fn schema_enum_matches(value: &Value, schema: &Value) -> bool {
+    schema
+        .get("enum")
+        .and_then(Value::as_array)
+        .is_none_or(|values| values.contains(value))
+}
+
+fn branch_matches(root: &Value, schema: &Value, value: &Value) -> bool {
+    if schema == &Value::Bool(true) || schema == &Value::Bool(false) {
+        return schema == &Value::Bool(true);
+    }
+    let schema = resolve_schema(root, schema);
+    if let Some(branches) = schema.get("allOf").and_then(Value::as_array) {
+        if !branches.iter().all(|branch| branch_matches(root, branch, value)) {
+            return false;
+        }
+    }
+    if let Some(branches) = schema
+        .get("anyOf")
+        .or_else(|| schema.get("oneOf"))
+        .and_then(Value::as_array)
+    {
+        if !branches.iter().any(|branch| branch_matches(root, branch, value)) {
+            return false;
+        }
+    }
+    if !schema_type_matches(value, schema) || !schema_enum_matches(value, schema) {
+        return false;
+    }
+    if let Some(object) = value.as_object() {
+        if let Some(required) = schema.get("required").and_then(Value::as_array) {
+            for field in required.iter().filter_map(Value::as_str) {
+                if !object.contains_key(field) {
+                    return false;
+                }
+            }
+        }
+        if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+            for (key, child) in object {
+                if let Some(property) = properties.get(key) {
+                    if !branch_matches(root, property, child) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(array) = value.as_array() {
+        if let Some(items) = schema.get("items") {
+            if !array.iter().all(|item| branch_matches(root, items, item)) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn path_child(path: &str, key: &str) -> String {
+    if path.is_empty() {
+        key.to_string()
+    } else if key.starts_with('[') {
+        format!("{path}{key}")
+    } else {
+        format!("{path}.{key}")
+    }
+}
+
+fn collect_unknown(
+    root: &Value,
+    schema: &Value,
+    value: &Value,
+    path: &str,
+    unknown: &mut std::collections::BTreeMap<String, (String, Vec<String>)>,
+) {
+    if schema == &Value::Bool(true) || schema == &Value::Bool(false) {
+        return;
+    }
+    let schema = resolve_schema(root, schema);
+    if let Some(branches) = schema.get("allOf").and_then(Value::as_array) {
+        for branch in branches {
+            collect_unknown(root, branch, value, path, unknown);
+        }
+    }
+    if let Some(branches) = schema
+        .get("anyOf")
+        .or_else(|| schema.get("oneOf"))
+        .and_then(Value::as_array)
+    {
+        for branch in branches {
+            if branch_matches(root, branch, value) {
+                collect_unknown(root, branch, value, path, unknown);
+            }
+        }
+        return;
+    }
+    if let Some(object) = value.as_object() {
+        let properties = schema.get("properties").and_then(Value::as_object);
+        let additional = schema.get("additionalProperties");
+        let closed = additional == Some(&Value::Bool(false))
+            || (properties.is_some() && additional.is_none());
+        for (key, child) in object {
+            let child_path = path_child(path, key);
+            if let Some(property) = properties.and_then(|properties| properties.get(key)) {
+                collect_unknown(root, property, child, &child_path, unknown);
+            } else if closed {
+                let mut valid: Vec<String> = properties
+                    .map(|properties| properties.keys().cloned().collect())
+                    .unwrap_or_default();
+                valid.sort();
+                unknown.insert(child_path, (key.clone(), valid));
+            } else if let Some(additional) = additional {
+                if additional != &Value::Bool(true) {
+                    collect_unknown(root, additional, child, &child_path, unknown);
+                }
+            }
+        }
+    }
+    if let Some(array) = value.as_array() {
+        if let Some(items) = schema.get("items") {
+            for (index, item) in array.iter().enumerate() {
+                collect_unknown(root, items, item, &path_child(path, &format!("[{index}]")), unknown);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -197,5 +408,139 @@ mod tests {
         assert_eq!(edit_distance("apk", "apks"), 1);
         assert_eq!(edit_distance("settle", "settl"), 1);
         assert_eq!(edit_distance("completely-different", "apk"), 3);
+    }
+
+    #[test]
+    fn nested_unknown_arguments_are_rejected_with_their_path() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "base": {"$ref": "#/$defs/base"},
+                "action": {
+                    "oneOf": [
+                        {"type": "object", "required": ["type", "selector"], "properties": {
+                            "type": {"type": "string", "enum": ["tap"]},
+                            "selector": {"$ref": "#/$defs/selector"},
+                            "bogus": {"type": "boolean"}
+                        }, "additionalProperties": false},
+                        {"type": "object", "required": ["type", "text"], "properties": {
+                            "type": {"type": "string", "enum": ["type"]},
+                            "text": {"type": "string"}
+                        }, "additionalProperties": false}
+                    ]
+                },
+                "extras": {"type": "object", "additionalProperties": {"$ref": "#/$defs/extra"}}
+            },
+            "additionalProperties": false,
+            "$defs": {
+                "base": {
+                    "type": "object",
+                    "properties": {"session_id": {"type": "string"}},
+                    "additionalProperties": false
+                },
+                "selector": {
+                    "type": "object",
+                    "properties": {"id": {"type": "string"}, "text": {"type": "string"}},
+                    "additionalProperties": false
+                },
+                "extra": {
+                    "oneOf": [
+                        {"type": "string"},
+                        {"type": "object", "required": ["type", "value"], "properties": {
+                            "type": {"type": "string"},
+                            "value": {}
+                        }, "additionalProperties": false}
+                    ]
+                }
+            }
+        });
+
+        let base = check("acos_tap", &json!({"base": {"bogus": 1}}), &schema).unwrap();
+        let error = base.error().unwrap();
+        assert!(error.message.contains("base.bogus"), "{}", error.message);
+        let details = error.details.clone().unwrap();
+        assert_eq!(details["path"], "base.bogus");
+        assert_eq!(details["key"], "bogus");
+        assert_eq!(details["valid"], json!(["session_id"]));
+
+        let selector = check(
+            "acos_tap",
+            &json!({"action": {"type": "tap", "selector": {"id": "x", "nope": true}}}),
+            &schema,
+        )
+        .unwrap();
+        let error = selector.error().unwrap();
+        assert!(
+            error.message.contains("action.selector.nope"),
+            "{}",
+            error.message
+        );
+        assert_eq!(
+            error.details.as_ref().unwrap()["path"],
+            "action.selector.nope"
+        );
+
+        let selected_branch = check(
+            "acos_tap",
+            &json!({"action": {"type": "type", "text": "hello"}}),
+            &schema,
+        );
+        assert!(selected_branch.is_none());
+
+        let extra = check(
+            "acos_tap",
+            &json!({"extras": {"count": {"type": "int", "value": 1, "oops": 2}}}),
+            &schema,
+        )
+        .unwrap();
+        let error = extra.error().unwrap();
+        assert!(
+            error.message.contains("extras.count.oops"),
+            "{}",
+            error.message
+        );
+        assert_eq!(
+            error.details.as_ref().unwrap()["path"],
+            "extras.count.oops"
+        );
+    }
+
+    #[test]
+    fn published_session_tool_schemas_reject_unknown_nested_fields() {
+        for (tool, args, path) in [
+            (
+                "acos_launch",
+                json!({"base": {"session_id": "s", "extra": true}}),
+                "base.extra",
+            ),
+            (
+                "acos_swipe",
+                json!({"from": {"x": 1, "y": 2, "z": 3}}),
+                "from.z",
+            ),
+            (
+                "acos_swipe",
+                json!({"until": {"text": "Row", "bogus": 1}}),
+                "until.bogus",
+            ),
+            (
+                "acos_annotations",
+                json!({"action": "add", "nodes": [{"class": "View", "bogus": 1}]}),
+                "nodes[0].bogus",
+            ),
+        ] {
+            let info = crate::descriptors::tool_infos(&crate::backend::Capabilities::unprobed())
+                .into_iter()
+                .find(|info| info.tool_name == tool)
+                .expect("tool advertised");
+            let envelope = check(tool, &args, &info.input_schema)
+                .unwrap_or_else(|| panic!("{tool} accepted {args}"));
+            let error = envelope.error().unwrap();
+            assert!(
+                error.message.contains(path),
+                "{tool}: {} missing {path}",
+                error.message
+            );
+        }
     }
 }

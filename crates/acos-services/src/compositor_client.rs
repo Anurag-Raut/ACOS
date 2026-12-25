@@ -164,7 +164,6 @@ impl DisplayDescriptor {
 /// The `ISurfaceComposer` node.
 pub struct SurfaceComposerService {
     pool: Arc<Mutex<ConnectionPool>>,
-    display: DisplayDescriptor,
     /// The client-side surface bookkeeping `createConnection` hands out and
     /// `SET_TRANSACTION_STATE` applies into.
     surface: Arc<Mutex<SurfaceState>>,
@@ -190,22 +189,27 @@ pub struct ConnectionRequest {
 }
 
 impl SurfaceComposerService {
-    /// Serve `pool` for `display`; `display_token` is the aux binder
+    /// Serve `pool`; `display_token` is the aux binder
     /// `getPhysicalDisplayToken` returns.
     #[must_use]
     pub fn new(
         pool: Arc<Mutex<ConnectionPool>>,
-        display: DisplayDescriptor,
         display_token: BinderId,
         surface: Arc<Mutex<SurfaceState>>,
     ) -> Self {
         Self {
             pool,
-            display,
-            display_token,
             surface,
+            display_token,
             connections: Vec::new(),
         }
+    }
+
+    fn current_display(&self) -> DisplayDescriptor {
+        self.surface
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .display()
     }
 
     /// The surface state, for a test/runtime that installs this node directly.
@@ -310,19 +314,21 @@ impl ServiceObject for SurfaceComposerService {
                     event_registration,
                     has_layer: layer.is_some(),
                 });
+                let display = self.current_display();
                 let binder = self
                     .pool
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .open_next(self.display.display_id, PERIOD_NS_60HZ)?;
+                    .open_next(display.display_id, PERIOD_NS_60HZ)?;
                 exception::write_no_exception(reply);
                 reply.write_strong_binder_opt(Some(binder));
                 Ok(true)
             }
             codes::GET_PHYSICAL_DISPLAY_IDS => {
+                let display = self.current_display();
                 exception::write_no_exception(reply);
                 reply
-                    .write_int64_array(Some(&[self.display.display_id as i64]))
+                    .write_int64_array(Some(&[display.display_id as i64]))
                     .map_err(perr)?;
                 Ok(true)
             }
@@ -352,15 +358,16 @@ impl ServiceObject for SurfaceComposerService {
             }
             codes::GET_DISPLAY_STATE => {
                 let _display = data.read_strong_binder().map_err(perr)?;
+                let display = self.current_display();
                 exception::write_no_exception(reply);
                 reply.write_parcelable_marker(true);
                 reply.write_int32(28);
-                reply.write_int32(self.display.layer_stack);
-                reply.write_int32(self.display.orientation);
+                reply.write_int32(display.layer_stack);
+                reply.write_int32(display.orientation);
                 reply.write_parcelable_marker(true);
                 reply.write_int32(12);
-                reply.write_int32(self.display.width);
-                reply.write_int32(self.display.height);
+                reply.write_int32(display.width);
+                reply.write_int32(display.height);
                 Ok(true)
             }
             codes::GET_MAX_ACQUIRED_BUFFER_COUNT => {
@@ -440,7 +447,7 @@ pub fn install_full(
     display: DisplayDescriptor,
 ) -> (Arc<Mutex<ConnectionPool>>, Arc<Mutex<SurfaceState>>) {
     let surface = surface_client::install(host, display);
-    let pool = display_events::install(host, CONNECTION_POOL_SIZE);
+    let pool = display_events::install(host);
     let token = host.register_aux(DISPLAY_TOKEN_DESCRIPTOR);
     // `raw_transact`-served (no `acos-aidl` table for `android.gui`), but named,
     // because `ComposerServiceAIDL` reaches it through `getService("SurfaceFlinger")`.
@@ -449,7 +456,6 @@ pub fn install_full(
         DESCRIPTOR,
         Box::new(SurfaceComposerService::new(
             Arc::clone(&pool),
-            display,
             token,
             Arc::clone(&surface),
         )),
@@ -459,14 +465,6 @@ pub fn install_full(
     host.alias_service_name(AIDL_SERVICE_NAME, DESCRIPTOR);
     (pool, surface)
 }
-
-/// How many `IDisplayEventConnection` nodes are pre-allocated.
-///
-/// One `Choreographer` per process means one live connection; the pool exists so
-/// a second `DisplayEventReceiver` (a second thread, or a second launch in the
-/// same host) gets a routable binder without the host having to allocate ids at
-/// call time.
-pub const CONNECTION_POOL_SIZE: usize = 4;
 
 #[cfg(test)]
 mod tests {

@@ -57,6 +57,12 @@
 //      Two deferred releases run in FIFO turn order: A releases while B's
 //      delivery remains queued, then B releases once after its delivery.
 //
+//  13. a process can hold more than 512 host binders, each with its own handle,
+//      and a handle is free again after its last reference. The full table used
+//      to hand out handle 0, the service manager.
+//  14. a reply buffer is reclaimed, and a parcel that names an unknown local node
+//      fails instead of handing its raw number to the guest.
+//
 // Every check prints `ok N - name` or `not ok N - name: detail`; the last line
 // is `RESULT failures=<n>`.
 #define _GNU_SOURCE
@@ -106,7 +112,13 @@ struct peer {
     uint32_t txns_sent;
     uint32_t dead_replies;   // F_REP carrying TF_STATUS_CODE (a failed delivery)
     uint32_t bad_replies;    // F_REP carrying an exception body
+    uint32_t unrefs;
+    uint64_t last_unref_target;
 };
+
+#define CODE_HANDLE_REPLY 770
+#define CODE_FD_REPLY 771
+#define TEST_HOST_NODE 0x12345678ull
 
 static struct peer g_peer;
 
@@ -171,6 +183,53 @@ static int peer_write_frame(uint32_t type, uint32_t seq, uint32_t code, uint32_t
     return peer_write_frame_from(type, seq, code, flags, target, data, dsize, offs, osize, 0, 0);
 }
 
+static int peer_write_frame_fd(uint32_t type, uint32_t seq, uint32_t code, uint32_t flags,
+                               uint64_t target, const void* data, size_t dsize,
+                               const void* offs, size_t osize, int fd) {
+    struct fhdr h = {0};
+    h.type = type;
+    h.seq = seq;
+    h.code = code;
+    h.flags = flags;
+    h.target = target;
+    h.data_size = dsize;
+    h.offsets_size = osize;
+    h.sender_pid = 777;
+    h.sender_euid = 1000;
+    struct iovec iov[3];
+    int niov = 0;
+    iov[niov].iov_base = &h;
+    iov[niov].iov_len = sizeof(h);
+    niov++;
+    if (dsize) {
+        iov[niov].iov_base = (void*)data;
+        iov[niov].iov_len = dsize;
+        niov++;
+    }
+    if (osize) {
+        iov[niov].iov_base = (void*)offs;
+        iov[niov].iov_len = osize;
+        niov++;
+    }
+    char cbuf[CMSG_SPACE(sizeof(int))];
+    memset(cbuf, 0, sizeof(cbuf));
+    struct msghdr msg = {0};
+    msg.msg_iov = iov;
+    msg.msg_iovlen = (size_t)niov;
+    msg.msg_control = cbuf;
+    msg.msg_controllen = sizeof(cbuf);
+    struct cmsghdr* c = CMSG_FIRSTHDR(&msg);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &fd, sizeof(int));
+    ssize_t n;
+    do {
+        n = sendmsg(g_peer.fd, &msg, MSG_NOSIGNAL);
+    } while (n < 0 && errno == EINTR);
+    return n > 0 ? 0 : -1;
+}
+
 static void* peer_main(void* arg) {
     (void)arg;
     int lfd = g_peer.listen_fd;
@@ -190,6 +249,43 @@ static void* peer_main(void* arg) {
         memcpy(&h, buf, sizeof(h));
         g_peer.requests++;
         if (h.type == F_REQ) {
+            if (h.code == CODE_FD_REPLY) {
+                uint8_t body[32];
+                memset(body, 0, sizeof(body));
+                struct flat_binder_object obj;
+                memset(&obj, 0, sizeof(obj));
+                obj.hdr.type = BINDER_TYPE_FD;
+                memcpy(body + 4, &obj, sizeof(obj));
+                uint64_t off = 4;
+                int pfd = open("/dev/null", O_RDONLY);
+                if (pfd >= 0) {
+                    peer_write_frame_fd(F_RSP, h.seq, 0, 0, h.target, body, sizeof(body), &off,
+                                        sizeof(off), pfd);
+                    close(pfd);
+                }
+                continue;
+            }
+            if (h.code == CODE_HANDLE_REPLY) {
+                uint8_t body[32];
+                memset(body, 0, sizeof(body));
+                struct flat_binder_object obj;
+                memset(&obj, 0, sizeof(obj));
+                obj.hdr.type = BINDER_TYPE_BINDER;
+                uint32_t index = 0;
+                memcpy(&index, buf + sizeof(h), sizeof(index));
+                obj.binder = (binder_uintptr_t)(TEST_HOST_NODE + index);
+                obj.cookie = obj.binder;
+                if (index == UINT32_MAX) {
+                    memset(&obj, 0, sizeof(obj));
+                    obj.hdr.type = BINDER_TYPE_HANDLE;
+                    obj.handle = 999999;
+                }
+                memcpy(body + 4, &obj, sizeof(obj));
+                uint64_t off = 4;
+                peer_write_frame_from(F_RSP, h.seq, 0, 0, h.target, body, sizeof(body), &off,
+                                      sizeof(off), 777, 1000);
+                continue;
+            }
             // A real reply body: 4-byte "no exception" word + an int, so the
             // driver has something to copy into the caller's BR_REPLY.
             uint8_t body[8] = {0, 0, 0, 0, 7, 0, 0, 0};
@@ -197,6 +293,10 @@ static void* peer_main(void* arg) {
             // (`system_server`: pid 777 here, uid 1000).
             peer_write_frame_from(F_RSP, h.seq, 0, 0, h.target, body, sizeof(body), NULL, 0, 777,
                                   1000);
+        }
+        if (h.type == F_UNREF) {
+            g_peer.unrefs++;
+            g_peer.last_unref_target = h.target;
         }
         if (h.type == F_REP) {
             if (h.flags & TF_STATUS_CODE) g_peer.dead_replies++;
@@ -576,6 +676,66 @@ static void guest_ref_cmd(int fd, uint32_t cmd, uint32_t handle) {
     ioctl(fd, BINDER_WRITE_READ, &bwr);
 }
 
+static void guest_request_handle_reply_for(int fd, uint32_t index) {
+    uint8_t data[8] = {0};
+    memcpy(data, &index, sizeof(index));
+    struct binder_transaction_data tr;
+    memset(&tr, 0, sizeof(tr));
+    tr.target.handle = 0;
+    tr.code = CODE_HANDLE_REPLY;
+    tr.data_size = sizeof(data);
+    tr.data.ptr.buffer = (binder_uintptr_t)(uintptr_t)data;
+    uint8_t write_buf[4 + sizeof(tr)];
+    uint32_t cmd = BC_TRANSACTION;
+    memcpy(write_buf, &cmd, 4);
+    memcpy(write_buf + 4, &tr, sizeof(tr));
+    struct binder_write_read bwr;
+    memset(&bwr, 0, sizeof(bwr));
+    bwr.write_size = sizeof(write_buf);
+    bwr.write_buffer = (binder_size_t)(uintptr_t)write_buf;
+    ioctl(fd, BINDER_WRITE_READ, &bwr);
+    guest_read(fd);
+    guest_wait_reply(fd);
+}
+
+static void guest_request_handle_reply(int fd) { guest_request_handle_reply_for(fd, 0); }
+
+static void guest_request_fd_reply(int fd) {
+    uint8_t data[8] = {0};
+    struct binder_transaction_data tr;
+    memset(&tr, 0, sizeof(tr));
+    tr.target.handle = 0;
+    tr.code = CODE_FD_REPLY;
+    tr.data_size = sizeof(data);
+    tr.data.ptr.buffer = (binder_uintptr_t)(uintptr_t)data;
+    uint8_t write_buf[4 + sizeof(tr)];
+    uint32_t cmd = BC_TRANSACTION;
+    memcpy(write_buf, &cmd, 4);
+    memcpy(write_buf + 4, &tr, sizeof(tr));
+    struct binder_write_read bwr;
+    memset(&bwr, 0, sizeof(bwr));
+    bwr.write_size = sizeof(write_buf);
+    bwr.write_buffer = (binder_size_t)(uintptr_t)write_buf;
+    ioctl(fd, BINDER_WRITE_READ, &bwr);
+    guest_read(fd);
+    guest_wait_reply(fd);
+}
+
+/// The handle in the newest reply, or UINT32_MAX when there is no reply.
+static uint32_t last_reply_handle(void) {
+    uint32_t handle = UINT32_MAX;
+    pthread_mutex_lock(&g_seen_mu);
+    for (int i = g_nseen - 1; i >= 0; i--)
+        if (g_seen[i].cmd == BR_REPLY && g_seen[i].buffer != NULL) {
+            struct flat_binder_object obj;
+            memcpy(&obj, g_seen[i].buffer + 4, sizeof(obj));
+            handle = obj.handle;
+            break;
+        }
+    pthread_mutex_unlock(&g_seen_mu);
+    return handle;
+}
+
 static void msleep(int ms) {
     struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000000L};
     nanosleep(&ts, NULL);
@@ -760,6 +920,47 @@ int main(void) {
     }
     free_all_txn_buffers();
     seen_flush(0);
+
+    seen_flush(0);
+    {
+        guest_request_fd_reply(fd);
+        struct seen rep[4];
+        int nrep = seen_copy(BR_REPLY, rep, 4);
+        uint32_t received = UINT32_MAX;
+        uint8_t* reply_buf = NULL;
+        if (nrep > 0 && rep[nrep - 1].buffer != NULL) {
+            reply_buf = rep[nrep - 1].buffer;
+            struct flat_binder_object obj;
+            memcpy(&obj, reply_buf + 4, sizeof(obj));
+            if (obj.hdr.type == BINDER_TYPE_FD) received = obj.handle;
+        }
+        int source = open("/dev/null", O_RDONLY);
+        int reused = -1;
+        int still_valid = 0;
+        if (received != UINT32_MAX && source >= 0) {
+            close((int)received);
+            if (dup2(source, (int)received) >= 0) {
+                reused = (int)received;
+                uint8_t write_buf[16];
+                uint32_t cmd = BC_FREE_BUFFER;
+                uint64_t ptr = (uint64_t)(uintptr_t)reply_buf;
+                memcpy(write_buf, &cmd, 4);
+                memcpy(write_buf + 4, &ptr, 8);
+                struct binder_write_read wbwr;
+                memset(&wbwr, 0, sizeof(wbwr));
+                wbwr.write_size = 12;
+                wbwr.write_buffer = (binder_size_t)(uintptr_t)write_buf;
+                ioctl(fd, BINDER_WRITE_READ, &wbwr);
+                still_valid = fcntl(reused, F_GETFD) != -1;
+            }
+        }
+        if (source >= 0) close(source);
+        snprintf(detail, sizeof(detail), "received=%u reused=%d valid_after_free=%d",
+                 received, reused, still_valid);
+        check(received != UINT32_MAX && reused >= 0 && still_valid,
+              "BC_FREE_BUFFER does not close a descriptor libbinder already closed", detail);
+        seen_flush(0);
+    }
 
     // 2. a host->guest callback arrives
     seen_flush(0);
@@ -1186,6 +1387,94 @@ int main(void) {
         peer_txn(wire, 951, 951);
         got = wait_for_txns(1, 3000);
         check(got == 1, "the stream is still in step after a fragmented frame", "");
+        free_all_txn_buffers();
+        seen_flush(0);
+    }
+
+    {
+        seen_flush(0);
+        guest_request_handle_reply(fd);
+        uint32_t h = 0;
+        pthread_mutex_lock(&g_obj_mu);
+        for (int i = 0; i < g.n_handles; i++)
+            if (g.handles[i].peer_node == TEST_HOST_NODE) h = (uint32_t)i + 1;
+        pthread_mutex_unlock(&g_obj_mu);
+        char detail[256];
+        snprintf(detail, sizeof(detail), "handle=%u", h);
+        check(h != 0, "an incoming host binder becomes a local handle", detail);
+        uint32_t before = g_peer.unrefs;
+        guest_ref_cmd(fd, BC_INCREFS, h);
+        guest_ref_cmd(fd, BC_ACQUIRE, h);
+        free_all_txn_buffers();
+        msleep(30);
+        check(g_peer.unrefs == before,
+              "a handle with guest references does not release its host node", "");
+        guest_ref_cmd(fd, BC_RELEASE, h);
+        msleep(30);
+        check(g_peer.unrefs == before,
+              "a strong release with a weak reference left does not release its host node", "");
+        guest_ref_cmd(fd, BC_DECREFS, h);
+        int unref = 0;
+        for (int waited = 0; waited < 1000; waited += 10) {
+            if (g_peer.unrefs > before && g_peer.last_unref_target == TEST_HOST_NODE) {
+                unref = 1;
+                break;
+            }
+            msleep(10);
+        }
+        snprintf(detail, sizeof(detail), "unrefs=%u target=%llx", g_peer.unrefs - before,
+                 (unsigned long long)g_peer.last_unref_target);
+        check(unref && g_peer.unrefs == before + 1,
+              "the last guest reference release tells the peer to drop the host node", detail);
+        free_all_txn_buffers();
+        seen_flush(0);
+    }
+
+    {
+        enum { HELD = 1500 };
+        static uint32_t handles[HELD];
+        char detail[256];
+        size_t in_use = txn_heap_in_use();
+        uint32_t before = g_peer.unrefs;
+        int zero = 0, wrong = 0, reused = 0;
+        for (int i = 0; i < HELD; i++) {
+            seen_flush(0);
+            guest_request_handle_reply_for(fd, (uint32_t)i + 1);
+            handles[i] = last_reply_handle();
+            guest_ref_cmd(fd, BC_INCREFS, handles[i]);
+            guest_ref_cmd(fd, BC_ACQUIRE, handles[i]);
+            free_all_txn_buffers();
+            if (handles[i] == 0) zero++;
+        }
+        for (int i = 0; i < HELD; i++)
+            if (peer_node_for_handle(handles[i]) != TEST_HOST_NODE + (uint64_t)i + 1) wrong++;
+        snprintf(detail, sizeof(detail), "service manager handles=%d, wrong nodes=%d", zero, wrong);
+        check(zero == 0 && wrong == 0, "1500 held host binders each keep their own handle", detail);
+        check(txn_heap_in_use() == in_use, "every freed reply buffer is reclaimed", "");
+        for (int i = 0; i < HELD; i++) {
+            guest_ref_cmd(fd, BC_RELEASE, handles[i]);
+            guest_ref_cmd(fd, BC_DECREFS, handles[i]);
+        }
+        for (int waited = 0; waited < 2000 && g_peer.unrefs < before + HELD; waited += 10) msleep(10);
+        for (int i = 0; i < HELD; i++) {
+            seen_flush(0);
+            guest_request_handle_reply_for(fd, HELD + (uint32_t)i + 1);
+            if (last_reply_handle() == handles[0]) reused++;
+            free_all_txn_buffers();
+        }
+        for (int waited = 0; waited < 2000 && g_peer.unrefs < before + 2 * HELD; waited += 10)
+            msleep(10);
+        snprintf(detail, sizeof(detail), "unrefs=%u reused=%d of %d", g_peer.unrefs - before, reused,
+                 HELD);
+        check(g_peer.unrefs == before + 2 * HELD && reused == HELD,
+              "the last reference frees the handle number and tells the peer", detail);
+
+        seen_flush(0);
+        guest_request_handle_reply_for(fd, UINT32_MAX);
+        snprintf(detail, sizeof(detail), "failed=%d replies=%d", seen_count(BR_FAILED_REPLY),
+                 seen_count(BR_REPLY));
+        check(seen_count(BR_FAILED_REPLY) == 1 && seen_count(BR_REPLY) == 0,
+              "a parcel that names an unknown local node fails", detail);
         free_all_txn_buffers();
         seen_flush(0);
     }

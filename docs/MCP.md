@@ -547,7 +547,7 @@ subscription so an unwatched session still costs nothing. `acos view --once
 The protocol defines 13 commands (`acos_<command>` in
 `acos_protocol::mcp_tools()`); the server adds two meta tools
 (`acos_capabilities`, `acos_help`) and the server-local tools (the in-process
-session tools plus `acos_doctor`). The number *advertised* in `tools/list`
+session tools plus `acos_doctor` and `acos_test`). The number *advertised* in `tools/list`
 depends on what the installed `acos` binary implements — see above; the table
 below is the full structural list.
 
@@ -588,6 +588,7 @@ server.
 | `acos_files` | server | - | `native-runtime` | `op`, `path` |
 | `acos_status` | server | - | `native-runtime` | - |
 | `acos_doctor` | server | - | `n/a` | - |
+| `acos_test` | server | - | `native-runtime` | `test_apk` |
 | `acos_services` | server | - | `native-runtime` | `op` |
 | `acos_service_ctl` | server | - | `native-runtime` | `module`, `op` |
 | `acos_annotations` | server | - | `native-runtime` | - |
@@ -674,6 +675,11 @@ drive it; `acos_record` records the live screen (`action: start|stop|status`,
 `format: frames|apng|mp4`, `max_fps`, `scale`, resource limits; see below); and `acos_doctor` runs the `acos doctor --json` host preflight (Android
 SDK/build-tools, `android.jar`, JDK, workspace helper, debug keystore,
 boot-classpath cache, host memory) and returns each failing check's `fix`.
+`acos_test` runs `acos test --json` on an app APK and its androidTest APK and
+returns one record per test, the counts, the outcome, and the raw
+`am instrument -w -r` text; a crash, a time limit, zero tests or a missing
+result is never `ok: true`. `-e log true` and `-e listTestsForOrchestrator true`
+only list the tests: each one has the status `listed`, and the reply is not a pass.
 
 `acos_logs` returns an **agent-relevant default view**: records at priority `W`
 and above plus anything that names the app's own package, with `filter` naming
@@ -699,7 +705,7 @@ variable-frame-rate H.264 MP4 through `ffmpeg` on `PATH` (absent ffmpeg is
 recording may run per session; a second `start` is `INVALID_ARGUMENT`.
 `start` waits for the initial captured frame (bounded 5 s; failure is an honest
 timeout) and `stop` drains pending frames before finalising. `dropped` counts
-observed C1 `frame_seq` gaps between recorded frames; drops after the last
+observed C1 buffer gaps between recorded frames; drops after the last
 received frame are not observable from the stream. In a scenario, a
 `record: stop` fails on zero frames and supports `expect: {min_frames: N,
 min_duration_ms: M}` alongside the JSON subset. The optional
@@ -711,7 +717,7 @@ their reason in `stop_reason`; their defaults are also hard maxima (120000 ms,
 
 `acos_files` is the emulator-free replacement for `adb run-as`: it reads and
 writes the held app's private data directory (`/data/data/<package>` in the
-sandbox). `op` is `push`, `pull`, `ls`, `rm` or `read`; `path` is relative to
+sandbox). The private ops are `push`, `pull`, `ls`, `rm` and `read`; `path` is relative to
 that directory and must start with `files/`, `shared_prefs/`, `databases/`,
 `cache/` or `no_backup/`. `..`, absolute paths and symlinks anywhere along the
 path are refused (`UNSAFE_PATH`), and `host_path` is confined to
@@ -719,6 +725,14 @@ path are refused (`UNSAFE_PATH`), and `host_path` is confined to
 never file contents for push/pull. `read` may inline UTF-8 text only when the
 file is at most 16 KiB; otherwise it returns `content_omitted: "too_large"` (or
 `"not_utf8"`).
+
+The shared-storage ops act as `com.android.shell` on the Session volume:
+`shared_put` copies `host_path` to a shared `path` relative to
+`/storage/emulated/0` (missing parent directories are created; `overwrite: true`
+replaces an existing file), `shared_ls` lists one shared directory (`.` or empty
+for the root), `shared_read` returns bytes, sha256 and inline UTF-8 text within
+16 KiB, and `shared_rm` removes one shared file or empty directory. `..`,
+absolute paths, symlinks and `host_path` on any other op are refused.
 
 A push to `shared_prefs/` or `databases/` while the app is running returns
 `live_cache_warning`: the live `SharedPreferencesImpl` / SQLite connection and
@@ -728,7 +742,7 @@ preserved) or call `acos_reset {"scope": "task"}`. To seed before the guest
 ever starts, pass `acos_launch {"app_files": [{"path": "...", "host_path":
 "/abs/..."}]}`; a live session refuses `app_files` unless `replace: true`
 (seed, then restart the task). Scenarios use the same shape as
-`launch.app_files`. CLI: `acos session files push|pull|ls|rm`.
+`launch.app_files`. CLI: `acos session files push|pull|ls|rm|shared-put|shared-ls|shared-read|shared-rm`.
 
 ### Service modules (ADR-0029)
 
@@ -846,6 +860,9 @@ artifacts. `{"all": true}` returns the whole in-memory view (subject to the
   `display_size` + `display_origin`: PNG pixels are display pixels shifted by
   `display_origin` (`png_x = display_x - origin.x`), the same offset the input
   channel applies, so a tap by eye is not off by the status bar.
+* `result.same_as_previous` (and `result.screenshot.same_as_previous`) is `true`
+  when this screenshot's frame hash equals the previous screenshot this session
+  wrote. It is `false` on the first screenshot or after any pixel change.
 * The bytes are the launcher's own lossless artifact (60-140 KB for a 1080x2400
   frame), copied — never re-encoded.
 * A placeholder frame (window exists, app content never mounted) has no app

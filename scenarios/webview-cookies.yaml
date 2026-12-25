@@ -3,8 +3,9 @@ name: webview-cookies
 description: >-
   CookieManager singleton backed by the session's Chromium BrowserContext:
   set/get/hasCookies/removeSessionCookies/removeAllCookies round-trip, the
-  page sees document.cookie, flush reports the ephemeral context, and
-  setAcceptCookie(false) refuses honestly.
+  page sees document.cookie, and flush reports the ephemeral context.
+  setAcceptCookie(false) applies, the app's own calls keep working while it is
+  active, and the cookies stay after setAcceptCookie(true).
 app: fixtures/build/apps/webview-settings-probe.apk
 engine: native-preferred
 fallback: report-and-escalate
@@ -44,7 +45,19 @@ steps:
       timeout_ms: 12000
   - assert_text:
       selector: {id: status}
-      text: {contains: "acceptCookie(false)=refused"}
+      text: {contains: "acceptCookieOff=false"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "getCookieOff=app=off"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "acceptCookieOn=true"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "getCookieOn=app=off"}
       timeout_ms: 12000
   - assert_text:
       selector: {id: status}

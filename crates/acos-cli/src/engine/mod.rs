@@ -1129,6 +1129,7 @@ fn request_launch_intent(request: &LaunchRequest) -> acos_protocol::LaunchIntent
         action: request.intent_action.clone(),
         data: request.data.clone(),
         extras: request.extras.clone(),
+        ..Default::default()
     }
 }
 
@@ -1961,6 +1962,7 @@ fn windows_from_json(value: &serde_json::Value) -> Vec<acos_protocol::ui::Window
         sublayer: i32,
         is_sub: bool,
         parent: String,
+        token: Option<String>,
     }
     let mut raw = Vec::with_capacity(rows.len());
     for (index, row) in rows.iter().enumerate() {
@@ -2019,14 +2021,31 @@ fn windows_from_json(value: &serde_json::Value) -> Vec<acos_protocol::ui::Window
                 .to_string(),
             is_sub,
             seq,
+            token: row
+                .get("token")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
             info,
         });
     }
-    // Top-level windows by (policy layer, creation order); a sub-window is
+    // Top-level windows by (policy layer, creation order), with the base window
+    // of an activity below the other windows of that activity, as in
+    // `WindowManager::raise_above_base`; a sub-window is
     // placed next to its parent at its own sub-layer, exactly as
     // `WindowLayerStack::ordered` does from the WMS records.
     let mut top: Vec<usize> = (0..raw.len()).filter(|i| !raw[*i].is_sub).collect();
-    top.sort_by_key(|i| (raw[*i].layer, raw[*i].seq));
+    top.sort_by_key(|i| {
+        let row = &raw[*i];
+        let base = raw.iter().find(|base| {
+            base.info.type_name == "TYPE_BASE_APPLICATION"
+                && row.info.type_name != base.info.type_name
+                && row.layer == base.layer
+                && row.token.is_some()
+                && row.token == base.token
+                && row.seq < base.seq
+        });
+        (row.layer, base.map_or(row.seq, |base| base.seq), base.is_some(), row.seq)
+    });
     let mut subs: Vec<usize> = (0..raw.len()).filter(|i| raw[*i].is_sub).collect();
     subs.sort_by_key(|i| (raw[*i].sublayer, raw[*i].seq));
     let mut order = Vec::with_capacity(raw.len());
@@ -3414,7 +3433,13 @@ mod engine_tests {
         // A Rust VM backend exists in this test on purpose: the ART path must
         // never touch it, not even when a step is unsupported.
         let _native_route = EngineBackend::native(Box::new(probe));
-        let req = request("scenarios/v2-art-type-unsupported.yaml", &dir);
+        let pinned = std::fs::read_to_string(repo().join("scenarios/v2-art-type-unsupported.yaml"))
+            .expect("scenario");
+        let head = pinned.split("expectation:").next().expect("head");
+        let tail = &pinned[pinned.find("budgets:").expect("budgets")..];
+        let scenario = dir.with_extension("yaml");
+        std::fs::write(&scenario, format!("{head}expectation: pass\n{tail}")).expect("copy");
+        let req = request(&scenario.display().to_string(), &dir);
         let envelope = acos_verify::verify(&req, &mut backend);
         assert_eq!(
             probe_calls.load(Ordering::SeqCst),
@@ -3872,6 +3897,27 @@ mod engine_tests {
         assert_eq!(tree.nodes[2].window_z, Some(2));
         assert_eq!(tree.nodes[2].window_id, "aa");
         assert_eq!(tree.nodes[2].window_type, "TYPE_APPLICATION_OVERLAY");
+    }
+
+    /// A dialog that an activity shows in `onCreate` is added before the base
+    /// window, but it is above it. The base window of a later activity is on top.
+    #[test]
+    fn a_dialog_added_before_the_base_window_is_above_it_in_the_tree() {
+        let probe = serde_json::json!({
+            "windows": [
+                {"z":0,"window":"Dialog#0","id":"aa","type":2,"token":"t1"},
+                {"z":1,"window":"main","id":"bb","type":1,"token":"t1"},
+                {"z":2,"window":"Second#2","id":"cc","type":1,"token":"t2"},
+            ],
+        });
+        let order: Vec<(String, i64)> = windows_from_json(&probe)
+            .into_iter()
+            .map(|w| (w.label, w.z))
+            .collect();
+        assert_eq!(
+            order,
+            vec![("main".into(), 0), ("Dialog#0".into(), 1), ("Second#2".into(), 2)]
+        );
     }
 
     /// A probe that predates the window block keeps its old shape: no window

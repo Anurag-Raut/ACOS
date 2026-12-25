@@ -1178,6 +1178,19 @@ impl Parcel {
         &self.objects
     }
 
+    /// Bytes the wire form adds inside `start..end`: libbinder writes a 4-byte
+    /// stability record after every binder object (not after a descriptor), and
+    /// this format does not carry it. A length word that covers the range must
+    /// count these bytes, because the receiver sees them.
+    #[must_use]
+    pub fn stability_bytes_in_range(&self, start: usize, end: usize) -> usize {
+        self.objects
+            .iter()
+            .filter(|&&o| o >= start && o < end && !self.object_is_fd(o))
+            .count()
+            * 4
+    }
+
     /// Number of flat objects.
     #[must_use]
     pub fn objects_count(&self) -> usize {

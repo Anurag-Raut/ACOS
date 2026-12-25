@@ -1,10 +1,12 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
   "definitions": {
     "Action": {
       "description": "One input action.",
       "oneOf": [
         {
+          "additionalProperties": false,
           "description": "Tap a selector or a point.",
           "properties": {
             "kind": {
@@ -56,6 +58,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Long-press a selector or point.",
           "properties": {
             "duration_ms": {
@@ -105,6 +108,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Swipe/drag between two points.",
           "properties": {
             "duration_ms": {
@@ -145,6 +149,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Type text, optionally into a selected node first.",
           "properties": {
             "clear": {
@@ -190,6 +195,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Press a symbolic key.",
           "properties": {
             "key": {
@@ -214,6 +220,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Press Back.",
           "properties": {
             "kind": {
@@ -229,6 +236,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Rotate the display.",
           "properties": {
             "kind": {
@@ -253,6 +261,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Wait for a selector (event-driven, not a polling sleep).",
           "properties": {
             "kind": {
@@ -335,6 +344,7 @@
       "description": "The display a session renders to.\n\n`none` is headless: capture/observe must return `NO_DISPLAY` instead of silently allocating a surface.",
       "oneOf": [
         {
+          "additionalProperties": false,
           "description": "No display at all (headless logic/storage tests).",
           "properties": {
             "mode": {
@@ -350,6 +360,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Offscreen software surface with an explicit size and density.",
           "properties": {
             "density_dpi": {
@@ -550,6 +561,7 @@
       ]
     },
     "Point": {
+      "additionalProperties": false,
       "description": "A point in screen pixels.",
       "properties": {
         "x": {
@@ -570,6 +582,7 @@
       "type": "object"
     },
     "RequestBase": {
+      "additionalProperties": false,
       "description": "Identity fields present on every request.",
       "properties": {
         "budget": {
@@ -646,6 +659,7 @@
       "type": "object"
     },
     "ResourceBudget": {
+      "additionalProperties": false,
       "description": "Hard resource budgets for one request or one scenario.\n\nEvery field is opt-in; `None` means \"use the engine default\". The engine must return `RESOURCE_LIMIT`/`TIMEOUT` when a budget is exhausted instead of silently exceeding it.",
       "properties": {
         "cpu_ms": {
@@ -679,6 +693,7 @@
       "type": "object"
     },
     "Selector": {
+      "additionalProperties": false,
       "description": "A node selector. See the module docs for the stable matching rules.",
       "properties": {
         "bounds": {
@@ -782,6 +797,7 @@
       ]
     },
     "TextMatch": {
+      "additionalProperties": false,
       "description": "A text matching rule: exactly one of `exact`, `contains`, `regex`.\n\nA struct rather than an enum so the agent-facing YAML/JSON form is a plain map (`text: {exact: \"Greet\"}`) and not a YAML `!tag`.",
       "properties": {
         "contains": {

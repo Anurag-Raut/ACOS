@@ -1,0 +1,38 @@
+# W-STORAGE-C item 4: a transparent navigation bar with contrast enforced must
+# not paint the DecorView contrast scrim over an edge-to-edge app. The native
+# navigation-bar InsetsSource carries `FLAG_SUPPRESS_SCRIM` (the reference
+# display.txt row `fc050001 ... flags=SUPPRESS_SCRIM`); without it DecorView
+# blends white 0xE6 over the app's (239,237,241) background and the bottom
+# 63 px rows read (253,253,254).
+version: 1
+name: w7-nav-bar-scrim
+insets: report
+description: >-
+  Edge-to-edge Activity with transparent bars and navigation-bar contrast
+  enforced: the bottom 63 px navigation-bar strip keeps the app background.
+app: fixtures/build/apps/insets-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - screenshot
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch: {activity: dev.acos.fixtures.insetsprobe/.MainActivity, clear_state: true}
+  - wait_for: {selector: {id: probe_mode}, timeout_ms: 20000}
+  - assert_text: {selector: {id: probe_mode}, text: {exact: "mode=edge-to-edge"}}
+  - assert_text: {selector: {id: nav}, text: {exact: "nav=63"}}
+  - capture: {name: w7-nav-bar-scrim, format: png, fresh: true}
+  - assert_region:
+      x: 0
+      y: 2337
+      w: 1080
+      h: 63
+      hash: "97f9c386b054186f81c1a200233116c6fc9f4f89b4722bc63fbe787fc47abb37"
+  - assert_no_crash: {}

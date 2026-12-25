@@ -1,0 +1,102 @@
+//! Wire tests for `IMediaRouterService`: the answers of a device whose only
+//! output is the built-in speaker, as an ordinary app reads them.
+
+use acos_parcel::registry::{pop_calling_identity, push_calling_identity};
+use acos_parcel::{BinderId, Parcel};
+use acos_services::error::ServiceError;
+use acos_services::module::{ModuleSpec, Profile, SessionModules};
+use acos_services::{codec, ServiceHost, Value};
+
+const ROUTER: &str = "android.media.IMediaRouterService";
+const UID: u32 = 10_401;
+const PACKAGE: &str = "dev.acos.fixtures.router";
+const CLIENT: Value = Value::Binder(Some(BinderId((1 << 32) | 41)));
+
+fn call(host: &mut ServiceHost, name: &str, args: &[Value]) -> Result<Parcel, ServiceError> {
+    let binder = host.check_service("media_router").expect("lookup").expect("media_router");
+    let method = host.method(ROUTER, name).unwrap_or_else(|| panic!("method {name}")).clone();
+    let mut data = codec::build_request(ROUTER, &method, args)?;
+    data.set_data_position(0);
+    let mut reply = Parcel::new();
+    push_calling_identity(UID, 100);
+    let result = host.transact(binder, method.code, &mut data, &mut reply, 0);
+    pop_calling_identity();
+    result?;
+    reply.set_data_position(0);
+    assert_eq!(reply.read_int32().expect("exception word"), 0, "{name}");
+    Ok(reply)
+}
+
+fn string(value: &str) -> Value {
+    Value::Str(Some(value.into()))
+}
+
+fn session(media_session: Profile) -> SessionModules {
+    let mut session = SessionModules::new();
+    session
+        .attach(&[ModuleSpec::new("media.session", media_session)])
+        .expect("attach");
+    session.host_mut().pms_state().expect("pms").lock().expect("lock").uid_packages =
+        [(UID as i32, PACKAGE.to_string())].into_iter().collect();
+    session
+}
+
+#[test]
+fn an_app_registers_selects_its_route_and_reads_no_global_state() {
+    for profile in [Profile::Off, Profile::Scripted] {
+        let mut session = session(profile);
+        let host = session.host_mut();
+        let register = [CLIENT, string(PACKAGE), Value::Int(0)];
+        for (name, args) in [
+            ("registerClientAsUser", register.as_slice()),
+            ("setDiscoveryRequest", &[CLIENT, Value::Int(3), Value::Bool(true)]),
+            ("setSelectedRoute", &[CLIENT, Value::Str(None), Value::Bool(false)]),
+            ("unregisterClient", &[CLIENT]),
+        ] {
+            let reply = call(host, name, args).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(reply.data_position(), reply.data_size(), "{name} answers void");
+        }
+        let mut active = call(host, "isPlaybackActive", &[CLIENT]).expect("isPlaybackActive");
+        assert!(!active.read_bool().expect("bool"), "no player is started");
+        let mut state = call(host, "getState", &[CLIENT]).expect("getState");
+        assert_eq!(state.read_int32().expect("presence"), 0, "an app without the permission reads null");
+        assert_eq!(state.data_position(), state.data_size());
+    }
+}
+
+#[test]
+fn a_foreign_package_name_and_an_unmodelled_call_are_refused() {
+    let mut session = session(Profile::Off);
+    let host = session.host_mut();
+    let error = call(
+        host,
+        "registerClientAsUser",
+        &[CLIENT, string("dev.acos.fixtures.other"), Value::Int(0)],
+    )
+    .expect_err("another package");
+    assert!(matches!(error, ServiceError::Android { code: -1, .. }), "{error:?}");
+    let error = call(host, "requestSetVolume", &[CLIENT, string("route"), Value::Int(3)])
+        .expect_err("no global route exists");
+    assert!(
+        matches!(error, ServiceError::UnsupportedAndroidApi { ref method, .. } if method == "requestSetVolume"),
+        "{error:?}"
+    );
+}
+
+/// `MediaRouter` reads the A2DP state from `IAudioService` when the app creates it,
+/// also in a session without `media.playback`.
+#[test]
+fn the_core_audio_service_reports_no_a2dp_output() {
+    let mut session = session(Profile::Off);
+    let host = session.host_mut();
+    let interface = "android.media.IAudioService";
+    let binder = host.check_service("audio").expect("lookup").expect("audio");
+    let method = host.method(interface, "isBluetoothA2dpOn").expect("method").clone();
+    let mut data = codec::build_request(interface, &method, &[]).expect("request");
+    data.set_data_position(0);
+    let mut reply = Parcel::new();
+    host.transact(binder, method.code, &mut data, &mut reply, 0).expect("isBluetoothA2dpOn");
+    reply.set_data_position(0);
+    assert_eq!(reply.read_int32().expect("exception word"), 0);
+    assert!(!reply.read_bool().expect("bool"));
+}

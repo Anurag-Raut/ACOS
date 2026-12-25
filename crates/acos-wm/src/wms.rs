@@ -472,12 +472,15 @@ impl WindowManager {
         if let Some(s) = self.sessions.get_mut(&session) {
             s.windows.push(id);
         }
+        self.raise_above_base(id);
+        self.keep_later_activities_above(id);
         self.renumber_z();
         if let (Some(focused), Some(new_task)) = (self.focused_task, task.map(|t| t.task_id)) {
             if focused != new_task && self.tasks.contains_key(&focused) {
                 self.raise_task_windows(focused);
             }
         }
+        self.raise_pinned_task_windows();
 
         // Measured launch order: visibility → focus → insetsControlChanged.
         self.callbacks
@@ -693,10 +696,87 @@ impl WindowManager {
             }
         };
         if changed {
+            if visible {
+                self.raise_above_base(window);
+                self.keep_later_activities_above(window);
+            }
             self.renumber_z();
+            self.raise_pinned_task_windows();
             self.publish_focus_transition();
         }
         Ok(changed)
+    }
+
+    /// `ActivityRecord.isFirstChildWindowGreaterThanSecond`: the base window of
+    /// an activity is below every other window of that activity. An app that
+    /// shows a dialog in `onCreate` adds the dialog first.
+    fn raise_above_base(&mut self, base: WindowId) {
+        let Some(token) = self
+            .windows
+            .get(&base)
+            .filter(|win| win.params.type_ == crate::layers::TYPE_BASE_APPLICATION)
+            .and_then(|win| win.params.token)
+        else {
+            return;
+        };
+        let mut above: Vec<(u64, WindowId)> = self
+            .windows
+            .iter()
+            .filter(|(id, win)| {
+                **id != base && win.kind.is_application() && win.params.token == Some(token)
+            })
+            .map(|(id, win)| (win.seq, *id))
+            .collect();
+        above.sort_unstable();
+        for (_, id) in above {
+            if let Some(record) = self.windows.get_mut(&id) {
+                record.seq = self.next_window_seq;
+                self.next_window_seq += 1;
+            }
+        }
+    }
+
+    /// AOSP stacks the windows of one activity inside its `ActivityRecord`, so a
+    /// dialog that a covered activity shows late stays below the activity that
+    /// covers it (a first-start dialog under a permission request).
+    fn keep_later_activities_above(&mut self, added: WindowId) {
+        let Some(token) = self
+            .windows
+            .get(&added)
+            .filter(|win| win.kind.is_application())
+            .and_then(|win| win.params.token)
+        else {
+            return;
+        };
+        let Some(own_top) = self
+            .windows
+            .iter()
+            .filter(|(id, win)| {
+                **id != added && win.kind.is_application() && win.params.token == Some(token)
+            })
+            .map(|(_, win)| win.seq)
+            .max()
+        else {
+            return;
+        };
+        let mut later: Vec<(u64, WindowId)> = self
+            .windows
+            .iter()
+            .filter(|(id, win)| {
+                **id != added
+                    && win.kind.is_application()
+                    && win.params.token.is_some_and(|other| other != token)
+                    && win.seq > own_top
+            })
+            .map(|(id, win)| (win.seq, *id))
+            .collect();
+        later.sort_unstable();
+        for (_, id) in later {
+            if let Some(record) = self.windows.get_mut(&id) {
+                record.seq = self.next_window_seq;
+                self.next_window_seq += 1;
+            }
+        }
     }
 
     /// Update window visibility from `relayout` / `relayoutAsync`, ignoring an
@@ -1044,10 +1124,33 @@ impl WindowManager {
         self.layer_stack().hit_test_candidates(point)
     }
 
-    /// The window that may take focus: the topmost focusable window.
+    /// The window that may take focus: the topmost focusable fullscreen
+    /// window, never a pinned (PiP) task while a fullscreen window exists.
+    /// When the pinned task is the only window left, it keeps focus so its
+    /// host gestures and input settle still have a target.
     #[must_use]
     pub fn focus_target(&self) -> Option<WindowId> {
-        self.layer_stack().focus_target()
+        let stack = self.layer_stack();
+        let ordered = stack.ordered();
+        ordered
+            .iter()
+            .rev()
+            .find(|entry| entry.focusable() && !self.window_in_pinned_task(entry.window))
+            .or_else(|| ordered.iter().rev().find(|entry| entry.focusable()))
+            .map(|entry| entry.window)
+    }
+
+    fn window_in_pinned_task(&self, window: WindowId) -> bool {
+        self.window_task
+            .get(&window)
+            .and_then(|task_id| self.tasks.get(task_id))
+            .is_some_and(|task| task.windowing_mode == crate::display::WINDOWING_MODE_PINNED)
+    }
+
+    /// Republish focus after a pinned-task change raised or unhid windows
+    /// without an add/remove/relayout transition of their own.
+    pub fn refresh_focus(&mut self) {
+        self.publish_focus_transition();
     }
 
     /// Compute the frame for `params` on this display.
@@ -1110,17 +1213,23 @@ impl WindowManager {
         if record.is_multi_window() {
             self.tasks.insert(task_id, record);
             self.active_task = Some(task_id);
-            let unbound: Vec<WindowId> = self
-                .windows
-                .iter()
-                .filter(|(_, win)| {
-                    win.kind == crate::layers::WindowKind::Application
-                        && self.task_of_title(win.params.title.as_deref()).is_none()
-                })
-                .map(|(win_id, _)| *win_id)
-                .collect();
-            for win_id in unbound {
-                self.window_task.entry(win_id).or_insert(task_id);
+            // A pinned task owns only the windows bound to its activity title
+            // (`bind_task_activity`). Adopting every unbound app window would
+            // capture a later fullscreen window such as Home into the pinned
+            // task, so its focus and bounds would be wrong.
+            if windowing_mode != crate::display::WINDOWING_MODE_PINNED {
+                let unbound: Vec<WindowId> = self
+                    .windows
+                    .iter()
+                    .filter(|(_, win)| {
+                        win.kind == crate::layers::WindowKind::Application
+                            && self.task_of_title(win.params.title.as_deref()).is_none()
+                    })
+                    .map(|(win_id, _)| *win_id)
+                    .collect();
+                for win_id in unbound {
+                    self.window_task.entry(win_id).or_insert(task_id);
+                }
             }
         } else {
             self.clear_task_bounds(task_id);
@@ -1194,6 +1303,19 @@ impl WindowManager {
         self.focus != before
     }
 
+    /// Raise the windows of `task_id` above the other app windows without
+    /// moving task focus (`PipTaskOrganizer` brings the pinned task to the
+    /// front while its activity stays paused).
+    pub fn raise_task(&mut self, task_id: i32) -> bool {
+        let known = self.tasks.contains_key(&task_id)
+            || self.window_task.values().any(|bound| *bound == task_id);
+        if !known {
+            return false;
+        }
+        self.raise_task_windows(task_id);
+        true
+    }
+
     pub fn split_focus_change_at(&mut self, point: PointI) -> Option<(i32, i32)> {
         if self.tasks.len() < 2 {
             return None;
@@ -1244,6 +1366,20 @@ impl WindowManager {
         self.renumber_z();
     }
 
+    /// Keep pinned-task windows above any fullscreen task window that appears
+    /// later (e.g. Home launched after PiP auto-entry).
+    fn raise_pinned_task_windows(&mut self) {
+        let pinned: Vec<i32> = self
+            .tasks
+            .iter()
+            .filter(|(_, task)| task.windowing_mode == crate::display::WINDOWING_MODE_PINNED)
+            .map(|(task_id, _)| *task_id)
+            .collect();
+        for task_id in pinned {
+            self.raise_task_windows(task_id);
+        }
+    }
+
     /// Current task bounds override for `task_id`, if any.
     #[must_use]
     pub fn task_bounds(&self, task_id: i32) -> Option<TaskRecord> {
@@ -1276,11 +1412,23 @@ impl WindowManager {
         ) {
             return None;
         }
-        let task_id = self
-            .window_task
-            .get(&window)
-            .copied()
-            .or(self.active_task)?;
+        // Pinned tasks own only the windows bound to their activity title. A
+        // later fullscreen window (e.g. Home launched during PiP) must not
+        // inherit the pinned task's bounds through `active_task`.
+        let task_id = match self.window_task.get(&window).copied() {
+            Some(bound) => bound,
+            None => {
+                let active = self.active_task?;
+                if self
+                    .tasks
+                    .get(&active)
+                    .is_some_and(|task| task.windowing_mode == crate::display::WINDOWING_MODE_PINNED)
+                {
+                    return None;
+                }
+                active
+            }
+        };
         self.tasks.get(&task_id).copied()
     }
 
@@ -1659,12 +1807,18 @@ pub fn reference_insets_state(display: &DisplaySpec, ime_visible: bool) -> Inset
             b.status_bar,
             true,
         ),
-        InsetsSource::new(
-            0xfc05_0001u32 as i32,
-            inset_type::NAVIGATION_BAR,
-            b.nav_bar,
-            true,
-        ),
+        InsetsSource {
+            // `display.txt`: the reference phone's navigation-bar source carries
+            // `flags=SUPPRESS_SCRIM`, so DecorView does not paint its white
+            // contrast scrim over an edge-to-edge app.
+            flags: InsetsSource::FLAG_SUPPRESS_SCRIM,
+            ..InsetsSource::new(
+                0xfc05_0001u32 as i32,
+                inset_type::NAVIGATION_BAR,
+                b.nav_bar,
+                true,
+            )
+        },
         InsetsSource {
             id: 3,
             type_: inset_type::IME,
@@ -2117,7 +2271,9 @@ pub fn merged_configuration_for_task_with_ui_mode_and_locale(
     override_config.screen_height_dp = task_h_dp;
     override_config.compat_screen_width_dp = task_w_dp;
     override_config.compat_screen_height_dp = task_h_dp;
-    if task.windowing_mode == crate::display::WINDOWING_MODE_FREEFORM {
+    if task.windowing_mode == crate::display::WINDOWING_MODE_FREEFORM
+        || task.windowing_mode == crate::display::WINDOWING_MODE_PINNED
+    {
         override_config.smallest_screen_width_dp = task_w_dp.min(task_h_dp);
         override_config.compat_smallest_screen_width_dp = task_w_dp.min(task_h_dp);
         override_config.orientation = if task_w_dp <= task_h_dp { 1 } else { 2 };
@@ -2618,6 +2774,66 @@ mod tests {
         assert_eq!(wm.layer_stack().z_of(0x10), Some(1));
     }
 
+    /// A dialog of the same activity stays above the base window that is added
+    /// after it. The base window of another activity goes on top.
+    #[test]
+    fn a_dialog_added_before_the_base_window_stays_above_it() {
+        use crate::layers::{TYPE_APPLICATION, TYPE_BASE_APPLICATION};
+        let mut wm = WindowManager::new(DisplaySpec::reference_1080x2400());
+        let (sess, _b) = wm.open_session(None);
+        let mut add = |id: u64, type_: i32, token: u64| {
+            let mut params = overlay_params(type_, 0);
+            params.token = Some(BinderId(token));
+            wm.add_to_display_as_user(sess, BinderId(id), params, 0).unwrap();
+            wm.focus_target()
+        };
+        assert_eq!(add(0x01, TYPE_APPLICATION, 0xA), Some(0x01));
+        assert_eq!(add(0x02, TYPE_BASE_APPLICATION, 0xA), Some(0x01));
+        assert_eq!(add(0x03, TYPE_BASE_APPLICATION, 0xB), Some(0x03));
+    }
+
+    /// A covered activity that shows a dialog must not take the focus from the
+    /// activity above it; a dialog of the top activity does.
+    #[test]
+    fn a_dialog_of_a_covered_activity_stays_below_the_activity_above() {
+        use crate::layers::{TYPE_APPLICATION, TYPE_BASE_APPLICATION};
+        let mut wm = WindowManager::new(DisplaySpec::reference_1080x2400());
+        let (sess, _b) = wm.open_session(None);
+        let mut add = |id: u64, type_: i32, token: u64| {
+            let mut params = overlay_params(type_, 0);
+            params.token = Some(BinderId(token));
+            wm.add_to_display_as_user(sess, BinderId(id), params, 0).unwrap();
+            wm.focus_target()
+        };
+        assert_eq!(add(0x01, TYPE_BASE_APPLICATION, 0xA), Some(0x01));
+        assert_eq!(add(0x02, TYPE_BASE_APPLICATION, 0xB), Some(0x02));
+        assert_eq!(add(0x03, TYPE_APPLICATION, 0xA), Some(0x02));
+        assert_eq!(add(0x04, TYPE_APPLICATION, 0xB), Some(0x04));
+        assert_eq!(add(0x05, TYPE_APPLICATION, 0xA), Some(0x04));
+    }
+
+    /// Stopping a covered activity hides its base window; its dialog must not
+    /// rise above the activity that covers it.
+    #[test]
+    fn hiding_a_covered_activity_does_not_raise_its_dialog() {
+        use crate::layers::{TYPE_APPLICATION, TYPE_BASE_APPLICATION};
+        let mut wm = WindowManager::new(DisplaySpec::reference_1080x2400());
+        let (sess, _b) = wm.open_session(None);
+        let mut add = |id: u64, type_: i32, token: u64| {
+            let mut params = overlay_params(type_, 0);
+            params.token = Some(BinderId(token));
+            wm.add_to_display_as_user(sess, BinderId(id), params, 0).unwrap().window
+        };
+        let dialog = add(0x01, TYPE_APPLICATION, 0xA);
+        let covered = add(0x02, TYPE_BASE_APPLICATION, 0xA);
+        let top = add(0x03, TYPE_BASE_APPLICATION, 0xB);
+        wm.set_window_visible(covered, false).unwrap();
+        assert_eq!(wm.focus, Some(top));
+        wm.set_window_visible(top, false).unwrap();
+        wm.set_window_visible(covered, true).unwrap();
+        assert_eq!(wm.focus, Some(dialog));
+    }
+
     /// WVTAP: the input host needs the **ordered** candidates under a point
     /// (`InputDispatcher` walks the stack from the top and takes the first
     /// window that can receive the event), not just the topmost one: a window
@@ -2866,6 +3082,62 @@ mod tests {
             full_bytes,
             "clearing task bounds must restore byte-identical fullscreen MergedConfiguration"
         );
+    }
+
+    #[test]
+    fn pinned_task_does_not_adopt_a_fullscreen_window_or_hold_focus() {
+        use crate::display::WINDOWING_MODE_PINNED;
+
+        let display = DisplaySpec::reference_1080x2400();
+        let mut wm = WindowManager::new(display);
+        let (sess, _) = wm.open_session(None);
+        let mut pip_params = app_params();
+        pip_params.title = Some("dev.acos.app/dev.acos.app.PipActivity".to_string());
+        let pip = wm
+            .add_to_display_as_user(sess, BinderId(0x100), pip_params.clone(), 0)
+            .unwrap()
+            .window;
+        wm.bind_task_activity(DEFAULT_TASK_ID, "dev.acos.app.PipActivity");
+        let mut home_params = app_params();
+        home_params.title = Some("com.acos.launcher/com.acos.launcher.LauncherActivity".to_string());
+        let home = wm
+            .add_to_display_as_user(sess, BinderId(0x200), home_params, 0)
+            .unwrap()
+            .window;
+        assert_eq!(wm.focus_target(), Some(home));
+
+        let bounds = RectI::new(440, 1959, 1038, 2295);
+        wm.set_task_bounds(DEFAULT_TASK_ID, bounds, WINDOWING_MODE_PINNED);
+        wm.raise_task(DEFAULT_TASK_ID);
+        assert_eq!(wm.window_task.get(&pip), Some(&DEFAULT_TASK_ID));
+        assert_eq!(wm.window_task.get(&home), None);
+        assert_eq!(wm.focus_target(), Some(home));
+
+        wm.clear_task_bounds(DEFAULT_TASK_ID);
+        wm.raise_task(DEFAULT_TASK_ID);
+        assert_eq!(wm.focus_target(), Some(pip));
+    }
+
+    #[test]
+    fn lone_pinned_task_keeps_focus_until_a_fullscreen_window_exists() {
+        use crate::display::WINDOWING_MODE_PINNED;
+
+        let display = DisplaySpec::reference_1080x2400();
+        let mut wm = WindowManager::new(display);
+        let (sess, _) = wm.open_session(None);
+        let mut pip_params = app_params();
+        pip_params.title = Some("dev.acos.app/dev.acos.app.PipActivity".to_string());
+        let pip = wm
+            .add_to_display_as_user(sess, BinderId(0x100), pip_params, 0)
+            .unwrap()
+            .window;
+        wm.bind_task_activity(DEFAULT_TASK_ID, "dev.acos.app.PipActivity");
+        wm.set_task_bounds(
+            DEFAULT_TASK_ID,
+            RectI::new(440, 1959, 1038, 2295),
+            WINDOWING_MODE_PINNED,
+        );
+        assert_eq!(wm.focus_target(), Some(pip));
     }
 
     #[test]

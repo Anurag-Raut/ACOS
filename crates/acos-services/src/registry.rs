@@ -62,6 +62,7 @@ pub const NAMES: &[(&str, &str)] = &[
         "com.android.internal.textservice.ITextServicesManager",
     ),
     ("audio", "android.media.IAudioService"),
+    ("media_router", "android.media.IMediaRouterService"),
     ("graphicsstats", "android.view.IGraphicsStats"),
     ("network_management", "android.os.INetworkManagementService"),
     ("game", "android.app.IGameManagerService"),
@@ -222,6 +223,7 @@ pub struct LiveHandles {
         std::sync::Arc<std::sync::Mutex<crate::capability_prompts::CapabilityPromptState>>,
     /// Host-backed File & Photo Picker registry (`content://com.acos.picker/...`).
     pub picker: std::sync::Arc<std::sync::Mutex<crate::picker_provider::PickerRegistry>>,
+    pub shared: std::sync::Arc<std::sync::Mutex<crate::shared_storage::SharedStorage>>,
     pub uimode: std::sync::Arc<std::sync::Mutex<crate::declared::UiModeState>>,
 }
 
@@ -355,10 +357,13 @@ pub fn install_with_handles_and_insets(
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sessions);
     // A session death destroys its windows' layers; give the state the
     // compositor registry it needs for that (W42).
-    wms_state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .set_compositor(Arc::clone(&compositor));
+    {
+        let mut wms = wms_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        wms.set_compositor(Arc::clone(&compositor));
+        wms.attach_live_input(Arc::clone(input_host.state()));
+    }
 
     // Shared state. The PMS parses the APK lazily inside its factory so
     // installing the host touches no package data.
@@ -370,6 +375,7 @@ pub fn install_with_handles_and_insets(
     let uimode = Arc::new(Mutex::new(crate::declared::UiModeState::new()));
     let mut atms_state = crate::atms::AtmsState::new();
     atms_state.uimode = Some(Arc::clone(&uimode));
+    atms_state.wms = Some(Arc::clone(&wms_state));
     atms_state.runtime_permissions = Some(Arc::clone(&permissions));
     atms_state.ams.runtime_permissions = Some(Arc::clone(&permissions));
     // MPROC5: ATMS publishes the foreground process tag here (`top_process`).
@@ -386,6 +392,7 @@ pub fn install_with_handles_and_insets(
     // Tier 1 Slice B: host-backed File & Photo Picker (`content://com.acos.picker/...`).
     // Zero guest processes and zero allocations until a file is actually picked.
     let picker = Arc::new(Mutex::new(crate::picker_provider::PickerRegistry::new()));
+    let shared = Arc::new(Mutex::new(crate::shared_storage::SharedStorage::default()));
     let atms = Arc::new(Mutex::new(atms_state));
     // The handles a live session drives: the same input producer the window
     // sessions use, the compositor state, the window state, the intent capture
@@ -399,47 +406,38 @@ pub fn install_with_handles_and_insets(
         atms: Arc::clone(&atms),
         prompts: Arc::clone(&prompts),
         picker: Arc::clone(&picker),
+        shared: Arc::clone(&shared),
         uimode: Arc::clone(&uimode),
     };
     host.set_capability_prompts(Arc::clone(&prompts));
     host.set_picker_registry(Arc::clone(&picker));
-    // MODNOTIF4: the `IIntentSender` node pool. A `PendingIntent` is only a
-    // strong binder to one of these (`PendingIntent.writeToParcel`), so the
-    // binders exist before any app asks for one; `getIntentSender` fills a slot
-    // and answers its binder.
-    let mut sender_nodes = Vec::with_capacity(crate::pending_intent::SENDER_NODES);
-    for slot in 0..crate::pending_intent::SENDER_NODES {
-        let node = host.register_dynamic(
-            crate::pending_intent::DESCRIPTOR,
-            Box::new(crate::pending_intent::IntentSenderService::new(
-                Arc::clone(&atms),
-                slot,
-            )),
-        );
-        sender_nodes.push(node.0);
-    }
+    host.set_shared_storage(Arc::clone(&shared));
+    // MODNOTIF4: sender nodes are created on demand by `getIntentSender`.
     atms.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .ams
         .intent_senders
-        .bind_nodes(sender_nodes);
+        .configure(host.node_registrar(), Arc::downgrade(&atms));
     // A `notifications` `tap` must really fire the sender, and the delivery is
     // the AMS's (`send_pending_intent`), so the registry publishes it here.
     let fire_atms = Arc::clone(&atms);
     host.set_pending_intent_fire(Arc::new(
         move |binder: u64, code: i32, fill_in: Option<crate::ams::IntentFacts>| {
-            fire_atms
+            let mut state = fire_atms
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .ams
-                .send_pending_intent_with_fill_in(
-                    binder,
-                    code,
-                    fill_in.as_ref().map_or(
-                        crate::pending_intent::FillIn::None,
-                        crate::pending_intent::FillIn::Intent,
-                    ),
-                )
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let evidence = state.ams.send_pending_intent_with_fill_in(
+                binder,
+                code,
+                fill_in.as_ref().map_or(
+                    crate::pending_intent::FillIn::None,
+                    crate::pending_intent::FillIn::Intent,
+                ),
+            );
+            state.ams.notify_cancelled_intent_senders();
+            state.enqueue_pending_resumes();
+            state.flush_pending_activity_results();
+            evidence
         },
     ));
     host.set_permission_store(Arc::clone(&permissions));
@@ -493,6 +491,7 @@ pub fn install_with_handles_and_insets(
     let textservices = Arc::new(Mutex::new(crate::misc::TextServicesState::new()));
     let autofill = Arc::new(Mutex::new(crate::misc::AutofillState::new()));
     let audio = Arc::new(Mutex::new(crate::misc::AudioState::new()));
+    host.set_audio_state(Arc::clone(&audio));
     let gfx = Arc::new(Mutex::new(crate::misc::GraphicsStatsState::new()));
     let net = Arc::new(Mutex::new(crate::misc::NetState::new()));
     let game = Arc::new(Mutex::new(crate::misc::GameState::new()));
@@ -585,6 +584,7 @@ pub fn install_with_handles_and_insets(
                     &state.primary().declared_permissions.clone(),
                 );
                 store.set_uid_grants(state.uid_grants());
+                store.set_storage_targets(state.storage_targets());
             }
             let pms = Arc::clone(&pms_state);
             Box::new(crate::pms::PmsService::new(pms, w)) as Box<dyn ServiceObject>
@@ -650,8 +650,24 @@ pub fn install_with_handles_and_insets(
             ))) as Box<dyn ServiceObject>
         },
     );
-    host.register("audio", "android.media.IAudioService", move |_w| {
-        Box::new(crate::misc::AudioService::new(Arc::clone(&audio))) as Box<dyn ServiceObject>
+    host.register("media_router", "android.media.IMediaRouterService", {
+        let packages = Arc::clone(&pms_shared);
+        let router_audio = Arc::clone(&audio);
+        move |_w| {
+            Box::new(crate::misc::MediaRouterService::new(
+                Arc::clone(&packages),
+                Arc::clone(&router_audio),
+            )) as Box<dyn ServiceObject>
+        }
+    });
+    host.register("audio", "android.media.IAudioService", {
+        let audio_permissions = Arc::clone(&permissions);
+        move |_w| {
+            Box::new(crate::misc::AudioService::with_permissions(
+                Arc::clone(&audio),
+                Some(Arc::clone(&audio_permissions)),
+            )) as Box<dyn ServiceObject>
+        }
     });
     host.register("graphicsstats", "android.view.IGraphicsStats", move |_w| {
         Box::new(crate::misc::GraphicsStatsService::new(Arc::clone(&gfx))) as Box<dyn ServiceObject>
@@ -735,10 +751,12 @@ pub fn install_with_handles_and_insets(
         Box::new(crate::extras::RestrictionsService::new()),
     );
     let contentservice = Arc::clone(&settings);
+    let content_shared = Arc::clone(&shared);
     host.register("content", "android.content.IContentService", move |_w| {
-        Box::new(crate::provider::ContentServiceService::new(Arc::clone(
-            &contentservice,
-        ))) as Box<dyn ServiceObject>
+        Box::new(
+            crate::provider::ContentServiceService::new(Arc::clone(&contentservice))
+                .with_shared_storage(Arc::clone(&content_shared)),
+        ) as Box<dyn ServiceObject>
     });
     host.register("input", "android.hardware.input.IInputManager", move |_w| {
         Box::new(crate::misc::InputService::new(Arc::clone(&input))) as Box<dyn ServiceObject>
@@ -831,6 +849,7 @@ pub fn install_with_handles_and_insets(
     });
     // The runtime plays the system-UI role for toasts, so it needs the state.
     host.set_notification_state(Arc::clone(&notification));
+    host.set_statusbar_state(Arc::clone(&statusbar));
     host.register(
         "notification",
         "android.app.INotificationManager",
@@ -891,10 +910,15 @@ pub fn install_with_handles_and_insets(
     host.register("thermalservice", "android.os.IThermalService", move |_w| {
         Box::new(crate::extras::ThermalService::new()) as Box<dyn ServiceObject>
     });
+    let widget_pms = Arc::clone(&pms_shared);
     host.register(
         "appwidget",
         "com.android.internal.appwidget.IAppWidgetService",
-        move |_w| Box::new(crate::extras::AppWidgetService) as Box<dyn ServiceObject>,
+        move |_w| {
+            Box::new(crate::extras::AppWidgetService::with_pms(Arc::clone(
+                &widget_pms,
+            ))) as Box<dyn ServiceObject>
+        },
     );
     let alarm_pms = Arc::clone(&pms_shared);
     host.register("alarm", "android.app.IAlarmManager", move |w| {
@@ -955,6 +979,17 @@ pub fn install_with_handles_and_insets(
         "com.android.server.am.ContentProviderConnection",
         Box::new(crate::provider::ProviderConnectionService),
     );
+    let media_binder = host.register_dynamic(
+        crate::picker_provider::CONTENT_PROVIDER_DESCRIPTOR,
+        Box::new(crate::media_provider::MediaProviderService::new(
+            Arc::clone(&shared),
+            Arc::clone(&permissions),
+        )),
+    );
+    let media_connection = host.register_dynamic(
+        "com.android.server.am.ContentProviderConnection",
+        Box::new(crate::provider::ProviderConnectionService),
+    );
     // Serve `settings` and `com.acos.picker` from the provider registry:
     // `IActivityManager.getContentProvider` answers with these binders.
     if let Ok(mut state) = atms.lock() {
@@ -991,6 +1026,22 @@ pub fn install_with_handles_and_insets(
                 init_order: 0,
                 binder: picker_binder.0,
                 connection: picker_connection.0,
+                no_release_needed: false,
+            });
+        state
+            .provider_registry
+            .register(crate::provider::ProviderEntry {
+                authority: crate::media_provider::MEDIA_AUTHORITY.into(),
+                package: crate::media_provider::MEDIA_PACKAGE.into(),
+                class: crate::media_provider::MEDIA_CLASS.into(),
+                process_name: crate::media_provider::MEDIA_PROCESS.into(),
+                read_permission: String::new(),
+                write_permission: String::new(),
+                exported: true,
+                grant_uri_permissions: true,
+                init_order: 0,
+                binder: media_binder.0,
+                connection: media_connection.0,
                 no_release_needed: false,
             });
     }

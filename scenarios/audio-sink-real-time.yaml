@@ -1,0 +1,70 @@
+version: 1
+name: audio-sink-real-time
+description: >-
+  The null sink takes samples at the sample rate. A stream of two seconds, a
+  static buffer with a repeat, and a clip in MediaPlayer end after their length.
+  Pause, flush, double speed, the timestamp, an underrun and the session id that
+  the app asks for behave as on Android.
+app: fixtures/build/apps/audio-effect-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: media.playback
+    profile: real
+expectation: pass
+budgets:
+  memory_mib: 640
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.audioeffectprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "READY audioeffectprobe"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Stream"}}
+  - wait_for:
+      selector: {text: {contains: "STREAM "}}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "STREAM written=96000 realtime=true timestamp=true behind=true pause=true flush=true double=true underrun=true session=4321"}
+  - tap:
+      selector: {text: {exact: "Static"}}
+  - wait_for:
+      selector: {text: {contains: "STATIC "}}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "STATIC half=true end=48000 repeating=true looped=96000"}
+  - tap:
+      selector: {text: {exact: "Clip"}}
+  - wait_for:
+      selector: {text: {contains: "CLIP "}}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "CLIP duration=2000 ended=true realtime=true"}
+  - service_ctl:
+      module: media.playback
+      op: audio
+      args: {}
+      expect:
+        ok: true
+        value:
+          active_tracks: 0
+          read_errors: 0
+          has_non_silent_audio: true
+          fidelity: "real(swcodec,null-audio-sink)"

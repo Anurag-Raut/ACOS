@@ -1,0 +1,36 @@
+# task-start-intent-filter negative twin: the data URI differs, so the old
+# instance must not come back.
+version: 1
+name: task-start-intent-filter-wrong
+description: >-
+  Start the root activity with another data URI, then assert that the first
+  instance is on top.
+app: fixtures/build/apps/task-start-probe.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - lifecycle
+  - ui.text
+  - input
+expectation: fail
+budgets: {memory_mib: 512, wall_ms: 60000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.taskstart/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: second}
+      timeout_ms: 5000
+  - tap:
+      selector: {id: other}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: "OtherAffinity1 other-task"}
+  - tap:
+      selector: {id: main_data}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: "Main1 first-task"}

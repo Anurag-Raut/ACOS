@@ -29,6 +29,8 @@
 #   fixtures/build/apps/settings.apk   (LAUNCHER2: minimal Settings stub system app)
 #   fixtures/build/apps/settings-probe.apk (LAUNCHER2: Settings intent probe)
 #   fixtures/build/apps/jobs-probe.apk (JOBS: JobScheduler/AlarmManager state, framework-only)
+#   fixtures/build/apps/storage-probe.apk / storage-second.apk (W-STORAGE: MediaStore, shared storage, all-files)
+#   fixtures/build/apps/picker-probe.apk (W-STORAGE: PICK_IMAGES capture, tree picker refusal)
 #
 #
 # `tools/verify/run-matrix.sh` calls this script with ACOS_APP_ONLY for any scenario
@@ -314,12 +316,13 @@ build_apk native-hostile "$HOSTILE_JNI_WORK:lib"
 # scenario can prove the main looper is woken by the post itself.
 # sensor-probe (MODSENS), notif-perm-probe (MODNOTIF5),
 # permissioncontroller + perm-probe (SYSUI1), systemui (SYSUI2),
-# launch-extras-probe (LAUNCHEXTRAS), jobs-probe (JOBS: JobScheduler/AlarmManager).
-for app in counter tree-cap widget-gallery todo-list multi-activity two-activity finish-start form-validation settle-lab anim-hw-probe \
+# launch-extras-probe (LAUNCHEXTRAS), opaque-extras-probe (app-defined extras), jobs-probe (JOBS: JobScheduler/AlarmManager).
+for app in counter tree-cap widget-gallery todo-list multi-activity two-activity pip-probe finish-start form-validation settle-lab anim-hw-probe \
            hw-bitmap-probe thread-heavy svg-viewbox offscreen-pager looper-wake sensor-probe \
            notif-perm-probe permissioncontroller perm-probe systemui \
-           launcher settings settings-probe launch-extras-probe jobs-probe crash-button \
-           theme-probe theme-config-probe emu-config-probe prefs-seed; do
+           launcher settings settings-probe launch-extras-probe opaque-extras-probe jobs-probe crash-button \
+           theme-probe theme-config-probe emu-config-probe prefs-seed storage-probe storage-second \
+           storage-bench picker-probe; do
     build_apk "$app"
 done
 
@@ -333,6 +336,14 @@ build_apk multi-package-probe
 # app: an implicit ACTION_SEND text share (`startActivity`) and an
 # ACTION_GET_CONTENT image pick (`startActivityForResult`, requestCode 42).
 build_apk intent-probe
+
+# start-flags-probe (W-CALLS item 4) calls startActivityIfNeeded on its own
+# component and starts a second activity with the four URI grant flags.
+build_apk start-flags-probe
+
+# task-start-probe logs the lifecycle order of the starts that choose a task or
+# an instance (CLEAR_TOP, NEW_TASK, launch modes) and of PendingIntent.send.
+build_apk task-start-probe
 
 # pms-parcel is the REL3P fixture: it calls
 # getPackageInfo(own package, GET_SIGNATURES|GET_META_DATA|GET_PERMISSIONS =
@@ -375,6 +386,9 @@ build_apk media-probe
 # at build time (ffmpeg, tools/build/gen-media-fixtures.sh), never committed;
 # without ffmpeg the APK is built with no assets and its media scenarios fail.
 build_media_playback_probe
+
+# audio-effect-probe uses audio effects on the session of a playing AudioTrack.
+build_apk audio-effect-probe
 
 # location-probe is the MODLOC fixture: it shows `getLastKnownLocation`, live
 # updates from a scripted track and the geocoder state on screen, so a scenario
@@ -424,6 +438,10 @@ build_apk covered-screens
 # fixtures/apps/touch-probe/res/layout/main.xml.
 build_apk touch-probe
 
+# feedback-lab is the feedback-check fixture: stdout/stderr, a fading overlay,
+# swipe rows, a scrolling dialog, a screen change and a second Activity.
+build_apk feedback-lab
+
 # keystore-probe is the K5b AndroidKeyStore fixture: fidelity assertions plus
 # the cross-session reach probe. One launcher activity; the mode comes from
 # ACOS_ART_KEYPROBE_MODE (see results/compat/K5.md).
@@ -435,6 +453,7 @@ build_apk net-check
 build_apk net-speed-probe
 build_apk net-loopback-probe
 build_apk net-no-internet-probe
+build_apk net-echo-server
 build_apk battery-off-probe
 
 # --- keystore-probe ----------------------------------------------------------
@@ -456,6 +475,10 @@ build_apk gms-fcm-probe
 # provider discovery, load, JS) into its UI tree and logcat tag WVProbe.
 build_apk webview-probe "$APPS_DIR/webview-probe/assets:assets"
 build_apk webview-settings-probe
+
+# widget-probe is the W-WIDGET fixture: AppWidgetProvider lifecycle, configure
+# activity, RemoteViewsService collection and RemoteCollectionItems adapter.
+build_apk widget-probe
 
 # insets-probe is the W7 window-model fixture: an edge-to-edge Activity that
 # prints the frame and the reported system-bar insets. It is the only fixture

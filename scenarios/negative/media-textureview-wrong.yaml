@@ -1,8 +1,8 @@
 version: 1
 name: media-textureview-wrong
 description: >-
-  Negative control: ACOS windows are software-rendered, so a TextureView is not
-  hardware accelerated and cannot show video; wrongly asserting hw=true must fail
+  Negative control: ACOS windows are software-rendered, so a TextureView shows
+  video but is not hardware accelerated; wrongly asserting hw=true must fail
   with ASSERTION_FAILED.
 app: fixtures/build/apps/media-playback-probe.apk
 engine: art

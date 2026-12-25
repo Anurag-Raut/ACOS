@@ -1,0 +1,52 @@
+version: 1
+name: finish-affinity
+description: >-
+  AffinityChild calls finishAffinity. It finishes AffinityChild and
+  AffinityActivity, then Splash resumes. Both finished activities are gone from
+  the tree.
+app: fixtures/build/apps/finish-start.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.finishstart/.SplashActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: affinity}
+      timeout_ms: 20000
+  - tap:
+      selector: {id: affinity}
+  - wait_for:
+      selector: {id: affinity_next}
+      timeout_ms: 20000
+  - tap:
+      selector: {id: affinity_next}
+  - wait_for:
+      selector: {id: finish_affinity}
+      timeout_ms: 20000
+  - tap:
+      selector: {id: finish_affinity}
+  - assert_log:
+      tag: AcosFinishStart
+      since_previous_step: true
+      ordered: true
+      timeout_ms: 5000
+      patterns:
+        - '^AffinityChild.onPause$'
+        - '^Splash.onResume$'
+        - '^AffinityChild.onStop$'
+        - '^AffinityChild.onDestroy$'
+        - '^Affinity.onDestroy$'
+  - assert_text:
+      selector: {id: title}
+      text: {exact: Splash}
+  - assert_not_visible:
+      selector: {id: affinity_title}
+  - assert_not_visible:
+      selector: {id: affinity_child_title}
+  - assert_no_crash: {}

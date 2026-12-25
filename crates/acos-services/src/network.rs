@@ -27,7 +27,8 @@
 //! session in one process would have to move this into the host, and that is
 //! noted in `docs/handoff/NET5` rather than pretended away.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{OnceLock, RwLock};
 
 use crate::module::Profile;
 
@@ -46,6 +47,35 @@ static PROFILE: AtomicU8 = AtomicU8::new(0);
 /// `dnsproxyd` is served by this process, so the resolver proxy is the one place
 /// a *new* lookup can be told the truth without inventing a fake interface.
 static OFFLINE: AtomicBool = AtomicBool::new(false);
+
+/// Preset name expanded by the `network` config `block` list.
+pub const TELEMETRY_PRESET: &str = "telemetry";
+
+/// Hosts blocked by the `telemetry` preset: Crashlytics reports and settings,
+/// Firebase logging, Google Analytics (app-measurement) and Mixpanel.
+pub const TELEMETRY_HOSTS: &[&str] = &[
+    "*.crashlytics.com",
+    "crashlyticsreports-pa.googleapis.com",
+    "firebasecrashlyticssymbols.googleapis.com",
+    "firebaselogging.googleapis.com",
+    "firebaselogging-pa.googleapis.com",
+    "app-measurement.com",
+    "*.app-measurement.com",
+    "app-analytics-services.com",
+    "*.app-analytics-services.com",
+    "google-analytics.com",
+    "*.google-analytics.com",
+    "mixpanel.com",
+    "*.mixpanel.com",
+];
+
+static BLOCKED_LOOKUPS: AtomicU64 = AtomicU64::new(0);
+
+static BLOCKED: OnceLock<RwLock<Vec<String>>> = OnceLock::new();
+
+fn blocked_slot() -> &'static RwLock<Vec<String>> {
+    BLOCKED.get_or_init(|| RwLock::new(Vec::new()))
+}
 
 fn encode(profile: Profile) -> u8 {
     match profile {
@@ -75,6 +105,10 @@ pub fn set_profile(profile: Profile) {
 pub fn clear() {
     PROFILE.store(0, Ordering::SeqCst);
     OFFLINE.store(false, Ordering::SeqCst);
+    BLOCKED_LOOKUPS.store(0, Ordering::Relaxed);
+    if let Ok(mut rules) = blocked_slot().write() {
+        rules.clear();
+    }
 }
 
 /// The profile the module attached, `Off` when it is not attached.
@@ -141,6 +175,54 @@ pub fn offline() -> bool {
     OFFLINE.load(Ordering::SeqCst)
 }
 
+/// Publish the normalized host names blocked by this session's resolver proxy.
+pub fn set_blocked(rules: &[String]) {
+    if let Ok(mut slot) = blocked_slot().write() {
+        *slot = rules.to_vec();
+    }
+}
+
+/// The blocked host names in rule order.
+#[must_use]
+pub fn blocked_names() -> Vec<String> {
+    blocked_slot()
+        .read()
+        .map(|rules| rules.clone())
+        .unwrap_or_default()
+}
+
+/// Count one lookup that the block list refused.
+pub fn note_blocked_lookup() {
+    BLOCKED_LOOKUPS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The lookups refused by the block list since the module was attached.
+#[must_use]
+pub fn blocked_lookups() -> u64 {
+    BLOCKED_LOOKUPS.load(Ordering::Relaxed)
+}
+
+/// True when `host` matches a blocked name or `*.suffix` wildcard.
+#[must_use]
+pub fn host_blocked(host: &str) -> bool {
+    let name = host.trim_end_matches('.').to_ascii_lowercase();
+    if name.is_empty() {
+        return false;
+    }
+    let Ok(rules) = blocked_slot().read() else {
+        return false;
+    };
+    rules.iter().any(|rule| {
+        if let Some(suffix) = rule.strip_prefix("*.") {
+            name.len() > suffix.len() + 1
+                && name.ends_with(suffix)
+                && name.as_bytes()[name.len() - suffix.len() - 1] == b'.'
+        } else {
+            name == *rule
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,6 +260,23 @@ mod tests {
         assert!(offline());
         clear();
         assert!(!offline());
+
+        // The opt-in name blocklist is process-wide and detach clears it.
+        assert!(blocked_names().is_empty());
+        set_blocked(&["blocked.test".to_string(), "*.wild.test".to_string()]);
+        assert_eq!(
+            blocked_names(),
+            vec!["blocked.test".to_string(), "*.wild.test".to_string()]
+        );
+        assert!(host_blocked("blocked.test"));
+        assert!(host_blocked("BLOCKED.TEST."));
+        assert!(host_blocked("a.wild.test"));
+        assert!(!host_blocked("wild.test"));
+        assert!(!host_blocked("blocked.test.evil"));
+        assert!(!host_blocked("other.test"));
+        clear();
+        assert!(blocked_names().is_empty());
+        assert!(!host_blocked("blocked.test"));
 
         clear();
         assert_eq!(profile(), Profile::Off);

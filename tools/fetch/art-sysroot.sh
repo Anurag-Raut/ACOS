@@ -199,7 +199,7 @@ if [ ! -d "$OUT/system/framework" ] || [ -z "$(ls -A "$OUT/system/framework" 2>/
 fi
 [ -d "$OUT/system/usr/keychars" ] || log "warning: the image has no /system/usr/keychars (guest text input will stay unavailable)"
 [ -f "$OUT/system/framework/framework.jar" ] || die "no framework.jar: /system extraction failed"
-log "applying HARDWARE bitmap software-draw framework overlay"
+log "applying the software-window framework overlay (HARDWARE bitmaps, TextureView)"
 overlay_rc=0
 "$ROOT/tools/build/build-framework-overlay.sh" --sysroot "$OUT" --work "$WORK/framework-overlay" \
     || overlay_rc=$?
@@ -435,7 +435,7 @@ log "BOOTCLASSPATH: $(wc -l <"$OUT/BOOTCLASSPATH") jars (missing: $(grep -c . "$
 # 5. AOT boot image, built by the image's own dex2oat64 inside the sandbox
 # ---------------------------------------------------------------------------
 build_boot_image() {
-    local bin="$ROOT/target/debug/acos-art"
+    local bin="${CARGO_TARGET_DIR:-$ROOT/target}/debug/acos-art"
     if [ ! -x "$bin" ]; then
         log "building the acos-art launcher"
         ( cd "$ROOT" && cargo build -q -p acos-art ) || die "cargo build -p acos-art failed"
@@ -448,6 +448,7 @@ build_boot_image() {
 
 if [ "$BOOT_IMAGE" -eq 1 ]; then
     if [ -f "$OUT/bootimg/x86_64/boot.art" ] \
+        && grep -qs ', format 2$' "$OUT/bootimg/MANIFEST.txt" \
         && [ ! "$OUT/system/framework/framework.jar" -nt "$OUT/bootimg/x86_64/boot.art" ]; then
         log "boot image present: $OUT/bootimg/x86_64/boot.art"
     else

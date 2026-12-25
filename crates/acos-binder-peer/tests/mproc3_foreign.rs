@@ -305,3 +305,32 @@ fn a_local_binder_stays_a_wire_handle() {
     assert_eq!(owner_process(id), Some(1));
     assert_eq!(peer.foreign_node_count(), 0);
 }
+
+#[test]
+fn a_bundle_with_a_binder_has_its_exact_wire_length_and_a_foreign_node() {
+    let mut peer = Peer::new();
+    peer.register_process(1, "dev.acos.fixtures.proc-b")
+        .unwrap();
+    peer.host_mut().set_binder_owner(java_binder_id(1, 7), 1);
+    let mut bundle = acos_services::Bundle::new();
+    bundle.put(
+        "remote",
+        acos_services::value::Value::Binder(Some(java_binder_id(1, 7))),
+    );
+    let mut parcel = Parcel::new();
+    acos_services::parcelable::write_bundle(&mut parcel, Some(&bundle)).unwrap();
+    let exported = peer.export_for_process(TAG_PRIMARY, &parcel);
+    let frame = acos_binder_peer::frame_from_parcel(
+        F_TXN,
+        &Frame::plain(F_TXN, 7, 0, 0, 0, Vec::new()),
+        &exported,
+    );
+    let declared = i32::from_le_bytes(frame.data[..4].try_into().unwrap());
+    assert_eq!(
+        declared as usize,
+        frame.data.len() - 8,
+        "AOSP skips the bundle by this length, stability record included"
+    );
+    let id = reply_binder(TAG_PRIMARY, &frame);
+    assert_eq!(peer.foreign_owner(id.0), Some((1, 7)));
+}

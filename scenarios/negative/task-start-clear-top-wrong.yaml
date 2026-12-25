@@ -1,0 +1,35 @@
+# task-start-clear-top negative twin: without SINGLE_TOP a standard activity is
+# made again, so the first instance must not come back.
+version: 1
+name: task-start-clear-top-wrong
+description: >-
+  Clear the task with CLEAR_TOP alone, then assert that the old instance stayed.
+app: fixtures/build/apps/task-start-probe.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - lifecycle
+  - ui.text
+  - input
+expectation: fail
+budgets: {memory_mib: 512, wall_ms: 60000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.taskstart/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: second}
+      timeout_ms: 5000
+  - tap:
+      selector: {id: second}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: "Second1 first-task"}
+  - tap:
+      selector: {id: main_clear_top}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: "Main1 first-task"}

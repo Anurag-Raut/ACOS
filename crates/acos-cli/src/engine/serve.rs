@@ -52,6 +52,9 @@ use super::art::{m5_now_us, m5_trace, p3_enabled, p3_trace, ArtSession, GuestExi
 use super::zygote_host::ZygoteHost;
 use super::{Engine, SessionBackend};
 
+mod adb_ops;
+pub(crate) use adb_ops::{GuestView, LogBatch, NO_APP};
+
 /// The engine label every ART reply carries.
 pub const ENGINE_ART: &str = "art";
 /// The engine label every Rust VM reply carries. It is frozen by policy.
@@ -278,6 +281,10 @@ pub struct ServeEngine {
     /// Daemon Unix socket path published in `LiveEntry` so `acos view` can route
     /// interactive panel input back through this daemon's existing input path.
     serve_socket: Option<PathBuf>,
+    /// The adb endpoints of this daemon (`acos serve --adb`); empty without it.
+    adb: std::sync::OnceLock<Arc<crate::adb::AdbManager>>,
+    /// Stopped adb sessions, by session id: what the next launch starts on.
+    parked: Mutex<HashMap<String, adb_ops::ParkedGuest>>,
 }
 
 impl ServeEngine {
@@ -320,6 +327,8 @@ impl ServeEngine {
             routes: Mutex::new(HashMap::new()),
             zygote,
             serve_socket: None,
+            adb: std::sync::OnceLock::new(),
+            parked: Mutex::new(HashMap::new()),
         }
     }
 
@@ -342,9 +351,24 @@ impl ServeEngine {
         art + self.legacy.session_count()
     }
 
+    /// Reap the Session Controllers that ended on their own, so none stays a
+    /// zombie until the next request. The session keeps the exit status and
+    /// still reports the loss. A session that answers a request is skipped.
+    pub fn reap_ended(&self) {
+        let map = self.art.lock().unwrap_or_else(|e| e.into_inner());
+        for held in map.values() {
+            if let Ok(mut session) = held.session.try_lock() {
+                session.child_exit_status();
+            }
+        }
+    }
+
     /// Close every held ART guest (daemon shutdown). Returns how many were
     /// closed. The legacy backend's sessions die with the process as before.
     pub fn shutdown(&self) -> usize {
+        if let Some(adb) = self.adb.get() {
+            adb.shutdown();
+        }
         let held: Vec<(String, Arc<HeldArtSession>)> = {
             let mut map = self.art.lock().unwrap_or_else(|e| e.into_inner());
             map.drain().collect()
@@ -359,6 +383,7 @@ impl ServeEngine {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.parked_guests().clear();
         // ZPROD3 (design §3/§6): the keeper outlives sessions, never a serve.
         // Closing every keeper ends the zygote and every child it forked, so no
         // keeper or app child pid survives serve exit.
@@ -562,6 +587,9 @@ impl ServeEngine {
                 // guest *it* launched.
                 "session_token": held.launch_token(),
             }));
+            if let (Some(adb), Some(row)) = (self.adb.get(), sessions.last_mut()) {
+                row["adb"] = adb.info(id);
+            }
         }
         let count = sessions.len();
         merged["sessions"] = Value::Array(sessions);
@@ -681,11 +709,15 @@ impl ServeEngine {
         }
 
         match tool {
-            "acos_launch" => self.call_launch(&request_id, &id, args, ctx, explicit),
+            "acos_launch" => {
+                let envelope = self.call_launch(&request_id, &id, args, ctx, explicit);
+                self.classify_debugger_stop(&id, envelope)
+            }
             "acos_destroy" => self.call_destroy(&request_id, &id, args, ctx),
             "panel_touch" | "panel_key" | "panel_text" | "panel_rotate" | "panel_capability" => {
                 if let Some(held) = held {
-                    return self.call_panel(&request_id, &id, &held, tool, args);
+                    let envelope = self.call_panel(&request_id, &id, &held, tool, args);
+                    return self.classify_debugger_stop(&id, envelope);
                 }
                 art_failure(
                     &request_id,
@@ -698,7 +730,9 @@ impl ServeEngine {
             }
             _ => {
                 if let Some(held) = art_target {
-                    return self.call_art(&request_id, &id, &held, tool, args, &ctx.allowed_roots);
+                    let envelope =
+                        self.call_art(&request_id, &id, &held, tool, args, &ctx.allowed_roots);
+                    return self.classify_debugger_stop(&id, envelope);
                 }
                 // Decide which engine owns this id without guessing: an
                 // explicit engine wins, otherwise only a session this daemon
@@ -727,9 +761,85 @@ impl ServeEngine {
                          frozen Rust VM.",
                     );
                 }
-                self.call_legacy(&request_id, &id, tool, args, ctx)
+                let envelope = self.call_legacy(&request_id, &id, tool, args, ctx);
+                self.classify_debugger_stop(&id, envelope)
             }
         }
+    }
+
+    /// While a JDWP debugger is attached, a request that times out is reported
+    /// as `STOPPED_BY_DEBUGGER` instead of a false app timeout/ANR. A settled
+    /// observation that timed out also carries the marker so callers know why.
+    fn classify_debugger_stop(&self, id: &str, mut envelope: Envelope) -> Envelope {
+        let attached = self.adb.get().is_some_and(|adb| adb.jdwp_attached(id));
+        if !attached {
+            return envelope;
+        }
+        if let Some(error) = envelope.error() {
+            if !matches!(error.code, ErrorCode::Timeout | ErrorCode::AppNotResponding) {
+                return envelope;
+            }
+            let mut details = error.details.clone().unwrap_or_else(|| json!({}));
+            if !details.is_object() {
+                details = json!({"detail": details});
+            }
+            if let Some(object) = details.as_object_mut() {
+                object.insert("reason".into(), json!("stopped_by_debugger"));
+                object.insert("stopped_by_debugger".into(), json!(true));
+                object.insert("original_code".into(), json!(error.code.as_str()));
+                object.insert("original_message".into(), json!(error.message));
+            }
+            let new_error = ProtocolError::new(
+                ErrorCode::StoppedByDebugger,
+                "a debugger is attached; the app did not answer; it may be stopped at a breakpoint",
+            )
+            .with_details(details);
+            let mut rebuilt = Envelope::failure(
+                envelope.request_id().to_string(),
+                envelope.backend(),
+                envelope.fidelity(),
+                new_error,
+                envelope.metrics(),
+            );
+            if let Some(session_id) = envelope.session_id() {
+                rebuilt = rebuilt.with_session_id(session_id.to_string());
+            }
+            if let Some(isolation) = envelope.isolation() {
+                rebuilt = rebuilt.with_isolation(isolation);
+            }
+            if let Some(frame) = envelope.frame() {
+                rebuilt = rebuilt.with_frame(frame.clone());
+            }
+            if let Some(evidence) = envelope.evidence() {
+                rebuilt = rebuilt.with_evidence(evidence.clone());
+            }
+            if !envelope.capabilities_used().is_empty() {
+                rebuilt =
+                    rebuilt.with_capabilities(envelope.capabilities_used().iter().cloned());
+            }
+            if let Some(result) = envelope.result() {
+                rebuilt = rebuilt.with_value_result(result.clone());
+            }
+            envelope = rebuilt;
+        } else if let Some(result) = envelope.result_mut() {
+            let unsettled = result.pointer("/settle/settled").and_then(Value::as_bool)
+                == Some(false);
+            if unsettled {
+                if let Some(object) = result.as_object_mut() {
+                    object.insert("stopped_by_debugger".into(), json!(true));
+                }
+                if let Some(settle) = result.get_mut("settle").and_then(Value::as_object_mut) {
+                    settle.insert(
+                        "warning".into(),
+                        json!(
+                            "a debugger is attached; the app did not answer; it may be stopped at \
+                             a breakpoint"
+                        ),
+                    );
+                }
+            }
+        }
+        envelope
     }
 
     // -- launch ------------------------------------------------------------ //
@@ -1087,6 +1197,20 @@ impl ServeEngine {
             }
         };
         let idle_kill_requested = idle_kill_seconds.is_some();
+        let stable_for_ms = match stable_for_arg(args) {
+            Ok(ms) => ms,
+            Err(value) => {
+                return art_failure(
+                    request_id,
+                    Some(id),
+                    trust,
+                    ErrorCode::InvalidArgument,
+                    "stable_for_ms must be an integer in 0..=600000 (0 or absent adds no                          wait)"
+                        .to_string(),
+                    json!({"field": "stable_for_ms", "value": value}),
+                )
+            }
+        };
         // LAUNCHEXTRAS: `intent_action`, `data` and typed `extras` are
         // launch-time like `animations`/`extra_apks`. A `parcelable` extra is
         // refused by name here, before a guest exists (the encoder cannot send
@@ -1122,29 +1246,60 @@ impl ServeEngine {
         // is discarded and a fresh guest replaces it below; the reply says so.
         let mut replaced_guest: Option<Value> = None;
         if let Some(held) = self.held(id) {
-            if held.apk != apk {
-                return with_hint(
-                    art_failure(
-                        request_id,
-                        Some(id),
-                        held.trust,
-                        ErrorCode::InvalidArgument,
-                        format!(
-                            "session `{id}` already runs {}; it cannot switch to {}",
-                            held.apk.display(),
-                            apk.display()
-                        ),
-                        json!({
-                            "held_apk": held.apk.display().to_string(),
-                            "requested_apk": apk.display().to_string(),
-                        }),
-                    ),
-                    "One serve session is one ART guest. Call acos_destroy for this session id, \
-                     then acos_launch the other APK.",
-                );
-            }
             let dead = {
                 let mut session = held.session.lock().unwrap_or_else(|e| e.into_inner());
+                let exit = session.liveness();
+                if let Some(exit) = exit {
+                    let discarded = session.invalidate_frame();
+                    let classified = crate::failure::classify_session_exit(&held.artifacts)
+                        .or_else(|| {
+                            exit.exit_code.or(exit.signal).and_then(|_| {
+                                crate::failure::classify_child_exit(exit_status(&exit))
+                            })
+                        });
+                    let mut details = json!({
+                        "guest_exit": exit.to_json(),
+                        "session_exit": classified.map(|(code, facts)| json!({
+                            "code": code.as_str(),
+                            "facts": facts,
+                        })),
+                        "discarded_frame": discarded.map(|(seq, md5, at)| json!({
+                            "frame_seq": seq,
+                            "md5": md5,
+                            "captured_at": at,
+                            "served": false,
+                        })),
+                    });
+                    if held.apk != apk {
+                        details["previous_apk"] = json!(held.apk.display().to_string());
+                        details["replaced_by_apk"] = json!(apk.display().to_string());
+                    }
+                    Some(details)
+                } else {
+                if held.apk != apk {
+                    return with_hint(
+                        art_failure(
+                            request_id,
+                            Some(id),
+                            held.trust,
+                            ErrorCode::InvalidArgument,
+                            format!(
+                                "session `{id}` already runs {} and a live guest cannot switch to {}; \
+                                 run `acos session destroy {id}` before launching another APK",
+                                held.apk.display(),
+                                apk.display()
+                            ),
+                            json!({
+                                "held_apk": held.apk.display().to_string(),
+                                "requested_apk": apk.display().to_string(),
+                            }),
+                        ),
+                        &format!(
+                            "One live serve session is one ART guest. Run `acos session destroy {id}` \
+                             (MCP `acos_destroy`), then launch the other APK."
+                        ),
+                    );
+                }
                 // P12: animations are launch-time. A relaunch of a live session
                 // cannot silently change them.
                 if args.get("animations").is_some() && session.animations() != animations {
@@ -1294,28 +1449,8 @@ impl ServeEngine {
                     );
                 }
                 session.set_settle_timeout(settle_timeout_ms);
-                session.liveness().map(|exit| {
-                    let discarded = session.invalidate_frame();
-                    let classified = crate::failure::classify_session_exit(&held.artifacts)
-                        .or_else(|| {
-                            exit.exit_code.or(exit.signal).and_then(|_| {
-                                crate::failure::classify_child_exit(exit_status(&exit))
-                            })
-                        });
-                    json!({
-                        "guest_exit": exit.to_json(),
-                        "session_exit": classified.map(|(code, facts)| json!({
-                            "code": code.as_str(),
-                            "facts": facts,
-                        })),
-                        "discarded_frame": discarded.map(|(seq, md5, at)| json!({
-                            "frame_seq": seq,
-                            "md5": md5,
-                            "captured_at": at,
-                            "served": false,
-                        })),
-                    })
-                })
+                None
+                }
             };
             match dead {
                 None => {
@@ -1353,20 +1488,44 @@ impl ServeEngine {
                             return art_error(request_id, Some(id), held.trust, &error);
                         }
                         return match session.ensure_bound_tree() {
-                            Ok(tree) => launch_reply(
-                                request_id,
-                                id,
-                                &held,
-                                &mut session,
-                                &tree,
-                                true,
-                                false,
-                                true,
-                                task_finished,
-                                None,
-                                verb_started,
-                                args,
-                            ),
+                            Ok(tree) => {
+                                let tree = match stable_tree(
+                                    &mut session,
+                                    tree,
+                                    stable_for_ms,
+                                    settle,
+                                    pixels,
+                                ) {
+                                    Ok(tree) => tree,
+                                    Err(StableError::Exited(exit)) => {
+                                        return guest_exit_envelope(
+                                            request_id,
+                                            id,
+                                            &held,
+                                            &mut session,
+                                            "acos_launch",
+                                            &exit,
+                                        );
+                                    }
+                                    Err(StableError::Read(error)) => {
+                                        return art_error(request_id, Some(id), held.trust, &error);
+                                    }
+                                };
+                                launch_reply(
+                                    request_id,
+                                    id,
+                                    &held,
+                                    &mut session,
+                                    &tree,
+                                    true,
+                                    false,
+                                    true,
+                                    task_finished,
+                                    None,
+                                    verb_started,
+                                    args,
+                                )
+                            }
                             Err(error) => art_error(request_id, Some(id), held.trust, &error),
                         };
                     }
@@ -1387,32 +1546,60 @@ impl ServeEngine {
                     }
                     self.publish_live(id, &held, &session);
                     return match session.ensure_launch_tree(settle, pixels) {
-                        Ok(tree) => launch_reply(
-                            request_id,
-                            id,
-                            &held,
-                            &mut session,
-                            &tree,
-                            false,
-                            true,
-                            false,
-                            false,
-                            None,
-                            verb_started,
-                            args,
-                        ),
+                        Ok(tree) => {
+                            let tree = match stable_tree(
+                                &mut session,
+                                tree,
+                                stable_for_ms,
+                                settle,
+                                pixels,
+                            ) {
+                                Ok(tree) => tree,
+                                Err(StableError::Exited(exit)) => {
+                                    return guest_exit_envelope(
+                                        request_id,
+                                        id,
+                                        &held,
+                                        &mut session,
+                                        "acos_launch",
+                                        &exit,
+                                    );
+                                }
+                                Err(StableError::Read(error)) => {
+                                    return art_error(request_id, Some(id), held.trust, &error);
+                                }
+                            };
+                            launch_reply(
+                                request_id,
+                                id,
+                                &held,
+                                &mut session,
+                                &tree,
+                                false,
+                                true,
+                                false,
+                                false,
+                                None,
+                                verb_started,
+                                args,
+                            )
+                        }
                         Err(error) => art_error(request_id, Some(id), held.trust, &error),
                     };
                 }
                 Some(details) => {
                     // Dead: drop the held session (dropping closes and reaps the
-                    // process group) and start a fresh guest for the same APK.
+                    // process group) and start a fresh guest for the APK.
+                    let different_apk = held.apk != apk;
                     self.art
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(id);
                     let mut session = held.session.lock().unwrap_or_else(|e| e.into_inner());
                     let _ = session.teardown();
+                    if different_apk {
+                        self.parked_guests().remove(id);
+                    }
                     replaced_guest = Some(details);
                 }
             }
@@ -1457,7 +1644,22 @@ impl ServeEngine {
                 }
             },
         };
-        match ArtSession::start_with_apks_and_session(
+        let parked = self.parked_guests().remove(id);
+        let wait_for_debugger = args
+            .get("wait_for_debugger")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let (jdwp_control, jdwp_prepared) = match self.adb.get() {
+            Some(adb) => match adb.jdwp_control_for(id) {
+                Ok((path, fresh)) => (Some(path), Some(fresh)),
+                Err(error) => {
+                    eprintln!("acos serve: adb: jdwp control socket for {id}: {error}");
+                    (None, None)
+                }
+            },
+            None => (None, None),
+        };
+        match ArtSession::start_with_apks_session_and_rn(
             &apk,
             &extra_apks,
             &artifacts,
@@ -1472,9 +1674,17 @@ impl ServeEngine {
             Some(id),
             &services,
             &launch_intent,
+            None,
+            parked.as_ref().map(|parked| parked.data.path()),
             &app_files,
+            jdwp_control.as_deref(),
+            wait_for_debugger,
         ) {
             Ok(mut session) => {
+                let parked_args = parked.map(|parked| {
+                    session.set_app_data(parked.data);
+                    parked.args
+                });
                 let default_settle = if settle == "content" {
                     "content"
                 } else {
@@ -1491,7 +1701,22 @@ impl ServeEngine {
                         // native-crash record) as it tears down, i.e. after the
                         // reply the engine already classified; closing first and
                         // re-reading is what makes the record complete.
+                        let data = session.take_app_data();
                         let evidence = session.keep_launch_failure_evidence(&error);
+                        if let Some(data) = data {
+                            let failed_log = session.log_batch(0).ok();
+                            self.parked_guests().insert(
+                                id.to_string(),
+                                adb_ops::ParkedGuest {
+                                    data,
+                                    args: parked_args.unwrap_or_else(|| json!({})),
+                                    failed_log,
+                                },
+                            );
+                        }
+                        if let (Some(adb), Some(fresh)) = (self.adb.get(), jdwp_prepared) {
+                            adb.abort_prepared(id, fresh);
+                        }
                         return art_error_with_launch_evidence(
                             request_id,
                             Some(id),
@@ -1499,6 +1724,29 @@ impl ServeEngine {
                             &error,
                             evidence,
                         );
+                    }
+                };
+                let started = match stable_tree(
+                    &mut session,
+                    started,
+                    stable_for_ms,
+                    settle,
+                    pixels,
+                ) {
+                    Ok(tree) => tree,
+                    Err(StableError::Exited(exit)) => {
+                        return guest_exit_envelope_at(
+                            request_id,
+                            id,
+                            trust,
+                            &artifacts,
+                            &mut session,
+                            "acos_launch",
+                            &exit,
+                        );
+                    }
+                    Err(StableError::Read(error)) => {
+                        return art_error(request_id, Some(id), trust, &error);
                     }
                 };
                 let held = Arc::new(HeldArtSession {
@@ -1529,8 +1777,9 @@ impl ServeEngine {
                     let session = held.session.lock().unwrap_or_else(|e| e.into_inner());
                     self.publish_live(id, &held, &session);
                 }
+                let adb = self.adb.get().map(|adb| adb.attach(id, &apk, &extra_apks));
                 let mut guard = held.session.lock().unwrap_or_else(|e| e.into_inner());
-                launch_reply(
+                let mut reply = launch_reply(
                     request_id,
                     id,
                     &held,
@@ -1543,9 +1792,20 @@ impl ServeEngine {
                     replaced_guest,
                     verb_started,
                     args,
-                )
+                );
+                if let (Some(adb), Some(Value::Object(result))) = (adb, reply.result_mut()) {
+                    result.insert("adb".into(), adb);
+                }
+                reply
             }
             Err(error) => {
+                if let Some(mut parked) = parked {
+                    parked.failed_log = Some(super::art::read_log_dump(&artifacts, 0));
+                    self.parked_guests().insert(id.to_string(), parked);
+                }
+                if let (Some(adb), Some(fresh)) = (self.adb.get(), jdwp_prepared) {
+                    adb.abort_prepared(id, fresh);
+                }
                 // Structured, and never a silent fallback to the Rust VM.
                 art_error(request_id, Some(id), trust, &error)
             }
@@ -1561,6 +1821,10 @@ impl ServeEngine {
         args: &Value,
         ctx: &CallContext,
     ) -> Envelope {
+        if let Some(adb) = self.adb.get() {
+            adb.detach(id);
+            self.parked_guests().remove(id);
+        }
         let held = self
             .art
             .lock()
@@ -2346,6 +2610,21 @@ impl ServeEngine {
         args: &Value,
         ctx: &CallContext,
     ) -> Envelope {
+        if tool == "acos_launch"
+            && args
+                .get("stable_for_ms")
+                .and_then(Value::as_u64)
+                .is_some_and(|ms| ms > 0)
+        {
+            return art_failure(
+                request_id,
+                Some(id),
+                trust_arg(args),
+                ErrorCode::InvalidArgument,
+                "stable_for_ms requires the ART engine",
+                json!({"field": "stable_for_ms", "value": args.get("stable_for_ms")}),
+            );
+        }
         let native_requested = ["native", "flutter", "rn"]
             .iter()
             .any(|key| args.get(*key).and_then(Value::as_bool).unwrap_or(false));
@@ -2556,17 +2835,37 @@ fn guest_exit_envelope(
     verb: &str,
     exit: &GuestExit,
 ) -> Envelope {
+    guest_exit_envelope_at(
+        request_id,
+        id,
+        held.trust,
+        &held.artifacts,
+        session,
+        verb,
+        exit,
+    )
+}
+
+fn guest_exit_envelope_at(
+    request_id: &str,
+    id: &str,
+    trust: Trust,
+    artifacts: &Path,
+    session: &mut ArtSession,
+    verb: &str,
+    exit: &GuestExit,
+) -> Envelope {
     let discarded = session.invalidate_frame();
-    if held.trust == Trust::Trusted {
-        if let Err(error) = flush_logcat_from_final(&held.artifacts) {
+    if trust == Trust::Trusted {
+        if let Err(error) = flush_logcat_from_final(artifacts) {
             eprintln!(
                 "acos serve: persisted log merge failed ({}): {}",
                 error.reason, error.detail
             );
         }
     }
-    let exit_doc = crate::failure::read_session_exit(&held.artifacts);
-    let classified = crate::failure::classify_session_exit(&held.artifacts).or_else(|| {
+    let exit_doc = crate::failure::read_session_exit(artifacts);
+    let classified = crate::failure::classify_session_exit(artifacts).or_else(|| {
         exit.exit_code
             .or(exit.signal)
             .and_then(|_| crate::failure::classify_child_exit(exit_status(exit)))
@@ -2576,7 +2875,7 @@ fn guest_exit_envelope(
         None => (ErrorCode::GuestExited, Value::Null),
     };
     let crash_summary = (code == ErrorCode::AppCrashed)
-        .then(|| crate::failure::crash_summary(&facts))
+        .then(|| crate::failure::crash_headline(&facts))
         .flatten();
     let detail = match crash_summary {
         Some(summary) => format!(
@@ -2593,11 +2892,14 @@ fn guest_exit_envelope(
             describe_exit(exit)
         ),
     };
+    let crash = crate::failure::crash_record_for_details(&facts);
+    let mut facts = facts;
+    crate::failure::strip_duplicate_crash_stacks(&mut facts);
     let mut details = json!({
         "verb": verb,
         "guest_exit": exit.to_json(),
         "session_exit": facts,
-        "session_exit_path": crate::failure::session_exit_path(&held.artifacts)
+        "session_exit_path": crate::failure::session_exit_path(artifacts)
             .display()
             .to_string(),
         "discarded_frame": discarded.map(|(seq, md5, at)| json!({
@@ -2608,8 +2910,26 @@ fn guest_exit_envelope(
         })),
         "launch_hint": "call acos_launch with this session id to start a fresh guest",
     });
-    if let Some(crash) = crate::failure::crash_record(&details["session_exit"]) {
+    if let Some(crash) = crash {
         details["crash"] = crash;
+    }
+    let unsupported_calls = session.unsupported_calls();
+    if !unsupported_calls.is_empty() {
+        let unsupported = Value::Array(unsupported_calls);
+        let existing = details
+            .get("session_exit")
+            .and_then(|facts| facts.get("unsupported_apis"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if existing.is_empty() {
+            if details["session_exit"].is_null() {
+                details["session_exit"] = json!({"unsupported_apis": unsupported.clone()});
+            } else if let Some(object) = details["session_exit"].as_object_mut() {
+                object.insert("unsupported_apis".to_string(), unsupported.clone());
+            }
+            details["unsupported_apis"] = unsupported;
+        }
     }
     if let Some(doc) = exit_doc.as_ref() {
         if let Some(error_logs) = doc
@@ -2637,7 +2957,16 @@ fn guest_exit_envelope(
             .and_then(Value::as_array)
             .filter(|a| !a.is_empty())
         {
-            details["stderr_tail"] = Value::Array(stderr_tail.clone());
+            let sanitized: Vec<Value> = stderr_tail
+                .iter()
+                .map(|line| match line.as_str() {
+                    Some(text) => {
+                        json!(crate::failure::redact_crash_stack_text(text))
+                    }
+                    None => line.clone(),
+                })
+                .collect();
+            details["stderr_tail"] = Value::Array(sanitized);
         }
     }
     let hint = if code == ErrorCode::AppCrashed {
@@ -2652,7 +2981,7 @@ fn guest_exit_envelope(
          logcat before retrying the same app."
     };
     with_hint(
-        art_failure(request_id, Some(id), held.trust, code, detail, details),
+        art_failure(request_id, Some(id), trust, code, detail, details),
         hint,
     )
 }
@@ -3043,10 +3372,52 @@ fn launch_reply(
             }
         }
     }
+    let requested_display = display_override_arg(args).ok().flatten();
+    let effective_display = json!({
+        "width": session.width(),
+        "height": session.height(),
+        "density": session.density(),
+    });
+    result["display"] = json!({
+        "requested": requested_display.map(|display| json!({
+            "width": display.width,
+            "height": display.height,
+            "density": display.density_dpi,
+            "status_bar_top": display.status_bar_top,
+            "nav_bar_bottom": display.nav_bar_bottom,
+        })),
+        "effective": effective_display.clone(),
+    });
+    if let Some(requested) = requested_display {
+        if requested.width != session.width() as i32
+            || requested.height != session.height() as i32
+            || requested.density_dpi != session.density() as i32
+        {
+            let warning = json!({
+                "code": "DISPLAY_MISMATCH",
+                "message": format!(
+                    "requested display {}x{}@{} but the guest reports effective {}x{}@{}",
+                    requested.width,
+                    requested.height,
+                    requested.density_dpi,
+                    session.width(),
+                    session.height(),
+                    session.density()
+                ),
+                "requested": result["display"]["requested"].clone(),
+                "effective": effective_display,
+            });
+            match result.get_mut("warnings").and_then(Value::as_array_mut) {
+                Some(warnings) => warnings.push(warning),
+                None => result["warnings"] = json!([warning]),
+            }
+        }
+    }
     label_timing(&mut result, session, "acos_launch", started);
     if args.get("full").and_then(Value::as_bool).unwrap_or(false) {
         result["full_tree"] = json!(true);
     }
+    lean_launch_result(&mut result, verbose_requested(args).unwrap_or(false));
     // FB2: a window whose content never mounted is **not** a launch pass. The
     // placeholder label above was the evidence `acos_launch` used to publish as
     // `pass` / `first_frame` (feedback: launch `pass`, `first_frame`, 9 nodes,
@@ -3118,7 +3489,6 @@ fn launch_reply(
         .with_value_result(result)
         .with_capabilities(["apk.inspect", "lifecycle", "ui.frame", "ui.tree"]);
     }
-    lean_launch_result(&mut result, verbose_requested(args).unwrap_or(false));
     Envelope::pass(
         request_id,
         ProtocolBackend::AcosNative,
@@ -3376,6 +3746,29 @@ fn png_header_size(header: &[u8; 24]) -> Option<(u32, u32)> {
     let width = u32::from_be_bytes([header[16], header[17], header[18], header[19]]);
     let height = u32::from_be_bytes([header[20], header[21], header[22], header[23]]);
     Some((width, height))
+}
+
+fn note_same_as_previous(session: &mut ArtSession, result: &mut Value) {
+    let Some(md5) = result
+        .get("screenshot")
+        .and_then(|screenshot| screenshot.get("md5"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
+        return;
+    };
+    let same = session.last_screenshot_md5() == Some(md5.as_str());
+    let same_value = json!(same);
+    if let Some(screenshot) = result
+        .get_mut("screenshot")
+        .and_then(Value::as_object_mut)
+    {
+        screenshot.insert("same_as_previous".into(), same_value.clone());
+    }
+    if let Some(object) = result.as_object_mut() {
+        object.insert("same_as_previous".into(), same_value);
+    }
+    session.set_last_screenshot_md5(md5);
 }
 
 /// FB2: write the session's current frame as a PNG and describe it.
@@ -3764,6 +4157,16 @@ fn write_screenshot_with_temp_root(
     Ok(())
 }
 
+/// Add the cached pinned PiP snapshot to an observation reply. The key is
+/// present only while a task is pinned, so other replies keep their shape.
+fn attach_pip(session: &ArtSession, result: &mut Value) {
+    if let Some(pip) = session.last_pip() {
+        if let Some(object) = result.as_object_mut() {
+            object.insert("pip".into(), pip.clone());
+        }
+    }
+}
+
 fn observe_tree(
     session: &mut ArtSession,
     artifacts: &Path,
@@ -3843,11 +4246,13 @@ fn observe_tree(
         "acos_observe_tree",
         &mut result,
     )?;
+    note_same_as_previous(session, &mut result);
     // LAYER1: the screenshot names the same window stack as the tree it is
     // bound to, so a frame and a tree from one reply cannot disagree.
     if let (Some(shot), false) = (result.get_mut("screenshot"), tree.windows.is_empty()) {
         shot["windows"] = json!(tree.windows.len());
     }
+    attach_pip(session, &mut result);
     Ok(result)
 }
 
@@ -3969,9 +4374,11 @@ fn observe(
             "acos_observe",
             &mut result,
         )?;
+        note_same_as_previous(session, &mut result);
         if let (Some(shot), false) = (result.get_mut("screenshot"), tree.windows.is_empty()) {
             shot["windows"] = json!(tree.windows.len());
         }
+        attach_pip(session, &mut result);
         return Ok(result);
     }
     // A frame-only observe is a real, fresh host capture.
@@ -3993,6 +4400,7 @@ fn observe(
             "bytes": frame.bytes,
         },
     });
+    attach_pip(session, &mut result);
     // FB2: the capture above *is* the frame this verb answers with, so the
     // screenshot is written from it (never a second capture) and reported with
     // its `display_origin`. No `screenshot` argument keeps the previous shape:
@@ -4011,6 +4419,7 @@ fn observe(
         session.display_origin(),
         &mut result,
     )?;
+    note_same_as_previous(session, &mut result);
     m5_trace(
         "cli.serve_shot_write",
         t_write,
@@ -4103,40 +4512,8 @@ fn long_press(session: &mut ArtSession, args: &Value) -> Result<Value, BackendEr
             })
         }
     };
-    let has_selector = args.get("selector").is_some_and(|value| !value.is_null())
-        || ["id", "content_desc", "text"].iter().any(|key| {
-            args.get(*key)
-                .and_then(Value::as_str)
-                .is_some()
-        });
-    let has_point = args.get("x").is_some_and(|value| !value.is_null())
-        || args.get("y").is_some_and(|value| !value.is_null());
-    if has_selector && has_point {
-        return Err(BackendError::Protocol {
-            code: ErrorCode::InvalidArgument,
-            detail: "long_press accepts `selector` or `x`/`y`, not both".to_string(),
-            hint: Some("Pass a selector or explicit x and y, never both.".to_string()),
-            details: Some(json!({"field": "selector", "reason": "selector and x/y are mutually exclusive"})),
-        });
-    }
-    let nested_selector = match args.get("selector") {
-        Some(value) if !value.is_null() => Some(
-            serde_json::from_value::<Selector>(value.clone()).map_err(|error| BackendError::Protocol {
-                code: ErrorCode::InvalidArgument,
-                detail: format!("invalid argument `selector`: {error}"),
-                hint: Some("Pass a selector object with `id`, `text` or `content_desc`.".to_string()),
-                details: Some(json!({"field": "selector", "reason": error.to_string()})),
-            })?,
-        ),
-        _ => None,
-    };
-    let selected = nested_selector
-        .map(|selector| {
-            let describe = args.get("selector").cloned().unwrap_or_else(|| json!({}));
-            (selector, describe)
-        })
-        .or(args_selector(args)?);
-    let result = if let Some((selector, describe)) = selected {
+    reject_selector_with_point(args, "long_press")?;
+    let result = if let Some((selector, describe)) = args_selector(args)? {
         let resolve_started = std::time::Instant::now();
         let tree = session.ensure_bound_tree()?;
         let target = resolve_input_node_in(&tree, &selector, &describe)?;
@@ -4294,7 +4671,40 @@ fn fling_requested(args: &Value) -> bool {
 /// with whichever field was used, so `{"text": "Continue", "index": 1}` is the
 /// escape hatch for a legitimately repeated label.
 fn args_selector(args: &Value) -> Result<Option<(Selector, Value)>, BackendError> {
-    selector_of(args)
+    let Some(value) = args.get("selector").filter(|value| !value.is_null()) else {
+        return selector_of(args);
+    };
+    let selector = serde_json::from_value::<Selector>(value.clone()).map_err(|error| {
+        BackendError::Protocol {
+            code: ErrorCode::InvalidArgument,
+            detail: format!("invalid argument `selector`: {error}"),
+            hint: Some("Pass a selector object with `id`, `text` or `content_desc`.".to_string()),
+            details: Some(json!({"field": "selector", "reason": error.to_string()})),
+        }
+    })?;
+    Ok(Some((selector, value.clone())))
+}
+
+/// An input names its target once: with a selector or with a point.
+fn reject_selector_with_point(args: &Value, verb: &str) -> Result<(), BackendError> {
+    let has_selector = args.get("selector").is_some_and(|value| !value.is_null())
+        || ["id", "content_desc", "text"]
+            .iter()
+            .any(|key| args.get(*key).and_then(Value::as_str).is_some());
+    let has_point = ["x", "y"]
+        .iter()
+        .any(|key| args.get(*key).is_some_and(|value| !value.is_null()));
+    if has_selector && has_point {
+        return Err(BackendError::Protocol {
+            code: ErrorCode::InvalidArgument,
+            detail: format!("{verb} accepts `selector` or `x`/`y`, not both"),
+            hint: Some("Pass a selector or explicit x and y, never both.".to_string()),
+            details: Some(
+                json!({"field": "selector", "reason": "selector and x/y are mutually exclusive"}),
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Build a selector from an object's `id` / `content_desc` / `text` (+`index`)
@@ -4765,10 +5175,21 @@ fn action(
             .entry("expect_change")
             .or_insert_with(|| flag.clone());
     }
-    let kind = action.get("kind").and_then(Value::as_str).unwrap_or("tap");
-    match kind {
-        "tap" => tap(session, &action),
-        "key" => key(session, &action),
+    let kind = action.get("kind").and_then(Value::as_str).unwrap_or("tap").to_string();
+    match kind.as_str() {
+        "tap" => {
+            if action.get("selector").is_some_and(|value| !value.is_null()) {
+                reject_selector_with_point(&action, "tap")?;
+            }
+            tap(session, &action)
+        }
+        "key" | "back" => {
+            let name = if kind == "back" { Some(json!("back")) } else { action.get("key").cloned() };
+            if let (Some(name), Some(object)) = (name, action.as_object_mut()) {
+                object.entry("code").or_insert(name);
+            }
+            key(session, &action)
+        }
         "type" | "text" => {
             if action.get("selector").is_some_and(|value| !value.is_null()) {
                 return Err(BackendError::Protocol {
@@ -4788,7 +5209,7 @@ fn action(
         "swipe" | "scroll" => swipe(session, &action),
         other => Err(BackendError::unsupported(
             format!("input.{other}"),
-            "acos_action supports tap, long_press, key, type, text, swipe and scroll on the ART engine",
+            "acos_action supports tap, long_press, key, back, type, text, swipe and scroll on the ART engine",
         )),
     }
 }
@@ -4812,40 +5233,78 @@ fn assert_needs_fresh_content_settle(bound_settle: Option<&Value>) -> bool {
 /// One round trip instead of "observe_tree then compare in the client". It is
 /// a pass only when the node is found **and** its text matches; anything else is
 /// a structured failure (never a quiet `ok: true`).
-fn assert(session: &mut ArtSession, args: &Value, trust: Trust) -> Result<Value, BackendError> {
-    // P1: an assertion is strict by construction. A caller may pass
-    // `settle:"strict"` (redundant); `settle:"fast"` is rejected rather than
-    // silently ignored, because fast frames may be mid-animation.
-    match args.get("settle").and_then(Value::as_str) {
-        None | Some("strict") => {}
-        Some("fast") => {
-            return Err(BackendError::Failed {
-                code: ErrorCode::InvalidArgument,
-                detail: "acos_assert always uses strict settle: fast frames may be                          mid-animation and can never justify an assertion"
-                    .to_string(),
-            })
+fn validate_assert_settle(args: &Value) -> Result<(), BackendError> {
+    match args.get("settle") {
+        None => Ok(()),
+        Some(Value::String(settle)) if settle == "strict" => Ok(()),
+        Some(Value::String(settle)) if settle == "fast" => Err(BackendError::Failed {
+            code: ErrorCode::InvalidArgument,
+            detail: "acos_assert always uses strict settle: fast frames may be                          mid-animation and can never justify an assertion"
+                .to_string(),
+        }),
+        Some(Value::String(other)) => Err(BackendError::Failed {
+            code: ErrorCode::InvalidArgument,
+            detail: format!(
+                "settle must be \"fast\" or \"strict\" (got {other:?}); assertions only accept strict"
+            ),
+        }),
+        Some(other) => Err(BackendError::Failed {
+            code: ErrorCode::InvalidArgument,
+            detail: format!(
+                "settle must be a string (\"strict\"); assertions only accept strict (got {other})"
+            ),
+        }),
+    }
+}
+
+fn parse_assert_mode_and_expect(args: &Value) -> Result<(String, String), BackendError> {
+    let mode = match args.get("mode") {
+        None => "exact".to_string(),
+        Some(Value::String(mode))
+            if matches!(mode.as_str(), "exact" | "contains" | "regex") =>
+        {
+            mode.clone()
         }
         Some(other) => {
             return Err(BackendError::Failed {
                 code: ErrorCode::InvalidArgument,
                 detail: format!(
-                    "settle must be \"fast\" or \"strict\" (got {other:?}); assertions only accept strict"
+                    "mode must be one of exact, contains, regex (got {other})"
                 ),
             })
         }
-    }
+    };
+    let expect = match args.get("expect").or_else(|| args.get("text")) {
+        Some(Value::String(expect)) => expect.clone(),
+        Some(other) => {
+            return Err(BackendError::Failed {
+                code: ErrorCode::InvalidArgument,
+                detail: format!("expect must be a string (got {other})"),
+            })
+        }
+        None => {
+            return Err(BackendError::Failed {
+                code: ErrorCode::InvalidArgument,
+                detail: "acos_assert needs a string `expect` (or `text`) to compare against"
+                    .to_string(),
+            })
+        }
+    };
+    Ok((mode, expect))
+}
+
+fn assert(session: &mut ArtSession, args: &Value, trust: Trust) -> Result<Value, BackendError> {
+    // P1: an assertion is strict by construction. A caller may pass
+    // `settle:"strict"` (redundant); `settle:"fast"` is rejected rather than
+    // silently ignored, because fast frames may be mid-animation.
+    validate_assert_settle(args)?;
     if trust == Trust::Untrusted {
         return Err(BackendError::Failed {
             code: ErrorCode::InsufficientHostEvidence,
             detail: "acos_assert cannot pass on an untrusted run (guest-asserted tree)".to_string(),
         });
     }
-    let mode = args.get("mode").and_then(Value::as_str).unwrap_or("exact");
-    let expect = args
-        .get("expect")
-        .or_else(|| args.get("text"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let (mode, expect) = parse_assert_mode_and_expect(args)?;
     // SE2/SE2b: after a `settle: content` step the ONLY honest evidence is a
     // **new** content settle. The bound settle record is session-sticky (it
     // describes the last tree reply), so serving the cached tree here let an
@@ -4885,9 +5344,9 @@ fn assert(session: &mut ArtSession, args: &Value, trust: Trust) -> Result<Value,
     })?;
     let node = resolve_assert_node(&tree, &selector, &describe)?;
     let actual = node.text.clone();
-    let matched = match (mode, expect.as_deref()) {
-        ("contains", Some(expect)) => actual.contains(expect),
-        ("regex", Some(expect)) => match regex_lite_matches(expect, &actual) {
+    let matched = match mode.as_str() {
+        "contains" => actual.contains(&expect),
+        "regex" => match regex_lite_matches(&expect, &actual) {
             Ok(matched) => matched,
             Err(detail) => {
                 return Err(BackendError::Failed {
@@ -4896,18 +5355,13 @@ fn assert(session: &mut ArtSession, args: &Value, trust: Trust) -> Result<Value,
                 })
             }
         },
-        ("exact" | _, Some(expect)) => actual.trim() == expect,
-        (_, None) => true,
+        _ => actual.trim() == expect,
     };
     if !matched {
         return Err(BackendError::Failed {
             code: ErrorCode::AssertionFailed,
             detail: format!(
-                "assert {} ({}): text {:?} does not match expected {:?}",
-                describe,
-                mode,
-                actual,
-                expect.unwrap_or_default()
+                "assert {describe} ({mode}): text {actual:?} does not match expected {expect:?}"
             ),
         });
     }
@@ -5452,7 +5906,9 @@ fn dead_logs(
     let facts = doc
         .as_ref()
         .map(|doc| crate::failure::session_exit_facts_for(doc, artifacts));
-    let crash = facts.as_ref().and_then(crate::failure::crash_record);
+    let crash = facts
+        .as_ref()
+        .and_then(crate::failure::crash_record_for_details);
     let crash_json = crash.clone().unwrap_or(Value::Null);
     if let Err(error) = flush_logcat_from_final(artifacts) {
         return Err(dead_logs_read_error(
@@ -5605,6 +6061,63 @@ fn idle_kill_seconds_arg(args: &Value) -> Result<Option<u64>, Value> {
     }
 }
 
+fn stable_for_arg(args: &Value) -> Result<u64, Value> {
+    match args.get("stable_for_ms") {
+        None => Ok(0),
+        Some(value) if value.is_null() => Ok(0),
+        Some(value) => match value.as_u64() {
+            Some(ms) if ms <= 600_000 => Ok(ms),
+            _ => Err(value.clone()),
+        },
+    }
+}
+
+enum StableError {
+    Exited(GuestExit),
+    Read(BackendError),
+}
+
+/// Hold a launch for `stable_for_ms` and answer the tree of the screen at the
+/// end of that time. Without a wait the launch tree stands.
+fn stable_tree(
+    session: &mut ArtSession,
+    tree: UiTree,
+    stable_for_ms: u64,
+    settle: &str,
+    pixels: bool,
+) -> Result<UiTree, StableError> {
+    if stable_for_ms == 0 {
+        return Ok(tree);
+    }
+    if let Some(exit) = wait_stable_for(session, stable_for_ms) {
+        return Err(StableError::Exited(exit));
+    }
+    session
+        .reread_launch_tree(settle, pixels)
+        .map_err(|error| match session.liveness() {
+            Some(exit) => StableError::Exited(exit),
+            None => StableError::Read(error),
+        })
+}
+
+fn wait_stable_for(session: &mut ArtSession, stable_for_ms: u64) -> Option<GuestExit> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(stable_for_ms);
+    loop {
+        if let Some(exit) = session.liveness() {
+            return Some(exit);
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        std::thread::sleep(
+            deadline
+                .saturating_duration_since(now)
+                .min(std::time::Duration::from_millis(50)),
+        );
+    }
+}
+
 /// Parse one `--extra KEY=VALUE` (the CLI spelling).
 ///
 /// Delegates to [`acos_protocol::ExtraValue::parse_key_value`], the one parser
@@ -5622,7 +6135,18 @@ pub fn parse_extra_argument(raw: &str) -> Result<(String, acos_protocol::ExtraVa
 /// session cannot replace an Intent it already delivered). An argument of the
 /// wrong JSON type is `INVALID_ARGUMENT` naming the field and the type that
 /// arrived; a malformed extra is the same error, never a silently dropped key.
+///
+/// `_launch_intent` is the whole [`acos_protocol::LaunchIntent`] an adb `am start`
+/// parsed; no agent surface advertises it.
 fn launch_intent_arg(args: &Value) -> Result<(acos_protocol::LaunchIntent, bool), BackendError> {
+    if let Some(intent) = args.get("_launch_intent") {
+        return serde_json::from_value(intent.clone())
+            .map(|intent| (intent, true))
+            .map_err(|error| BackendError::Failed {
+                code: ErrorCode::InvalidArgument,
+                detail: format!("`_launch_intent` is not a launch intent: {error}"),
+            });
+    }
     let field = |name: &str| -> Result<Option<&str>, BackendError> {
         match args.get(name) {
             None | Some(Value::Null) => Ok(None),
@@ -5656,6 +6180,7 @@ fn launch_intent_arg(args: &Value) -> Result<(acos_protocol::LaunchIntent, bool)
             action: action.map(str::to_string),
             data: data.map(str::to_string),
             extras,
+            ..Default::default()
         },
         requested,
     ))
@@ -5729,12 +6254,20 @@ fn keep_log_record(
 
 fn status_value(session: &ArtSession) -> Value {
     let finished = session.task_finished();
+    let artifacts_dir = std::fs::canonicalize(session.artifacts_dir())
+        .unwrap_or_else(|_| session.artifacts_dir().to_path_buf());
     let mut status = json!({
         "launched": !finished,
         "package": session.package(),
         "activity": session.activity(),
         "guest_pid": session.guest_pid(),
         "apk": session.apk_path().display().to_string(),
+        "artifacts_dir": artifacts_dir.display().to_string(),
+        "display": {
+            "width": session.width(),
+            "height": session.height(),
+            "density": session.density(),
+        },
         "stage_reached": "first_frame",
         "published_frames": session.frame_info().map(|f| f.0).unwrap_or(0),
         "live": true,
@@ -5748,7 +6281,7 @@ fn status_value(session: &ArtSession) -> Value {
             "type_text": true, "key": true, "reset": true, "logs": true,
             "assert": true, "swipe": true, "environment": true,
         },
-        "unsupported": [],
+        "unsupported": session.unsupported_calls(),
     });
     if finished {
         status["reason"] = json!("task_finished");
@@ -5987,10 +6520,23 @@ fn files_verb(
     allowed_roots: &[PathBuf],
 ) -> Result<Value, BackendError> {
     let op = match args.get("op").and_then(Value::as_str) {
-        Some(op @ ("push" | "pull" | "ls" | "rm" | "read")) => op,
+        Some(
+            op @ ("push"
+            | "pull"
+            | "ls"
+            | "rm"
+            | "read"
+            | "shared_put"
+            | "shared_ls"
+            | "shared_read"
+            | "shared_rm"),
+        ) => op,
         Some(other) => {
             return Err(files_invalid(
-                format!("unknown acos_files op `{other}`; expected push, pull, ls, rm or read"),
+                format!(
+                    "unknown acos_files op `{other}`; expected push, pull, ls, rm, read, shared_put, \
+                     shared_ls, shared_read or shared_rm"
+                ),
                 "op",
                 Some(json!(other)),
             ))
@@ -6001,9 +6547,6 @@ fn files_verb(
         Some(path) => path,
         None => return Err(files_invalid("acos_files needs a string `path`", "path", None)),
     };
-    let path = acos_protocol::AppDataPath::parse(raw_path).map_err(|reason| {
-        files_unsafe_path(reason, "path", allowed_roots)
-    })?;
     let overwrite = match args.get("overwrite") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(value)) => *value,
@@ -6044,14 +6587,14 @@ fn files_verb(
             ))
         }
     };
-    if matches!(op, "push" | "pull") && host_path.is_none() {
+    if matches!(op, "push" | "pull" | "shared_put") && host_path.is_none() {
         return Err(files_invalid(
             format!("acos_files {op} needs a string `host_path`"),
             "host_path",
             None,
         ));
     }
-    if matches!(op, "ls" | "rm" | "read") && host_path.is_some() {
+    if !matches!(op, "push" | "pull" | "shared_put") && host_path.is_some() {
         return Err(files_invalid(
             format!("acos_files {op} does not take `host_path`"),
             "host_path",
@@ -6064,6 +6607,9 @@ fn files_verb(
         hint: None,
         details: Some(json!({"field": "session_id"})),
     })?;
+    if op.starts_with("shared_") {
+        return files_shared_verb(op, raw_path, host_path, overwrite, data, allowed_roots);
+    }
     let package = session.package();
     if package.is_empty() {
         return Err(BackendError::Protocol {
@@ -6073,6 +6619,9 @@ fn files_verb(
             details: Some(json!({"field": "session_id"})),
         });
     }
+    let path = acos_protocol::AppDataPath::parse(raw_path).map_err(|reason| {
+        files_unsafe_path(reason, "path", allowed_roots)
+    })?;
     let guest_path = format!("/data/app-data/{package}/{}", path.as_str());
     let mut result = json!({
         "op": op,
@@ -6189,6 +6738,142 @@ fn files_verb(
             if let Some(reason) = facts.content_omitted {
                 result["content_omitted"] = json!(reason);
             }
+        }
+        _ => unreachable!(),
+    }
+    Ok(result)
+}
+
+fn parse_shared_path(raw: &str, allow_root: bool) -> Result<String, String> {
+    if raw.contains('\0') {
+        return Err("shared storage path must not contain NUL".to_string());
+    }
+    if raw.starts_with('/') {
+        return Err(
+            "shared storage path must be relative to the shared storage root (`/storage/emulated/0`)"
+                .to_string(),
+        );
+    }
+    if raw.is_empty() || raw == "." {
+        if allow_root {
+            return Ok(String::new());
+        }
+        return Err("shared storage path must name a file or directory inside the shared volume"
+            .to_string());
+    }
+    let mut parts = Vec::new();
+    for part in raw.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return Err(format!(
+                "invalid shared storage path `{raw}`: empty, `.` and `..` components are refused"
+            ));
+        }
+        if part.len() > 255 {
+            return Err(format!(
+                "invalid shared storage path `{raw}`: a component is longer than 255 bytes"
+            ));
+        }
+        parts.push(part);
+    }
+    Ok(parts.join("/"))
+}
+
+fn files_shared_verb(
+    op: &str,
+    raw_path: &str,
+    host_path: Option<&str>,
+    overwrite: bool,
+    app_data: &Path,
+    allowed_roots: &[PathBuf],
+) -> Result<Value, BackendError> {
+    let rel = parse_shared_path(raw_path, op == "shared_ls")
+        .map_err(|reason| files_unsafe_path(reason, "path", allowed_roots))?;
+    let guest_path = if rel.is_empty() {
+        acos_services::shared_storage::GUEST_ROOT.to_string()
+    } else {
+        format!(
+            "{}/{}",
+            acos_services::shared_storage::GUEST_ROOT,
+            rel
+        )
+    };
+    let mut result = json!({
+        "op": op,
+        "scope": "shared",
+        "path": rel,
+        "guest_path": guest_path,
+    });
+    match op {
+        "shared_put" => {
+            let raw_host = host_path.expect("checked");
+            let canonical = acos_mcp::safety::validate_path(raw_host, allowed_roots).map_err(
+                |reason| {
+                    files_unsafe_path(
+                        format!("refusing host_path `{raw_host}`: {reason}"),
+                        "host_path",
+                        allowed_roots,
+                    )
+                },
+            )?;
+            if !canonical.is_file() {
+                return Err(files_invalid(
+                    format!("host_path `{raw_host}` is not a regular file"),
+                    "host_path",
+                    Some(json!(raw_host)),
+                ));
+            }
+            let facts = crate::engine::app_files::shared_put(
+                app_data,
+                &rel,
+                &canonical,
+                overwrite,
+            )
+            .map_err(|error| files_io(error, op, raw_path))?;
+            result["bytes"] = json!(facts.bytes);
+            result["sha256"] = json!(facts.sha256);
+            result["mode"] = json!(format!("{:04o}", facts.mode));
+            result["overwritten"] = json!(facts.overwritten);
+            result["overwrite"] = json!(overwrite);
+        }
+        "shared_ls" => {
+            let entries = crate::engine::app_files::shared_list(app_data, &rel)
+                .map_err(|error| files_io(error, op, raw_path))?;
+            let count = entries.len();
+            let rows: Vec<Value> = entries
+                .into_iter()
+                .map(|entry| {
+                    json!({
+                        "name": entry.name,
+                        "kind": entry.kind,
+                        "bytes": entry.bytes,
+                        "mode": format!("{:04o}", entry.mode),
+                    })
+                })
+                .collect();
+            result["entries"] = json!(rows);
+            result["count"] = json!(count);
+        }
+        "shared_read" => {
+            let facts = crate::engine::app_files::shared_read(app_data, &rel)
+                .map_err(|error| files_io(error, op, raw_path))?;
+            result["bytes"] = json!(facts.bytes);
+            result["sha256"] = json!(facts.sha256);
+            result["mode"] = json!(format!("{:04o}", facts.mode));
+            result["content_inline_cap"] = json!(crate::engine::app_files::READ_INLINE_CAP);
+            match facts.content {
+                Some(content) => result["content"] = json!(content),
+                None => result["content"] = Value::Null,
+            }
+            if let Some(reason) = facts.content_omitted {
+                result["content_omitted"] = json!(reason);
+            }
+        }
+        "shared_rm" => {
+            let facts = crate::engine::app_files::shared_remove(app_data, &rel)
+                .map_err(|error| files_io(error, op, raw_path))?;
+            result["removed"] = json!(true);
+            result["kind"] = json!(facts.kind);
+            result["bytes"] = json!(facts.bytes);
         }
         _ => unreachable!(),
     }
@@ -6410,6 +7095,7 @@ fn attach_observation(
             json!({"tree": true, "png": false, "round_trip": "same-acos-art-reply"}),
         );
     }
+    attach_pip(session, result);
     Ok(())
 }
 
@@ -6574,6 +7260,7 @@ fn compact_settle(settle: &Value) -> Value {
         "settled",
         "bound",
         "reason",
+        "frame_block",
         "state_changed",
         "pixels_changed",
         "task_finished",
@@ -6746,9 +7433,10 @@ fn launch_reply_can_compact(result: &Value) -> bool {
 }
 
 fn lean_launch_result(result: &mut Value, verbose: bool) {
-    if verbose || !launch_reply_can_compact(result) {
+    if verbose {
         return;
     }
+    let compact = launch_reply_can_compact(result);
     let Some(object) = result.as_object_mut() else {
         return;
     };
@@ -6759,6 +7447,9 @@ fn lean_launch_result(result: &mut Value, verbose: bool) {
     object.insert("modules_off".into(), json!(off));
     object.insert("modules_total".into(), json!(rows.len()));
     object.insert("modules_note".into(), json!("full catalog: acos_services"));
+    if !compact {
+        return;
+    }
     if let Some(settle) = object
         .get("settle")
         .cloned()
@@ -6781,6 +7472,9 @@ fn lean_launch_result(result: &mut Value, verbose: bool) {
     }
     object.remove("boot_image");
     object.remove("evidence");
+    if object.get("display").is_some_and(|display| display["requested"].is_null()) {
+        object.remove("display");
+    }
 }
 
 fn lean_art_result(result: &mut Value, tool: &str, verbose: bool) {

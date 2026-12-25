@@ -1,0 +1,92 @@
+version: 1
+name: audio-effect-control-only
+description: >-
+  A tone plays with an enabled DynamicsProcessing on its audio session. The
+  effect keeps its parameters and gives control to the highest priority. It
+  changes no sample, so the audio level carries `processed: false` and the
+  effect's name. The tone still plays after the app destroys the effect.
+app: fixtures/build/apps/audio-effect-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: media.playback
+    profile: real
+expectation: pass
+budgets:
+  memory_mib: 640
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.audioeffectprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "READY audioeffectprobe"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Play"}}
+  - wait_for:
+      selector: {text: {contains: "PLAY "}}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {regex: "PLAY enable=0 enabled=true control=true head=[1-9][0-9]*"}
+  - tap:
+      selector: {text: {exact: "Parameters"}}
+  - wait_for:
+      selector: {text: {contains: "PARAMETERS "}}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "PARAMETERS channels=2 gain0=-20.0 gain1=-6.0 band=true/440.0/3.5 limiter=true/10.0"}
+  - tap:
+      selector: {text: {exact: "Handles"}}
+  - wait_for:
+      selector: {text: {contains: "HANDLES "}}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "HANDLES low=refused high=true lost=true first=false refused=-5 shared=true returned=true first=true"}
+  - service_ctl:
+      module: media.playback
+      op: audio
+      args: {}
+      expect:
+        ok: true
+        value:
+          has_non_silent_audio: true
+          fidelity: "real(swcodec,null-audio-sink,effects-unprocessed:DynamicsProcessing)"
+          effects_note: "DynamicsProcessing was enabled, processed: false: the samples are measured before the effect"
+          effects:
+            - name: DynamicsProcessing
+              enabled: true
+              processed: false
+  - tap:
+      selector: {text: {exact: "Destroy"}}
+  - wait_for:
+      selector: {text: {contains: "DESTROY "}}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "DESTROY playing=true advanced=true"}
+  - service_ctl:
+      module: media.playback
+      op: status
+      args: {}
+      expect:
+        ok: true
+        value:
+          audio_tracks: 1
+          fidelity: "real(swcodec,null-audio-sink,effects-unprocessed:DynamicsProcessing)"
+          effects_note: "DynamicsProcessing was enabled, processed: false: the samples are measured before the effect"
+          effects: []

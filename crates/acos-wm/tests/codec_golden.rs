@@ -156,6 +156,18 @@ fn insets_state_round_trips_with_reference_sources() {
         state.visible_insets_for(inset_type::NAVIGATION_BAR).bottom,
         63
     );
+    // `display.txt`: the navigation-bar source carries `flags=SUPPRESS_SCRIM`.
+    let nav = state
+        .sources
+        .iter()
+        .find(|s| s.type_ == inset_type::NAVIGATION_BAR)
+        .unwrap();
+    assert_eq!(nav.flags, InsetsSource::FLAG_SUPPRESS_SCRIM);
+    assert!(state
+        .sources
+        .iter()
+        .filter(|s| s.type_ != inset_type::NAVIGATION_BAR)
+        .all(|s| s.flags == 0));
     roundtrip(empty_insets_state(&dc));
 }
 

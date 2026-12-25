@@ -22,11 +22,12 @@ use std::sync::{Arc, Mutex};
 
 use acos_aidl::MethodInfo;
 use acos_protocol::{Event, LifecycleState};
+use acos_wm::RectI;
 
 use crate::error::{Result, ServiceError};
 use crate::host::{CallResult, PendingDelivery, ServiceObject, Wiring};
 use crate::parcelable;
-use crate::value::{Parcelable, Value};
+use crate::value::{Bundle, Parcelable, Value};
 
 /// Activity lifecycle state (the mini-ATMS's authoritative model).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -117,6 +118,11 @@ pub enum ClientTransactionItem {
     PauseActivity {
         /// `finished`.
         finished: bool,
+        /// `mUserLeaving`: `onUserLeaveHint` runs in the paused activity.
+        user_leaving: bool,
+        /// `autoEnteringPip`: the framework marks the activity as in PiP before
+        /// `onPause` runs.
+        auto_entering_pip: bool,
     },
     /// `StopActivityItem`.
     StopActivity {
@@ -133,6 +139,8 @@ pub enum ClientTransactionItem {
         /// The saved instance state carried across the relaunch.
         saved_clicks: u32,
     },
+    /// `ActivityResultItem` callback only (no lifecycle resume).
+    ActivityResult,
 }
 
 impl ClientTransactionItem {
@@ -146,6 +154,7 @@ impl ClientTransactionItem {
             Self::StopActivity { .. } => 4,
             Self::DestroyActivity { .. } => 5,
             Self::RelaunchActivity { .. } => 6,
+            Self::ActivityResult => 7,
         }
     }
 
@@ -164,8 +173,16 @@ impl ClientTransactionItem {
         match self {
             // `PauseActivityItem(mFinished, mUserLeaving, mConfigChanges,
             // mDontReport, mAutoEnteringPip)`.
-            Self::PauseActivity { finished } => Some(crate::client_transaction::pause_item(
-                *finished, false, 0, false, false,
+            Self::PauseActivity {
+                finished,
+                user_leaving,
+                auto_entering_pip,
+            } => Some(crate::client_transaction::pause_item(
+                *finished,
+                *user_leaving,
+                0,
+                false,
+                *auto_entering_pip,
             )),
             // `StopActivityItem(configChanges)`.
             Self::StopActivity { .. } => Some(crate::client_transaction::stop_item(0)),
@@ -179,7 +196,9 @@ impl ClientTransactionItem {
             Self::DestroyActivity { finished } => {
                 Some(crate::client_transaction::destroy_item(*finished, 0))
             }
-            Self::LaunchActivity { .. } | Self::RelaunchActivity { .. } => None,
+            Self::LaunchActivity { .. }
+            | Self::RelaunchActivity { .. }
+            | Self::ActivityResult => None,
         }
     }
 
@@ -193,6 +212,7 @@ impl ClientTransactionItem {
             Self::StopActivity { .. } => vec![LifecycleState::Stopped],
             Self::DestroyActivity { .. } => vec![LifecycleState::Destroyed],
             Self::RelaunchActivity { .. } => vec![LifecycleState::Recreated],
+            Self::ActivityResult => Vec::new(),
         }
     }
 }
@@ -329,6 +349,9 @@ pub const SCREEN_ORIENTATION_FULL_USER: i32 = 13;
 /// Locked to the current rotation.
 pub const SCREEN_ORIENTATION_LOCKED: i32 = 14;
 
+/// `Process.INVALID_UID`.
+pub const INVALID_UID: i32 = -1;
+
 /// Whether `requested_orientation` is a valid API 34 orientation constant.
 ///
 /// `SCREEN_ORIENTATION_UNSET` (-2) is an internal sentinel, not an app request;
@@ -352,6 +375,289 @@ pub struct OrientationTarget {
     pub rotation: u8,
     /// Monotonic publication generation.
     pub generation: u64,
+}
+
+/// `config_pictureInPictureMinAspectRatio` / `config_pictureInPictureMaxAspectRatio`.
+pub const PIP_MIN_ASPECT_RATIO: f32 = 0.418_410_04;
+pub const PIP_MAX_ASPECT_RATIO: f32 = 2.39;
+/// `config_pictureInPictureDefaultAspectRatio`.
+pub const PIP_DEFAULT_ASPECT_RATIO: f32 = 1.777_778;
+/// `config_pictureInPictureMaxNumberOfActions`.
+pub const PIP_MAX_ACTIONS: usize = 3;
+
+/// One `RemoteAction` from `PictureInPictureParams`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipAction {
+    /// Action title.
+    pub title: Option<String>,
+    /// Action content description.
+    pub description: Option<String>,
+    /// `RemoteAction.isEnabled()`.
+    pub enabled: bool,
+    /// `RemoteAction.shouldShowIcon()`.
+    pub should_show_icon: bool,
+    /// The `PendingIntent` binder the action sends; `0` when absent.
+    pub pending_intent: u64,
+}
+
+/// One `PictureInPictureParams` as the framework sent it, with the "set"
+/// information preserved (so `copyOnlySet` merge semantics match stock).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PipParams {
+    /// `mAspectRatio` (`None` = not set).
+    pub aspect_ratio: Option<(i32, i32)>,
+    /// `mExpandedAspectRatio` (null explicitly clears on merge, like stock).
+    pub expanded_aspect_ratio: Option<(i32, i32)>,
+    /// `hasSetActions()`: a present empty list is distinct from null.
+    pub actions_set: bool,
+    /// User actions, truncated to `PIP_MAX_ACTIONS`.
+    pub actions: Vec<PipAction>,
+    /// `hasSetCloseAction()`.
+    pub close_action_set: bool,
+    /// Close action when set.
+    pub close_action: Option<PipAction>,
+    /// `hasSourceBoundsHint()`.
+    pub source_rect_hint_set: bool,
+    /// Source rect hint in display coordinates.
+    pub source_rect_hint: Option<(i32, i32, i32, i32)>,
+    /// `mAutoEnterEnabled` (`None` = not set).
+    pub auto_enter_enabled: Option<bool>,
+    /// `mSeamlessResizeEnabled` (`None` = not set; stock getter defaults true).
+    pub seamless_resize_enabled: Option<bool>,
+    /// `mTitle`.
+    pub title: Option<String>,
+    /// `mSubtitle`.
+    pub subtitle: Option<String>,
+    /// `mIsLaunchIntoPip`.
+    pub launch_into_pip: Option<bool>,
+}
+
+impl PipParams {
+    /// Default stock `PictureInPictureParams.Builder().build()`.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            aspect_ratio: None,
+            expanded_aspect_ratio: None,
+            actions_set: false,
+            actions: Vec::new(),
+            close_action_set: false,
+            close_action: None,
+            source_rect_hint_set: false,
+            source_rect_hint: None,
+            auto_enter_enabled: None,
+            seamless_resize_enabled: None,
+            title: None,
+            subtitle: None,
+            launch_into_pip: None,
+        }
+    }
+
+    /// `PictureInPictureParams.copyOnlySet`: merge only the fields the caller
+    /// set, and always replace the expanded aspect ratio (null unsets it).
+    pub fn copy_only_set(&mut self, other: &Self) {
+        if other.aspect_ratio.is_some() {
+            self.aspect_ratio = other.aspect_ratio;
+        }
+        self.expanded_aspect_ratio = other.expanded_aspect_ratio;
+        if other.actions_set {
+            self.actions_set = true;
+            self.actions = other.actions.clone();
+        }
+        if other.close_action_set {
+            self.close_action_set = true;
+            self.close_action = other.close_action.clone();
+        }
+        if other.source_rect_hint_set {
+            self.source_rect_hint_set = true;
+            self.source_rect_hint = other.source_rect_hint;
+        }
+        if other.auto_enter_enabled.is_some() {
+            self.auto_enter_enabled = other.auto_enter_enabled;
+        }
+        if other.seamless_resize_enabled.is_some() {
+            self.seamless_resize_enabled = other.seamless_resize_enabled;
+        }
+        if other.title.is_some() {
+            self.title = other.title.clone();
+        }
+        if other.subtitle.is_some() {
+            self.subtitle = other.subtitle.clone();
+        }
+        if other.launch_into_pip.is_some() {
+            self.launch_into_pip = other.launch_into_pip;
+        }
+    }
+
+    /// `hasSetAspectRatio`.
+    #[must_use]
+    pub fn has_set_aspect_ratio(&self) -> bool {
+        self.aspect_ratio.is_some()
+    }
+
+    /// `getAspectRatioFloat`.
+    #[must_use]
+    pub fn aspect_ratio_float(&self) -> Option<f32> {
+        self.aspect_ratio.map(|(n, d)| n as f32 / d as f32)
+    }
+
+    /// `isAutoEnterEnabled`.
+    #[must_use]
+    pub fn is_auto_enter_enabled(&self) -> bool {
+        self.auto_enter_enabled.unwrap_or(false)
+    }
+
+    /// `isSeamlessResizeEnabled`.
+    #[must_use]
+    pub fn is_seamless_resize_enabled(&self) -> bool {
+        self.seamless_resize_enabled.unwrap_or(true)
+    }
+
+    /// JSON view for `multiwindow status` and `observe`.
+    #[must_use]
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "has_set_aspect_ratio": self.has_set_aspect_ratio(),
+            "aspect_ratio": self.aspect_ratio,
+            "expanded_aspect_ratio": self.expanded_aspect_ratio,
+            "has_set_actions": self.actions_set,
+            "actions": self.actions.iter().map(|a| serde_json::json!({
+                "title": a.title,
+                "description": a.description,
+                "enabled": a.enabled,
+                "should_show_icon": a.should_show_icon,
+            })).collect::<Vec<_>>(),
+            "has_set_close_action": self.close_action_set,
+            "close_action": self.close_action.as_ref().map(|a| serde_json::json!({
+                "title": a.title,
+                "description": a.description,
+                "enabled": a.enabled,
+                "should_show_icon": a.should_show_icon,
+            })),
+            "has_source_bounds_hint": self.source_rect_hint_set,
+            "source_rect_hint": self.source_rect_hint.map(|(l,t,r,b)| [l,t,r,b]),
+            "auto_enter_enabled": self.is_auto_enter_enabled(),
+            "seamless_resize_enabled": self.is_seamless_resize_enabled(),
+            "title": self.title,
+            "subtitle": self.subtitle,
+            "is_launch_into_pip": self.launch_into_pip.unwrap_or(false),
+        })
+    }
+}
+
+/// One pinned activity (PiP) record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedPip {
+    /// Activity token.
+    pub token: u64,
+    /// Activity class.
+    pub activity: String,
+    /// Owning process tag.
+    pub process_tag: u32,
+    /// Task id.
+    pub task_id: i32,
+    /// Pinned bounds `[left, top, right, bottom]` in display pixels.
+    pub bounds: [i32; 4],
+    /// Number of remote actions exposed by the current params.
+    pub action_count: usize,
+    /// Whether a close action is set.
+    pub has_close_action: bool,
+    /// Validated source rect hint in display pixels, if any
+    /// (`PipBoundsAlgorithm.getValidSourceHintRect`).
+    pub source_rect_hint: Option<[i32; 4]>,
+}
+
+/// PiP state on the session's `AtmsState`.
+#[derive(Debug, Clone, Default)]
+pub struct PipState {
+    /// The one pinned PiP task, if any.
+    pub pinned: Option<PinnedPip>,
+    /// Per-activity picture-in-picture params (`copyOnlySet` merged).
+    pub params: std::collections::BTreeMap<u64, PipParams>,
+    /// Per-package aspect-ratio changes used by the 60/minute quota.
+    pub aspect_ratio_events: Vec<(String, std::time::Instant)>,
+    /// Whether the PiP menu is open on the pinned window.
+    pub menu_open: bool,
+    /// Host compositor layer handle of the visible PiP menu, when one was
+    /// created (`None` until the menu opens, and in hosts without C1).
+    pub menu_layer: Option<u64>,
+    /// Guest commands queued by app-initiated PiP calls, drained by the
+    /// launcher's live serve loop.
+    pub commands: Arc<Mutex<std::collections::VecDeque<crate::host::GuestCommand>>>,
+}
+
+/// Result of an agent-driven PiP transition (enter, expand or close).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipControlTransition {
+    /// Task whose bounds or windowing mode changed.
+    pub task_id: i32,
+    /// Owning guest process tag.
+    pub process: u32,
+    /// Activity class.
+    pub activity: String,
+    /// `WindowConfiguration.WINDOWING_MODE_*` after the transition.
+    pub windowing_mode: i32,
+    /// Task bounds in display pixels after the transition.
+    pub bounds: RectI,
+    /// Task app bounds in display pixels after the transition.
+    pub app_bounds: RectI,
+}
+
+/// What a tap at a display point did to the pinned PiP window and its menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipMenuTap {
+    /// The point is outside the pinned window and the menu was closed: deliver
+    /// the touch to the app below as usual.
+    NotHandled,
+    /// The menu opened or closed with no item hit.
+    Toggled {
+        /// Menu state after the tap.
+        open: bool,
+    },
+    /// The close button was hit.
+    Close,
+    /// The expand button was hit.
+    Expand,
+    /// A remote action slot was hit.
+    Action {
+        /// Zero-based action index.
+        index: usize,
+        /// Whether the action was enabled (`RemoteAction.isEnabled()`).
+        enabled: bool,
+    },
+    /// The menu was open and the tap landed outside the pinned window; the
+    /// tap dismissed the menu and did not reach an app.
+    Dismissed,
+}
+
+/// What a swipe did to the pinned PiP window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PipSwipeOutcome {
+    /// The swipe neither started on the pinned window nor dismissed its menu.
+    NotHandled,
+    /// The swipe dismissed an open PiP menu.
+    DismissedMenu,
+    /// The swipe started on the pinned window and moved it (possibly snapped
+    /// back to the same edge).
+    Moved {
+        /// Pinned task state after the drag.
+        transition: PipControlTransition,
+        /// Whether the snapped bounds differ from the bounds before the drag.
+        changed: bool,
+    },
+}
+
+/// Result of firing one PiP remote action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipActionFired {
+    /// Zero-based action index.
+    pub index: usize,
+    /// Action title, if set.
+    pub title: Option<String>,
+    /// PendingIntent sender binder that was fired.
+    pub sender: u64,
+    /// Delivery result (`IActivityManager` start/service/broadcast answer).
+    pub start_result: i32,
 }
 
 /// MPROC5/SYSUI4: one `IApplicationThread` lifecycle call queued for a
@@ -422,6 +728,16 @@ pub struct ActivityRecord {
     pub result_delivered: bool,
     /// `IActivityClientController.onBackPressed` arrived for this token (ROT7).
     pub back_pressed: bool,
+    /// `ActivityRecord.launchedFromUid` (`Process.INVALID_UID` when unknown).
+    pub launched_from_uid: i32,
+    /// `ActivityRecord.mShareIdentity` (`ActivityOptions.setShareIdentityEnabled`).
+    pub share_identity: bool,
+    /// `ActivityRecord.mShowWhenLocked`.
+    pub show_when_locked: bool,
+    /// `ActivityRecord.mTurnScreenOn`.
+    pub turn_screen_on: bool,
+    /// `ActivityRecord.mEnableRecentsScreenshot`.
+    pub recents_screenshot_enabled: bool,
 }
 
 impl ActivityRecord {
@@ -443,8 +759,24 @@ impl ActivityRecord {
             result_data: None,
             result_delivered: false,
             back_pressed: false,
+            launched_from_uid: INVALID_UID,
+            share_identity: false,
+            show_when_locked: false,
+            turn_screen_on: false,
+            recents_screenshot_enabled: true,
         }
     }
+}
+
+/// Saved state an activity reported in `activityStopped`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SavedInstanceState {
+    /// `mIcicle` (`Bundle` saved instance state).
+    pub state: Option<Bundle>,
+    /// `mPersistentState` (`PersistableBundle`).
+    pub persistent_state: Option<Bundle>,
+    /// Task description (`CharSequence` plain text).
+    pub description: Option<String>,
 }
 
 /// One typed lifecycle event.
@@ -580,6 +912,8 @@ pub struct AtmsState {
     pub processes: Vec<ProcessRecord>,
     /// Activity records (V1: one).
     pub activities: Vec<ActivityRecord>,
+    /// Saved state reported by `activityStopped`, keyed by activity token.
+    pub saved_instance_states: std::collections::BTreeMap<u64, SavedInstanceState>,
     /// Typed event stream.
     pub events: Vec<LifecycleEvent>,
     /// Protocol event stream (with seq/timestamp).
@@ -626,6 +960,12 @@ pub struct AtmsState {
     /// below it in the task stack; ACOS keeps one task per process, so the
     /// record that just lost the top is the one below.
     pub previous_top: Option<(u32, u64)>,
+    /// Token displaced by HOME whose next PauseActivity carries
+    /// `user_leaving=true` (`onPictureInPictureRequested` + `onUserLeaveHint`).
+    pub home_leave_target: Option<u64>,
+    /// Token whose HOME user-leaving pause was sent. Its StopActivity waits for
+    /// `activityPaused` and is skipped when it entered PiP there.
+    pub home_leave_paused: Option<u64>,
     /// MPROC5: the session's foreground process tag, published to the launcher
     /// (`LiveHandles::top_process`) so the served probe tree/screenshot come
     /// from the process whose window is on top.
@@ -696,8 +1036,32 @@ pub struct AtmsState {
     /// adopting tag-0's initial guest activity token also registers it in AMS's
     /// task stack for later `NEW_TASK` / Launcher switches.
     pub primary_activity: Option<(String, String)>,
+    /// Paused activities a clear-top start finished, destroyed when the next
+    /// activity resumes.
+    destroy_after_resume: Vec<u64>,
+    /// Cancelled requests whose caller has not resumed yet.
+    pending_results: Vec<crate::ams::ResultRoute>,
+    /// Activity results waiting for their target activity to resume.
+    stored_activity_results: Vec<crate::ams::PendingActivityResult>,
     pub expected_guest_activities: std::collections::VecDeque<(String, i32)>,
+    /// Host-minted activity tokens (`acos.launch` mint code 4) the guest has
+    /// not reported back yet. Only these (and guest-tagged tokens or recorded
+    /// launches) may be adopted; an arbitrary id still fails.
+    pub host_minted_activity_tokens: std::collections::BTreeSet<u64>,
+    /// Placeholder tokens of primary guest starts that auto-entered the previous
+    /// activity into PiP. The guest reads this through the mint reply and
+    /// schedules its own `PauseActivityItem(autoEnteringPip=true)`.
+    pub auto_pip_pending: std::collections::BTreeSet<u64>,
     pub uimode: Option<std::sync::Arc<std::sync::Mutex<crate::declared::UiModeState>>>,
+    /// The session's window manager, when installed. PiP reads the display
+    /// geometry and applies pinned task bounds/layer order through it.
+    pub wms: Option<Arc<Mutex<crate::wms::WmsState>>>,
+    /// Whether the device advertises `android.software.picture_in_picture`
+    /// (`mSupportsPictureInPicture`); the `multiwindow` module toggles it at
+    /// attach/detach.
+    pub supports_picture_in_picture: bool,
+    /// Picture-in-picture params, pinned task and queued window commands.
+    pub pip: PipState,
 }
 
 impl AtmsState {
@@ -707,12 +1071,15 @@ impl AtmsState {
         Self {
             processes: Vec::new(),
             activities: Vec::new(),
+            saved_instance_states: std::collections::BTreeMap::new(),
             events: Vec::new(),
             protocol_events: Vec::new(),
             transactions: Vec::new(),
             pending_app_thread_calls: Vec::new(),
             tops: std::collections::BTreeMap::new(),
             previous_top: None,
+            home_leave_target: None,
+            home_leave_paused: None,
             pending_lifecycle_calls: Vec::new(),
             display_rotation: 0,
             user_rotation: 0,
@@ -740,9 +1107,47 @@ impl AtmsState {
             refs: crate::refs::GuestRefs::new(),
             primary_package: None,
             primary_activity: None,
+            destroy_after_resume: Vec::new(),
+            pending_results: Vec::new(),
+            stored_activity_results: Vec::new(),
             expected_guest_activities: std::collections::VecDeque::new(),
+            host_minted_activity_tokens: std::collections::BTreeSet::new(),
+            auto_pip_pending: std::collections::BTreeSet::new(),
             uimode: None,
+            wms: None,
+            supports_picture_in_picture: false,
+            pip: PipState::default(),
         }
+    }
+
+    /// Record a host-minted activity token the guest requested for a local
+    /// launch. The first callback for it adopts it like a guest tag.
+    pub fn note_host_minted_activity_token(&mut self, token: u64) {
+        if token != 0 {
+            self.host_minted_activity_tokens.insert(token);
+        }
+    }
+
+    /// Whether the primary guest's local launch for the start just recorded must
+    /// pause the previous activity with `autoEnteringPip=true`. The host has
+    /// already pinned it; the guest schedules the stock Pause item itself.
+    pub fn take_local_launch_auto_pip(&mut self, tag: u32) -> bool {
+        if tag != PRIMARY_PROCESS_TAG {
+            return false;
+        }
+        let token = {
+            let pending = &self.ams.pending_launches;
+            let marked = &self.auto_pip_pending;
+            pending
+                .iter()
+                .find(|launch| {
+                    launch.origin == crate::ams::LaunchOrigin::Guest
+                        && launch.caller_tag == Some(PRIMARY_PROCESS_TAG)
+                        && marked.contains(&launch.token)
+                })
+                .map(|launch| launch.token)
+        };
+        token.is_some_and(|token| self.auto_pip_pending.remove(&token))
     }
 
     pub fn expect_guest_activity(&mut self, class: &str, task_id: i32) {
@@ -1023,6 +1428,24 @@ impl AtmsState {
     pub fn process_died(&mut self, tag: u32) {
         if let Some(hook) = &self.process_death_hook {
             (hook.0)(tag);
+        }
+        let dead_process = self
+            .processes
+            .iter()
+            .find(|p| p.tag == tag)
+            .map(|p| (p.app_thread, p.uid));
+        if let Some((app_thread, uid)) = dead_process {
+            let dead_receivers = self.ams.process_died(
+                app_thread,
+                u32::try_from(uid).ok().filter(|uid| *uid != 0),
+            );
+            for receiver in dead_receivers {
+                self.receiver_registrations
+                    .retain(|registration| registration.receiver != receiver);
+                if receiver != 0 {
+                    self.refs.release(acos_parcel::BinderId(receiver));
+                }
+            }
         }
         let before = self.processes.len();
         let was_top = self.tops.contains_key(&tag)
@@ -1465,7 +1888,19 @@ impl AtmsState {
         let index = if let Some(index) = self.activities.iter().position(|a| a.token == token) {
             index
         } else {
-            self.activities.push(ActivityRecord::new(token, activity));
+            let launch = self.ams.launch_facts_for(token).cloned();
+            let mut record = ActivityRecord::new(token, activity);
+            if let Some(facts) = launch {
+                record.task_id = facts.task_id;
+                record.launched_from_uid = facts.launched_from_uid;
+                record.share_identity = facts.share_identity;
+                if facts.result_to != 0 && facts.result_to != token {
+                    record.result_to = facts.result_to;
+                    record.request_code = facts.request_code;
+                    record.result_who = facts.result_who.clone();
+                }
+            }
+            self.activities.push(record);
             self.activities.len() - 1
         };
         self.seed_activity_orientation(token);
@@ -1584,6 +2019,7 @@ impl AtmsState {
                 ClientTransactionItem::RelaunchActivity { .. } => {
                     self.transition(token, Transition::Relaunch)?;
                 }
+                ClientTransactionItem::ActivityResult => {}
             }
         }
         self.transactions.push(transaction);
@@ -1622,10 +2058,11 @@ impl AtmsState {
         // and the guest is now materialising. Anything else stays an error: an
         // arbitrary number must never become an activity.
         let guest_binder = token & GUEST_JAVA_BINDER_TAG != 0;
+        let host_minted = self.host_minted_activity_tokens.remove(&token);
         let mut adopted_task = None;
         let (name, placeholder) = match self.ams.adopt_launch_token(token) {
             Some((old, class)) => (class, Some(old)),
-            None if guest_binder => {
+            None if guest_binder || host_minted => {
                 let mut adopted_name = "activity".to_string();
                 if process_tag_of(token) == PRIMARY_PROCESS_TAG
                     && !self
@@ -1661,7 +2098,7 @@ impl AtmsState {
             }
             None => {
                 atms_trace(format!(
-                    "adopt-rejected token={token:#x} (not guest-tagged, no recorded launch)"
+                    "adopt-rejected token={token:#x} (not guest-tagged or host-minted, no recorded launch)"
                 ));
                 return false;
             }
@@ -1677,6 +2114,18 @@ impl AtmsState {
         if let Some(task_id) = adopted_task {
             adopted.task_id = task_id;
         }
+        if let Some(facts) = self.ams.launch_facts_for(token).cloned() {
+            if adopted_task.is_none() {
+                adopted.task_id = facts.task_id;
+            }
+            adopted.launched_from_uid = facts.launched_from_uid;
+            adopted.share_identity = facts.share_identity;
+            if facts.result_to != 0 && facts.result_to != token {
+                adopted.result_to = facts.result_to;
+                adopted.request_code = facts.request_code;
+                adopted.result_who = facts.result_who.clone();
+            }
+        }
         self.activities.push(adopted);
         self.seed_activity_orientation(token);
         self.log_event(
@@ -1688,17 +2137,26 @@ impl AtmsState {
         // `no activity for token 0x0`, so a live run must show it directly.
         eprintln!("acos-services: ActivityManagerAdopt token={token:#x} activity={name}");
         atms_trace(format!(
-            "adopted token={token:#x} activity={name} placeholder={placeholder:?} guest_tagged={guest_binder}"
+            "adopted token={token:#x} activity={name} placeholder={placeholder:?} guest_tagged={guest_binder} host_minted={host_minted}"
         ));
         true
     }
 
-    /// Record the caller of a start that depends on it before it runs: a
-    /// `NEW_TASK | CLEAR_TASK` start, or one with `START_FLAG_ONLY_IF_NEEDED`.
+    /// Clear result links that `FLAG_ACTIVITY_FORWARD_RESULT` moved off a
+    /// source activity (`ActivityStarter` sets `sourceRecord.resultTo = null`).
+    fn apply_result_clears(&mut self) {
+        for token in self.ams.take_result_clears() {
+            if let Some(record) = self.activities.iter_mut().find(|a| a.token == token) {
+                record.result_to = 0;
+            }
+        }
+    }
+
+    /// Record the caller of a start before it runs.
     ///
     /// An activity that starts another from `onCreate` has reported no callback
-    /// yet, so its task does not hold it: the clear would miss it, and it could
-    /// not be compared with the started component. The start's `resultTo` names it.
+    /// yet, so its task does not hold it: the start would have no source, and a
+    /// clear would miss it. The start's `resultTo` names it.
     ///
     /// An adoption can use up a pending launch, so a start with a flag word ACOS
     /// refuses fails here, before it changes anything.
@@ -1708,7 +2166,6 @@ impl AtmsState {
         method: &MethodInfo,
         args: &[Value],
     ) -> Result<()> {
-        const NEW_TASK_CLEAR_TASK: i32 = 0x1000_8000;
         let Some(positions) = crate::ams::start_activity_args(interface, &method.name) else {
             return Ok(());
         };
@@ -1721,10 +2178,9 @@ impl AtmsState {
         };
         let start_flags = args.get(positions.flags).and_then(Value::as_int).unwrap_or(0);
         crate::ams::check_start_flags(start_flags, intent_flags)?;
-        if intent_flags & NEW_TASK_CLEAR_TASK == NEW_TASK_CLEAR_TASK
-            || start_flags & crate::ams::START_FLAG_ONLY_IF_NEEDED != 0
-        {
-            self.adopt_activity(binder_u64(args.get(positions.result_to)));
+        let caller = binder_u64(args.get(positions.result_to));
+        if caller != 0 {
+            self.adopt_activity(caller);
         }
         Ok(())
     }
@@ -2042,9 +2498,10 @@ impl AtmsState {
 
     /// `IActivityClientController.setRequestedOrientation(IBinder token, int)`.
     ///
-    /// Validates the token, the caller identity and the API 34 constant, saves
-    /// the per-token request, and stages a resolved target only when the token
-    /// is the focused live activity.
+    /// Validates the caller identity and the API 34 constant, saves the
+    /// per-token request, and stages a resolved target only when the token is
+    /// the focused live activity. A null, unknown, finished or destroyed token
+    /// is ignored, as in `ActivityClientController.setRequestedOrientation`.
     pub fn set_requested_orientation(
         &mut self,
         token: u64,
@@ -2052,13 +2509,12 @@ impl AtmsState {
         caller_uid: u32,
         caller_pid: i32,
     ) -> Result<()> {
-        let index = self.ensure_known(token)?;
+        let Ok(index) = self.ensure_known(token) else {
+            return Ok(());
+        };
         let record = &self.activities[index];
         if record.finished || record.lifecycle == ActivityLifecycle::Destroyed {
-            return Err(ServiceError::IllegalState {
-                component: "atms",
-                detail: format!("activity token {token:#x} is not live"),
-            });
+            return Ok(());
         }
         if !self.token_accessible(token, caller_uid, caller_pid) {
             return Err(ServiceError::android(
@@ -2127,6 +2583,64 @@ impl AtmsState {
         Ok(self.current_requested_orientation(token))
     }
 
+    fn live_activity_index(&mut self, token: u64) -> Option<usize> {
+        if token == 0 {
+            return None;
+        }
+        let index = self
+            .activities
+            .iter()
+            .position(|a| a.token == token)
+            .or_else(|| {
+                if self.adopt_activity(token) {
+                    self.activities.iter().position(|a| a.token == token)
+                } else {
+                    None
+                }
+            })?;
+        let record = &self.activities[index];
+        if record.finished || record.lifecycle == ActivityLifecycle::Destroyed {
+            return None;
+        }
+        Some(index)
+    }
+
+    /// `IActivityClientController.setShowWhenLocked`.
+    pub fn set_show_when_locked(&mut self, token: u64, show_when_locked: bool) {
+        if let Some(index) = self.live_activity_index(token) {
+            self.activities[index].show_when_locked = show_when_locked;
+        }
+    }
+
+    /// `IActivityClientController.setTurnScreenOn`.
+    pub fn set_turn_screen_on(&mut self, token: u64, turn_screen_on: bool) {
+        if let Some(index) = self.live_activity_index(token) {
+            self.activities[index].turn_screen_on = turn_screen_on;
+        }
+    }
+
+    /// `IActivityClientController.setRecentsScreenshotEnabled`.
+    pub fn set_recents_screenshot_enabled(&mut self, token: u64, enabled: bool) {
+        if let Some(index) = self.live_activity_index(token) {
+            self.activities[index].recents_screenshot_enabled = enabled;
+        }
+    }
+
+    /// Resolve `IActivityClientController.getLaunchedFromUid(IBinder token)`.
+    pub fn get_launched_from_uid(&mut self, token: u64, caller_uid: u32) -> i32 {
+        let Some(index) = self.live_activity_index(token) else {
+            return INVALID_UID;
+        };
+        let record = &self.activities[index];
+        let internal = crate::permissions::app_id(caller_uid) == crate::permissions::SYSTEM_UID;
+        let own = u32::try_from(record.launched_from_uid).ok() == Some(caller_uid);
+        if internal || record.share_identity || own {
+            record.launched_from_uid
+        } else {
+            INVALID_UID
+        }
+    }
+
     /// Report `activityResumed`.
     ///
     /// The app reporting a resume is proof that `onCreate`/`onStart`/`onResume`
@@ -2141,6 +2655,7 @@ impl AtmsState {
             self.activities[index].resumed = false;
             return Ok(());
         }
+        self.saved_instance_states.remove(&token);
         match self.activities[index].lifecycle {
             ActivityLifecycle::Uncreated => {
                 self.transition(token, Transition::Create)?;
@@ -2157,6 +2672,9 @@ impl AtmsState {
                     self.top_of_task(token);
                 }
                 self.enqueue_pending_finishes();
+                if !self.activities[index].finished {
+                    self.after_activity_resumed(token);
+                }
                 self.recompute_orientation_for_top();
                 return Ok(());
             }
@@ -2171,6 +2689,9 @@ impl AtmsState {
         // A launch that a task clear overtook is only destroyable now that its
         // real token is known.
         self.enqueue_pending_finishes();
+        if !self.activities[index].finished {
+            self.after_activity_resumed(token);
+        }
         self.recompute_orientation_for_top();
         Ok(())
     }
@@ -2195,6 +2716,16 @@ impl AtmsState {
     /// before the record moves, and the app's callbacks are the evidence.
     fn top_of_task(&mut self, token: u64) {
         let tag = self.activity_tag(token);
+        let launch_user_leaving = self
+            .ams
+            .launch_facts_for(token)
+            .map_or(true, |facts| facts.intent.flags & crate::ams::NO_USER_ACTION == 0);
+        let user_leaving = self
+            .ams
+            .take_resume_user_leaving(token)
+            .unwrap_or(launch_user_leaving);
+        let shade_overlay = self.is_shade_overlay(token);
+        let resuming_task = self.token_task_id(token);
         let losers: Vec<(u32, u64)> = self
             .tops
             .iter()
@@ -2211,22 +2742,89 @@ impl AtmsState {
                 self.tops.remove(&other_tag);
                 continue;
             };
-            if record.finished {
+            if record.finished
+                || self
+                    .ams
+                    .activities
+                    .iter()
+                    .any(|activity| activity.token == other_token && activity.finished)
+            {
+                // A host-forced finish (task clear or no-history) already
+                // queued this activity's Pause(finished)+Destroy; it must not
+                // also receive the ordinary Pause+Stop of a live top.
                 self.tops.remove(&other_tag);
                 continue;
+            }
+            // A pinned activity stays paused and visible above the fullscreen
+            // task. Switching to Home must not pause or stop it a second time.
+            if self.pip.pinned.as_ref().is_some_and(|p| p.token == other_token) {
+                if self.home_leave_target == Some(other_token) {
+                    self.home_leave_target = None;
+                }
+                self.tops.remove(&other_tag);
+                continue;
+            }
+            if shade_overlay {
+                self.tops.remove(&other_tag);
+                self.previous_top = Some((other_tag, other_token));
+                continue;
+            }
+            let home_leaving = self.home_leave_target == Some(other_token);
+            if home_leaving {
+                self.home_leave_target = None;
             }
             // `resumed` is the flag the app's own `activityResumed` set; a
             // record can be `Started` in this model while the app has already
             // reported the resume, and stock ATMS pauses exactly the activity
             // that is resumed on screen.
-            if record.resumed || matches!(record.lifecycle, ActivityLifecycle::Resumed) {
+            let resumed = record.resumed || matches!(record.lifecycle, ActivityLifecycle::Resumed);
+            // AOSP `Task.startActivityLocked` enables auto-PiP on a task switch
+            // (a new task or another task brought to front), not on an ordinary
+            // start of another activity in the same task.
+            let task_switch = resuming_task.is_some()
+                && self
+                    .token_task_id(other_token)
+                    .is_some_and(|task| Some(task) != resuming_task);
+            let loser_index = self
+                .activities
+                .iter()
+                .position(|a| a.token == other_token);
+            let auto_enter = resumed
+                && user_leaving
+                && task_switch
+                && loser_index.is_some_and(|index| self.can_auto_enter_pip(index, other_token));
+            if auto_enter {
+                let index = loser_index.expect("checked above");
+                let params = self
+                    .pip
+                    .params
+                    .get(&other_token)
+                    .cloned()
+                    .unwrap_or_else(PipParams::empty);
+                if let Ok(true) =
+                    self.pin_activity_in_picture_in_picture(index, other_token, &params, true, true)
+                {
+                    self.tops.remove(&other_tag);
+                    continue;
+                }
+            }
+            if resumed {
                 self.queue_lifecycle(
                     other_tag,
                     other_token,
-                    ClientTransactionItem::PauseActivity { finished: false },
+                    ClientTransactionItem::PauseActivity {
+                        finished: false,
+                        user_leaving,
+                        auto_entering_pip: false,
+                    },
                 );
             }
-            if matches!(
+            if home_leaving && resumed {
+                // Stock lets an activity enter PiP from `onUserLeaveHint`/
+                // `onPictureInPictureRequested` before it stops: defer the stop
+                // until `activityPaused` reports whether it entered PiP.
+                self.home_leave_paused = Some(other_token);
+            } else if matches!(
                 record.lifecycle,
                 ActivityLifecycle::Resumed | ActivityLifecycle::Started | ActivityLifecycle::Paused
             ) {
@@ -2258,6 +2856,107 @@ impl AtmsState {
             .unwrap_or_else(|| process_tag_of(token))
     }
 
+    /// The task an activity token belongs to, from the task table or launch facts.
+    fn token_task_id(&self, token: u64) -> Option<i32> {
+        self.ams
+            .activities
+            .iter()
+            .find(|a| a.token == token)
+            .map(|a| a.task_id)
+            .or_else(|| self.ams.launch_facts_for(token).map(|facts| facts.task_id))
+            .or_else(|| {
+                self.activities
+                    .iter()
+                    .find(|a| a.token == token)
+                    .map(|a| a.task_id)
+            })
+    }
+
+    /// Whether the activity at `index` may auto-enter PiP when its task loses
+    /// focus (`TaskFragment.startPausing` / `checkEnterPictureInPictureState`).
+    fn can_auto_enter_pip(&self, index: usize, token: u64) -> bool {
+        self.pip.pinned.is_none()
+            && self.supports_picture_in_picture
+            && self.activity_supports_picture_in_picture(index)
+            && self.pip_task_is_fullscreen(self.activities[index].task_id)
+            && self
+                .pip
+                .params
+                .get(&token)
+                .is_some_and(PipParams::is_auto_enter_enabled)
+    }
+
+    /// AOSP `Task.startActivityLocked` + `TaskFragment.startPausing`: a start
+    /// into a **different task** marks the resumed foreground activity as a PiP
+    /// candidate, and pausing it enters PiP when `autoEnterEnabled` is set and
+    /// the launch does not carry `FLAG_ACTIVITY_NO_USER_ACTION`. Same-task
+    /// starts keep the ordinary user-leaving pause instead.
+    ///
+    /// Returns true when the start belongs to the primary guest's own local
+    /// launch: the host pins the old task now but the guest schedules the stock
+    /// `PauseActivityItem(autoEnteringPip=true)` itself.
+    fn auto_enter_pip_on_start(
+        &mut self,
+        old_token: u64,
+        launch: &crate::ams::PendingLaunch,
+    ) -> bool {
+        if launch.intent.flags & crate::ams::NO_USER_ACTION != 0 {
+            return false;
+        }
+        let Some(old_index) = self.activities.iter().position(|a| a.token == old_token) else {
+            return false;
+        };
+        let record = &self.activities[old_index];
+        let resumed = record.resumed || matches!(record.lifecycle, ActivityLifecycle::Resumed);
+        if !resumed
+            || record.finished
+            || self
+                .ams
+                .activities
+                .iter()
+                .any(|a| a.token == old_token && a.finished)
+        {
+            return false;
+        }
+        if self.token_task_id(old_token) == Some(launch.task_id) {
+            return false;
+        }
+        if !self.can_auto_enter_pip(old_index, old_token) {
+            return false;
+        }
+        let local_primary = launch.origin == crate::ams::LaunchOrigin::Guest
+            && launch.caller_tag == Some(PRIMARY_PROCESS_TAG)
+            && self.primary_package.as_deref() == Some(launch.package.as_str());
+        let params = self
+            .pip
+            .params
+            .get(&old_token)
+            .cloned()
+            .unwrap_or_else(PipParams::empty);
+        let pinned = self
+            .pin_activity_in_picture_in_picture(
+                old_index,
+                old_token,
+                &params,
+                true,
+                !local_primary,
+            )
+            .unwrap_or(false);
+        if pinned && local_primary {
+            self.auto_pip_pending.insert(launch.token);
+        }
+        local_primary && pinned
+    }
+
+    /// Whether `token` is the notification shade overlay rather than a
+    /// full-screen activity.
+    fn is_shade_overlay(&self, token: u64) -> bool {
+        self.activity_component(token).is_some_and(|(package, class)| {
+            package == crate::modules::notifications::SHADE_PACKAGE
+                && class == crate::modules::notifications::SHADE_ACTIVITY
+        })
+    }
+
     /// Queue the lifecycle items a start left behind: the teardown of the
     /// activities it cleared ([`Self::enqueue_pending_finishes`]), then
     /// `ResumeActivityItem` for any existing stopped/paused tasks brought to
@@ -2268,7 +2967,84 @@ impl AtmsState {
         for token in resumes {
             let tag = self.activity_tag(token);
             self.withdraw_pending_pause_stop(tag, token);
+            let user_leaving = self.ams.resume_user_leaving(token).unwrap_or(true);
+            self.pause_process_top_for(tag, token, user_leaving);
             self.queue_lifecycle(tag, token, ClientTransactionItem::ResumeActivity);
+        }
+    }
+
+    /// Pause the top activity of process `tag` before the host resumes or creates
+    /// `next` over it in the same process (`TaskFragment.startPausing`).
+    ///
+    /// [`Self::top_of_task`] does this for the top of another process. The guest
+    /// stops the paused activity after `next` resumes: it reads the new order from
+    /// [`Self::foreground_chain`]. A top that is not in a fullscreen task stays
+    /// resumed beside `next`.
+    pub fn pause_process_top_for(&mut self, tag: u32, next: u64, user_leaving: bool) {
+        let resumed =
+            |a: &ActivityRecord| a.resumed || a.lifecycle == ActivityLifecycle::Resumed;
+        if self.activities.iter().any(|a| a.token == next && resumed(a)) {
+            return;
+        }
+        let top = self.tops.get(&tag).copied().filter(|top| *top != next);
+        let running = top.and_then(|top| self.activities.iter().find(|a| a.token == top));
+        let Some((top, task)) = running
+            .filter(|a| !a.finished && resumed(a))
+            .map(|a| (a.token, a.task_id))
+        else {
+            return;
+        };
+        if self.pip_task_is_fullscreen(self.token_task_id(top).unwrap_or(task)) {
+            self.queue_lifecycle(
+                tag,
+                top,
+                ClientTransactionItem::PauseActivity {
+                    finished: false,
+                    user_leaving,
+                    auto_entering_pip: false,
+                },
+            );
+        }
+    }
+
+    /// The unfinished activities of process `tag`, top first and without a pinned
+    /// one, when `token` is the top one or has finished. Empty when `token` is
+    /// covered, such as an activity that resumes late under a newer launch.
+    pub fn foreground_chain(&self, tag: u32, token: u64) -> Vec<u64> {
+        let package = self
+            .processes
+            .iter()
+            .find(|p| p.tag == tag)
+            .map(|p| p.package_name.as_str());
+        let chain: Vec<u64> = self
+            .ams
+            .tasks
+            .iter()
+            .rev()
+            .flat_map(|task| task.activities.iter().rev())
+            .copied()
+            .filter(|token| self.pip.pinned.as_ref().is_none_or(|p| p.token != *token))
+            .filter(|token| {
+                self.ams.activities.iter().any(|a| {
+                    a.token == *token
+                        && !a.finished
+                        && if self.activities.iter().any(|known| known.token == *token) {
+                            process_tag_of(*token) == tag
+                        } else {
+                            Some(a.package.as_str()) == package
+                        }
+                })
+            })
+            .collect();
+        let finished = !self
+            .ams
+            .activities
+            .iter()
+            .any(|a| a.token == token && !a.finished);
+        if finished || chain.first() == Some(&token) {
+            chain
+        } else {
+            Vec::new()
         }
     }
 
@@ -2294,6 +3070,7 @@ impl AtmsState {
             };
             let destroyed = record.lifecycle == ActivityLifecycle::Destroyed;
             let resumed = record.resumed || record.lifecycle == ActivityLifecycle::Resumed;
+            let after_resume = self.ams.cleared_by_top.remove(&token) && resumed;
             record.finished = true;
             record.result_to = 0;
             for other in &mut self.activities {
@@ -2312,16 +3089,207 @@ impl AtmsState {
                 self.queue_lifecycle(
                     tag,
                     token,
-                    ClientTransactionItem::PauseActivity { finished: true },
+                    ClientTransactionItem::PauseActivity {
+                        finished: true,
+                        user_leaving: false,
+                        auto_entering_pip: false,
+                    },
                 );
             }
-            self.queue_lifecycle(
-                tag,
-                token,
-                ClientTransactionItem::DestroyActivity { finished: true },
-            );
+            if after_resume {
+                self.destroy_after_resume.push(token);
+            } else {
+                self.queue_lifecycle(
+                    tag,
+                    token,
+                    ClientTransactionItem::DestroyActivity { finished: true },
+                );
+            }
             self.mark_process_active(tag);
         }
+        for route in std::mem::take(&mut self.ams.cancelled_results) {
+            let caller = route.result_to;
+            self.pending_results.push(route);
+            if self.activities.iter().any(|a| a.token == caller && a.resumed) {
+                self.send_pending_results(caller);
+            }
+        }
+    }
+
+    /// The successor of a cleared activity resumed: destroy the activity
+    /// (`ActivityTaskSupervisor.processStoppingAndFinishingActivities`) and hand
+    /// `token` the cancelled results it still waits for.
+    fn after_activity_resumed(&mut self, token: u64) {
+        for cleared in std::mem::take(&mut self.destroy_after_resume) {
+            self.queue_lifecycle(
+                self.activity_tag(cleared),
+                cleared,
+                ClientTransactionItem::DestroyActivity { finished: true },
+            );
+        }
+        self.send_pending_results(token);
+        self.deliver_stored_activity_results(token);
+    }
+
+    /// Emit activity results queued for `token` through `Activity.createPendingResult`.
+    fn deliver_stored_activity_results(&mut self, token: u64) {
+        let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.stored_activity_results)
+            .into_iter()
+            .partition(|item| item.target == token);
+        self.stored_activity_results = waiting;
+        for item in ready {
+            if self.activity_result_ready(token) {
+                self.emit_activity_result(item);
+            } else if self
+                .activities
+                .iter()
+                .any(|activity| activity.token == token && !activity.finished)
+            {
+                self.stored_activity_results.push(item);
+            } else {
+                self.log_event(
+                    "ActivityManagerResult",
+                    acos_protocol::LogLevel::Warn,
+                    format!("createPendingResult result for token={token:#x} dropped: activity is gone or finished"),
+                );
+            }
+        }
+    }
+
+    fn activity_result_ready(&self, token: u64) -> bool {
+        let Some(record) = self.activities.iter().find(|activity| activity.token == token) else {
+            return false;
+        };
+        if record.finished {
+            return false;
+        }
+        let resumed = record.resumed || record.lifecycle == ActivityLifecycle::Resumed;
+        if !resumed {
+            return false;
+        }
+        let tag = self.activity_tag(token);
+        self.processes
+            .iter()
+            .any(|process| process.tag == tag && process.attached && process.app_thread.is_some())
+    }
+
+    /// Deliver one `createPendingResult` result to its target activity.
+    fn emit_activity_result(&mut self, item: crate::ams::PendingActivityResult) {
+        let data_intent = match item.data.as_ref() {
+            Some(facts) => match crate::client_transaction::intent(facts) {
+                Ok(intent) => Some(intent),
+                Err(error) => {
+                    self.log_event(
+                        "ActivityManagerResult",
+                        acos_protocol::LogLevel::Warn,
+                        format!("result data Intent could not be encoded: {error}"),
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
+        let info = crate::client_transaction::result_info(
+            item.who.as_deref(),
+            item.request_code,
+            item.result_code,
+            data_intent,
+        );
+        let result = crate::client_transaction::activity_result_item(vec![info]);
+        let transaction = crate::client_transaction::client_transaction(
+            Some(acos_parcel::BinderId(item.target)),
+            None,
+            vec![result],
+        );
+        let tag = self.activity_tag(item.target);
+        self.log_event(
+            "ActivityManagerResult",
+            acos_protocol::LogLevel::Debug,
+            format!(
+                "tag={tag} token={:#x} ActivityResultItem(request={}, code={}, who={:?})",
+                item.target, item.request_code, item.result_code, item.who
+            ),
+        );
+        self.pending_lifecycle_calls.push(PendingLifecycleCall {
+            tag,
+            token: item.target,
+            item: ClientTransactionItem::ActivityResult,
+            method: "scheduleTransaction".into(),
+            args: vec![Value::TypedObject(transaction)],
+        });
+    }
+
+    /// Drain activity results the AMS queued from `createPendingResult` senders.
+    pub fn flush_pending_activity_results(&mut self) {
+        let incoming = std::mem::take(&mut self.ams.pending_activity_results);
+        for item in incoming {
+            self.deliver_or_store_activity_result(item);
+        }
+        let stored = std::mem::take(&mut self.stored_activity_results);
+        for item in stored {
+            self.deliver_or_store_activity_result(item);
+        }
+    }
+
+    fn deliver_or_store_activity_result(&mut self, item: crate::ams::PendingActivityResult) {
+        if self.activity_result_ready(item.target) {
+            self.emit_activity_result(item);
+        } else if self
+            .activities
+            .iter()
+            .any(|activity| activity.token == item.target && !activity.finished)
+        {
+            self.stored_activity_results.push(item);
+        } else {
+            self.log_event(
+                "ActivityManagerResult",
+                acos_protocol::LogLevel::Warn,
+                format!(
+                    "createPendingResult result for token={:#x} dropped: activity is gone or finished",
+                    item.target
+                ),
+            );
+        }
+    }
+
+    fn send_pending_results(&mut self, token: u64) {
+        if let Some(item) = self.take_pending_results(token) {
+            self.pending_lifecycle_calls.push(PendingLifecycleCall {
+                tag: self.activity_tag(token),
+                token,
+                item: ClientTransactionItem::ResumeActivity,
+                method: "scheduleTransaction".into(),
+                args: vec![Value::TypedObject(crate::client_transaction::client_transaction(
+                    Some(acos_parcel::BinderId(token)),
+                    None,
+                    vec![item],
+                ))],
+            });
+        }
+    }
+
+    /// The `ActivityResultItem` of the cancelled requests of `token`, if any.
+    pub(crate) fn take_pending_results(&mut self, token: u64) -> Option<Parcelable> {
+        let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_results)
+            .into_iter()
+            .partition(|route| route.result_to == token);
+        self.pending_results = waiting;
+        if ready.is_empty() {
+            return None;
+        }
+        Some(crate::client_transaction::activity_result_item(
+            ready
+                .iter()
+                .map(|route| {
+                    crate::client_transaction::result_info(
+                        route.result_who.as_deref(),
+                        route.request_code,
+                        0,
+                        None,
+                    )
+                })
+                .collect(),
+        ))
     }
 
     /// Queue one lifecycle item for process `tag`'s `IApplicationThread`.
@@ -2355,10 +3323,10 @@ impl AtmsState {
     /// activity below the finished one belongs to **another** process, the host
     /// is the only one that can reach it, so it queues one
     /// `ResumeActivityItem` for that process — the item stock ATMS sends.
-    fn resume_below_after_finish(&mut self, finished: u64) {
+    /// The activity that becomes top after `finished` leaves its task.
+    fn next_below_finished(&self, finished: u64) -> Option<u64> {
         let finished_tag = self.activity_tag(finished);
-        let next = self
-            .ams
+        self.ams
             .tasks
             .iter()
             .rev()
@@ -2372,21 +3340,56 @@ impl AtmsState {
                 self.previous_top
                     .filter(|(tag, _)| *tag != finished_tag)
                     .map(|(_, token)| token)
-            });
+            })
+    }
+
+    fn resume_below_after_finish(&mut self, finished: u64) {
+        let finished_tag = self.activity_tag(finished);
+        let next = self.next_below_finished(finished);
         let Some(next) = next else { return };
         let next_tag = self.activity_tag(next);
-        if next_tag == finished_tag {
-            return;
-        }
         let alive = self
             .activities
             .iter()
             .any(|a| a.token == next && !a.finished);
+        if alive {
+            // A result kept for `next` (a forwarded result whose original caller
+            // was not below the finished activity) travels with this resume,
+            // matching `TaskFragment.resumeTopActivity` sending stored results.
+            let pending: Vec<u64> = self
+                .activities
+                .iter()
+                .filter(|a| {
+                    a.finished
+                        && !a.result_delivered
+                        && a.request_code >= 0
+                        && a.result_to == next
+                        && a.result_to != a.token
+                })
+                .map(|a| a.token)
+                .collect();
+            if !pending.is_empty() {
+                for token in pending {
+                    self.deliver_result(token);
+                }
+                return;
+            }
+        }
         if !alive {
+            self.relaunch_dead_activity(next);
             return;
         }
+        if next_tag == finished_tag {
+            return;
+        }
+        let already_resumed = self.is_shade_overlay(finished)
+            && self.activities.iter().any(|a| {
+                a.token == next && (a.resumed || a.lifecycle == ActivityLifecycle::Resumed)
+            });
         self.withdraw_pending_pause_stop(next_tag, next);
-        self.queue_lifecycle(next_tag, next, ClientTransactionItem::ResumeActivity);
+        if !already_resumed {
+            self.queue_lifecycle(next_tag, next, ClientTransactionItem::ResumeActivity);
+        }
         self.tops.insert(next_tag, next);
         self.publish_top(next_tag);
         // MPROC5c: the finished process just went to the background, so its idle
@@ -2394,6 +3397,46 @@ impl AtmsState {
         self.mark_process_active(next_tag);
         self.mark_process_active(finished_tag);
         self.recompute_orientation_for_top();
+    }
+
+    /// Relaunch the previous activity of a task when its process has died.
+    ///
+    /// Stock ATMS keeps the task's `ActivityRecord` after a process death and
+    /// starts its process again with the saved instance state when it returns
+    /// to the top. ACOS drops the ATMS record on process death, so the launch
+    /// facts and saved state kept in `AmsState`/`AtmsState` rebuild the launch.
+    fn relaunch_dead_activity(&mut self, token: u64) {
+        let tag = self.activity_tag(token);
+        let Some(facts) = self.ams.launch_facts_for(token).cloned() else {
+            self.log_event(
+                "ActivityManagerLifecycle",
+                acos_protocol::LogLevel::Debug,
+                format!("tag={tag} token={token:#x} dead activity has no launch facts; not relaunched"),
+            );
+            return;
+        };
+        if tag == PRIMARY_PROCESS_TAG {
+            self.log_event(
+                "ActivityManagerLifecycle",
+                acos_protocol::LogLevel::Warn,
+                format!("tag={tag} token={token:#x} primary activity died; not relaunched"),
+            );
+            return;
+        }
+        let saved = self.saved_instance_states.get(&token).cloned().unwrap_or_default();
+        let mut launch = facts;
+        launch.token = token;
+        launch.state = saved.state;
+        launch.persistent_state = saved.persistent_state;
+        self.ams
+            .request_process(&launch.package, &launch.class, "relaunchActivity");
+        self.ams.pending_launches.push(launch);
+        self.previous_top = None;
+        self.log_event(
+            "ActivityManagerLifecycle",
+            acos_protocol::LogLevel::Info,
+            format!("tag={tag} token={token:#x} relaunching activity after process death"),
+        );
     }
 
     /// U4: when the top process dies, its activities are gone; resume the
@@ -2439,8 +3482,38 @@ impl AtmsState {
 
     /// Report `activityPaused`.
     pub fn activity_paused(&mut self, token: u64) -> Result<()> {
-        self.ensure_known(token)?;
-        self.transition(token, Transition::Pause).map(|_| ())
+        let index = self.ensure_known(token)?;
+        // AOSP `ActivityRecord.activityPaused` ignores a report from an
+        // activity that is no longer the pausing one (an app that starts and
+        // immediately finishes, or a late callback after pause). The state is
+        // already Paused or later, so there is nothing to transition.
+        if let Some(record) = self.activities.iter().find(|a| a.token == token) {
+            if matches!(
+                record.lifecycle,
+                ActivityLifecycle::Paused
+                    | ActivityLifecycle::Stopped
+                    | ActivityLifecycle::Destroyed
+            ) {
+                return Ok(());
+            }
+        }
+        self.transition(token, Transition::Pause)?;
+        if self.home_leave_paused == Some(token) {
+            self.home_leave_paused = None;
+            let pinned = self.pip.pinned.as_ref().is_some_and(|p| p.token == token);
+            if !pinned && !self.activities[index].finished {
+                let tag = self.activity_tag(token);
+                self.queue_lifecycle(
+                    tag,
+                    token,
+                    ClientTransactionItem::StopActivity { show_window: false },
+                );
+            }
+        }
+        if self.activities[index].finished {
+            self.deliver_result(token);
+        }
+        Ok(())
     }
 
     /// Report `activityStopped` (with saved state).
@@ -2457,7 +3530,24 @@ impl AtmsState {
     /// Destroyed` on proc-b's finish). AOSP's answer is the honest one; ACOS
     /// must not turn it into a structured error.
     pub fn activity_stopped(&mut self, token: u64, saved_clicks: Option<u32>) -> Result<()> {
-        let index = self.ensure_known(token)?;
+        self.activity_stopped_with_state(token, SavedInstanceState::default(), saved_clicks)
+    }
+
+    /// Report `activityStopped` with the state bundle the app saved.
+    pub fn activity_stopped_with_state(
+        &mut self,
+        token: u64,
+        saved: SavedInstanceState,
+        saved_clicks: Option<u32>,
+    ) -> Result<()> {
+        let Some(index) = self.activities.iter().position(|a| a.token == token) else {
+            self.log_event(
+                "ActivityManagerStopped",
+                acos_protocol::LogLevel::Debug,
+                format!("token={token:#x} unknown record; stop ignored (stock logs and returns)"),
+            );
+            return Ok(());
+        };
         if self.activities[index].lifecycle == ActivityLifecycle::Destroyed {
             self.log_event(
                 "ActivityManagerStopped",
@@ -2466,26 +3556,32 @@ impl AtmsState {
             );
             return Ok(());
         }
-        // SYSUI4: AOSP's `ActivityRecord.activityStopped` only accepts a stop
-        // while the record is stopping (`isStopping`); for anything else it logs
-        // "Activity reported stop, but no longer stopping" and returns. The
-        // guest produces that order itself: `handleStopActivity` defers the
-        // report into a `PendingTransactionActions.StopInfo` runnable, so when
-        // the caller is resumed by its result delivery before that runnable
-        // runs, its stop arrives for a `Resumed` record. With a
-        // start-then-finish-in-`onCreate` dialog this is the normal order, not
-        // an app error (`sysui1-permission-pregranted` measured
-        // `illegal transition Stop from Resumed`).
-        if self.activities[index].lifecycle == ActivityLifecycle::Resumed {
+        if !matches!(
+            self.activities[index].lifecycle,
+            ActivityLifecycle::Started | ActivityLifecycle::Paused
+        ) {
             self.log_event(
                 "ActivityManagerStopped",
                 acos_protocol::LogLevel::Debug,
                 format!(
-                    "token={token:#x} stop for a resumed activity ignored (stock: no longer \
-                     stopping)"
+                    "token={token:#x} stop for {:?} ignored (stock: no longer stopping)",
+                    self.activities[index].lifecycle
                 ),
             );
             return Ok(());
+        }
+        if saved.state.is_some() {
+            let entry = self.saved_instance_states.entry(token).or_default();
+            entry.state = saved.state;
+            if saved.description.is_some() {
+                entry.description = saved.description;
+            }
+        }
+        if saved.persistent_state.is_some() {
+            self.saved_instance_states
+                .entry(token)
+                .or_default()
+                .persistent_state = saved.persistent_state;
         }
         if let Some(clicks) = saved_clicks {
             self.save_instance_state(token, clicks);
@@ -2496,6 +3592,7 @@ impl AtmsState {
     /// Report `activityDestroyed`.
     pub fn activity_destroyed(&mut self, token: u64) -> Result<()> {
         self.ensure_known(token)?;
+        self.saved_instance_states.remove(&token);
         self.transition(token, Transition::Destroy)?;
         self.discard_queued_orientation_for(token);
         // MPROC7: the activity is gone; the result it set (if any) is final and
@@ -2628,19 +3725,24 @@ impl AtmsState {
         let Some(sink) = self.system_ui_result_sink.get() else {
             return;
         };
-        let senders = sink(facts);
-        if senders.is_empty() {
+        let fires = sink(facts);
+        if fires.is_empty() {
             return;
         }
-        for sender in senders {
+        for fire in fires {
+            let fill_in = match fire.fill_in.as_ref() {
+                Some(facts) => crate::pending_intent::FillIn::Intent(facts),
+                None => crate::pending_intent::FillIn::None,
+            };
             let outcome = self
                 .ams
-                .send_pending_intent_with_fill_in(sender, 0, crate::pending_intent::FillIn::None);
+                .send_pending_intent_with_fill_in(fire.sender, 0, fill_in);
             self.log_event(
                 "NotificationShade",
                 acos_protocol::LogLevel::Info,
                 format!(
-                    "shade tap token={token:#x} fired sender={sender}: {}",
+                    "shade result token={token:#x} fired sender={}: {}",
+                    fire.sender,
                     match &outcome {
                         Ok(evidence) => match &evidence.outcome {
                             Ok(status) => format!("start_result={status}"),
@@ -2687,6 +3789,7 @@ impl AtmsState {
         }
         self.activities[index].finished = true;
         self.activities[index].result_code = result_code;
+        self.saved_instance_states.remove(&token);
         if result_data.is_some() {
             self.activities[index].result_data = result_data;
         }
@@ -2720,10 +3823,46 @@ impl AtmsState {
         self.mark_process_active(self.activity_tag(token));
         // MPROC7: when the caller waits for a result, its resume travels with
         // that result (`ActivityResultItem` + `ResumeActivityItem`, stock ATMS's
-        // shape), not as a second, earlier resume.
+        // shape), not as a second, earlier resume. AOSP only returns that
+        // result to the caller when the caller is the activity the finished one
+        // uncovers (`TaskFragment.resumeTopActivity`); if another activity sits
+        // between them (Markor -> Settings -> permission dialog), the result
+        // stays pending on the finished record and the activity directly below
+        // resumes first.
         let result_to = self.activities[index].result_to;
-        let owes_result = result_to != 0 && result_to != token;
-        if owes_result {
+        // AOSP `ActivityStarter.executeRequest`: only `startActivityForResult`
+        // (`requestCode >= 0`) sets `resultTo`; a plain `startActivity` passes
+        // the caller token with `requestCode == -1` and never receives a result.
+        let owes_result = result_to != 0
+            && result_to != token
+            && self.activities[index].request_code >= 0;
+        // AOSP `ActivityStarter` transfers the result target with
+        // FORWARD_RESULT. When the result caller is not the activity directly
+        // below, the below activity resumes now and the result stays pending
+        // until that caller is next top (`ActivityRecord.sendResult`).
+        let next_below = self.next_below_finished(token);
+        let deferred_result = owes_result && next_below.is_some_and(|next| next != result_to);
+        // A caller whose process died is restarted when its result route
+        // returns to the top. `finishActivity` only marks the activity
+        // finished; the caller relaunch waits for `activityDestroyed`.
+        let dead_caller = result_to != 0
+            && result_to != token
+            && next_below == Some(result_to)
+            && !self
+                .activities
+                .iter()
+                .any(|a| a.token == result_to && !a.finished);
+        if dead_caller {
+            self.log_event(
+                "ActivityManagerResult",
+                acos_protocol::LogLevel::Debug,
+                format!(
+                    "token={token:#x} finished code={result_code} -> dead result_to={result_to:#x} \
+                     request={}",
+                    self.activities[index].request_code
+                ),
+            );
+        } else if owes_result && !deferred_result {
             self.log_event(
                 "ActivityManagerResult",
                 acos_protocol::LogLevel::Debug,
@@ -2741,6 +3880,81 @@ impl AtmsState {
         }
         self.recompute_orientation_for_top();
         Ok(())
+    }
+
+    /// `finishActivityAffinity`: finish `token` and the activities below it in
+    /// its task with the same manifest task affinity, top to bottom.
+    pub fn finish_activity_affinity(&mut self, token: u64) -> Result<bool> {
+        let Some(index) = self.activities.iter().position(|a| a.token == token) else {
+            return Ok(false);
+        };
+        if self.activities[index].finished {
+            return Ok(true);
+        }
+        let Some((package, class)) = self.activity_component(token) else {
+            return Ok(false);
+        };
+        let target_affinity = self
+            .ams
+            .manifests
+            .activity_affinity(&package, &class)
+            .map(str::to_string);
+        let Some(task_id) = self.token_task_id(token) else {
+            self.finish_activity(token, 0, None)?;
+            return Ok(true);
+        };
+        let task_tokens: Vec<u64> = self
+            .ams
+            .tasks
+            .iter()
+            .find(|t| t.id == task_id)
+            .map(|t| t.activities.clone())
+            .unwrap_or_default();
+        let mut to_finish = Vec::new();
+        let mut started = false;
+        for tkn in task_tokens.iter().rev() {
+            if *tkn == token {
+                started = true;
+            }
+            if !started {
+                continue;
+            }
+            let same = match self.activity_component(*tkn) {
+                Some((p, c)) => self
+                    .ams
+                    .manifests
+                    .activity_affinity(&p, &c)
+                    .map(str::to_string)
+                    == target_affinity,
+                None => false,
+            };
+            if !same {
+                break;
+            }
+            to_finish.push(*tkn);
+        }
+        if !to_finish.contains(&token) {
+            to_finish.push(token);
+        }
+        for tkn in to_finish {
+            self.finish_activity(tkn, 0, None)?;
+        }
+        Ok(true)
+    }
+
+    /// Whether the host recorded `token` as finished.
+    #[must_use]
+    pub fn is_activity_finished(&self, token: u64) -> bool {
+        self.activities
+            .iter()
+            .find(|a| a.token == token)
+            .is_some_and(|a| a.finished)
+            || self
+                .ams
+                .activities
+                .iter()
+                .find(|a| a.token == token)
+                .is_some_and(|a| a.finished)
     }
 
     /// MPROC7: deliver a finished activity's result to its caller.
@@ -2769,6 +3983,18 @@ impl AtmsState {
             return;
         }
         let caller = record.result_to;
+        // Keep the result on the caller until the caller is the next top
+        // activity; the activity below resumes first (AOSP forward-result).
+        if let Some(next) = self.next_below_finished(token) {
+            if next != caller {
+                if trace {
+                    eprintln!(
+                        "ACOSATMS result deferred token={token:#x} caller={caller:#x} next={next:#x}"
+                    );
+                }
+                return;
+            }
+        }
         let request_code = record.request_code;
         let result_who = record.result_who.clone();
         let result_code = record.result_code;
@@ -2791,6 +4017,21 @@ impl AtmsState {
                     "result for token={caller:#x} belongs to process {tag}, which is not attached"
                 ),
             );
+            // A result to a caller whose process died is stock's relaunch case:
+            // the activity comes back with its saved instance state instead of
+            // the result being dropped. Mark it delivered so activityDestroyed's
+            // second call cannot queue a duplicate launch.
+            if tag != PRIMARY_PROCESS_TAG && self.ams.launch_facts_for(caller).is_some() {
+                self.relaunch_dead_activity(caller);
+                if let Some(record) = self.activities.get_mut(index) {
+                    record.result_delivered = true;
+                }
+            }
+            return;
+        }
+        // A plain `startActivity` passes the caller token with requestCode -1:
+        // it has no result to deliver, only the dead-caller relaunch above.
+        if request_code < 0 {
             return;
         }
         let data_intent = match data {
@@ -3074,15 +4315,40 @@ impl AtmsState {
             .map(|a| a.lifecycle)
     }
     pub fn app_task_ids(&self, package: &str) -> Vec<i32> {
+        self.app_task_ids_for(package, acos_parcel::calling_uid())
+    }
+
+    /// `RecentTasks.getAppTasksList(uid, package)`: the caller's tasks whose
+    /// base package matches `package`, front to back.
+    pub fn app_task_ids_for(&self, package: &str, calling_uid: u32) -> Vec<i32> {
         if package.is_empty() {
             return Vec::new();
         }
-        let mut ids = Vec::new();
-        for task in &self.ams.tasks {
-            let matches = task
-                .activities
+        let allowed_by_uid = calling_uid == 0
+            || calling_uid == crate::permissions::SYSTEM_UID
+            || self.ams.package_matches_uid(package, calling_uid)
+            || self
+                .processes
                 .iter()
-                .any(|token| self.activity_package(*token).as_deref() == Some(package));
+                .any(|p| p.package_name == package && p.uid as u32 == calling_uid);
+        if !allowed_by_uid {
+            return Vec::new();
+        }
+        let mut ids = Vec::new();
+        for task_id in self.ams.ordered_recent_task_ids() {
+            let Some(task) = self.ams.task_by_id(task_id) else {
+                continue;
+            };
+            let base_package = task
+                .base_intent
+                .as_ref()
+                .and_then(|intent| intent.component.as_ref().map(|(package, _)| package.as_str()))
+                .or_else(|| task.root.as_ref().map(|root| root.package.as_str()));
+            let matches = base_package == Some(package)
+                || task
+                    .activities
+                    .iter()
+                    .any(|token| self.activity_package(*token).as_deref() == Some(package));
             if matches && !ids.contains(&task.id) {
                 ids.push(task.id);
             }
@@ -3204,6 +4470,7 @@ impl AtmsState {
     /// Removing a background task does not pause or resume anything.
     pub fn remove_task(&mut self, task_id: i32) -> bool {
         let exists = self.ams.tasks.iter().any(|t| t.id == task_id)
+            || self.ams.retained_tasks.iter().any(|t| t.id == task_id)
             || self
                 .activities
                 .iter()
@@ -3243,6 +4510,8 @@ impl AtmsState {
             .copied()
             .find(|token| removed_tokens.contains(token) && live.contains(token));
         self.ams.tasks.retain(|t| t.id != task_id);
+        self.ams.retained_tasks.retain(|t| t.id != task_id);
+        self.ams.forget_task_recency(task_id);
         self.ams.activities.retain(|a| a.task_id != task_id);
         for activity in self
             .activities
@@ -3268,6 +4537,7 @@ impl AtmsState {
                 activity.result_to = 0;
             } else if activity.task_id == task_id
                 && activity.result_to != activity.token
+                && activity.request_code >= 0
                 && live.contains(&activity.token)
             {
                 activity.result_code = 0;
@@ -3338,7 +4608,11 @@ impl AtmsState {
                 self.queue_lifecycle(
                     process_tag_of(top),
                     top,
-                    ClientTransactionItem::PauseActivity { finished: true },
+                    ClientTransactionItem::PauseActivity {
+                        finished: true,
+                        user_leaving: false,
+                        auto_entering_pip: false,
+                    },
                 );
             }
             if let Some(next) = next {
@@ -3381,10 +4655,13 @@ impl AtmsState {
         true
     }
 
-    pub fn recent_task_info(&self, task_id: i32) -> Option<Parcelable> {
+    /// The 45 `TaskInfo` fields shared by `RecentTaskInfo` (after its 6 own
+    /// fields) and `RunningTaskInfo` (after its deprecated `id`).
+    fn task_info_values(&self, task_id: i32) -> Option<Vec<Value>> {
+        let task = self.ams.task_by_id(task_id);
         let tokens = self.task_tokens(task_id);
         let has_task = !tokens.is_empty()
-            || self.ams.tasks.iter().any(|t| t.id == task_id)
+            || task.is_some()
             || self
                 .activities
                 .iter()
@@ -3402,17 +4679,24 @@ impl AtmsState {
             ),
             None => Parcelable::Null,
         };
-        let root = tokens.first().and_then(|token| self.activity_component(*token));
+        let task_root = task
+            .and_then(|t| t.root.as_ref())
+            .map(|root| (root.package.clone(), root.class.clone()));
+        let root = tokens
+            .first()
+            .and_then(|token| self.activity_component(*token))
+            .or(task_root);
         let top = tokens
             .last()
             .and_then(|token| self.activity_component(*token))
-            .or_else(|| root.clone());
+            .or_else(|| (!tokens.is_empty()).then(|| root.clone()).flatten());
         let base_component = component_value(&root);
         let top_component = component_value(&top);
-        let base_intent = root
-            .as_ref()
-            .map(|(package, class)| crate::ams::IntentFacts::explicit(package, class).to_parcelable())
-            .unwrap_or_else(|| crate::ams::IntentFacts::default().to_parcelable());
+        let base_intent = task
+            .and_then(|t| t.base_intent.clone())
+            .or_else(|| root.as_ref().map(|(package, class)| crate::ams::IntentFacts::explicit(package, class)))
+            .unwrap_or_default()
+            .to_parcelable();
         let live: Vec<&ActivityRecord> = self
             .activities
             .iter()
@@ -3437,63 +4721,1580 @@ impl AtmsState {
             .unwrap_or(0);
         let last_active = crate::intents::now_ms() as i64;
         let configuration = crate::client_transaction::process_configuration();
+        Some(vec![
+            Value::Int(0),
+            Value::Int(task_id),
+            Value::Int(display_id),
+            Value::Bool(is_running),
+            Value::Parcelable(base_intent),
+            Value::Parcelable(base_component.clone()),
+            Value::Parcelable(top_component),
+            Value::Parcelable(Parcelable::Null),
+            Value::Parcelable(base_component),
+            Value::Int(num_activities),
+            Value::Long(last_active),
+            Value::Parcelable(Parcelable::Null),
+            Value::Bool(true),
+            Value::Int(2),
+            Value::Parcelable(configuration),
+            Value::Binder(None),
+            Value::Int(1),
+            Value::Parcelable(Parcelable::Null),
+            Value::Bool(false),
+            Value::Int(-1),
+            Value::Int(-1),
+            Value::Parcelable(Parcelable::Null),
+            Value::Parcelable(Parcelable::Null),
+            Value::Bool(true),
+            Value::Int(-1),
+            Value::Int(-1),
+            Value::Int(0),
+            Value::List(Some(Vec::new())),
+            Value::Parcelable(Parcelable::Null),
+            Value::Int(-1),
+            Value::Bool(is_focused),
+            Value::Bool(is_focused),
+            Value::Bool(is_focused),
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Parcelable(Parcelable::Null),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(0),
+        ])
+    }
+
+    pub fn recent_task_info(&self, task_id: i32) -> Option<Parcelable> {
+        let info = self.task_info_values(task_id)?;
+        let is_running = matches!(info.get(3), Some(Value::Bool(true)));
+        let id = if is_running { task_id } else { -1 };
+        let mut values = vec![
+            Value::Int(id),
+            Value::Int(task_id),
+            Value::List(Some(Vec::new())),
+            Value::Parcelable(Parcelable::Null),
+            Value::Parcelable(Parcelable::Null),
+            Value::Parcelable(Parcelable::Null),
+        ];
+        values.extend(info);
         Some(Parcelable::ordered(
             crate::parcelable::RECENT_TASK_INFO_CLASS,
-            vec![
-                Value::Int(task_id),
-                Value::Int(task_id),
-                Value::List(Some(Vec::new())),
-                Value::Parcelable(Parcelable::Null),
-                Value::Parcelable(Parcelable::Null),
-                Value::Parcelable(Parcelable::Null),
-                Value::Int(0),
-                Value::Int(task_id),
-                Value::Int(display_id),
-                Value::Bool(is_running),
-                Value::Parcelable(base_intent),
-                Value::Parcelable(base_component.clone()),
-                Value::Parcelable(top_component),
-                Value::Parcelable(Parcelable::Null),
-                Value::Parcelable(base_component),
-                Value::Int(num_activities),
-                Value::Long(last_active),
-                Value::Parcelable(Parcelable::Null),
-                Value::Bool(true),
-                Value::Int(2),
-                Value::Parcelable(configuration),
-                Value::Binder(None),
-                Value::Int(1),
-                Value::Parcelable(Parcelable::Null),
-                Value::Bool(false),
-                Value::Int(-1),
-                Value::Int(-1),
-                Value::Parcelable(Parcelable::Null),
-                Value::Parcelable(Parcelable::Null),
-                Value::Bool(true),
-                Value::Int(-1),
-                Value::Int(-1),
-                Value::Int(0),
-                Value::List(Some(Vec::new())),
-                Value::Parcelable(Parcelable::Null),
-                Value::Int(-1),
-                Value::Bool(is_focused),
-                Value::Bool(is_focused),
-                Value::Bool(is_focused),
-                Value::Bool(false),
-                Value::Bool(false),
-                Value::Bool(false),
-                Value::Parcelable(Parcelable::Null),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Bool(false),
-                Value::Bool(false),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Int(0),
-            ],
+            values,
         ))
     }
+
+    /// `ActivityManager.RunningTaskInfo` for `getTasks` / `getRunningTasks`:
+    /// deprecated `id` int followed by the same `TaskInfo` fields.
+    pub fn running_task_info(&self, task_id: i32) -> Option<Parcelable> {
+        let info = self.task_info_values(task_id)?;
+        let mut values = vec![Value::Int(task_id)];
+        values.extend(info);
+        Some(Parcelable::ordered(
+            crate::parcelable::RUNNING_TASK_INFO_CLASS,
+            values,
+        ))
+    }
+
+    /// `RecentTasks.getRecentTasksImpl`: front-to-back task ids, honouring
+    /// `FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS` unless `RECENT_WITH_EXCLUDED`.
+    pub fn recent_task_ids(&self, max_num: i32, flags: i32) -> Vec<i32> {
+        const RECENT_WITH_EXCLUDED: i32 = 0x0001;
+        let with_excluded = flags & RECENT_WITH_EXCLUDED != 0;
+        let mut ordered_ids: Vec<i32> = self.ams.ordered_recent_task_ids();
+        for activity in self.activities.iter().rev() {
+            if !activity.finished
+                && !self.ams.hidden_recents.contains(&activity.task_id)
+                && !ordered_ids.contains(&activity.task_id)
+            {
+                ordered_ids.push(activity.task_id);
+            }
+        }
+        let mut ids = Vec::new();
+        for (index, task_id) in ordered_ids.into_iter().enumerate() {
+            if ids.len() as i32 >= max_num {
+                break;
+            }
+            let excluded = self
+                .ams
+                .task_by_id(task_id)
+                .and_then(|t| t.base_intent.as_ref())
+                .is_some_and(|intent| intent.flags & crate::ams::EXCLUDE_FROM_RECENTS != 0);
+            if excluded && !with_excluded && index != 0 {
+                continue;
+            }
+            if self.task_info_values(task_id).is_none() {
+                continue;
+            }
+            ids.push(task_id);
+        }
+        ids
+    }
+
+    /// `ActivityTaskManagerService.getTasks`: front-to-back running task ids.
+    pub fn running_task_ids(&self, max_num: i32) -> Vec<i32> {
+        if max_num <= 0 {
+            return Vec::new();
+        }
+        let mut ids = Vec::new();
+        for task in self.ams.tasks.iter().rev() {
+            if ids.len() as i32 >= max_num {
+                break;
+            }
+            let has_live = task.activities.iter().any(|token| {
+                self.activities
+                    .iter()
+                    .any(|a| a.token == *token && !a.finished)
+            });
+            if has_live {
+                ids.push(task.id);
+            }
+        }
+        for activity in self.activities.iter().rev() {
+            if ids.len() as i32 >= max_num {
+                break;
+            }
+            if !activity.finished
+                && activity.token != FIXTURE_ACTIVITY_TOKEN
+                && !ids.contains(&activity.task_id)
+            {
+                ids.push(activity.task_id);
+            }
+        }
+        ids
+    }
+
+    /// `IAppTask.moveToFront` / `ActivityTaskSupervisor.startActivityFromRecents`:
+    /// bring a live task to the front and resume its top activity. An empty
+    /// retained task is restored from its base intent with
+    /// `FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY`.
+    pub fn move_task_to_front(&mut self, task_id: i32) -> bool {
+        let token = self
+            .ams
+            .tasks
+            .iter()
+            .find(|t| t.id == task_id)
+            .and_then(|task| {
+                task.activities.iter().rev().copied().find(|token| {
+                    self.activities.iter().any(|a| {
+                        a.token == *token
+                            && !a.finished
+                            && a.lifecycle != ActivityLifecycle::Destroyed
+                    })
+                })
+            });
+        let Some(token) = token else {
+            let restored = self
+                .ams
+                .restore_task_from_recents(task_id, Some(PRIMARY_PROCESS_TAG));
+            if restored {
+                self.enqueue_pending_resumes();
+            }
+            return restored;
+        };
+        self.ams.bring_task_to_front(task_id);
+        self.ams.finish_no_history_activities();
+        let tag = process_tag_of(token);
+        if self.tops.get(&tag) == Some(&token) && self.focused_live_token() == Some(token) {
+            self.enqueue_pending_resumes();
+            return true;
+        }
+        self.ams.pending_resumes.push(token);
+        self.enqueue_pending_resumes();
+        true
+    }
+
+    /// `IAppTask.startActivity`: add the new activity to `task_id`'s task.
+    pub fn start_activity_in_task(
+        &mut self,
+        task_id: i32,
+        intent: &crate::ams::IntentFacts,
+    ) -> Result<i32> {
+        let result = self
+            .ams
+            .start_activity_in_task(task_id, intent, Some(PRIMARY_PROCESS_TAG))?;
+        self.enqueue_pending_resumes();
+        if matches!(
+            result,
+            crate::ams::START_TASK_TO_FRONT | crate::ams::START_DELIVERED_TO_TOP
+        ) {
+            let top = self
+                .ams
+                .tasks
+                .iter()
+                .find(|t| t.id == task_id)
+                .and_then(|t| {
+                    t.activities.iter().rev().copied().find(|token| {
+                        self.activities.iter().any(|a| a.token == *token && !a.finished)
+                    })
+                });
+            if let (Some(top), Some(pid)) = (top, self.top_process.as_ref()) {
+                pid.store(process_tag_of(top), std::sync::atomic::Ordering::Release);
+            }
+        }
+        Ok(result)
+    }
+}
+
+impl AtmsState {
+    /// The package that owns an activity record.
+    fn package_for_activity(&self, record: &ActivityRecord) -> String {
+        let tag = process_tag_of(record.token);
+        self.processes
+            .iter()
+            .find(|p| p.tag == tag)
+            .map(|p| p.package_name.clone())
+            .filter(|p| !p.is_empty())
+            .or_else(|| self.primary_package.clone())
+            .unwrap_or_default()
+    }
+
+    /// `ActivityRecord.supportsPictureInPicture()`: device feature, standard
+    /// activity type (every ACOS activity is standard) and manifest flag.
+    pub fn activity_supports_picture_in_picture(&self, index: usize) -> bool {
+        if !self.supports_picture_in_picture {
+            return false;
+        }
+        let Some(record) = self.activities.get(index) else {
+            return false;
+        };
+        let package = self.package_for_activity(record);
+        self.ams
+            .manifests
+            .supports_picture_in_picture_activity(&package, &record.activity)
+    }
+
+    /// Parse an `android.app.PictureInPictureParams` value (or null) into its
+    /// typed form. Malformed payloads are refused rather than guessed.
+    fn parse_pip_params(value: Option<&Value>) -> Result<PipParams> {
+        let Some(value) = value else {
+            return Err(ServiceError::android(
+                crate::exception::EX_ILLEGAL_ARGUMENT,
+                "Expected non-null picture-in-picture params",
+            ));
+        };
+        let Some(parcelable) = value.as_parcelable() else {
+            return Err(ServiceError::android(
+                crate::exception::EX_ILLEGAL_ARGUMENT,
+                "Expected non-null picture-in-picture params",
+            ));
+        };
+        let Parcelable::Ordered { class, values } = parcelable else {
+            return Err(ServiceError::android(
+                crate::exception::EX_ILLEGAL_ARGUMENT,
+                "Expected non-null picture-in-picture params",
+            ));
+        };
+        if class != "android.app.PictureInPictureParams" {
+            return Err(ServiceError::android(
+                crate::exception::EX_ILLEGAL_ARGUMENT,
+                format!("Expected PictureInPictureParams, got {class}"),
+            ));
+        }
+        let pair = |index: usize| -> Option<(i32, i32)> {
+            match values.get(index) {
+                Some(Value::Cond { present: true, values }) => match values.as_slice() {
+                    [Value::Int(n), Value::Int(d)] => Some((*n, *d)),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        let bool_field = |index: usize| -> Option<bool> {
+            match values.get(index) {
+                Some(Value::Cond { present: true, values }) => values.first().and_then(Value::as_bool),
+                _ => None,
+            }
+        };
+        let str_field = |index: usize| -> Option<String> {
+            match values.get(index) {
+                Some(Value::Cond { present: true, values }) => {
+                    values.first().and_then(Value::as_str).map(str::to_string)
+                }
+                _ => None,
+            }
+        };
+        let parse_action = |p: &Parcelable| -> Option<PipAction> {
+            let Parcelable::Ordered { class, values } = p else {
+                return None;
+            };
+            if class != "android.app.RemoteAction" {
+                return None;
+            }
+            let pending_intent = values
+                .get(3)
+                .and_then(Value::as_parcelable)
+                .and_then(|p| p.field(0))
+                .and_then(Value::as_binder)
+                .map(|b| b.0)
+                .unwrap_or(0);
+            Some(PipAction {
+                title: values.get(1).and_then(Value::as_str).map(str::to_string),
+                description: values.get(2).and_then(Value::as_str).map(str::to_string),
+                enabled: values.get(4).and_then(Value::as_bool).unwrap_or(false),
+                should_show_icon: values.get(5).and_then(Value::as_bool).unwrap_or(true),
+                pending_intent,
+            })
+        };
+        let actions_set = matches!(
+            values.get(2),
+            Some(Value::Cond { present: true, .. })
+        );
+        let mut actions = Vec::new();
+        if let Some(Value::Cond { present: true, values: body }) = values.get(2) {
+            if let Some(Value::List(Some(items))) = body.first() {
+                for item in items {
+                    if let Some(p) = item.as_parcelable() {
+                        if let Some(action) = parse_action(p) {
+                            actions.push(action);
+                        }
+                    }
+                }
+            }
+        }
+        actions.truncate(PIP_MAX_ACTIONS);
+        let (close_action_set, close_action) = match values.get(3).and_then(Value::as_parcelable) {
+            Some(Parcelable::Ordered { .. }) => (true, values
+                .get(3)
+                .and_then(Value::as_parcelable)
+                .and_then(parse_action)),
+            _ => (false, None),
+        };
+        let (source_rect_hint_set, source_rect_hint) = match values.get(4) {
+            Some(Value::Cond { present: true, values: body }) => {
+                let rect = body
+                    .first()
+                    .and_then(Value::as_parcelable)
+                    .and_then(|p| match p.fields() {
+                        Some([
+                            Value::Int(l),
+                            Value::Int(t),
+                            Value::Int(r),
+                            Value::Int(b),
+                        ]) => Some((*l, *t, *r, *b)),
+                        _ => None,
+                    });
+                (true, rect)
+            }
+            _ => (false, None),
+        };
+        Ok(PipParams {
+            aspect_ratio: pair(0),
+            expanded_aspect_ratio: pair(1),
+            actions_set,
+            actions,
+            close_action_set,
+            close_action,
+            source_rect_hint_set,
+            source_rect_hint,
+            auto_enter_enabled: bool_field(5),
+            seamless_resize_enabled: bool_field(6),
+            title: str_field(7),
+            subtitle: str_field(8),
+            launch_into_pip: bool_field(9),
+        })
+    }
+
+    /// Stock `ActivityClientController.ensureValidPictureInPictureActivityParams`.
+    fn validate_pip_params(
+        &mut self,
+        caller: &str,
+        token: u64,
+        value: Option<&Value>,
+    ) -> Result<(usize, PipParams)> {
+        if !self.supports_picture_in_picture {
+            return Err(ServiceError::android(
+                crate::exception::EX_ILLEGAL_STATE,
+                format!("{caller}: Device doesn't support picture-in-picture mode."),
+            ));
+        }
+        let Some(index) = self.activities.iter().position(|a| a.token == token) else {
+            return Err(ServiceError::android(
+                crate::exception::EX_ILLEGAL_STATE,
+                format!("{caller}: Can't find activity for token={token:#x}"),
+            ));
+        };
+        if !self.activity_supports_picture_in_picture(index) {
+            return Err(ServiceError::android(
+                crate::exception::EX_ILLEGAL_STATE,
+                format!("{caller}: Current activity does not support picture-in-picture."),
+            ));
+        }
+        let params = Self::parse_pip_params(value)?;
+        let package = self.package_for_activity(&self.activities[index]);
+        // Rate limit aspect-ratio changes to 60 per minute per package, like
+        // `mSetPipAspectRatioQuotaTracker`.
+        let current_ratio = self
+            .pip
+            .params
+            .get(&token)
+            .and_then(|p| p.aspect_ratio);
+        if current_ratio.is_some()
+            && params.aspect_ratio.is_some()
+            && current_ratio != params.aspect_ratio
+        {
+            let now = std::time::Instant::now();
+            self.pip
+                .aspect_ratio_events
+                .retain(|(_, at)| now.duration_since(*at) < std::time::Duration::from_secs(60));
+            let count = self
+                .pip
+                .aspect_ratio_events
+                .iter()
+                .filter(|(pkg, _)| *pkg == package)
+                .count();
+            if count >= 60 {
+                return Err(ServiceError::android(
+                    crate::exception::EX_ILLEGAL_STATE,
+                    format!(
+                        "{caller}: Too many PiP aspect ratio change requests from {package}"
+                    ),
+                ));
+            }
+            self.pip.aspect_ratio_events.push((package, now));
+        }
+        if let Some((num, den)) = params.aspect_ratio {
+            let ratio = num as f32 / den as f32;
+            if !ratio.is_finite()
+                || ratio < PIP_MIN_ASPECT_RATIO
+                || ratio > PIP_MAX_ASPECT_RATIO
+            {
+                return Err(ServiceError::android(
+                    crate::exception::EX_ILLEGAL_ARGUMENT,
+                    format!(
+                        "{caller}: Aspect ratio is too extreme (must be between {:.6} and {:.6}).",
+                        PIP_MIN_ASPECT_RATIO, PIP_MAX_ASPECT_RATIO
+                    ),
+                ));
+            }
+        }
+        Ok((index, params))
+    }
+
+    fn pip_display(&self) -> acos_wm::DisplaySpec {
+        self.wms.as_ref().map_or_else(
+            acos_wm::DisplaySpec::reference_1080x2400,
+            |wms| {
+                wms.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .display()
+            },
+        )
+    }
+
+    /// Auto-PiP on HOME only applies to a fullscreen task; split and freeform
+    /// tasks keep their multi-window state until the module exits them.
+    fn pip_task_is_fullscreen(&self, task_id: i32) -> bool {
+        let Some(wms) = &self.wms else {
+            return true;
+        };
+        let guard = wms.lock().unwrap_or_else(|e| e.into_inner());
+        guard.task_bounds(task_id).is_none_or(|task| {
+            matches!(
+                task.windowing_mode,
+                acos_wm::WINDOWING_MODE_FULLSCREEN | acos_wm::WINDOWING_MODE_UNDEFINED
+            )
+        })
+    }
+
+    /// Display-space bounds of the pinned task: the live WMS task bounds when
+    /// one exists, else the bounds recorded at entry.
+    fn pinned_pip_rect(&self) -> Option<RectI> {
+        let pinned = self.pip.pinned.as_ref()?;
+        let recorded = RectI::new(
+            pinned.bounds[0],
+            pinned.bounds[1],
+            pinned.bounds[2],
+            pinned.bounds[3],
+        );
+        if let Some(wms) = &self.wms {
+            let guard = wms.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(task) = guard.task_bounds(pinned.task_id) {
+                return Some(task.bounds);
+            }
+        }
+        Some(recorded)
+    }
+
+    fn pip_menu_items_for(&self, bounds: RectI) -> Vec<crate::pip_bounds::PipMenuItem> {
+        let display = self.pip_display();
+        let action_count = self.pip.pinned.as_ref().map_or(0, |pinned| {
+            self.pip
+                .params
+                .get(&pinned.token)
+                .map_or(pinned.action_count, |params| params.actions.len())
+        });
+        crate::pip_bounds::menu_items(bounds, action_count, display.density)
+    }
+
+    /// Destroy the host overlay layer of the visible PiP menu, if one exists.
+    fn destroy_pip_menu_layer(&mut self) {
+        let Some(handle) = self.pip.menu_layer.take() else {
+            return;
+        };
+        let compositor = self.wms.as_ref().and_then(|wms| {
+            wms.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .compositor
+                .clone()
+        });
+        if let Some(compositor) = compositor {
+            compositor
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .destroy_layer_tree(acos_parcel::BinderId(handle));
+        }
+    }
+
+    /// Create (or recreate) the host C1 overlay layer for the open PiP menu.
+    /// The layer draws a rendered menu strip above every window and owns no
+    /// guest surface; closing the menu destroys it so an idle PiP window pays
+    /// no compositor layer cost.
+    fn install_pip_menu_layer(
+        &mut self,
+        bounds: RectI,
+        items: &[crate::pip_bounds::PipMenuItem],
+    ) {
+        self.destroy_pip_menu_layer();
+        if !self.pip.menu_open || items.is_empty() {
+            return;
+        }
+        let strip_top = items
+            .iter()
+            .map(|item| item.bounds.top)
+            .min()
+            .unwrap_or(bounds.top);
+        let Ok(width) = u32::try_from(bounds.width()) else {
+            return;
+        };
+        let Ok(height) = u32::try_from(bounds.bottom - strip_top) else {
+            return;
+        };
+        if width == 0 || height == 0 {
+            return;
+        }
+        let Some((compositor, z)) = self.wms.as_ref().and_then(|wms| {
+            let guard = wms.lock().unwrap_or_else(|e| e.into_inner());
+            let compositor = guard.compositor.clone()?;
+            let max_z = guard.wm.windows.values().map(|w| w.z).max().unwrap_or(0);
+            let z = i32::try_from(max_z.saturating_add(1)).unwrap_or(i32::MAX);
+            Some((compositor, z))
+        }) else {
+            return;
+        };
+        let rgba = render_pip_menu_overlay(width, height, bounds, strip_top, items);
+        let placement = crate::surface_client::LayerPlacement {
+            x: bounds.left,
+            y: strip_top,
+            z,
+            alpha: 1.0,
+            dim_amount: 0.0,
+            secure: false,
+        };
+        let layer = compositor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .create_host_layer("acos-pip-menu", placement, width, height, &rgba);
+        if let Some(handle) = layer {
+            self.pip.menu_layer = Some(handle.0);
+        }
+    }
+
+    fn refresh_pip_menu_overlay(&mut self) {
+        let Some(bounds) = self.pinned_pip_rect() else {
+            self.destroy_pip_menu_layer();
+            return;
+        };
+        let items = self.pip_menu_items_for(bounds);
+        self.install_pip_menu_layer(bounds, &items);
+    }
+
+    fn set_pip_menu_state(&mut self, open: bool) {
+        self.pip.menu_open = open;
+        self.refresh_pip_menu_overlay();
+    }
+
+    /// Open or close the pinned task's menu overlay.
+    pub fn set_pip_menu(&mut self, open: bool) -> Result<()> {
+        if self.pip.pinned.is_none() {
+            return Err(ServiceError::IllegalState {
+                component: "atms",
+                detail: "no task is pinned in picture-in-picture".to_string(),
+            });
+        }
+        self.set_pip_menu_state(open);
+        Ok(())
+    }
+
+    /// Close the menu and destroy its overlay layer.
+    fn close_pip_menu(&mut self) {
+        self.pip.menu_open = false;
+        self.destroy_pip_menu_layer();
+    }
+
+    /// Current task bounds for the source-hint offset. A fullscreen task has
+    /// the display frame; a split/freeform/pinned task has its WMS bounds.
+    fn amm_pip_task_bounds(&self, task_id: i32) -> Option<[i32; 4]> {
+        let frame = if let Some(wms) = &self.wms {
+            let guard = wms.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(task) = guard.task_bounds(task_id) {
+                return Some([
+                    task.bounds.left,
+                    task.bounds.top,
+                    task.bounds.right,
+                    task.bounds.bottom,
+                ]);
+            }
+            guard.display().frame
+        } else {
+            acos_wm::DisplaySpec::reference_1080x2400().frame
+        };
+        Some([frame.left, frame.top, frame.right, frame.bottom])
+    }
+
+    fn offset_pip_source_hint(incoming: &mut PipParams, task_bounds: [i32; 4]) {
+        if let Some((l, t, r, b)) = incoming.source_rect_hint {
+            incoming.source_rect_hint = Some((
+                l + task_bounds[0],
+                t + task_bounds[1],
+                r + task_bounds[0],
+                b + task_bounds[1],
+            ));
+        }
+    }
+
+    /// Put the task in `WINDOWING_MODE_PINNED` at `bounds`, bind its activity
+    /// window and raise it above the other app windows without taking focus.
+    /// Returns the task's app bounds.
+    fn set_wms_pinned_task(&self, task_id: i32, activity: &str, bounds: RectI) -> RectI {
+        let Some(wms) = &self.wms else {
+            return self.pip_display().task_app_bounds(bounds);
+        };
+        let mut guard = wms.lock().unwrap_or_else(|e| e.into_inner());
+        guard.bind_task_activity(task_id, activity);
+        let task = guard.set_task_bounds(task_id, bounds, acos_wm::WINDOWING_MODE_PINNED);
+        guard.raise_task(task_id);
+        // A pinned task never holds window focus; move it to a fullscreen
+        // window if one exists, else focus becomes none.
+        guard.refresh_focus();
+        let compositor = guard.compositor.clone();
+        if let Some(compositor) = compositor {
+            guard.refresh_bound_layer_placements(&compositor);
+        }
+        task.app_bounds
+    }
+
+    fn queue_pip_window(
+        &mut self,
+        task_id: i32,
+        process: u32,
+        bounds: RectI,
+        app_bounds: RectI,
+        activity: &str,
+    ) {
+        self.pip
+            .commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(crate::host::GuestCommand::PipWindow {
+                task: task_id,
+                process,
+                rect: bounds,
+                app_bounds,
+                activity: Some(activity.to_string()),
+            });
+    }
+
+    /// `IActivityClientController.setPictureInPictureParams`.
+    pub fn set_picture_in_picture_params(
+        &mut self,
+        caller: &str,
+        token: u64,
+        value: Option<&Value>,
+    ) -> Result<()> {
+        let (index, incoming) = self.validate_pip_params(caller, token, value)?;
+        // AOSP offsets the source rect hint by the task window bounds.
+        let task_bounds = self
+            .amm_pip_task_bounds(self.activities[index].task_id)
+            .unwrap_or([0, 0, 0, 0]);
+        let mut incoming = incoming;
+        Self::offset_pip_source_hint(&mut incoming, task_bounds);
+        let previous_aspect = self
+            .pip
+            .params
+            .get(&token)
+            .and_then(|p| p.aspect_ratio);
+        let entry = self.pip.params.entry(token).or_insert_with(PipParams::empty);
+        entry.copy_only_set(&incoming);
+        let merged = entry.clone();
+        if !self.pip.pinned.as_ref().is_some_and(|p| p.token == token) {
+            return Ok(());
+        }
+        let previous_bounds = {
+            let pinned = self.pip.pinned.as_mut().expect("checked pinned token");
+            pinned.action_count = merged.actions.len();
+            pinned.has_close_action = merged.close_action.is_some();
+            pinned.bounds
+        };
+        if merged.aspect_ratio != previous_aspect {
+            let display = self.pip_display();
+            let current = RectI::new(
+                previous_bounds[0],
+                previous_bounds[1],
+                previous_bounds[2],
+                previous_bounds[3],
+            );
+            let aspect = merged
+                .aspect_ratio_float()
+                .unwrap_or(PIP_DEFAULT_ASPECT_RATIO);
+            let adjusted = crate::pip_bounds::adjusted_bounds(&display, current, aspect);
+            if adjusted != current {
+                let (task_id, process, activity) = {
+                    let pinned = self.pip.pinned.as_ref().expect("still pinned");
+                    (pinned.task_id, pinned.process_tag, pinned.activity.clone())
+                };
+                let app_bounds = self.set_wms_pinned_task(task_id, &activity, adjusted);
+                if let Some(pinned) = self.pip.pinned.as_mut() {
+                    pinned.bounds = [
+                        adjusted.left,
+                        adjusted.top,
+                        adjusted.right,
+                        adjusted.bottom,
+                    ];
+                }
+                self.queue_pip_window(task_id, process, adjusted, app_bounds, &activity);
+            }
+        }
+        if self.pip.menu_open {
+            self.refresh_pip_menu_overlay();
+        }
+        Ok(())
+    }
+
+    /// Pin one activity at the stock default PiP bounds, bind its WMS task and
+    /// queue the `autoEnteringPip` pause. `queue_pip_command` is true only for
+    /// app-initiated entries (which drain `pip.commands`); agent controls push a
+    /// counted `GuestCommand::Window` through the module instead.
+    fn pin_activity_in_picture_in_picture(
+        &mut self,
+        index: usize,
+        token: u64,
+        params: &PipParams,
+        queue_pip_command: bool,
+        schedule_pause: bool,
+    ) -> Result<bool> {
+        let record = self.activities[index].clone();
+        let can_enter = matches!(
+            record.lifecycle,
+            ActivityLifecycle::Resumed | ActivityLifecycle::Started
+        ) || record.resumed;
+        if !can_enter {
+            return Ok(false);
+        }
+        let task_bounds = self
+            .amm_pip_task_bounds(record.task_id)
+            .unwrap_or([0, 0, 0, 0]);
+        let tag = process_tag_of(token);
+        let display = self.pip_display();
+        let aspect = params
+            .aspect_ratio_float()
+            .unwrap_or(PIP_DEFAULT_ASPECT_RATIO);
+        let bounds = crate::pip_bounds::entry_bounds(&display, aspect);
+        let task_rect = RectI::new(
+            task_bounds[0],
+            task_bounds[1],
+            task_bounds[2],
+            task_bounds[3],
+        );
+        let source_rect_hint = crate::pip_bounds::valid_source_hint(
+            params
+                .source_rect_hint
+                .map(|(l, t, r, b)| RectI::new(l, t, r, b)),
+            task_rect,
+            bounds,
+        )
+        .map(|rect| [rect.left, rect.top, rect.right, rect.bottom]);
+        let app_bounds = self.set_wms_pinned_task(record.task_id, &record.activity, bounds);
+        self.close_pip_menu();
+        self.pip.pinned = Some(PinnedPip {
+            token,
+            activity: record.activity.clone(),
+            process_tag: tag,
+            task_id: record.task_id,
+            bounds: [bounds.left, bounds.top, bounds.right, bounds.bottom],
+            action_count: params.actions.len(),
+            has_close_action: params.close_action.is_some(),
+            source_rect_hint,
+        });
+        if queue_pip_command {
+            self.queue_pip_window(
+                record.task_id,
+                tag,
+                bounds,
+                app_bounds,
+                &record.activity,
+            );
+        }
+        // The activity is paused but remains visible: stock enters PiP by
+        // moving to the pinned task and scheduling pause with autoEnteringPip.
+        // A legacy entry from `onUserLeaveHint` already runs inside the HOME
+        // user-leaving PauseActivityItem: keep that item and do not schedule a
+        // second pause.
+        if schedule_pause && self.home_leave_paused != Some(token) {
+            self.withdraw_pending_pause_stop(tag, token);
+            self.queue_lifecycle(
+                tag,
+                token,
+                ClientTransactionItem::PauseActivity {
+                    finished: false,
+                    user_leaving: false,
+                    auto_entering_pip: true,
+                },
+            );
+        }
+        Ok(true)
+    }
+
+    /// `IActivityClientController.enterPictureInPictureMode`.
+    pub fn enter_picture_in_picture_mode(
+        &mut self,
+        caller: &str,
+        token: u64,
+        value: Option<&Value>,
+    ) -> Result<bool> {
+        let (index, incoming) = self.validate_pip_params(caller, token, value)?;
+        if self.pip.pinned.as_ref().is_some_and(|p| p.token == token) {
+            return Ok(true);
+        }
+        if self.pip.pinned.is_some() {
+            return Ok(false);
+        }
+        // AOSP `r.setPictureInPictureParams(params)` merges only set fields and
+        // truncates actions to the stock maximum.
+        let task_bounds = self
+            .amm_pip_task_bounds(self.activities[index].task_id)
+            .unwrap_or([0, 0, 0, 0]);
+        let mut incoming = incoming;
+        Self::offset_pip_source_hint(&mut incoming, task_bounds);
+        let merged = self.pip.params.entry(token).or_insert_with(PipParams::empty);
+        merged.copy_only_set(&incoming);
+        let params = merged.clone();
+        self.pin_activity_in_picture_in_picture(index, token, &params, true, true)
+    }
+
+    fn foreground_activity_index(&self) -> Option<usize> {
+        let active = |a: &ActivityRecord| {
+            a.token != FIXTURE_ACTIVITY_TOKEN
+                && !a.finished
+                && matches!(
+                    a.lifecycle,
+                    ActivityLifecycle::Resumed | ActivityLifecycle::Started
+                )
+        };
+        if let Some(tag) = self.top_process_tag() {
+            if let Some(token) = self.tops.get(&tag).copied() {
+                if let Some(index) = self
+                    .activities
+                    .iter()
+                    .position(|a| active(a) && a.token == token)
+                {
+                    return Some(index);
+                }
+            }
+            if let Some(index) = self
+                .activities
+                .iter()
+                .rposition(|a| active(a) && process_tag_of(a.token) == tag)
+            {
+                return Some(index);
+            }
+        }
+        if let Some((_, token)) = self.tops.iter().next_back() {
+            if let Some(index) = self
+                .activities
+                .iter()
+                .position(|a| active(a) && a.token == *token)
+            {
+                return Some(index);
+            }
+        }
+        self.activities.iter().rposition(active)
+    }
+
+    /// Agent control: enter PiP for the foreground activity using its stored
+    /// parameters (or stock empty defaults).
+    pub fn host_enter_picture_in_picture(&mut self) -> Result<PipControlTransition> {
+        if !self.supports_picture_in_picture {
+            return Err(ServiceError::android(
+                crate::exception::EX_ILLEGAL_STATE,
+                "enterPictureInPictureMode: Device doesn't support picture-in-picture mode.",
+            ));
+        }
+        if self.pip.pinned.is_some() {
+            return Err(ServiceError::IllegalState {
+                component: "atms",
+                detail: "a task is already pinned in picture-in-picture; expand or close it \
+                         before entering again"
+                    .to_string(),
+            });
+        }
+        let Some(index) = self.foreground_activity_index() else {
+            return Err(ServiceError::IllegalState {
+                component: "atms",
+                detail: "no foreground activity is resumed; cannot enter picture-in-picture"
+                    .to_string(),
+            });
+        };
+        if !self.activity_supports_picture_in_picture(index) {
+            return Err(ServiceError::android(
+                crate::exception::EX_ILLEGAL_STATE,
+                "enterPictureInPictureMode: Current activity does not support picture-in-picture.",
+            ));
+        }
+        let token = self.activities[index].token;
+        let params = self
+            .pip
+            .params
+            .get(&token)
+            .cloned()
+            .unwrap_or_else(PipParams::empty);
+        if !self.pin_activity_in_picture_in_picture(index, token, &params, false, true)? {
+            return Err(ServiceError::IllegalState {
+                component: "atms",
+                detail: "the foreground activity is not resumed; cannot enter picture-in-picture"
+                    .to_string(),
+            });
+        }
+        let pinned = self.pip.pinned.clone().expect("pinned after entry");
+        let display = self.pip_display();
+        let rect = RectI::new(
+            pinned.bounds[0],
+            pinned.bounds[1],
+            pinned.bounds[2],
+            pinned.bounds[3],
+        );
+        let (bounds, app_bounds) = match &self.wms {
+            Some(wms) => {
+                let guard = wms.lock().unwrap_or_else(|e| e.into_inner());
+                match guard.task_bounds(pinned.task_id) {
+                    Some(task) => (task.bounds, task.app_bounds),
+                    None => (rect, display.task_app_bounds(rect)),
+                }
+            }
+            None => (rect, display.task_app_bounds(rect)),
+        };
+        Ok(PipControlTransition {
+            task_id: pinned.task_id,
+            process: pinned.process_tag,
+            activity: pinned.activity,
+            windowing_mode: acos_wm::WINDOWING_MODE_PINNED,
+            bounds,
+            app_bounds,
+        })
+    }
+
+    fn discard_queued_pip_windows(&self, task_id: i32) {
+        self.pip
+            .commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|command| {
+                !matches!(
+                    command,
+                    crate::host::GuestCommand::PipWindow { task, .. } if *task == task_id
+                )
+            });
+    }
+
+    /// Agent control: expand the pinned task back to fullscreen and resume it.
+    pub fn host_expand_picture_in_picture(&mut self) -> Result<PipControlTransition> {
+        let Some(pinned) = self.pip.pinned.clone() else {
+            return Err(ServiceError::IllegalState {
+                component: "atms",
+                detail: "no task is pinned in picture-in-picture".to_string(),
+            });
+        };
+        let index = self.ensure_known(pinned.token)?;
+        if self.activities[index].finished
+            || self.activities[index].lifecycle == ActivityLifecycle::Destroyed
+        {
+            return Err(ServiceError::IllegalState {
+                component: "atms",
+                detail: format!(
+                    "the pinned activity {} is no longer alive",
+                    pinned.activity
+                ),
+            });
+        }
+        self.pip.pinned = None;
+        self.close_pip_menu();
+        self.discard_queued_pip_windows(pinned.task_id);
+        let display = self.pip_display();
+        let (bounds, app_bounds) = match &self.wms {
+            Some(wms) => {
+                let mut guard = wms.lock().unwrap_or_else(|e| e.into_inner());
+                guard.clear_task_bounds(pinned.task_id);
+                guard.raise_task(pinned.task_id);
+                guard.set_focused_task(Some(pinned.task_id));
+                guard.refresh_focus();
+                let compositor = guard.compositor.clone();
+                if let Some(compositor) = compositor {
+                    guard.refresh_bound_layer_placements(&compositor);
+                }
+                let display = guard.display();
+                (display.frame, display.window_frame())
+            }
+            None => (display.frame, display.window_frame()),
+        };
+        let tag = process_tag_of(pinned.token);
+        let was_resumed = self.activities[index].lifecycle == ActivityLifecycle::Resumed;
+        self.withdraw_pending_pause_stop(tag, pinned.token);
+        self.notify_caller_resumed(pinned.token);
+        if self.activities[index].lifecycle == ActivityLifecycle::Resumed {
+            self.activities[index].resumed = true;
+        }
+        if !was_resumed {
+            self.queue_lifecycle(tag, pinned.token, ClientTransactionItem::ResumeActivity);
+        }
+        self.top_of_task(pinned.token);
+        self.mark_process_active(tag);
+        self.recompute_orientation_for_top();
+        Ok(PipControlTransition {
+            task_id: pinned.task_id,
+            process: tag,
+            activity: pinned.activity,
+            windowing_mode: acos_wm::WINDOWING_MODE_FULLSCREEN,
+            bounds,
+            app_bounds,
+        })
+    }
+
+    /// Agent control: close the pinned task, finishing its activity.
+    pub fn host_close_picture_in_picture(&mut self) -> Result<PipControlTransition> {
+        let Some(pinned) = self.pip.pinned.clone() else {
+            return Err(ServiceError::IllegalState {
+                component: "atms",
+                detail: "no task is pinned in picture-in-picture".to_string(),
+            });
+        };
+        self.ensure_known(pinned.token)?;
+        let close_action = self
+            .pip
+            .params
+            .get(&pinned.token)
+            .and_then(|params| params.close_action.clone());
+        self.pip.pinned = None;
+        self.close_pip_menu();
+        self.discard_queued_pip_windows(pinned.task_id);
+        let display = self.pip_display();
+        let (bounds, app_bounds) = match &self.wms {
+            Some(wms) => {
+                let mut guard = wms.lock().unwrap_or_else(|e| e.into_inner());
+                guard.clear_task_bounds(pinned.task_id);
+                let compositor = guard.compositor.clone();
+                if let Some(compositor) = compositor {
+                    guard.refresh_bound_layer_placements(&compositor);
+                }
+                let display = guard.display();
+                (display.frame, display.window_frame())
+            }
+            None => (display.frame, display.window_frame()),
+        };
+        // Stock invokes a custom close action before the default finish. The
+        // action is best-effort: a disabled or dead sender never blocks close.
+        if let Some(action) = close_action {
+            if action.enabled && action.pending_intent != 0 {
+                let _ = self.ams.send_pending_intent_with_fill_in(
+                    action.pending_intent,
+                    0,
+                    crate::pending_intent::FillIn::None,
+                );
+            }
+        }
+        self.finish_activity(pinned.token, 0, None)?;
+        Ok(PipControlTransition {
+            task_id: pinned.task_id,
+            process: pinned.process_tag,
+            activity: pinned.activity,
+            windowing_mode: acos_wm::WINDOWING_MODE_FULLSCREEN,
+            bounds,
+            app_bounds,
+        })
+    }
+
+    /// Agent control: fire the `index`-th enabled remote action of the pinned
+    /// task through its stored `PendingIntent`.
+    pub fn host_pip_action(&mut self, index: usize) -> Result<PipActionFired> {
+        let Some(pinned) = self.pip.pinned.as_ref() else {
+            return Err(ServiceError::IllegalState {
+                component: "atms",
+                detail: "no task is pinned in picture-in-picture".to_string(),
+            });
+        };
+        let token = pinned.token;
+        let params = self
+            .pip
+            .params
+            .get(&token)
+            .cloned()
+            .unwrap_or_else(PipParams::empty);
+        let Some(action) = params.actions.get(index).cloned() else {
+            return Err(ServiceError::IllegalState {
+                component: "atms",
+                detail: format!(
+                    "no PiP action {index}; the pinned task has {} remote action(s)",
+                    params.actions.len()
+                ),
+            });
+        };
+        let label = action
+            .title
+            .clone()
+            .unwrap_or_else(|| format!("action {index}"));
+        if !action.enabled {
+            return Err(ServiceError::IllegalState {
+                component: "atms",
+                detail: format!("PiP action {index} ({label}) is disabled"),
+            });
+        }
+        if action.pending_intent == 0 {
+            return Err(ServiceError::IllegalState {
+                component: "atms",
+                detail: format!("PiP action {index} ({label}) has no PendingIntent"),
+            });
+        }
+        let sender = action.pending_intent;
+        let evidence = self
+            .ams
+            .send_pending_intent_with_fill_in(sender, 0, crate::pending_intent::FillIn::None)
+            .map_err(|error| ServiceError::IllegalState {
+                component: "atms",
+                detail: format!("PiP action {index} ({label}) sender {sender}: {error}"),
+            })?;
+        if evidence.refused_cancelled {
+            return Err(ServiceError::IllegalState {
+                component: "atms",
+                detail: format!("PiP action {index} ({label}) was not sent: the pending intent was cancelled"),
+            });
+        }
+        let start_result = match evidence.outcome {
+            Ok(code) if code >= 0 => code,
+            Ok(code) => {
+                return Err(ServiceError::IllegalState {
+                    component: "atms",
+                    detail: format!(
+                        "PiP action {index} ({label}) was not resolved (start_result={code})"
+                    ),
+                });
+            }
+            Err(error) => {
+                return Err(ServiceError::IllegalState {
+                    component: "atms",
+                    detail: format!("PiP action {index} ({label}) failed: {error}"),
+                });
+            }
+        };
+        self.close_pip_menu();
+        Ok(PipActionFired {
+            index,
+            title: action.title,
+            sender,
+            start_result,
+        })
+    }
+
+    /// Handle a host tap at display-space `(x, y)` on the pinned window and its
+    /// menu. A tap outside the pinned window with the menu closed returns
+    /// [`PipMenuTap::NotHandled`] so the normal input path delivers it.
+    pub fn host_pip_tap(&mut self, x: i32, y: i32) -> PipMenuTap {
+        let Some(pinned) = self.pip.pinned.as_ref() else {
+            return PipMenuTap::NotHandled;
+        };
+        let token = pinned.token;
+        let action_count = self
+            .pip
+            .params
+            .get(&token)
+            .map_or(pinned.action_count, |params| params.actions.len());
+        let Some(bounds) = self.pinned_pip_rect() else {
+            return PipMenuTap::NotHandled;
+        };
+        let display = self.pip_display();
+        let items = crate::pip_bounds::menu_items(bounds, action_count, display.density);
+        if self.pip.menu_open {
+            if !bounds.contains(x, y) {
+                self.close_pip_menu();
+                return PipMenuTap::Dismissed;
+            }
+            for item in &items {
+                if !item.bounds.contains(x, y) {
+                    continue;
+                }
+                return match item.kind {
+                    crate::pip_bounds::PipMenuKind::Close => PipMenuTap::Close,
+                    crate::pip_bounds::PipMenuKind::Expand => PipMenuTap::Expand,
+                    crate::pip_bounds::PipMenuKind::Action(index) => {
+                        let enabled = self
+                            .pip
+                            .params
+                            .get(&token)
+                            .and_then(|params| params.actions.get(index))
+                            .is_some_and(|action| action.enabled);
+                        PipMenuTap::Action { index, enabled }
+                    }
+                };
+            }
+            self.close_pip_menu();
+            return PipMenuTap::Toggled { open: false };
+        }
+        if bounds.contains(x, y) {
+            self.set_pip_menu_state(true);
+            return PipMenuTap::Toggled { open: true };
+        }
+        PipMenuTap::NotHandled
+    }
+
+    /// Handle a host swipe from `from` to `to` in display coordinates. A swipe
+    /// that starts on the pinned window closes its menu and moves/snaps the
+    /// pinned bounds; a swipe outside an open menu dismisses the menu.
+    pub fn host_pip_swipe(&mut self, from: (i32, i32), to: (i32, i32)) -> PipSwipeOutcome {
+        let Some(pinned) = self.pip.pinned.clone() else {
+            return PipSwipeOutcome::NotHandled;
+        };
+        let Some(bounds) = self.pinned_pip_rect() else {
+            return PipSwipeOutcome::NotHandled;
+        };
+        let started_inside = bounds.contains(from.0, from.1);
+        if self.pip.menu_open {
+            if !started_inside {
+                self.close_pip_menu();
+                return PipSwipeOutcome::DismissedMenu;
+            }
+            self.close_pip_menu();
+        } else if !started_inside {
+            return PipSwipeOutcome::NotHandled;
+        }
+        let display = self.pip_display();
+        let dx = to.0.saturating_sub(from.0);
+        let dy = to.1.saturating_sub(from.1);
+        let moved = crate::pip_bounds::drag_bounds(&display, bounds, dx, dy);
+        if moved == bounds {
+            let app_bounds = self
+                .wms
+                .as_ref()
+                .and_then(|wms| {
+                    wms.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .task_bounds(pinned.task_id)
+                })
+                .map_or_else(|| display.task_app_bounds(bounds), |task| task.app_bounds);
+            return PipSwipeOutcome::Moved {
+                transition: PipControlTransition {
+                    task_id: pinned.task_id,
+                    process: pinned.process_tag,
+                    activity: pinned.activity,
+                    windowing_mode: acos_wm::WINDOWING_MODE_PINNED,
+                    bounds,
+                    app_bounds,
+                },
+                changed: false,
+            };
+        }
+        let app_bounds = self.set_wms_pinned_task(pinned.task_id, &pinned.activity, moved);
+        if let Some(record) = self.pip.pinned.as_mut() {
+            record.bounds = [moved.left, moved.top, moved.right, moved.bottom];
+        }
+        self.queue_pip_window(
+            pinned.task_id,
+            pinned.process_tag,
+            moved,
+            app_bounds,
+            &pinned.activity,
+        );
+        PipSwipeOutcome::Moved {
+            transition: PipControlTransition {
+                task_id: pinned.task_id,
+                process: pinned.process_tag,
+                activity: pinned.activity,
+                windowing_mode: acos_wm::WINDOWING_MODE_PINNED,
+                bounds: moved,
+                app_bounds,
+            },
+            changed: true,
+        }
+    }
+
+    /// JSON snapshot of the pinned PiP task for `multiwindow status` and
+    /// `observe`; `None` when nothing is pinned.
+    #[must_use]
+    pub fn picture_in_picture_snapshot(&self) -> Option<serde_json::Value> {
+        let pinned = self.pip.pinned.as_ref()?;
+        let display = self.pip_display();
+        let rect = RectI::new(
+            pinned.bounds[0],
+            pinned.bounds[1],
+            pinned.bounds[2],
+            pinned.bounds[3],
+        );
+        let (bounds, app_bounds, windowing_mode) = match &self.wms {
+            Some(wms) => {
+                let guard = wms.lock().unwrap_or_else(|e| e.into_inner());
+                match guard.task_bounds(pinned.task_id) {
+                    Some(task) => (task.bounds, task.app_bounds, task.windowing_mode),
+                    None => (
+                        rect,
+                        display.task_app_bounds(rect),
+                        acos_wm::WINDOWING_MODE_PINNED,
+                    ),
+                }
+            }
+            None => (
+                rect,
+                display.task_app_bounds(rect),
+                acos_wm::WINDOWING_MODE_PINNED,
+            ),
+        };
+        let params = self
+            .pip
+            .params
+            .get(&pinned.token)
+            .cloned()
+            .unwrap_or_else(PipParams::empty);
+        let items = crate::pip_bounds::menu_items(bounds, params.actions.len(), display.density);
+        let strip_top = items
+            .first()
+            .map_or(bounds.top, |item| item.bounds.top);
+        let menu_bounds = [bounds.left, strip_top, bounds.right, bounds.bottom];
+        let menu_items: Vec<serde_json::Value> = items
+            .iter()
+            .map(|item| match item.kind {
+                crate::pip_bounds::PipMenuKind::Close => serde_json::json!({
+                    "kind": "close",
+                    "title": "Close",
+                    "enabled": true,
+                    "bounds": [
+                        item.bounds.left,
+                        item.bounds.top,
+                        item.bounds.right,
+                        item.bounds.bottom,
+                    ],
+                }),
+                crate::pip_bounds::PipMenuKind::Expand => serde_json::json!({
+                    "kind": "expand",
+                    "title": "Expand",
+                    "enabled": true,
+                    "bounds": [
+                        item.bounds.left,
+                        item.bounds.top,
+                        item.bounds.right,
+                        item.bounds.bottom,
+                    ],
+                }),
+                crate::pip_bounds::PipMenuKind::Action(index) => {
+                    let action = params.actions.get(index);
+                    serde_json::json!({
+                        "kind": "action",
+                        "index": index,
+                        "title": action.and_then(|a| a.title.clone()),
+                        "enabled": action.is_some_and(|a| a.enabled),
+                        "bounds": [
+                            item.bounds.left,
+                            item.bounds.top,
+                            item.bounds.right,
+                            item.bounds.bottom,
+                        ],
+                    })
+                }
+            })
+            .collect();
+        Some(serde_json::json!({
+            "mode": "pinned",
+            "active": true,
+            "task_id": pinned.task_id,
+            "activity": pinned.activity,
+            "process": pinned.process_tag,
+            "windowing_mode": windowing_mode,
+            "in_picture_in_picture_mode": true,
+            "bounds": [bounds.left, bounds.top, bounds.right, bounds.bottom],
+            "app_bounds": [app_bounds.left, app_bounds.top, app_bounds.right, app_bounds.bottom],
+            "menu_open": self.pip.menu_open,
+            "menu": {
+                "open": self.pip.menu_open,
+                "bounds": menu_bounds,
+                "items": menu_items,
+            },
+            "source_rect_hint": pinned.source_rect_hint,
+            "params": params.to_json(),
+        }))
+    }
+
+    /// Clear all pinned state (used when the feature module detaches).
+    pub fn clear_picture_in_picture_state(&mut self) {
+        if let Some(pinned) = self.pip.pinned.take() {
+            if let Some(wms) = &self.wms {
+                let mut guard = wms.lock().unwrap_or_else(|e| e.into_inner());
+                guard.clear_task_bounds(pinned.task_id);
+                let compositor = guard.compositor.clone();
+                if let Some(compositor) = compositor {
+                    guard.refresh_bound_layer_placements(&compositor);
+                }
+            }
+        }
+        self.pip.params.clear();
+        self.close_pip_menu();
+        self.pip
+            .commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+}
+
+fn fill_pip_overlay_rect(
+    buf: &mut [u8],
+    width: u32,
+    height: u32,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    px: [u8; 4],
+) {
+    let x0 = x0.clamp(0, width as i32);
+    let y0 = y0.clamp(0, height as i32);
+    let x1 = x1.clamp(0, width as i32);
+    let y1 = y1.clamp(0, height as i32);
+    for y in y0..y1 {
+        let row = y as usize * width as usize * 4;
+        for x in x0..x1 {
+            let at = row + x as usize * 4;
+            if let Some(slot) = buf.get_mut(at..at + 4) {
+                slot.copy_from_slice(&px);
+            }
+        }
+    }
+}
+
+/// Render the pinned window's stock-style menu strip into an RGBA_8888 buffer:
+/// a dark scrim over the bottom strip with a lightweight button per item.
+fn render_pip_menu_overlay(
+    width: u32,
+    height: u32,
+    bounds: RectI,
+    strip_top: i32,
+    items: &[crate::pip_bounds::PipMenuItem],
+) -> Vec<u8> {
+    let mut buf = vec![0u8; width as usize * height as usize * 4];
+    fill_pip_overlay_rect(
+        &mut buf,
+        width,
+        height,
+        0,
+        0,
+        width as i32,
+        height as i32,
+        [18, 18, 22, 235],
+    );
+    for item in items {
+        let x0 = item.bounds.left - bounds.left + 6;
+        let y0 = item.bounds.top - strip_top + 6;
+        let x1 = item.bounds.right - bounds.left - 6;
+        let y1 = item.bounds.bottom - strip_top - 6;
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        let (card, icon) = match item.kind {
+            crate::pip_bounds::PipMenuKind::Close => ([132, 42, 42, 245], [255, 255, 255, 255]),
+            crate::pip_bounds::PipMenuKind::Expand => ([42, 90, 138, 245], [255, 255, 255, 255]),
+            crate::pip_bounds::PipMenuKind::Action(_) => ([62, 62, 72, 245], [240, 240, 240, 255]),
+        };
+        fill_pip_overlay_rect(&mut buf, width, height, x0, y0, x1, y1, card);
+        let cx = (x0 + x1) / 2;
+        let cy = (y0 + y1) / 2;
+        let radius = ((x1 - x0).min(y1 - y0) / 5).clamp(4, 14);
+        match item.kind {
+            crate::pip_bounds::PipMenuKind::Close => {
+                for offset in -radius..=radius {
+                    for t in -2..=2 {
+                        fill_pip_overlay_rect(
+                            &mut buf,
+                            width,
+                            height,
+                            cx + offset + t,
+                            cy + offset,
+                            cx + offset + t + 1,
+                            cy + offset + 1,
+                            icon,
+                        );
+                        fill_pip_overlay_rect(
+                            &mut buf,
+                            width,
+                            height,
+                            cx + offset + t,
+                            cy - offset,
+                            cx + offset + t + 1,
+                            cy - offset + 1,
+                            icon,
+                        );
+                    }
+                }
+            }
+            crate::pip_bounds::PipMenuKind::Expand => {
+                let arm = (radius * 2 / 3).max(3);
+                for delta in 0..arm {
+                    fill_pip_overlay_rect(
+                        &mut buf,
+                        width,
+                        height,
+                        cx - radius,
+                        cy - radius + delta,
+                        cx - radius + arm,
+                        cy - radius + delta + 2,
+                        icon,
+                    );
+                    fill_pip_overlay_rect(
+                        &mut buf,
+                        width,
+                        height,
+                        cx + radius - arm,
+                        cy + radius - 2 - delta,
+                        cx + radius,
+                        cy + radius - delta,
+                        icon,
+                    );
+                }
+            }
+            crate::pip_bounds::PipMenuKind::Action(_) => {
+                let r = radius * 2 / 3;
+                fill_pip_overlay_rect(
+                    &mut buf,
+                    width,
+                    height,
+                    cx - r,
+                    cy - r,
+                    cx + r,
+                    cy + r,
+                    icon,
+                );
+                fill_pip_overlay_rect(
+                    &mut buf,
+                    width,
+                    height,
+                    cx - r / 2,
+                    cy - r / 2,
+                    cx + r / 2,
+                    cy + r / 2,
+                    card,
+                );
+            }
+        }
+    }
+    buf
 }
 
 impl Default for AtmsState {
@@ -3517,11 +6318,15 @@ pub(crate) struct InjectedBroadcast {
     pub matched: i32,
     pub deliveries: Vec<crate::host::PendingDelivery>,
     pub manifest_receivers: Vec<crate::ams::PendingManifestReceiver>,
+    /// Manifest receivers whose process must first finish another delivery.
+    pub waiting: usize,
 }
 
 pub(crate) struct BroadcastCandidates {
     pub dynamic: Vec<crate::ams::PendingReceiver>,
     pub manifest: Vec<crate::ams::PendingManifestReceiver>,
+    /// Manifest receivers whose process must first finish another delivery.
+    pub waiting: Vec<crate::ams::PendingManifestReceiver>,
 }
 
 /// `IActivityManager` / `IActivityTaskManager` / `IActivityClientController`.
@@ -3649,6 +6454,40 @@ impl AtmsService {
         state.process_started(tag, package, uid, pid);
     }
 
+    /// Record a host-minted activity token the peer handed the guest.
+    pub fn note_host_minted_activity_token(&mut self, token: u64) {
+        if let Ok(mut state) = self.state.lock() {
+            state.note_host_minted_activity_token(token);
+        }
+    }
+
+    /// See [`AtmsState::foreground_chain`].
+    #[must_use]
+    pub fn foreground_chain(&self, tag: u32, token: u64) -> Vec<u64> {
+        self.state
+            .lock()
+            .map(|state| state.foreground_chain(tag, token))
+            .unwrap_or_default()
+    }
+
+    /// See [`AtmsState::is_activity_finished`].
+    #[must_use]
+    pub fn is_activity_finished(&self, token: u64) -> bool {
+        self.state
+            .lock()
+            .map(|state| state.is_activity_finished(token))
+            .unwrap_or(false)
+    }
+
+    /// Whether the primary guest's local launch for the start just recorded must
+    /// schedule its own `PauseActivityItem(autoEnteringPip=true)`.
+    pub fn take_local_launch_auto_pip(&mut self, tag: u32) -> bool {
+        self.state
+            .lock()
+            .map(|mut state| state.take_local_launch_auto_pip(tag))
+            .unwrap_or(false)
+    }
+
     /// MPROC7: the launch recorded for `package` that the host still owes,
     /// as `(placeholder token, activity class)`.
     #[must_use]
@@ -3755,6 +6594,11 @@ impl AtmsService {
     }
 
     /// Host-initiated HOME launch (`ACTION_MAIN` + `CATEGORY_HOME`).
+    ///
+    /// Stock API 34 behavior: a resumed foreground activity with
+    /// `setAutoEnterEnabled(true)` enters PiP before HOME shows; otherwise the
+    /// activity receives a `userLeaving=true` pause so `onUserLeaveHint` /
+    /// `onPictureInPictureRequested` may enter PiP, then stops normally.
     /// Fails honestly (`IllegalState`) when no HOME activity is installed.
     pub fn launch_home(&mut self) -> Result<i32> {
         let mut state = self.state.lock().unwrap();
@@ -3763,10 +6607,56 @@ impl AtmsService {
             categories: vec!["android.intent.category.HOME".into()],
             ..Default::default()
         };
-        // FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+        let home_component = state.ams.manifests.resolve_activity(&intent).ok();
+        let top = state.foreground_activity_index();
+        // Start HOME first so a missing HOME handler fails before any PiP
+        // mutation. The launch is asynchronous; the old top is still foreground
+        // in ATMS until HOME reports `activityResumed`.
         let code = state
             .ams
             .start_activity_from_host(&intent, 0x1020_0000, 0, 0)?;
+        state.home_leave_target = None;
+        let top_displaced = top.filter(|index| {
+            let record = &state.activities[*index];
+            if record.finished
+                || !matches!(
+                    record.lifecycle,
+                    ActivityLifecycle::Resumed | ActivityLifecycle::Started
+                )
+            {
+                return false;
+            }
+            !home_component.as_ref().is_some_and(|home| {
+                state.package_for_activity(record) == home.package
+                    && record.activity == home.class
+            })
+        });
+        let mut auto_entered = false;
+        if let Some(index) = top_displaced {
+            let token = state.activities[index].token;
+            let auto_enter = (state.activities[index].resumed
+                || state.activities[index].lifecycle == ActivityLifecycle::Resumed)
+                && state.can_auto_enter_pip(index, token);
+            if auto_enter {
+                let params = state
+                    .pip
+                    .params
+                    .get(&token)
+                    .cloned()
+                    .unwrap_or_else(PipParams::empty);
+                auto_entered =
+                    state.pin_activity_in_picture_in_picture(index, token, &params, true, true)?;
+            }
+            if !auto_entered
+                && !state
+                    .pip
+                    .pinned
+                    .as_ref()
+                    .is_some_and(|pinned| pinned.token == token)
+            {
+                state.home_leave_target = Some(token);
+            }
+        }
         state.enqueue_pending_resumes();
         Ok(code)
     }
@@ -3881,6 +6771,55 @@ impl AtmsService {
         Ok(outcome)
     }
 
+    /// `am start` into the running session ([`crate::ams::AmsState::start_activity_from_shell`]).
+    pub fn start_activity_from_shell(
+        &mut self,
+        intent: &crate::ams::IntentFacts,
+    ) -> Result<std::result::Result<crate::ams::ShellStartOutcome, crate::ams::ShellStartError>>
+    {
+        let mut state = self.state.lock().unwrap();
+        let outcome = state.ams.start_activity_from_shell(intent)?;
+        state.enqueue_pending_resumes();
+        if let Ok(started) = &outcome {
+            if started.start_result != crate::ams::START_SUCCESS {
+                if let Some(top) = state.top_process.as_ref() {
+                    top.store(
+                        process_tag_of(started.token),
+                        std::sync::atomic::Ordering::Release,
+                    );
+                }
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// See [`crate::ams::AmsState::activity_stack`].
+    pub fn activity_stack(&mut self) -> Vec<(i32, Vec<(String, String)>)> {
+        self.state.lock().unwrap().ams.activity_stack()
+    }
+
+    /// The broadcast candidates skipped since `from`, as `reason` lines.
+    pub(crate) fn broadcast_skips_since(&mut self, from: usize) -> Vec<String> {
+        let state = self.state.lock().unwrap();
+        state
+            .ams
+            .broadcast_skips
+            .iter()
+            .skip(from)
+            .map(|skip| {
+                format!(
+                    "{}{}: {}",
+                    skip.receiver_package,
+                    skip.receiver_class
+                        .as_ref()
+                        .map(|class| format!("/{class}"))
+                        .unwrap_or_default(),
+                    skip.reason
+                )
+            })
+            .collect()
+    }
+
     /// The dynamic receiver registrations recorded so far, oldest first, with
     /// the decoded `IntentFilter` facts (W28).
     #[must_use]
@@ -3904,6 +6843,7 @@ impl AtmsService {
         intent: &crate::ams::IntentFacts,
     ) -> Result<(i32, Vec<crate::host::PendingDelivery>)> {
         let mut state = self.state.lock().unwrap();
+        state.ams.expire_ordered_broadcasts(std::time::Instant::now());
         let before = state.ams.pending_receivers.len();
         let matched = state.ams.broadcast(
             intent,
@@ -3924,12 +6864,19 @@ impl AtmsService {
         intent: &crate::ams::IntentFacts,
     ) -> Result<BroadcastCandidates> {
         let mut state = self.state.lock().unwrap();
+        state.ams.expire_ordered_broadcasts(std::time::Instant::now());
         let dynamic_before = state.ams.pending_receivers.len();
         let manifest_before = state.ams.pending_manifest_receivers.len();
+        let waiting_before = state.ams.waiting_broadcasts();
         state.ams.broadcast(intent, 0, 0, None, sender)?;
         let dynamic = state.ams.pending_receivers.split_off(dynamic_before);
         let manifest = state.ams.pending_manifest_receivers.split_off(manifest_before);
-        Ok(BroadcastCandidates { dynamic, manifest })
+        let waiting = state.ams.waiting_manifest_receivers(waiting_before);
+        Ok(BroadcastCandidates {
+            dynamic,
+            manifest,
+            waiting,
+        })
     }
 
     pub(crate) fn inject_broadcast_from(
@@ -3938,11 +6885,15 @@ impl AtmsService {
         intent: &crate::ams::IntentFacts,
     ) -> Result<InjectedBroadcast> {
         let mut state = self.state.lock().unwrap();
+        state.ams.expire_ordered_broadcasts(std::time::Instant::now());
         let dynamic_before = state.ams.pending_receivers.len();
         let manifest_before = state.ams.pending_manifest_receivers.len();
+        let waiting_before = state.ams.waiting_broadcasts();
         let matched = state.ams.broadcast(intent, 0, 0, None, sender)?;
+        state.ams.start_injected_broadcasts(waiting_before);
         let new_dynamic = state.ams.pending_receivers.split_off(dynamic_before);
         let new_manifest = state.ams.pending_manifest_receivers.split_off(manifest_before);
+        let waiting = state.ams.waiting_manifest_receivers(waiting_before).len();
         let deliveries = encode_receiver_deliveries(&mut state, new_dynamic);
         let mut manifest_receivers = Vec::new();
         for receiver in new_manifest {
@@ -3955,6 +6906,7 @@ impl AtmsService {
                         receiver.package, receiver.class
                     ),
                 );
+                state.ams.manifest_receiver_undelivered(&receiver);
             } else {
                 manifest_receivers.push(receiver);
             }
@@ -3963,6 +6915,7 @@ impl AtmsService {
             matched,
             deliveries,
             manifest_receivers,
+            waiting,
         })
     }
 
@@ -4005,6 +6958,14 @@ impl AtmsService {
         take_receiver_deliveries(&mut state)
     }
 
+    #[must_use]
+    pub fn next_receiver_deadline(&self) -> Option<std::time::Instant> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|state| state.ams.next_ordered_broadcast_deadline())
+    }
+
     /// Drain queued `IApplicationThread.scheduleTransaction` lifecycle
     /// deliveries (pause/stop/resume), including any queued by host control
     /// ops (`launch_home`).
@@ -4038,6 +6999,24 @@ impl AtmsService {
             }
         }
         matches
+    }
+
+    /// [`crate::ams::AmsState::manifest_receiver_undelivered`].
+    pub(crate) fn manifest_receiver_undelivered(
+        &mut self,
+        receiver: &crate::ams::PendingManifestReceiver,
+    ) {
+        self.state
+            .lock()
+            .unwrap()
+            .ams
+            .manifest_receiver_undelivered(receiver);
+    }
+
+    /// Whether a receiver delivery waits for the next drain.
+    pub(crate) fn has_receiver_deliveries(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        !state.ams.pending_receivers.is_empty() || !state.ams.pending_manifest_receivers.is_empty()
     }
 
     /// The `IApplicationThread` of the attached process that owns `package`.
@@ -4136,6 +7115,9 @@ fn encode_receiver_deliveries(
 }
 
 fn take_receiver_deliveries(state: &mut AtmsState) -> Vec<crate::host::PendingDelivery> {
+    state
+        .ams
+        .expire_ordered_broadcasts(std::time::Instant::now());
     let queued = state.ams.take_pending_receivers();
     encode_receiver_deliveries(state, queued)
 }
@@ -4143,11 +7125,59 @@ fn take_receiver_deliveries(state: &mut AtmsState) -> Vec<crate::host::PendingDe
 pub struct AppTaskService {
     state: Arc<Mutex<AtmsState>>,
     task_id: i32,
+    calling_uid: u32,
 }
 
 impl AppTaskService {
     pub fn new(state: Arc<Mutex<AtmsState>>, task_id: i32) -> Self {
-        Self { state, task_id }
+        Self::new_for_caller(state, task_id, acos_parcel::calling_uid())
+    }
+
+    pub fn new_for_caller(state: Arc<Mutex<AtmsState>>, task_id: i32, calling_uid: u32) -> Self {
+        Self {
+            state,
+            task_id,
+            calling_uid,
+        }
+    }
+
+    fn write_failure(reply: &mut acos_parcel::Parcel, code: i32, message: String) -> Result<()> {
+        crate::exception::write_exception(reply, code, &message).map_err(ServiceError::Parcel)
+    }
+
+    fn check_caller(&self, calling_uid: u32) -> std::result::Result<(), (i32, String)> {
+        if self.calling_uid == calling_uid
+            || calling_uid == crate::permissions::SYSTEM_UID
+            || calling_uid == 0
+        {
+            Ok(())
+        } else {
+            Err((
+                crate::exception::EX_SECURITY,
+                format!(
+                    "Caller {} does not match caller of getAppTasks(): {calling_uid}",
+                    self.calling_uid
+                ),
+            ))
+        }
+    }
+
+    fn check_package(
+        state: &AtmsState,
+        package: &str,
+        calling_uid: u32,
+    ) -> std::result::Result<(), (i32, String)> {
+        if calling_uid == 0
+            || calling_uid == crate::permissions::SYSTEM_UID
+            || state.ams.package_matches_uid(package, calling_uid)
+        {
+            Ok(())
+        } else {
+            Err((
+                crate::exception::EX_SECURITY,
+                format!("Permission Denial: package={package} does not belong to uid={calling_uid}"),
+            ))
+        }
     }
 }
 
@@ -4169,11 +7199,16 @@ impl ServiceObject for AppTaskService {
         &mut self,
         interface: &str,
         code: u32,
-        _data: &mut acos_parcel::Parcel,
+        data: &mut acos_parcel::Parcel,
         reply: &mut acos_parcel::Parcel,
     ) -> Result<bool> {
         if interface != "android.app.IAppTask" {
             return Ok(false);
+        }
+        let calling_uid = acos_parcel::calling_uid();
+        if let Err((exception_code, message)) = self.check_caller(calling_uid) {
+            Self::write_failure(reply, exception_code, message)?;
+            return Ok(true);
         }
         match code {
             1 => {
@@ -4181,12 +7216,11 @@ impl ServiceObject for AppTaskService {
                 if state.remove_task(self.task_id) {
                     crate::exception::write_no_exception(reply);
                 } else {
-                    crate::exception::write_exception(
+                    Self::write_failure(
                         reply,
                         crate::exception::EX_ILLEGAL_ARGUMENT,
-                        &format!("Unable to find task ID {}", self.task_id),
-                    )
-                    .map_err(ServiceError::Parcel)?;
+                        format!("Unable to find task ID {}", self.task_id),
+                    )?;
                 }
                 Ok(true)
             }
@@ -4198,24 +7232,110 @@ impl ServiceObject for AppTaskService {
                         reply.write_int32(1);
                         parcelable::write_payload(reply, &info)?;
                     }
-                    None => {
-                        crate::exception::write_exception(
-                            reply,
-                            crate::exception::EX_ILLEGAL_ARGUMENT,
-                            &format!("Unable to find task ID {}", self.task_id),
-                        )
-                        .map_err(ServiceError::Parcel)?;
-                    }
+                    None => Self::write_failure(
+                        reply,
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        format!("Unable to find task ID {}", self.task_id),
+                    )?,
                 }
                 Ok(true)
             }
-            3 | 4 | 5 => {
-                crate::exception::write_exception(
-                    reply,
-                    crate::exception::EX_UNSUPPORTED_OPERATION,
-                    "IAppTask method is not supported by ACOS",
-                )
-                .map_err(ServiceError::Parcel)?;
+            3 => {
+                // `moveToFront(IApplicationThread appThread, String callingPackage)`.
+                let _app_thread = data.read_strong_binder()?;
+                let package = data.read_string16()?.unwrap_or_default();
+                let mut state = self.state.lock().unwrap();
+                if let Err((exception_code, message)) =
+                    Self::check_package(&state, &package, calling_uid)
+                {
+                    Self::write_failure(reply, exception_code, message)?;
+                    return Ok(true);
+                }
+                let exists = state.ams.task_by_id(self.task_id).is_some();
+                if !exists || !state.move_task_to_front(self.task_id) {
+                    Self::write_failure(
+                        reply,
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        format!("startActivityFromRecents: Task {} not found.", self.task_id),
+                    )?;
+                } else {
+                    crate::exception::write_no_exception(reply);
+                }
+                Ok(true)
+            }
+            4 => {
+                // `startActivity(IBinder whoThread, String callingPackage,
+                // String callingFeatureId, Intent intent, String resolvedType,
+                // Bundle bOptions)`.
+                let who_thread = data.read_strong_binder()?;
+                let package = data.read_string16()?.unwrap_or_default();
+                let _feature = data.read_string16()?;
+                let has_intent = data.read_int32()? != 0;
+                let intent = if has_intent {
+                    let payload = parcelable::read_payload(parcelable::INTENT_CLASS, data)?;
+                    Some(crate::ams::IntentFacts::from_parcelable(&payload))
+                } else {
+                    None
+                };
+                let mut state = self.state.lock().unwrap();
+                if let Err((exception_code, message)) =
+                    Self::check_package(&state, &package, calling_uid)
+                {
+                    Self::write_failure(reply, exception_code, message)?;
+                    return Ok(true);
+                }
+                if !state.ams.tasks.iter().any(|t| t.id == self.task_id) {
+                    Self::write_failure(
+                        reply,
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        format!("Unable to find task ID {}", self.task_id),
+                    )?;
+                    return Ok(true);
+                }
+                if who_thread.is_none() {
+                    Self::write_failure(
+                        reply,
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        "Bad app thread null".into(),
+                    )?;
+                    return Ok(true);
+                }
+                let Some(intent) = intent else {
+                    Self::write_failure(
+                        reply,
+                        crate::exception::EX_NULL_POINTER,
+                        "Bad intent null".into(),
+                    )?;
+                    return Ok(true);
+                };
+                match state.start_activity_in_task(self.task_id, &intent) {
+                    Ok(result) => {
+                        crate::exception::write_no_exception(reply);
+                        reply.write_int32(result);
+                    }
+                    Err(ServiceError::Android {
+                        code,
+                        message,
+                    }) => Self::write_failure(reply, code, message)?,
+                    Err(other) => return Err(other),
+                }
+                Ok(true)
+            }
+            5 => {
+                let exclude = data.read_bool()?;
+                let mut state = self.state.lock().unwrap();
+                if state
+                    .ams
+                    .set_task_exclude_from_recents(self.task_id, exclude)
+                {
+                    crate::exception::write_no_exception(reply);
+                } else {
+                    Self::write_failure(
+                        reply,
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        format!("Unable to find task ID {}", self.task_id),
+                    )?;
+                }
                 Ok(true)
             }
             _ => Ok(false),
@@ -4246,16 +7366,49 @@ impl AtmsService {
         let reply = match (self.interface, method.name.as_str()) {
             (AtmsInterface::ActivityTaskManager, "getAppTasks") => {
                 let package = args.first().and_then(Value::as_str).unwrap_or_default();
-                let task_ids = state.app_task_ids(package);
+                let calling_uid = acos_parcel::calling_uid();
+                if let Err((exception_code, message)) =
+                    AppTaskService::check_package(state, package, calling_uid)
+                {
+                    return Err(ServiceError::android(exception_code, message));
+                }
+                let task_ids = state.app_task_ids_for(package, calling_uid);
                 let mut tasks = Vec::with_capacity(task_ids.len());
                 for task_id in task_ids {
                     let binder = self.wiring.nodes.register(
                         "android.app.IAppTask",
-                        Box::new(AppTaskService::new(Arc::clone(&self.state), task_id)),
+                        Box::new(AppTaskService::new_for_caller(
+                            Arc::clone(&self.state),
+                            task_id,
+                            calling_uid,
+                        )),
                     );
                     tasks.push(Value::Binder(Some(binder)));
                 }
                 vec![Value::List(Some(tasks))]
+            }
+            (AtmsInterface::ActivityTaskManager, "getTasks")
+            | (AtmsInterface::ActivityManager, "getTasks") => {
+                let max_num = args.first().and_then(Value::as_int).unwrap_or(0);
+                let list = state
+                    .running_task_ids(max_num)
+                    .into_iter()
+                    .filter_map(|task_id| state.running_task_info(task_id))
+                    .map(Value::Parcelable)
+                    .collect();
+                vec![Value::List(Some(list))]
+            }
+            (AtmsInterface::ActivityTaskManager, "getRecentTasks")
+            | (AtmsInterface::ActivityManager, "getRecentTasks") => {
+                let max_num = args.first().and_then(Value::as_int).unwrap_or(0);
+                let flags = args.get(1).and_then(Value::as_int).unwrap_or(0);
+                let items = state
+                    .recent_task_ids(max_num, flags)
+                    .into_iter()
+                    .filter_map(|task_id| state.recent_task_info(task_id))
+                    .map(Value::TypedObject)
+                    .collect();
+                vec![Value::TypedObject(parcelable::parceled_list_of(items))]
             }
             (AtmsInterface::ActivityManager, "checkPermission") => {
                 // `IActivityManager.checkPermission(String permission, int pid,
@@ -4334,6 +7487,11 @@ impl AtmsService {
                 } else {
                     (2, 3, 6, "")
                 };
+                let caller = args
+                    .first()
+                    .and_then(Value::as_binder)
+                    .map(|b| b.0)
+                    .unwrap_or(0);
                 let receiver = args
                     .get(receiver_index)
                     .and_then(Value::as_binder)
@@ -4356,6 +7514,7 @@ impl AtmsService {
                 registration.uid = acos_parcel::calling_uid();
                 registration.required_permission = required_permission;
                 let sticky = state.register_receiver(registration)?;
+                state.ams.note_receiver_caller(receiver, caller);
                 let reply_intent = sticky
                     .map(|intent| intent.to_parcelable())
                     .unwrap_or(Parcelable::Null);
@@ -4370,18 +7529,19 @@ impl AtmsService {
                 // broadcast cannot match a receiver that the guest removed.
                 let receiver = binder_u64(args.first());
                 state.unregister_receiver(receiver);
+                deliveries.extend(take_receiver_deliveries(state));
                 Vec::new()
             }
             (AtmsInterface::ActivityManager, "finishAttachApplication") => {
                 let seq = args.first().and_then(Value::as_long).unwrap_or(0);
-                // The calling process is the one that just attached: the app
-                // thread it named is recorded, and the last attach that is not
-                // yet finished is that process (MPROC4 step 3b).
+                // The calling process is the unfinished attach with this start
+                // sequence. Two processes can attach at the same time, so the
+                // newest attach is only the fallback (MPROC4 step 3b).
                 let tag = state
                     .processes
                     .iter()
                     .filter(|p| !p.attached)
-                    .max_by_key(|p| p.attach_seq)
+                    .max_by_key(|p| (p.attach_seq == seq, p.attach_seq))
                     .map(|p| p.tag)
                     .unwrap_or(0);
                 let data = state.finish_attach_application_for(tag, seq)?;
@@ -4521,12 +7681,23 @@ impl AtmsService {
             }
             (AtmsInterface::ClientController, "activityStopped") => {
                 let token = binder_u64(args.first());
-                let bundle = args.get(1).and_then(Value::as_bundle);
-                let clicks = bundle
+                let state_bundle = typed_bundle(args.get(1));
+                let persistent_bundle = typed_bundle(args.get(2));
+                let description = crate::declared::char_sequence_arg(args, 3);
+                let clicks = state_bundle
+                    .as_ref()
                     .and_then(|b| b.get("clicks"))
                     .and_then(Value::as_int)
                     .and_then(|v| u32::try_from(v).ok());
-                state.activity_stopped(token, clicks)?;
+                state.activity_stopped_with_state(
+                    token,
+                    SavedInstanceState {
+                        state: state_bundle,
+                        persistent_state: persistent_bundle,
+                        description,
+                    },
+                    clicks,
+                )?;
                 Vec::new()
             }
             (AtmsInterface::ClientController, "activityDestroyed") => {
@@ -4566,26 +7737,16 @@ impl AtmsService {
                 state.finish_activity(token, result_code, result_data)?;
                 vec![Value::Bool(true)]
             }
-            (AtmsInterface::ClientController, "activityLocalRelaunch") => {
+            (AtmsInterface::ClientController, "finishActivityAffinity") => {
                 let token = binder_u64(args.first());
-                let saved = state
-                    .activities
-                    .iter()
-                    .find(|a| a.token == token)
-                    .map(|a| a.saved_clicks)
-                    .unwrap_or(0);
-                let mut tx = ClientTransaction::default();
-                tx.push(ClientTransactionItem::RelaunchActivity {
-                    saved_clicks: saved,
-                });
-                tx.push(ClientTransactionItem::LaunchActivity {
-                    activity: "dev.acos.fixtures.helloviews.MainActivity".into(),
-                });
-                tx.push(ClientTransactionItem::ResumeActivity);
-                state.schedule(token, tx)?;
-                Vec::new()
+                let finished = state.finish_activity_affinity(token)?;
+                vec![Value::Bool(finished)]
             }
-            (AtmsInterface::ClientController, "activityRelaunched") => Vec::new(),
+            // `ActivityThread.handleRelaunchActivityLocally` already executes its
+            // own `ActivityRelaunchItem` + lifecycle request; the server only
+            // records that the local relaunch was requested.
+            (AtmsInterface::ClientController, "activityLocalRelaunch")
+            | (AtmsInterface::ClientController, "activityRelaunched") => Vec::new(),
             // K2/R3: read-only activity query.
             (AtmsInterface::ClientController, "getTaskForActivity") => {
                 let token = binder_u64(args.first());
@@ -4632,6 +7793,32 @@ impl AtmsService {
                 )?;
                 Vec::new()
             }
+            (AtmsInterface::ClientController, "getLaunchedFromUid") => {
+                let token = binder_u64(args.first());
+                vec![Value::Int(
+                    state.get_launched_from_uid(token, acos_parcel::calling_uid()),
+                )]
+            }
+            (AtmsInterface::ClientController, "setShowWhenLocked") => {
+                let token = binder_u64(args.first());
+                let show_when_locked = args.get(1).and_then(Value::as_bool).unwrap_or(false);
+                state.set_show_when_locked(token, show_when_locked);
+                Vec::new()
+            }
+            (AtmsInterface::ClientController, "setTurnScreenOn") => {
+                let token = binder_u64(args.first());
+                let turn_screen_on = args.get(1).and_then(Value::as_bool).unwrap_or(false);
+                state.set_turn_screen_on(token, turn_screen_on);
+                Vec::new()
+            }
+            (AtmsInterface::ClientController, "setRecentsScreenshotEnabled") => {
+                let token = binder_u64(args.first());
+                let enabled = args.get(1).and_then(Value::as_bool).unwrap_or(false);
+                state.set_recents_screenshot_enabled(token, enabled);
+                Vec::new()
+            }
+            (AtmsInterface::ClientController, "reportActivityFullyDrawn")
+            | (AtmsInterface::ClientController, "overridePendingTransition") => Vec::new(),
             (AtmsInterface::ClientController, "getRequestedOrientation") => {
                 let token = binder_u64(args.first());
                 let requested = state.requested_orientation(
@@ -4640,6 +7827,27 @@ impl AtmsService {
                     acos_parcel::calling_pid(),
                 )?;
                 vec![Value::Int(requested)]
+            }
+            (AtmsInterface::ClientController, "overrideActivityTransition")
+            | (AtmsInterface::ClientController, "clearOverrideActivityTransition")
+            | (AtmsInterface::ClientController, "overridePendingTransition") => Vec::new(),
+            (AtmsInterface::ClientController, "setPictureInPictureParams") => {
+                let token = binder_u64(args.first());
+                state.set_picture_in_picture_params(
+                    "setPictureInPictureParams",
+                    token,
+                    args.get(1),
+                )?;
+                Vec::new()
+            }
+            (AtmsInterface::ClientController, "enterPictureInPictureMode") => {
+                let token = binder_u64(args.first());
+                let entered = state.enter_picture_in_picture_mode(
+                    "enterPictureInPictureMode",
+                    token,
+                    args.get(1),
+                )?;
+                vec![Value::Bool(entered)]
             }
             (AtmsInterface::ClientController, "willActivityBeVisible") => {
                 vec![Value::Bool(true)]
@@ -4651,21 +7859,78 @@ impl AtmsService {
                     .map(|b| process_tag_of(b.0))
                     .or(Some(PRIMARY_PROCESS_TAG));
                 state.adopt_start_caller(interface, method, args)?;
-                let Some(result) = crate::ams::dispatch_with_caller(
-                    &mut state.ams,
-                    interface,
-                    method,
-                    args,
-                    caller_tag,
-                )?
-                else {
+                let auto_pip_start = crate::ams::start_activity_args(interface, &method.name)
+                    .map(|_| {
+                        let old_token = state
+                            .foreground_activity_index()
+                            .map(|index| state.activities[index].token);
+                        let pending: std::collections::BTreeSet<u64> = state
+                            .ams
+                            .pending_launches
+                            .iter()
+                            .map(|launch| launch.token)
+                            .collect();
+                        (old_token, pending)
+                    });
+                let invalid_result_sender = if interface == "android.app.IActivityManager"
+                    && matches!(
+                        method.name.as_str(),
+                        "getIntentSender" | "getIntentSenderWithFeature"
+                    )
+                    && args.first().and_then(Value::as_int)
+                        == Some(crate::pending_intent::TYPE_ACTIVITY_RESULT)
+                {
+                    let base = usize::from(method.name == "getIntentSenderWithFeature");
+                    let token = args
+                        .get(2 + base)
+                        .and_then(Value::as_binder)
+                        .map_or(0, |binder| binder.0);
+                    !state
+                        .activities
+                        .iter()
+                        .any(|activity| activity.token == token && !activity.finished)
+                } else {
+                    false
+                };
+                let result = if invalid_result_sender {
+                    Some(CallResult {
+                        reply: vec![Value::Binder(None)],
+                        deliveries: Vec::new(),
+                    })
+                } else {
+                    crate::ams::dispatch_with_caller(
+                        &mut state.ams,
+                        interface,
+                        method,
+                        args,
+                        caller_tag,
+                    )?
+                };
+                let Some(result) = result else {
                     return Err(ServiceError::UnsupportedAndroidApi {
                         interface: interface.to_string(),
                         code: method.code,
                         method: method.name.clone(),
                     });
                 };
+                if let Some((Some(old_token), before)) = auto_pip_start {
+                    if result.reply.first().and_then(Value::as_int)
+                        == Some(crate::ams::START_SUCCESS)
+                    {
+                        let new_launch = state
+                            .ams
+                            .pending_launches
+                            .iter()
+                            .find(|launch| !before.contains(&launch.token))
+                            .cloned();
+                        if let Some(launch) = new_launch {
+                            state.auto_enter_pip_on_start(old_token, &launch);
+                        }
+                    }
+                }
+                state.apply_result_clears();
                 state.enqueue_pending_resumes();
+                state.flush_pending_activity_results();
                 // `broadcastIntent` reaches the app's dynamic receivers: the
                 // host materialises each `IIntentReceiver.performReceive` from
                 // the queued match (ADR-0029 late modules need this for
@@ -4700,6 +7965,7 @@ impl AtmsService {
                             .collect::<Vec<_>>()
                     );
                 }
+                state.flush_pending_activity_results();
                 deliveries.extend(take_receiver_deliveries(state));
                 deliveries.extend(drain_lifecycle_deliveries(state));
                 return Ok(CallResult {
@@ -4817,10 +8083,32 @@ impl ServiceObject for AtmsService {
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         Some(self)
     }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
 }
 
 fn binder_u64(v: Option<&Value>) -> u64 {
     v.and_then(Value::as_binder).map(|b| b.0).unwrap_or(0)
+}
+
+/// The `Bundle` a nullable typed-object argument carries.
+///
+/// AIDL `writeTypedObject` with `Bundle.CREATOR` decodes to
+/// `TypedObject(Ordered { class: "android.os.Bundle", values: [Bundle(..)] })`;
+/// a null typed object decodes to `TypedObject(Null)`.
+fn typed_bundle(value: Option<&Value>) -> Option<Bundle> {
+    if let Some(bundle) = value.and_then(Value::as_bundle) {
+        return Some(bundle.clone());
+    }
+    let Some(Value::TypedObject(Parcelable::Ordered { class, values })) = value else {
+        return None;
+    };
+    if class != "android.os.Bundle" && class != "android.os.PersistableBundle" {
+        return None;
+    }
+    values.first().and_then(Value::as_bundle).cloned()
 }
 
 /// The app process tag a peer binder id names (MPROC4 step 3b).

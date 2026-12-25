@@ -37,18 +37,15 @@ steps:
           width_dp: 411
           height_dp: 408
   - wait_for:
-      selector: {id: mw_state}
-      text: {exact: "mw=true isInMW=true dp=411x408 sw=411 mw_cb=1"}
+      selector: {id: mw_state, text: {exact: "mw=true isInMW=true dp=411x408 sw=411 mw_cb=1"}}
       timeout_ms: 10000
   - set_theme:
       theme: dark
   - wait_for:
-      selector: {id: mw_state}
-      text: {contains: "isInMW=true dp=411x408 sw=411"}
+      selector: {id: mw_state, text: {contains: "isInMW=true dp=411x408 sw=411"}}
       timeout_ms: 10000
   - assert_text:
       selector: {id: mw_state}
       text: {contains: "isInMW=true dp=411x408 sw=411"}
       bounds: [42, 612, 1038, 1158]
-  - assert_no_crash:
-      allow_anr: false
+  - assert_no_crash: {}

@@ -96,7 +96,8 @@ impl Animations {
 pub struct LaunchOpts {
     /// Host path of the APK.
     pub apk: PathBuf,
-    /// Stop point: `application-created` or `activity-resumed`.
+    /// Stop point: `application-created`, `activity-resumed`, or
+    /// `instrumentation` (with [`Self::instrumentation`]).
     pub until: String,
     /// Output directory for the result + marker.
     pub out: Option<PathBuf>,
@@ -142,6 +143,20 @@ pub struct LaunchOpts {
     /// its `ProcessRecord` and window sessions go, and the next intent spawns it
     /// again. `0` disables it. `--idle-kill-seconds`, default 30.
     pub idle_kill_secs: u64,
+    /// The `am instrument` run this launch serves (`until` is
+    /// `instrumentation`). `None` creates no node and no guest class.
+    pub instrumentation: Option<InstrumentationLaunch>,
+}
+
+/// What [`crate::instrument`] gives to the launch of an instrumented process.
+#[derive(Debug, Clone)]
+pub struct InstrumentationLaunch {
+    /// `package/class` of the runner.
+    pub component: String,
+    /// The `-e KEY VALUE` pairs.
+    pub args: Vec<(String, String)>,
+    /// The shared run state: the watcher writes it, the launch loop reads it.
+    pub run: acos_services::instrumentation::Instrumentation,
 }
 
 impl Default for LaunchOpts {
@@ -163,6 +178,7 @@ impl Default for LaunchOpts {
             extra_apks: Vec::new(),
             intent: acos_protocol::LaunchIntent::default(),
             idle_kill_secs: 30,
+            instrumentation: None,
         }
     }
 }
@@ -362,6 +378,7 @@ pub const ENV_ART_GC_DELAY_MS: &str = "ACOS_ART_GC_DELAY_MS";
 /// `--extra-apk` flags instead; both name the same list.
 pub const ENV_EXTRA_APKS: &str = "ACOSLAUNCH_EXTRA_APKS";
 pub const ENV_APP_DATA_DIR: &str = "ACOS_ART_APP_DATA_DIR";
+const GUEST_MEDIA_BRIDGE: &str = "/data/media-bridge";
 pub const ENV_ZYGOTE_SESSION_DATA_DIR: &str = "ACOS_ZYGOTE_SESSION_DATA_DIR";
 
 fn valid_heap_size(text: &str) -> bool {
@@ -525,7 +542,14 @@ pub fn launch(root: &ArtRoot, opts: &LaunchOpts) -> Result<LaunchResult> {
     if !opts.apk.is_file() {
         return Err(Error::Layout(format!("no APK at {}", opts.apk.display())));
     }
-    if opts.until != "application-created" && opts.until != "activity-resumed" {
+    let instrumented = opts.until == "instrumentation";
+    if instrumented != opts.instrumentation.is_some() {
+        return Err(Error::Layout(
+            "launch --until instrumentation needs an instrumentation run: use `acos-art instrument`"
+                .into(),
+        ));
+    }
+    if !instrumented && opts.until != "application-created" && opts.until != "activity-resumed" {
         return Err(Error::Layout(format!(
             "launch --until {} is not implemented (application-created, activity-resumed)",
             opts.until
@@ -540,7 +564,7 @@ pub fn launch(root: &ArtRoot, opts: &LaunchOpts) -> Result<LaunchResult> {
     crate::stage("linkerconfig");
     root.ensure_classpath_env(false)?;
     crate::stage("classpath");
-    // Guest dex (contains AppMain, LaunchMain and LaunchMain$Instr), the
+    // Guest dex (contains AppMain and LaunchMain), the
     // substrate JNI shim and the mini-root shim.
     let _guest = build_launch_guest(root)?;
     crate::stage("guest-dex");
@@ -746,13 +770,15 @@ struct SecondaryShared {
     control_session: String,
     /// U3: current display rotation a late-spawned process boots at.
     rotation: Arc<AtomicU8>,
-    media_shim: Option<PathBuf>,
-    media_session_props: Option<PathBuf>,
+    media_bridge: Option<PathBuf>,
+    session_props: Option<PathBuf>,
     app_data: PathBuf,
     net_session: Option<String>,
     net_join_token_file: Option<PathBuf>,
     net_join_token_cache: Arc<Mutex<Option<String>>>,
     relay_root: PathBuf,
+    /// The `storage-exec` helper and the FUSE mounts of this Session.
+    shared_mounts: Option<(&'static Path, Arc<acos_services::shared_storage::SharedMounts>)>,
 }
 
 impl SecondaryShared {
@@ -859,6 +885,12 @@ impl SecondaryShared {
             )));
         };
         sb.app_uid(uid as u32);
+        if let (Some((helper, mounts)), Some(dir)) = (&self.shared_mounts, peer_sock.parent()) {
+            mounts
+                .expect(&dir.join(crate::shared_mount::SOCKET), &spec.package, uid as u32)
+                .map_err(Error::Io)?;
+            sb.shared_mount(helper, dir);
+        }
         sb.seccomp_guest(true);
         sb.inet_allowed(spec.internet);
         sb.with_shim(false);
@@ -878,28 +910,20 @@ impl SecondaryShared {
         sb.ro_bind(&self.gralloc, "/data/libacoshw.so");
         sb.ro_bind(&self.driver, "/data/lib/libacos_binder_driver.so");
         sb.ro_bind(&self.root.data.join("seccomp"), "/data/seccomp");
-        if let Some(ref media_shim) = self.media_shim {
-            sb.ro_bind(media_shim, "/data/shim/libacos_media.so");
+        if let Some(ref dir) = self.media_bridge {
+            sb.ro_bind(dir, GUEST_MEDIA_BRIDGE);
         }
-        if let Some(ref media_props) = self.media_session_props {
-            sb.ro_bind(media_props, "/data/acos.properties");
+        if let Some(ref props) = self.session_props {
+            sb.ro_bind(props, "/data/acos.properties");
         }
         // The **same** sockets directory as the primary (both guests write to
         // the session's logd) and the **same** peer socket file.
         sb.rw_bind(&self.sockets, "/dev/socket");
         sb.rw_bind(peer_sock, "/data/acos-launch.sock");
-        if self.media_shim.is_some() {
-            sb.env(
-                "LD_PRELOAD",
-                "/data/shim/libartshim.so:/data/shim/libacos_media.so:/data/app/libacosart.so:/data/libacoshw.so:/data/lib/libacos_binder_driver.so",
-            );
-            sb.env("ACOS_MEDIA_CODECS", "1");
-        } else {
-            sb.env(
-                "LD_PRELOAD",
-                "/data/shim/libartshim.so:/data/app/libacosart.so:/data/libacoshw.so:/data/lib/libacos_binder_driver.so",
-            );
-        }
+        sb.env(
+            "LD_PRELOAD",
+            "/data/shim/libartshim.so:/data/app/libacosart.so:/data/libacoshw.so:/data/lib/libacos_binder_driver.so",
+        );
         sb.env("ACOSART_LOAD", "libandroid_runtime.so");
         sb.env("E3G_SOCK", "/data/acos-launch.sock");
         // MPROC2/MPROC4: this process names itself in the driver's handshake, so
@@ -915,6 +939,9 @@ impl SecondaryShared {
             sb.env("ACOS_TEST_FINISH_DELAY_MS", &v);
         }
         sb.env("ACOSLAUNCH_RESUME_MS", &self.resume_ms.to_string());
+        if std::env::var_os("ACOSLAUNCH_WAIT_FOR_DEBUGGER").is_some() {
+            sb.env("ACOSLAUNCH_WAIT_FOR_DEBUGGER", "1");
+        }
         // MPROC7 (ADR-0029 amendment): this process's first launch is a
         // host-built `ClientTransaction` (system_server owns the activity
         // token); the guest waits for it instead of marshalling its own.
@@ -1241,6 +1268,8 @@ struct SecondaryPool {
     /// SYSUI2: the session's **primary** package (tag 0). A spawn request for it
     /// is a start into a process that already runs, not a package to start.
     primary_package: String,
+    /// SYSUI2: the session's primary package UID (tag 0), when allocated.
+    primary_uid: Option<u32>,
     started: Instant,
     /// Session run root for hot-staged secondary system APKs (`system.settings`).
     run_root: PathBuf,
@@ -1261,7 +1290,7 @@ fn build_secondary_spec(
         Some(uid) => acos_services::pms::PmsState::from_apk_with_uid(&extra.staged, uid).ok(),
         None => acos_services::pms::PmsState::from_apk(&extra.staged).ok(),
     };
-    let launcher = apk_launcher_activity(&extra.staged).ok();
+    let launcher = apk_launcher_activity(&extra.staged, &acos_protocol::LaunchIntent::default()).ok();
     let labels = acos_services::pms::manifest_labels(&extra.staged).ok();
     let run_root = run_root_base.join("secondary").join(format!("tag-{tag}"));
     let out_dir = out_base.join(format!("process-{tag}"));
@@ -1337,6 +1366,7 @@ impl SecondaryPool {
         atms: Arc<std::sync::Mutex<acos_services::atms::AtmsState>>,
         intents: Arc<std::sync::Mutex<acos_services::intents::IntentState>>,
         primary_package: String,
+        primary_uid: Option<u32>,
         run_root: PathBuf,
         out_dir: PathBuf,
     ) -> Self {
@@ -1352,6 +1382,7 @@ impl SecondaryPool {
             atms,
             intents,
             primary_package,
+            primary_uid,
             started: Instant::now(),
             run_root,
             out_dir,
@@ -1494,6 +1525,62 @@ impl SecondaryPool {
             .iter()
             .find(|(_, g)| g.spec.package == package)
             .map(|(tag, _)| *tag)
+    }
+
+    /// Whether a kill request names the session's primary process (tag 0).
+    fn targets_primary(&self, package: &str, uid: Option<u32>) -> bool {
+        (!package.is_empty() && package == self.primary_package)
+            || (uid.is_some() && self.primary_uid == uid)
+    }
+
+    /// Stop every secondary guest whose package or UID matches a permission
+    /// revocation. Mirrors the idle kill: the launcher owns the process, so it
+    /// removes the ATMS record itself and records the kill as evidence.
+    fn kill_for_permission(
+        &mut self,
+        package: &str,
+        uid: Option<u32>,
+        reason: &str,
+    ) -> Vec<serde_json::Value> {
+        let tags: Vec<u32> = self
+            .guests
+            .iter()
+            .filter_map(|(tag, guest)| {
+                let package_match = !package.is_empty() && guest.spec.package == package;
+                let uid_match = uid.is_some() && guest.spec.uid == uid.map(|value| value as i32);
+                (package_match || uid_match).then_some(*tag)
+            })
+            .collect();
+        let mut killed = Vec::new();
+        for tag in tags {
+            let Some(mut guest) = self.guests.remove(&tag) else {
+                continue;
+            };
+            let pid = guest.pid;
+            let guest_package = guest.spec.package.clone();
+            guest.cgroup.kill();
+            let _ = guest.child.kill();
+            let _ = guest.child.wait();
+            drop(guest.control.take());
+            self.atms
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .process_died(tag);
+            let record = serde_json::json!({
+                "tag": tag,
+                "package": guest_package,
+                "pid": pid,
+                "reason": "permission-revoked",
+                "kill_reason": reason,
+            });
+            eprintln!(
+                "acos-art: launch: permission kill tag={tag} ({guest_package}, pid {pid}): {reason}"
+            );
+            self.records.push(record.clone());
+            self.kills.push(record.clone());
+            killed.push(record);
+        }
+        killed
     }
 
     /// Handle one spawn request. Idempotent: a package that is already running
@@ -2266,18 +2353,16 @@ pub(crate) fn launch_session(
     // PERF-REL3c: the launch opens its source APK once. The native-library install,
     // the package state (`installed`) and the manifest facts (budget, launcher,
     // labels, config changes) all read that one open. The facts are cached
-    // (`prime_from`) and the open is dropped at the end of this block, so only the
-    // small facts outlive it.
+    // (`prime_from`). The open stays alive until the peer setup below has given
+    // the same bytes to the package and activity managers, then it is dropped.
     let (native_libs, installed) = {
-        let source = Arc::clone(&source_apk);
         let native_libs =
-            acos_services::native_libs::install_from(&source, &opts.apk, &native_lib_root)
+            acos_services::native_libs::install_from(&source_apk, &opts.apk, &native_lib_root)
                 .map_err(|e| Error::Layout(format!("native libs: {e}")))?;
-        acos_services::apk_facts::prime_from(&opts.apk, &source);
-        let installed = acos_services::pms::PmsState::from_opened(&opts.apk, &source).ok();
+        acos_services::apk_facts::prime_from(&opts.apk, &source_apk);
+        let installed = acos_services::pms::PmsState::from_opened(&opts.apk, &source_apk).ok();
         (native_libs, installed)
     };
-    drop(source_apk);
     match &native_libs {
         acos_services::native_libs::NativeLibInstall::Installed { libs, .. } => {
             eprintln!(
@@ -2430,6 +2515,7 @@ pub(crate) fn launch_session(
         crate::session_data::create_dir_nofollow(&app_data, &extra.package)?;
     }
     fs::create_dir_all(&out)?;
+    let _ = fs::remove_file(out.join("unsupported.jsonl"));
     let out_dir = open_out_dir_nofollow(&out)?;
     // W43: a full scratch disk is a host condition and a structured, retryable
     // refusal *before* any guest starts (the 2026-11-12 03:23Z ENOSPC window
@@ -2458,27 +2544,79 @@ pub(crate) fn launch_session(
             return Ok(result);
         }
     }
+    if webview_gate.is_some() {
+        if let Err(error) = acos_webview::EngineCache::default_cache().ensure() {
+            let message = error.to_string();
+            let result = webview_engine_unavailable_result(opts, &package, &message);
+            write_session_exit(&out, &result, None, None, None, None);
+            if std::env::var_os("ACOSLAUNCH_INTERACTIVE").is_some() {
+                protocol_write(&serde_json::json!({
+                    "ok": false,
+                    "cmd": "ready",
+                    "code": "WEBVIEW_ENGINE_UNAVAILABLE",
+                    "retryable": true,
+                    "error": message,
+                }));
+            }
+            return Ok(result);
+        }
+    }
     install_session_panic_hook(&out);
 
     crate::Props::for_launch()?.write(&root.data.join(crate::props::PROPS_FILE))?;
-    let (media_shim, media_session_props) = if media_playback_real {
-        if session_dir.is_some() || std::env::var_os("ACOS_ZYGOTE_APP").is_some() {
+    // W-JDWP: opt-in only. A host caller sets ACOS_JDWP_CONTROL to the JDWP
+    // control socket; only a debuggable package may enable the stock ART
+    // adbconnection provider. Without the variable, no JDWP flag, thread or
+    // socket is created.
+    const FLAG_DEBUGGABLE: i32 = 1 << 1;
+    let package_debuggable = installed
+        .as_ref()
+        .is_some_and(|state| (state.app().flags & FLAG_DEBUGGABLE) != 0);
+    let jdwp_control = std::env::var("ACOS_JDWP_CONTROL")
+        .ok()
+        .filter(|path| !path.is_empty());
+    let jdwp_enabled = match &jdwp_control {
+        Some(path) if package_debuggable => {
+            eprintln!("acos-art: launch: JDWP enabled (adbconnection, control socket {path})");
+            true
+        }
+        Some(path) => {
+            eprintln!(
+                "acos-art: launch: JDWP refused: package {package} is not debuggable \
+                 (control socket {path} ignored)"
+            );
+            false
+        }
+        None => false,
+    };
+    // `media.playback`: an empty read-only directory of this run. The codec
+    // bridge is staged into it when the module attaches as `real` (at launch or
+    // on first use), and the guest loads it from there; no other launch work.
+    let media_bridge = if session_dir.is_some() || zygote_app.is_some() {
+        if media_playback_real {
             return Err(Error::Layout(
                 "media.playback:real needs the exec launch path: the zygote seams \
                  (ACOS_ZYGOTE_SESSION, ACOS_ZYGOTE_APP) do not carry the codec bridge"
                     .into(),
             ));
         }
-        let shim = crate::app::build_media_shim(root)?;
+        None
+    } else {
+        let dir = run.path().join("media-bridge");
+        fs::create_dir_all(&dir)?;
+        if media_playback_real {
+            crate::app::build_media_shim(root, &dir)?;
+        }
+        Some(dir)
+    };
+    let session_props = if jdwp_enabled {
         let mut props = crate::Props::for_launch()?;
-        props.set("acos.media.codecs", "1");
-        props.set("debug.stagefright.c2-poolmask", "655360");
-        props.set("media.stagefright.extractremote", "false");
+        props.set("init.svc.adbd", "running");
         let props_path = run.path().join(crate::props::PROPS_FILE);
         props.write(&props_path)?;
-        (Some(shim), Some(props_path))
+        Some(props_path)
     } else {
-        (None, None)
+        None
     };
     // W43: sockets live in a short runtime dir, never under the caller's data
     // path (a long `--data`/task name must not turn into a bind() failure).
@@ -2545,7 +2683,7 @@ pub(crate) fn launch_session(
     // a second. One pipe, no idle timer.
     let delivery_wake = Arc::new(acos_services::DeliveryWake::new().map_err(Error::Io)?);
     let peer_wake_fd = delivery_wake.read_fd();
-    let unsupported_log = staging.join("unsupported.jsonl");
+    let unsupported_log = out.join("unsupported.jsonl");
     let (tx, rx) = mpsc::channel::<PeerSummary>();
     // The peer sleeps in `poll(2)` until a guest frame or the earliest module
     // deadline; this pipe is how the launcher's stop reaches that sleep.
@@ -2566,6 +2704,14 @@ pub(crate) fn launch_session(
         None => acos_services::module::SessionModules::new(),
     };
     session_modules.set_keystore_vault(keystore_vault.clone());
+    if let Some(dir) = media_bridge.clone() {
+        let root = root.clone();
+        session_modules.set_media_bridge(Box::new(move || {
+            crate::app::build_media_shim(&root, &dir)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        }));
+    }
     session_modules
         .attach(&module_specs)
         .map_err(|error| Error::Layout(format!("services: {error}")))?;
@@ -2609,6 +2755,10 @@ pub(crate) fn launch_session(
         let handles = session_modules
             .take_session_handles()
             .expect("core publishes the session handles at attach");
+        acos_services::shared_storage::SharedStorage::bind(
+            &handles.shared,
+            &crate::session_data::storage_root_for(&app_data),
+        );
         let (host, registry) = session_modules.into_parts();
         let mut host = host;
         // MPROC8: this session runs real app processes, so the host performs
@@ -2642,9 +2792,23 @@ pub(crate) fn launch_session(
                 "acos-art: launch: the activity service did not take the primary package {package}"
             );
         }
-        if let Ok(l) = acos_services::manifest_resolve::launcher_activity(&opts.apk) {
-            let cls = l.target.unwrap_or(l.component);
-            let _ = host.seed_primary_activity(&package, &cls);
+        // An instrumented process starts with no activity: the test launches it.
+        if opts.instrumentation.is_none() {
+            if let Ok(l) = acos_services::manifest_resolve::launch_activity(&opts.apk, &opts.intent) {
+                let cls = l.target.unwrap_or(l.component);
+                let _ = host.seed_primary_activity(&package, &cls);
+                if let (Some(state), Ok(intent)) = (
+                    host.atms(),
+                    acos_services::client_transaction::launch_intent(&package, &cls, &opts.intent),
+                ) {
+                    state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .ams
+                        .primary_launch_intent =
+                        Some(acos_services::ams::IntentFacts::from_parcelable(&intent));
+                }
+            }
         }
         // K3d: the PMS publishes the APK path the **guest** can open
         // (`/data/app/<name>.apk`, read-only bound by the sandbox), not the host
@@ -2662,6 +2826,8 @@ pub(crate) fn launch_session(
         // fails the launch: a session that silently lacks a package the caller
         // asked for is exactly the fake success the rules forbid.
         for extra in &mut extras {
+            let _extra_open = acos_services::apk_facts::open_shared(&extra.staged)
+                .map_err(|e| Error::Layout(format!("extra APK {}: open: {e}", extra.package)))?;
             let uid = host
                 .install_extra_package_from_apk_as(
                     &extra.staged,
@@ -2707,6 +2873,7 @@ pub(crate) fn launch_session(
                 }
             }
         }
+        drop(source_apk);
         // UID: the uid the package manager allocated for the launched package.
         // AOSP allocates one uid per installed package, and this process must
         // run as **its** uid (a second package in the same session gets its
@@ -2723,6 +2890,30 @@ pub(crate) fn launch_session(
     };
     let (peer_host, live, peer_registry, primary_uid, primary_internet, session_has_home) =
         live_handles;
+    let permission_store = peer_host.permission_store();
+    if let Some(permissions) = permission_store.as_ref() {
+        if app_data_from_env.is_some() {
+            permissions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .attach_state_file(app_data.join(acos_services::permissions::STATE_FILE_NAME))
+                .map_err(Error::Io)?;
+        }
+    }
+    let shared_mounts = match (crate::shared_mount::helper(), permission_store.as_ref()) {
+        (Some(helper), Some(permissions)) => Some((
+            helper,
+            Arc::new(
+                acos_services::shared_storage::SharedMounts::new(
+                    Arc::clone(&live.shared),
+                    Arc::clone(permissions),
+                    Arc::clone(&delivery_wake),
+                )
+                .map_err(Error::Io)?,
+            ),
+        )),
+        _ => None,
+    };
     {
         let wms = Arc::clone(&live.wms);
         let input = live.input.clone();
@@ -2746,6 +2937,11 @@ pub(crate) fn launch_session(
     // A live module request wakes the peer's idle wait (see `ServiceControl`).
     service_control.set_wake(peer_wakeup.write);
     let peer_control = Arc::clone(&service_control);
+    // The permission store queues process stops; the peer wakes the serve loop
+    // after any mutation so the launcher stops the process without a poll.
+    let (ctx, crx) = mpsc::channel::<ServeEvent>();
+    let permission_store_for_peer = permission_store.clone();
+    let kill_wake = ctx.clone();
     let interactive = std::env::var_os("ACOSLAUNCH_INTERACTIVE").is_some();
     // MPROC4 step 3b: the peer thread owns the `ServiceHost`, so it is the one
     // that learns a component needs a process it cannot start itself. The
@@ -2774,8 +2970,17 @@ pub(crate) fn launch_session(
         let atms = live.atms.lock().unwrap_or_else(|e| e.into_inner());
         Arc::clone(&atms.orientation_targets)
     };
+    let pip_commands_for_peer = {
+        let atms = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&atms.pip.commands)
+    };
     let (orientation_tx, orientation_rx) = mpsc::sync_channel::<()>(1);
     let listeners_for_peer = authorized_listeners.clone();
+    let mounts_for_peer = shared_mounts.as_ref().map(|(_, mounts)| Arc::clone(mounts));
+    let instrumentation_for_peer = opts
+        .instrumentation
+        .as_ref()
+        .map(|launch| (launch.run.clone(), live.input.clone()));
     let peer_thread = std::thread::spawn(move || {
         let summary = (|| -> std::io::Result<PeerSummary> {
             // The real ServiceHost, with its package manager pointed at the APK
@@ -2784,6 +2989,12 @@ pub(crate) fn launch_session(
             // hello-views fixture (and never a fabricated null).
             let mut peer = Peer::with_host(peer_host, Some(peer_log));
             peer.set_enforce_authorized_processes(true);
+            if let Some(mounts) = mounts_for_peer {
+                peer.set_shared_mounts(mounts);
+            }
+            if let Some((run, input)) = instrumentation_for_peer {
+                peer.set_instrumentation(run, input);
+            }
             let mut peer_registry = peer_registry;
             // MPROC2 step 3a + ADR-0029 item 4 in one loop: the session serves N
             // tagged driver connections (one per app process) and the launcher's
@@ -2873,10 +3084,24 @@ pub(crate) fn launch_session(
             let last_live_prompt_seq = std::sync::atomic::AtomicU64::new(0);
             let notify_settle = || {
                 settle_change_for_peer.notify();
-                if !orientation_queue_for_peer
+                if permission_store_for_peer.as_ref().is_some_and(|store| {
+                    !store
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .pending_kills()
+                        .is_empty()
+                }) {
+                    let _ = kill_wake.send(ServeEvent::KillWake);
+                }
+                let pip_pending = !pip_commands_for_peer
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .is_empty()
+                    .is_empty();
+                if pip_pending
+                    || !orientation_queue_for_peer
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_empty()
                 {
                     let _ = orientation_tx.try_send(());
                 }
@@ -2978,7 +3203,7 @@ pub(crate) fn launch_session(
 
     // --- guest -------------------------------------------------------------
     let launcher = if opts.until == "activity-resumed" {
-        Some(apk_launcher_activity(&opts.apk)?)
+        Some(apk_launcher_activity(&opts.apk, &opts.intent)?)
     } else {
         None
     };
@@ -3140,6 +3365,11 @@ pub(crate) fn launch_session(
         argv.extend(heap_argv.iter().cloned());
     }
     // Options before the `-cp <dex> <class>` triple (the Z3 seam keeps them).
+    if jdwp_enabled {
+        argv.push("-XjdwpProvider:adbconnection".into());
+        argv.push("-Xcompiler-option".into());
+        argv.push("--debuggable".into());
+    }
     let image_prefix = argv.len();
     argv.extend(vec![
         "-cp".into(),
@@ -3282,20 +3512,21 @@ pub(crate) fn launch_session(
         screen_layout: acos_services::wms::REFERENCE_SCREEN_LAYOUT.max(0) as u32,
         animations: opts.animations.as_str(),
         theme,
-        live_probe: interactive,
+        live_probe: interactive || opts.instrumentation.is_some(),
         session_apks: std::iter::once((apk.clone(), guest_apk.clone()))
             .chain(extras.iter().map(|e| (e.staged.clone(), e.guest_path.clone())))
             .collect(),
         keystore_env: keystore_env.clone(),
         control_session: control_session.clone(),
         rotation: Arc::clone(&shared_rotation),
-        media_shim: media_shim.clone(),
-        media_session_props: media_session_props.clone(),
+        media_bridge: media_bridge.clone(),
+        session_props: session_props.clone(),
         app_data: app_data.clone(),
         net_session: net_session_id.clone(),
         net_join_token_file: net_join_token_file.clone(),
         net_join_token_cache: Arc::new(Mutex::new(None)),
         relay_root: run.relay_dir().to_path_buf(),
+        shared_mounts: shared_mounts.clone(),
     };
     let mut secondary_pool = SecondaryPool::new(
         secondary_specs,
@@ -3303,10 +3534,11 @@ pub(crate) fn launch_session(
         Arc::clone(&live.atms),
         Arc::clone(&live.intents),
         package.clone(),
+        primary_uid,
         run.path().to_path_buf(),
         out.clone(),
     );
-    if !interactive && !secondary_pool.specs.is_empty() {
+    if !interactive && opts.instrumentation.is_none() && !secondary_pool.specs.is_empty() {
         eprintln!(
             "acos-art: launch: {} secondary package(s) installed; a non-interactive session has \
              no spawn loop, so no secondary process can be started in it",
@@ -3357,6 +3589,14 @@ pub(crate) fn launch_session(
     // its own contract directory (`/sessions/<tag>`, measured: EACCES). With
     // the zygote seam unset this expression is exactly `session_dir.is_none()`.
     sb.seccomp_guest(session_dir.is_none() && zygote_app.is_none());
+    if let (Some((helper, mounts)), Some(dir), Some(uid)) =
+        (&shared_mounts, &direct_peer_sock_dir, primary_uid)
+    {
+        mounts
+            .expect(&dir.0.join(crate::shared_mount::SOCKET), &package, uid)
+            .map_err(Error::Io)?;
+        sb.shared_mount(helper, &dir.0);
+    }
     sb.inet_allowed(primary_internet);
     sb.with_shim(false);
     sb.ro_bind(&shims.art_shim, "/data/shim/libartshim.so");
@@ -3419,24 +3659,22 @@ pub(crate) fn launch_session(
         }
         bind_guest_seccomp(&mut sb, &root, primary_internet, zygote_app.as_deref());
     }
-    if let Some(ref media_shim) = media_shim {
-        sb.ro_bind(media_shim, "/data/shim/libacos_media.so");
+    if let Some(ref dir) = media_bridge {
+        sb.ro_bind(dir, GUEST_MEDIA_BRIDGE);
     }
-    if let Some(ref media_props) = media_session_props {
-        sb.ro_bind(media_props, "/data/acos.properties");
+    if let Some(ref props) = session_props {
+        sb.ro_bind(props, "/data/acos.properties");
     }
-    if media_shim.is_some() {
-        sb.env(
-            "LD_PRELOAD",
-            "/data/shim/libartshim.so:/data/shim/libacos_media.so:/data/app/libacosart.so:/data/libacoshw.so:/data/lib/libacos_binder_driver.so",
-        );
-        sb.env("ACOS_MEDIA_CODECS", "1");
-    } else {
-        sb.env(
-            "LD_PRELOAD",
-            "/data/shim/libartshim.so:/data/app/libacosart.so:/data/libacoshw.so:/data/lib/libacos_binder_driver.so",
-        );
+    if jdwp_enabled {
+        if let Some(path) = &jdwp_control {
+            sb.rw_bind(path, "/data/jdwp-control.sock");
+            sb.env("ACOS_JDWP_SOCKET", "/data/jdwp-control.sock");
+        }
     }
+    sb.env(
+        "LD_PRELOAD",
+        "/data/shim/libartshim.so:/data/app/libacosart.so:/data/libacoshw.so:/data/lib/libacos_binder_driver.so",
+    );
     sb.env("ACOSART_LOAD", "libandroid_runtime.so");
     sb.env("E3G_SOCK", "/data/acos-launch.sock");
     // MPROC2 step 3a: the primary app process names itself in the driver's
@@ -3448,6 +3686,9 @@ pub(crate) fn launch_session(
     sb.env("ACOS_CONTROL_SESSION", &control_session);
     sb.env("ACOS_CONTROL_GENERATION", "0");
     sb.env("ACOSLAUNCH_RESUME_MS", &resume_ms.to_string());
+    if std::env::var_os("ACOSLAUNCH_WAIT_FOR_DEBUGGER").is_some() {
+        sb.env("ACOSLAUNCH_WAIT_FOR_DEBUGGER", "1");
+    }
     // LAUNCHEXTRAS: the host-built Intent bytes, unmarshalled by the guest's
     // first `LaunchActivityItem` (never rebuilt there from loose fields).
     if let Some(hex) = &launch_intent_hex {
@@ -3522,7 +3763,8 @@ pub(crate) fn launch_session(
     // above. The staged file is a byte copy of it made earlier in this launch, so
     // the facts are the same, and the cached facts answer without another open of
     // a fresh per-run path (a cache miss that opened the APK on every launch).
-    let launcher = acos_services::manifest_resolve::launcher_activity(&opts.apk).ok();
+    let launcher =
+        acos_services::manifest_resolve::launch_activity(&opts.apk, &opts.intent).ok();
     let config_changes = launcher.as_ref().map_or(0, |l| l.config_changes);
     sb.env("ACOSLAUNCH_CONFIG_CHANGES", &config_changes.to_string());
     let activity_config_changes = launcher
@@ -3714,6 +3956,15 @@ pub(crate) fn launch_session(
     // device; ACOS's WMS runs no transition animations, so there is nothing to
     // scale beyond the app-side animator scale.
     sb.env("ACOS_ANIMATIONS", opts.animations.as_str());
+    if let Some(launch) = &opts.instrumentation {
+        let args: Vec<String> = launch
+            .args
+            .iter()
+            .map(|(key, value)| format!("{}=s{}", meta_spec_escape(key), meta_spec_escape(value)))
+            .collect();
+        sb.env("ACOSLAUNCH_INSTRUMENTATION", &launch.component);
+        sb.env("ACOSLAUNCH_INSTRUMENTATION_ARGS", &args.join(";"));
+    }
     sb.env("ACOSLAUNCH_THEME", theme);
     // K5 / K4 / ADR-0029 `security.keystore`: `real` enables the software
     // AndroidKeyStore JCA provider eagerly (`ACOS_ART_KEYSTORE=on`); explicit
@@ -3828,7 +4079,10 @@ pub(crate) fn launch_session(
         },
     )?;
     let pid = child.id() as i32;
-    if session_dir.is_none() {
+    // On the relay arm the launcher's child is the `acos-netd run` proxy; the
+    // guest session (bwrap + dalvikvm) is the supervisor's child. Report and
+    // monitor the real guest group so `pidof`/JDWP and teardown see the guest.
+    let guest_pid = if session_dir.is_none() {
         let Some(uid) = primary_uid else {
             return Err(Error::Layout(format!(
                 "primary package {package} has no package-manager uid"
@@ -3846,7 +4100,10 @@ pub(crate) fn launch_session(
             pid
         };
         authorized_listeners.register(listener, 0, package.clone(), uid, Some(listener_pid));
-    }
+        listener_pid
+    } else {
+        pid
+    };
     crate::stage("guest-spawned");
     // Bounded capture (R1): a guest that loops on printf costs at most the cap.
     let cap = stream_cap_from_env();
@@ -3950,7 +4207,7 @@ pub(crate) fn launch_session(
     // The launcher's own ceiling (ACOS_ART_RSS_MAX, default 2 GiB).
     let dog = MemoryWatchdog::from_env();
     if let Some(d) = &dog {
-        d.arm_process_group(pid);
+        d.arm_process_group(guest_pid);
     }
 
     let mut timed_out = false;
@@ -3966,10 +4223,13 @@ pub(crate) fn launch_session(
             opts.density_dpi,
             &boot_image_report,
             &mut child,
-            pid,
+            guest_pid,
             &mut cgroup,
             &live,
             &probe_state,
+            permission_store.clone(),
+            ctx.clone(),
+            crx,
             probe_fifo,
             started,
             opts.timeout,
@@ -4025,6 +4285,26 @@ pub(crate) fn launch_session(
                 Err(e) => {
                     let _ = child.kill();
                     return Err(Error::Io(e));
+                }
+            }
+            if let Some(launch) = &opts.instrumentation {
+                // The test APK's own activities (ActivityScenario's
+                // `EmptyActivity`) run in that package's process.
+                while let Ok(request) = spawn_rx.try_recv() {
+                    secondary_pool.spawn(&request, &probe_state, Arc::clone(&live.compositor));
+                }
+                for record in secondary_pool.reap(&probe_state) {
+                    eprintln!("acos-art: launch: secondary process ended: {record}");
+                }
+                // AOSP: `finishInstrumentationLocked` force-stops the target.
+                if launch.run.finished() {
+                    unsafe {
+                        libc::kill(-pid, libc::SIGKILL);
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                    cgroup.kill();
+                    interactive_clean = true;
+                    break child.wait().ok();
                 }
             }
             if let Some(d) = &dog {
@@ -4207,7 +4487,7 @@ pub(crate) fn launch_session(
         };
     // A session that reached `ready` and was closed by its caller has done what
     // it was asked: the process ending there is the session's own teardown.
-    if interactive_clean && activity_resumed {
+    if interactive_clean && (activity_resumed || opts.instrumentation.is_some()) {
         outcome = Outcome::Ok;
         code = None;
     }
@@ -4616,6 +4896,9 @@ fn write_native_crash(out: &Path, crash: &crate::crash::NativeCrash) -> Result<P
     if let Some(shim) = &crash.shim {
         body.push_str(&format!("{}{}\n", crate::crash::CRASH_MARKER, shim));
     }
+    if let Some(message) = &crash.abort_message {
+        body.push_str(&format!("{}{}\n", crate::crash::ABORT_MARKER, message));
+    }
     if !crash.raw.is_empty() {
         body.push_str(&crash.raw);
         if !body.ends_with('\n') {
@@ -4689,6 +4972,8 @@ struct ClearTextOutcome {
 struct ProbeSample {
     seq: u64,
     tree: serde_json::Value,
+    /// The resumed Activity class name reported by the guest process, when non-empty.
+    activity: Option<String>,
     /// Host wall clock when the line was parsed.
     at_ms: u64,
     /// C1 store counter observed when the line was parsed. A probe is usable
@@ -4886,6 +5171,17 @@ fn config_refusal(cmd: &str, code: &str, error: &str) -> serde_json::Value {
         "ok": false, "cmd": cmd, "code": code, "error": error,
         "rollback": {"session_controller": "restored", "guest": "unknown"},
     })
+}
+
+/// Carry the sampled process's resumed Activity on a reply so the CLI session
+/// and the live-view event feed follow task changes (Home/Back).
+fn attach_probe_activity(reply: &mut serde_json::Value, activity: Option<&str>) {
+    let Some(activity) = activity.filter(|a| !a.is_empty()) else {
+        return;
+    };
+    if let Some(map) = reply.as_object_mut() {
+        map.insert("activity".into(), serde_json::json!(activity));
+    }
 }
 
 /// Apply a live display change to the WMS, run `send`, and restore the previous
@@ -5298,6 +5594,23 @@ fn guest_crash_detail(guest_crash: Option<&str>) -> Option<serde_json::Value> {
     serde_json::from_str::<serde_json::Value>(json).ok()
 }
 
+/// Whether the launched app process lost its Binder connection. Its windows and
+/// their layers go with it, so C1 has no frame although it had one before.
+fn primary_process_gone(live: &acos_services::registry::LiveHandles) -> bool {
+    let atms = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+    !atms.processes.iter().any(|process| process.tag == 0)
+}
+
+fn wait_for_child_exit(child: &mut std::process::Child, limit: Duration) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            status => return status.ok().flatten(),
+        }
+    }
+}
+
 fn guest_exit_reply(
     cmd: &str,
     error: String,
@@ -5401,13 +5714,16 @@ fn write_session_exit(
     native_crash_path: Option<&Path>,
     kept_run_dir: Option<&Path>,
 ) {
-    let disk_full = result.code.as_deref() == Some("HOST_DISK_FULL");
+    let retryable = matches!(
+        result.code.as_deref(),
+        Some("HOST_DISK_FULL" | "WEBVIEW_ENGINE_UNAVAILABLE")
+    );
     let doc = serde_json::json!({
         "utc_ms": host_ms(),
         "route": "launch",
         "outcome": result.outcome,
         "code": result.code,
-        "retryable": disk_full,
+        "retryable": retryable,
         "guest_exit": result.guest_exit,
         "guest_signal": result.guest_signal,
         "wall_ms": result.wall_ms,
@@ -5501,6 +5817,7 @@ fn write_final_logd(out: &Path, logs: &[crate::LogEntry], dropped: u64) {
             "tag": entry.tag,
             "message": entry.message,
             "ts_ms": entry.ts_ms,
+            "pid": entry.pid,
         });
         let _ = writeln!(writer, "{line}");
     }
@@ -6019,6 +6336,50 @@ fn disk_full_result(opts: &LaunchOpts, package: &str, free: u64, min: u64) -> La
     }
 }
 
+fn webview_engine_unavailable_result(
+    opts: &LaunchOpts,
+    package: &str,
+    message: &str,
+) -> LaunchResult {
+    LaunchResult {
+        outcome: Outcome::Unsupported,
+        code: Some("WEBVIEW_ENGINE_UNAVAILABLE".to_string()),
+        boot_image: None,
+        apk: opts.apk.display().to_string(),
+        package: package.to_string(),
+        until: opts.until.clone(),
+        application_created: false,
+        activity_launched: false,
+        guest_exit: None,
+        guest_signal: None,
+        wall_ms: 0,
+        activity: None,
+        activity_target: None,
+        timeout_ms: None,
+        application_marker: None,
+        activity_marker: None,
+        looper_trace: Vec::new(),
+        bind_application: BindDelivery {
+            request_bytes: None,
+            delivered: false,
+            app_thread_wire: None,
+            code: acos_binder_peer::peer::BIND_APPLICATION_CODE,
+        },
+        service_calls: Vec::new(),
+        unsupported: Vec::new(),
+        stdout: String::new(),
+        stderr: String::new(),
+        logs: Vec::new(),
+        heap: Some(crate::props::effective_heap_json()),
+        extra_packages: None,
+        processes: None,
+        notes: vec![format!("WEBVIEW_ENGINE_UNAVAILABLE: {message}")],
+        abi: None,
+        system_apk: None,
+        marker: None,
+    }
+}
+
 fn system_apk_missing_result(
     opts: &LaunchOpts,
     package: &str,
@@ -6170,11 +6531,24 @@ fn read_bound<T>(
     sample: &ProbeSample,
     read: impl FnOnce(&acos_services::surface_client::SurfaceState) -> T,
 ) -> (Option<&'static str>, T) {
+    let foreground = || {
+        live.top_process
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    read_bound_of(live, sample, foreground, read)
+}
+
+/// [`read_bound`] for a sample of the process that `foreground` names, which is
+/// read under the locks.
+fn read_bound_of<T>(
+    live: &acos_services::registry::LiveHandles,
+    sample: &ProbeSample,
+    foreground: impl FnOnce() -> u32,
+    read: impl FnOnce(&acos_services::surface_client::SurfaceState) -> T,
+) -> (Option<&'static str>, T) {
     let wms = live.wms.lock().unwrap_or_else(|e| e.into_inner());
     let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-    let foreground = live
-        .top_process
-        .load(std::sync::atomic::Ordering::Relaxed);
+    let foreground = foreground();
     let block = match &sample.windows {
         Some(windows) => {
             acos_services::window_bind::tree_bind_block(windows, foreground, &wms, &state)
@@ -6195,6 +6569,26 @@ fn latest_probe(state: &Arc<std::sync::Mutex<ProbeState>>) -> Option<ProbeSample
         // Before ATMS has a top (startup), the newest sample of any process is
         // the only one there is; tag 0 is the launched app.
         .or_else(|| state.latest.clone())
+}
+
+/// The newest sample, and why it may not be bound to C1's pixels. When C1 only
+/// waits for the frame of this sample, wait up to 100 ms for it: a screen that
+/// always draws has a newer sample than its stored frame half of the time.
+fn latest_probe_with_frame(
+    live: &acos_services::registry::LiveHandles,
+    state: &Arc<std::sync::Mutex<ProbeState>>,
+) -> Option<(ProbeSample, Option<&'static str>)> {
+    let probe = latest_probe(state)?;
+    let started = Instant::now();
+    loop {
+        let block = sample_bind_block(live, &probe);
+        if block != Some(acos_services::window_bind::WINDOW_FRAME_BEHIND)
+            || started.elapsed() >= Duration::from_millis(100)
+        {
+            return Some((probe, block));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 /// Read the foreground process tag and its own newest sample sequence under one
@@ -6476,6 +6870,11 @@ fn drain_tee_lines<R: std::io::Read>(
                         .map(|v| v as u32);
                     let process_generation =
                         value.get("generation").and_then(|v| v.as_u64());
+                    let activity = value
+                        .get("activity")
+                        .and_then(|v| v.as_str())
+                        .filter(|a| !a.is_empty())
+                        .map(str::to_string);
                     // The root list (`windows`) belongs to the sample; carry it
                     // inside the tree so evidence and step replies can show the
                     // z-order without a second protocol field.
@@ -6680,6 +7079,7 @@ fn drain_tee_lines<R: std::io::Read>(
                         let sample = ProbeSample {
                             seq,
                             tree,
+                            activity,
                             at_ms,
                             generation,
                             session,
@@ -6795,7 +7195,9 @@ struct Capture {
     height: u32,
     md5: String,
     pixels_fnv1a: u64,
-    pixel_hash: u128,
+    baseline: CaptureBaseline,
+    /// The status strip is in the picture, so `md5` changes with its clock.
+    strip: bool,
     non_zero_pixels: usize,
     path: PathBuf,
     bytes: usize,
@@ -6803,7 +7205,7 @@ struct Capture {
 
 impl Capture {
     fn fields(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut fields = serde_json::json!({
             "frame_seq": self.seq,
             "md5": self.md5,
             "png": self.path.display().to_string(),
@@ -6820,7 +7222,11 @@ impl Capture {
             "png_bytes": self.bytes,
             "pixels_fnv1a": format!("{:016x}", self.pixels_fnv1a),
             "non_zero_pixels": self.non_zero_pixels,
-        })
+        });
+        if self.strip {
+            fields["app_pixels"] = serde_json::json!(format!("{:032x}", self.baseline.1));
+        }
+        fields
     }
 }
 
@@ -6837,6 +7243,17 @@ fn capture_c1(
     };
     m5_trace("art.capture_composite", t_capture, m5_now_us(), "");
     write_capture(frame, dir, seq)
+}
+
+/// Join a hash thread, or compute the hash inline when the thread could not start.
+fn join_or_compute<T>(
+    spawned: std::io::Result<std::thread::ScopedJoinHandle<'_, T>>,
+    compute: impl FnOnce() -> T,
+) -> T {
+    match spawned {
+        Ok(thread) => thread.join().expect("fnv1a thread"),
+        Err(_) => compute(),
+    }
 }
 
 /// Write an already captured C1 frame as a PNG and return it with its evidence.
@@ -6862,10 +7279,15 @@ fn write_capture(
     // ~80 KB and the encode is the only part left to overlap. `content_hash`
     // is still the MD5 of exactly the bytes in this file.
     let (pixels_fnv1a, encoded) = std::thread::scope(|scope| {
-        let fnv = scope.spawn(|| acos_services::frame_hash::fnv1a_pixels(&frame.rgba).0);
+        let fnv = std::thread::Builder::new()
+            .name("acos-fnv1a".to_string())
+            .spawn_scoped(scope, || acos_services::frame_hash::fnv1a_pixels(&frame.rgba).0);
         let encoded =
             encode_write_and_hash(frame.width, frame.height, frame.stride, &frame.rgba, &path);
-        (fnv.join().expect("fnv1a thread"), encoded)
+        (
+            join_or_compute(fnv, || acos_services::frame_hash::fnv1a_pixels(&frame.rgba).0),
+            encoded,
+        )
     });
     let (bytes, md5, encode_us, write_us, hash_us) = encoded?;
     let t_end = m5_now_us();
@@ -6914,7 +7336,8 @@ fn write_capture(
         height: frame.height,
         md5,
         pixels_fnv1a,
-        pixel_hash: frame.pixel_hash,
+        baseline: (frame.revision, frame.change_hash),
+        strip: frame.change_hash != frame.pixel_hash,
         non_zero_pixels: frame.non_zero_pixels,
         path,
         bytes,
@@ -7003,6 +7426,86 @@ fn latest_generation(live: &acos_services::registry::LiveHandles) -> u64 {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .latest_generation()
+}
+
+/// The revision and the change hash of one capture: while the revision stands,
+/// the hash still describes the screen.
+type CaptureBaseline = (u64, u128);
+
+fn composite_revision(live: &acos_services::registry::LiveHandles) -> u64 {
+    live.compositor
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .composite_revision()
+}
+
+fn capture_baseline(live: &acos_services::registry::LiveHandles) -> (u64, Option<u128>) {
+    let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
+    (
+        state.composite_revision(),
+        state.capture_latest().map(|frame| frame.change_hash),
+    )
+}
+
+/// The last capture, while it still shows what the screen shows now.
+fn standing_capture(
+    live: &acos_services::registry::LiveHandles,
+    last_capture: &Option<CaptureBaseline>,
+) -> Option<CaptureBaseline> {
+    last_capture.filter(|(revision, _)| *revision == composite_revision(live))
+}
+
+/// Whether the screen differs from the picture `previous` describes. `None`
+/// when that is not measured: no earlier picture, or no picture now.
+fn pixels_changed_since(
+    live: &acos_services::registry::LiveHandles,
+    previous: Option<u128>,
+) -> Option<bool> {
+    let previous = previous?;
+    let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
+    state
+        .capture_latest()
+        .map(|frame| frame.change_hash != previous)
+}
+
+/// The state an action starts from: the hash of the screen (strict only takes a
+/// new capture when the screen moved since the last one), the newest probe, the
+/// publish time and the store counter. The composite must stand still between
+/// the capture and the publish, or the hash would describe an older screen.
+fn action_baseline(
+    live: &acos_services::registry::LiveHandles,
+    probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+    last_capture: &mut Option<CaptureBaseline>,
+    mode: SettleMode,
+) -> (Option<u128>, Option<ProbeSample>, u64, u64) {
+    let mut captures_left = 3;
+    loop {
+        let standing = standing_capture(live, last_capture);
+        let captured = match (standing, mode) {
+            (Some((revision, hash)), _) => Some((revision, Some(hash))),
+            (None, SettleMode::Strict) => Some(capture_baseline(live)),
+            (None, _) => None,
+        };
+        captures_left -= 1;
+        let baseline_probe = latest_probe(probe_state);
+        let publish_epoch_ms = host_ms();
+        let (g0, r0) = {
+            let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
+            (state.latest_generation(), state.composite_revision())
+        };
+        let baseline_hash = match captured {
+            None => None,
+            Some((revision, hash)) if revision == r0 => {
+                if let Some(hash) = hash {
+                    *last_capture = Some((revision, hash));
+                }
+                hash
+            }
+            Some(_) if captures_left > 0 => continue,
+            Some(_) => None,
+        };
+        break (baseline_hash, baseline_probe, publish_epoch_ms, g0);
+    }
 }
 
 /// S3a: a bounded, self-describing snapshot of the C1 state at a startup
@@ -7511,32 +8014,37 @@ fn session_ctl(
         .get("args")
         .cloned()
         .unwrap_or(serde_json::Value::Null);
-    if op == "open_url" {
-        let Some(url) = args
-            .get("url")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|u| !u.is_empty())
-        else {
-            return serde_json::json!({
-                "ok": false, "cmd": "ctl", "module": module, "op": op,
-                "code": "BAD_REQUEST",
-                "error": "intents.open_url requires a non-empty string `url`",
+    if matches!(op, "open_url" | "start_activity" | "broadcast") {
+        let forward = if op == "open_url" {
+            let Some(url) = args
+                .get("url")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+            else {
+                return serde_json::json!({
+                    "ok": false, "cmd": "ctl", "module": module, "op": op,
+                    "code": "BAD_REQUEST",
+                    "error": "intents.open_url requires a non-empty string `url`",
+                });
+            };
+            let mut forward = serde_json::json!({
+                "op": "open_url",
+                "url": url,
             });
+            if let Some(pkg) = args.get("package").and_then(serde_json::Value::as_str) {
+                forward["package"] = serde_json::json!(pkg);
+            }
+            if let Some(mime) = args.get("mime_type").and_then(serde_json::Value::as_str) {
+                forward["mime_type"] = serde_json::json!(mime);
+            }
+            if let Some(flags) = args.get("flags") {
+                forward["flags"] = flags.clone();
+            }
+            forward
+        } else {
+            serde_json::json!({"op": op, "intent": args.get("intent")})
         };
-        let mut forward = serde_json::json!({
-            "op": "open_url",
-            "url": url,
-        });
-        if let Some(pkg) = args.get("package").and_then(serde_json::Value::as_str) {
-            forward["package"] = serde_json::json!(pkg);
-        }
-        if let Some(mime) = args.get("mime_type").and_then(serde_json::Value::as_str) {
-            forward["mime_type"] = serde_json::json!(mime);
-        }
-        if let Some(flags) = args.get("flags") {
-            forward["flags"] = flags.clone();
-        }
         let g0 = latest_generation(live);
         return match control.submit(forward, Duration::from_secs(10)) {
             Some(ServiceControlReply { mut reply, .. }) => {
@@ -7552,7 +8060,7 @@ fn session_ctl(
                     );
                     let deadline = Instant::now() + frame_wait.min(Duration::from_secs(3));
                     let mut frame_advanced = false;
-                    while Instant::now() < deadline {
+                    while op != "broadcast" && Instant::now() < deadline {
                         drain_pending_spawns(
                             Some((pending_spawns, secondary)),
                             probe_state,
@@ -7583,7 +8091,7 @@ fn session_ctl(
             None => serde_json::json!({
                 "ok": false, "cmd": "ctl", "module": module, "op": op,
                 "code": "TIMEOUT",
-                "error": "timed out waiting for the binder peer to resolve open_url",
+                "error": format!("timed out waiting for the binder peer to run {op}"),
             }),
         };
     }
@@ -7895,6 +8403,22 @@ fn pick_file_host_path(args: &serde_json::Value) -> Option<&str> {
         .filter(|p| !p.trim().is_empty())
 }
 
+/// Add the pinned PiP snapshot to a tree or screenshot reply. No key is added
+/// when no task is pinned, so non-PiP replies keep their exact shape.
+fn attach_pip_snapshot(
+    live: &acos_services::registry::LiveHandles,
+    reply: &mut serde_json::Value,
+) {
+    let snapshot = live
+        .atms
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .picture_in_picture_snapshot();
+    if let (Some(pip), Some(map)) = (snapshot, reply.as_object_mut()) {
+        map.insert("pip".into(), pip);
+    }
+}
+
 fn protocol_write(value: &serde_json::Value) {
     use std::io::Write;
     // P12: every reply for this session states the animation scales it ran
@@ -7949,6 +8473,57 @@ fn kill_guest(child: &mut std::process::Child, cgroup: &mut crate::cgroup::RunCg
     cgroup.sample();
     cgroup.kill();
     let _ = child.wait();
+}
+
+/// Stop every process named by the permission store's kill queue.
+///
+/// The launcher owns the guest processes: secondary processes are stopped via
+/// the pool, and a request for the primary package (tag 0) kills the primary
+/// guest. Returns true when the primary process was killed so the caller can
+/// wait for its exit event.
+fn drain_permission_kills(
+    store: Option<&Arc<Mutex<acos_services::permissions::PermissionStore>>>,
+    secondary: &mut SecondaryPool,
+    child: &mut std::process::Child,
+    cgroup: &mut crate::cgroup::RunCgroup,
+    atms: &Arc<Mutex<acos_services::atms::AtmsState>>,
+    evidence: &mut Vec<serde_json::Value>,
+) -> bool {
+    let Some(store) = store else {
+        return false;
+    };
+    let kills = store
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take_pending_kills();
+    if kills.is_empty() {
+        return false;
+    }
+    let mut primary_killed = false;
+    for kill in kills {
+        for record in secondary.kill_for_permission(&kill.package, kill.uid, &kill.reason) {
+            evidence.push(record);
+        }
+        if secondary.targets_primary(&kill.package, kill.uid) && !primary_killed {
+            kill_guest(child, cgroup);
+            atms.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .process_died(0);
+            let record = serde_json::json!({
+                "tag": 0,
+                "package": kill.package,
+                "reason": "permission-revoked",
+                "kill_reason": kill.reason,
+            });
+            eprintln!(
+                "acos-art: launch: permission kill tag=0 ({}): {}",
+                record["package"], record["kill_reason"]
+            );
+            evidence.push(record);
+            primary_killed = true;
+        }
+    }
+    primary_killed
 }
 
 fn redact_masked_fields(value: &mut serde_json::Value) {
@@ -8413,6 +8988,16 @@ impl SettleTiming {
     }
 }
 
+fn mark_frame_blocked(settle: &mut serde_json::Value, reason: &str) {
+    if let Some(map) = settle.as_object_mut() {
+        map.insert("frame_bound".into(), serde_json::json!(false));
+        map.insert("frame_block".into(), serde_json::json!(reason));
+        map.insert("settled".into(), serde_json::json!(false));
+        map.insert("bound".into(), serde_json::json!("timeout"));
+        map.insert("reason".into(), serde_json::json!(reason));
+    }
+}
+
 /// The newest probe sample plus the C1 generation it is bound to.
 struct Settled {
     probe: ProbeSample,
@@ -8430,6 +9015,51 @@ enum SettleEnd {
     GuestExited(std::process::ExitStatus),
     /// The guest's `startActivity` guard fired during this gesture (W27).
     Unsupported(serde_json::Value),
+}
+
+fn strict_event_timeout(
+    generation: u64,
+    probe_seq: u64,
+    first_change_ms: Option<u64>,
+    reason: String,
+    pixels_changed: Option<bool>,
+) -> SettleEnd {
+    SettleEnd::Timeout {
+        generation,
+        probe_seq,
+        timing: SettleTiming {
+            mode: SettleMode::Strict,
+            first_change_ms,
+            frame_ms: None,
+            state_changed: None,
+            bound: "timeout",
+            rule: Some("event"),
+            reason: Some(reason),
+            pixels_changed,
+            task_finished: false,
+            window_reshown: None,
+        },
+    }
+}
+
+/// Whether a swipe starts in the display's top gesture edge and pulls down far
+/// enough to open the notification shade.
+fn is_shade_pull_down(display: &acos_wm::DisplaySpec, from: (f32, f32), to: (f32, f32)) -> bool {
+    let frame = display.frame;
+    let mut edge = display.bars.mandatory_system_gestures_top.height().max(0);
+    let status = display.bars.status_bar;
+    if status.top == frame.top && status.width() == frame.width() {
+        edge = edge.max(status.height());
+    }
+    let edge = edge.min(frame.height());
+    let dy = to.1 - from.1;
+    let dx = to.0 - from.0;
+    from.0 >= frame.left as f32
+        && from.0 <= frame.right as f32
+        && from.1 >= frame.top as f32
+        && from.1 <= (frame.top + edge) as f32
+        && dy >= 120.0
+        && dy > dx.abs()
 }
 
 /// Wait until the newest C1 frame and the newest in-guest tree sample describe
@@ -8747,7 +9377,7 @@ fn wait_for_event_settled(
                         bound: "window-gone",
                         rule: Some("event"),
                         reason: None,
-                        pixels_changed: Some(false),
+                        pixels_changed: pixels_changed_since(live, previous_hash),
                         task_finished: true,
                         window_reshown: None,
                     };
@@ -8758,6 +9388,15 @@ fn wait_for_event_settled(
                             sample.seq
                         ),
                     );
+                    if Instant::now() >= deadline {
+                        return strict_event_timeout(
+                            generation,
+                            sample.seq,
+                            first_change_ms,
+                            "deadline".to_string(),
+                            timing.pixels_changed,
+                        );
+                    }
                     return SettleEnd::Settled(Settled {
                         probe: sample.clone(),
                         generation,
@@ -8813,6 +9452,15 @@ fn wait_for_event_settled(
                                 sample.seq, sample.draw_seq, sample.settled
                             ),
                         );
+                        if Instant::now() >= deadline {
+                            return strict_event_timeout(
+                                generation,
+                                sample.seq,
+                                first_change_ms,
+                                "deadline".to_string(),
+                                timing.pixels_changed,
+                            );
+                        }
                         return SettleEnd::Settled(Settled {
                             probe: sample.clone(),
                             generation,
@@ -8841,17 +9489,16 @@ fn wait_for_event_settled(
                     // pre-action capture exactly like the shipped rule measures
                     // it, so `expect_change: true` still has to earn its pass on
                     // this bind (`false` fails it).
-                    let pixels_changed = match previous_hash {
-                        None => true,
-                        Some(previous) => {
-                            let current = {
-                                let state =
-                                    live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-                                state.capture_latest().map(|c| c.pixel_hash)
-                            };
-                            current != Some(previous) && current.is_some()
-                        }
-                    };
+                    let pixels_changed = pixels_changed_since(live, previous_hash);
+                    if Instant::now() >= deadline {
+                        return strict_event_timeout(
+                            generation,
+                            sample.seq,
+                            first_change_ms,
+                            "deadline".to_string(),
+                            pixels_changed,
+                        );
+                    }
                     let timing = SettleTiming {
                         mode: SettleMode::Strict,
                         first_change_ms: Some(sample.at_ms.saturating_sub(publish_epoch_ms)),
@@ -8860,7 +9507,7 @@ fn wait_for_event_settled(
                         bound: "window-reshown",
                         rule: Some("event"),
                         reason: None,
-                        pixels_changed: Some(pixels_changed),
+                        pixels_changed,
                         task_finished: false,
                         window_reshown: Some((token, frame)),
                     };
@@ -8915,21 +9562,17 @@ fn wait_for_event_settled(
                         // caller's pre-action one), never assumed: it is what
                         // `expect_change: true` judges, so an unhandled tap must
                         // fail that claim on a measured `false` rather than a
-                        // hard-coded one. No pre-action capture (a tree request)
-                        // keeps the established conservative `true` = no claim.
-                        let pixels_changed = match previous_hash {
-                            None => true,
-                            Some(previous) => {
-                                let current = {
-                                    let state = live
-                                        .compositor
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner());
-                                    state.capture_latest().map(|c| c.pixel_hash)
-                                };
-                                current != Some(previous) && current.is_some()
-                            }
-                        };
+                        // hard-coded one. No pre-action capture reports `null`.
+                        let pixels_changed = pixels_changed_since(live, previous_hash);
+                        if Instant::now() >= deadline {
+                            return strict_event_timeout(
+                                generation,
+                                sample.seq,
+                                first_change_ms,
+                                "deadline".to_string(),
+                                pixels_changed,
+                            );
+                        }
                         let timing = SettleTiming {
                             mode: SettleMode::Strict,
                             first_change_ms: None,
@@ -8938,7 +9581,7 @@ fn wait_for_event_settled(
                             bound: "unhandled-input",
                             rule: Some("event"),
                             reason: Some(SETTLE_UNHANDLED_INPUT.to_string()),
-                            pixels_changed: Some(pixels_changed),
+                            pixels_changed,
                             task_finished: false,
                             window_reshown: None,
                         };
@@ -8970,21 +9613,23 @@ fn wait_for_event_settled(
             }
         }
         if let Some(sample) = valid {
-            let pixels_changed = match previous_hash {
-                // No pre-action capture to compare with (e.g. tree request or
-                // the first action): report the conservative `true`; no pixel
-                // claim is made.
-                None => true,
-                Some(previous) => {
-                    let current = {
-                        let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-                        state.capture_latest().map(|c| c.pixel_hash)
-                    };
-                    current != Some(previous) && current.is_some()
-                }
+            let guarded_change = if pixel_guard {
+                let measured = pixels_changed_since(live, previous_hash);
+                last_pixels_changed = measured;
+                Some(previous_hash.is_none() || measured == Some(true))
+            } else {
+                None
             };
-            last_pixels_changed = Some(pixels_changed);
-            if pixel_guard && !pixels_changed {
+            if Instant::now() >= deadline {
+                return strict_event_timeout(
+                    generation,
+                    sample.seq,
+                    first_change_ms,
+                    "deadline".to_string(),
+                    last_pixels_changed,
+                );
+            }
+            if pixel_guard && guarded_change == Some(false) {
                 last_reason = "pixels-unchanged".to_string();
                 candidate = None;
             } else {
@@ -9008,6 +9653,15 @@ fn wait_for_event_settled(
                     && candidate_since.elapsed() >= confirm
                     && sample.generation == generation
                 {
+                    if Instant::now() >= deadline {
+                        return strict_event_timeout(
+                            generation,
+                            sample.seq,
+                            first_change_ms,
+                            "deadline".to_string(),
+                            last_pixels_changed,
+                        );
+                    }
                     let bound = if removal_binds {
                         // REL3I3: the screen changed because the window this
                         // input was delivered to was removed (a dismissed
@@ -9123,20 +9777,10 @@ fn wait_for_event_settled(
             );
         }
         if Instant::now() >= deadline {
-            // A timeout must still state the pixel fact (true|false), even when
-            // no candidate sample was valid. Recompute against the pre-action
-            // capture; a tree request has no pre-action capture and reports
-            // `true` (no pixel claim).
-            let pixels_changed = last_pixels_changed.unwrap_or_else(|| match previous_hash {
-                None => true,
-                Some(previous) => {
-                    let current = {
-                        let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-                        state.capture_latest().map(|c| c.pixel_hash)
-                    };
-                    current != Some(previous) && current.is_some()
-                }
-            });
+            // A timeout states the measured pixel fact when a baseline exists;
+            // without a pre-action capture it reports `null`, never `true`.
+            let pixels_changed = last_pixels_changed
+                .or_else(|| pixels_changed_since(live, previous_hash));
             trace_host(
                 probe_state,
                 &format!("settle event timeout reason={last_reason} gen={generation}"),
@@ -9152,7 +9796,7 @@ fn wait_for_event_settled(
                     bound: "timeout",
                     rule: Some("event"),
                     reason: Some(last_reason),
-                    pixels_changed: Some(pixels_changed),
+                    pixels_changed,
                     task_finished: false,
                     window_reshown: None,
                 },
@@ -9386,17 +10030,8 @@ fn wait_for_settled_observation(
                 && last_change.elapsed() >= quiet
                 && probe_after
             {
-                let pixels_changed = match previous_hash {
-                    None => true,
-                    Some(previous) => {
-                        let current = {
-                            let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-                            state.capture_latest().map(|c| c.pixel_hash)
-                        };
-                        current != Some(previous) && current.is_some()
-                    }
-                };
-                if pixels_changed {
+                let measured = pixels_changed_since(live, previous_hash);
+                if previous_hash.is_none() || measured == Some(true) {
                     let timing = SettleTiming {
                         mode: SettleMode::Fast,
                         first_change_ms,
@@ -10019,6 +10654,21 @@ struct RotateGeometry {
     shared_rotation: u8,
 }
 
+fn sync_compositor_display(
+    live: &acos_services::registry::LiveHandles,
+    display: acos_wm::DisplaySpec,
+) {
+    let mut state = live
+        .compositor
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    state.set_display_geometry(
+        display.frame.width(),
+        display.frame.height(),
+        i32::from(display.rotation),
+    );
+}
+
 fn rotate_geometry_snapshot(
     live: &acos_services::registry::LiveHandles,
     shared_rotation: &AtomicU8,
@@ -10058,6 +10708,7 @@ fn restore_rotate_geometry(
         atms.user_rotation = geometry.atms_user_rotation;
     }
     shared_rotation.store(geometry.shared_rotation, Ordering::Relaxed);
+    sync_compositor_display(live, geometry.display);
 }
 
 #[derive(Debug)]
@@ -10175,6 +10826,7 @@ fn apply_rotate_for_process(
         shared_rotation.store(rotation, Ordering::Relaxed);
         display
     };
+    sync_compositor_display(live, display);
     let expectation = RotateExpectation {
         identity: identity.clone(),
         rotation,
@@ -10348,6 +11000,63 @@ fn orientation_queue_pending(live: &acos_services::registry::LiveHandles) -> boo
         .unwrap_or_else(|e| e.into_inner())
         .is_empty();
     pending
+}
+
+/// Queue drains: app-initiated PiP entry and aspect-ratio changes leave
+/// `PIPWINDOW` commands for the process whose window is now pinned.
+fn pip_queue_pending(live: &acos_services::registry::LiveHandles) -> bool {
+    let queue = {
+        let atms = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&atms.pip.commands)
+    };
+    let pending = !queue
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty();
+    pending
+}
+
+fn drain_pip_commands(
+    live: &acos_services::registry::LiveHandles,
+    primary_stdin: &mut Option<GuestProbeChannel>,
+    secondary: &mut SecondaryPool,
+) -> bool {
+    use std::io::Write as _;
+    let queue = {
+        let atms = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&atms.pip.commands)
+    };
+    let commands: Vec<acos_services::GuestCommand> = queue
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain(..)
+        .collect();
+    let mut drained = false;
+    for command in commands {
+        drained = true;
+        let tag = command.process();
+        let line = command.control_line();
+        let writer = if tag == 0 {
+            primary_stdin.as_mut()
+        } else {
+            secondary
+                .guests
+                .get_mut(&tag)
+                .and_then(|guest| guest.control.as_mut())
+        };
+        let Some(writer) = writer else {
+            eprintln!(
+                "acos-art: pip: process {tag} has no stdin control pipe for `{line}`"
+            );
+            continue;
+        };
+        if let Err(error) = writeln!(writer, "{line}").and_then(|()| writer.flush()) {
+            eprintln!(
+                "acos-art: pip: failed writing `{line}` to process {tag}: {error}"
+            );
+        }
+    }
+    drained
 }
 
 fn orientation_token_is_live(
@@ -10741,21 +11450,30 @@ impl SettleContext<'_> {
         probe_state: &Arc<std::sync::Mutex<ProbeState>>,
         reset: bool,
     ) -> bool {
+        let foreground = live
+            .top_process
+            .load(std::sync::atomic::Ordering::Relaxed);
+        self.request_probe_of(foreground, probe_state, reset)
+    }
+
+    fn request_probe_of(
+        &mut self,
+        process: u32,
+        probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+        reset: bool,
+    ) -> bool {
         let line: &[u8] = if reset {
             b"PROBE RESET\n"
         } else {
             b"PROBE\n"
         };
-        let foreground = live
-            .top_process
-            .load(std::sync::atomic::Ordering::Relaxed);
-        if foreground == 0 {
+        if process == 0 {
             return write_guest_probe(self.guest_stdin, probe_state, line);
         }
         let Some(writer) = self
             .secondary
             .guests
-            .get_mut(&foreground)
+            .get_mut(&process)
             .and_then(|guest| guest.control.as_mut())
         else {
             let mut state = probe_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -11186,8 +11904,15 @@ fn try_guest_clear_text(
     }
 }
 
+/// The bind verdict of a sample and the C1 frame identity read with it.
+type FrameRead = (
+    Option<&'static str>,
+    Option<acos_services::surface_client::FrameMetadata>,
+);
+
 enum FastTreeEnd {
-    Ready(ProbeSample),
+    /// The sample, and its frame when the request waited for one.
+    Ready(ProbeSample, Option<FrameRead>),
     Timeout { probe_seq: u64 },
     GuestExited(std::process::ExitStatus),
     Unsupported(serde_json::Value),
@@ -11196,6 +11921,11 @@ enum FastTreeEnd {
 /// P3b fast tree: return a probe sample that is bound to a frame at least as
 /// new as the request's entry generation, triggering one immediate guest probe
 /// if the newest sample predates it. No quiet window is waited for.
+///
+/// With `await_frame` (a launch or a reset) the sample must also pass the frame
+/// rule of [`read_bound`]: the first draw is often still on its way to C1. Each
+/// store and each sample wakes the loop. At the deadline the newest usable
+/// sample is returned with the reason that still blocks it.
 #[allow(clippy::too_many_arguments)]
 fn wait_for_fast_tree(
     child: &mut std::process::Child,
@@ -11205,12 +11935,17 @@ fn wait_for_fast_tree(
     ctx: &mut SettleContext<'_>,
     deadline: Instant,
     min_probe_seq: u64,
+    await_frame: bool,
 ) -> FastTreeEnd {
     let entry_generation = latest_generation(live);
     let (unsupported_baseline, _) = latest_unsupported(probe_state);
     let base_seq = latest_probe(probe_state).map(|p| p.seq).unwrap_or(0);
     let mut requested = false;
+    let mut blocked_ask = Instant::now();
+    let wake = settle_wake(probe_state);
+    let mut seen = 0u64;
     loop {
+        ctx.drain_spawns(probe_state, &live.compositor);
         let (unsupported_seq, marker) = latest_unsupported(probe_state);
         if unsupported_seq > unsupported_baseline {
             return FastTreeEnd::Unsupported(marker.unwrap_or(serde_json::Value::Null));
@@ -11224,17 +11959,30 @@ fn wait_for_fast_tree(
             if probe_usable_for_fast_tree(probe, entry_generation, min_probe_seq)
                 && (!requested || probe.seq > base_seq)
             {
+                let read = await_frame
+                    .then(|| read_bound(live, probe, |state| state.latest_frame_metadata()));
+                let block = read.as_ref().and_then(|(block, _)| *block);
+                if block.is_some() && Instant::now() < deadline {
+                    if blocked_ask.elapsed() >= Duration::from_millis(20) {
+                        ctx.request_probe(live, probe_state, false);
+                        blocked_ask = Instant::now();
+                    }
+                    cgroup.sample();
+                    wait_for_change(&wake, &mut seen);
+                    continue;
+                }
                 trace_host(
                     probe_state,
                     &format!(
                         "fast-tree ready probe_seq={} entry_gen={entry_generation} probe_gen={} \
-                         age_ms={} requested={requested}",
+                         age_ms={} requested={requested} block={}",
                         probe.seq,
                         probe.generation,
-                        host_ms().saturating_sub(probe.at_ms)
+                        host_ms().saturating_sub(probe.at_ms),
+                        block.unwrap_or("none")
                     ),
                 );
-                return FastTreeEnd::Ready(probe.clone());
+                return FastTreeEnd::Ready(probe.clone(), read);
             }
         }
         if !requested {
@@ -11248,7 +11996,7 @@ fn wait_for_fast_tree(
             };
         }
         cgroup.sample();
-        std::thread::sleep(Duration::from_millis(2));
+        wait_for_change(&wake, &mut seen);
     }
 }
 
@@ -11342,13 +12090,15 @@ enum ServeEvent {
     SpawnWake,
     /// U3: the peer published an app-originated orientation request.
     OrientationWake,
+    /// A permission/app-op revocation queued a process stop.
+    KillWake,
 }
 
 /// VIEW1a: the live-view frame source.
 ///
-/// One composite of the C1 state per call, and only when the compositor's store
-/// counter advanced since the last capture: an unchanged screen costs one lock
-/// and one integer compare. The capture is a **copy**, never a present —
+/// One composite of the C1 state per call, and only when the compositor's
+/// `composite_revision` advanced since the last capture: an unchanged screen
+/// costs one lock and one integer compare. The capture is a **copy**, never a present —
 /// `frame_seq`, `generation`, damage and the settle state are untouched
 /// (ADR-0027). `LiveView` calls this only while a subscriber is attached.
 /// The live-view frame source: the newest composited C1 frame, or a blank
@@ -11368,14 +12118,15 @@ fn live_view_source(
     let last_epoch = std::sync::atomic::AtomicU64::new(0);
     Arc::new(move || {
         let state = compositor.lock().unwrap_or_else(|e| e.into_inner());
-        let seq = state.latest_generation();
+        let seq = state.composite_revision();
+        let generation = state.latest_generation();
         let previous = last_seq.load(std::sync::atomic::Ordering::Relaxed);
         let cur_epoch = attach_epoch
             .get()
             .map(|a| a.load(std::sync::atomic::Ordering::Acquire))
             .unwrap_or(0);
         let prev_epoch = last_epoch.load(std::sync::atomic::Ordering::Relaxed);
-        if seq == 0 || (seq <= previous && cur_epoch == prev_epoch) {
+        if generation == 0 || (seq <= previous && cur_epoch == prev_epoch) {
             return None;
         }
         if state.has_secure_window() {
@@ -11390,7 +12141,7 @@ fn live_view_source(
             last_epoch.store(cur_epoch, std::sync::atomic::Ordering::Relaxed);
             return Some(crate::live_view::SourceFrame {
                 seq,
-                generation: seq,
+                generation,
                 width,
                 height,
                 stride: width,
@@ -11403,7 +12154,7 @@ fn live_view_source(
         last_epoch.store(cur_epoch, std::sync::atomic::Ordering::Relaxed);
         Some(crate::live_view::SourceFrame {
             seq,
-            generation: capture.generation,
+            generation,
             width: capture.width,
             height: capture.height,
             stride: capture.stride,
@@ -11784,6 +12535,624 @@ fn split_focus_handoff(
 }
 
 
+fn host_pip_error_reply(cmd: &str, code: &str, error: String) -> serde_json::Value {
+    serde_json::json!({
+        "ok": false,
+        "cmd": cmd,
+        "code": code,
+        "error": error,
+    })
+}
+
+/// Submit one `multiwindow` module control for a host-handled PiP gesture and
+/// deliver any guest commands it queued. Expand/close queue a counted `WINDOW`
+/// or `SPLITFINISH` command; this waits for the guest's own command counter to
+/// prove it ran and returns the post-apply probe sample.
+#[allow(clippy::too_many_arguments)]
+fn submit_host_pip_control(
+    control: &ServiceControl,
+    ctl_op: &str,
+    args: serde_json::Value,
+    probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+    child: &mut std::process::Child,
+    guest_stdin: &mut Option<GuestProbeChannel>,
+    window_cmds_sent: &mut u64,
+    window_failed_seen: &mut u64,
+    frame_wait: Duration,
+    cmd: &str,
+) -> std::result::Result<Option<ProbeSample>, serde_json::Value> {
+    let request = serde_json::json!({
+        "op": "ctl",
+        "id": acos_services::modules::multiwindow::MODULE_ID,
+        "ctl_op": ctl_op,
+        "args": args,
+    });
+    let Some(answer) = control.submit(request, Duration::from_secs(10)) else {
+        return Err(host_pip_error_reply(
+            cmd,
+            "SERVICE_CONTROL_TIMEOUT",
+            format!("the peer thread did not answer multiwindow.{ctl_op} within 10 s"),
+        ));
+    };
+    let ok = answer
+        .reply
+        .get("ok")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
+    if !ok {
+        let code = answer
+            .reply
+            .get("code")
+            .and_then(|value| value.as_str())
+            .unwrap_or("PIP_CONTROL_FAILED");
+        let error = answer
+            .reply
+            .get("error")
+            .and_then(|value| value.as_str())
+            .unwrap_or("the multiwindow control failed")
+            .to_string();
+        return Err(host_pip_error_reply(cmd, code, error));
+    }
+    if answer.guest_commands.is_empty() {
+        return Ok(None);
+    }
+    let deadline = Instant::now() + frame_wait.min(Duration::from_secs(5));
+    for command in &answer.guest_commands {
+        let process = command.process();
+        if process != 0 {
+            return Err(host_pip_error_reply(
+                cmd,
+                "UNSUPPORTED_ANDROID_API",
+                format!(
+                    "guest command `{}` targets secondary process {process}; PiP gesture commands are delivered only to the primary guest process",
+                    command.control_line()
+                ),
+            ));
+        }
+        let Some(writer) = guest_stdin.as_mut() else {
+            return Err(host_pip_error_reply(
+                cmd,
+                "NO_GUEST_CONTROL",
+                "the guest has no stdin control pipe for the PiP GuestCommand".to_string(),
+            ));
+        };
+        if let Err(err) = writeln!(writer, "{}", command.control_line())
+            .and_then(|()| writer.flush())
+        {
+            return Err(host_pip_error_reply(
+                cmd,
+                "GUEST_IO",
+                format!("failed writing guest command: {err}"),
+            ));
+        }
+        *window_cmds_sent += 1;
+    }
+    while Instant::now() < deadline {
+        if let Some(sample) = command_ack_probe(probe_state, 0) {
+            match window_ack(&sample, *window_cmds_sent, *window_failed_seen) {
+                WindowAck::Applied => {
+                    return Ok(Some(
+                        window_reply_sample(probe_state, 0, *window_cmds_sent, *window_failed_seen)
+                            .unwrap_or(sample),
+                    ));
+                }
+                WindowAck::Failed => {
+                    *window_failed_seen = sample
+                        .window_cmd
+                        .map(|c| c.failed)
+                        .unwrap_or(*window_failed_seen);
+                    return Err(host_pip_error_reply(
+                        cmd,
+                        "GUEST_WINDOW_FAILED",
+                        "the guest failed to apply the PiP window command (see its `ACOSLAUNCH MARK window-failed` line)".to_string(),
+                    ));
+                }
+                WindowAck::Pending => {}
+            }
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(guest_exit_reply(
+                cmd,
+                format!("the guest exited before it acknowledged the PiP command: {status}"),
+                probe_state,
+                Some(status),
+                serde_json::json!({}),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Err(host_pip_error_reply(
+        cmd,
+        "NO_FRESH_TREE",
+        "the guest published no probe sample acknowledging the PiP command".to_string(),
+    ))
+}
+
+/// The guest applies `PIPWINDOW` without an acknowledgement, so a tree of a moved
+/// window counts only when its walk began this long after the command.
+const PIP_MOVE_APPLY: Duration = Duration::from_millis(24);
+
+/// What must be on screen before a host-handled PiP gesture is answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PipGoal {
+    /// The app does not take part (menu, move): its windows as they are now.
+    Frame,
+    /// The app got a new size: a draw after the gesture.
+    Draw,
+    /// The app got an action: a draw after it, or the end of the pinned task.
+    Reaction,
+    /// The windows of the pinned task are gone, and the app below shows.
+    Removed,
+}
+
+/// How a PiP settle ended. `reason` is `None` only when it settled.
+struct PipSettle {
+    sample: Option<ProbeSample>,
+    frame: Option<acos_services::surface_client::FrameCapture>,
+    reason: Option<String>,
+    task_finished: bool,
+}
+
+/// One observation of a PiP settle: the sample it may bind, or why not.
+enum PipObservation {
+    Ready(ProbeSample),
+    TaskFinished(ProbeSample),
+    Wait(String),
+}
+
+/// The rule of a PiP settle, apart from the wait. `walk_floor_ns` and
+/// `publish_ms` are the time of the gesture: a tree from before it, or a draw
+/// from before it, does not show its result.
+struct PipRule {
+    pinned: u32,
+    /// The windows of the pinned task before the gesture.
+    windows: Vec<u64>,
+    goal: PipGoal,
+    mode: SettleMode,
+    walk_floor_ns: i64,
+    publish_ms: u64,
+    min_seq: u64,
+    removed: bool,
+}
+
+impl PipRule {
+    fn process(&self, live: &acos_services::registry::LiveHandles) -> u32 {
+        match self.goal {
+            PipGoal::Removed => live
+                .top_process
+                .load(std::sync::atomic::Ordering::Relaxed),
+            _ => self.pinned,
+        }
+    }
+
+    fn observe(
+        &mut self,
+        live: &acos_services::registry::LiveHandles,
+        probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+    ) -> PipObservation {
+        let wait = |reason: &str| PipObservation::Wait(reason.to_string());
+        if matches!(self.goal, PipGoal::Reaction | PipGoal::Removed) && !self.removed {
+            let left = live
+                .wms
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .process_windows(self.pinned);
+            let gone = !left.iter().any(|window| self.windows.contains(window));
+            if gone {
+                self.goal = PipGoal::Removed;
+                self.removed = true;
+                self.walk_floor_ns = acos_services::display_events::now_ns();
+            } else if self.goal == PipGoal::Removed {
+                return wait("window-not-removed");
+            }
+        }
+        let Some(sample) = command_ack_probe(probe_state, self.process(live)) else {
+            return wait("no-probe");
+        };
+        let walked = sample
+            .windows
+            .as_ref()
+            .is_some_and(|windows| windows.walk_ns > self.walk_floor_ns);
+        if !walked || sample.seq < self.min_seq {
+            return wait("probe-floor");
+        }
+        let strict = self.mode == SettleMode::Strict;
+        if self.removed && window_gone_shape(&sample) {
+            return if host_confirms_task_finished(live) {
+                PipObservation::TaskFinished(sample)
+            } else {
+                wait("window-gone-unconfirmed")
+            };
+        }
+        if strict && !sample.settled {
+            let pending = sample.pending.first().cloned();
+            return PipObservation::Wait(pending.unwrap_or_else(|| "unsettled".to_string()));
+        }
+        if matches!(self.goal, PipGoal::Draw | PipGoal::Reaction)
+            && sample.draw_ms < self.publish_ms {
+            return wait("no-draw-after-action");
+        }
+        PipObservation::Ready(sample)
+    }
+}
+
+/// Wait until the screen shows the result of a host-handled PiP gesture, and
+/// read the picture under the same locks as the bind check. Strict also asks
+/// for settled framework work that stays on one draw for the confirmation
+/// window. `fast` may answer mid-animation, so it does not wait long for a draw.
+/// `Err` is the exit status of a guest that ended.
+fn settle_host_pip(
+    live: &acos_services::registry::LiveHandles,
+    probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+    child: &mut std::process::Child,
+    ctx: &mut SettleContext<'_>,
+    mut rule: PipRule,
+    deadline: Instant,
+) -> std::result::Result<PipSettle, std::process::ExitStatus> {
+    let confirm = match rule.mode {
+        SettleMode::Strict => Duration::from_millis(env_u64("ACOS_STRICT_SETTLE_CONFIRM_MS", 24)),
+        _ => Duration::ZERO,
+    };
+    let fast_draw_until = Instant::now() + Duration::from_millis(750);
+    let mut asked: Option<(u32, u64, Instant)> = None;
+    let mut candidate: Option<(u32, u64, Instant)> = None;
+    loop {
+        ctx.drain_spawns(probe_state, &live.compositor);
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(status);
+        }
+        if rule.mode != SettleMode::Strict
+            && matches!(rule.goal, PipGoal::Draw | PipGoal::Reaction)
+            && Instant::now() >= fast_draw_until
+        {
+            rule.goal = PipGoal::Frame;
+        }
+        let reason = match rule.observe(live, probe_state) {
+            PipObservation::TaskFinished(sample) => {
+                return Ok(PipSettle {
+                    sample: Some(sample),
+                    frame: None,
+                    reason: None,
+                    task_finished: true,
+                });
+            }
+            PipObservation::Ready(sample) => {
+                let process = rule.process(live);
+                let (_, _, since) = candidate
+                    .filter(|(tag, draw, _)| (*tag, *draw) == (process, sample.draw_seq))
+                    .unwrap_or((process, sample.draw_seq, Instant::now()));
+                candidate = Some((process, sample.draw_seq, since));
+                if since.elapsed() < confirm {
+                    "confirm".to_string()
+                } else {
+                    let (block, frame) = read_bound_of(
+                        live,
+                        &sample,
+                        || rule.process(live),
+                        |state| state.capture_latest(),
+                    );
+                    match (block, frame) {
+                        (None, Some(frame)) => {
+                            return Ok(PipSettle {
+                                sample: Some(sample),
+                                frame: Some(frame),
+                                reason: None,
+                                task_finished: false,
+                            });
+                        }
+                        (None, None) => "no-frame".to_string(),
+                        (Some(block), _) => block.to_string(),
+                    }
+                }
+            }
+            PipObservation::Wait(reason) => {
+                candidate = None;
+                reason
+            }
+        };
+        let process = rule.process(live);
+        let newest = command_ack_probe(probe_state, process);
+        if Instant::now() >= deadline {
+            return Ok(PipSettle {
+                sample: newest.or_else(|| latest_probe(probe_state)),
+                frame: live
+                    .compositor
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .capture_latest(),
+                reason: Some(reason),
+                task_finished: false,
+            });
+        }
+        let seq = newest.map_or(0, |sample| sample.seq);
+        match asked {
+            Some((tag, asked_seq, _)) if tag == process && seq != asked_seq => {
+                asked = Some((process, seq, Instant::now()));
+            }
+            Some((tag, _, at)) if tag == process && at.elapsed() < Duration::from_millis(50) => {}
+            _ => {
+                ctx.request_probe_of(process, probe_state, false);
+                asked = Some((process, seq, Instant::now()));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Host-handled input on a pinned PiP window and its menu. Returns `None` when
+/// the touch is outside the pinned window (with the menu closed) and must take
+/// the normal input path. A handled touch consumes the gesture on the host:
+/// no guest `InputEvent` is published, and the reply carries the picture and the
+/// tree that [`settle_host_pip`] bound, or `settled: false` with the reason.
+#[allow(clippy::too_many_arguments)]
+fn handle_host_pip_gesture(
+    live: &acos_services::registry::LiveHandles,
+    probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+    control: &ServiceControl,
+    child: &mut std::process::Child,
+    guest_stdin: &mut Option<GuestProbeChannel>,
+    secondary: &mut SecondaryPool,
+    window_cmds_sent: &mut u64,
+    window_failed_seen: &mut u64,
+    frames_dir: &Path,
+    captures: &mut u64,
+    last_capture: &mut Option<CaptureBaseline>,
+    pending_spawns: &Arc<
+        std::sync::Mutex<std::collections::VecDeque<acos_services::ams::ProcessSpawnRequest>>,
+    >,
+    frame_wait: Duration,
+    settle_timeout: Duration,
+    cmd: &str,
+    x: i32,
+    y: i32,
+    swipe: Option<((i32, i32), (i32, i32))>,
+    mode: SettleMode,
+) -> Option<serde_json::Value> {
+    let pinned = {
+        let guard = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pip.pinned.clone()?
+    };
+    let started = Instant::now();
+    let windows = {
+        let wms = live.wms.lock().unwrap_or_else(|e| e.into_inner());
+        let mut windows = wms.process_windows(pinned.process_tag);
+        windows.retain(|window| {
+            wms.wm
+                .task_for_window(*window)
+                .is_some_and(|task| task.task_id == pinned.task_id)
+        });
+        windows
+    };
+    let (baseline_hash, _, publish_ms, _) =
+        action_baseline(live, probe_state, last_capture, mode);
+    let mut walk_floor_ns = acos_services::display_events::now_ns();
+    let mut goal = PipGoal::Frame;
+    let mut min_seq = 0;
+    let gesture_kind;
+    if cmd == "swipe" {
+        let (from, to) = swipe?;
+        let outcome = {
+            let mut guard = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+            guard.host_pip_swipe(from, to)
+        };
+        match outcome {
+            acos_services::atms::PipSwipeOutcome::NotHandled => return None,
+            acos_services::atms::PipSwipeOutcome::DismissedMenu => {
+                gesture_kind = "menu_dismissed";
+            }
+            acos_services::atms::PipSwipeOutcome::Moved { changed, .. } => {
+                gesture_kind = if changed { "drag" } else { "drag_snap" };
+                if changed {
+                    drain_pip_commands(live, guest_stdin, secondary);
+                    walk_floor_ns = acos_services::display_events::now_ns()
+                        + PIP_MOVE_APPLY.as_nanos() as i64;
+                }
+            }
+        }
+    } else if cmd == "tap" {
+        let outcome = {
+            let mut guard = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+            guard.host_pip_tap(x, y)
+        };
+        let control_op: Option<(&str, serde_json::Value)> = match outcome {
+            acos_services::atms::PipMenuTap::NotHandled => return None,
+            acos_services::atms::PipMenuTap::Toggled { open: true } => {
+                gesture_kind = "menu_open";
+                None
+            }
+            acos_services::atms::PipMenuTap::Toggled { open: false } => {
+                gesture_kind = "menu_closed";
+                None
+            }
+            acos_services::atms::PipMenuTap::Dismissed => {
+                gesture_kind = "menu_dismissed";
+                None
+            }
+            acos_services::atms::PipMenuTap::Action {
+                enabled: false, ..
+            } => {
+                gesture_kind = "action_disabled";
+                None
+            }
+            acos_services::atms::PipMenuTap::Action { index, enabled: true } => {
+                gesture_kind = "action";
+                goal = PipGoal::Reaction;
+                Some(("pip_action", serde_json::json!({"index": index})))
+            }
+            acos_services::atms::PipMenuTap::Close => {
+                gesture_kind = "close";
+                goal = PipGoal::Removed;
+                Some(("close_pip", serde_json::Value::Null))
+            }
+            acos_services::atms::PipMenuTap::Expand => {
+                gesture_kind = "expand";
+                goal = PipGoal::Draw;
+                Some(("expand_pip", serde_json::Value::Null))
+            }
+        };
+        if let Some((ctl_op, args)) = control_op {
+            match submit_host_pip_control(
+                control,
+                ctl_op,
+                args,
+                probe_state,
+                child,
+                guest_stdin,
+                window_cmds_sent,
+                window_failed_seen,
+                frame_wait,
+                cmd,
+            ) {
+                Ok(sample) => min_seq = sample.map_or(0, |sample| sample.seq),
+                Err(reply) => return Some(reply),
+            }
+        }
+    } else {
+        return None;
+    }
+    let mut ctx = SettleContext {
+        guest_stdin,
+        secondary,
+        pending_spawns: Some(pending_spawns),
+    };
+    let rule = PipRule {
+        pinned: pinned.process_tag,
+        windows,
+        goal,
+        mode,
+        walk_floor_ns,
+        publish_ms,
+        min_seq,
+        removed: false,
+    };
+    let deadline = Instant::now() + settle_timeout;
+    let settle = match settle_host_pip(live, probe_state, child, &mut ctx, rule, deadline) {
+        Ok(settle) => settle,
+        Err(status) => {
+            return Some(guest_exit_reply(
+                cmd,
+                format!("the guest ended after the PiP gesture ({status})"),
+                probe_state,
+                Some(status),
+                serde_json::json!({}),
+            ));
+        }
+    };
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let capture = match write_capture(settle.frame, frames_dir, captures) {
+        Ok(capture) => capture,
+        Err(error) => {
+            let code = if is_disk_full(&error) {
+                "HOST_DISK_FULL"
+            } else {
+                "INTERNAL"
+            };
+            let mut reply = host_pip_error_reply(
+                cmd,
+                code,
+                format!("cannot write the C1 capture: {error}"),
+            );
+            if is_disk_full(&error) {
+                if let Some(map) = reply.as_object_mut() {
+                    map.insert("retryable".into(), serde_json::json!(true));
+                }
+            }
+            return Some(reply);
+        }
+    };
+    let window_removed = gesture_kind == "close"
+        && settle.reason.as_deref() != Some("window-not-removed");
+    let pixels_changed = capture
+        .as_ref()
+        .and_then(|capture| baseline_hash.map(|before| before != capture.baseline.1));
+    let mut reply = match &capture {
+        Some(capture) => {
+            *last_capture = Some(capture.baseline);
+            capture.fields()
+        }
+        // ROT8: closing the pinned window finishes its task and removes the
+        // last visible layer, so C1 holds no buffer to bind. The host removal
+        // is the evidence; advance the logical frame id without inventing one.
+        None if settle.task_finished => {
+            *captures += 1;
+            serde_json::json!({
+                "frame_seq": *captures,
+                "pixels": false,
+                "capture_source": CAPTURE_SOURCE,
+                "frame_identity": "no frame: the app's task finished and no window layer remains",
+                "window_gone": true,
+                "task_finished": true,
+            })
+        }
+        None => serde_json::json!({
+            "frame_seq": *captures,
+            "capture_source": CAPTURE_SOURCE,
+            "frame_identity": "no C1 buffer has been stored yet",
+        }),
+    };
+    let map = reply.as_object_mut().expect("host-pip reply is an object");
+    map.insert("ok".into(), serde_json::json!(true));
+    map.insert("cmd".into(), serde_json::json!(cmd));
+    if let Some(sample) = &settle.sample {
+        map.insert("tree".into(), sample.tree.clone());
+        map.insert("probe_seq".into(), serde_json::json!(sample.seq));
+        map.insert("probe_at_ms".into(), serde_json::json!(sample.at_ms));
+    }
+    let state_changed = if window_removed {
+        true
+    } else {
+        pixels_changed.map_or(false, |changed| changed)
+    };
+    let mut gesture = serde_json::json!({
+        "x": x,
+        "y": y,
+        "handled_by": "pip",
+        "kind": gesture_kind,
+        "seqs": [],
+        "acks": [],
+        "window_removed": window_removed,
+    });
+    if let Some((from, to)) = swipe {
+        gesture["from"] = serde_json::json!([from.0, from.1]);
+        gesture["to"] = serde_json::json!([to.0, to.1]);
+    }
+    map.insert("gesture".into(), gesture);
+    let settled = settle.reason.is_none();
+    let bound = if settled { "host-pip" } else { "timeout" };
+    let mut settle_json = serde_json::json!({
+        "mode": mode.as_str(),
+        "settled": settled,
+        "ack_ms": elapsed_ms,
+        "first_change_ms": pixels_changed.filter(|changed| *changed).map(|_| 0u64),
+        "frame_ms": elapsed_ms,
+        "state_changed": state_changed,
+        "pixels_changed": pixels_changed,
+        "bound": bound,
+        "handled_by": "pip",
+        "meaning": "the host consumed this gesture on the pinned picture-in-picture window; no guest InputEvent was published",
+    });
+    if let Some(reason) = &settle.reason {
+        settle_json["reason"] = serde_json::json!(reason);
+        map.insert("settled".into(), serde_json::json!(false));
+        map.insert("bound".into(), serde_json::json!("timeout"));
+        map.insert(
+            "warning".into(),
+            serde_json::json!(format!(
+                "the picture-in-picture gesture `{gesture_kind}` did not settle within {} ms \
+                 (reason: {reason}); the tree and frame are the latest observed state, and this \
+                 is not assertion evidence",
+                settle_timeout.as_millis(),
+            )),
+        );
+        if let Some(sample) = &settle.sample {
+            insert_settle_diagnostics(&mut settle_json, sample);
+        }
+    }
+    map.insert("settle".into(), settle_json);
+    attach_pip_snapshot(live, &mut reply);
+    Some(reply)
+}
+
 fn is_paired_enter_split(svc_id: &str, request: &serde_json::Value, reply: &serde_json::Value) -> bool {
     svc_id == acos_services::modules::multiwindow::MODULE_ID
         && request.get("op").and_then(|v| v.as_str()) == Some("ctl")
@@ -12085,6 +13454,9 @@ fn interactive_serve(
     cgroup: &mut crate::cgroup::RunCgroup,
     live: &acos_services::registry::LiveHandles,
     probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+    permission_store: Option<Arc<Mutex<acos_services::permissions::PermissionStore>>>,
+    ctx: mpsc::Sender<ServeEvent>,
+    crx: mpsc::Receiver<ServeEvent>,
     probe_fifo: Option<std::fs::File>,
     started: Instant,
     startup_budget: Duration,
@@ -12204,6 +13576,7 @@ fn interactive_serve(
             &mut evidence,
             frame_wait,
         );
+        let _ = drain_pip_commands(live, &mut guest_stdin, secondary);
         let marker_path = staging.join("activity-resumed.marker");
         let marker = marker_path.is_file();
         // Read the marker once it carries the evidence field (a partial read is
@@ -12220,7 +13593,7 @@ fn interactive_serve(
         if marker && probe.is_some() && generation > 0 {
             // U3: never publish ready while a startup orientation request is
             // still unread; a request published after the drain above runs now.
-            if orientation_queue_pending(live) {
+            if orientation_queue_pending(live) || pip_queue_pending(live) {
                 continue;
             }
             break;
@@ -12377,7 +13750,8 @@ fn interactive_serve(
     evidence.push(ready);
 
     // stdin -> channel, so the loop is event-driven (H4: no 100 ms idle poll).
-    let (ctx, crx) = mpsc::channel::<ServeEvent>();
+    // The sender/receiver were created before the peer thread so permission
+    // revocations can wake this loop.
     {
         let orientation_ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -12469,7 +13843,7 @@ fn interactive_serve(
         Instant::now() + Duration::from_secs(env_u64("ACOSLAUNCH_SESSION_SECS", 900));
     let ack_wait = Duration::from_millis(env_u64("ACOS_INPUT_ACK_MS", 2500));
     let clean: bool;
-    let mut last_capture_hash: Option<u128> = None;
+    let mut last_capture: Option<CaptureBaseline> = None;
     let mut panel_touch = PanelTouchState::default();
     loop {
         CURRENT_REQUEST_ID.store(0, std::sync::atomic::Ordering::Release);
@@ -12478,6 +13852,16 @@ fn interactive_serve(
         // process: reap it before the next event is served.
         for record in secondary.reap(probe_state) {
             evidence.push(record);
+        }
+        if drain_permission_kills(
+            permission_store.as_ref(),
+            secondary,
+            child,
+            cgroup,
+            &live.atms,
+            &mut evidence,
+        ) {
+            continue;
         }
         drain_orientation_requests(
             live,
@@ -12490,6 +13874,7 @@ fn interactive_serve(
             &mut evidence,
             frame_wait,
         );
+        let _ = drain_pip_commands(live, &mut guest_stdin, secondary);
         // MPROC5c: the idle kill runs before every wait, and the wait itself is
         // bounded by the next idle deadline, so an idle process is killed on
         // time without a polling timer.
@@ -12538,6 +13923,7 @@ fn interactive_serve(
                 );
                 continue;
             }
+            Ok(ServeEvent::KillWake) => continue,
             Ok(ServeEvent::OrientationWake) => continue,
             Ok(ServeEvent::Line(line)) => line,
             Ok(ServeEvent::ChildExited) => {
@@ -12681,13 +14067,26 @@ fn interactive_serve(
                     .get("min_probe_seq")
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or(0);
+                let await_frame = request
+                    .get("await_frame")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let mut fast_read: Option<FrameRead> = None;
                 let mut tree_timeout: Option<SettleTiming> = None;
                 // G3f1: how a successful strict settle bound the reply (a fully
                 // settled sample, or a draw commit after the caller's baseline).
                 let mut tree_bind: Option<SettleTiming> = None;
+                let tree_deadline = Instant::now()
+                    + request_settle_timeout(
+                        &request,
+                        if mode == SettleMode::Fast {
+                            Duration::from_millis(750)
+                        } else {
+                            Duration::from_millis(1500)
+                        },
+                    );
                 let probe = if mode == SettleMode::Fast {
-                    let deadline = Instant::now()
-                        + request_settle_timeout(&request, Duration::from_millis(750));
+                    let deadline = tree_deadline;
                     let mut ctx = SettleContext {
                         guest_stdin: &mut guest_stdin,
                         secondary,
@@ -12701,8 +14100,12 @@ fn interactive_serve(
                         &mut ctx,
                         deadline,
                         min_probe_seq,
+                        await_frame,
                     ) {
-                        FastTreeEnd::Ready(probe) => probe,
+                        FastTreeEnd::Ready(probe, read) => {
+                            fast_read = read;
+                            probe
+                        }
                         FastTreeEnd::Timeout { probe_seq } => {
                             let reply = serde_json::json!({
                                 "ok": false, "cmd": "tree", "code": "NO_FRESH_TREE",
@@ -12762,8 +14165,7 @@ fn interactive_serve(
                         live,
                         probe_state,
                         &mut ctx,
-                        Instant::now()
-                            + request_settle_timeout(&request, Duration::from_millis(1500)),
+                        tree_deadline,
                         0,
                         0,
                         None,
@@ -12784,8 +14186,23 @@ fn interactive_serve(
                             settled.probe
                         }
                         SettleEnd::Timeout { timing, .. } => {
+                            let mut timing = timing;
+                            let latest = latest_probe_with_frame(live, probe_state);
+                            if let Some((probe, None)) = &latest {
+                                if timing.reason.as_deref()
+                                    == Some(acos_services::window_bind::WINDOW_FRAME_BEHIND)
+                                {
+                                    timing.reason = Some(
+                                        probe
+                                            .pending
+                                            .first()
+                                            .cloned()
+                                            .unwrap_or_else(|| "deadline".to_string()),
+                                    );
+                                }
+                            }
                             tree_timeout = Some(timing);
-                            match latest_probe(probe_state) {
+                            match latest.map(|(probe, _)| probe) {
                                 Some(probe) => probe,
                                 None => {
                                     let reply = serde_json::json!({
@@ -12831,6 +14248,30 @@ fn interactive_serve(
                 let p3_t_settled = p3_now_us();
                 let tree_age_ms = host_ms().saturating_sub(probe.at_ms);
                 let strict_event = mode == SettleMode::Strict;
+                let (block, (bound_frame, bound_meta)) = match fast_read {
+                    Some((block, meta)) => (block, (None, meta)),
+                    None => read_bound(live, &probe, |state| {
+                        if want_pixels {
+                            (state.capture_latest(), None)
+                        } else {
+                            (None, state.latest_frame_metadata())
+                        }
+                    }),
+                };
+                if strict_event && tree_timeout.is_none() && Instant::now() >= tree_deadline {
+                    tree_timeout = Some(SettleTiming {
+                        mode: SettleMode::Strict,
+                        first_change_ms: tree_bind.as_ref().and_then(|timing| timing.first_change_ms),
+                        frame_ms: None,
+                        state_changed: None,
+                        bound: "timeout",
+                        rule: Some("event"),
+                        reason: Some("deadline".to_string()),
+                        pixels_changed: None,
+                        task_finished: false,
+                        window_reshown: None,
+                    });
+                }
                 // G3f1: a draw-commit bind is a fresh frame, not a settled one.
                 let draw_commit = tree_timeout.is_none()
                     && tree_bind
@@ -12931,22 +14372,8 @@ fn interactive_serve(
                         );
                     }
                 }
-                let (block, (bound_frame, bound_meta)) = read_bound(live, &probe, |state| {
-                    if want_pixels {
-                        (state.capture_latest(), None)
-                    } else {
-                        (None, state.latest_frame_metadata())
-                    }
-                });
                 if let Some(reason) = block {
-                    if let Some(map) = settle_json.as_object_mut() {
-                        map.insert("frame_bound".into(), serde_json::json!(false));
-                        map.insert("frame_block".into(), serde_json::json!(reason));
-                        if strict_event {
-                            map.insert("settled".into(), serde_json::json!(false));
-                            map.insert("bound".into(), serde_json::json!("timeout"));
-                        }
-                    }
+                    mark_frame_blocked(&mut settle_json, reason);
                 }
                 if !want_pixels {
                     // Metadata-only frame identity: no buffer clone, no PNG
@@ -12975,6 +14402,7 @@ fn interactive_serve(
                         // buffer this probe is bound to.
                         "frame_seq": captures,
                     });
+                    attach_probe_activity(&mut reply, probe.activity.as_deref());
                     let map = reply.as_object_mut().expect("tree reply is an object");
                     if let Some(meta) = bound_meta.filter(|_| block.is_none()) {
                         map.insert(
@@ -12993,6 +14421,7 @@ fn interactive_serve(
                             serde_json::json!("C1 buffer metadata (no pixel copy)"),
                         );
                     }
+                    attach_pip_snapshot(live, &mut reply);
                     let p3_t_built = p3_now_us();
                     protocol_write(&reply);
                     let p3_t_reply = p3_now_us();
@@ -13026,7 +14455,7 @@ fn interactive_serve(
                 } else {
                     match write_capture(bound_frame, frames_dir, &mut captures) {
                         Ok(Some(capture)) => {
-                            last_capture_hash = Some(capture.pixel_hash);
+                            last_capture = Some(capture.baseline);
                             let mut reply = capture.fields();
                             let map = reply.as_object_mut().expect("capture fields are an object");
                             map.insert("ok".into(), serde_json::json!(true));
@@ -13036,6 +14465,8 @@ fn interactive_serve(
                             map.insert("probe_seq".into(), serde_json::json!(probe.seq));
                             map.insert("probe_at_ms".into(), serde_json::json!(probe.at_ms));
                             map.insert("settle".into(), settle_json);
+                            attach_probe_activity(&mut reply, probe.activity.as_deref());
+                            attach_pip_snapshot(live, &mut reply);
                             let p3_t_built = p3_now_us();
                             protocol_write(&reply);
                             let p3_t_reply = p3_now_us();
@@ -13069,10 +14500,21 @@ fn interactive_serve(
                             }));
                         }
                         Ok(None) => {
-                            let reply = serde_json::json!({
-                                "ok": false, "cmd": "tree", "code": "NO_FRESH_FRAME",
-                                "error": "C1 has stored no buffer yet",
-                            });
+                            let reply = if captures > 0 && primary_process_gone(live) {
+                                guest_exit_reply(
+                                    "tree",
+                                    "the app process ended, so no window is left to capture"
+                                        .to_string(),
+                                    probe_state,
+                                    wait_for_child_exit(child, Duration::from_secs(1)),
+                                    serde_json::json!({}),
+                                )
+                            } else {
+                                serde_json::json!({
+                                    "ok": false, "cmd": "tree", "code": "NO_FRESH_FRAME",
+                                    "error": "C1 has stored no buffer yet",
+                                })
+                            };
                             protocol_write(&reply);
                             evidence.push(reply);
                         }
@@ -13089,12 +14531,13 @@ fn interactive_serve(
             }
             "screenshot" => match capture_c1(live, frames_dir, &mut captures) {
                 Ok(Some(capture)) => {
-                    last_capture_hash = Some(capture.pixel_hash);
+                    last_capture = Some(capture.baseline);
                     let mut reply = capture.fields();
                     let map = reply.as_object_mut().expect("capture fields are an object");
                     map.insert("ok".into(), serde_json::json!(true));
                     map.insert("cmd".into(), serde_json::json!("screenshot"));
                     map.insert("tree".into(), serde_json::Value::Null);
+                    attach_pip_snapshot(live, &mut reply);
                     protocol_write(&reply);
                     evidence.push(serde_json::json!({
                         "cmd": "screenshot", "ok": true, "frame_seq": capture.seq,
@@ -13572,6 +15015,7 @@ fn interactive_serve(
                     Ok(sample) => {
                         current_theme = next_theme;
                         secondary.shared.theme = next_theme;
+                        let activity = sample.activity.clone();
                         let mut reply = serde_json::json!({
                             "ok": true, "cmd": cmd,
                             "theme": next_theme,
@@ -13580,6 +15024,7 @@ fn interactive_serve(
                             "frame_seq": latest_generation(live),
                             "tree": sample.tree,
                         });
+                        attach_probe_activity(&mut reply, activity.as_deref());
                         if webview_attached {
                             reply["webview_css_color_scheme"] = serde_json::json!("unchanged");
                             reply["fidelity_note"] = serde_json::json!(
@@ -13666,6 +15111,7 @@ fn interactive_serve(
                 );
                 match outcome {
                     Ok(sample) => {
+                        let activity = sample.activity.clone();
                         let broadcast =
                             control.submit(serde_json::json!({"op": "locale_changed"}), Duration::from_secs(10));
                         let broadcast_ok = match &broadcast {
@@ -13684,6 +15130,7 @@ fn interactive_serve(
                                 "frame_seq": latest_generation(live),
                                 "tree": sample.tree,
                             });
+                            attach_probe_activity(&mut reply, activity.as_deref());
                             if let Some(action) = b.get("action") {
                                 reply["broadcast_action"] = action.clone();
                             }
@@ -13710,7 +15157,7 @@ fn interactive_serve(
                                         .to_string(),
                                 ),
                             };
-                            let reply = serde_json::json!({
+                            let mut reply = serde_json::json!({
                                 "ok": false, "cmd": cmd, "code": code, "error": error,
                                 "locale": tag,
                                 "layout_direction": if rtl { 1 } else { 0 },
@@ -13719,6 +15166,7 @@ fn interactive_serve(
                                 "tree": sample.tree,
                                 "rollback": {"session_controller": "kept", "guest": "applied"},
                             });
+                            attach_probe_activity(&mut reply, activity.as_deref());
                             protocol_write(&reply);
                             evidence.push(reply);
                         }
@@ -13794,13 +15242,15 @@ fn interactive_serve(
                 );
                 match outcome {
                     Ok(sample) => {
-                        let reply = serde_json::json!({
+                        let activity = sample.activity.clone();
+                        let mut reply = serde_json::json!({
                             "ok": true, "cmd": cmd,
                             "density_dpi": dpi,
                             "probe_seq": sample.seq,
                             "frame_seq": latest_generation(live),
                             "tree": sample.tree,
                         });
+                        attach_probe_activity(&mut reply, activity.as_deref());
                         protocol_write(&reply);
                         evidence.push(reply);
                     }
@@ -13908,7 +15358,8 @@ fn interactive_serve(
                 };
                 match result {
                     Ok(applied) => {
-                        let reply = serde_json::json!({
+                        let activity = applied.sample.activity.clone();
+                        let mut reply = serde_json::json!({
                             "ok": true, "cmd": cmd,
                             "session": applied.identity.session,
                             "process_tag": foreground,
@@ -13921,6 +15372,7 @@ fn interactive_serve(
                             "frame_seq": applied.frame_seq,
                             "tree": applied.sample.tree,
                         });
+                        attach_probe_activity(&mut reply, activity.as_deref());
                         protocol_write(&reply);
                         evidence.push(reply);
                     }
@@ -14571,6 +16023,47 @@ fn interactive_serve(
                         continue;
                     }
                 };
+                if cmd == "tap" || cmd == "swipe" {
+                    let swipe_points = (cmd == "swipe").then(|| {
+                        (
+                            (swipe_from.0.round() as i32, swipe_from.1.round() as i32),
+                            (swipe_to.0.round() as i32, swipe_to.1.round() as i32),
+                        )
+                    });
+                    if let Some(reply) = handle_host_pip_gesture(
+                        live,
+                        probe_state,
+                        control,
+                        child,
+                        &mut guest_stdin,
+                        secondary,
+                        &mut window_cmds_sent,
+                        &mut window_failed_seen,
+                        frames_dir,
+                        &mut captures,
+                        &mut last_capture,
+                        &pending_spawns,
+                        frame_wait,
+                        request_settle_timeout(&request, frame_wait),
+                        cmd,
+                        x.round() as i32,
+                        y.round() as i32,
+                        swipe_points,
+                        mode,
+                    ) {
+                        evidence.push(serde_json::json!({
+                            "cmd": cmd,
+                            "ok": reply.get("ok").and_then(|v| v.as_bool()).unwrap_or(false),
+                            "handled_by": "pip",
+                            "frame_seq": reply.get("frame_seq").cloned().unwrap_or(serde_json::Value::Null),
+                            "probe_seq": reply.get("probe_seq").cloned().unwrap_or(serde_json::Value::Null),
+                            "x": x.round() as i32,
+                            "y": y.round() as i32,
+                        }));
+                        protocol_write(&reply);
+                        continue;
+                    }
+                }
                 if cmd == "tap" || cmd == "swipe" || cmd == "long_press" {
                     if let Err(reply) = split_focus_handoff(
                         live,
@@ -14589,33 +16082,8 @@ fn interactive_serve(
                         continue;
                     }
                 }
-                // The pixels `settle.pixels_changed` is measured against. A strict
-                // input whose session has no capture yet (a `pixels:false`
-                // launch) takes one here, so the claim is always measured. Every
-                // later action compares with the capture before it. `fast` makes
-                // no pixel claim and pays nothing. A store between the capture and
-                // the publish time is not the action's change, so the capture is
-                // repeated; a screen that never holds still leaves no baseline,
-                // and an unmeasured change is refused as evidence.
-                let mut captures_left = 3;
-                let (baseline_hash, baseline_probe, publish_epoch_ms, g0) = loop {
-                    let first = (mode == SettleMode::Strict && last_capture_hash.is_none())
-                        .then(|| {
-                            let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-                            (state.latest_generation(), state.capture_latest())
-                        });
-                    captures_left -= 1;
-                    let baseline_probe = latest_probe(probe_state);
-                    let publish_epoch_ms = host_ms();
-                    let g0 = latest_generation(live);
-                    let baseline_hash = match first {
-                        None => last_capture_hash,
-                        Some((generation, frame)) if generation == g0 => frame.map(|f| f.pixel_hash),
-                        Some(_) if captures_left > 0 => continue,
-                        Some(_) => None,
-                    };
-                    break (baseline_hash, baseline_probe, publish_epoch_ms, g0);
-                };
+                let (baseline_hash, baseline_probe, publish_epoch_ms, g0) =
+                    action_baseline(live, probe_state, &mut last_capture, mode);
                 let p0 = baseline_probe.as_ref().map(|p| p.seq).unwrap_or(0);
                 let prompt_cursor = live
                     .prompts
@@ -14661,6 +16129,10 @@ fn interactive_serve(
                     }
                 }
                 let is_home_key = cmd == "key" && key_code == Some(3);
+                let shade_pull = cmd == "swipe" && {
+                    let wms = live.wms.lock().unwrap_or_else(|error| error.into_inner());
+                    is_shade_pull_down(&wms.wm.display, swipe_from, swipe_to)
+                };
                 let mut no_focused_editor = false;
                 let injected = if is_home_key {
                     match control.submit(
@@ -14702,6 +16174,64 @@ fn interactive_serve(
                                 seqs: Vec::new(),
                                 acks: Vec::new(),
                             })
+                        }
+                    }
+                } else if shade_pull {
+                    match control.submit(
+                        serde_json::json!({
+                            "cmd": "services",
+                            "op": "ctl",
+                            "id": "system.notifications",
+                            "ctl_op": "open_shade",
+                            "args": null,
+                        }),
+                        Duration::from_secs(10),
+                    ) {
+                        None => {
+                            let reply = serde_json::json!({
+                                "ok": false,
+                                "cmd": cmd,
+                                "code": "SERVICE_CONTROL_TIMEOUT",
+                                "error": "the peer thread did not answer open_shade within 10 s",
+                            });
+                            protocol_write(&reply);
+                            evidence.push(reply);
+                            continue;
+                        }
+                        Some(ServiceControlReply {
+                            reply: shade_reply,
+                            ..
+                        }) => {
+                            if shade_reply.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                                Ok(acos_services::window_session::input_dispatch::InjectedGesture {
+                                    token: acos_parcel::BinderId(0),
+                                    seqs: Vec::new(),
+                                    acks: Vec::new(),
+                                })
+                            } else if shade_reply.get("code").and_then(|v| v.as_str())
+                                == Some("SERVICE_MODULE_REJECTED")
+                            {
+                                live.input
+                                    .swipe(swipe_from, swipe_to, swipe_duration, ack_wait)
+                            } else {
+                                let code = shade_reply
+                                    .get("code")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("SHADE_UNAVAILABLE");
+                                let error = shade_reply
+                                    .get("error")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("the notification shade did not open");
+                                let reply = serde_json::json!({
+                                    "ok": false,
+                                    "cmd": cmd,
+                                    "code": code,
+                                    "error": error,
+                                });
+                                protocol_write(&reply);
+                                evidence.push(reply);
+                                continue;
+                            }
                         }
                     }
                 } else {
@@ -14984,26 +16514,30 @@ fn interactive_serve(
                     };
                     let (block, frame) =
                         read_bound(live, &bound.probe, |state| state.capture_latest());
-                    let Some(reason) = block else {
-                        if mode == SettleMode::Strict {
-                            bound.timing.pixels_changed = baseline_hash
-                                .zip(frame.as_ref())
-                                .map(|(before, frame)| frame.pixel_hash != before);
-                        }
-                        break (SettleEnd::Settled(bound), frame);
-                    };
+                    if mode == SettleMode::Strict {
+                        bound.timing.pixels_changed = baseline_hash
+                            .zip(frame.as_ref())
+                            .map(|(before, frame)| frame.change_hash != before);
+                    }
                     if Instant::now() >= settle_deadline {
                         let end = SettleEnd::Timeout {
                             generation: bound.generation,
                             probe_seq: bound.probe.seq,
                             timing: SettleTiming {
                                 bound: "timeout",
-                                reason: Some(reason.to_string()),
+                                reason: Some(
+                                    block
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| "deadline".to_string()),
+                                ),
                                 ..bound.timing
                             },
                         };
                         break (end, None);
                     }
+                    let Some(_reason) = block else {
+                        break (SettleEnd::Settled(bound), frame);
+                    };
                 };
                 let (settled_probe, g1, p1, settle_timing) = match settled {
                     SettleEnd::Settled(settled) => (
@@ -15161,7 +16695,7 @@ fn interactive_serve(
                     };
                     let mut reply = match &capture {
                         Some(capture) => {
-                            last_capture_hash = Some(capture.pixel_hash);
+                            last_capture = Some(capture.baseline);
                             capture.fields()
                         }
                         None => serde_json::json!({
@@ -15178,6 +16712,9 @@ fn interactive_serve(
                     map.insert("tree".into(), latest.tree.clone());
                     map.insert("probe_seq".into(), serde_json::json!(latest.seq));
                     map.insert("probe_at_ms".into(), serde_json::json!(latest.at_ms));
+                    if let Some(activity) = latest.activity.as_deref().filter(|a| !a.is_empty()) {
+                        map.insert("activity".into(), serde_json::json!(activity));
+                    }
                     map.insert(
                         "gesture".into(),
                         serde_json::json!({
@@ -15264,6 +16801,7 @@ fn interactive_serve(
                             },
                             "settle": settle_timing.to_json(true, ack_ms),
                         });
+                        attach_probe_activity(&mut reply, probe.activity.as_deref());
                         let new_prompts: Vec<serde_json::Value> = live
                             .prompts
                             .lock()
@@ -15317,7 +16855,7 @@ fn interactive_serve(
                         continue;
                     }
                 };
-                last_capture_hash = Some(capture.pixel_hash);
+                last_capture = Some(capture.baseline);
                 let probe = settled_probe.expect("settled probe checked above");
                 let mut reply = capture.fields();
                 let map = reply.as_object_mut().expect("capture fields are an object");
@@ -15326,6 +16864,9 @@ fn interactive_serve(
                 map.insert("tree".into(), probe.tree.clone());
                 map.insert("probe_seq".into(), serde_json::json!(probe.seq));
                 map.insert("probe_at_ms".into(), serde_json::json!(probe.at_ms));
+                if let Some(activity) = probe.activity.as_deref().filter(|a| !a.is_empty()) {
+                    map.insert("activity".into(), serde_json::json!(activity));
+                }
                 map.insert(
                     "gesture".into(),
                     serde_json::json!({
@@ -15362,6 +16903,16 @@ fn interactive_serve(
                     "x": x, "y": y,
                     "handled": injected.acks.iter().map(|a| a.handled).collect::<Vec<_>>(),
                     "png": capture.path.display().to_string(),
+                }));
+            }
+            "logs" if request.get("since").is_some() => {
+                let since = request["since"].as_u64().unwrap_or(0);
+                let (entries, stats) = logd.since(since);
+                protocol_write(&serde_json::json!({
+                    "ok": true, "cmd": "logs",
+                    "total": stats.total,
+                    "dropped": stats.dropped,
+                    "entries": entries,
                 }));
             }
             "logs" => {
@@ -16421,6 +17972,53 @@ fn service_request(
                 Err(error) => Err(error),
             }
         }
+        "activity_stack" => peer.host_mut().activity_stack().map(|tasks| {
+            serde_json::json!({"tasks": tasks.iter().map(|(id, activities)| {
+                serde_json::json!({"id": id, "activities": activities})
+            }).collect::<Vec<_>>()})
+        }),
+        "shell_settings" => {
+            let text = |key: &str| request.get(key).and_then(|v| v.as_str());
+            peer.host_mut()
+                .shell_settings(
+                    text("verb").unwrap_or(""),
+                    text("namespace").unwrap_or(""),
+                    text("key").unwrap_or(""),
+                    text("value"),
+                )
+                .map(|value| serde_json::json!({"value": value}))
+        }
+        "start_activity" | "broadcast" => {
+            let intent = match shell_intent(request.get("intent")) {
+                Ok(intent) => intent,
+                Err(error) => {
+                    return serde_json::json!({
+                        "ok": false, "cmd": "services", "op": op, "code": "BAD_REQUEST",
+                        "error": error,
+                    });
+                }
+            };
+            if op == "broadcast" {
+                peer.host_mut().broadcast_from_shell(&intent).map(|(matched, queued, skipped)| {
+                    serde_json::json!({"matched": matched, "queued": queued, "skipped": skipped})
+                })
+            } else {
+                match peer.host_mut().start_activity_from_shell(&intent) {
+                    Ok(Ok(started)) => Ok(serde_json::json!({
+                        "package": started.package,
+                        "class": started.class,
+                        "start_result": started.start_result,
+                    })),
+                    Ok(Err(refused)) => {
+                        return serde_json::json!({
+                            "ok": false, "cmd": "services", "op": op, "code": "START_NOT_FOUND",
+                            "error": format!("the running session cannot start this intent: {refused:?}"),
+                        });
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+        }
         // METRO5: React Native's reload receiver (`DevSupportManagerBase`
         // registers `<package>.RELOAD_APP_ACTION`), delivered as a broadcast
         // the session's own activity manager originates — what `adb shell am
@@ -16643,6 +18241,19 @@ fn open_url_flags(value: Option<&serde_json::Value>) -> std::result::Result<i32,
             .as_i64()
             .and_then(|v| i32::try_from(v).ok())
             .ok_or_else(|| format!("open_url `flags` must be a 32-bit integer, got {value}")),
+    }
+}
+
+/// The `LaunchIntent` of an `am` control op, as the activity manager's facts.
+fn shell_intent(
+    value: Option<&serde_json::Value>,
+) -> std::result::Result<acos_services::ams::IntentFacts, String> {
+    let intent: acos_protocol::LaunchIntent =
+        serde_json::from_value(value.cloned().unwrap_or(serde_json::Value::Null))
+            .map_err(|e| format!("`intent` is not a launch intent: {e}"))?;
+    match intent.unsupported_detail() {
+        Some(detail) => Err(detail),
+        None => Ok((&intent).into()),
     }
 }
 
@@ -16873,7 +18484,7 @@ fn build_launch_guest(root: &ArtRoot) -> Result<PathBuf> {
     let out = Command::new(&javac)
         // JVM dumps go to ACOS scratch, never the caller's cwd (`crate::jvm`).
         .args(crate::jvm::dump_args())
-        .args(["-nowarn", "-source", "11", "-target", "11"])
+        .args(["-nowarn", "-source", "11", "-target", "11", "-encoding", "UTF-8"])
         .arg("-cp")
         .arg(&android_jar)
         .arg("-d")
@@ -16997,8 +18608,11 @@ fn ndk_clang() -> Result<PathBuf> {
 
 /// The APK's launcher component, from the parsed manifest (`PackageParser`
 /// rules: `<activity>` or `<activity-alias>` with MAIN/LAUNCHER).
-fn apk_launcher_activity(apk: &Path) -> Result<acos_services::manifest_resolve::LauncherActivity> {
-    acos_services::manifest_resolve::launcher_activity(apk).map_err(|e| {
+fn apk_launcher_activity(
+    apk: &Path,
+    intent: &acos_protocol::LaunchIntent,
+) -> Result<acos_services::manifest_resolve::LauncherActivity> {
+    acos_services::manifest_resolve::launch_activity(apk, intent).map_err(|e| {
         Error::Tool(format!(
             "{}: {} ({}; resolved from AndroidManifest.xml, not aapt2 badging)",
             apk.display(),
@@ -17204,6 +18818,10 @@ fn recents_key_reply(cmd: &str, key_code: i32) -> Option<serde_json::Value> {
 #[cfg(test)]
 #[path = "recents_key_tests.rs"]
 mod recents_key_tests;
+
+#[cfg(test)]
+#[path = "shade_gesture_tests.rs"]
+mod shade_gesture_tests;
 
 #[cfg(test)]
 #[path = "wait_for_alarm_completion_tests.rs"]

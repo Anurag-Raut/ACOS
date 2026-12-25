@@ -167,6 +167,12 @@ pub struct LaunchArgs {
 
     #[arg(long, value_name = "light|dark")]
     pub theme: Option<String>,
+
+    /// After the first frame, wait this many seconds, then answer with the
+    /// screen as it is at the end. Fail with APP_CRASHED if the app process dies
+    /// in the window. Off by default (no added time).
+    #[arg(long, value_name = "SECONDS")]
+    pub stable_for: Option<u64>,
 }
 
 /// Build the display override for `acos launch` from its flags.
@@ -427,6 +433,21 @@ pub fn run(args: LaunchArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
+    if args.stable_for.is_some() && !(args.keep || flutter || rn || art) {
+        let envelope = Envelope::failure(
+            request_id,
+            ProtocolBackend::AcosNative,
+            Fidelity::NativeRuntime,
+            ProtocolError::new(
+                ErrorCode::InvalidArgument,
+                "--stable-for needs the ART session host",
+            )
+            .with_hint("Add `--engine art` (or `--keep`) so the guest process can be watched.")
+            .with_details(json!({"field": "stable_for", "value": args.stable_for})),
+            Metrics::wall_ms(0),
+        );
+        return finish_daemon(&envelope, args.json);
+    }
     if args.keep || flutter || rn || art {
         // The ABI gate (UNSUPPORTED_ABI, ADR-0018 W59-A) must run here too: the
         // daemon route's own backends report an ABI miss as WRONG_ABI. Only the
@@ -536,6 +557,9 @@ fn run_keep(
     }
     if args.replace {
         daemon_args["replace"] = json!(true);
+    }
+    if let Some(seconds) = args.stable_for {
+        daemon_args["stable_for_ms"] = json!(seconds.saturating_mul(1000));
     }
     // LAUNCHEXTRAS: the same three fields the MCP tool takes, and only the ones
     // the caller set (like every other optional wire field above).

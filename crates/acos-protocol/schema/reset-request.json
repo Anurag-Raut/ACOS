@@ -1,10 +1,12 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
   "definitions": {
     "DisplaySpec": {
       "description": "The display a session renders to.\n\n`none` is headless: capture/observe must return `NO_DISPLAY` instead of silently allocating a surface.",
       "oneOf": [
         {
+          "additionalProperties": false,
           "description": "No display at all (headless logic/storage tests).",
           "properties": {
             "mode": {
@@ -20,6 +22,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Offscreen software surface with an explicit size and density.",
           "properties": {
             "density_dpi": {
@@ -98,6 +101,7 @@
       ]
     },
     "RequestBase": {
+      "additionalProperties": false,
       "description": "Identity fields present on every request.",
       "properties": {
         "budget": {
@@ -207,6 +211,7 @@
       ]
     },
     "ResourceBudget": {
+      "additionalProperties": false,
       "description": "Hard resource budgets for one request or one scenario.\n\nEvery field is opt-in; `None` means \"use the engine default\". The engine must return `RESOURCE_LIMIT`/`TIMEOUT` when a budget is exhausted instead of silently exceeding it.",
       "properties": {
         "cpu_ms": {

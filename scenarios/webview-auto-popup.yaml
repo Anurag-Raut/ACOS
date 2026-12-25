@@ -1,0 +1,51 @@
+version: 1
+name: webview-auto-popup
+description: >-
+  With setJavaScriptCanOpenWindowsAutomatically(true), a window.open without a
+  user gesture reaches WebChromeClient.onCreateWindow with isUserGesture=false
+  and the adopted child shows the popup page.
+app: fixtures/build/apps/webview-settings-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 768
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webviewsettings/.MainActivity
+      extras: {arm: autopopup, auto: true}
+      clear_state: true
+  - wait_for:
+      selector: {id: status}
+      timeout_ms: 8000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "autopopup ready auto=true"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "autopopup onCreateWindow call=1 gesture=false"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "autopopup settled calls=1"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {text: {exact: "auto popup page"}}
+      text: {contains: "auto popup page"}
+      timeout_ms: 15000

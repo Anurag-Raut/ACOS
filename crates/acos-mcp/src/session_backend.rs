@@ -1569,6 +1569,17 @@ impl SessionBackend {
                 "theme requires the real ART engine (the frozen in-process Rust VM has no Android UI mode)",
             );
         }
+        if args
+            .get("stable_for_ms")
+            .and_then(Value::as_u64)
+            .is_some_and(|ms| ms > 0)
+        {
+            return unsupported(
+                request_id,
+                "stable_for_ms",
+                "stable_for_ms requires the real ART engine",
+            );
+        }
         // `acos launch --density/--display/--reference` rides along as a compact
         // spec; install it before the runtime worker boots so `DisplayMetrics`,
         // the WMS display and the layout all use the phone's configuration.
@@ -2688,7 +2699,7 @@ impl SessionBackend {
                 return Some(envelope);
             }
         }
-        if name != "acos_doctor" && !name.is_empty() {
+        if name != "acos_doctor" && name != "acos_test" && !name.is_empty() {
             // **One** forwarding path for both daemons (merge of SERVELEAK and
             // REL3a): [`Self::forward_session_tool`] forwards to the external
             // daemon when one is configured and to this server's private ART
@@ -2702,6 +2713,11 @@ impl SessionBackend {
             }
         }
         let request_id = request_id(args);
+        if matches!(name, "acos_tap" | "acos_key" | "acos_swipe") {
+            if let Some(envelope) = self.forward_native(&session_id(args), name, args) {
+                return Some(envelope);
+            }
+        }
         match name {
             "acos_launch" => Some(self.call_run(&request_id, args, ctx)),
             "acos_observe_tree" => Some(self.call_observe_tree(&request_id, args, ctx)),
@@ -2727,6 +2743,7 @@ impl SessionBackend {
             "acos_destroy" => Some(self.call_destroy(&request_id, args, ctx)),
             "acos_text" => Some(self.call_text(&request_id, args, ctx)),
             "acos_doctor" => Some(self.cli.call_doctor(&request_id, args, ctx)),
+            "acos_test" => Some(self.cli.call_test(&request_id, args, ctx)),
             "acos_annotations" => Some(Envelope::failure(
                 &request_id,
                 ProtocolBackend::AcosNative,
@@ -2890,6 +2907,36 @@ impl SessionBackend {
             .find(|session| session.get("session_id").and_then(Value::as_str) == Some(id.as_str()))
             .cloned();
         if let Some(mut session) = mine {
+            let local = session.clone();
+            if let Some(envelope) =
+                self.forward_session_tool_opts("acos_status", args, Restart::Never)
+            {
+                if let Some(mut result) = envelope.result().cloned() {
+                    if let Some(object) = result.as_object_mut() {
+                        for key in [
+                            "label",
+                            "age_s",
+                            "idle_s",
+                            "idle_ttl_s",
+                            "guest_pid",
+                            "guest_rss_kb",
+                        ] {
+                            if let Some(value) = local.get(key).filter(|value| !value.is_null()) {
+                                object.insert(key.to_string(), value.clone());
+                            }
+                        }
+                        object.insert("sessions".to_string(), Value::Array(sessions));
+                    }
+                    return Envelope::pass(
+                        request_id,
+                        ProtocolBackend::AcosNative,
+                        Fidelity::NativeRuntime,
+                        Metrics::wall_ms(0),
+                    )
+                    .with_session_id(id)
+                    .with_value_result(result);
+                }
+            }
             session["sessions"] = Value::Array(sessions);
             return Envelope::pass(
                 request_id,
@@ -3075,7 +3122,7 @@ impl Backend for SessionBackend {
 fn session_target_tool(tool: &str) -> bool {
     !matches!(
         tool,
-        "acos_launch" | "acos_status" | "acos_doctor" | crate::daemon::TOOL_LIST
+        "acos_launch" | "acos_status" | "acos_doctor" | "acos_test" | crate::daemon::TOOL_LIST
     )
 }
 

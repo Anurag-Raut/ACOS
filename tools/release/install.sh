@@ -2,7 +2,8 @@
 # Install ACOS into a self-contained prefix (REL1a).
 #
 #   tools/release/install.sh [--prefix DIR] [--version V] [--from-target DIR] [--force]
-#                             [--register-mcp]
+#                             [--register-mcp] [--strip [--symbols-dir DIR]]
+#                             [--no-boot-image]
 #
 # The install root is a copy of the checkout's *runtime* trees under
 # <prefix>/share/acos/<version>/ with the same relative layout the code already
@@ -31,6 +32,9 @@ FORCE=0
 REGISTER_MCP=0
 PASTA=
 PROFILE=release
+STRIP=0
+SYMBOLS_DIR=
+BOOT_IMAGE=1
 
 die() {
     printf 'install.sh: %s\n' "$*" >&2
@@ -58,6 +62,13 @@ Options:
                      something else
   --register-mcp     register the installed wrappers with Claude Code (user
                      scope) after installing; default off
+  --strip            strip the symbol tables of the installed binaries (default
+                     off). The built binaries stay untouched. Panic messages and
+                     locations survive; RUST_BACKTRACE and perf lose Rust names
+  --symbols-dir DIR  with --strip: keep each unstripped binary as
+                     DIR/<sha256>/<name>; MANIFEST.txt records the SHA-256
+  --no-boot-image    do not build the shared boot image now (saves ~173 MiB and
+                     ~4 s here); the first launch then builds it
   -h, --help         this text
 
 Layout (under <prefix>/share/acos/<version>/):
@@ -94,6 +105,10 @@ while [ $# -gt 0 ]; do
         --pasta=*) PASTA=${1#*=}; shift ;;
         --force) FORCE=1; shift ;;
         --register-mcp) REGISTER_MCP=1; shift ;;
+        --strip) STRIP=1; shift ;;
+        --no-boot-image) BOOT_IMAGE=0; shift ;;
+        --symbols-dir) SYMBOLS_DIR=${2-}; [ -n "$SYMBOLS_DIR" ] || die "--symbols-dir must not be empty"; shift 2 ;;
+        --symbols-dir=*) SYMBOLS_DIR=${1#*=}; [ -n "$SYMBOLS_DIR" ] || die "--symbols-dir must not be empty"; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die "unknown argument: $1 (try --help)" ;;
     esac
@@ -106,8 +121,38 @@ case "$VERSION" in
     */*|.*) die "--version must be a plain directory name (got '$VERSION')" ;;
 esac
 
+if [ "$STRIP" -eq 1 ]; then
+    command -v strip >/dev/null || die "--strip needs \`strip\` (binutils) on PATH"
+elif [ -n "$SYMBOLS_DIR" ]; then
+    die "--symbols-dir needs --strip"
+fi
+
 SHARE="$PREFIX/share/acos"
-DEST="$SHARE/$VERSION"
+FINAL_DEST="$SHARE/$VERSION"
+STAGE=
+STAGE_INSTALL=
+STRIP_DIR=
+OLD_BACKUP=
+cleanup_install() {
+    local rc=$?
+    if [ -n "$STAGE_INSTALL" ] && [ -d "$STAGE_INSTALL" ]; then
+        rm -rf -- "$STAGE_INSTALL"
+    fi
+    if [ -n "$STRIP_DIR" ] && [ -d "$STRIP_DIR" ]; then
+        rm -rf -- "$STRIP_DIR"
+    fi
+    if [ -n "$OLD_BACKUP" ] && [ -d "$OLD_BACKUP" ]; then
+        if [ ! -e "$FINAL_DEST" ]; then
+            mv -- "$OLD_BACKUP" "$FINAL_DEST" || true
+        else
+            rm -rf -- "$OLD_BACKUP"
+        fi
+    fi
+    return "$rc"
+}
+trap cleanup_install EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 # acos-netd is the network module's relay supervisor (ADR-0030) and acos-webview
 # is the webview module's shared host broker (ADR-0031); clients resolve both as
 # siblings of their own executable, so an install without them could never attach
@@ -144,19 +189,59 @@ for bin in "${BINS[@]}"; do
     [ -x "$BIN_DIR/$bin" ] || die "missing $BIN_DIR/$bin"
 done
 
+# --strip writes stripped copies to a staging directory before the version
+# directory changes. A failure here leaves the build and any existing install as
+# they were.
+INSTALL_BIN_DIR="$BIN_DIR"
+UNSTRIPPED=
+if [ "$STRIP" -eq 1 ]; then
+    if [ -n "$SYMBOLS_DIR" ]; then
+        # --force deletes the version directory, and an install must not carry symbols.
+        case "$(realpath -m -- "$SYMBOLS_DIR")/" in
+            "$(realpath -m -- "$SHARE")"/*) die "--symbols-dir must be outside $SHARE" ;;
+        esac
+    fi
+    mkdir -p "$PREFIX"
+    STRIP_DIR=$(mktemp -d "$PREFIX/.acos-strip.XXXXXX")
+    INSTALL_BIN_DIR="$STRIP_DIR"
+    for bin in "${BINS[@]}"; do
+        # One private copy feeds the hash, the archive and the strip, so a build
+        # that replaces the binary meanwhile cannot mix two versions.
+        copy="$INSTALL_BIN_DIR/$bin.unstripped"
+        cp --reflink=auto -- "$BIN_DIR/$bin" "$copy"
+        sha=$(sha256sum <"$copy" | cut -d' ' -f1)
+        if [ -n "$SYMBOLS_DIR" ]; then
+            archived="$SYMBOLS_DIR/$sha/$bin"
+            mkdir -p "$SYMBOLS_DIR/$sha"
+            cp --reflink=auto -- "$copy" "$archived.tmp.$$"
+            mv -f -- "$archived.tmp.$$" "$archived"
+        fi
+        strip --strip-all -o "$INSTALL_BIN_DIR/$bin" "$copy" ||
+            die "strip failed on $BIN_DIR/$bin"
+        UNSTRIPPED+="unstripped $bin sha256 $sha"$'\n'
+        printf 'strip %s: %s -> %s bytes (unstripped sha256 %s)\n' "$bin" \
+            "$(stat -c '%s' "$copy")" "$(stat -c '%s' "$INSTALL_BIN_DIR/$bin")" "$sha"
+        rm -f -- "$copy"
+    done
+fi
+
 # ------------------------------------------------------------ version dir
 
-if [ -d "$DEST" ]; then
-    if [ -f "$DEST/VERSION" ] && [ "$(cat "$DEST/VERSION")" = "$VERSION" ]; then
-        printf 'updating existing %s in place (idempotent)\n' "$DEST"
+if [ -d "$FINAL_DEST" ]; then
+    if [ -f "$FINAL_DEST/VERSION" ] && [ "$(cat "$FINAL_DEST/VERSION")" = "$VERSION" ]; then
+        printf 'updating existing %s in place (idempotent)\n' "$FINAL_DEST"
     elif [ "$FORCE" -eq 1 ]; then
-        printf 'overwriting %s (--force)\n' "$DEST"
-        rm -rf "$DEST"
+        printf 'overwriting %s (--force)\n' "$FINAL_DEST"
     else
-        die "$DEST exists and was not installed for version $VERSION; pass --force to replace it"
+        die "$FINAL_DEST exists and was not installed for version $VERSION; pass --force to replace it"
     fi
 fi
-mkdir -p "$DEST/bin" "$PREFIX/bin"
+mkdir -p "$PREFIX/bin" "$SHARE"
+STAGE="$SHARE/.$VERSION.staging.$$"
+STAGE_INSTALL="$STAGE"
+rm -rf -- "$STAGE"
+DEST="$STAGE"
+mkdir -p "$DEST/bin"
 
 # ---------------------------------------------------------------- assets
 # The runtime trees are copied from their *resolved* location (a worktree's
@@ -186,6 +271,18 @@ copy_tree ".cache/art/sysroot" 1
 copy_tree ".cache/boot/android-34" 1
 copy_tree "crates/acos-art/guest/java" 1
 copy_tree "research/art-feasibility/a-dalvikvm/bootclasspath.txt" 0
+
+# ------------------------------------------------ framework overlay v3
+FRAMEWORK_JAR="$DEST/.cache/art/sysroot/system/framework/framework.jar"
+[ -f "$FRAMEWORK_JAR" ] ||
+    die "missing framework.jar at $FRAMEWORK_JAR (the sysroot copy is incomplete)"
+if grep -aqF 'acos-framework-overlay/v3' "$FRAMEWORK_JAR"; then
+    printf 'framework overlay: v3\n'
+elif grep -aqF 'Landroid/graphics/HardwareBitmapOverlay;' "$FRAMEWORK_JAR"; then
+    die "$FRAMEWORK_JAR has an older framework overlay: missing framework overlay v3 (TextureView in software windows); run tools/fetch/art-sysroot.sh --force and reinstall"
+else
+    die "$FRAMEWORK_JAR is the stock framework.jar: missing framework overlay v3 (TextureView in software windows); run tools/fetch/art-sysroot.sh --force and reinstall"
+fi
 
 # ------------------------------------------------- the WebView provider APK
 # The `webview` module (ADR-0031) installs `com.android.webview` as a system app,
@@ -452,8 +549,64 @@ done)
 $escaped"
 
 for bin in "${BINS[@]}"; do
-    install -m 0755 "$BIN_DIR/$bin" "$DEST/bin/$bin"
+    install -m 0755 "$INSTALL_BIN_DIR/$bin" "$DEST/bin/$bin"
 done
+
+# ------------------------------------------------------- LZ4 boot image
+LZ4_LINE="not checked"
+ensure_lz4_boot_image() {
+    local sysroot="$DEST/.cache/art/sysroot"
+    local bootimg="$sysroot/bootimg"
+    local manifest="$bootimg/MANIFEST.txt"
+    local log="$DEST/.lz4-build.log"
+    if [ -f "$manifest" ] && grep -qs ', format 2$' "$manifest" \
+        && [ -f "$bootimg/x86_64/boot.art" ] && [ -f "$bootimg/x86_64/boot.oat" ] \
+        && [ ! "$sysroot/system/framework/framework.jar" -nt "$bootimg/x86_64/boot.art" ]; then
+        LZ4_LINE="present (format 2)"
+        return 0
+    fi
+    printf 'lz4 boot image: rebuilding\n'
+    mkdir -p "$bootimg"
+    if ! env -u ACOS_CACHE_DIR -u ACOS_BOOT_IMAGE_CACHE -u ACOS_ART_BOOT_IMAGE \
+        -u ACOS_SHARED_BOOT_IMAGE -u ACOS_ART_DATA \
+        ACOS_HOME="$DEST" ACOS_ART_SYSROOT="$sysroot" \
+        "$DEST/bin/acos-art" build-image --out "$bootimg" --force >"$log" 2>&1; then
+        tail -20 "$log" >&2 || true
+        rm -f -- "$log"
+        die "building the lz4 boot image failed"
+    fi
+    rm -f -- "$log"
+    if [ ! -f "$manifest" ] || ! grep -qs ', format 2$' "$manifest" \
+        || [ ! -f "$bootimg/x86_64/boot.art" ] || [ ! -f "$bootimg/x86_64/boot.oat" ]; then
+        die "the lz4 boot image at $bootimg did not produce format 2"
+    fi
+    LZ4_LINE="rebuilt (format 2)"
+}
+ensure_lz4_boot_image
+printf 'lz4 boot image: %s\n' "$LZ4_LINE"
+
+# ------------------------------------------------------ media bridge shim
+# The first audio/media call compiles `libacos_media.so` with the NDK clang.
+# Build it here so the first media use does not pay that compile; a missing
+# NDK or a failed compile only warns and leaves the first use to build it.
+MEDIA_LINE="not built (see the warning above); the first media use builds it"
+prebuild_media_bridge() {
+    local started log="$DEST/.media-shim-build.log"
+    started=$(date +%s%3N)
+    if env -u ACOS_CACHE_DIR -u ACOS_BOOT_IMAGE_CACHE -u ACOS_ART_BOOT_IMAGE \
+        -u ACOS_SHARED_BOOT_IMAGE -u ACOS_ART_DATA -u ACOS_ART_BUILD_CACHE \
+        ACOS_HOME="$DEST" ACOS_ART_SYSROOT="$DEST/.cache/art/sysroot" \
+        "$DEST/bin/acos-art" build-media-shim >"$log" 2>&1; then
+        rm -f -- "$log"
+        MEDIA_LINE="built in $(($(date +%s%3N) - started)) ms"
+        return 0
+    fi
+    tail -20 "$log" >&2 || true
+    rm -f -- "$log"
+    printf 'install.sh: warning: the media bridge was not prebuilt; the first media use builds it\n' >&2
+}
+prebuild_media_bridge
+printf 'media bridge: %s\n' "$MEDIA_LINE"
 
 # --------------------------------------------------- software GL (GLSHIP)
 # The guest's software GL provider (ANGLE on SwiftShader) is part of the sysroot
@@ -488,6 +641,7 @@ printf '%s\n' "$VERSION" >"$DEST/VERSION"
     printf 'installed %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     printf 'source %s\n' "${FROM_TARGET:-$BIN_DIR}"
     printf 'gles %s\n' "$GLES_LINE"
+    printf '%s' "$UNSTRIPPED"
     printf 'assets:\n'
     ( cd "$DEST" && find "${MANIFEST_ROOTS[@]}" -type f -print | LC_ALL=C sort )
 } >"$DEST/MANIFEST.txt"
@@ -501,27 +655,129 @@ for rel in "$PROVIDER_REL" \
         die "installed MANIFEST.txt is missing required system app $rel"
 done
 
+# ------------------------------------------------------------ swap
+# Everything above stayed in a hidden staging tree; a kill before this point
+# leaves the old version untouched. The swap is atomic when mv supports it.
+preserve_mutable_cache() {
+    local old="$1" new="$2" entry name sub sname cached cname
+    [ -d "$old/.cache" ] || return 0
+    mkdir -p "$new/.cache/art"
+    for entry in "$old/.cache"/* "$old/.cache"/.[!.]*; do
+        [ -e "$entry" ] || continue
+        name=$(basename -- "$entry")
+        case "$name" in
+            art)
+                [ -d "$entry" ] || continue
+                for sub in "$entry"/* "$entry"/.[!.]*; do
+                    [ -e "$sub" ] || continue
+                    sname=$(basename -- "$sub")
+                    [ "$sname" = sysroot ] && continue
+                    if [ ! -e "$new/.cache/art/$sname" ]; then
+                        mv -- "$sub" "$new/.cache/art/$sname"
+                    elif [ "$sname" = build-cache ] && [ -d "$sub" ]; then
+                        mkdir -p "$new/.cache/art/$sname"
+                        for cached in "$sub"/*; do
+                            [ -e "$cached" ] || continue
+                            cname=$(basename -- "$cached")
+                            if [ ! -e "$new/.cache/art/$sname/$cname" ]; then
+                                mv -- "$cached" "$new/.cache/art/$sname/$cname"
+                            fi
+                        done
+                    fi
+                done
+                ;;
+            boot) ;;
+            *)
+                if [ ! -e "$new/.cache/$name" ]; then
+                    mv -- "$entry" "$new/.cache/$name"
+                fi
+                ;;
+        esac
+    done
+}
+if [ -e "$FINAL_DEST" ]; then
+    if mv -T --exchange -- "$STAGE" "$FINAL_DEST" 2>/dev/null; then
+        OLD_BACKUP="$STAGE"
+    else
+        OLD_BACKUP="$SHARE/.$VERSION.previous.$$"
+        rm -rf -- "$OLD_BACKUP"
+        mv -- "$FINAL_DEST" "$OLD_BACKUP" ||
+            die "cannot move the existing $FINAL_DEST aside"
+        if ! mv -T -- "$STAGE" "$FINAL_DEST"; then
+            mv -- "$OLD_BACKUP" "$FINAL_DEST" || true
+            OLD_BACKUP=
+            die "cannot move the staged install into $FINAL_DEST"
+        fi
+    fi
+    STAGE_INSTALL=
+    DEST="$FINAL_DEST"
+    preserve_mutable_cache "$OLD_BACKUP" "$DEST"
+else
+    if ! mv -T -- "$STAGE" "$FINAL_DEST"; then
+        die "cannot move the staged install into $FINAL_DEST"
+    fi
+    STAGE_INSTALL=
+    DEST="$FINAL_DEST"
+    OLD_BACKUP=
+fi
+if [ -n "$OLD_BACKUP" ]; then
+    rm -rf -- "$OLD_BACKUP"
+    OLD_BACKUP=
+fi
+
+# ------------------------------------------------------------ boot image
+# Built here with this Host's own sysroot, never shipped: the cache key holds
+# file mtimes. The variables that move the image or select another one are
+# cleared, so the entry lands where a launch of this install looks.
+BOOT_LINE="not built (--no-boot-image); the first launch builds it"
+warm_boot_image() {
+    local started out cache
+    started=$(date +%s%3N)
+    if out=$(env -u ACOS_CACHE_DIR -u ACOS_BOOT_IMAGE_CACHE -u ACOS_ART_BOOT_IMAGE \
+        -u ACOS_SHARED_BOOT_IMAGE -u ACOS_ART_SYSROOT -u ACOS_ART_DATA \
+        ACOS_HOME="$DEST" "$DEST/bin/acos-art" warm-boot-image); then
+        cache=$(sed -n 's/^boot_image: mode=shared-fixed cache=\(built\|hit\) .*/\1/p' <<<"$out")
+        if [ -n "$cache" ]; then
+            BOOT_LINE="$cache in $(($(date +%s%3N) - started)) ms"
+            return 0
+        fi
+    fi
+    BOOT_LINE="not built (see the warning above); the first launch builds it"
+    printf 'install.sh: warning: the shared boot image was not built; the first launch builds it\n' >&2
+}
+if [ "$BOOT_IMAGE" -eq 1 ]; then warm_boot_image; fi
+printf 'boot image: %s\n' "$BOOT_LINE"
+
 # -------------------------------------------------------------- wrappers
-# ACOS_HOME names the *versioned* root, not `current`, so an install that
-# lands while a session runs cannot swap the tree underneath it.
+# ACOS_HOME resolves to the versioned root named by `current` at each start;
+# an explicit ACOS_HOME wins, and a running process keeps its resolved path.
 write_wrapper() {
-    local name=$1 target="$DEST/bin/$1"
+    local name=$1 target="$SHARE/current"
     local path="$PREFIX/bin/$name"
+    local tmp="$PREFIX/bin/.$name.tmp.$$"
     {
         printf '#!/bin/sh\n'
         printf '# ACOS %s launcher (generated by tools/release/install.sh).\n' "$VERSION"
-        printf '# ACOS_HOME defaults to this install; an explicit one wins.\n'
-        printf 'ACOS_HOME="${ACOS_HOME:-%s}"\n' "$DEST"
+        printf '# ACOS_HOME defaults to the version named by current at each start.\n'
+        printf 'if [ -z "${ACOS_HOME:-}" ]; then\n'
+        printf '    if [ -d "%s" ]; then\n' "$target"
+        printf '        ACOS_HOME=$(cd -P -- "%s" && pwd) || ACOS_HOME="%s"\n' "$target" "$DEST"
+        printf '    else\n'
+        printf '        ACOS_HOME="%s"\n' "$DEST"
+        printf '    fi\n'
+        printf 'fi\n'
         printf 'export ACOS_HOME\n'
-        printf 'exec "%s" "$@"\n' "$target"
-    } >"$path"
-    chmod 0755 "$path"
+        printf 'exec "$ACOS_HOME/bin/%s" "$@"\n' "$name"
+    } >"$tmp"
+    chmod 0755 "$tmp"
+    mv -f -- "$tmp" "$path"
     printf 'wrote %s\n' "$path"
 }
 write_wrapper acos
 write_wrapper acos-mcp
 
-ln -sfn "$VERSION" "$SHARE/current"
+ln -s "$VERSION" "$SHARE/.current.tmp.$$"
+mv -Tf -- "$SHARE/.current.tmp.$$" "$SHARE/current"
 
 # -------------------------------------------------------------- next steps
 if [ "$REGISTER_MCP" -eq 1 ]; then
@@ -540,6 +796,9 @@ installed ACOS $VERSION
   current $SHARE/current -> $VERSION
   wrapper $PREFIX/bin/acos, $PREFIX/bin/acos-mcp
   gles    $GLES_LINE
+  lz4     $LZ4_LINE
+  media   $MEDIA_LINE
+  boot    $BOOT_LINE
 
 Next steps
   1. preflight:   $PREFIX/bin/acos doctor   (the network line reads "pasta: <version>" or missing)

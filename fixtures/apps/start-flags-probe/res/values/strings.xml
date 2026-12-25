@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Start flags probe</string>
+    <string name="only_if_needed">Only if needed</string>
+    <string name="start_detail">Start detail</string>
+    <string name="idle">idle</string>
+    <string name="step">Step</string>
+</resources>

@@ -10,6 +10,8 @@ import android.net.DhcpInfo;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkInfo;
+import android.net.nsd.NsdManager;
+import android.net.nsd.NsdServiceInfo;
 import android.net.wifi.ScanResult;
 import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
@@ -24,7 +26,9 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import java.net.InetAddress;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.Executor;
 
 /**
@@ -45,6 +49,9 @@ public final class MainActivity extends Activity {
     private TextView title;
     private WifiManager wifi;
     private ConnectivityManager connectivity;
+    private NsdManager nsd;
+    private NsdManager.RegistrationListener registrationListener;
+    private NsdManager.DiscoveryListener discoveryListener;
     private boolean listening;
 
     @Override
@@ -62,6 +69,7 @@ public final class MainActivity extends Activity {
 
         wifi = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
         connectivity = getSystemService(ConnectivityManager.class);
+        nsd = getSystemService(NsdManager.class);
 
         root.addView(button("Info", view -> info()));
         root.addView(button("Listen", view -> listen()));
@@ -70,6 +78,9 @@ public final class MainActivity extends Activity {
         root.addView(button("Toggle", view -> toggle()));
         root.addView(button("Net", view -> net()));
         root.addView(button("Dhcp", view -> dhcp()));
+        root.addView(button("Throttle", view -> throttle()));
+        root.addView(button("Multicast", view -> multicast()));
+        root.addView(button("Nsd", view -> nsd()));
 
         status = new TextView(this);
         status.setId(R.id.status);
@@ -265,6 +276,159 @@ public final class MainActivity extends Activity {
                     + " dns1=" + info.dns1 + " lease=" + info.leaseDuration);
         } catch (Throwable failure) {
             log("DHCP threw=" + failure.getClass().getName() + ": " + failure.getMessage());
+        }
+    }
+
+    private void throttle() {
+        if (wifi == null) {
+            log("THROTTLE none");
+            return;
+        }
+        try {
+            log("THROTTLE enabled=" + wifi.isScanThrottleEnabled());
+        } catch (Throwable failure) {
+            log("THROTTLE threw=" + failure.getClass().getName() + ": " + failure.getMessage());
+        }
+    }
+
+    private void multicast() {
+        if (wifi == null) {
+            log("MULTICAST none");
+            return;
+        }
+        try {
+            WifiManager.MulticastLock lock = wifi.createMulticastLock("acos-probe");
+            lock.acquire();
+            log("MULTICAST acquired=true");
+            lock.release();
+            log("MULTICAST released=true");
+        } catch (Throwable failure) {
+            log("MULTICAST threw=" + failure.getClass().getName() + ": " + failure.getMessage());
+        }
+    }
+
+    private void nsd() {
+        if (nsd == null) {
+            log("NSD none");
+            return;
+        }
+        try {
+            NsdServiceInfo service = new NsdServiceInfo();
+            service.setServiceName("AcosProbe");
+            service.setServiceType("_acosprobe._tcp.");
+            service.setPort(8080);
+            service.setAttribute("path", "/probe");
+            registrationListener = new NsdManager.RegistrationListener() {
+                @Override
+                public void onServiceRegistered(NsdServiceInfo info) {
+                    log("NSD registered name=" + info.getServiceName()
+                            + " port=" + info.getPort());
+                    discover();
+                }
+
+                @Override
+                public void onRegistrationFailed(NsdServiceInfo info, int errorCode) {
+                    log("NSD register_failed error=" + errorCode);
+                }
+
+                @Override
+                public void onServiceUnregistered(NsdServiceInfo info) {
+                    log("NSD unregistered name=" + info.getServiceName());
+                }
+
+                @Override
+                public void onUnregistrationFailed(NsdServiceInfo info, int errorCode) {
+                    log("NSD unregister_failed error=" + errorCode);
+                }
+            };
+            nsd.registerService(service, NsdManager.PROTOCOL_DNS_SD, registrationListener);
+            log("NSD registering");
+        } catch (Throwable failure) {
+            log("NSD threw=" + failure.getClass().getName() + ": " + failure.getMessage());
+        }
+    }
+
+    private void discover() {
+        discoveryListener = new NsdManager.DiscoveryListener() {
+            @Override
+            public void onDiscoveryStarted(String serviceType) {
+                log("NSD discovery_started type=" + serviceType);
+            }
+
+            @Override
+            public void onServiceFound(NsdServiceInfo info) {
+                log("NSD found name=" + info.getServiceName()
+                        + " type=" + info.getServiceType());
+                if ("AcosProbe".equals(info.getServiceName())) {
+                    resolve(info);
+                }
+            }
+
+            @Override
+            public void onServiceLost(NsdServiceInfo info) {
+                log("NSD lost name=" + info.getServiceName());
+            }
+
+            @Override
+            public void onDiscoveryStopped(String serviceType) {
+                log("NSD discovery_stopped type=" + serviceType);
+                if (registrationListener != null) {
+                    try {
+                        nsd.unregisterService(registrationListener);
+                    } catch (Throwable failure) {
+                        log("NSD threw=" + failure.getClass().getName()
+                                + ": " + failure.getMessage());
+                    }
+                }
+            }
+
+            @Override
+            public void onStartDiscoveryFailed(String serviceType, int errorCode) {
+                log("NSD discovery_start_failed error=" + errorCode);
+            }
+
+            @Override
+            public void onStopDiscoveryFailed(String serviceType, int errorCode) {
+                log("NSD discovery_stop_failed error=" + errorCode);
+            }
+        };
+        try {
+            nsd.discoverServices("_acosprobe._tcp.", NsdManager.PROTOCOL_DNS_SD, discoveryListener);
+            log("NSD discovering");
+        } catch (Throwable failure) {
+            log("NSD threw=" + failure.getClass().getName() + ": " + failure.getMessage());
+        }
+    }
+
+    private void resolve(NsdServiceInfo info) {
+        try {
+            nsd.resolveService(info, new NsdManager.ResolveListener() {
+                @Override
+                public void onResolveFailed(NsdServiceInfo serviceInfo, int errorCode) {
+                    log("NSD resolve_failed error=" + errorCode);
+                }
+
+                @Override
+                public void onServiceResolved(NsdServiceInfo resolved) {
+                    InetAddress host = resolved.getHost();
+                    Map<String, byte[]> attributes = resolved.getAttributes();
+                    byte[] path = attributes == null ? null : attributes.get("path");
+                    log("NSD resolved name=" + resolved.getServiceName()
+                            + " host=" + (host == null ? "null" : host.getHostAddress())
+                            + " port=" + resolved.getPort()
+                            + " path=" + (path == null ? "null" : new String(path)));
+                    if (discoveryListener != null) {
+                        try {
+                            nsd.stopServiceDiscovery(discoveryListener);
+                        } catch (Throwable failure) {
+                            log("NSD threw=" + failure.getClass().getName()
+                                    + ": " + failure.getMessage());
+                        }
+                    }
+                }
+            });
+        } catch (Throwable failure) {
+            log("NSD threw=" + failure.getClass().getName() + ": " + failure.getMessage());
         }
     }
 }

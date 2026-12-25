@@ -13,6 +13,7 @@ use crate::ui::{Bounds, Selector, TextMatch};
 /// format; the executor maps them onto the frame with the frame's
 /// `display_origin`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RegionMask {
     /// Screen region to mask out.
     pub bounds: Bounds,
@@ -23,6 +24,7 @@ pub struct RegionMask {
 
 /// Screenshot regression assertion.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ScreenshotAssertion {
     /// Baseline PNG path, relative to the scenario file or workspace root.
     pub baseline: String,
@@ -48,6 +50,7 @@ pub struct ScreenshotAssertion {
 /// relative to the scenario file; it must be the same size as the region, or the
 /// same size as the frame (in which case the same region is cropped from it).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RegionAssertion {
     /// Region left edge in display pixels.
     pub x: i32,
@@ -76,6 +79,7 @@ pub struct RegionAssertion {
 
 /// Assert a node's text (and optionally its exact bounds).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TextAssertion {
     /// Which node to inspect.
     pub selector: Selector,
@@ -99,6 +103,7 @@ pub struct TextAssertion {
 
 /// Assert a node is visible.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct VisibilityAssertion {
     /// Which node to inspect.
     pub selector: Selector,
@@ -115,6 +120,7 @@ pub struct VisibilityAssertion {
 
 /// Assert node state flags.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct StateAssertion {
     /// Which node to inspect.
     pub selector: Selector,
@@ -153,6 +159,7 @@ pub struct StateAssertion {
 /// order (extra lines are allowed); with `ordered: false` each pattern must match
 /// at least once.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct LogAssertion {
     /// Log tag to filter on (for example `AcosFixture`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -185,6 +192,7 @@ const fn default_one() -> usize {
 
 /// Assert that no crash/ANR event occurred.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct NoCrashAssertion {
     /// Only consider events with `seq > since_seq`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -194,6 +202,7 @@ pub struct NoCrashAssertion {
 /// Any assertion the `assert` command can evaluate.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum Assertion {
     /// Node text (and optional bounds).
     Text(TextAssertion),

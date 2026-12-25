@@ -1109,6 +1109,44 @@ fn the_launch_config_selects_sensors_and_values() {
 }
 
 // ---------------------------------------------------------------------------
+// On-demand event connections
+// ---------------------------------------------------------------------------
+
+/// The old fixed pool had eight slots; opening more keeps every connection a
+/// distinct, routable node with its own channel.
+#[test]
+fn more_than_eight_live_sensor_event_connections_are_created_on_demand() {
+    let (mut host, mut registry) = session();
+    registry
+        .attach(
+            &mut host,
+            "sensors",
+            Profile::Scripted,
+            &ModuleConfig::default(),
+        )
+        .expect("attach");
+    let server = host
+        .check_service("sensorservice")
+        .expect("lookup")
+        .expect("binder");
+    let mut connections = std::collections::BTreeSet::new();
+    for _ in 0..12 {
+        let connection = open_connection(&mut host, server);
+        assert!(
+            connections.insert(connection.0),
+            "every connection is its own node"
+        );
+        assert_eq!(
+            host.descriptor_of(connection),
+            Some(sensors::SENSOR_EVENT_CONNECTION_DESCRIPTOR)
+        );
+        let (receive, _send) = take_channel(&mut host, connection);
+        drop(receive);
+    }
+    assert_eq!(connections.len(), 12);
+}
+
+// ---------------------------------------------------------------------------
 // The conformance kit
 // ---------------------------------------------------------------------------
 

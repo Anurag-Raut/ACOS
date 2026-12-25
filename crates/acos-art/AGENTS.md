@@ -13,6 +13,7 @@ Builds the bwrap mini-Android sysroot, runs stock `dalvikvm64` with the real API
 - `guest/java/dev/acos/art/LaunchMain.java`: guest harness
 - `shim/artshim.c`: freestanding `LD_PRELOAD` binder/log/property shim
 - `src/boot_image.rs`, `src/props.rs`, `src/logd.rs`, `src/crash.rs`: boot image, properties, log sink, crash records
+- `src/oat_repair.rs`: repair of the x86_64 `dex2oat64` `VarHandle` defect in a new boot image
 
 ## Invariants and traps
 - Never silently fall back to another engine; missing sysroot/binary/boot files are structured layout errors.

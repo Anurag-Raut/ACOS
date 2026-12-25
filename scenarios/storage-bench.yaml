@@ -1,0 +1,31 @@
+# W-STORAGE-C item 5: sequential 200 MB write + read and a 5,000-file listing
+# on `/sdcard` (FUSE) compared with the app-private `getFilesDir()` (direct).
+# The timings are logged under `AcosStorageBench`; this scenario proves both
+# locations complete the exact same work and report the measured medians.
+version: 1
+name: storage-bench
+description: >-
+  200 MB sequential write/read and 5,000-file directory listing on shared
+  storage through FUSE and in app-private storage.
+app: fixtures/build/apps/storage-bench.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 240000}
+steps:
+  - launch: {activity: dev.acos.fixtures.storagebench/.MainActivity, clear_state: true}
+  - wait_for: {selector: {id: status, text: {exact: "status=done"}}, timeout_ms: 220000}
+  - assert_log:
+      tag: AcosStorageBench
+      patterns:
+        - '^BENCH create5000 private_ms=[0-9]+ shared_ms=[0-9]+ files=5000$'
+        - '^BENCH summary private write_ms=[0-9]+ read_ms=[0-9]+ list5000_ms=[0-9]+ files=5000 bytes=209715200$'
+        - '^BENCH summary shared write_ms=[0-9]+ read_ms=[0-9]+ list5000_ms=[0-9]+ files=5000 bytes=209715200$'
+  - assert_no_crash: {}

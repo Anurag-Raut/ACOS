@@ -19,6 +19,8 @@ use crate::cdp::{CdpError, PendingReply, QueueItem};
 use crate::fair::{Attempt, AttemptCtx, FramePriority};
 use crate::wire::{code, FMT_PNG};
 
+pub(crate) mod bridge;
+
 /// The page's size in device pixels and the Android density it maps to.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 pub struct Viewport {
@@ -305,6 +307,121 @@ const FILE_FETCH_SHIM_SOURCE: &str = r#"
 "#;
 
 const DOM_STORAGE_DISABLE_SOURCE: &str = "(()=>{for(const k of ['localStorage','sessionStorage']){try{Object.defineProperty(window,k,{get:()=>null,enumerable:true,configurable:false});}catch(e){}}})();";
+
+/// Page and worker side of `CookieManager.setAcceptCookie(false)`.
+///
+/// The engine itself strips the `Cookie` header and disables `document.cookie`.
+/// This script covers what DevTools cannot reach: it empties
+/// `cookieStore`, and it refuses service workers, shared workers, nested workers
+/// and speculation rules, whose requests no DevTools session can pause.
+const COOKIES_OFF_SOURCE: &str = r#"
+(() => {
+  if ('__acosCookiesOn' in self) return;
+  const undo = [];
+  const refuse = (what) => {
+    const text = `ACOS UNSUPPORTED: ${what} while CookieManager.setAcceptCookie(false) is active`;
+    console.error(text);
+    return new DOMException(text, 'NotSupportedError');
+  };
+  const swap = (owner, key, value) => {
+    const old = owner && Object.getOwnPropertyDescriptor(owner, key);
+    if (!old) return;
+    Object.defineProperty(owner, key, { ...old, value });
+    undo.push(() => Object.defineProperty(owner, key, old));
+  };
+  const store = self.CookieStore && CookieStore.prototype;
+  const rejectWrite = async () => {
+    throw new DOMException('An unknown error occurred while writing the cookie.', 'UnknownError');
+  };
+  swap(store, 'getAll', async () => []);
+  swap(store, 'get', async () => null);
+  swap(store, 'set', rejectWrite);
+  swap(store, 'delete', rejectWrite);
+  if (self.cookieStore) {
+    const drop = (event) => event.stopImmediatePropagation();
+    cookieStore.addEventListener('change', drop);
+    undo.push(() => cookieStore.removeEventListener('change', drop));
+  }
+  swap(self.ServiceWorkerContainer && ServiceWorkerContainer.prototype, 'register',
+    async () => { throw refuse('a service worker'); });
+  swap(self, 'SharedWorker', function SharedWorker() { throw refuse('a shared worker'); });
+  if (self.document) {
+    const rules = (node) => node.localName === 'script' && /^\s*speculationrules\s*$/i.test(node.type);
+    const observer = new MutationObserver((records) => {
+      for (const record of records) for (const node of record.addedNodes) {
+        if (node.nodeType !== 1) continue;
+        for (const script of [node, ...node.querySelectorAll('script')]) {
+          if (rules(script)) { script.remove(); refuse('speculation rules'); }
+        }
+      }
+    });
+    observer.observe(document, { childList: true, subtree: true });
+    undo.push(() => observer.disconnect());
+  } else {
+    swap(self, 'Worker', function Worker() { throw refuse('a nested worker'); });
+  }
+  Object.defineProperty(self, '__acosCookiesOn', {
+    configurable: true,
+    value: () => { undo.forEach((step) => step()); delete self.__acosCookiesOn; },
+  });
+})();
+"#;
+const COOKIES_ON_SOURCE: &str = "self.__acosCookiesOn && self.__acosCookiesOn();";
+
+/// Turn cookies off for the page behind one DevTools session. The engine then has
+/// no `document.cookie`. The `Fetch` patterns that strip the `Cookie` header from
+/// every request are set by the caller. `Network` stays on, because a WebSocket
+/// handshake cannot be paused and its headers are checked after the fact.
+fn engine_block_cookies(browser: &Browser, session: &str, blocked: bool) -> Result<()> {
+    for (method, params) in [
+        ("Network.enable", json!({})),
+        (
+            "Emulation.setDocumentCookieDisabled",
+            json!({"disabled": blocked}),
+        ),
+    ] {
+        browser
+            .cdp
+            .call(method, params, Some(session), browser.call_timeout)?;
+    }
+    Ok(())
+}
+
+/// The worker half of [`engine_block_cookies`]; a worker has no
+/// `document.cookie`, and the page's `Fetch` patterns already cover its requests.
+fn engine_block_worker(browser: &Browser, worker: &str) -> Result<()> {
+    for (method, params) in [
+        ("Network.enable", json!({})),
+        ("Runtime.evaluate", json!({"expression": COOKIES_OFF_SOURCE})),
+    ] {
+        browser
+            .cdp
+            .call(method, params, Some(worker), browser.call_timeout)?;
+    }
+    Ok(())
+}
+
+fn carries_cookie(headers: &Value) -> bool {
+    headers.as_object().is_some_and(|headers| {
+        headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("cookie") && value.as_str().is_some_and(|v| !v.is_empty())
+        })
+    })
+}
+
+/// The `Cookie: ""` override makes the engine ignore the cookie store for this
+/// request. An absent header does not: the engine would add the stored cookies.
+fn headers_without_cookies(headers: &Value) -> Vec<Value> {
+    let mut out: Vec<Value> = headers
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(name, _)| !name.eq_ignore_ascii_case("cookie"))
+        .map(|(name, value)| json!({"name": name, "value": value}))
+        .collect();
+    out.push(json!({"name": "Cookie", "value": ""}));
+    out
+}
 
 impl Default for EngineSettings {
     fn default() -> Self {
@@ -2641,6 +2758,9 @@ struct PopupCorrelator {
     quarantines: HashMap<String, Instant>,
     quarantine_overflow: Option<Instant>,
     next_order: u64,
+    /// `setJavaScriptCanOpenWindowsAutomatically(false)`. A raw wire client
+    /// that never sends the setting is offered every popup.
+    block_automatic: bool,
 }
 
 fn concrete_popup_url(url: &str) -> bool {
@@ -2660,6 +2780,7 @@ impl PopupCorrelator {
             quarantines: HashMap::new(),
             quarantine_overflow: None,
             next_order: 0,
+            block_automatic: false,
         }
     }
 
@@ -3020,10 +3141,23 @@ impl PopupCorrelator {
         self.resolved.remove(pos).map(|(_, url, _)| url)
     }
 
+    /// Hand over the popups whose gesture is decided. With `block_automatic`
+    /// set, one without a user gesture is evicted (its target closes) and never
+    /// reaches the guest, like stock `CanCreateWindow`.
     fn flush(&mut self, now: Instant) -> Vec<ViewEvent> {
         self.expire(now);
         self.pair(now);
-        let mut out: Vec<ViewEvent> = self.ready.drain(..).collect();
+        let mut out = Vec::new();
+        for event in self.ready.drain(..) {
+            match event {
+                ViewEvent::NewWindow {
+                    target_id,
+                    is_user_gesture: false,
+                    ..
+                } if self.block_automatic => self.evicted.push_back(target_id),
+                event => out.push(event),
+            }
+        }
         for target_id in self.evicted.drain(..) {
             out.push(ViewEvent::PopupEvicted { target_id });
         }
@@ -3099,11 +3233,13 @@ pub enum ViewEvent {
         frame_id: String,
         headers: Value,
         is_asset: bool,
+        /// The engine follows a redirect. Android asks the app only for the
+        /// first URL.
+        is_redirect: bool,
     },
-    BindingCalled {
-        name: String,
-        payload: String,
-        execution_context_id: Option<i64>,
+    /// A WebSocket handshake carried a cookie while cookies are off.
+    CookieLeaked {
+        url: String,
     },
     NewWindow {
         target_id: String,
@@ -3140,37 +3276,6 @@ pub struct FrameData {
 
 /// Process-wide view ids (the fair gate's key, see [`View::uid`]).
 static NEXT_UID: AtomicU64 = AtomicU64::new(1);
-
-/// The JavaScript bridge shim: one binding, one pending table, one installer.
-const JSI_SHIM: &str = r#"
-(() => {
-  if (window.__acos_jsi_installed) return 'already';
-  window.__acos_jsi_installed = true;
-  window.__acos_jsi_pending = new Map();
-  window.__acos_jsi_seq = 0;
-  window.__acos_jsi_resolve = (callId, resultJson, error) => {
-    const p = window.__acos_jsi_pending.get(String(callId));
-    if (!p) return false;
-    window.__acos_jsi_pending.delete(String(callId));
-    if (error) { p.reject(new Error(String(error))); }
-    else { try { p.resolve(JSON.parse(resultJson)); } catch (e) { p.resolve(resultJson); } }
-    return true;
-  };
-  window.__acos_jsi_install = (name, methods) => {
-    const iface = {};
-    for (const m of methods) {
-      iface[m] = (...args) => new Promise((resolve, reject) => {
-        const callId = String(++window.__acos_jsi_seq);
-        window.__acos_jsi_pending.set(callId, { resolve, reject });
-        window.__acos_jsi(JSON.stringify({ name, method: m, args, callId }));
-      });
-    }
-    window[name] = iface;
-    return methods.length;
-  };
-  return 'installed';
-})()
-"#;
 
 const MAX_VIEWPORT_RETRIES: u32 = 8;
 
@@ -3307,14 +3412,10 @@ pub struct View {
     nav_order: Mutex<NavOrder>,
     nav_cv: Condvar,
     pub seq: AtomicU64,
-    pub bindings: Mutex<Vec<String>>,
-    /// Registered JS interfaces, re-installed on every navigation: the page
-    /// shim lives in the document, and a new document (a `view.loadUrl` after
-    /// `addJavascriptInterface`) drops it. Android's interfaces survive
-    /// navigation; this keeps that contract (measured: the page's button ran
-    /// its JS but `window.acosBridge.report(...)` was gone after the load).
-    pub interfaces: Mutex<HashMap<String, Vec<String>>>,
-    jsi_script: Mutex<Option<String>>,
+    /// JavaScript interfaces, message listeners, start scripts and ports.
+    bridge: bridge::Bridge,
+    /// The last input that gives the page transient user activation.
+    last_input: Mutex<Option<Instant>>,
     pub main_frame: Mutex<Option<String>>,
     frame_ids: Mutex<std::collections::HashSet<String>>,
     frame_urls: Mutex<HashMap<String, String>>,
@@ -3335,6 +3436,13 @@ pub struct View {
     /// next attempt therefore drains it first and keeps its pixels.
     pending_frame: Mutex<Option<PendingReply>>,
     screencast_started: AtomicBool,
+    /// `CookieManager.setAcceptCookie(false)` is active for this page.
+    cookies_blocked: AtomicBool,
+    cookies_off_script: Mutex<Option<String>>,
+    cookies_off_workers: Mutex<Vec<String>>,
+    /// Clear the context's cookie store after every response. Held during the
+    /// clear, so a restore never races with it.
+    discard_cookies: Mutex<bool>,
     pub closed: AtomicBool,
     pub created: Instant,
 }
@@ -3427,9 +3535,8 @@ impl View {
             }),
             nav_cv: Condvar::new(),
             seq: AtomicU64::new(0),
-            bindings: Mutex::new(Vec::new()),
-            interfaces: Mutex::new(HashMap::new()),
-            jsi_script: Mutex::new(None),
+            bridge: bridge::Bridge::default(),
+            last_input: Mutex::new(None),
             main_frame: Mutex::new(None),
             frame_ids: Mutex::new(std::collections::HashSet::new()),
             frame_urls: Mutex::new(HashMap::new()),
@@ -3440,6 +3547,10 @@ impl View {
             frames: Frames::default(),
             pending_frame: Mutex::new(None),
             screencast_started: AtomicBool::new(false),
+            cookies_blocked: AtomicBool::new(false),
+            cookies_off_script: Mutex::new(None),
+            cookies_off_workers: Mutex::new(Vec::new()),
+            discard_cookies: Mutex::new(false),
             closed: AtomicBool::new(false),
             created: Instant::now(),
         };
@@ -3575,9 +3686,8 @@ impl View {
             }),
             nav_cv: Condvar::new(),
             seq: AtomicU64::new(0),
-            bindings: Mutex::new(Vec::new()),
-            interfaces: Mutex::new(HashMap::new()),
-            jsi_script: Mutex::new(None),
+            bridge: bridge::Bridge::default(),
+            last_input: Mutex::new(None),
             main_frame: Mutex::new(None),
             frame_ids: Mutex::new(std::collections::HashSet::new()),
             frame_urls: Mutex::new(HashMap::new()),
@@ -3588,6 +3698,10 @@ impl View {
             frames: Frames::default(),
             pending_frame: Mutex::new(None),
             screencast_started: AtomicBool::new(false),
+            cookies_blocked: AtomicBool::new(false),
+            cookies_off_script: Mutex::new(None),
+            cookies_off_workers: Mutex::new(Vec::new()),
+            discard_cookies: Mutex::new(false),
             closed: AtomicBool::new(false),
             created: Instant::now(),
         });
@@ -3643,6 +3757,12 @@ impl View {
     }
 
     fn fetch_patterns_with(&self, force_mixed: bool) -> Vec<Value> {
+        if self.cookies_blocked.load(Ordering::SeqCst) {
+            return vec![
+                json!({"urlPattern": "*", "requestStage": "Request"}),
+                json!({"urlPattern": "*", "requestStage": "Response"}),
+            ];
+        }
         if self.intercept_all.load(Ordering::SeqCst) {
             return vec![json!({"urlPattern": "*", "requestStage": "Request"})];
         }
@@ -3699,8 +3819,181 @@ impl View {
         }
     }
 
-    pub(crate) fn arm_popup_paused(&self, session: &str) -> Result<EngineSettings> {
+    /// Apply or lift `CookieManager.setAcceptCookie(false)` for this page, its
+    /// frames and its workers.
+    pub(crate) fn set_cookies_blocked(&self, blocked: bool) -> Result<()> {
+        if blocked && self.cookies_blocked.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        if !blocked {
+            self.cookies_blocked.store(false, Ordering::SeqCst);
+        }
+        let timeout = self.browser.call_timeout;
+        engine_block_cookies(&self.browser, &self.cdp_session, blocked)?;
+        self.engine_settings
+            .lock()
+            .expect("engine settings")
+            .network_enabled = true;
+        let run_in_all_frames = |source: &str| -> Result<Option<String>> {
+            let res = self.call(
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({"runImmediately": true, "source": source}),
+                timeout,
+            )?;
+            Ok(res["identifier"].as_str().map(str::to_string))
+        };
+        if blocked {
+            *self.cookies_off_script.lock().expect("cookies off script") =
+                run_in_all_frames(COOKIES_OFF_SOURCE)?;
+        } else {
+            let off = self
+                .cookies_off_script
+                .lock()
+                .expect("cookies off script")
+                .take();
+            let on = run_in_all_frames(COOKIES_ON_SOURCE)?;
+            for id in [off, on].into_iter().flatten() {
+                self.call(
+                    "Page.removeScriptToEvaluateOnNewDocument",
+                    json!({"identifier": id}),
+                    timeout,
+                )?;
+            }
+            for worker in self
+                .cookies_off_workers
+                .lock()
+                .expect("cookies off workers")
+                .drain(..)
+            {
+                let _ = self.browser.cdp.send(
+                    "Runtime.evaluate",
+                    json!({"expression": COOKIES_ON_SOURCE}),
+                    Some(&worker),
+                );
+            }
+        }
+        self.cookies_blocked.store(blocked, Ordering::SeqCst);
+        let mut attach =
+            json!({"autoAttach": blocked, "waitForDebuggerOnStart": blocked, "flatten": true});
+        if blocked {
+            attach["filter"] = json!([{"type": "worker"}]);
+        }
+        self.call("Target.setAutoAttach", attach, timeout)?;
+        self.apply_fetch_patterns()
+    }
+
+    pub(crate) fn set_discard_cookies(&self, discard: bool) {
+        *self.discard_cookies.lock().expect("discard cookies") = discard;
+    }
+
+    /// Prepare a dedicated worker of a page whose cookies are off. A new worker
+    /// is paused before its first statement. If a control fails it stays paused,
+    /// because it could otherwise send cookies on a WebSocket.
+    fn arm_cookies_off_worker(&self, params: &Value) {
+        let Some(worker) = params["sessionId"].as_str() else {
+            return;
+        };
+        let cdp = &self.browser.cdp;
+        if self.cookies_blocked.load(Ordering::SeqCst) {
+            self.cookies_off_workers
+                .lock()
+                .expect("cookies off workers")
+                .push(worker.to_string());
+            if let Err(e) = engine_block_worker(&self.browser, worker) {
+                eprintln!(
+                    "acos-webview: UNSUPPORTED: a worker is not resumed, its cookies cannot be turned off: {e}"
+                );
+                return;
+            }
+        }
+        let _ = cdp.send("Runtime.runIfWaitingForDebugger", json!({}), Some(worker));
+    }
+
+    fn discard_stored_cookies(&self) {
+        let discard = self.discard_cookies.lock().expect("discard cookies");
+        if *discard {
+            if let Err(e) = self.browser.clear_cookies(&self.context_id) {
+                eprintln!("acos-webview: clearing the page cookies failed: {e}");
+            }
+        }
+    }
+
+    /// WebSockets run while cookies are off, as on Android. The page's cookie
+    /// store is already empty, so a handshake has no cookie to send. A response
+    /// can store one just before the handshake starts, and no DevTools command
+    /// can pause that: the handshake headers are the proof, and a cookie in them
+    /// is reported. The cookies of the handshake response are discarded.
+    fn check_web_socket(&self, method: &str, params: &Value) -> Vec<ViewEvent> {
+        if !self.cookies_blocked.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
+        match method {
+            "Network.webSocketCreated" | "Network.webSocketHandshakeResponseReceived" => {
+                self.discard_stored_cookies();
+                Vec::new()
+            }
+            "Network.webSocketWillSendHandshakeRequest" => {
+                let headers = &params["request"]["headers"];
+                if !carries_cookie(headers) {
+                    return Vec::new();
+                }
+                let url = headers
+                    .as_object()
+                    .and_then(|h| h.iter().find(|(name, _)| name.eq_ignore_ascii_case("host")))
+                    .and_then(|(_, host)| host.as_str())
+                    .unwrap_or("unknown host")
+                    .to_string();
+                vec![ViewEvent::CookieLeaked { url }]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// A paused response while cookies are off: forget the cookies the engine
+    /// stored for it, then let the page see it. A `Speculation-Rules` header is
+    /// removed, because the requests it starts cannot be paused.
+    fn continue_response(&self, params: &Value) {
+        self.discard_stored_cookies();
+        let request_id = &params["requestId"];
+        let is_rules = |header: &Value| {
+            header["name"]
+                .as_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case("speculation-rules"))
+        };
+        let headers = params["responseHeaders"].as_array();
+        let result = match headers.filter(|headers| headers.iter().any(is_rules)) {
+            Some(headers) => {
+                let kept: Vec<&Value> = headers.iter().filter(|h| !is_rules(h)).collect();
+                self.call(
+                    "Fetch.continueResponse",
+                    json!({
+                        "requestId": request_id,
+                        "responseCode": params["responseStatusCode"],
+                        "responseHeaders": kept,
+                    }),
+                    self.browser.call_timeout,
+                )
+            }
+            None => self.call(
+                "Fetch.continueRequest",
+                json!({"requestId": request_id}),
+                self.browser.call_timeout,
+            ),
+        };
+        if let Err(e) = result {
+            eprintln!("acos-webview: continuing a paused response failed: {e}");
+        }
+    }
+
+    pub(crate) fn arm_popup_paused(
+        &self,
+        session: &str,
+        cookies_blocked: bool,
+    ) -> Result<EngineSettings> {
         let settings = self.popup_initial_settings();
+        if cookies_blocked {
+            engine_block_cookies(&self.browser, session, true)?;
+        }
         self.browser.cdp.call(
             "Fetch.enable",
             json!({"patterns": [{"urlPattern": "*", "requestStage": "Request"}]}),
@@ -4027,6 +4320,7 @@ impl View {
         url: &str,
         base_url: Option<&str>,
     ) -> Result<PendingNavigation> {
+        *self.last_input.lock().expect("last input") = None;
         let restricting = base_url.filter(|b| !b.is_empty()).unwrap_or(url);
         if is_restricting_document(restricting) {
             let mode = self.engine_settings.lock().expect("engine settings").mixed_content_mode;
@@ -4424,6 +4718,16 @@ impl View {
                         popup_changed = true;
                     }
                     next.support_multiple_windows = on;
+                    applied.push(key.clone());
+                }
+                "javaScriptCanOpenWindowsAutomatically" => {
+                    let on = value.as_bool().ok_or_else(|| {
+                        Error::proto(
+                            code::BAD_REQUEST,
+                            "javaScriptCanOpenWindowsAutomatically must be a boolean",
+                        )
+                    })?;
+                    self.popups.lock().expect("popups").block_automatic = !on;
                     applied.push(key.clone());
                 }
                 "mixedContentMode" => {
@@ -4900,131 +5204,6 @@ impl View {
         }))
     }
 
-    /// Register a JS interface: binding + shim. The shim exposes only the
-    /// methods the guest listed, so an unlisted method is a page `TypeError`
-    /// (the `@JavascriptInterface` rule, enforced here rather than in the page).
-    pub fn add_javascript_interface(&self, name: &str, methods: &[String]) -> Result<()> {
-        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            return Err(Error::proto(
-                code::BAD_REQUEST,
-                format!("interface name {name:?} must be [A-Za-z0-9_]+"),
-            ));
-        }
-        self.interfaces
-            .lock()
-            .expect("interfaces")
-            .insert(name.to_string(), methods.to_vec());
-        self.install_javascript_interface(name, methods)
-    }
-
-    fn install_javascript_interface(&self, _name: &str, _methods: &[String]) -> Result<()> {
-        let needs_binding = !self
-            .bindings
-            .lock()
-            .expect("bindings")
-            .iter()
-            .any(|b| b == "__acos_jsi");
-        if needs_binding {
-            self.call(
-                "Runtime.addBinding",
-                json!({"name": "__acos_jsi"}),
-                self.browser.call_timeout,
-            )?;
-            let mut bindings = self.bindings.lock().expect("bindings");
-            if !bindings.iter().any(|b| b == "__acos_jsi") {
-                bindings.push("__acos_jsi".to_string());
-            }
-        }
-        self.sync_javascript_interfaces_script()
-    }
-
-    fn sync_javascript_interfaces_script(&self) -> Result<()> {
-        let mut source = String::from(JSI_SHIM);
-        let interfaces = self.interfaces.lock().expect("interfaces").clone();
-        for (name, methods) in &interfaces {
-            let name_json = serde_json::to_string(name)
-                .map_err(|e| Error::proto(code::INTERNAL, e.to_string()))?;
-            let methods_json = serde_json::to_string(methods)
-                .map_err(|e| Error::proto(code::INTERNAL, e.to_string()))?;
-            source.push_str(&format!(
-                "\nwindow.__acos_jsi_install({name_json}, {methods_json});"
-            ));
-        }
-        if let Some(id) = self.jsi_script.lock().expect("jsi script").take() {
-            let _ = self.call(
-                "Page.removeScriptToEvaluateOnNewDocument",
-                json!({"identifier": id}),
-                self.browser.call_timeout,
-            );
-        }
-        let mut bindings = self.bindings.lock().expect("bindings");
-        bindings.retain(|b| b == "__acos_jsi");
-        for name in interfaces.keys() {
-            if !bindings.iter().any(|b| b == name) {
-                bindings.push(name.clone());
-            }
-        }
-        drop(bindings);
-        if interfaces.is_empty() {
-            return Ok(());
-        }
-        let res = self.call(
-            "Page.addScriptToEvaluateOnNewDocument",
-            json!({"runImmediately": true, "source": source}),
-            self.browser.call_timeout,
-        )?;
-        *self.jsi_script.lock().expect("jsi script") =
-            res["identifier"].as_str().map(str::to_string);
-        Ok(())
-    }
-
-    pub fn remove_javascript_interface(&self, name: &str) -> Result<()> {
-        let script = format!(
-            "delete window[{}]",
-            serde_json::to_string(name).map_err(|e| Error::proto(code::INTERNAL, e.to_string()))?
-        );
-        let _ = self.evaluate(&script, self.browser.call_timeout, false);
-        self.interfaces.lock().expect("interfaces").remove(name);
-        self.sync_javascript_interfaces_script()
-    }
-
-    /// Resolve (or reject) a page-side pending call created by the shim.
-    pub fn resolve_js_call(
-        &self,
-        call_id: &str,
-        result_json: Option<&str>,
-        error: Option<&str>,
-        execution_context_id: Option<i64>,
-    ) -> Result<()> {
-        let cid = serde_json::to_string(call_id)
-            .map_err(|e| Error::proto(code::INTERNAL, e.to_string()))?;
-        let script = match (result_json, error) {
-            (_, Some(err)) => format!(
-                "window.__acos_jsi_resolve({cid}, null, {})",
-                serde_json::to_string(err)
-                    .map_err(|e| Error::proto(code::INTERNAL, e.to_string()))?
-            ),
-            (Some(r), None) => {
-                let parsed: Value = serde_json::from_str(r).unwrap_or(Value::String(r.to_string()));
-                format!(
-                    "window.__acos_jsi_resolve({cid}, {}, null)",
-                    serde_json::to_string(
-                        &serde_json::to_string(&parsed).unwrap_or_else(|_| "null".into())
-                    )
-                    .map_err(|e| Error::proto(code::INTERNAL, e.to_string()))?
-                )
-            }
-            (None, None) => format!("window.__acos_jsi_resolve({cid}, 'null', null)"),
-        };
-        self.evaluate_in_context(
-            &script,
-            self.browser.call_timeout,
-            false,
-            execution_context_id,
-        )?;
-        Ok(())
-    }
-
     // --- frames ------------------------------------------------------------
 
     /// Deterministic frame: `HeadlessExperimental.beginFrame` renders exactly one
@@ -5317,6 +5496,7 @@ impl View {
     /// in WVTAIL is that a missing ack now costs one follow-up frame instead of
     /// the whole 2 s wait.
     pub fn tap(&self, x: f64, y: f64, hold: Duration) -> Result<InputAcks> {
+        self.mark_user_gesture();
         let (cx, cy) = self.to_css(x, y);
         let down = self.touch_event(
             "touchStart",
@@ -5406,6 +5586,9 @@ impl View {
                 ))
             }
         };
+        if kind == "touchEnd" {
+            self.mark_user_gesture();
+        }
         if kind == "touchEnd" || kind == "touchCancel" {
             points = json!([]);
         } else if let Some(list) = points.as_array_mut() {
@@ -5511,6 +5694,7 @@ impl View {
                 }
             };
         }
+        self.mark_user_gesture();
         let (vk, text) = key_info(key);
         let mut ev = json!({
             "key": key,
@@ -5581,39 +5765,70 @@ impl View {
 
     // --- Fetch interception ------------------------------------------------
 
+    /// Whether a paused request is the navigation of the main frame.
+    pub(crate) fn is_main_frame_request(&self, resource_type: &str, frame_id: &str) -> bool {
+        let main_frame = self.main_frame.lock().expect("main frame");
+        resource_type == "Document" && main_frame.as_deref().is_none_or(|main| main == frame_id)
+    }
+
+    /// Chromium's transient user activation: an input in the last five seconds.
+    pub(crate) fn has_user_gesture(&self) -> bool {
+        const ACTIVATION: Duration = Duration::from_secs(5);
+        let last = *self.last_input.lock().expect("last input");
+        last.is_some_and(|at| at.elapsed() < ACTIVATION)
+    }
+
+    fn mark_user_gesture(&self) {
+        *self.last_input.lock().expect("last input") = Some(Instant::now());
+    }
+
     pub fn fulfill(
         &self,
         request_id: &str,
         body: &[u8],
         status: u16,
-        mime: &str,
+        reason: Option<&str>,
+        mime: Option<&str>,
         headers: Value,
     ) -> Result<()> {
-        let mut hdrs = vec![json!({"name": "content-type", "value": mime})];
+        let mut hdrs: Vec<Value> = mime
+            .iter()
+            .map(|mime| json!({"name": "content-type", "value": mime}))
+            .collect();
         if let Some(obj) = headers.as_object() {
             for (k, v) in obj {
+                if (self.cookies_blocked.load(Ordering::SeqCst)
+                    && k.eq_ignore_ascii_case("set-cookie"))
+                    || (mime.is_some() && k.eq_ignore_ascii_case("content-type"))
+                {
+                    continue;
+                }
                 if let Some(v) = v.as_str() {
                     hdrs.push(json!({"name": k, "value": v}));
                 }
             }
         }
-        self.call(
-            "Fetch.fulfillRequest",
-            json!({
-                "requestId": request_id,
-                "responseCode": status,
-                "responseHeaders": hdrs,
-                "body": base64_encode(body),
-            }),
-            self.browser.call_timeout,
-        )?;
+        let mut params = json!({
+            "requestId": request_id,
+            "responseCode": status,
+            "responseHeaders": hdrs,
+            "body": base64_encode(body),
+        });
+        if let Some(reason) = reason {
+            params["responsePhrase"] = json!(reason);
+        }
+        self.call("Fetch.fulfillRequest", params, self.browser.call_timeout)?;
         Ok(())
     }
 
-    pub fn continue_request(&self, request_id: &str) -> Result<()> {
+    pub fn continue_request(&self, request_id: &str, headers: &Value) -> Result<()> {
+        let mut params = json!({"requestId": request_id});
+        if self.cookies_blocked.load(Ordering::SeqCst) {
+            params["headers"] = json!(headers_without_cookies(headers));
+        }
         self.call(
             "Fetch.continueRequest",
-            json!({"requestId": request_id}),
+            params,
             self.browser.call_timeout,
         )?;
         Ok(())
@@ -5673,6 +5888,7 @@ impl View {
     /// this is the only consumer of the queue.
     pub fn pump_once(&self, wait: Duration) -> Vec<ViewEvent> {
         let mut out = self.flush_pending_popups();
+        out.extend(self.pump_cookies_off_workers());
         let first = match self.events.pop_item(wait) {
             Some(item) => item,
             None => {
@@ -5706,6 +5922,23 @@ impl View {
         out
     }
 
+    /// The handshakes of the workers of a page whose cookies are off.
+    fn pump_cookies_off_workers(&self) -> Vec<ViewEvent> {
+        let workers = self.cookies_off_workers.lock().expect("cookies off workers").clone();
+        let mut out = Vec::new();
+        for worker in workers {
+            for item in self.browser.cdp.queue(&worker).drain_items() {
+                if let QueueItem::Event(ev) = item {
+                    let method = ev["method"].as_str().unwrap_or("");
+                    if method.starts_with("Network.webSocket") {
+                        out.extend(self.check_web_socket(method, &ev["params"]));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     fn flush_pending_popups(&self) -> Vec<ViewEvent> {
         self.popups
             .lock()
@@ -5721,6 +5954,7 @@ impl View {
             self.frame_ids.lock().expect("frame ids").insert(frame_id);
         }
         if let Some(commit) = effects.main_commit {
+            self.bump_port_epoch();
             let main_id = commit
                 .frame_id
                 .clone()
@@ -5737,6 +5971,7 @@ impl View {
                 }
             }
             *self.main_url.lock().expect("main url") = commit.url.clone();
+            *self.last_input.lock().expect("last input") = None;
             if !(commit.url.starts_with("about:") && commit.url != "about:blank") {
                 self.viewport_state.mark_pending();
             }
@@ -5825,6 +6060,12 @@ impl View {
             "Page.frameRequestedNavigation" => {
                 let url = p["url"].as_str().unwrap_or("").to_string();
                 let is_redirect = p["reason"].as_str() == Some("redirect");
+                let main_frame = self.main_frame.lock().expect("main frame").clone();
+                if (url.starts_with("http://") || url.starts_with("https://"))
+                    && main_frame.is_some_and(|main| p["frameId"].as_str() != Some(&main))
+                {
+                    return Vec::new();
+                }
                 vec![ViewEvent::NavigationRequested { url, is_redirect }]
             }
             "Page.frameNavigated" => {
@@ -5963,16 +6204,18 @@ impl View {
                     reason: "load".to_string(),
                 }]
             }
-            "Runtime.bindingCalled" => {
-                let name = p["name"].as_str().unwrap_or("").to_string();
-                let payload = p["payload"].as_str().unwrap_or("").to_string();
-                let execution_context_id = p["executionContextId"].as_i64();
-                vec![ViewEvent::BindingCalled {
-                    name,
-                    payload,
-                    execution_context_id,
-                }]
+            "Fetch.requestPaused"
+                if p.get("responseStatusCode").is_some()
+                    || p.get("responseErrorReason").is_some() =>
+            {
+                self.continue_response(&p);
+                Vec::new()
             }
+            "Target.attachedToTarget" => {
+                self.arm_cookies_off_worker(&p);
+                Vec::new()
+            }
+            _ if method.starts_with("Network.webSocket") => self.check_web_socket(method, &p),
             "Fetch.requestPaused" => {
                 let url = p["request"]["url"].as_str().unwrap_or("").to_string();
                 let resource_type = p["resourceType"].as_str().unwrap_or("Other").to_string();
@@ -5990,6 +6233,7 @@ impl View {
                     resource_type,
                     frame_id,
                     headers: p["request"]["headers"].clone(),
+                    is_redirect: p.get("redirectedRequestId").is_some(),
                 }]
             }
             _ => Vec::new(),
@@ -6682,6 +6926,40 @@ mod tests {
                 url: "https://slow.test/".into(),
                 is_dialog: false,
                 is_user_gesture: false,
+            }]
+        );
+    }
+
+    /// `setJavaScriptCanOpenWindowsAutomatically` decides popups without a user
+    /// gesture in both directions and never touches one with a gesture.
+    #[test]
+    fn popup_without_gesture_follows_the_automatic_windows_setting() {
+        let now = Instant::now();
+        let url = "https://example.test/auto";
+        let mut correlator = PopupCorrelator::new();
+        for (target, blocked, gesture) in [
+            ("blocked", true, false),
+            ("tapped", true, true),
+            ("allowed", false, false),
+        ] {
+            correlator.block_automatic = blocked;
+            correlator.on_popup(target.into(), url.into(), now);
+            correlator.on_window_open(url.into(), gesture, now);
+            let expected = if blocked && !gesture {
+                ViewEvent::PopupEvicted {
+                    target_id: target.into(),
+                }
+            } else {
+                popup_event(target, url, gesture)
+            };
+            assert_eq!(correlator.flush(now), vec![expected], "{target}");
+        }
+        correlator.block_automatic = true;
+        correlator.on_popup("unpaired".into(), url.into(), now);
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(600)),
+            vec![ViewEvent::PopupEvicted {
+                target_id: "unpaired".into(),
             }]
         );
     }

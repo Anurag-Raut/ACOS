@@ -26,6 +26,8 @@ pub enum ErrorCode {
     RelayCommand,
     /// The supervisor is gone (socket closed, never started).
     SupervisorGone,
+    /// The supervisor still serves live sessions, so it did not stop.
+    SupervisorBusy,
     Unauthorized,
     /// I/O or JSON failure.
     Io,
@@ -163,6 +165,10 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session: Option<String>,
     },
+    /// A Host Unix socket that dials `127.0.0.1:<port>` inside the session
+    /// netns (`adb forward tcp:N tcp:M`). Idempotent per session and port; the
+    /// forwarder dies with the session. The reply carries its socket path.
+    GuestPort { session: String, port: u16 },
     /// Kill `pasta`. Without `hold` the supervisor restarts it on the next tick
     /// (the sessions recover). With `hold` the relay stays down until
     /// [`Request::Up`], which is how the fail-closed branch is proved without a
@@ -174,6 +180,10 @@ pub enum Request {
     },
     /// Shut the supervisor down (sessions are killed, the relay netns goes away).
     Shutdown,
+    /// [`Request::Shutdown`], but only when no session is attached and nobody
+    /// used the relay for `unused_s` seconds. Otherwise the answer is
+    /// [`ErrorCode::SupervisorBusy`] and nothing changes.
+    ShutdownIdle { unused_s: u64 },
 }
 
 /// One session, as the supervisor sees it.
@@ -212,9 +222,8 @@ pub struct SessionInfo {
 /// Who the supervisor is: its binary path and a content build id.
 ///
 /// The build id is a hash of the executable's bytes, so a rebuilt binary at the
-/// same path is a *different* identity: a stale supervisor that can no longer
-/// exec its own fabric (its `/proc/self/exe` was replaced) is detectable, and
-/// `acos-netd` can be replaced without a manual `kill`.
+/// same path is a *different* identity, and `acos-netd` can be replaced without a
+/// manual `kill`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SupervisorInfo {
     pub pid: i32,
@@ -271,6 +280,8 @@ pub struct Reply {
     pub join_token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub joined_target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub socket: Option<String>,
 }
 
 /// The failure payload.
@@ -292,6 +303,7 @@ impl Reply {
             identity: None,
             join_token: None,
             joined_target: None,
+            socket: None,
         }
     }
 
@@ -309,6 +321,7 @@ impl Reply {
             identity: None,
             join_token: None,
             joined_target: None,
+            socket: None,
         }
     }
 

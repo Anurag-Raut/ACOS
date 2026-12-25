@@ -17,7 +17,7 @@ ACOS keeps **everything inside the app process stock AOSP** and replaces **every
 | Kernel & virtualization | Separate QEMU VM + guest Android kernel per device | Shared Linux **Host** kernel + unprivileged `bwrap` namespaces (user/mount/pid/net), seccomp, Landlock |
 | App execution | Stock `dalvikvm64` (ART), `framework.jar`, `libandroid_runtime`, `libhwui` (Skia), Bionic `libc`, app `.so` | **Stock AOSP binaries** extracted from API-34 system image (`tools/fetch/extract-bootclasspath.sh`); `framework.jar` gets a reproducible DEX overlay for `Bitmap.Config.HARDWARE` window draws while app-owned canvases keep the stock throw (`tools/build/build-framework-overlay.sh`) |
 | Binder IPC | Kernel `/dev/binder` driver | **Userspace `/dev/binder` shim** (`crates/acos-art/shim/artshim.c`, `LD_PRELOAD`) translating `open/ioctl/mmap` over a Unix socket (`acos-binder-peer`) |
-| System services (`system_server`, `servicemanager`) | Heavy Java `system_server` + ~100 services per VM | Per-session Rust **Session Controller** (`acos-services`): `core` services + 34 attachable modules (`off` by default) |
+| System services (`system_server`, `servicemanager`) | Heavy Java `system_server` + ~100 services per VM | Per-session Rust **Session Controller** (`acos-services`): `core` services + 35 attachable modules (`off` by default) |
 | Window compositor (`SurfaceFlinger`) | Full `SurfaceFlinger` + GPU pipeline per VM | C1 software compositor in Rust (`acos-wm`) + `acos-sfgeom` AOSP geometry, CPU Skia (`libhwui`) |
 | Network (`netd`, Wi-Fi/radio stack) | Full guest network stack + QEMU SLIRP per VM | **One Host-shared `acos-netd`** (`pasta` + relay netns) multiplexing isolated per-session netns + `veth` |
 | WebView (`com.android.webview`) | Heavy per-device Android System WebView renderer (~150–250 MiB/VM) | **One Host-shared `acos-webview`** (`chrome-headless-shell`) serving isolated per-session `BrowserContext`s |
@@ -77,7 +77,7 @@ Verified measurements from `DENSITY20` (`results/handoff/DENSITY20/README.md`), 
 | Component | Scope | Measured / Budgeted Cost | Notes |
 |---|---|---|---|
 | Read-only AOSP page pool (`framework.jar` 20 MiB, `boot-framework.art/.oat`, fonts 15.4 MiB, `libart`/`libhwui`/`libandroid_runtime`/`libgui`, APK DEX) | **Host-shared (once)** | **~190 MiB once** | Shared via Linux page cache (`shared-fixed` cached boot image, ADR-0026) |
-| `acos-netd` relay (`1 pasta` + relay netns) | **Host-shared (once)** | **~26 MiB once** | Flat from N=1 to N=20; started only when `network` module is used |
+| `acos-netd` relay (`1 pasta` + relay netns) | **Host-shared (once)** | **~26 MiB once** | Flat from N=1 to N=20; started only when `network` module is used, in its own systemd scope; one per installed ACOS build |
 | `acos-webview` broker (`chrome-headless-shell`) | **Host-shared (lazy once)** | **~130–140 MiB once** | 0 MiB when unused; started on first session connect in its own systemd scope |
 | Software GLES (`angle-swiftshader`) | **Host-shared RO `.so`** | **0 MiB RAM when unused** (32 MB disk) | Bind-mounted read-only; loaded into guest only if app opens GLES/EGL |
 | Guest App Process private RAM (Exec mode) | **Per-Session** | **~37.0 MiB/session** | Boot-image CoW 10.2, malloc/GC anon 9.8, Dalvik heap 7.1, shared-lib CoW 4.5, odex 3.8 |
@@ -86,7 +86,7 @@ Verified measurements from `DENSITY20` (`results/handoff/DENSITY20/README.md`), 
 | Per-session network (`netns` + `veth` + `dnsproxyd`) | **Per-Session (opt-in)** | **~0–2 MiB/session** | Manifest budget: 2 MiB (`network` module) |
 | Per-session WebView (`BrowserContext` + gate socket) | **Per-Session (opt-in)** | **~4 MiB/session** | Manifest budget: 4 MiB (`webview` module; ~32 MiB PSS when actively rendering complex pages) |
 | Attachable in-process Rust modules (`accessibility`, `system.permissions`, `system.notifications`, `sensors`, `location`, `net.wifi`, `net.telephony`, `hw.bluetooth`, `hw.biometric`, `media.session`, `feedback.vibrator`) | **Per-Session (opt-in)** | **0 MiB when `off`**, **1–2 MiB** budget each | Pure Rust state inside the Session Controller |
-| Lazy system app PIDs (`permissioncontroller`, `systemui`) | **Per-App (lazy)** | **0 MiB until triggered** | Spawned only when permission dialog or notification shade opens |
+| Lazy system app PIDs (`permissioncontroller`, `systemui`) | **Per-App (lazy)** | **0 MiB until triggered** | Spawned only when the permission dialog or notification shade opens, or a high-importance notification shows a heads-up; the optional status bar strip is drawn by C1 in the Session Controller and starts no process |
 
 ### Scaling vs Stock AOSP Emulator
 
@@ -114,7 +114,7 @@ The rule across ACOS is: **keep the hot path lock-free and parallel; serialize o
 
 ### Critical Traps on Host-Shared Daemons (WVSCOPE / WVTAIL)
 
-1. **Never spawn a Host-shared daemon inside a Session's cgroup.** `setsid` changes process session ID, **not** cgroup—so tearing down one Session's cgroup (`tools/guard/guarded.sh`) would SIGKILL the Host daemon for every other Session. `acos-webview` spawns its broker inside its own transient systemd scope (`systemd-run --user --scope --collect ...`) with idle shutdown.
+1. **Never spawn a Host-shared daemon inside a Session's cgroup.** `setsid` changes process session ID, **not** cgroup—so tearing down one Session's cgroup (`tools/guard/guarded.sh`) would SIGKILL the Host daemon for every other Session. `acos-webview` spawns its broker inside its own transient systemd scope (`systemd-run --user --scope --collect ...`) with idle shutdown. The first Session that needs a daemon also passes on its session token and is its ancestor, and a Session teardown kills by both. So each Host-shared daemon starts with `ACOS_HOST_DAEMON=1`, and a teardown skips a process with that marker and everything below it.
 2. **Version-pin the Host daemon handshake.** A long-lived Host daemon can outlive the branch that compiled it. `acos-webview`'s `attach:2` handshake checks a build fingerprint (`version + git sha + workspace source digest`); on mismatch, a daemon with live sessions is left untouched and the new build binds its own endpoint (`broker-<source8>.sock`).
 3. **Never conflate engine restart with unknown view.** If the Host Chromium process restarts, every active view dies; the broker returns `ENGINE_RESTARTED` (never `NO_VIEW`) so callers know to recreate views rather than misdiagnosing a bookkeeping bug.
 
@@ -128,9 +128,10 @@ Every Android system service outside the always-on `core` bundle is an **attacha
 - **Attach timing:** `at-launch` (declared at `acos_launch`, e.g., `core`, `network`, `webview`, `net.telephony`) or `hot` (attached/detached live via `acos_services`, e.g., `accessibility`, `system.permissions`, `system.notifications`, `sensors`, `location`, `net.wifi`, `hw.bluetooth`, `hw.biometric`, `media.session`, `feedback.vibrator`).
 - **Clean teardown:** Detaching a module leaves zero lingering registrations, threads, fds, or sockets.
 - **No silent fakes:** Looking up an unattached service returns either a structured `UNSUPPORTED_ANDROID_API` tombstone naming the module and attach call, or Android's honest missing-service path (`null`) where AOSP handles it natively. Every verdict lists attached modules and profiles; any pass relying on `stub`/`scripted` is labeled explicitly.
-- **Multi-process & launch origin (MERGEFIX2):** Primary app launches (`PendingLaunch.origin = Guest`) are materialized by the guest's `ActivityThread`; Host-initiated launches (`PendingLaunch.origin = Host`, such as notification `PendingIntent` taps or permission dialogs) are delivered by the Session Controller (`AmsState::pending_launch_for_tag`) so two `Activity` instances never collide.
+- **Multi-process & launch origin (MERGEFIX2):** Primary app launches (`PendingLaunch.origin = Guest`) are materialized by the guest's `ActivityThread`; Host-initiated launches (`PendingLaunch.origin = Host`, such as notification `PendingIntent` taps or permission dialogs) are delivered by the Session Controller (`AmsState::pending_launch_for_tag`) so two `Activity` instances never collide. The host pauses the top of the same process before it delivers such a launch, resume or `onNewIntent`. The guest keeps the foreground order for its own launches, and asks the host for the order (`acos.launch` code 5) when an activity it did not start resumes and when the foreground activity finishes, because a start can put another task under the new activity.
+- **Notification shade, heads-up and opt-in status bar strip (W-SHADE):** `system.notifications` serves the shade through the lazy `com.android.systemui` app and opens a heads-up for `IMPORTANCE_HIGH` posts. The status bar strip is opt-in (`config: {status_bar: true}` or control `status_bar`), off by default, and C1 draws it from scripted session state in the capture path. C1 finds the window chrome on the parent window layer when the buffer sits on a BLAST child layer.
 
-The complete generated table of `core` and all 34 attachable modules, budgets, and control operations lives in [`../MODULES.md`](../MODULES.md).
+The complete generated table of `core` and all 35 attachable modules, budgets, and control operations lives in [`../MODULES.md`](../MODULES.md).
 
 ---
 

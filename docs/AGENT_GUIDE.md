@@ -94,7 +94,7 @@ automatically and report `stop_reason`, with hard caps of 120000 ms, 3600
 frames and 256 MiB (larger values are `INVALID_ARGUMENT`). APNG requires one
 frame size; a size change (for example a `FLAG_SECURE` placeholder or rotation)
 is an honest structured error while the PNG frames and manifest are kept (use
-`frames` or `mp4` for such recordings). `dropped` counts observed C1 `frame_seq`
+`frames` or `mp4` for such recordings). `dropped` counts observed C1 buffer
 gaps between recorded frames; drops after the last received frame are not
 observable from the stream. A scenario `record: stop` reports its `frames` and
 `duration_ms` in the step evidence, fails on zero frames, and supports
@@ -529,6 +529,24 @@ empty directory; `read` returns `bytes` + `sha256` with UTF-8 text inline only
 when it is at most 16 KiB (`content_omitted` says `too_large` or `not_utf8`
 otherwise).
 
+The Session's shared storage volume (`/storage/emulated/0`) has four shell-side
+operations on the same tool. `path` is relative to the shared root, such as
+`Download/report.txt`; `..`, absolute paths and symlinks are refused:
+
+```
+acos_files {"op": "shared_put", "path": "Download/report.txt", "host_path": "/abs/report.txt"}
+acos_files {"op": "shared_ls", "path": "Download"}
+acos_files {"op": "shared_read", "path": "Download/report.txt"}
+acos_files {"op": "shared_rm", "path": "Download/report.txt"}
+```
+
+`shared_put` creates missing parent directories and needs `overwrite: true` to
+replace an existing file. `shared_ls` accepts `.` or an empty path for the root.
+`shared_read` returns `bytes`, `sha256` and inline UTF-8 text within the same
+16 KiB cap. Shared replies carry `scope: "shared"` and `guest_path` under
+`/storage/emulated/0`; an existing file without `overwrite: true` is
+`INVALID_ARGUMENT`, and a missing path is `ELEMENT_NOT_FOUND`.
+
 <!-- /topic:workflow -->
 
 <!-- topic:cli -->
@@ -562,6 +580,7 @@ acos session text --clear --json                       # clear the focused field
 acos session text --text "Ada" --clear --json          # replace the focused field
 acos session text --from-file secret.txt --json        # never echoed; reports chars + masked
 acos session swipe --direction up --distance 900 --settle content --json
+acos session swipe 540 1800 540 600 --settle content --json  # positional X1 Y1 X2 Y2
 acos session scroll --direction up --distance 900 --settle content --json
 acos session long-press --id longclick --duration-ms 700 --json
 acos session key back --settle content --json          # names or numeric codes (67 = DEL)
@@ -579,6 +598,10 @@ acos session files push shared_prefs/refapp_lookup_tally.xml --host-path fixture
 acos session files pull shared_prefs/refapp_lookup_tally.xml --host-path /abs/out/refapp.xml --json
 acos session files ls shared_prefs --json
 acos session files rm files/seed.bin --json
+acos session files shared-put Download/report.txt --host-path /abs/report.txt --json
+acos session files shared-ls Download --json
+acos session files shared-read Download/report.txt --json
+acos session files shared-rm Download/report.txt --json
 acos session reset --json
 acos session destroy --json
 acos verify scenarios/counter.yaml --artifacts out/counter --json
@@ -612,6 +635,7 @@ Notes that save a run:
   default route is the frozen Rust VM, which verifies far less. The **MCP**
   session tools are not like that: they run real ART by default (see Limits).
   Use `--engine art` on the CLI for anything you intend to trust.
+* `--stable-for <seconds>` / `acos_launch {stable_for_ms}` waits after the first frame and fails `APP_CRASHED` if the app dies in that window (off by default). After the wait it reads the screen again, so `tree`, `frame` and `settle` describe the end of the wait; check `acos session status` again before you report a pass.
 * `--service id[:profile][,config]` attaches a service module to the session
   (repeatable; `core` is always attached first at `real`). It needs a session
   host, so use `--engine art` (or `--keep`); the bare in-process Rust VM has no
@@ -842,9 +866,39 @@ must see the sensors.
 
 ### Media playback (`media.playback`)
 
-`media.playback` lets an app play real audio and video. It is `off` by default
-(0 ms, 0 MiB: nothing is loaded, `MediaCodecList` is empty, `MediaPlayer` and
-`MediaExtractor` fail in well under a second). Attach it **at launch** (`acos launch app.apk --engine art --service media.playback:real`, or `services:` in a scenario); a hot attach is refused because the codec bridge is loaded into the guest at launch. `real` requires the exec launch path (refused on the Zygote seams `ACOS_ZYGOTE_SESSION` / `ACOS_ZYGOTE_APP`) and builds `libacos_media.so` on the host with NDK `clang++` (cached by content hash).
+`media.playback` lets an app play real audio and video. You do not have to name
+it: a default Session starts with it `off` (0 ms, 0 MiB, nothing loaded), and the
+first call that needs audio output, audio focus, a codec, an extractor or a media
+player attaches it once as `real`. The verdict and `acos_services` then show
+`media.playback` with `auto: first media.playback transaction`, and a scenario can
+use `service_ctl media.playback` without a `services:` entry. Volume keys, stream
+volume and audio mode never attach it; `core` and the module share one volume,
+mute and mode state, so a value set before the attach stays after it.
+
+Set `media.playback: "off"` to test an app without playback: nothing attaches,
+`MediaCodecList` is empty, and `AudioTrack`, `MediaPlayer` and `MediaExtractor`
+fail in well under a second. `real`, `stub` and `scripted` can still be named at
+launch (`--service media.playback:real`, or `services:` in a scenario); a live
+`attach` is refused. Neither first use nor `real` works on the Zygote seams
+`ACOS_ZYGOTE_SESSION` / `ACOS_ZYGOTE_APP`. The codec bridge `libacos_media.so` is
+built once per Host with NDK `clang++` and cached by content hash.
+
+A Session has no speaker and no microphone. `AudioRecord.getMinBufferSize`
+answers `ERROR_BAD_VALUE`. The sink plays in **real time**: it takes samples at
+the sample rate and speed of the track, so a clip of 40 s needs 40 s. As on
+Android, a stream starts when its buffer is full or on `stop()`, an underrun
+holds the position, and frames that the app flushes or releases before they
+play are in no level and no capture.
+
+`DynamicsProcessing` is the only audio effect, and it is control-only. It keeps
+its parameters, its enabled state and the priority of its handles, but it
+changes no sample. While it is enabled, `status`, `audio` and `capture_audio`
+measure the samples **before** the effect and say so: `effects` holds
+`processed: false`, `effects_note` names the effect, and `fidelity` is
+`real(swcodec,null-audio-sink,effects-unprocessed:DynamicsProcessing)`. The note
+stays until `reset`. `Equalizer`, `BassBoost`, `Virtualizer`,
+`LoudnessEnhancer`, `Visualizer`, an effect on session 0 and all other effects
+are refused by name as `IAudioFlingerService.createEffect`.
 
 `real` runs the stock API-34 software codecs and extractors **inside the Guest
 App Process**: a small bridge library (`libacos_media.so`) answers the codec
@@ -864,7 +918,7 @@ agent script focus, volume and errors (`fidelity` says which one you got).
 |---|---|---|
 | `status` | none | fidelity, audio frames and non-silence, `has_video_frames`, `video_frames_rendered`, active codecs |
 | `codecs` | none | the codec instances apps created (observed through the resource manager), never a declared catalogue |
-| `audio` | `{drain?}` | per-track PCM accounting: frames, non-silent frames, head position, RMS, SHA-256 |
+| `audio` | `{drain?}` | per-track PCM accounting of the samples played until now (`drain` first takes the samples that are due): frames, non-silent frames, head position, RMS, SHA-256 |
 | `focus` | `{action}` or `{change}` | send an audio-focus change to the current owner |
 | `set_volume` | `{stream, index}` | change a stream volume and broadcast `VOLUME_CHANGED_ACTION` |
 | `inject_error` | `{target, code?, clear?}` | make the next `create_track`, `get_output`, `focus` or `start` call fail; `codec`, `player`, `extractor` and `audio_service` are rejected because they run inside the guest |
@@ -873,6 +927,7 @@ agent script focus, volume and errors (`fidelity` says which one you got).
 | `events` / `reset` | `{limit?}` / none | the ordered event log / clear the counters |
 
 ```
+acos verify scenarios/media-first-use-video.yaml --engine art --json       # default modules, attach on first use
 acos verify scenarios/media-player-av-real.yaml --engine art --json        # MediaPlayer + VideoView + extractor
 acos verify scenarios/media-codec-video-surface-real.yaml --engine art --json   # H.264 -> SurfaceView pixels
 acos verify scenarios/negative/media-corrupt-bitstream-wrong.yaml --engine art --json   # must fail
@@ -883,9 +938,9 @@ Widevine: `new MediaDrm` throws `UnsupportedSchemeException` and
 `MediaDrm.isCryptoSchemeSupported` throws `IllegalArgumentException` because the
 DRM HAL lookup fails, never fake frames);
 no microphone capture or `AudioRecord`; no real speaker, so audio is judged by
-the PCM counters, not by listening; a `TextureView` is not hardware accelerated
-in ACOS windows (they are software-rendered), so it shows nothing, while a
-`SurfaceTexture` consumer with an EGL context works; the first video frame
+the PCM counters, not by listening; a `TextureView` shows its video, camera or GL
+picture through a CPU copy, `isHardwareAccelerated()` is false, and a buffer
+format other than RGBA or YUV 4:2:0 is not drawn; the first video frame
 after a `strict` settle needs the stream to be paused or finished, because a
 playing video keeps changing the screen.
 
@@ -958,7 +1013,29 @@ delivered fixes and the geocoder script and restores the attach-time fix
 A `PendingIntent` a module fires (a notification `tap`, a location fix) is a
 real `IIntentSender.send`: a **mutable** sender's fill-in is merged and
 delivered, an `FLAG_IMMUTABLE` sender's is ignored and named on the evidence
-(`fill_in_ignored: true`).
+(`fill_in_ignored: true`). `PendingIntent.send` from the app follows the same
+rules: activity, broadcast and service senders, `OnFinished`, the required
+permission, one-shot and cancelled senders. Live senders are created on demand
+with no fixed pool size. `Activity.createPendingResult` senders deliver an
+activity result to the target activity; `OnFinished` on a broadcast with
+receivers runs after the last receiver finishes, with the final result code,
+data and extras. An unknown sender is refused by name with
+`UNSUPPORTED_ANDROID_API`.
+
+**Task and instance of an activity start.** Every start follows the Android 14
+`ActivityStarter`, whether the app, the shell, a notification, Home or a
+`PendingIntent` makes it:
+
+- `FLAG_ACTIVITY_NEW_TASK` and `launchMode` `singleTask` look for a task by its
+  root activity, then by `taskAffinity`. The new activity goes on top of a task
+  that was found by affinity.
+- A task whose root is the started activity only comes to the front, but an
+  Intent with another action, data, type, category or component makes a new
+  instance.
+- `FLAG_ACTIVITY_CLEAR_TOP` finishes the activities above the target. The target
+  gets `onNewIntent` with `FLAG_ACTIVITY_SINGLE_TOP` or a non-standard launch
+  mode. Otherwise a new instance replaces it.
+- A `singleInstance` task is never joined.
 
 ### Background jobs & battery (`system.jobs`, `system.battery`)
 
@@ -1563,6 +1640,10 @@ What a bound service gets, and how to see it:
 * **Screenshots and gestures.** `takeScreenshot` returns the composited frame
   (333 ms between requests; a `FLAG_SECURE` window answers the secure-window
   error code) and `dispatchGesture` is paced over the stroke's own timeline.
+  A gesture goes to the touchable window under its first point (never a focused
+  window elsewhere); one with no touchable live window under that point is
+  cancelled (`onPerformGestureResult(sequence, false)`), publishes no events,
+  and reports `accepted: false` in the module status.
 * **Service process death.** When the bound service's process dies the module unbinds it:
   `status.service_bound` is false, its overlay windows and references are gone, and the events
   apps send afterwards are `not_bound`. It is bound again only when the enable set changes.
@@ -1580,11 +1661,12 @@ that re-lays the overlay out on every `MOVE` makes the guest batch the stream an
 only the first sample's position survives, so move the window on `ACTION_UP` (or
 read `getRawX()` at `UP`).
 
-### Multi-window & freeform (`multiwindow`)
+### Multi-window, freeform & PiP (`multiwindow`)
 
 `multiwindow` (`off` by default / `real`, `hot` attach, no `stub`/`scripted`
 profile) mutates real `WmsState` task bounds and delivers `Configuration` +
-`onMultiWindowModeChanged` / relaunch per `android:configChanges`.
+`onMultiWindowModeChanged` / relaunch per `android:configChanges`. Attaching
+it also publishes the `android.software.picture_in_picture` feature.
 
 | control op | arguments | effect |
 |---|---|---|
@@ -1593,20 +1675,112 @@ profile) mutates real `WmsState` task bounds and delivers `Configuration` +
 | `enter_freeform` | `{bounds: [l, t, r, b], task_id?, activity?}` | put the task in `WINDOWING_MODE_FREEFORM` (display px, inside display frame, `>= 220dp` per side; `appBounds == bounds`, recomputing `smallestScreenWidthDp` and `orientation`) |
 | `move_resize` | `{bounds: [l, t, r, b], task_id?}` | move/resize the active freeform task with the same bounds validation |
 | `exit` | `{task?}` (or `{}`) | restore `WINDOWING_MODE_FULLSCREEN` (two-activity split keeps `top` fullscreen and finishes `bottom`) |
-| `status` | none | current mode (`fullscreen` / `single_task` / `two_activity` / `freeform`), panes, bounds, dp sizes, resumed/focused flags |
+| `enter_pip` | `{}` | pin the foreground activity in `WINDOWING_MODE_PINNED` (2) at the stock PiP default bounds using its stored `PictureInPictureParams` (or stock defaults), pause it with `autoEnteringPip=true` and send the mode-2 window update; refused while a split or freeform is active, when the activity manifest lacks `supportsPictureInPicture`, or when nothing is resumed |
+| `expand_pip` | `{}` | expand the pinned task back to fullscreen: clear its bounds, raise and focus it, resume its activity and send the mode-1 window update |
+| `close_pip` | `{}` | close the pinned task: clear its bounds and menu, finish its activity and send the guest finish command |
+| `pip_action` | `{index: i32}` (0-based) | fire the enabled remote action at `index` from the pinned activity's `PictureInPictureParams` through its `PendingIntent`, dismiss the menu and report the delivery result; refused for a disabled action, an out-of-range index, or a missing or cancelled sender |
+| `status` | none | current mode (`fullscreen` / `single_task` / `two_activity` / `freeform` / `pinned`), panes, bounds, dp sizes, resumed/focused flags, and the pinned `pip` snapshot (task, bounds, params, menu state) only while pinned |
 
 ```
 acos_service_ctl {"module": "multiwindow", "op": "enter_freeform", "args": {"bounds": [120, 200, 720, 1000]}}
 acos_service_ctl {"module": "multiwindow", "op": "move_resize", "args": {"bounds": [240, 500, 960, 1500]}}
 acos_service_ctl {"module": "multiwindow", "op": "exit"}
+acos_service_ctl {"module": "multiwindow", "op": "enter_pip"}
+acos_service_ctl {"module": "multiwindow", "op": "expand_pip"}
 ```
+
+While a task is pinned, `acos_observe` / `acos_observe_tree` include a `pip`
+snapshot (`mode`, `active`, `task_id`, `activity`, `process`,
+`windowing_mode`, `in_picture_in_picture_mode`, `bounds`, `app_bounds`,
+`menu_open`, `menu`, `source_rect_hint`, `params`); the key is absent when no
+task is pinned. `menu` holds `{open, bounds, items}`; each item has `kind`
+(`close`, `action`, `expand`), `bounds`, `enabled`, `title`, and actions also
+have a 0-based `index`.
+
+The host draws the PiP menu strip (48dp at the bottom of the pinned window:
+close, actions, expand) as a C1 overlay layer `acos-pip-menu` above all
+windows. A tap in the pinned window toggles the menu, a tap outside closes it,
+and a tap on a menu item runs close, `pip_action`, or expand. A swipe that
+starts on the pinned window or its menu drags the window within the display
+insets and snaps it to the closest horizontal edge; a swipe outside an open
+menu dismisses it. The launcher consumes these gestures before guest input and
+reports `gesture.handled_by: "pip"` with `settle.bound: "host-pip"`; a disabled
+action is consumed and leaves the menu open. The reply waits for the screen that
+shows the result. An action and expand wait for a draw of the app after the
+gesture, close waits until the window is gone, and a menu or move gesture binds
+a tree and a picture taken after it. If that does not happen in time, the reply
+says `settled: false`, `settle.bound: "timeout"` and the `settle.reason` (for
+example `no-draw-after-action` when the app does not react to the action). `close_pip` and the close menu
+item fire the enabled custom close action (`setCloseAction`) before finishing.
+
+On the Home key, a resumed fullscreen activity with
+`setAutoEnterEnabled(true)` enters PiP before Home shows. The pinned task stays
+above Home windows. Without auto-enter, Home sends a `user_leaving=true` pause
+so `onUserLeaveHint` / `onPictureInPictureRequested` can enter PiP before the
+activity stops. Without either path the activity stops normally.
 
 Honest limits: `resizeableActivity=false` targets are refused
 (`UNSUPPORTED_ACTIVITY_NOT_RESIZABLE`); empty, inverted, off-display, or
 smaller-than-`220dp` bounds are refused (`SERVICE_BAD_REQUEST`); secondary-process
 `enter_freeform` is unsupported; active split or freeform blocks display
-`rotate` (call `exit` first); Picture-in-Picture (`WINDOWING_MODE_PINNED`) is
-not modelled.
+`rotate` (call `exit` first); active split or freeform also blocks `enter_pip`,
+and a pinned task blocks split/freeform controls until `expand_pip` or
+`close_pip`. PiP entry requires the manifest `supportsPictureInPicture` flag
+and keeps the stock `IllegalStateException` messages otherwise.
+`scenarios/pip-lifecycle.yaml`, `scenarios/pip-home-auto.yaml`, and the
+negative twins under `scenarios/negative/negative-pip-*.yaml` drive the
+`pip-probe` fixture on the ART engine.
+
+### Home screen widgets (`system.widgets`)
+
+`system.widgets` (`off` by default / `real`, `at-launch`) serves the real
+`IAppWidgetService` records, discovers installed widget providers, binds
+providers, and renders RemoteViews through the guest Launcher
+(`com.acos.launcher`) AppWidgetHost. The stock API path applies to every widget,
+including Compose and Glance widgets.
+
+| control op | arguments | effect |
+|---|---|---|
+| `state` / `list` | none | Providers, widget records, listening hosts, lifecycle events and the RemoteViews tree (texts, clicks, collections) |
+| `providers` | none | Installed app widget providers from PackageManager |
+| `open` | none | Start the guest Launcher widget host activity |
+| `add` | `{provider, width?, height?, update_period_ms?}` | Allocate and bind a widget, start the Launcher host, start the configure activity when declared, and send `onEnabled`/`onUpdate` |
+| `resize` | `{id, width, height}` | Update widget options and send `APPWIDGET_UPDATE_OPTIONS` |
+| `update` | `{id?}` | Send `APPWIDGET_UPDATE` now for one widget or every bound widget |
+| `remove` | `{id}` | Delete the widget, notify the host and send `onDeleted`/`onDisabled` |
+| `tap` | `{id, viewId?, text?}` | Fire the RemoteViews click PendingIntent that matches `viewId` or `text` |
+| `configure` | `{id}` | Run the provider configure activity when it is declared |
+| `pin` | `{provider, width?, height?, update_period_ms?}` | Pin a widget on a listening Launcher host, bind it and deliver its update |
+| `period` | `{id, update_period_ms}` | Set the agent-controlled `updatePeriodMillis` for one widget (`0` stops the timer) |
+
+`observe` (`acos_observe_tree` / `wait_for`) shows the rendered widget nodes in
+the Launcher tree. `state` shows the same RemoteViews tree per widget; the
+`collections` field reports a `RemoteViewsService` adapter intent
+(`kind: adapter_intent`) or a `RemoteCollectionItems` adapter
+(`kind: collection_items`, with `child_count`).
+
+```
+acos_service_ctl {"module": "system.widgets", "op": "providers"}
+acos_service_ctl {"module": "system.widgets", "op": "add", "args": {"provider": "dev.acos.fixtures.widgets.FixtureWidgetProvider", "width": 320, "height": 160}}
+acos_service_ctl {"module": "system.widgets", "op": "state"}
+```
+
+Honest state: when no Launcher host listens, `AppWidgetManager` answers as a
+device without widgets for that profile. `requestPinAppWidget` returns false
+and `isRequestPinAppWidgetSupported` returns false. With `system.widgets` off,
+the core `appwidget` service answers empty widget queries and refuses widget
+mutations with `UNSUPPORTED_ANDROID_API`. Controls reject unknown providers,
+unknown argument keys, invalid sizes, negative periods and missing widgets with
+`SERVICE_MODULE_REJECTED`.
+
+Guest apps call `AppWidgetManager.requestPinAppWidget` directly; the `pin`
+control covers the agent path. Provider callbacks receive the widget id,
+options bundle and configure result; `RemoteViewsService` factories and
+`RemoteCollectionItems` adapters render through the Launcher host. Scenarios
+`widgets-lifecycle`, `widgets-config`, `widgets-collections`, `widgets-items`,
+`widgets-timer`, `widgets-pin`, `widgets-request-pin`, `widgets-refusals` and
+`widgets-off-honest` cover the fixture providers; each has a negative twin under
+`scenarios/negative/`.
 
 ### React Native Metro dev loop (`dev_server`, `assert_tree`, `assert_js_error`)
 
@@ -1761,7 +1935,7 @@ Rules and lifecycle guarantees:
 | `PLACEHOLDER_CONTENT` | the window exists but the app's own content never mounted (a bare skeleton tree **and** no frame movement: `frame.placeholder: true`, unchanged `frame_number`/`frame_seq`, identical pixels, after the whole `ACOS_ART_FIRST_FRAME_MS` budget) | read `error.details.log_hint` (one quoted log line) and `error.details` (`nodes`, `traversals`, `waited_ms`, `budget_ms`, `frames_advanced`, `pixels_changed`); then run `acos_inspect` and look at `native_lib_check.warnings` (`NATIVE_LIB_MISSING`) — a missing `lib/<abi>/*.so` is a common **hint**, not a proven cause. A longer timeout cannot help (the budget was already spent). Not a pass, and not an app verdict until the library or the JS bundle is fixed |
 | `JS_ERROR` | the React Native app threw (redbox / LogBox) | read `details.js_error` (name, message, frames, component_stack); frames are source positions when `symbolicated` is true, otherwise `symbolication_reason` says why. Fix the JS, reload, then `assert_js_error: {none: true, since_previous_step: true}` |
 | `BUNDLE_UNREACHABLE` | the debug app never got its JS bundle (Metro down, port not opted in, app pointed at `10.0.2.2`) — no app code ran | not a JS bug: start Metro, open its port (`acos_net {action: "hostport", port: 8081}`, the `adb reverse` equivalent), point the app at `localhost:PORT` (`debug_http_host`). `details.bundle_unreachable` has `url` and the low-level `error` |
-| `APP_CRASHED`, `APP_NOT_RESPONDING`, `JAVA_EXCEPTION` | the app crashed or hung | read `error.message` (exception class, message and top stack lines inline), `details.crash` (`exception`, `message`, `stack`, `root_cause`) and `acos_logs` (`live: false` with the persisted logcat and `crash` after death); fix the app. A crash during `wait_for` fails fast as `APP_CRASHED`, never as a timeout |
+| `APP_CRASHED`, `APP_NOT_RESPONDING`, `JAVA_EXCEPTION` | the app crashed or hung | read `error.message` (exception class and message), one copy of the stack in `details.crash` (`exception`, `message`, `stack`, `root_cause`), `details.session_exit_path` for the full exit record, and `acos_logs` (`live: false` with the persisted logcat and `crash` after death); fix the app. A crash during `wait_for` fails fast as `APP_CRASHED`, never as a timeout |
 | `APK_*`, `AXML_MALFORMED`, `ARSC_MALFORMED`, `DEX_*`, `ELF_MALFORMED`, `NATIVE_*` | the build artifact is broken | rebuild/re-sign/repackage, then `acos inspect` again. Not an app verdict |
 | `UNSUPPORTED_ABI` | the APK ships native code but no `lib/x86_64/` | rebuild with the x86_64 ABI, or run the pure-Java path |
 | `SYSTEM_APK_MISSING` | a `real` service module's declared system app APK (`com.android.permissioncontroller`, `com.android.webview`) is not staged | read `details.module`/`package`/`missing_apk`/`staging`, stage that APK or point the module config/env at a built APK, then relaunch. Refused before any guest starts, never a fake success |
@@ -1876,7 +2050,7 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   fails on 0 frames and asserts `expect.min_frames` / `expect.min_duration_ms`
   when supplied. APNG refuses mixed frame sizes with an honest structured error
   and keeps the PNG frames and manifest. `dropped` counts observed C1
-  `frame_seq` gaps between recorded frames; drops after the last received frame
+  buffer gaps between recorded frames; drops after the last received frame
   are not observable from the stream. No recording attached means no live-view
   subscriber and zero added work on the frame path.
 * **Live view (`acos view`) is interactive for normal sessions, watch-only for verify runs, and zero-cost when unused (ADR-0027 + ADR-0033).** A live
@@ -1979,32 +2153,64 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   | Flutter | **supported** (real ART via the MCP session tools, since v0.9.0) | **supported** (real ART, since v0.9.0) | Real Flutter apps render pixels on ART through the legacy gralloc0 shim and AIDL display replies. Flutter semantics text appears in the tree when the app's `AccessibilityBridge` is active (an APK bundling `lib/x86_64/libflutter.so` auto-attaches `accessibility` with `introspection: true`, making `AccessibilityManager.isEnabled()` true); widgets the app does not expose as semantics remain absent from the tree. |
 
 * **`reset` is host-side**: it stops the guest and starts the same APK again in
-  a fresh process. `scope: task` preserves app data (`data_cleared:false`);
-  `scope: app`, `data` and `all` clear it (`data_cleared:true`). The scenario
-  `reset` step honours the same scopes, and an unsupported or explicit `null`
-  scope is `INVALID_ARGUMENT` before anything is deleted. The app's own Reset
-  button is never tapped for you.
+  a fresh process. `scope: task` preserves app data, runtime-permission state
+  and app-op state (`data_cleared:false`); `scope: app`, `data` and `all` clear
+  app data/caches and reset runtime permissions like stock `pm clear`
+  (`data_cleared:true`). Special app-op modes such as `MANAGE_EXTERNAL_STORAGE`
+  stay across that clear, as `AppOpsService` is not reset by `pm clear`. The
+  scenario `reset` step honours the same scopes, and an unsupported or explicit
+  `null` scope is `INVALID_ARGUMENT` before anything is deleted. The app's own
+  Reset button is never tapped for you.
 * **App data is addressable without an emulator (`acos_files`).** `push`,
   `pull`, `ls`, `rm` and `read` are confined to the app's private data directory
   (`files/`, `shared_prefs/`, `databases/`, `cache/`, `no_backup/`) and reject
   `..`, absolute paths and symlinks. A push to prefs/databases of a running app
   warns that the live in-memory cache will not see it; `restart_task: true` (or
   `acos_reset {"scope": "task"}`) restarts the guest with app data preserved.
-  A scenario seeds before boot with `launch.app_files[]`.
+  A scenario seeds before boot with `launch.app_files[]`. The `shared_put`,
+  `shared_ls`, `shared_read` and `shared_rm` ops act as the shell on the
+  Session's private shared storage volume (`/storage/emulated/0`).
+* **Shared storage is one private volume per Session.** `/storage/emulated/0`
+  (also `/sdcard`) is a FUSE mount of the volume at
+  `<app data>.storage/@shared/volume`. No Host folder is in it. Each Guest App
+  Process has its own mount, so the volume knows the caller of each operation:
+  `java.io.File`, libc, a raw syscall and a child process follow the same rules
+  and get the errno of the API 34 `MediaProvider`. An app without a permission
+  uses its own files in the standard folders, `READ_MEDIA_*` adds the media of
+  other apps, and all-files access opens the volume. The MediaStore provider
+  (`content://media/...`) shows the same files with the same owners. Its insert
+  and update never replace a file: a used name gets a number (`report (1).txt`),
+  and a pending or trashed file has a hidden `.pending-` or `.trashed-` name.
+* **Change a storage permission during the run** with `system.permissions`
+  `grant` or `revoke`, also for `android.permission.MANAGE_EXTERNAL_STORAGE`, or
+  with the switch in the Settings app (attach `system.settings`; without it an
+  app gets `ActivityNotFoundException` for the all-files screen). The next path
+  operation uses the new state. A descriptor that is open keeps its access.
+  Android stops the app process when all-files access or a granted runtime
+  permission is revoked; ACOS stops the primary guest process too. Granting
+  never stops it. `acos_reset {"scope": "task"}` relaunches the app and keeps
+  its data, runtime grants and app-op state; a clearing scope resets runtime
+  permissions like stock `pm clear` and keeps special app-op modes.
+* **Limits of shared storage.** ACOS does not read the tags or the EXIF data of a
+  file: columns such as `duration`, `artist` and `width` are `NULL`, and location
+  data in a picture is not removed for an app without `ACCESS_MEDIA_LOCATION`. A
+  query of audio artists, albums, genres or playlists is empty while the caller
+  can see no audio, and `UNSUPPORTED_ANDROID_API` after that. `FileObserver` sees
+  only the changes of its own process. Two processes that map one file with
+  `MAP_SHARED` do not see each other's writes. A file that the agent adds sends no
+  observer message to the app. The directory tree picker is not available.
+* **When the Host allows no FUSE mount** (no `/dev/fuse`, or no unprivileged user
+  namespaces, as in many containers), and with the opt-in Host Zygote
+  (`ACOS_ART_ZYGOTE=on`), an app sees only a read-only `/storage/emulated/0` with
+  its own `Android/data/<package>`. MediaStore and the agent operations still
+  work. The launcher writes `shared storage has no FUSE mount on this Host` to its
+  log.
 * **External app files are Session-private.** Each Session provisions its own
   `/storage/emulated/0/Android/data/<package>/{files,cache}` tree for
-  `getExternalFilesDir()` and `getExternalCacheDir()`. `/storage/emulated/0` is a
-  read-only package view, only the package `files` and `cache` subtrees are
-  writable, and the per-run Landlock plan grants no broader storage write root.
-  Parent writes, sibling packages, symlink escapes and other Sessions cannot
-  read or write the package tree. `reset` scope `task` preserves this tree with
-  app data; `app`, `data` and `all` clear it. Shared storage outside the app's
-  own `Android/data/<package>` tree (other packages, `/sdcard`, arbitrary
-  `/storage/emulated/0` paths) is not exposed. The persistent Host Zygote
-  (`ACOS_ART_ZYGOTE=on`) mounts the same view in each child: the volume reports
-  `mounted` and `mkdirs` creates real directories. Only a child mount test covers
-  that path; no app-level storage scenario ran under the Host Zygote. A package
-  without a provisioned view gets `unmounted`, and `mkdirs` fails honestly.
+  `getExternalFilesDir()` and `getExternalCacheDir()`. It is a native bind mount
+  inside the shared volume, so it costs no FUSE request. Other packages and other
+  Sessions cannot read or write it. `reset` scope `task` preserves this tree with
+  app data; `app`, `data` and `all` clear it.
 * **v0.8.0 reset-scope migration**: `task` is now the CLI default and preserves
   app data. Existing clean-state automation that relied on bare `acos session
   reset` wiping data must pass `--scope all` (or `--scope app`). For 0.7
@@ -2072,7 +2278,8 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   are non-negative with their total less than the height, and omitted density
   or insets default to `420`, `128`, and `63`); on a live ART session it is
   launch-time and a differing value is refused until `acos_destroy` then
-  relaunch. Malformed or out-of-range specs return `INVALID_ARGUMENT` with
+  relaunch. The reply has `display.requested` and `display.effective` when you
+  ask for a display. Malformed or out-of-range specs return `INVALID_ARGUMENT` with
   `details.field` set to `display` or `density` before any session is created
   or replaced. Plain
   `acos_launch {"apk": "..."}` boots React Native APKs on real ART (`"rn": true`
@@ -2083,6 +2290,12 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
 
 * **Service modules are opt-in and honest.** A session attaches `core` (the
   service table every app needs) plus whatever `services:`/`--service` names.
+  `system.permissions` accepts only the config keys `grant`, `deny`,
+  `deny_never_ask_again` (arrays of permission names), `system_ui`
+  (`"dialogs"` or `"off"`) and `apk`; an unknown key is refused with
+  `INVALID_ARGUMENT` naming the accepted keys. Its control ops are `grant
+  {permission}`, `deny {permission, never_ask_again?}`, `revoke {permission}`
+  and `state`.
   Launch auto-attaches `system.permissions` (`real`) when the APK manifest
   declares a dangerous permission, `webview` (`real`) when the manifest
   declares `android.software.webview` or its DEX references WebView, and
@@ -2103,7 +2316,17 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   {down_kbps, up_kbps}` or `{preset: gsm|edge|umts|hsdpa|lte|full}`, `hostport`,
   and `status`; `speed` caps both directions with `tc tbf` on the session veth
   (downlink on the relay veth, uplink on the session peer), and `0/0` or `full`
-  clears the caps. With the `network` module off the session is
+  clears the caps. The opt-in `network` config
+  `{"block": ["telemetry", "host.example.com", "*.example.com"]}` makes the
+  Session's `dnsproxyd` answer "no such host" (`UnknownHostException`) for those
+  names; `telemetry` expands to the Crashlytics, Firebase logging,
+  Google Analytics and Mixpanel hosts, and `acos_net status` reports the active
+  names, their count and `lookups_refused`. It is **by name only**: direct IP
+  connections, cached answers, other DNS paths and pages in a `WebView` (the
+  Host browser resolves their names) are not blocked, and unknown config keys are
+  refused. `network: real` sends real telemetry from release builds; use this
+  preset (or add your own names) when the app must not reach those hosts.
+  With the `network` module off the session is
   an airplane-mode device: apps holding `INTERNET` get a private netns with only
   `lo` up (127.0.0.1/::1, `localhost` and `InetAddress.getLocalHost` work;
   non-loopback connects fail with `ENETUNREACH` and DNS with
@@ -2158,7 +2381,7 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   Android does: `getPackageInfo`/`getApplicationInfo` throw `NameNotFoundException`,
   `resolveService` is `null`, `queryIntentServices`/`queryBroadcastReceivers` are
   empty, `checkSignatures` is `SIGNATURE_UNKNOWN_PACKAGE` (-4), `getInstalledPackages`
-  lists only what the session installed, `bindService` returns `false`,
+  lists only what the session installed plus the image's own `android` package, `bindService` returns `false`,
   `startService` returns `null` (an implicit, package-less service intent still throws
   `IllegalArgumentException: Service Intent must be explicit` on targetSdk >= 21, from
   the framework itself). Real Google client libraries degrade on that (the
@@ -2202,14 +2425,16 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   | `setStandardFontFamily`, `setFixedFontFamily`, `setSansSerifFontFamily`, `setSerifFontFamily`, `setCursiveFontFamily`, `setFantasyFontFamily` | any string, once per WebView | `Page.setFontFamilies` (CDP permits one call per target; a later different value is rejected, the same value is accepted) |
   | `setDefaultFontSize`, `setDefaultFixedFontSize` | clamped 1..72 | `Page.setFontSizes` |
   | `setDomStorageEnabled` | any bool | per-view `Page.addScriptToEvaluateOnNewDocument` (`runImmediately: true`) overriding `localStorage`/`sessionStorage` getters to `null`; re-enabling removes the script (takes effect on the next navigation) |
-  | `setSupportMultipleWindows` | any bool | provider `setSupportMultipleWindows(true)`: `window.open` / `target=_blank` reaches `WebChromeClient.onCreateWindow(view, isDialog, isUserGesture, resultMsg)` with a `WebViewTransport`; returning `false`, setting no WebView, or adopting a target the opener already destroyed closes the popup target (`NO_VIEW`, handled as a cancelled adoption that resets the child without throwing into the app), setting a live WebView adopts it. The broker auto-attaches popup targets and resumes them with `Fetch.enable` armed from the opener's file policy; concrete popups pause at their first Document request, so a closed popup never loads its URL and a file/content popup cannot read the Host filesystem. A blank/`about:blank` popup is not held before the guest decides, so inline content written into it by the opener can run before `onCreateWindow` returns; avoid relying on a closed blank popup never executing inline script. A popup pairs with a `window.open` only from the same opener target within the 500 ms window; when more than one target or open is eligible, the gesture is withheld for every member and an ambiguous blank popup carries no URL. An expired or cancelled blank popup clears its claim immediately, while a concrete target's URL claim is guarded for the window. When the popup's paused Document URL is already known, the broker supplies it for the `newWindow` event before the provider decides. An adopted popup applies the child WebView's `view.create` settings (user agent, JavaScript, and `javascriptInterfaces`) once on the server before starting its first navigation (the provider does not replay them); a target lost anywhere in adoption is a cancelled adoption (`NO_VIEW` resets the child without throwing into the app), while validation errors keep `BAD_REQUEST`/`UNSUPPORTED` even if cleanup destroys the target. The paused Document request is redirected to `about:blank` and re-navigated, so a form POST body and its `Referer` are not replayed on that first navigation. Evicting the oldest popup clears it from the opener pump and closes its target on a worker with retries; failed closes are retained and reported in `engineStatus.evictionFailures`. With the stock default `setSupportMultipleWindows(false)`, the provider closes the paused target, runs `WebViewClient.shouldOverrideUrlLoading`, and calls `loadUrl` in the same WebView; `onCreateWindow` is never called. Raw wire `view.settings {supportMultipleWindows:false}` instead installs `POPUP_BLOCK_SOURCE` (restored on `true`), closes popup targets, and emits no `newWindow`. Non-gesture popups are closed without navigation or callback (`setJavaScriptCanOpenWindowsAutomatically(true)` stays refused). |
+  | `setSupportMultipleWindows` | any bool | provider `setSupportMultipleWindows(true)`: `window.open` / `target=_blank` reaches `WebChromeClient.onCreateWindow(view, isDialog, isUserGesture, resultMsg)` with a `WebViewTransport`; returning `false`, setting no WebView, or adopting a target the opener already destroyed closes the popup target (`NO_VIEW`, handled as a cancelled adoption that resets the child without throwing into the app), setting a live WebView adopts it. The broker auto-attaches popup targets and resumes them with `Fetch.enable` armed from the opener's file policy; concrete popups pause at their first Document request, so a closed popup never loads its URL and a file/content popup cannot read the Host filesystem. A blank/`about:blank` popup is not held before the guest decides, so inline content written into it by the opener can run before `onCreateWindow` returns; avoid relying on a closed blank popup never executing inline script. A popup pairs with a `window.open` only from the same opener target within the 500 ms window; when more than one target or open is eligible, the gesture is withheld for every member and an ambiguous blank popup carries no URL. An expired or cancelled blank popup clears its claim immediately, while a concrete target's URL claim is guarded for the window. When the popup's paused Document URL is already known, the broker supplies it for the `newWindow` event before the provider decides. An adopted popup applies the child WebView's `view.create` settings (user agent, JavaScript, and `javascriptInterfaces`) once on the server before starting its first navigation (the provider does not replay them); a target lost anywhere in adoption is a cancelled adoption (`NO_VIEW` resets the child without throwing into the app), while validation errors keep `BAD_REQUEST`/`UNSUPPORTED` even if cleanup destroys the target. The paused Document request is redirected to `about:blank` and re-navigated, so a form POST body and its `Referer` are not replayed on that first navigation. Evicting the oldest popup clears it from the opener pump and closes its target on a worker with retries; failed closes are retained and reported in `engineStatus.evictionFailures`. With the stock default `setSupportMultipleWindows(false)`, the provider closes the paused target, runs `WebViewClient.shouldOverrideUrlLoading`, and calls `loadUrl` in the same WebView; `onCreateWindow` is never called. Raw wire `view.settings {supportMultipleWindows:false}` instead installs `POPUP_BLOCK_SOURCE` (restored on `true`), closes popup targets, and emits no `newWindow`. A popup without a user gesture follows `setJavaScriptCanOpenWindowsAutomatically`. |
+  | `setJavaScriptCanOpenWindowsAutomatically` | any bool | default `false`, as on stock. The broker decides once the popup is paired with its `window.open`: with `false` a popup without a user gesture has its target closed and sends no `newWindow`, so there is no navigation and no callback; with `true` it takes the same path as a tapped popup and `onCreateWindow` reports `isUserGesture=false` (with `setSupportMultipleWindows(false)` it navigates the same WebView). A popup with a user gesture is never affected. A gesture withheld as ambiguous counts as no gesture. Unlike stock, a blocked `window.open` returns a window that closes instead of `null`. A raw wire client that never sends the setting is offered every popup. |
   | `setMixedContentMode` | `ALWAYS_ALLOW` (0), `NEVER_ALLOW` (1), `COMPATIBILITY_MODE` (2) | default is `NEVER_ALLOW` (matching stock target >= 21). `0` allows insecure subresources; `1` blocks every insecure subresource of an `https`/`wss` document in the Fetch intercept; `2` blocks active mixed content (everything except `Image`/`Media`). Blocking follows the requesting frame's URL (tracked per frame from `frameNavigated`), including an `https` iframe inside an `http` page; `http(s)` subframe `Document` requests are paused while a restricting document is present (top-level navigation is never a mixed-content subresource). Loopback `http` pages (`localhost`, `127.0.0.0/8`, `::1`) are not restricting documents, matching Chromium, so they load insecure subresources |
   | `setAllowFileAccess` | any bool | default `false` for every app regardless of its `targetSdkVersion`; stock defaults to `true` when the app targets API 29 (Q) or below and `false` for API 30+ (R+). With `true`, ACOS serves regular files only under the app's own `getDataDir()` (the files and cache directories are derived from it) through the provider intercept with the right MIME type and status 200: the provider opens the path once with `Os.open` using `O_NONBLOCK` before `fstat`, validates the opened descriptor's `/proc/self/fd` real path and regular-file status, and reads from that same descriptor; paths with `..` or NUL, symlink/canonical escapes and a symlink swapped after canonicalisation are denied, and the trusted root is recomputed from the app's mutable data-directory path, so a guest that replaces its own package directory with a symlink can redirect reads only to files it could already read (no Host or cross-Session escape). It refuses with `net::ERR_ACCESS_DENIED` (the same error as `false`): `getExternalFilesDir()`/`getExternalCacheDir()`, `getObbDir()`, shared/external storage (`/sdcard`, `/storage`, `/mnt/...`) and every other path outside the app data directory — stock with `allowFileAccess=true` serves any file the app can read. `false` denies all non-asset `file://` (including `file://localhost/...`); `file:///android_asset/` is always served, while `file:///android_res/` is not implemented and is refused honestly with `ERR_ACCESS_DENIED`. Files are read whole without a size cap or `Range` support (a large file can hit the wire/frame limit). An optional initial `url` on `view.create` is navigated after the view's settings and interception policy are installed, so it follows the same `file://` policy and is never loaded directly by the engine target creation. The broker enforces `file://` per view, fails closed on any non-fulfill file answer, and has no global `--allow-file-access-from-files` flag. `fetch()` on a `file://` page is transported over XHR by a new-document shim that captures native `XMLHttpRequest`/`URL` and preserves `Request` bodies; the same per-view policy gates every request. |
   | `setAllowFileAccessFromFileURLs` | any bool | default `false`. Controls script-initiated cross-origin `file://` reads: `false` refuses `XHR`/`Fetch`/`EventSource`/`Ping`/`Other` requests in the broker (the fetch shim sends `fetch` over XHR), `true` allows served app files and asset script reads. Images, stylesheets, fonts, media, scripts and iframe documents load normally when the file itself is allowed (`allowFileAccess=true` or `file:///android_asset/`), matching stock; `android_asset` embeds are served regardless of `allowFileAccess`. `Access-Control-Allow-Origin: *` is added only when `allowFileAccessFromFileURLs=true` and is stripped from fulfilled file responses otherwise. The wire `view.settings` accepts `allowFileAccess` and `allowFileAccessFromFileURLs`; for an older provider that does not send them the broker infers script-read access from `access-control-allow-origin: *`; universal file-origin access stays refused. |
   | `setDownloadListener` | any listener | provider stores the `DownloadListener`; CDP `Browser.setDownloadBehavior` (`deny`) + `downloadWillBegin` send the broker's download event to the provider, which calls `onDownloadStart(url, userAgent, contentDisposition, mimeType, contentLength)` |
-  | `CookieManager` (singleton) | `setAcceptCookie(true)`, `setAcceptThirdPartyCookies(view, bool)`, `setCookie`, `getCookie`, `removeAllCookies`, `removeAllCookie`, `removeSessionCookies`, `removeSessionCookie`, `removeExpiredCookie`, `hasCookies`, `flush` | mapped to the session's Chromium `BrowserContext` through `Storage.*Cookies` with the context id. `setAcceptThirdPartyCookies` defaults to `false` and is applied per view/target (measured isolated across two Sessions on one shared engine with `Network.setCookieControls`; `Network.enable` is called once per view only when a network/cookie setting needs it). `setCookie` parses RFC 1123/850/asctime HTTP-date `Expires=` with `Max-Age` taking precedence; `hasCookies` ignores expired cookies; `parse_cookie_url` strips ports from bracketed IPv6 hosts; cookie ops on a stale engine generation return `NO_VIEW`. `setAcceptCookie(false)` is refused (no global cookie-disable control). The context is ephemeral, so `flush()` is a no-op that reports `persisted: false, ephemeral: true` |
+  | `CookieManager` (singleton) | `setAcceptCookie(bool)`, `setAcceptThirdPartyCookies(view, bool)`, `setCookie`, `getCookie`, `removeAllCookies`, `removeAllCookie`, `removeSessionCookies`, `removeSessionCookie`, `removeExpiredCookie`, `hasCookies`, `flush` | mapped to the session's Chromium `BrowserContext` through `Storage.*Cookies` with the context id. `setAcceptThirdPartyCookies` defaults to `false` and is applied per view/target (measured isolated across two Sessions on one shared engine with `Network.setCookieControls`; `Network.enable` is called once per view only when a network/cookie setting needs it). `setCookie` parses RFC 1123/850/asctime HTTP-date `Expires=` with `Max-Age` taking precedence; `hasCookies` ignores expired cookies; `parse_cookie_url` strips ports from bracketed IPv6 hosts; cookie ops on a stale engine generation return `NO_VIEW`. `setAcceptCookie(false)` applies to every page, popup and later WebView of the Session, and never to another Session: requests carry no cookie (the engine writes an empty `Cookie:` header), `Set-Cookie` is discarded, `document.cookie` and `cookieStore` read empty and `navigator.cookieEnabled` is `false`. The app's own `setCookie`/`getCookie`/remove calls keep working on the stored cookies, as on Android, and `setAcceptCookie(true)` gives them back to open pages without a reload. While cookies are off, the features whose requests the engine cannot strip are refused: WebSocket (the page gets an `error` event), and service worker, shared worker, nested worker and speculation rules (`NotSupportedError` with `ACOS UNSUPPORTED: …`, or no request). `setAcceptCookie(false)` itself throws with `UNSUPPORTED` when a service or shared worker already started in the Session. The context is ephemeral, so `flush()` is a no-op that reports `persisted: false, ephemeral: true` |
   | `canGoBack`, `canGoForward`, `goBack`, `goForward`, `copyBackForwardList` | — | `view.history` wire op over CDP `Page.getNavigationHistory` / `navigateToHistoryEntry`; the initial `about:blank` entry is hidden when real history exists. `copyBackForwardList()` returns a read-only `WebBackForwardList` of the engine entries (URL, title, current index and item; out-of-range `getItemAtIndex` returns `null`; `getOriginalUrl` returns the entry URL and `getFavicon` returns `null`) |
   | `getProgress` | — | progress is `0` while loading and `100` after the engine reports `navigation.finished`; `loadUrl`/`loadData` before layout are queued until `view.create` (never `NO_VIEW`); navigation tickets order only the `Page.navigate` command dispatch, not the load-completion wait, so a later explicit load starts promptly behind a stalled initial popup or `view.create` URL and wins, while two app `loadUrl`/`loadData` calls stay serialised as in stock WebView |
+  | `WebViewDatabase` (singleton) | — | the provider saves no form data, passwords or HTTP-auth credentials: `hasFormData`, `hasUsernamePassword` and `hasHttpAuthUsernamePassword` answer `false`, `getHttpAuthUsernamePassword` answers `null`, and the `clear*` methods have nothing to remove. `setHttpAuthUsernamePassword` throws `UnsupportedOperationException` |
   | `WebViewFactoryProvider.Statics` | — | `getDefaultUserAgent` returns the shared engine UA; `findAddress` returns `null`; `setWebContentsDebuggingEnabled` accepted; `clearClientCertPreferences` runs its callback; `parseFileChooserResult` uses stock intent parsing; safe-browsing `initSafeBrowsing`/`setSafeBrowsingWhitelist` answer `false`; `getSafeBrowsingPrivacyPolicyUrl` returns a non-null policy URL. `getWebViewClassLoader` returns the provider class loader, so `WebViewFeature.isFeatureSupported` answers `false` honestly |
 
   The guest wire `hello` is bound to the connection's gate-assigned Session: a
@@ -2222,7 +2447,7 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
 
   Stored-only because the engine already behaves that way (accepted value; the opposite
   value throws): `setAllowContentAccess(false)`, `setAllowUniversalAccessFromFileURLs(false)`,
-  `setJavaScriptCanOpenWindowsAutomatically(false)`, `setGeolocationEnabled(false)`,
+  `setGeolocationEnabled(false)`,
   `setSafeBrowsingEnabled(false)`,
   `setDatabaseEnabled(false)`,
   `setMediaPlaybackRequiresUserGesture(true)`,
@@ -2235,14 +2460,15 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
 
   Rejected values (structured `UnsupportedOperationException` naming the setter and value):
   the opposite polarity of the stored-only setters above (`setAllowContentAccess(true)`,
-  `setAllowUniversalAccessFromFileURLs(true)`, `setJavaScriptCanOpenWindowsAutomatically(true)`,
+  `setAllowUniversalAccessFromFileURLs(true)`,
   `setGeolocationEnabled(true)`, `setSafeBrowsingEnabled(true)`,
   `setDatabaseEnabled(true)`, `setMediaPlaybackRequiresUserGesture(false)`,
   `setMixedContentMode` other than 0, 1 or 2,
   `setLayoutAlgorithm` other than `NORMAL`, `setNeedInitialFocus(false)`,
   `setOffscreenPreRaster(true)`); `setCacheMode` other than -1 or 2;
   `setTextZoom(<= 0)`; `setMinimumFontSize`, `setMinimumLogicalFontSize`,
-  `setDefaultTextEncodingName` (always); `CookieManager.setAcceptCookie(false)`; and a second,
+  `setDefaultTextEncodingName` (always); `CookieManager.setAcceptCookie(false)` after a service or
+  shared worker started; and a second,
   different font-family change after `Page.setFontFamilies` was applied to that WebView.
 
   Engine-default getters: `getDefaultTextEncodingName() == "windows-1252"`,

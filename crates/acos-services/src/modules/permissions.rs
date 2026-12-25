@@ -92,6 +92,13 @@ pub const APK_IMAGE_REL: &str =
 pub const APK_REL: &str = "fixtures/build/apps/permissioncontroller.apk";
 /// `config: {"system_ui": "dialogs" | "off"}`.
 pub const CONFIG_SYSTEM_UI: &str = "system_ui";
+pub const CONFIG_KEYS: [&str; 5] = [
+    "grant",
+    "deny",
+    "deny_never_ask_again",
+    CONFIG_SYSTEM_UI,
+    CONFIG_APK,
+];
 
 /// The `ServiceManager` name -> descriptor pairs this module serves.
 ///
@@ -346,8 +353,14 @@ impl ServiceObject for PermissionsService {
             }
             // `revokeRuntimePermission(String packageName, String permissionName, int userId, String reason)`
             "revokeRuntimePermission" => {
+                let package = string(0);
                 let permission = string(1);
-                self.store().revoke(&permission);
+                let reason = args
+                    .get(3)
+                    .and_then(WireValue::as_str)
+                    .filter(|text| !text.is_empty());
+                self.store()
+                    .revoke_runtime(&package, &permission, reason);
                 Vec::new()
             }
             // `updatePermissionFlags(String packageName, String permissionName,
@@ -398,6 +411,49 @@ impl ServiceObject for PermissionsService {
             deliveries: Vec::new(),
         })
     }
+}
+
+pub fn validate_config(config: &ModuleConfig) -> Result<()> {
+    let value = config.to_json();
+    let Some(map) = value.as_object() else {
+        return Ok(());
+    };
+    for (key, value) in map {
+        if !CONFIG_KEYS.contains(&key.as_str()) {
+            return Err(ServiceError::ModuleRejected {
+                module: MODULE_ID,
+                detail: format!(
+                    "unknown config key {key:?}; accepted keys: {}",
+                    CONFIG_KEYS.join(", ")
+                ),
+            });
+        }
+        match key.as_str() {
+            "grant" | "deny" | "deny_never_ask_again" => {
+                let valid = value
+                    .as_array()
+                    .is_some_and(|items| items.iter().all(Value::is_string));
+                if !valid {
+                    return Err(ServiceError::ModuleRejected {
+                        module: MODULE_ID,
+                        detail: format!(
+                            "config key {key:?} must be an array of permission name strings"
+                        ),
+                    });
+                }
+            }
+            CONFIG_SYSTEM_UI | CONFIG_APK => {
+                if !value.is_string() {
+                    return Err(ServiceError::ModuleRejected {
+                        module: MODULE_ID,
+                        detail: format!("config key {key:?} must be a string"),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Apply a launch-config `grant`/`deny`/`deny_never_ask_again` list.
@@ -475,6 +531,7 @@ impl Module for PermissionsModule {
                 ),
             });
         }
+        validate_config(config)?;
         // The session's table, when `core` published one, so `checkPermission`
         // (ATMS/PMS) and this module cannot disagree. A bare host (the
         // conformance kit) gets a fresh table, published for the same reason.
@@ -652,6 +709,49 @@ pub const GRANTED: i32 = PERMISSION_GRANTED;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_rejects_unknown_keys_and_names_accepted_keys() {
+        let valid = ModuleConfig::from_json(
+            MODULE_ID,
+            &json!({
+                "grant": ["android.permission.CAMERA"],
+                "deny": ["android.permission.RECORD_AUDIO"],
+                "deny_never_ask_again": ["android.permission.POST_NOTIFICATIONS"],
+                "system_ui": "off",
+                "apk": "/tmp/controller.apk"
+            }),
+        )
+        .unwrap();
+        validate_config(&valid).expect("known keys accepted");
+
+        for (value, needle) in [
+            (json!({"grant": ["android.permission.CAMERA"], "extra": true}), "unknown config key"),
+            (json!({"grants": []}), "unknown config key"),
+            (json!({"grant": "android.permission.CAMERA"}), "array"),
+            (json!({"deny": [1]}), "array"),
+            (json!({"system_ui": 1}), "string"),
+            (json!({"apk": false}), "string"),
+        ] {
+            let config = ModuleConfig::from_json(MODULE_ID, &value).unwrap();
+            let error = validate_config(&config).expect_err("bad config refused");
+            let ServiceError::ModuleRejected { module, detail } = &error else {
+                panic!("expected ModuleRejected, got {error:?}");
+            };
+            assert_eq!(*module, MODULE_ID);
+            assert!(detail.contains(needle), "{detail}");
+            if needle == "unknown config key" {
+                for key in CONFIG_KEYS {
+                    assert!(detail.contains(key), "{detail}");
+                }
+            }
+        }
+
+        let mut spec = crate::module::ModuleSpec::new(MODULE_ID, Profile::Real);
+        spec.config = ModuleConfig::from_json(MODULE_ID, &json!({"extra": 1})).unwrap();
+        let error = crate::module::validate_specs(&[spec]).expect_err("unknown key before attach");
+        assert!(matches!(error, ServiceError::ModuleRejected { .. }));
+    }
 
     #[test]
     fn the_manifest_is_valid_and_declares_the_takeover() {

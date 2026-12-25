@@ -1127,6 +1127,7 @@ fn scenario_all_steps_round_trip_json_and_yaml() {
         output: OutputOptions::default(),
         animations: None,
         theme: None,
+        trust: None,
         insets: None,
 
         services: Vec::new(),
@@ -1253,6 +1254,7 @@ fn every_launch_extra_type_survives_the_json_wire() {
         action: Some("dev.acos.fixtures.launchextras.ACTION".to_string()),
         data: Some("acos://launch/extras?source=scenario".to_string()),
         extras: extras.clone(),
+        ..LaunchIntent::default()
     };
     round_trip(&intent);
     let json = serde_json::to_value(&intent).expect("serialize");

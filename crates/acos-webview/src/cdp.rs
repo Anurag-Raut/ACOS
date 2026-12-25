@@ -435,6 +435,11 @@ impl CdpClient {
         Arc::clone(queues.entry(session.to_string()).or_default())
     }
 
+    /// Give the JavaScript bridge events of one session their own queue.
+    pub fn open_lane(&self, session: &str) -> Arc<EventQueue> {
+        self.queue(&lane_key(session))
+    }
+
     /// Send a request and keep the reply for later. Used where the reply can
     /// only arrive after the caller produces a compositor frame (touch input
     /// under `--enable-begin-frame-control`).
@@ -630,11 +635,30 @@ impl CdpClient {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                self.queue(&session).push(msg);
+                self.route_event(&session, msg);
             }
         }
         self.dead.store(true, Ordering::SeqCst);
         disconnect(&self.pending, &self.queues);
+    }
+
+    /// Bridge calls and dialogs go to the lane of their session, once it is open.
+    /// Script contexts go to both queues, so the lane knows the context of each
+    /// message.
+    fn route_event(&self, session: &str, msg: Value) {
+        let method = msg["method"].as_str().unwrap_or("");
+        let bridge = matches!(method, "Runtime.bindingCalled" | "Page.javascriptDialogOpening");
+        if bridge || method.starts_with("Runtime.executionContext") {
+            let lane = self.queues.lock().expect("queues").get(&lane_key(session)).cloned();
+            if let Some(lane) = lane {
+                if bridge {
+                    lane.push(msg);
+                    return;
+                }
+                lane.push(msg.clone());
+            }
+        }
+        self.queue(session).push(msg);
     }
 
     /// Stop the engine: the pipe's EOF ends the reader thread.
@@ -674,6 +698,10 @@ impl CdpClient {
             .map(|t| t.iter().cloned().collect::<Vec<_>>().join("\n"))
             .unwrap_or_default()
     }
+}
+
+fn lane_key(session: &str) -> String {
+    format!("{session}/bridge")
 }
 
 fn register_ordered(

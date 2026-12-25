@@ -9,7 +9,7 @@ use crate::error::{Result, ServiceError};
 use crate::host::PendingDelivery;
 use crate::pms::{AppInfo, ServiceInfo};
 use crate::service_bind::{
-    default_compat_info, ensure_running, request, BoundIntentFilter, BoundService, HostServices,
+    default_compat_info, ensure_running, request, BoundService, HostServices,
     APP_THREAD, PROCESS_STATE_TOP, SCHEDULE_CREATE_SERVICE,
 };
 use crate::value::{Parcelable, Value};
@@ -36,7 +36,6 @@ const START_FLAG_RETRY: i32 = 0x2;
 
 pub const FOREGROUND_START_TIMEOUT: Duration = Duration::from_millis(30_000);
 
-pub const MAX_PENDING_STARTS: usize = 256;
 const MAX_EVENTS: usize = 64;
 
 #[derive(Debug, Clone)]
@@ -335,15 +334,6 @@ impl HostServices {
             return;
         }
         let record = self.starts.entry(package, class);
-        if record.pending_starts.len() >= MAX_PENDING_STARTS {
-            let component = record.key();
-            self.starts.note(
-                component,
-                "start_refused",
-                format!("more than {MAX_PENDING_STARTS} start requests are waiting for the service's process"),
-            );
-            return;
-        }
         record.start_requested = true;
         record.stop_check = false;
         record.foreground.required = fg_required;
@@ -747,13 +737,9 @@ impl HostServices {
                     token: token.0,
                     connections: Vec::new(),
                     created: false,
-                    bound: false,
-                    binder: 0,
-                    published: false,
+                    bindings: Vec::new(),
                     owner_tag: None,
                     app_thread: 0,
-                    bind_seq: 0,
-                    intent_filter: BoundIntentFilter::default(),
                     host_owned: false,
                 }
             }
@@ -1131,7 +1117,7 @@ mod tests {
         assert_eq!(out[1].code, SCHEDULE_SERVICE_ARGS);
         assert!(out.iter().all(|d| d.target.0 == THREAD));
         let service = services.by_token(TOKEN).expect("instance record");
-        assert!(service.created && !service.bound && service.connections.is_empty());
+        assert!(service.created && service.bindings.is_empty() && service.connections.is_empty());
         let record = services.starts.record(PKG, CLASS).expect("start record");
         assert_eq!(record.last_start_id, 1);
         assert_eq!(record.delivered_starts.len(), 1);
@@ -1316,7 +1302,7 @@ mod tests {
                 "scheduleServiceArgs"
             ]
         );
-        assert!(services.by_token(TOKEN).expect("instance").bound);
+        assert!(services.by_token(TOKEN).expect("instance").bindings[0].requested);
     }
 
     #[test]
@@ -1337,7 +1323,7 @@ mod tests {
         facts.action = Some("dev.acos.BIND".into());
         bind(&mut services, CONN_A, true, &facts);
         assert_eq!(
-            services.by_token(TOKEN).expect("instance").intent_filter.action.as_deref(),
+            services.by_token(TOKEN).expect("instance").bindings[0].intent.action.as_deref(),
             Some("dev.acos.BIND")
         );
     }
@@ -1932,7 +1918,7 @@ mod tests {
     fn a_null_on_bind_keeps_the_service_until_unbind_stops_it_once() {
         let mut services = table();
         bind(&mut services, CONN_A, true, &intent());
-        let connected = services.publish_service(TOKEN, 0).expect("publish").expect("owned");
+        let connected = services.publish_service(TOKEN, &intent(), 0).expect("publish").expect("owned");
         assert_eq!(methods(&connected), ["connected"]);
         assert!(services.by_token(TOKEN).is_some(), "the binding stays registered");
 
@@ -2058,15 +2044,16 @@ mod tests {
         apply(&mut services);
         bind(&mut services, CONN_A, true, &intent());
         let first = 0x0000_0001_0000_0021;
-        services.publish_service(TOKEN, first).expect("publish");
+        services.publish_service(TOKEN, &intent(), first).expect("publish");
         services.unbind(CONN_A);
-        let late = services.publish_service(TOKEN, first).expect("late publish");
+        let late = services.publish_service(TOKEN, &intent(), first).expect("late publish");
         assert_eq!(late.map(|d| d.len()), Some(0));
-        let record = services.by_token(TOKEN).expect("instance");
-        assert!(!record.published);
-        assert_eq!(record.binder, 0);
         let out = bind(&mut services, CONN_B, true, &intent());
-        assert_eq!(methods(&out), ["scheduleBindService"]);
+        assert_eq!(
+            methods(&out),
+            ["connected"],
+            "the binding keeps its binder while the service lives; onBind does not run again"
+        );
     }
 
     #[test]

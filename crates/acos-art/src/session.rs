@@ -239,7 +239,7 @@ pub fn build_session_guest(root: &ArtRoot) -> Result<super::app::GuestDex> {
         // JVM dumps (fatal error / compiler replay) go to ACOS scratch, never
         // the caller's working directory (`crate::jvm`).
         .args(crate::jvm::dump_args())
-        .args(["-nowarn", "-source", "11", "-target", "11"])
+        .args(["-nowarn", "-source", "11", "-target", "11", "-encoding", "UTF-8"])
         .arg("-cp")
         .arg(&android_jar)
         .arg("-d")
@@ -504,6 +504,12 @@ pub fn session(root: &ArtRoot, opts: &SessionOpts) -> Result<SessionReport> {
     );
     sb.env("ACOSART_LOAD", "libandroid_runtime.so:libhwui.so");
     sb.env("ACOSART_BINDER_FAKE", "1");
+    for (key, value) in crate::gwp_asan_guest_env(
+        |k| std::env::var(k).ok(),
+        std::env::var("ACOS_ART_GWP_ASAN").ok().as_deref(),
+    ) {
+        sb.env(&key, &value);
+    }
 
     let dalvik = "/system/apex/com.android.art/bin/dalvikvm64";
     let cmd = sb.command(
@@ -715,39 +721,42 @@ pub fn session(root: &ArtRoot, opts: &SessionOpts) -> Result<SessionReport> {
     let mut socket_path: Option<PathBuf> = None;
     let mut socket_rx: Option<mpsc::Receiver<String>> = None;
     let mut sink = Sink::Stdout;
-    if let Some(sp) = &opts.socket {
-        let stream = bind_and_accept(sp, opts.timeout)?;
-        socket_path = Some(sp.clone());
-        let announce = serde_json::json!({
-            "ok": true,
-            "cmd": "listening",
-            "socket": sp.display().to_string(),
-            "session": session_id.clone(),
-        });
-        writeln!(host_out, "{}", announce)?;
-        host_out.flush()?;
-        let rd = stream.try_clone()?;
-        let (stx, srx) = mpsc::channel::<String>();
-        std::thread::spawn(move || {
-            let mut r = BufReader::new(rd);
-            loop {
-                let mut line = String::new();
-                match r.read_line(&mut line) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        if stx.send(line).is_err() {
-                            break;
+    let mut closed = relay_error.is_some() || ready.is_none();
+    let startup_missing = ready.is_none() && relay_error.is_none();
+    if !closed {
+        if let Some(sp) = &opts.socket {
+            let stream = bind_and_accept(sp, opts.timeout)?;
+            socket_path = Some(sp.clone());
+            let announce = serde_json::json!({
+                "ok": true,
+                "cmd": "listening",
+                "socket": sp.display().to_string(),
+                "session": session_id.clone(),
+            });
+            writeln!(host_out, "{}", announce)?;
+            host_out.flush()?;
+            let rd = stream.try_clone()?;
+            let (stx, srx) = mpsc::channel::<String>();
+            std::thread::spawn(move || {
+                let mut r = BufReader::new(rd);
+                loop {
+                    let mut line = String::new();
+                    match r.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if stx.send(line).is_err() {
+                                break;
+                            }
                         }
                     }
                 }
-            }
-        });
-        socket_rx = Some(srx);
-        sink = Sink::Socket(stream);
-        diagnostics.push(format!("protocol on unix socket {}", sp.display()));
+            });
+            socket_rx = Some(srx);
+            sink = Sink::Socket(stream);
+            diagnostics.push(format!("protocol on unix socket {}", sp.display()));
+        }
     }
 
-    let mut closed = relay_error.is_some() || ready.is_none();
     if let Some((code, error)) = &relay_error {
         diagnostics.push(format!("session failed to start: {code}: {error}"));
     }
@@ -832,6 +841,12 @@ pub fn session(root: &ArtRoot, opts: &SessionOpts) -> Result<SessionReport> {
         // A session that had to be killed must not leave its scope behind.
         cgroup.kill();
     }
+    if startup_missing {
+        diagnostics.push(match status {
+            Some(st) => format!("guest ended before the ready line ({st})"),
+            None => "guest did not answer the ready line before the timeout and was killed".into(),
+        });
+    }
     cgroup.sample();
     let batch = logd.finish_capped();
     let log_stats = batch.stats;
@@ -915,6 +930,10 @@ pub fn session(root: &ArtRoot, opts: &SessionOpts) -> Result<SessionReport> {
     if let Some((c, _)) = relay_error {
         outcome = Outcome::Crash;
         code = Some(c);
+    }
+    if startup_missing {
+        outcome = Outcome::Crash;
+        code = Some("STARTUP_FAILED".into());
     }
     // A watchdog kill outranks every other reading: the host stopped the run for
     // its own memory safety, which is `HOST_MEMORY_LIMIT`, not a guest crash.

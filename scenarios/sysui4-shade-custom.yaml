@@ -1,0 +1,99 @@
+# SYSUI4: a button in a custom RemoteViews row fires its real PendingIntent
+# through the stock click handler, and the notification remains posted.
+version: 1
+name: sysui4-shade-custom
+description: >-
+  Open the shade, scroll to the custom RemoteViews row, and tap its button.
+  The button PendingIntent opens CustomActivity without dismissing the row.
+app: fixtures/build/apps/notif-perm-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: system.permissions
+    profile: real
+    config:
+      grant:
+        - android.permission.POST_NOTIFICATIONS
+  - id: system.notifications
+    profile: real
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.notifpermprobe/.ShadeRowsActivity
+      intent_action: dev.acos.fixtures.notifpermprobe.SHADE_ROWS
+      clear_state: true
+  - wait_for:
+      selector: {id: posted}
+      timeout_ms: 20000
+  - service_ctl:
+      module: system.notifications
+      op: open_shade
+      expect:
+        ok: true
+        op: open_shade
+        value:
+          shade:
+            rows: 10
+            start_result: 0
+  - wait_for:
+      selector: {id: shade_row_0}
+      timeout_ms: 30000
+  - scroll_until:
+      selector: {id: shade_row_6}
+      direction: up
+      max_attempts: 4
+  - assert_text:
+      selector: {text: {contains: "Custom rows text"}}
+      text: {contains: "Custom rows text"}
+  - assert_visible:
+      selector: {text: {exact: "Custom action"}}
+  - tap:
+      selector: {text: {exact: "Custom action"}}
+  - assert_log:
+      since_previous_step: false
+      timeout_ms: 30000
+      patterns:
+        - '^CustomActivity opened from=custom-107 action=dev\.acos\.fixtures\.notifpermprobe\.CUSTOM$'
+  - assert_text:
+      selector: {text: {contains: "custom opened from=custom-107"}}
+      text: {contains: "custom opened from=custom-107"}
+  - service_ctl:
+      module: system.notifications
+      op: list
+      expect:
+        value:
+          posted:
+            - id: 101
+              tag: std
+            - id: 102
+              tag: bigtext
+            - id: 103
+              tag: bigpicture
+            - id: 104
+              tag: inbox
+            - id: 105
+              tag: msg
+            - id: 106
+              tag: progress
+            - id: 107
+              tag: custom
+            - id: 108
+              tag: group-child
+            - id: 109
+              tag: group-summary
+            - id: 110
+              tag: ongoing

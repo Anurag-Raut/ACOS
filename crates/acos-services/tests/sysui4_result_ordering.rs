@@ -96,7 +96,7 @@ fn a_dialog_that_finishes_in_oncreate_leaves_the_caller_no_stale_pause_or_stop()
     assert_eq!(
         queued,
         vec![
-            "PauseActivity { finished: false }".to_string(),
+            "PauseActivity { finished: false, user_leaving: true, auto_entering_pip: false }".to_string(),
             "StopActivity { show_window: false }".to_string()
         ],
         "the controller becoming top pauses then stops the caller"
@@ -165,6 +165,7 @@ fn a_stop_that_lands_after_the_result_resume_is_ignored_like_aosp() {
     dialog.request_code = 7;
     dialog.result_who = Some("@android:requestPermissions:".into());
     dialog.result_code = -1;
+    atms.pending_lifecycle_calls.clear();
 
     atms.finish_activity(DIALOG, -1, None).expect("finish");
     atms.activity_destroyed(DIALOG).expect("destroy");
@@ -231,5 +232,149 @@ fn a_pause_stop_that_was_already_sent_is_not_withdrawn() {
         atms.lifecycle_of(CALLER),
         Some(ActivityLifecycle::Resumed),
         "the result resumes a stopped caller"
+    );
+}
+
+#[test]
+fn a_finished_activity_delivers_its_result_when_it_pauses() {
+    let mut atms = state();
+    resumed(
+        &mut atms,
+        CALLER,
+        "dev.acos.fixtures.permprobe/.MainActivity",
+    );
+    resumed(
+        &mut atms,
+        DIALOG,
+        "com.android.permissioncontroller/permission.ui.GrantPermissionsActivity",
+    );
+    let dialog = atms
+        .activities
+        .iter_mut()
+        .find(|a| a.token == DIALOG)
+        .expect("the controller record");
+    dialog.result_to = CALLER;
+    dialog.request_code = 7;
+    dialog.result_code = -1;
+    atms.finish_activity(DIALOG, -1, None).expect("finish");
+    atms.pending_lifecycle_calls.clear();
+    atms.activity_paused(DIALOG).expect("pause");
+    assert!(
+        has_result_item(&atms),
+        "the caller gets ActivityResultItem + ResumeActivityItem when the finisher pauses"
+    );
+    assert_eq!(
+        atms.lifecycle_of(CALLER),
+        Some(ActivityLifecycle::Resumed),
+        "the result transaction resumes the caller before the finisher is destroyed"
+    );
+    atms.pending_lifecycle_calls.clear();
+    atms.activity_destroyed(DIALOG).expect("destroy");
+    assert!(
+        !has_result_item(&atms),
+        "the result is delivered once, not again at destroy"
+    );
+}
+
+/// The Markor flow: the app launches Settings (same task) and separately asks
+/// for a permission (dialog above Settings). Stock keeps the dialog's result on
+/// the finished record while Settings is the activity revealed below it; the
+/// caller only gets `ActivityResultItem` + `ResumeActivityItem` once Settings
+/// leaves the top.
+#[test]
+fn a_result_does_not_pull_a_caller_above_the_activity_between_them() {
+    use acos_services::ams::{ActivityEntry, Task};
+    const SETTINGS: u64 = 0x8_0000_0088;
+    let mut atms = state();
+    atms.process_started(2, "com.android.settings", 10_194, 0);
+    atms.attach_application_for(2, 0x8_0000_0001, 3, "com.android.settings");
+    atms.finish_attach_application_for(2, 3)
+        .expect("settings app thread attached");
+    resumed(
+        &mut atms,
+        CALLER,
+        "dev.acos.fixtures.permprobe/.MainActivity",
+    );
+    resumed(&mut atms, SETTINGS, "com.android.settings/.SettingsActivity");
+    resumed(
+        &mut atms,
+        DIALOG,
+        "com.android.permissioncontroller/permission.ui.GrantPermissionsActivity",
+    );
+    atms.ams.activities.push(ActivityEntry {
+        token: CALLER,
+        package: "dev.acos.fixtures.permprobe".into(),
+        class: "dev.acos.fixtures.permprobe.MainActivity".into(),
+        task_id: 1,
+        finished: false,
+        reused: false,
+    });
+    atms.ams.activities.push(ActivityEntry {
+        token: SETTINGS,
+        package: "com.android.settings".into(),
+        class: "com.android.settings.SettingsActivity".into(),
+        task_id: 1,
+        finished: false,
+        reused: false,
+    });
+    atms.ams.activities.push(ActivityEntry {
+        token: DIALOG,
+        package: "com.android.permissioncontroller".into(),
+        class: "com.android.permissioncontroller.permission.ui.GrantPermissionsActivity".into(),
+        task_id: 1,
+        finished: false,
+        reused: false,
+    });
+    atms.ams.tasks.push(Task {
+        id: 1,
+        activities: vec![CALLER, SETTINGS, DIALOG],
+        root: None,
+        base_intent: None,
+        auto_remove_from_recents: false,
+        max_recents: 0,
+    });
+    let dialog = atms
+        .activities
+        .iter_mut()
+        .find(|a| a.token == DIALOG)
+        .expect("dialog record");
+    dialog.result_to = CALLER;
+    dialog.request_code = 7;
+    dialog.result_who = Some("@android:requestPermissions:".into());
+    dialog.result_code = -1;
+    atms.pending_lifecycle_calls.clear();
+
+    atms.finish_activity(DIALOG, -1, None).expect("finish");
+    atms.activity_destroyed(DIALOG).expect("destroy");
+
+    let resumed_settings = atms.pending_lifecycle_calls.iter().any(|call| {
+        call.token == SETTINGS && call.item == ClientTransactionItem::ResumeActivity
+    });
+    assert!(
+        resumed_settings,
+        "Settings below the dialog resumes first; queued: {:?}",
+        atms.pending_lifecycle_calls
+            .iter()
+            .map(|c| (c.token, format!("{:?}", c.item)))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        !atms
+            .pending_lifecycle_calls
+            .iter()
+            .any(|call| call.token == CALLER),
+        "Markor under Settings must not receive its result yet"
+    );
+
+    atms.pending_lifecycle_calls.clear();
+    atms.finish_activity(SETTINGS, -1, None).expect("finish settings");
+    assert!(
+        has_result_item(&atms),
+        "Settings leaving the top delivers the pending result to Markor"
+    );
+    assert_eq!(
+        atms.lifecycle_of(CALLER),
+        Some(ActivityLifecycle::Resumed),
+        "the result transaction resumes the caller"
     );
 }

@@ -1,0 +1,46 @@
+version: 1
+name: webview-cost-intercept
+description: >-
+  Cost probe: load a page through a shouldInterceptRequest override with 1 and
+  40 sequential subresource requests and report both page load timings.
+app: fixtures/build/apps/webview-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 768
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webview/.MainActivity
+      extras: {arm: cost-intercept}
+      clear_state: true
+  - wait_for:
+      selector: {id: status}
+      timeout_ms: 8000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "cost-intercept one ms="}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "cost-intercept many ms="}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "cost-intercept done"}
+      timeout_ms: 8000

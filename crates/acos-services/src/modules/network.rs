@@ -74,6 +74,98 @@ const CONNECTIVITY_DESCRIPTOR: &str = "android.net.IConnectivityManager";
 /// has no launcher environment to read.
 pub const CONFIG_SESSION: &str = "session";
 
+/// `ModuleConfig` key with the host names the session's resolver proxy blocks.
+pub const CONFIG_BLOCK: &str = "block";
+
+/// Normalize one `block` entry (`telemetry`, an exact host or `*.suffix`).
+fn normalize_block_entry(raw: &str, out: &mut Vec<String>) -> std::result::Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case(crate::network::TELEMETRY_PRESET) {
+        for host in crate::network::TELEMETRY_HOSTS {
+            let host = (*host).to_string();
+            if !out.contains(&host) {
+                out.push(host);
+            }
+        }
+        return Ok(());
+    }
+    let lowered = trimmed.trim_end_matches('.').to_ascii_lowercase();
+    let (wildcard, suffix) = match lowered.strip_prefix("*.") {
+        Some(suffix) => (true, suffix),
+        None => (false, lowered.as_str()),
+    };
+    let valid = !suffix.is_empty()
+        && !suffix.starts_with('.')
+        && !suffix.ends_with('.')
+        && !suffix.contains("..")
+        && suffix
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    if !valid {
+        return Err(format!(
+            "block entry {raw:?} is not a host name, a `*.suffix` wildcard or `{}`",
+            crate::network::TELEMETRY_PRESET
+        ));
+    }
+    let normalized = if wildcard {
+        format!("*.{suffix}")
+    } else {
+        lowered
+    };
+    if !out.contains(&normalized) {
+        out.push(normalized);
+    }
+    Ok(())
+}
+
+/// Parse and validate the `network` module config.
+pub fn parse_config(config: &ModuleConfig) -> Result<Vec<String>> {
+    let Value::Object(map) = config.to_json() else {
+        return Err(ServiceError::ModuleRejected {
+            module: MODULE_ID,
+            detail: "config must be a JSON object".to_string(),
+        });
+    };
+    for key in map.keys() {
+        if !matches!(key.as_str(), CONFIG_SESSION | CONFIG_BLOCK) {
+            return Err(ServiceError::ModuleRejected {
+                module: MODULE_ID,
+                detail: format!(
+                    "unknown network config key {key:?}; accepted keys: {CONFIG_SESSION}, {CONFIG_BLOCK}"
+                ),
+            });
+        }
+    }
+    let Some(block) = map.get(CONFIG_BLOCK) else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = block.as_array() else {
+        return Err(ServiceError::ModuleRejected {
+            module: MODULE_ID,
+            detail: format!("`{CONFIG_BLOCK}` must be an array of host names, got {block}"),
+        });
+    };
+    let mut rules = Vec::new();
+    for item in items {
+        let Some(name) = item.as_str() else {
+            return Err(ServiceError::ModuleRejected {
+                module: MODULE_ID,
+                detail: format!("`{CONFIG_BLOCK}` entries must be strings, got {item}"),
+            });
+        };
+        normalize_block_entry(name, &mut rules).map_err(|detail| ServiceError::ModuleRejected {
+            module: MODULE_ID,
+            detail,
+        })?;
+    }
+    Ok(rules)
+}
+
+/// Validate a `network` config before launch staging.
+pub fn validate_config(config: &ModuleConfig) -> Result<()> {
+    parse_config(config).map(|_| ())
+}
+
 /// The control ops: exactly the `acos_net` actions.
 ///
 /// `acos_net {action: "offline"}` and
@@ -83,8 +175,9 @@ pub const CONFIG_SESSION: &str = "session";
 const CONTROL_OPS: [ControlOp; 6] = [
     ControlOp {
         name: "status",
-        args: "none — the relay state and this session's own row (`networked`, `offline`, \
-               `delay_ms`, `delay_jitter_ms`, `loss_pct`, `down_kbps`, `up_kbps`, `host_ports`)",
+        args: "none — the relay state, this session's own row (`networked`, `offline`, \
+               `delay_ms`, `delay_jitter_ms`, `loss_pct`, `down_kbps`, `up_kbps`, `host_ports`) \
+               and the active resolver block (`blocked` names, count and `lookups_refused`)",
     },
     ControlOp {
         name: "offline",
@@ -115,7 +208,8 @@ fn manifest_ref() -> &'static ModuleManifest {
         version: "1.0.0",
         summary: "real internet through the acos-netd relay (one pasta per host, one netns+veth \
                   per session, dnsproxyd in the guest); hot online/offline/latency/loss/throughput \
-                  controls and the explicit host-port opt-in; no `stub`/`scripted` profile (a fake \
+                  controls, the explicit host-port opt-in and the opt-in name block list (preset \
+                  `telemetry` plus host names/wildcards); no `stub`/`scripted` profile (a fake \
                   network would be a fake success)",
         // The module owns the *answer* `ConnectivityManager` gives: `real` is a
         // validated internet network with the interface the session netns really
@@ -274,6 +368,7 @@ fn run_action(action: &NetAction, relay_session: &str) -> Result<Value> {
                 .iter()
                 .find(|s| s.name == relay_session)
                 .cloned();
+            let blocked = crate::network::blocked_names();
             json!({
                 "action": "status",
                 "relay": {
@@ -288,6 +383,11 @@ fn run_action(action: &NetAction, relay_session: &str) -> Result<Value> {
                 // row has no network, and the reply says so instead of implying one.
                 "session": row,
                 "networked": row.is_some(),
+                "blocked": {
+                    "names": blocked,
+                    "count": blocked.len(),
+                    "lookups_refused": crate::network::blocked_lookups(),
+                },
             })
         }
         NetAction::Offline(offline) => {
@@ -349,6 +449,7 @@ impl Module for NetworkModule {
                 ),
             });
         }
+        let blocked = parse_config(config)?;
         let session = config
             .string(CONFIG_SESSION)
             .map(str::to_string)
@@ -373,6 +474,7 @@ impl Module for NetworkModule {
         // program allows AF_INET, `dnsproxyd` is served and
         // `ConnectivityManager` describes a real interface.
         crate::network::set_profile(profile);
+        crate::network::set_blocked(&blocked);
         self.profile = profile;
         // The name this module owns: registered inside the attach scope, so a
         // failed attach registers nothing and a detach restores `core`'s.

@@ -12,23 +12,33 @@
 //! * [`SenderTable`] is the `mIntentSenderRecords` map of
 //!   `ActivityManagerService`: one [`PendingIntentRecord`] per live sender, keyed
 //!   the way `PendingIntentRecord.Key.equals` keys it — `(type, package,
-//!   requestCode, filter-equal intents, resolvedTypes, flags-without-the-three-
-//!   ephemeral-bits)` (`PendingIntentRecord.java:140-190`; `Intent.filterEquals`
-//!   ignores extras, so the key comparison does too).
+//!   activity, who, requestCode, filter-equal intents, resolvedTypes,
+//!   flags-without-the-three-ephemeral-bits, uid)`
+//!   (`PendingIntentRecord.java:140-190`; `Intent.filterEquals` ignores extras,
+//!   so the key comparison does too). Sender binder nodes are created on demand;
+//!   there is no fixed pool size.
 //! * `getIntentSender` semantics (`ActivityManagerService.getIntentSender`,
 //!   `base/services/core/java/com/android/server/am/ActivityManagerService.java`):
 //!   `FLAG_NO_CREATE` answers the existing record or `null`, never creating one;
 //!   `FLAG_CANCEL_CURRENT` cancels the matching record and creates a new one;
-//!   `FLAG_UPDATE_CURRENT` keeps the record but replaces its stored extras;
+//!   `FLAG_UPDATE_CURRENT` keeps the record but replaces its intent extras;
 //!   without either flag no record is created when one already matches.
 //! * `send` replays the record's intents through the paths ACOS already owns:
 //!   `start_activity` for a `getActivity` sender, the broadcast delivery queue
-//!   for `getBroadcast`, `start_service` for `getService`. `FLAG_ONE_SHOT`
-//!   cancels the record after the first send and a cancelled record refuses
-//!   further sends — both are recorded as evidence, never silently ignored.
-//! * `cancelIntentSender` (code 64) cancels the record; the node stays
-//!   registered (its binder is a pool slot), so a later `send` is refused with
-//!   the same cancelled status AOSP reports.
+//!   for `getBroadcast`, `start_service` for `getService`, and an
+//!   `ActivityResultItem` for an `Activity.createPendingResult` sender.
+//!   `FLAG_ONE_SHOT` cancels the record after the first send and a cancelled
+//!   record refuses further sends — both are recorded as evidence, never
+//!   silently ignored.
+//! * `IActivityManager.sendIntentSender` (code 202, what `PendingIntent.send`
+//!   calls) uses the same path and answers its result. A cancelled record
+//!   answers `START_CANCELED`, which the app sees as `CanceledException`. The
+//!   `OnFinished` receiver runs after the send; on a broadcast it runs after
+//!   the last ordered receiver finishes, with the final result code, data and
+//!   extras. An `IIntentSender` the system did not create is refused by name.
+//! * `cancelIntentSender` (code 64) cancels the record. The node is freed when
+//!   the guest released its last binder reference; a later `send` on a held
+//!   binder is refused with the same cancelled status AOSP reports.
 //!
 //! ## The fill-in intent (PIFILLIN)
 //!
@@ -44,11 +54,11 @@
 //!   stored intent is delivered and the evidence records
 //!   `fill_in_ignored: true`.
 
-use std::collections::BTreeMap;
-
 use acos_parcel::BinderId;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Mutex, Weak};
 
-use crate::ams::{BroadcastSender, Extra, IntentFacts};
+use crate::ams::{BroadcastSender, IntentFacts};
 use crate::error::{Result, ServiceError};
 use crate::value::Bundle;
 
@@ -127,6 +137,30 @@ impl<'a> FillIn<'a> {
     }
 }
 
+/// The arguments of `PendingIntentRecord.sendInner` beside the code and the
+/// fill-in. The default is a plain `send`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SendOptions {
+    /// The `IIntentReceiver` of `PendingIntent.OnFinished` (`0`: none).
+    pub finished_receiver: u64,
+    /// The permission a broadcast receiver must hold.
+    pub required_permission: Option<String>,
+    /// `BroadcastOptions.setShareIdentityEnabled`.
+    pub share_identity: bool,
+    /// The activity that gets the result of an activity sender (`0`: none).
+    pub result_to: u64,
+    /// The AIDL `resultWho` string.
+    pub result_who: Option<String>,
+    /// The request code of the result.
+    pub request_code: i32,
+    /// Intent flags `flags_values` may change (a mutable sender only).
+    pub flags_mask: i32,
+    /// The new values of the flags in `flags_mask`.
+    pub flags_values: i32,
+    /// `ActivityOptions.getPendingIntentLaunchFlags`, added to every sender.
+    pub launch_flags: i32,
+}
+
 /// One `send` (or one refused `send`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SendEvidence {
@@ -170,6 +204,10 @@ pub struct PendingIntentRecord {
     pub uid: i32,
     /// The caller's request code.
     pub request_code: i32,
+    /// `PendingIntentRecord.Key.activity` (activity result senders).
+    pub activity: u64,
+    /// `PendingIntentRecord.Key.who` (activity result senders).
+    pub who: Option<String>,
     /// The flags the record was created with (including
     /// `FLAG_ONE_SHOT`/`FLAG_IMMUTABLE`; the three ephemeral bits are stripped).
     pub flags: i32,
@@ -179,8 +217,8 @@ pub struct PendingIntentRecord {
     pub resolved_types: Vec<Option<String>>,
     /// The authenticated creator identity preserved through every replay.
     pub sender: BroadcastSender,
-    /// The extras argument (`FLAG_UPDATE_CURRENT` replaces them).
-    pub extras: Option<Bundle>,
+    /// The creator's `ActivityOptions` bundle. It is never an intent extra.
+    pub options: Option<Bundle>,
     /// `PendingIntentRecord.canceled`.
     pub cancelled: bool,
     /// Every send the system performed (evidence).
@@ -193,6 +231,7 @@ impl PendingIntentRecord {
     /// `intents` compare with `Intent.filterEquals` (extras are not part of the
     /// key, which is why `FLAG_UPDATE_CURRENT` can replace them in place).
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub fn same_key(
         &self,
         kind: i32,
@@ -200,11 +239,19 @@ impl PendingIntentRecord {
         request_code: i32,
         flags: i32,
         intents: &[IntentFacts],
+        resolved_types: &[Option<String>],
+        uid: i32,
+        activity: u64,
+        who: Option<&str>,
     ) -> bool {
         self.kind == kind
             && self.package == package
             && self.request_code == request_code
             && self.flags == flags & !EPHEMERAL_FLAGS
+            && self.uid == uid
+            && self.activity == activity
+            && self.who.as_deref() == who
+            && self.resolved_types == resolved_types
             && self.intents.len() == intents.len()
             && self
                 .intents
@@ -221,10 +268,12 @@ impl PendingIntentRecord {
             "package": self.package,
             "uid": self.uid,
             "request_code": self.request_code,
+            "activity": self.activity,
+            "who": self.who,
             "flags": self.flags,
             "cancelled": self.cancelled,
             "intents": self.intents.iter().map(intent_json).collect::<Vec<_>>(),
-            "extras": self.extras.as_ref().map(|b| {
+            "options": self.options.as_ref().map(|b| {
                 b.entries.iter().map(|(k, v)| serde_json::json!([k, format!("{v:?}")])).collect::<Vec<_>>()
             }),
             "sends": self.sends.iter().map(|s| serde_json::json!({
@@ -263,60 +312,65 @@ fn filter_equals(a: &IntentFacts, b: &IntentFacts) -> bool {
         && a.categories == b.categories
 }
 
-/// The sender records plus the pool of `IIntentSender` binders that address
-/// them.
+/// The sender records plus the on-demand `IIntentSender` binder nodes that
+/// address them.
 ///
-/// The binders are allocated once, at install time, by
-/// [`crate::registry::install`] (`ServiceHost::register_dynamic` needs the
-/// object, and the object is a node of the host, not of this table). Slot `i`
-/// of `nodes` is the binder that serves `records[i]`.
+/// A record allocates its node the first time `getIntentSender` creates it.
+/// [crate::registry::install] publishes the host's [`crate::host::NodeRegistrar`]
+/// and a weak handle to the session state, so a session pays nothing for
+/// senders it never creates. `bind_nodes` remains the static test seam: the
+/// preset ids are handed out first.
 #[derive(Debug, Default)]
 pub struct SenderTable {
-    nodes: Vec<u64>,
-    records: Vec<Option<PendingIntentRecord>>,
+    records: BTreeMap<u64, PendingIntentRecord>,
+    preset_nodes: VecDeque<u64>,
+    registrar: Option<crate::host::NodeRegistrar>,
+    atms: Option<Weak<Mutex<crate::atms::AtmsState>>>,
     cancelled_senders: Vec<u64>,
 }
 
 impl SenderTable {
-    /// Bind the pool of sender binders (install time).
+    /// Bind preset sender binders (tests and static fixtures).
     pub fn bind_nodes(&mut self, nodes: Vec<u64>) {
-        self.records = vec![None; nodes.len()];
-        self.nodes = nodes;
+        self.preset_nodes = nodes.into_iter().collect();
     }
 
-    /// The number of sender slots.
-    #[must_use]
-    pub fn capacity(&self) -> usize {
-        self.nodes.len()
+    /// Publish the session's node registrar and owning state (install time).
+    pub fn configure(
+        &mut self,
+        registrar: crate::host::NodeRegistrar,
+        atms: Weak<Mutex<crate::atms::AtmsState>>,
+    ) {
+        self.registrar = Some(registrar);
+        self.atms = Some(atms);
     }
 
-    /// The pool's binder ids, by slot.
-    #[must_use]
-    pub fn nodes(&self) -> &[u64] {
-        &self.nodes
-    }
-
-    /// The slot a binder addresses.
-    #[must_use]
-    pub fn slot_of(&self, binder: u64) -> Option<usize> {
-        self.nodes.iter().position(|id| *id == binder)
+    fn allocate_node(&mut self) -> Result<u64> {
+        if let Some(binder) = self.preset_nodes.pop_front() {
+            return Ok(binder);
+        }
+        if let (Some(registrar), Some(atms)) = (self.registrar.as_ref(), self.atms.clone()) {
+            let binder = registrar.register_with(DESCRIPTOR, move |binder| {
+                Box::new(IntentSenderService::new(atms, binder.0))
+            });
+            return Ok(binder.0);
+        }
+        Err(ServiceError::ResourceLimit {
+            what: "pending-intent senders without a node source".into(),
+            limit: 0,
+        })
     }
 
     /// The record behind a sender binder.
     #[must_use]
     pub fn record(&self, binder: u64) -> Option<&PendingIntentRecord> {
-        self.slot_of(binder)
-            .and_then(|slot| self.records[slot].as_ref())
+        self.records.get(&binder)
     }
 
     /// Every live record, with the binder that addresses it.
     #[must_use]
     pub fn list(&self) -> Vec<(u64, &PendingIntentRecord)> {
-        self.nodes
-            .iter()
-            .zip(&self.records)
-            .filter_map(|(binder, record)| record.as_ref().map(|r| (*binder, r)))
-            .collect()
+        self.records.iter().map(|(binder, record)| (*binder, record)).collect()
     }
 
     /// `IActivityManager.getIntentSender`.
@@ -332,8 +386,38 @@ impl SenderTable {
         flags: i32,
         intents: Vec<IntentFacts>,
         resolved_types: Vec<Option<String>>,
-        extras: Option<Bundle>,
+        options: Option<Bundle>,
         sender: BroadcastSender,
+    ) -> Result<Option<u64>> {
+        self.get_intent_sender_with_key(
+            kind,
+            package,
+            request_code,
+            flags,
+            intents,
+            resolved_types,
+            options,
+            sender,
+            0,
+            None,
+        )
+    }
+
+    /// [`Self::get_intent_sender`] with the remaining `PendingIntentRecord.Key`
+    /// identity (`activity` token and `who`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_intent_sender_with_key(
+        &mut self,
+        kind: i32,
+        package: &str,
+        request_code: i32,
+        flags: i32,
+        intents: Vec<IntentFacts>,
+        resolved_types: Vec<Option<String>>,
+        options: Option<Bundle>,
+        sender: BroadcastSender,
+        activity: u64,
+        who: Option<String>,
     ) -> Result<Option<u64>> {
         if !matches!(
             kind,
@@ -357,83 +441,76 @@ impl SenderTable {
             });
         }
         let key_flags = flags & !EPHEMERAL_FLAGS;
-        let existing = self.nodes.iter().position(|_| false);
-        let _ = existing;
-        let found = self.records.iter().position(|record| {
-            record
-                .as_ref()
-                .map(|r| !r.cancelled && r.same_key(kind, package, request_code, flags, &intents))
-                .unwrap_or(false)
+        let uid = acos_parcel::calling_uid() as i32;
+        let found = self.records.iter().find_map(|(binder, record)| {
+            (!record.cancelled
+                && record.same_key(
+                    kind,
+                    package,
+                    request_code,
+                    flags,
+                    &intents,
+                    &resolved_types,
+                    uid,
+                    activity,
+                    who.as_deref(),
+                ))
+            .then_some(*binder)
         });
 
-        if let Some(slot) = found {
+        if let Some(binder) = found {
             if flags & FLAG_NO_CREATE != 0 {
-                return Ok(Some(self.nodes[slot]));
+                return Ok(Some(binder));
             }
             if flags & FLAG_CANCEL_CURRENT == 0 {
                 if flags & FLAG_UPDATE_CURRENT != 0 {
-                    if let Some(record) = self.records[slot].as_mut() {
-                        record.extras = extras;
+                    if let Some(record) = self.records.get_mut(&binder) {
+                        let mut intents = intents;
+                        if let (Some(new), Some(old)) = (intents.last_mut(), record.intents.last())
+                        {
+                            let extras = std::mem::take(&mut new.extras);
+                            *new = old.clone();
+                            new.extras = extras;
+                        }
+                        record.intents = intents;
+                        record.resolved_types = resolved_types;
                     }
                 }
-                return Ok(Some(self.nodes[slot]));
+                return Ok(Some(binder));
             }
-            // `FLAG_CANCEL_CURRENT`: the existing record is cancelled and a new
-            // one takes its place.
-            if let Some(record) = self.records[slot].as_mut() {
+            if let Some(record) = self.records.get_mut(&binder) {
                 record.cancelled = true;
-                self.cancelled_senders.push(self.nodes[slot]);
+                self.cancelled_senders.push(binder);
             }
         } else if flags & FLAG_NO_CREATE != 0 {
             return Ok(None);
         }
 
-        // A fresh record. A free slot is one whose record is absent or already
-        // cancelled (AOSP drops a cancelled record from the map).
-        let slot = self
-            .records
-            .iter()
-            .position(Option::is_none)
-            .or_else(|| {
-                self.records
-                    .iter()
-                    .position(|record| record.as_ref().map(|r| r.cancelled).unwrap_or(true))
-            })
-            .ok_or_else(|| ServiceError::ResourceLimit {
-                what:
-                    "pending-intent senders (every IIntentSender node is in use; cancel one first)"
-                        .into(),
-                limit: self.nodes.len(),
-            })?;
-        self.records[slot] = Some(PendingIntentRecord {
-            kind,
-            package: package.to_string(),
-            // `ActivityManagerService.getIntentSender` records
-            // `Binder.getCallingUid()`; the dispatcher pushed the caller's
-            // identity for this transaction, so this is the creating process.
-            uid: acos_parcel::calling_uid() as i32,
-            request_code,
-            flags: key_flags,
-            intents,
-            resolved_types,
-            sender,
-            extras,
-            cancelled: false,
-            sends: Vec::new(),
-        });
-        Ok(Some(self.nodes[slot]))
+        let binder = self.allocate_node()?;
+        self.records.insert(
+            binder,
+            PendingIntentRecord {
+                kind,
+                package: package.to_string(),
+                uid,
+                request_code,
+                flags: key_flags,
+                intents,
+                resolved_types,
+                sender,
+                options,
+                cancelled: false,
+                sends: Vec::new(),
+                activity,
+                who,
+            },
+        );
+        Ok(Some(binder))
     }
 
     /// `IActivityManager.cancelIntentSender`: cancel the record behind `binder`.
-    ///
-    /// `true` when a live record was cancelled. The binder keeps answering
-    /// (it is a pool slot) and refuses further sends, which is what a
-    /// cancelled `PendingIntentRecord` does.
     pub fn cancel(&mut self, binder: u64) -> bool {
-        match self
-            .slot_of(binder)
-            .and_then(|slot| self.records[slot].as_mut())
-        {
+        match self.records.get_mut(&binder) {
             Some(record) if !record.cancelled => {
                 record.cancelled = true;
                 self.cancelled_senders.push(binder);
@@ -443,13 +520,39 @@ impl SenderTable {
         }
     }
 
+    /// Cancel every live record created by `package`.
+    pub fn cancel_package(&mut self, package: &str) -> usize {
+        let mut cancelled = 0;
+        for (binder, record) in &mut self.records {
+            if record.package == package && !record.cancelled {
+                record.cancelled = true;
+                self.cancelled_senders.push(*binder);
+                cancelled += 1;
+            }
+        }
+        cancelled
+    }
+
     /// Store the evidence of one send against the record behind `binder`.
     pub fn record_send(&mut self, binder: u64, evidence: SendEvidence) {
-        if let Some(Some(record)) = self.slot_of(binder).map(|slot| &mut self.records[slot]) {
-            if record.flags & FLAG_ONE_SHOT != 0 {
+        if let Some(record) = self.records.get_mut(&binder) {
+            if record.flags & FLAG_ONE_SHOT != 0 && !record.cancelled {
                 record.cancelled = true;
+                self.cancelled_senders.push(binder);
             }
             record.sends.push(evidence);
+        }
+    }
+
+    /// The guest released its reference to a sender node. The record is
+    /// dropped when AOSP already freed it (cancelled or one-shot used).
+    pub fn guest_released(&mut self, binder: u64) -> bool {
+        match self.records.get(&binder) {
+            Some(record) if record.cancelled => {
+                self.records.remove(&binder);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -463,30 +566,6 @@ impl SenderTable {
     pub fn drain_cancelled(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.cancelled_senders)
     }
-}
-
-/// The bundle `FLAG_UPDATE_CURRENT` stored, as intent extras.
-#[must_use]
-pub fn bundle_extras(bundle: &Bundle) -> BTreeMap<String, Extra> {
-    let mut out = BTreeMap::new();
-    for (key, value) in &bundle.entries {
-        let extra = match value {
-            crate::value::Value::Str(Some(s)) | crate::value::Value::Str8(Some(s)) => {
-                Extra::String(s.clone())
-            }
-            crate::value::Value::Int(i) => Extra::Int(*i),
-            crate::value::Value::Bool(b) => Extra::Bool(*b),
-            crate::value::Value::StringArray(Some(items)) => Extra::Strings(
-                items
-                    .iter()
-                    .map(|s| s.clone().unwrap_or_default())
-                    .collect(),
-            ),
-            _ => Extra::Present,
-        };
-        out.insert(key.clone(), extra);
-    }
-    out
 }
 
 /// The binder id of a sender node.
@@ -504,24 +583,21 @@ pub fn binder_id(id: u64) -> BinderId {
 /// empty (oneway); a refusal is evidence on the record, exactly as
 /// `PendingIntentRecord.sendInner` logs and returns.
 pub struct IntentSenderService {
-    atms: std::sync::Arc<std::sync::Mutex<crate::atms::AtmsState>>,
-    slot: usize,
+    atms: Weak<Mutex<crate::atms::AtmsState>>,
+    binder: u64,
 }
 
 /// The AIDL descriptor of the sender node.
 pub const DESCRIPTOR: &str = "android.content.IIntentSender";
 
-/// How many `IIntentSender` nodes a session pre-allocates.
-pub const SENDER_NODES: usize = 16;
-
 impl IntentSenderService {
-    /// A node for `slot` over the session's ATMS state.
+    /// A node for `binder` over the session's ATMS state.
     #[must_use]
     pub fn new(
-        atms: std::sync::Arc<std::sync::Mutex<crate::atms::AtmsState>>,
-        slot: usize,
+        atms: Weak<Mutex<crate::atms::AtmsState>>,
+        binder: u64,
     ) -> Self {
-        Self { atms, slot }
+        Self { atms, binder }
     }
 }
 
@@ -565,28 +641,25 @@ impl crate::host::ServiceObject for IntentSenderService {
         // marker means an `Intent` body follows. An **immutable** sender never
         // merges it (`PendingIntentRecord.sendInner` skips `fillIn` for
         // `FLAG_IMMUTABLE`), so its body is not decoded at all — a body this
-        // codec cannot read (an extra whose Parcelable class has no codec, a
-        // malformed field shape) must not turn a send the framework would
+        // codec cannot read (an extra that hides a binder, a malformed
+        // field shape) must not turn a send the framework would
         // perform into an error. A **mutable** sender
         // does merge it, so its body must decode: an unreadable fill-in is the
         // structured `UnsupportedParcelable`, never a send without it.
         let has_fill_in = data.read_parcelable_marker().unwrap_or(false);
+        let atms = self.atms.upgrade().ok_or_else(|| ServiceError::BadRequest {
+            interface: DESCRIPTOR.into(),
+            method: "send".into(),
+            detail: "the session state for this sender is gone".into(),
+        })?;
         let mutable = {
-            let state = self
-                .atms
+            let state = atms
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let binder = state
-                .ams
-                .intent_senders
-                .nodes()
-                .get(self.slot)
-                .copied()
-                .unwrap_or(0);
             state
                 .ams
                 .intent_senders
-                .record(binder)
+                .record(self.binder)
                 .map(|record| record.flags & FLAG_IMMUTABLE == 0)
                 .unwrap_or(false)
         };
@@ -601,22 +674,19 @@ impl crate::host::ServiceObject for IntentSenderService {
             None if has_fill_in => FillIn::Ignored,
             None => FillIn::None,
         };
-        let mut state = self
-            .atms
+        let mut state = atms
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let binder = state
-            .ams
-            .intent_senders
-            .nodes()
-            .get(self.slot)
-            .copied()
-            .unwrap_or(0);
         let evidence = state
             .ams
-            .send_pending_intent_with_fill_in(binder, code_arg, fill_in);
-        let _ = evidence;
-        Ok(true)
+            .send_pending_intent_with_fill_in(self.binder, code_arg, fill_in);
+        state.ams.notify_cancelled_intent_senders();
+        state.enqueue_pending_resumes();
+        state.flush_pending_activity_results();
+        match evidence {
+            Err(error @ ServiceError::UnsupportedAndroidApi { .. }) => Err(error),
+            _ => Ok(true),
+        }
     }
 }
 
@@ -722,51 +792,44 @@ mod tests {
     fn update_current_replaces_the_extras_and_cancel_current_replaces_the_record() {
         let mut table = table();
         let intent = activity("dev.acos.fixtures.notif", "MainActivity");
-        let mut extras = Bundle::new();
-        extras.put(
-            "android.title",
-            crate::value::Value::Str(Some("first".into())),
-        );
         let binder = table
             .get_intent_sender(
                 TYPE_ACTIVITY,
                 "dev.acos.fixtures.notif",
                 3,
                 FLAG_UPDATE_CURRENT,
-                vec![intent.clone()],
+                vec![intent.clone().with_string_extra("title", "first")],
                 vec![None],
-                Some(extras.clone()),
+                None,
                 BroadcastSender::system(),
             )
             .expect("allocate")
             .expect("a binder");
-        // A second UPDATE_CURRENT with different extras keeps the record and the
-        // binder, and replaces the stored extras (`PendingIntentRecord.
-        // replaceExtras`).
-        let mut other = Bundle::new();
-        other.put(
-            "android.title",
-            crate::value::Value::Str(Some("second".into())),
-        );
-        let same = table
-            .get_intent_sender(
-                TYPE_ACTIVITY,
-                "dev.acos.fixtures.notif",
-                3,
-                FLAG_UPDATE_CURRENT,
-                vec![intent.clone()],
-                vec![None],
-                Some(other.clone()),
-                BroadcastSender::system(),
-            )
-            .expect("update")
-            .expect("a binder");
-        assert_eq!(same, binder);
-        assert_eq!(
-            table.record(binder).and_then(|r| r.extras.clone()),
-            Some(other),
-            "FLAG_UPDATE_CURRENT replaces the extras"
-        );
+        let update = |table: &mut SenderTable, flags| {
+            table
+                .get_intent_sender(
+                    TYPE_ACTIVITY,
+                    "dev.acos.fixtures.notif",
+                    3,
+                    flags,
+                    vec![intent.clone().with_string_extra("title", "second")],
+                    vec![None],
+                    None,
+                    BroadcastSender::system(),
+                )
+                .expect("update")
+                .expect("a binder")
+        };
+        let title = |table: &SenderTable| {
+            table.record(binder).expect("record").intents[0]
+                .extras
+                .get("title")
+                .cloned()
+        };
+        assert_eq!(update(&mut table, 0), binder);
+        assert_eq!(title(&table), Some(crate::ams::Extra::String("first".into())));
+        assert_eq!(update(&mut table, FLAG_UPDATE_CURRENT), binder);
+        assert_eq!(title(&table), Some(crate::ams::Extra::String("second".into())));
 
         // CANCEL_CURRENT cancels the record and allocates a new slot.
         let cancelled = table
@@ -829,10 +892,13 @@ mod tests {
     }
 
     #[test]
-    fn the_pool_refuses_to_hand_out_more_senders_than_it_has_nodes() {
-        let mut table = table();
-        for request in 0..4 {
-            table
+    fn senders_are_created_on_demand_beyond_sixteen() {
+        let mut table = SenderTable::default();
+        let host = crate::host::ServiceHost::new();
+        table.configure(host.node_registrar(), Weak::new());
+        let mut binders = std::collections::BTreeSet::new();
+        for request in 0..200 {
+            let binder = table
                 .get_intent_sender(
                     TYPE_SERVICE,
                     "dev.acos.fixtures.notif",
@@ -845,20 +911,17 @@ mod tests {
                 )
                 .expect("allocate")
                 .expect("a binder");
+            assert!(binders.insert(binder), "every live sender has its own node");
         }
-        let error = table
-            .get_intent_sender(
-                TYPE_SERVICE,
-                "dev.acos.fixtures.notif",
-                9,
-                0,
-                vec![IntentFacts::explicit("pkg", "Service9")],
-                vec![None],
-                None,
-                BroadcastSender::system(),
-            )
-            .expect_err("the pool is full");
-        assert_eq!(error.code(), crate::codes::ART_RESOURCE_LIMIT);
+        assert_eq!(binders.len(), 200);
+        let first = *binders.iter().next().expect("a sender");
+        assert!(table.cancel(first));
+        assert!(!table.guest_released(0xffff), "unknown nodes are never dropped");
+        assert!(table.guest_released(first), "a cancelled sender frees its node");
+        assert!(table.record(first).is_none());
+        let live = *binders.iter().nth(1).expect("a second sender");
+        assert!(!table.guest_released(live), "a live record keeps its node");
+        assert!(table.record(live).is_some());
     }
 
     /// `send`'s request body: `code`, the nullable fill-in marker and the real
@@ -881,7 +944,8 @@ mod tests {
     /// `android.net.Uri`), to prove the sender decision comes *before* the
     /// decode.
     /// LAUNCHEXTRAS: a fill-in Intent whose one extra is a Parcelable class the
-    /// codec has no spec for. This is the "unreadable body" the mutable sender
+    /// codec has no spec for and whose length word does not cover the class name,
+    /// so it cannot be carried as opaque bytes either. This is the "unreadable body" the mutable sender
     /// must refuse; it used to be a non-null `Uri` presence word, which the
     /// Intent codec now reads (the image's StringUri shape), so the fixture uses
     /// the refusal that still exists: an extra whose type cannot be encoded.
@@ -923,26 +987,42 @@ mod tests {
         parcel
     }
 
-    fn sender_node(flags: i32) -> (IntentSenderService, u64) {
-        let mut state = crate::atms::AtmsState::new();
-        let mut table = SenderTable::default();
-        table.bind_nodes(vec![500]);
-        let binder = table
-            .get_intent_sender(
-                TYPE_ACTIVITY,
-                "dev.acos.fixtures.notif",
-                0,
-                flags,
-                vec![activity("dev.acos.fixtures.notif", "Target")],
-                vec![None],
-                None,
-                BroadcastSender::system(),
-            )
-            .expect("getIntentSender")
-            .expect("a binder");
-        state.ams.intent_senders = table;
-        let state = std::sync::Arc::new(std::sync::Mutex::new(state));
-        (IntentSenderService::new(state, 0), binder)
+    fn sender_node(
+        flags: i32,
+    ) -> (
+        IntentSenderService,
+        u64,
+        std::sync::Arc<std::sync::Mutex<crate::atms::AtmsState>>,
+    ) {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(crate::atms::AtmsState::new()));
+        let host = crate::host::ServiceHost::new();
+        let binder = {
+            let mut guard = state.lock().expect("state");
+            guard
+                .ams
+                .intent_senders
+                .configure(host.node_registrar(), std::sync::Arc::downgrade(&state));
+            guard
+                .ams
+                .intent_senders
+                .get_intent_sender(
+                    TYPE_ACTIVITY,
+                    "dev.acos.fixtures.notif",
+                    0,
+                    flags,
+                    vec![activity("dev.acos.fixtures.notif", "Target")],
+                    vec![None],
+                    None,
+                    BroadcastSender::system(),
+                )
+                .expect("getIntentSender")
+                .expect("a binder")
+        };
+        (
+            IntentSenderService::new(std::sync::Arc::downgrade(&state), binder),
+            binder,
+            state,
+        )
     }
 
     /// PIFILLIN: `PendingIntentRecord.sendInner` merges a caller's fill-in into
@@ -951,14 +1031,14 @@ mod tests {
     /// evidence reports both the fill-in and the `FILL_IN_*` change mask.
     #[test]
     fn a_fill_in_on_a_mutable_sender_is_merged_and_delivered() {
-        let (mut node, binder) = sender_node(FLAG_MUTABLE);
+        let (mut node, binder, state_handle) = sender_node(FLAG_MUTABLE);
         let fill_in =
             IntentFacts::action("fill.action").with_string_extra("location", "37.4220,-122.0841");
         let mut data = send_request(0, Some(&fill_in));
         let mut reply = acos_parcel::Parcel::new();
         node.raw_transact(DESCRIPTOR, TRANSACTION_SEND, &mut data, &mut reply)
             .expect("a mutable sender merges the fill-in");
-        let state = node.atms.lock().expect("state");
+        let state = state_handle.lock().expect("state");
         let record = state.ams.intent_senders.record(binder).expect("record");
         assert_eq!(record.sends.len(), 1, "the send is recorded once");
         let evidence = &record.sends[0];
@@ -992,13 +1072,13 @@ mod tests {
     /// unchanged and the evidence names the ignored fill-in.
     #[test]
     fn a_fill_in_on_an_immutable_sender_is_ignored_and_named() {
-        let (mut node, binder) = sender_node(FLAG_IMMUTABLE);
+        let (mut node, binder, state_handle) = sender_node(FLAG_IMMUTABLE);
         let fill_in = IntentFacts::action("fill.action").with_string_extra("k", "v");
         let mut data = send_request(0, Some(&fill_in));
         let mut reply = acos_parcel::Parcel::new();
         node.raw_transact(DESCRIPTOR, TRANSACTION_SEND, &mut data, &mut reply)
             .expect("an immutable sender still sends");
-        let state = node.atms.lock().expect("state");
+        let state = state_handle.lock().expect("state");
         let record = state.ams.intent_senders.record(binder).expect("record");
         assert_eq!(record.sends.len(), 1);
         let evidence = &record.sends[0];
@@ -1021,14 +1101,14 @@ mod tests {
     /// unreadable fill-in there is the structured refusal.
     #[test]
     fn an_unreadable_fill_in_is_ignored_by_an_immutable_sender_and_refused_by_a_mutable_one() {
-        let (mut immutable, _) = sender_node(FLAG_IMMUTABLE);
+        let (mut immutable, _, _state) = sender_node(FLAG_IMMUTABLE);
         let mut data = unreadable_fill_in_request(0);
         let mut reply = acos_parcel::Parcel::new();
         immutable
             .raw_transact(DESCRIPTOR, TRANSACTION_SEND, &mut data, &mut reply)
             .expect("an immutable sender never reads the fill-in it ignores");
 
-        let (mut mutable, binder) = sender_node(FLAG_MUTABLE);
+        let (mut mutable, binder, state_handle) = sender_node(FLAG_MUTABLE);
         let mut data = unreadable_fill_in_request(0);
         let mut reply = acos_parcel::Parcel::new();
         let error = mutable
@@ -1039,7 +1119,7 @@ mod tests {
             crate::codes::SERVICE_UNSUPPORTED_PARCELABLE,
             "the refusal is the unreadable parcelable, not a silent send: {error:?}"
         );
-        let state = mutable.atms.lock().expect("state");
+        let state = state_handle.lock().expect("state");
         let record = state.ams.intent_senders.record(binder).expect("record");
         assert!(
             record.sends.is_empty(),

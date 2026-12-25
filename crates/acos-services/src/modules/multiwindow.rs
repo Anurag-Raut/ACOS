@@ -17,7 +17,7 @@
 
 use acos_wm::{
     RectI, SplitPosition, TaskRecord, DEFAULT_TASK_ID, WINDOWING_MODE_FREEFORM,
-    WINDOWING_MODE_FULLSCREEN, WINDOWING_MODE_MULTI_WINDOW,
+    WINDOWING_MODE_FULLSCREEN, WINDOWING_MODE_MULTI_WINDOW, WINDOWING_MODE_PINNED,
 };
 use serde_json::{json, Value};
 
@@ -36,7 +36,7 @@ pub const MIN_SPLIT_RATIO: f64 = 0.2;
 /// Maximum allowed split ratio (fraction of the split axis).
 pub const MAX_SPLIT_RATIO: f64 = 0.8;
 
-const CONTROL_OPS: [ControlOp; 6] = [
+const CONTROL_OPS: [ControlOp; 10] = [
     ControlOp {
         name: "enter_split",
         args: "{top: \"<pkg>/.<Activity>\", bottom: \"<pkg>/.<Activity>\", orientation?: \"horizontal\"|\"vertical\" (default \"horizontal\"), ratio?: 0.2..=0.8 (default 0.5)} — two-activity split: `top` keeps its task in the first pane, `bottom` is launched adjacent into a second task in the other pane, both RESUMED, `top` focused and top-resumed; or {position?: \"top\"|\"bottom\"|\"left\"|\"right\" (default \"top\"), ratio?, task?: i32} for the single-task split. A `resizeableActivity=false` activity is refused with UNSUPPORTED_ACTIVITY_NOT_RESIZABLE",
@@ -58,8 +58,24 @@ const CONTROL_OPS: [ControlOp; 6] = [
         args: "{task?: i32} (or empty) — clear task bounds, restore WINDOWING_MODE_FULLSCREEN and deliver the full-screen activity override Configuration; a two-activity split keeps `top` full-screen and finishes the `bottom` activity; a freeform task returns to the full display",
     },
     ControlOp {
+        name: "enter_pip",
+        args: "none — pin the foreground activity in WINDOWING_MODE_PINNED (2) at the stock PiP default bounds using its stored PictureInPictureParams (or stock defaults), pause it with autoEnteringPip=true and queue the mode-2 window update; refused while a split or freeform is active, when the activity manifest lacks supportsPictureInPicture, or when nothing is resumed",
+    },
+    ControlOp {
+        name: "expand_pip",
+        args: "none — expand the pinned task back to fullscreen: clear its bounds, raise and focus it, resume its activity with ResumeActivity and deliver the mode-1 window update; refused when nothing is pinned",
+    },
+    ControlOp {
+        name: "close_pip",
+        args: "none — close the pinned task: clear its bounds and menu, finish its activity as stock does and deliver the finish command; refused when nothing is pinned",
+    },
+    ControlOp {
+        name: "pip_action",
+        args: "{index: i32} (0-based) — fire the enabled RemoteAction at `index` from the pinned activity's PictureInPictureParams through its PendingIntent, dismiss the menu and report the delivery result; refused when nothing is pinned, the index is out of range, the action is disabled or the sender is missing or cancelled",
+    },
+    ControlOp {
         name: "status",
-        args: "none — current multi-window state (`fullscreen`, `single_task`, `two_activity` or `freeform`), every pane's task bounds, activity, resumed and focused flags, freeform bounds with width/height/smallest dp, and transition count",
+        args: "none — current multi-window state (`fullscreen`, `single_task`, `two_activity`, `freeform` or `pinned`), every pane's task bounds, activity, resumed and focused flags, freeform bounds with width/height/smallest dp, the pinned PiP snapshot (task, bounds, params, menu state) only while pinned, and transition count",
     },
 ];
 
@@ -69,13 +85,13 @@ fn manifest_ref() -> &'static ModuleManifest {
         version: "1.0.0",
         summary: "real multi-window task bounds and windowing-mode transitions on the live WMS \
                   (two-activity split with multi-resume and per-task configuration, single-task \
-                  split, freeform task bounds with move/resize, resize and exit via the \
-                  ServiceHost guest-command outbox; `off` keeps fullscreen and refuses control \
-                  ops, no stub/scripted profile)",
+                  split, freeform task bounds with move/resize, resize and exit, and stock PiP \
+                  controls enter/expand/close/action via the ServiceHost guest-command outbox; \
+                  `off` keeps fullscreen and refuses control ops, no stub/scripted profile)",
         services: &[],
         replaces: &[],
         process_initializers: &[],
-        features: &[],
+        features: &["android.software.picture_in_picture"],
         providers: &[],
         broadcasts: &[],
         windows: &["TYPE_APPLICATION"],
@@ -156,6 +172,7 @@ pub struct MultiwindowModule {
     paired: Option<PairedSplit>,
     freeform: Option<ActiveFreeform>,
     transitions: u64,
+    atms: Option<std::sync::Weak<std::sync::Mutex<crate::atms::AtmsState>>>,
 }
 
 impl MultiwindowModule {
@@ -168,6 +185,7 @@ impl MultiwindowModule {
             paired: None,
             freeform: None,
             transitions: 0,
+            atms: None,
         }
     }
 
@@ -584,7 +602,225 @@ fn no_wms_error(op: &str) -> ServiceError {
     }
 }
 
+fn no_atms_error(op: &str) -> ServiceError {
+    ServiceError::UnsupportedAndroidApi {
+        interface: MODULE_ID.to_string(),
+        code: 0,
+        method: format!(
+            "{op}: requires a live ActivityTaskManager; this host has no ATMS state"
+        ),
+    }
+}
+
+fn pip_pinned(host: &ServiceHost) -> bool {
+    host.atms().is_some_and(|atms| {
+        atms.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pip
+            .pinned
+            .is_some()
+    })
+}
+
 impl MultiwindowModule {
+    fn enter_pip(&mut self, host: &mut ServiceHost, args: &Value) -> Result<Value> {
+        reject_unknown_keys(args, &[], "enter_pip")?;
+        if let Some(what) = self.split_or_freeform_active() {
+            return Err(ServiceError::IllegalState {
+                component: MODULE_ID,
+                detail: format!(
+                    "{what} is active; call `exit` before entering picture-in-picture"
+                ),
+            });
+        }
+        if host.wms().is_none() {
+            return Err(no_wms_error("enter_pip"));
+        }
+        let Some(atms) = host.atms() else {
+            return Err(no_atms_error("enter_pip"));
+        };
+        let transition = {
+            let mut guard = atms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.host_enter_picture_in_picture()?
+        };
+        self.transitions += 1;
+        host.push_guest_command(GuestCommand::Window {
+            task: transition.task_id,
+            process: transition.process,
+            rect: transition.bounds,
+            app_bounds: transition.app_bounds,
+            windowing_mode: transition.windowing_mode,
+            activity: Some(transition.activity.clone()),
+        });
+        let snapshot = {
+            let guard = atms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.picture_in_picture_snapshot()
+        };
+        let mut value = snapshot.unwrap_or_else(|| {
+            json!({
+                "mode": "pinned",
+                "active": true,
+                "task_id": transition.task_id,
+                "activity": transition.activity,
+                "process": transition.process,
+                "windowing_mode": transition.windowing_mode,
+                "in_picture_in_picture_mode": true,
+                "bounds": rect_json(transition.bounds),
+                "app_bounds": rect_json(transition.app_bounds),
+            })
+        });
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("entered".to_string(), json!(true));
+            obj.insert("transitions".to_string(), json!(self.transitions));
+        }
+        Ok(value)
+    }
+
+    fn expand_pip(&mut self, host: &mut ServiceHost, args: &Value) -> Result<Value> {
+        reject_unknown_keys(args, &[], "expand_pip")?;
+        if host.wms().is_none() {
+            return Err(no_wms_error("expand_pip"));
+        }
+        let Some(atms) = host.atms() else {
+            return Err(no_atms_error("expand_pip"));
+        };
+        let transition = {
+            let mut guard = atms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.host_expand_picture_in_picture()?
+        };
+        self.transitions += 1;
+        host.push_guest_command(GuestCommand::Window {
+            task: transition.task_id,
+            process: transition.process,
+            rect: transition.bounds,
+            app_bounds: transition.app_bounds,
+            windowing_mode: transition.windowing_mode,
+            activity: Some(transition.activity.clone()),
+        });
+        Ok(json!({
+            "mode": "fullscreen",
+            "expanded": true,
+            "task_id": transition.task_id,
+            "process": transition.process,
+            "activity": transition.activity,
+            "windowing_mode": transition.windowing_mode,
+            "in_picture_in_picture_mode": false,
+            "in_multi_window_mode": false,
+            "bounds": rect_json(transition.bounds),
+            "app_bounds": rect_json(transition.app_bounds),
+            "transitions": self.transitions,
+        }))
+    }
+
+    fn close_pip(&mut self, host: &mut ServiceHost, args: &Value) -> Result<Value> {
+        reject_unknown_keys(args, &[], "close_pip")?;
+        if host.wms().is_none() {
+            return Err(no_wms_error("close_pip"));
+        }
+        let Some(atms) = host.atms() else {
+            return Err(no_atms_error("close_pip"));
+        };
+        let transition = {
+            let mut guard = atms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.host_close_picture_in_picture()?
+        };
+        self.transitions += 1;
+        host.push_guest_command(GuestCommand::FinishActivity {
+            process: transition.process,
+            activity: transition.activity.clone(),
+        });
+        Ok(json!({
+            "mode": "fullscreen",
+            "closed": true,
+            "finished": true,
+            "task_id": transition.task_id,
+            "process": transition.process,
+            "activity": transition.activity,
+            "windowing_mode": transition.windowing_mode,
+            "in_picture_in_picture_mode": false,
+            "in_multi_window_mode": false,
+            "bounds": rect_json(transition.bounds),
+            "app_bounds": rect_json(transition.app_bounds),
+            "transitions": self.transitions,
+        }))
+    }
+
+    fn pip_action(&mut self, host: &mut ServiceHost, args: &Value) -> Result<Value> {
+        reject_unknown_keys(args, &["index"], "pip_action")?;
+        let Some(raw) = args.get("index").and_then(Value::as_i64) else {
+            return Err(bad_request(
+                "pip_action",
+                "missing required integer `index` (0-based remote action)".to_string(),
+            ));
+        };
+        let Ok(index) = usize::try_from(raw) else {
+            return Err(bad_request(
+                "pip_action",
+                format!("`index` must be a non-negative integer, got {raw}"),
+            ));
+        };
+        let Some(atms) = host.atms() else {
+            return Err(no_atms_error("pip_action"));
+        };
+        let action_count = {
+            let guard = atms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(pinned) = guard.pip.pinned.as_ref() else {
+                return Err(ServiceError::IllegalState {
+                    component: MODULE_ID,
+                    detail: "no task is pinned in picture-in-picture".to_string(),
+                });
+            };
+            guard
+                .pip
+                .params
+                .get(&pinned.token)
+                .map_or(0, |params| params.actions.len())
+        };
+        if index >= action_count {
+            return Err(bad_request(
+                "pip_action",
+                format!(
+                    "`index` {index} is out of range; the pinned task has {action_count} remote action(s)"
+                ),
+            ));
+        }
+        let outcome = {
+            let mut guard = atms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.host_pip_action(index)?
+        };
+        let snapshot = {
+            let guard = atms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.picture_in_picture_snapshot()
+        };
+        let mut value = json!({
+            "mode": "pinned",
+            "action": outcome.index,
+            "title": outcome.title,
+            "fired": true,
+            "start_result": outcome.start_result,
+            "sender": outcome.sender,
+            "menu_open": false,
+        });
+        if let (Some(snapshot), Some(obj)) = (snapshot, value.as_object_mut()) {
+            obj.insert("pip".to_string(), snapshot);
+        }
+        Ok(value)
+    }
+
     fn split_or_freeform_active(&self) -> Option<&'static str> {
         if self.paired.is_some() {
             Some("a two-activity split")
@@ -1172,7 +1408,7 @@ impl Module for MultiwindowModule {
 
     fn attach(
         &mut self,
-        _host: &mut ServiceHost,
+        host: &mut ServiceHost,
         profile: Profile,
         _config: &ModuleConfig,
     ) -> Result<()> {
@@ -1190,10 +1426,51 @@ impl Module for MultiwindowModule {
         self.active = None;
         self.paired = None;
         self.freeform = None;
+        if let Some(atms) = host.atms() {
+            self.atms = Some(std::sync::Arc::downgrade(&atms));
+            atms.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .supports_picture_in_picture = true;
+        } else {
+            self.atms = None;
+        }
         Ok(())
     }
 
     fn detach(&mut self, host: &mut ServiceHost) -> Result<()> {
+        self.atms = None;
+        let pinned = host.atms().and_then(|atms| {
+            atms.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pip
+                .pinned
+                .clone()
+        });
+        if let Some(atms) = host.atms() {
+            let mut guard = atms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.clear_picture_in_picture_state();
+            guard.supports_picture_in_picture = false;
+        }
+        if let Some(pinned) = pinned {
+            if let Some(wms) = host.wms() {
+                let display = {
+                    let guard = wms
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.display()
+                };
+                host.push_guest_command(GuestCommand::Window {
+                    task: pinned.task_id,
+                    process: pinned.process_tag,
+                    rect: display.frame,
+                    app_bounds: display.window_frame(),
+                    windowing_mode: WINDOWING_MODE_FULLSCREEN,
+                    activity: Some(pinned.activity),
+                });
+            }
+        }
         if let Some(split) = self.paired.take() {
             if let Some(wms) = host.wms() {
                 let (display, focused) = {
@@ -1261,7 +1538,25 @@ impl Module for MultiwindowModule {
                 ),
             });
         }
+        if pip_pinned(host)
+            && matches!(
+                op,
+                "enter_split" | "resize" | "enter_freeform" | "move_resize" | "exit"
+            )
+        {
+            return Err(ServiceError::IllegalState {
+                component: MODULE_ID,
+                detail: format!(
+                    "a task is pinned in picture-in-picture; call `expand_pip` or `close_pip` \
+                     before `{op}`"
+                ),
+            });
+        }
         match op {
+            "enter_pip" => self.enter_pip(host, args),
+            "expand_pip" => self.expand_pip(host, args),
+            "close_pip" => self.close_pip(host, args),
+            "pip_action" => self.pip_action(host, args),
             "enter_freeform" => self.enter_freeform(host, args),
             "move_resize" => self.move_resize_freeform(host, args),
             "enter_split" => {
@@ -1495,6 +1790,11 @@ impl Module for MultiwindowModule {
                     }
                     _ => None,
                 };
+                let pip_snapshot = host.atms().and_then(|atms| {
+                    atms.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .picture_in_picture_snapshot()
+                });
                 let tasks: Vec<Value> = wms
                     .as_ref()
                     .map(|wms| {
@@ -1528,12 +1828,14 @@ impl Module for MultiwindowModule {
                     }
                     return Ok(value);
                 }
-                Ok(json!({
+                let mut value = json!({
                     "module": MODULE_ID,
                     "profile": self.profile.as_str(),
                     "live_wms": wms.is_some(),
-                    "active": self.active.is_some() || self.paired.is_some(),
-                    "mode": if self.paired.is_some() {
+                    "active": pip_snapshot.is_some() || self.active.is_some() || self.paired.is_some(),
+                    "mode": if pip_snapshot.is_some() {
+                        "pinned"
+                    } else if self.paired.is_some() {
                         "two_activity"
                     } else if self.active.is_some() {
                         "single_task"
@@ -1543,18 +1845,32 @@ impl Module for MultiwindowModule {
                     "split": paired,
                     "position": self.active.map(|a| a.position.as_str()),
                     "ratio": self.active.map(|a| a.ratio),
-                    "windowing_mode": if self.paired.is_some() {
+                    "windowing_mode": if pip_snapshot.is_some() {
+                        WINDOWING_MODE_PINNED
+                    } else if self.paired.is_some() {
                         WINDOWING_MODE_MULTI_WINDOW
                     } else {
                         self.active
                             .map(|a| a.record.windowing_mode)
                             .unwrap_or(WINDOWING_MODE_FULLSCREEN)
                     },
-                    "bounds": self.active.map(|a| rect_json(a.record.bounds)),
-                    "app_bounds": self.active.map(|a| rect_json(a.record.app_bounds)),
+                    "bounds": if let Some(pip) = &pip_snapshot {
+                        pip.get("bounds").cloned()
+                    } else {
+                        self.active.map(|a| rect_json(a.record.bounds))
+                    },
+                    "app_bounds": if let Some(pip) = &pip_snapshot {
+                        pip.get("app_bounds").cloned()
+                    } else {
+                        self.active.map(|a| rect_json(a.record.app_bounds))
+                    },
                     "transitions": self.transitions,
                     "tasks": tasks,
-                }))
+                });
+                if let (Some(pip), Some(obj)) = (pip_snapshot, value.as_object_mut()) {
+                    obj.insert("pip".to_string(), pip);
+                }
+                Ok(value)
             }
             other => Err(ServiceError::ModuleRejected {
                 module: MODULE_ID,
@@ -1576,11 +1892,19 @@ impl Module for MultiwindowModule {
             report.reason = Some(
                 "real multi-window: WMS task bounds + activity override Configuration via \
                  ServiceHost guest-command outbox (two-activity split with multi-resume, \
-                 single-task split, freeform, resize, move_resize, exit)"
+                 single-task split, freeform, resize, move_resize, exit, and pinned \
+                 picture-in-picture enter/expand/close/action)"
                     .to_string(),
             );
-            report.details = Some(json!({
-                "active": self.split_or_freeform_active().is_some(),
+            let pip_snapshot = self.atms.as_ref().and_then(std::sync::Weak::upgrade).and_then(
+                |atms| {
+                    atms.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .picture_in_picture_snapshot()
+                },
+            );
+            let mut details = json!({
+                "active": pip_snapshot.is_some() || self.split_or_freeform_active().is_some(),
                 "two_activity": self.paired.is_some(),
                 "freeform": self.freeform.as_ref().map(|f| rect_json(f.record.bounds)),
                 "position": self.active.map(|a| a.position.as_str()),
@@ -1589,7 +1913,9 @@ impl Module for MultiwindowModule {
                     .as_ref()
                     .map(|p| p.ratio)
                     .or(self.active.map(|a| a.ratio)),
-                "windowing_mode": if self.paired.is_some() {
+                "windowing_mode": if pip_snapshot.is_some() {
+                    WINDOWING_MODE_PINNED
+                } else if self.paired.is_some() {
                     WINDOWING_MODE_MULTI_WINDOW
                 } else if self.freeform.is_some() {
                     WINDOWING_MODE_FREEFORM
@@ -1599,7 +1925,11 @@ impl Module for MultiwindowModule {
                         .unwrap_or(WINDOWING_MODE_FULLSCREEN)
                 },
                 "transitions": self.transitions,
-            }));
+            });
+            if let (Some(pip), Some(obj)) = (pip_snapshot, details.as_object_mut()) {
+                obj.insert("pip".to_string(), pip);
+            }
+            report.details = Some(details);
         }
         report
     }

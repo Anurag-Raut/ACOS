@@ -63,6 +63,7 @@ impl Drop for Scene {
 fn empty_pool(live: &acos_services::registry::LiveHandles) -> SecondaryPool {
     let none = PathBuf::new();
     let shared = SecondaryShared {
+        shared_mounts: None,
         root: ArtRoot {
             repo_root: none.clone(),
             sysroot: none.clone(),
@@ -88,8 +89,8 @@ fn empty_pool(live: &acos_services::registry::LiveHandles) -> SecondaryPool {
         keystore_env: None,
         control_session: String::new(),
         rotation: Arc::new(AtomicU8::new(0)),
-        media_shim: None,
-        media_session_props: None,
+        media_bridge: None,
+        session_props: None,
         app_data: none.clone(),
         net_session: None,
         net_join_token_file: None,
@@ -102,6 +103,7 @@ fn empty_pool(live: &acos_services::registry::LiveHandles) -> SecondaryPool {
         Arc::clone(&live.atms),
         Arc::clone(&live.intents),
         "dev.acos.fixtures.app".to_string(),
+        None,
         none.clone(),
         none,
     )
@@ -185,11 +187,18 @@ impl Scene {
 
     /// The app draws `window`: the pending tree is now in its next buffer.
     fn draw(&mut self, window: &mut Window) {
+        self.draw_with_color(window, [9, 9, 9, 255]);
+    }
+
+    fn draw_with_color(&mut self, window: &mut Window, rgba: [u8; 4]) {
         window.queued += 1;
         window.pending = false;
         self.draws += 1;
         self.draw_ms = host_ms();
-        self.store(window.ui, window.queued);
+        let mut buffer = Buf::solid(8, 8, 8, 0x77_0000_0000 + self.draws, rgba);
+        buffer.frame = window.queued;
+        self.rig
+            .apply(&mut transaction(&[buffered(window.ui.0, window.ui.1, 1, &buffer)]));
     }
 
     fn close(&mut self, window: &Window) {
@@ -247,6 +256,10 @@ impl Scene {
     }
 
     fn settle(&mut self, mode: SettleMode, action: &Action) -> SettleEnd {
+        self.settle_for(mode, action, Duration::from_millis(400))
+    }
+
+    fn settle_for(&mut self, mode: SettleMode, action: &Action, timeout: Duration) -> SettleEnd {
         wait_for_settled_observation(
             &mut self.child,
             &mut self.cgroup,
@@ -257,7 +270,7 @@ impl Scene {
                 secondary: &mut self.pool,
                 pending_spawns: None,
             },
-            Instant::now() + Duration::from_millis(400),
+            Instant::now() + timeout,
             action.generation,
             action.seq,
             None,
@@ -308,6 +321,271 @@ impl Scene {
         self.sample(0, "a", &[&a]);
         a
     }
+}
+
+#[test]
+fn a_cached_baseline_is_captured_again_when_c1_moved_on() {
+    let mut s = Scene::new();
+    let app = s.session(0);
+    let mut a = s.first_screen(app);
+    let mut cache = None;
+    let (first, _, _, first_gen) =
+        action_baseline(&s.live, &s.probes, &mut cache, SettleMode::Strict);
+    assert_eq!(first, Some(cache.expect("cached baseline").1));
+    s.draw_with_color(&mut a, [200, 10, 10, 255]);
+    let (second, _, _, second_gen) =
+        action_baseline(&s.live, &s.probes, &mut cache, SettleMode::Strict);
+    assert!(second_gen > first_gen);
+    assert_ne!(second, first);
+    let expected = s
+        .live
+        .compositor
+        .lock()
+        .unwrap()
+        .capture_latest()
+        .map(|frame| frame.pixel_hash);
+    assert_eq!(second, expected);
+    assert_eq!(
+        cache.map(|(revision, _)| revision),
+        Some(composite_revision(&s.live))
+    );
+}
+
+/// A toast that vanishes stores no buffer. The picture from before must not be
+/// the baseline of the next action, or a no-op tap would "change" the screen.
+#[test]
+fn a_window_that_vanished_is_not_in_the_next_baseline() {
+    let mut s = Scene::new();
+    let app = s.session(0);
+    s.first_screen(app);
+    let mut cache = None;
+    let (plain, _, _, _) = action_baseline(&s.live, &s.probes, &mut cache, SettleMode::Strict);
+    let mut toast = s.open_type(app, "Toast", 2005);
+    s.draw_with_color(&mut toast, [200, 10, 10, 255]);
+    let (shown, _, _, stores) =
+        action_baseline(&s.live, &s.probes, &mut cache, SettleMode::Strict);
+    assert_ne!(shown, plain);
+
+    s.close(&toast);
+    let (fast, _, _, _) = action_baseline(&s.live, &s.probes, &mut cache, SettleMode::Fast);
+    assert_eq!(fast, None, "fast takes no capture, so it knows no hash");
+    let (after, _, _, stores_after) =
+        action_baseline(&s.live, &s.probes, &mut cache, SettleMode::Strict);
+    assert_eq!(stores_after, stores, "no buffer was stored");
+    assert_eq!(after, plain);
+    assert_eq!(pixels_changed_since(&s.live, after), Some(false));
+}
+
+#[test]
+fn the_live_view_shows_a_window_that_vanished_and_skips_an_unmoved_screen() {
+    let mut s = Scene::new();
+    let app = s.session(0);
+    s.first_screen(app);
+    let mut toast = s.open_type(app, "Toast", 2005);
+    s.draw_with_color(&mut toast, [200, 10, 10, 255]);
+    let source = live_view_source(
+        Arc::clone(&s.live.compositor),
+        Arc::new(std::sync::OnceLock::new()),
+    );
+    let shown = source().expect("the first picture");
+    assert!(source().is_none(), "nothing moved");
+    s.close(&toast);
+    let gone = source().expect("the picture without the toast");
+    assert!(gone.seq > shown.seq);
+    assert_eq!(gone.generation, shown.generation, "no buffer was stored");
+    assert_ne!(gone.rgba, shown.rgba);
+}
+
+#[test]
+fn an_unmoved_screen_keeps_the_captured_baseline() {
+    let mut s = Scene::new();
+    let app = s.session(0);
+    s.first_screen(app);
+    let mut cache = Some((composite_revision(&s.live), 42));
+    for mode in BOTH {
+        let (hash, _, _, _) = action_baseline(&s.live, &s.probes, &mut cache, mode);
+        assert_eq!(hash, Some(42), "no new capture: {}", mode.as_str());
+    }
+}
+
+fn pip_rule(goal: PipGoal, pinned: &Window) -> PipRule {
+    PipRule {
+        pinned: 0,
+        windows: vec![pinned.id],
+        goal,
+        mode: SettleMode::Strict,
+        walk_floor_ns: acos_services::display_events::now_ns(),
+        publish_ms: host_ms(),
+        min_seq: 0,
+        removed: false,
+    }
+}
+
+impl Scene {
+    fn settle_pip(&mut self, rule: PipRule) -> PipSettle {
+        settle_host_pip(
+            &self.live,
+            &self.probes,
+            &mut self.child,
+            &mut SettleContext {
+                guest_stdin: &mut None,
+                secondary: &mut self.pool,
+                pending_spawns: None,
+            },
+            rule,
+            Instant::now() + Duration::from_millis(120),
+        )
+        .unwrap_or_else(|status| panic!("the guest did not run: {status}"))
+    }
+}
+
+#[test]
+fn a_pip_action_is_not_settled_before_the_app_reacts() {
+    let mut s = Scene::new();
+    let app = s.session(0);
+    let mut a = s.first_screen(app);
+    let mut cache = None;
+    let (before, _, _, _) = action_baseline(&s.live, &s.probes, &mut cache, SettleMode::Strict);
+    std::thread::sleep(Duration::from_millis(3));
+    let rule = pip_rule(PipGoal::Reaction, &a);
+    s.sample(0, "a", &[&a]);
+    let early = s.settle_pip(rule);
+    assert_eq!(early.reason.as_deref(), Some("no-draw-after-action"));
+
+    let rule = pip_rule(PipGoal::Reaction, &a);
+    std::thread::sleep(Duration::from_millis(3));
+    s.draw_with_color(&mut a, [200, 10, 10, 255]);
+    s.sample(0, "late", &[&a]);
+    let late = s.settle_pip(rule);
+    assert_eq!(late.reason, None);
+    assert_eq!(late.sample.expect("a tree").tree["nodes"][0]["id"], "late");
+    assert_ne!(late.frame.map(|frame| frame.change_hash), before);
+}
+
+#[test]
+fn a_host_only_pip_gesture_binds_a_real_frame_with_no_draw() {
+    let mut s = Scene::new();
+    let app = s.session(0);
+    let mut a = s.first_screen(app);
+    let rule = pip_rule(PipGoal::Frame, &a);
+    let stale = s.settle_pip(rule);
+    assert_eq!(
+        stale.reason.as_deref(),
+        Some("probe-floor"),
+        "a tree from before the gesture"
+    );
+
+    let rule = pip_rule(PipGoal::Frame, &a);
+    a.pending = true;
+    s.sample(0, "a", &[&a]);
+    let behind = s.settle_pip(rule);
+    assert_eq!(behind.reason.as_deref(), Some(WINDOW_FRAME_BEHIND));
+
+    let rule = pip_rule(PipGoal::Frame, &a);
+    a.pending = false;
+    s.sample(0, "a", &[&a]);
+    let bound = s.settle_pip(rule);
+    assert_eq!(bound.reason, None);
+    assert!(bound.frame.is_some() && bound.sample.is_some());
+}
+
+#[test]
+fn a_pip_close_settles_on_the_screen_below_the_removed_window() {
+    let mut s = Scene::new();
+    let app = s.session(0);
+    let below = s.first_screen(app);
+    let mut pinned = s.open(app, "P");
+    s.draw(&mut pinned);
+    s.sample(0, "both", &[&below, &pinned]);
+
+    let rule = pip_rule(PipGoal::Removed, &pinned);
+    s.sample(0, "both", &[&below, &pinned]);
+    let early = s.settle_pip(rule);
+    assert_eq!(early.reason.as_deref(), Some("window-not-removed"));
+
+    s.close(&pinned);
+    let mut rule = pip_rule(PipGoal::Removed, &pinned);
+    rule.removed = true;
+    s.sample(0, "below", &[&below]);
+    let closed = s.settle_pip(rule);
+    assert_eq!(closed.reason, None);
+    assert_eq!(closed.sample.expect("a tree").tree["nodes"][0]["id"], "below");
+}
+
+#[test]
+fn a_strict_timeout_without_a_baseline_reports_no_pixel_claim() {
+    let mut s = Scene::new();
+    let app = s.session(0);
+    let mut a = s.first_screen(app);
+    let tap = s.act();
+    let b = s.open(app, "B");
+    s.draw(&mut a);
+    s.sample(0, "b", &[&a, &b]);
+    match s.settle_for(SettleMode::Strict, &tap, Duration::from_millis(80)) {
+        SettleEnd::Timeout { timing, .. } => {
+            assert_eq!(timing.reason.as_deref(), Some(WINDOW_UNDRAWN));
+            assert_eq!(timing.pixels_changed, None);
+        }
+        SettleEnd::Settled(settled) => panic!(
+            "bound tree by {} while B was undrawn",
+            settled.timing.bound
+        ),
+        _ => panic!("the guest did not run"),
+    }
+}
+
+#[test]
+fn strict_wait_leaves_pixels_changed_to_the_returned_frame() {
+    let mut s = Scene::new();
+    let app = s.session(0);
+    let mut a = s.first_screen(app);
+    let tap = s.act();
+    s.draw(&mut a);
+    s.sample(0, "a2", &[&a]);
+    match s.settle(SettleMode::Strict, &tap) {
+        SettleEnd::Settled(settled) => {
+            assert_eq!(settled.timing.pixels_changed, None);
+        }
+        SettleEnd::Timeout { timing, .. } => {
+            panic!("strict settle timed out: {:?}", timing.reason)
+        }
+        _ => panic!("the guest did not run"),
+    }
+}
+
+#[test]
+fn a_strict_result_after_the_deadline_is_a_timeout() {
+    let mut s = Scene::new();
+    let app = s.session(0);
+    let mut a = s.first_screen(app);
+    let tap = s.act();
+    s.draw(&mut a);
+    s.sample(0, "a2", &[&a]);
+    match s.settle_for(SettleMode::Strict, &tap, Duration::from_millis(26)) {
+        SettleEnd::Timeout { timing, .. } => {
+            assert_eq!(timing.bound, "timeout");
+        }
+        SettleEnd::Settled(settled) => panic!(
+            "settled after the deadline via {} at {:?}",
+            settled.timing.bound, settled.probe.tree
+        ),
+        _ => panic!("the guest did not run"),
+    }
+}
+
+#[test]
+fn a_failed_frame_check_is_never_settled_in_fast_observe() {
+    let mut settle = serde_json::json!({
+        "mode": "fast",
+        "settled": true,
+        "bound": "probe-fresh",
+    });
+    mark_frame_blocked(&mut settle, WINDOW_UNDRAWN);
+    assert_eq!(settle["settled"], serde_json::json!(false));
+    assert_eq!(settle["bound"], serde_json::json!("timeout"));
+    assert_eq!(settle["frame_bound"], serde_json::json!(false));
+    assert_eq!(settle["frame_block"], serde_json::json!(WINDOW_UNDRAWN));
+    assert_eq!(settle["reason"], serde_json::json!(WINDOW_UNDRAWN));
 }
 
 #[test]
@@ -745,4 +1023,85 @@ fn a_foreground_change_during_the_lock_wait_blocks_the_capture() {
         });
         assert_eq!(block, Some(FOREGROUND_CHANGED), "{}", mode.as_str());
     }
+}
+
+/// The windows of an ended process are gone, so C1 has no frame. That is the end
+/// of the guest, not a frame that is still to come.
+#[test]
+fn an_ended_primary_process_is_told_from_a_missing_frame() {
+    let s = Scene::new();
+    let mut atms = s.live.atms.lock().unwrap();
+    atms.attach_application_for(0, 1, 1, "dev.acos.fixtures.app");
+    drop(atms);
+    assert!(!primary_process_gone(&s.live));
+    s.live.atms.lock().unwrap().process_died(0);
+    assert!(primary_process_gone(&s.live));
+}
+
+/// A fast launch asks while its first draw is still on its way to C1.
+#[test]
+fn a_fast_launch_waits_for_the_frame_of_its_first_tree() {
+    let mut s = Scene::new();
+    let app = s.session(0);
+    let mut a = s.open(app, "A");
+    s.sample(0, "a", &[&a]);
+    let mut ask = |await_frame, draw: bool| {
+        let Scene { rig, child, cgroup, live, probes, pool, .. } = &mut s;
+        let buffer = Buf::solid(8, 8, 8, 0x77_0000_0001, [9, 9, 9, 255]);
+        std::thread::scope(|scope| {
+            if draw {
+                a.queued = 1;
+                let ui = a.ui;
+                scope.spawn(move || {
+                    std::thread::sleep(Duration::from_millis(30));
+                    rig.apply(&mut transaction(&[buffered(ui.0, ui.1, 1, &buffer)]));
+                });
+            }
+            let end = wait_for_fast_tree(
+                child,
+                cgroup,
+                live,
+                probes,
+                &mut SettleContext {
+                    guest_stdin: &mut None,
+                    secondary: pool,
+                    pending_spawns: None,
+                },
+                Instant::now() + Duration::from_millis(if draw { 5_000 } else { 60 }),
+                0,
+                await_frame,
+            );
+            match end {
+                FastTreeEnd::Ready(probe, read) => (probe.seq, read),
+                _ => panic!("the sample is usable"),
+            }
+        })
+    };
+    assert!(ask(false, false).1.is_none(), "other fast trees do not wait");
+    let (seq, missed) = ask(true, false);
+    assert_eq!(missed.expect("read").0, Some(WINDOW_UNDRAWN));
+    let (same, bound) = ask(true, true);
+    let (block, frame) = bound.expect("read");
+    assert_eq!((same, block), (seq, None));
+    assert_eq!(frame.map(|f| f.frame_number), Some(1));
+}
+
+#[test]
+fn a_timed_out_tree_waits_for_its_own_frame() {
+    let mut s = Scene::new();
+    let app = s.session(0);
+    let mut a = s.first_screen(app);
+    a.pending = true;
+    s.sample(0, "spinner", &[&a]);
+    let (_, block) = latest_probe_with_frame(&s.live, &s.probes).expect("a sample");
+    assert_eq!(block, Some(WINDOW_FRAME_BEHIND), "no frame comes");
+
+    let live = s.live.clone();
+    let probes = Arc::clone(&s.probes);
+    let waiter = std::thread::spawn(move || latest_probe_with_frame(&live, &probes));
+    std::thread::sleep(Duration::from_millis(10));
+    s.draw(&mut a);
+    let (sample, block) = waiter.join().expect("waiter").expect("a sample");
+    assert_eq!(block, None);
+    assert_eq!(sample.tree["nodes"][0]["id"], "spinner");
 }

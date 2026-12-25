@@ -157,7 +157,7 @@ def sel_value(selector):
 
 def value_matches(mode, expected, actual):
     if actual is None:
-        actual = ""
+        return False
     actual = str(actual)
     if mode == "exact":
         return actual == expected
@@ -166,6 +166,13 @@ def value_matches(mode, expected, actual):
     if mode == "regex":
         return re.search(expected, actual) is not None
     return False
+
+
+def log_patterns_match(patterns, msgs):
+    if not patterns:
+        return False, []
+    matched = [p for p in patterns if any(re.search(p, m) for m in msgs)]
+    return len(matched) == len(patterns), matched
 
 
 # ---------------------------------------------------------------------------
@@ -646,11 +653,14 @@ def replay_phone(args, doc, steps, out_dir):
                 log_seen.update(all_lines)
                 patterns = value.get("patterns") or []
                 msgs = [ln.split("): ", 1)[-1] if "): " in ln else ln for ln in lines]
-                matched = [p for p in patterns if any(re.search(p, m) for m in msgs)]
+                ok, matched = log_patterns_match(patterns, msgs)
                 rec["assertion"] = {"kind": "log", "expected": patterns,
-                                    "passed": len(matched) == len(patterns),
+                                    "passed": ok,
                                     "matched": matched, "lines": lines[-40:]}
-                if len(matched) != len(patterns):
+                if not patterns:
+                    rec["status"] = "fail"
+                    rec["error"] = "LOG_PATTERNS_EMPTY"
+                elif len(matched) != len(patterns):
                     rec["status"] = "pass_with_failure" if rec["status"] == "pass" else rec["status"]
                     rec["error"] = rec["error"] or "LOG_PATTERN_MISSING"
                     rec["note"] = ("logcat on the phone is a global buffer; a missing pattern "

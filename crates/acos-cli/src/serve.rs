@@ -103,6 +103,10 @@ pub struct ServeArgs {
     /// refused at startup; there is no silent fallback.
     #[arg(long, default_value = "art", value_name = "art|rust-vm")]
     pub engine: String,
+
+    /// Expose live sessions as local adb emulator devices (`docs/ADB.md`).
+    #[arg(long)]
+    pub adb: bool,
 }
 
 /// Run `acos serve`.
@@ -193,6 +197,22 @@ pub fn run(args: ServeArgs) -> ExitCode {
     };
     engine.set_serve_socket(serve_socket);
     let engine = Arc::new(engine);
+    let adb_manager = if args.adb {
+        let root = daemon::runtime_dir().join("adb-devices");
+        match crate::adb::AdbManager::start(&engine, root) {
+            Ok(adb) => {
+                engine.set_adb(Arc::clone(&adb));
+                Some(adb)
+            }
+            Err(error) => {
+                eprintln!("acos serve: adb: {error}");
+                let _ = std::fs::remove_file(&socket);
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
     let shared = Arc::new(SharedState {
         last_activity: Mutex::new(Instant::now()),
         active: AtomicUsize::new(0),
@@ -213,17 +233,20 @@ pub fn run(args: ServeArgs) -> ExitCode {
                 "art_artifacts": artifacts_root.display().to_string(),
                 "owner_pid": args.owner_pid,
                 "auto_started": args.auto_started,
+                "adb": args.adb,
+                "adb_device": adb_manager.as_ref().map_or(Value::Null, |adb| adb.permanent()),
                 // REL3D: the identity every client compares against.
                 "identity": engine.identity(),
             })
         );
     }
     eprintln!(
-        "acos serve: listening on {} (engine={}, idle={}s, max_sessions={})",
+        "acos serve: listening on {} (engine={}, idle={}s, max_sessions={}{})",
         socket.display(),
         default_engine.as_str(),
         args.idle_timeout,
-        args.max_sessions
+        args.max_sessions,
+        if args.adb { ", adb=on" } else { "" }
     );
 
     // P8: the socket is bound and listening, so the daemon is ready exactly as
@@ -278,6 +301,7 @@ pub fn run(args: ServeArgs) -> ExitCode {
                 });
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                engine.reap_ended();
                 // Block until a connection arrives. A connection wakes poll
                 // immediately, so the timeout only bounds the idle-exit check
                 // (seconds granularity). H4: 1 s, not 50 ms, removes a 20/s
@@ -337,6 +361,7 @@ pub fn run(args: ServeArgs) -> ExitCode {
         if shared.active.load(Ordering::SeqCst) == 0
             && engine.session_count() == 0
             && idle_elapsed >= idle
+            && engine.adb().map_or(true, |adb| adb.idle_for() >= idle)
         {
             eprintln!("acos serve: idle for {idle:?}; exiting");
             break;
@@ -650,7 +675,7 @@ fn context_for(args: &Value) -> acos_mcp::CallContext {
 /// directory another user owns or can read, so `ensure_private_dir` refuses
 /// instead of chmod-ing someone else's path. An explicit `--socket` parent is
 /// still created 0700 as before (the caller chose it).
-fn prepare_runtime_dir(dir: &std::path::Path) -> std::io::Result<()> {
+pub(crate) fn prepare_runtime_dir(dir: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     if dir == daemon::runtime_dir() {
         return daemon::ensure_private_dir(dir);

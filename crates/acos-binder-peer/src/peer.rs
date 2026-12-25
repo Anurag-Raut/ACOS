@@ -41,8 +41,9 @@ use acos_parcel::{BinderId, BinderKind, FlatObject, Parcel};
 use acos_services::{codes, exception, registry, ServiceError, ServiceHost};
 
 use crate::protocol::{
-    Frame, F_DEATH, F_HELLO, F_REF, F_REP, F_REQ, F_RSP, F_TXN, INTERFACE_TRANSACTION,
-    PING_TRANSACTION, PROTOCOL_VERSION, REF_RELEASE, RSP_DEAD, TF_ONE_WAY, TF_STATUS_CODE,
+    Frame, F_DEATH, F_HELLO, F_REF, F_REP, F_REQ, F_RSP, F_TXN, F_UNREF, INTERFACE_TRANSACTION,
+    PING_TRANSACTION, PROTOCOL_VERSION, REF_RELEASE, RSP_DEAD, SUI_BRIDGE_TRANSACTION, TF_ONE_WAY,
+    TF_STATUS_CODE,
 };
 
 /// Bit 32 marks a driver wire handle (a Java local binder).
@@ -116,6 +117,19 @@ pub const LAUNCH_PUSH_REPLY: u32 = 2;
 /// thread as `IApplicationThread.scheduleTransaction` (P4b). The bytes are
 /// written by the framework's own `ClientTransaction.writeToParcel`.
 pub const LAUNCH_PUSH_TRANSACTION: u32 = 3;
+/// Mint a host-owned activity token (`register_activity_token`) and return it
+/// as a strong binder. The guest uses it for an activity it launches itself,
+/// so the framework keeps token identity (a `BinderProxy`, not a local
+/// `Binder`, which `ActivityThread.scheduleRelaunchActivityIfPossible`
+/// refuses).
+pub const LAUNCH_MINT_TOKEN: u32 = 4;
+/// `acos.launch` transaction: an activity resumed that the guest did not start
+/// itself, or the foreground one finished. The reply lists the live activities of
+/// the process, top first ([`acos_services::atms::AtmsState::foreground_chain`]).
+pub const LAUNCH_FOREGROUND_CHAIN: u32 = 5;
+/// `acos.launch` transaction: whether the host recorded the activity token as
+/// finished.
+pub const LAUNCH_ACTIVITY_FINISHED: u32 = 6;
 /// `IApplicationThread.scheduleTransaction` transaction code (API 34).
 pub const SCHEDULE_TRANSACTION_CODE: u32 = 54;
 
@@ -171,6 +185,9 @@ impl UnsupportedRecord {
 struct LaunchState {
     /// `IApplicationThread.bindApplication` bytes stashed by the guest.
     bind: Option<Vec<u8>>,
+    /// Where `bind` holds the null watcher and the null `UiAutomation` binder
+    /// of an instrumented process.
+    bind_nodes: Option<(usize, usize)>,
     /// The `IDisplayManager.getDisplayInfo` reply, marshalled by the
     /// framework's own `DisplayInfo.writeToParcel` in the guest.
     display_reply: Option<Vec<u8>>,
@@ -441,7 +458,32 @@ pub struct Peer {
     authorized: HashMap<u32, AuthorizedProcess>,
     /// When true, connections must present a launcher-authorized identity.
     enforce_authorized_processes: bool,
+    /// The FUSE mounts of shared storage that the serve loop watches.
+    shared_mounts: Option<std::sync::Arc<acos_services::shared_storage::SharedMounts>>,
+    /// The `am instrument` run of this session, when it has one.
+    instrumentation: Option<InstrumentationSeat>,
 }
+
+/// The peer half of one instrumentation run: its nodes and the injections
+/// whose caller still waits for the window.
+struct InstrumentationSeat {
+    run: acos_services::instrumentation::Instrumentation,
+    injector: acos_services::instrumentation::Injector,
+    watcher: BinderId,
+    ui_automation: BinderId,
+    waiting: Vec<WaitingInjection>,
+}
+
+/// One `WAIT_FOR_FINISHED` injection without an answer.
+struct WaitingInjection {
+    caller_seq: u32,
+    token: BinderId,
+    seq: u32,
+    deadline: Instant,
+}
+
+/// How often the peer reads the acks while a test waits for its input event.
+const INJECTION_POLL: std::time::Duration = std::time::Duration::from_millis(2);
 
 impl std::fmt::Debug for Peer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -507,7 +549,34 @@ impl Peer {
             foreign_released: 0,
             authorized: HashMap::new(),
             enforce_authorized_processes: false,
+            shared_mounts: None,
+            instrumentation: None,
         }
+    }
+
+    /// Make the primary process an instrumented one: its `bindApplication`
+    /// carries the run's watcher and `UiAutomation` nodes, and it may inject
+    /// input through `IInputManager`.
+    pub fn set_instrumentation(
+        &mut self,
+        run: acos_services::instrumentation::Instrumentation,
+        input: acos_services::window_session::input_dispatch::InputHost,
+    ) {
+        use acos_services::instrumentation as instr;
+        let watcher = self
+            .host
+            .register_dynamic(instr::WATCHER_DESCRIPTOR, run.watcher());
+        let ui_automation = self.host.register_dynamic(
+            instr::UI_AUTOMATION_DESCRIPTOR,
+            Box::new(instr::RefusedUiAutomation),
+        );
+        self.instrumentation = Some(InstrumentationSeat {
+            run,
+            injector: instr::Injector::new(input),
+            watcher,
+            ui_automation,
+            waiting: Vec::new(),
+        });
     }
 
     /// The host (tests/inspection).
@@ -779,6 +848,22 @@ impl Peer {
             .get_mut(tag as usize)
             .and_then(Option::as_mut)
             .map(|c| &mut c.launch)
+    }
+
+    /// Let the serve loop start the shared storage of a process on its first use.
+    pub fn set_shared_mounts(
+        &mut self,
+        mounts: std::sync::Arc<acos_services::shared_storage::SharedMounts>,
+    ) {
+        self.shared_mounts = Some(mounts);
+    }
+
+    /// The mounts that [`Self::set_shared_mounts`] attached.
+    #[must_use]
+    pub fn shared_mounts(
+        &self,
+    ) -> Option<&std::sync::Arc<acos_services::shared_storage::SharedMounts>> {
+        self.shared_mounts.as_ref()
     }
 
     /// Turn on strict process authorization. When enabled, a connection is
@@ -1284,6 +1369,21 @@ impl Peer {
                 }
                 return out;
             }
+            F_UNREF => {
+                if frame.target & NODE_TAG != 0 {
+                    self.host
+                        .guest_released_node(BinderId(frame.target & !NODE_TAG));
+                } else {
+                    let record = UnsupportedRecord {
+                        descriptor: "<unref>".into(),
+                        code: frame.code,
+                        method: "unref".into(),
+                        error: codes::UNSUPPORTED_ANDROID_API.into(),
+                        message: format!("unref target {:#x} is not a host node", frame.target),
+                    };
+                    self.log_unsupported(&record);
+                }
+            }
             F_REQ => {
                 // A transaction addressed to a synthetic foreign node belongs to
                 // another process (MPROC3 step 3c): forward it to the owner and
@@ -1386,13 +1486,12 @@ impl Peer {
         // dereference inside `ActivityThread.handleCreateService` — measured,
         // the bind-only scenario failed with exactly that NPE before this
         // order was fixed.
-        for frame in self.take_launch_delivery(tag) {
-            out.push((tag, frame));
-        }
+        out.extend(self.take_launch_delivery(tag));
         out.extend(self.take_delivery_frames());
         out.extend(self.take_ref_frames());
         out.extend(self.take_host_transactions());
         out.extend(self.take_death_frames());
+        out.extend(self.take_finished_injections());
         // BINDERPID: every frame leaving the peer carries its sender. A delivery
         // the peer originated is a `system_server` transaction (uid 1000); a
         // relayed guest -> guest transaction already stamped the real caller in
@@ -1601,6 +1700,7 @@ impl Peer {
             return (tag, reply);
         }
         let data = import_parcel_for(tag, frame);
+        self.host.share_layer_handles(&data.binder_ids());
         let exported = self.export_for_process(owner, &data);
         let one_way = frame.flags & TF_ONE_WAY != 0;
         let seq = self.next_txn_seq;
@@ -1645,6 +1745,7 @@ impl Peer {
             return Some((caller, reply));
         }
         let data = import_parcel_for(owner, frame);
+        self.host.share_layer_handles(&data.binder_ids());
         let exported = self.export_for_process(caller, &data);
         let base = Frame::plain(F_RSP, caller_seq, 0, 0, 0, Vec::new());
         Some((caller, frame_from_parcel(F_RSP, &base, &exported)))
@@ -1791,6 +1892,22 @@ impl Peer {
                 Vec::new(),
             ));
         }
+        if frame.code == SUI_BRIDGE_TRANSACTION
+            && frame.target & NODE_TAG != 0
+            && self
+                .host
+                .descriptor_of(BinderId(frame.target & !NODE_TAG))
+                == Some("android.app.IActivityManager")
+        {
+            return Some(Frame::plain(
+                F_RSP,
+                frame.seq,
+                0,
+                frame.flags,
+                frame.target,
+                Vec::new(),
+            ));
+        }
         if frame.target == 0 {
             return Some(self.service_manager(tag, frame));
         }
@@ -1801,6 +1918,9 @@ impl Peer {
             }
             if host_id == LAUNCH_NODE {
                 return Some(self.launch_push(tag, frame));
+            }
+            if let Some(answer) = self.instrumentation_call(tag, frame) {
+                return answer;
             }
             return Some(self.service_transaction(tag, frame, host_id));
         }
@@ -1820,6 +1940,148 @@ impl Peer {
                 handle: frame.target,
             },
         ))
+    }
+
+    /// Serve the calls that only an instrumented process may make: input
+    /// injection, `addInstrumentationResults` and `finishInstrumentation`.
+    ///
+    /// `None` means the call is not one of them. `Some(None)` means the reply
+    /// follows later, from [`Self::take_finished_injections`]: the window that
+    /// handles the event may call the system before it finishes the event, so
+    /// the peer must not block here.
+    fn instrumentation_call(&mut self, tag: u32, frame: &Frame) -> Option<Option<Frame>> {
+        if tag != crate::protocol::TAG_PRIMARY {
+            return None;
+        }
+        self.instrumentation.as_ref()?;
+        let mut data = import_parcel_for(tag, frame);
+        let descriptor = data.peek_interface_token().ok().flatten()?;
+        let method = acos_aidl::lookup(&descriptor, frame.code)?.name.clone();
+        let answer = match (descriptor.as_str(), method.as_str()) {
+            ("android.hardware.input.IInputManager", "injectInputEvent") => {
+                self.inject_input(frame, &mut data, false)
+            }
+            ("android.hardware.input.IInputManager", "injectInputEventToTarget") => {
+                self.inject_input(frame, &mut data, true)
+            }
+            ("android.app.IActivityManager", "addInstrumentationResults") => {
+                self.instrumentation_results(false, &mut data)
+            }
+            ("android.app.IActivityManager", "finishInstrumentation") => {
+                self.instrumentation_results(true, &mut data)
+            }
+            _ => return None,
+        };
+        self.service_calls.push(ServiceCall {
+            descriptor: descriptor.clone(),
+            code: frame.code,
+            method,
+        });
+        self.bound_service_calls();
+        Some(match answer {
+            Ok(reply) => reply.map(|parcel| frame_from_parcel(F_RSP, frame, &parcel)),
+            Err(err) => {
+                self.record_error_at(Some(&descriptor), frame.code, &err);
+                Some(self.error_reply(frame, &err))
+            }
+        })
+    }
+
+    fn instrumentation_results(
+        &mut self,
+        finish: bool,
+        data: &mut Parcel,
+    ) -> Result<Option<Parcel>, ServiceError> {
+        data.enforce_interface("android.app.IActivityManager")?;
+        if let Some(seat) = &self.instrumentation {
+            seat.run.activity_manager_call(finish, data)?;
+        }
+        let mut reply = Parcel::new();
+        exception::write_no_exception(&mut reply);
+        Ok(Some(reply))
+    }
+
+    /// Publish one injected event. `Ok(None)` parks the caller until the
+    /// window finishes the event.
+    fn inject_input(
+        &mut self,
+        frame: &Frame,
+        data: &mut Parcel,
+        to_target: bool,
+    ) -> Result<Option<Parcel>, ServiceError> {
+        use acos_services::instrumentation::{InjectRequest, Injected, INJECTION_TIMEOUT};
+        data.enforce_interface("android.hardware.input.IInputManager")?;
+        let request = InjectRequest::read(data, to_target)?;
+        let target = self
+            .instrumentation
+            .as_mut()
+            .and_then(|seat| seat.injector.target(&request));
+        let mut reply = Parcel::new();
+        if let Some((token, _)) = target.filter(|_| request.target_uid != -1) {
+            let owner = self
+                .host
+                .binder_owner(token)
+                .and_then(|owner| self.process_uid(owner));
+            if owner.is_some_and(|uid| uid != request.target_uid) {
+                exception::write_exception(
+                    &mut reply,
+                    exception::EX_ILLEGAL_ARGUMENT,
+                    &format!(
+                        "Targeted input event injection from pid {} was not directed at a window \
+                         owned by uid {}.",
+                        frame.sender_pid, request.target_uid
+                    ),
+                )?;
+                return Ok(Some(reply));
+            }
+        }
+        let injected = match (self.instrumentation.as_mut(), target) {
+            (Some(seat), Some(target)) => match seat.injector.publish(&request, target) {
+                Injected::Pending { token, seq } => {
+                    seat.waiting.push(WaitingInjection {
+                        caller_seq: frame.seq,
+                        token,
+                        seq,
+                        deadline: Instant::now() + INJECTION_TIMEOUT,
+                    });
+                    return Ok(None);
+                }
+                Injected::Done(result) => result,
+            },
+            _ => false,
+        };
+        exception::write_no_exception(&mut reply);
+        reply.write_int32(i32::from(injected));
+        Ok(Some(reply))
+    }
+
+    /// The replies of the injections that ended since the last turn: `true`
+    /// when the window finished the event, `false` after the AOSP time limit.
+    fn take_finished_injections(&mut self) -> Vec<(u32, Frame)> {
+        let Some(seat) = self.instrumentation.as_mut() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let injector = &seat.injector;
+        seat.waiting.retain(|waiting| {
+            let finished = injector.is_finished(waiting.token, waiting.seq);
+            if !finished && Instant::now() < waiting.deadline {
+                return true;
+            }
+            let mut reply = Parcel::new();
+            exception::write_no_exception(&mut reply);
+            reply.write_int32(i32::from(finished));
+            let request = Frame {
+                seq: waiting.caller_seq,
+                ..Default::default()
+            };
+            out.push((
+                crate::protocol::TAG_PRIMARY,
+                frame_from_parcel(F_RSP, &request, &reply),
+            ));
+            false
+        });
+        out
     }
 
     /// `IBinder::INTERFACE_TRANSACTION`: answer the node's AIDL descriptor.
@@ -2143,6 +2405,14 @@ impl Peer {
         let descriptor = descriptor.map_or_else(|| "<unknown>".to_string(), str::to_string);
         let method = acos_aidl::lookup(&descriptor, code)
             .map(|m| m.name.clone())
+            .or_else(|| match err {
+                ServiceError::UnsupportedAndroidApi { method, .. }
+                    if !method.starts_with("tx_") =>
+                {
+                    Some(method.clone())
+                }
+                _ => None,
+            })
             .unwrap_or_else(|| format!("code {code}"));
         let record = UnsupportedRecord {
             descriptor,
@@ -2223,7 +2493,75 @@ impl Peer {
     /// are replayed verbatim later; nothing is invented in Rust.
     fn launch_push(&mut self, tag: u32, frame: &Frame) -> Frame {
         let mut data = import_parcel_for(tag, frame);
+        if frame.code == LAUNCH_MINT_TOKEN {
+            if let Err(err) = data.enforce_interface("dev.acos.art.ILaunch") {
+                let err: ServiceError = err.into();
+                self.record_error(frame, &mut data, &err);
+                return self.error_reply(frame, &err);
+            }
+            let token = self.host.register_activity_token(tag);
+            let auto_pip = if let Some(atms) = self.atms_service_mut() {
+                atms.note_host_minted_activity_token(token.0);
+                atms.take_local_launch_auto_pip(tag)
+            } else {
+                false
+            };
+            let mut reply = Parcel::new();
+            exception::write_no_exception(&mut reply);
+            reply.write_strong_binder(token);
+            reply.write_bool(auto_pip);
+            let exported = self.export_for_process(tag, &reply);
+            return frame_from_parcel(F_RSP, frame, &exported);
+        }
+        if frame.code == LAUNCH_FOREGROUND_CHAIN {
+            let parsed = data
+                .enforce_interface("dev.acos.art.ILaunch")
+                .and_then(|()| data.read_strong_binder());
+            let token = match parsed {
+                Ok(token) => token,
+                Err(err) => {
+                    let err: ServiceError = err.into();
+                    self.record_error(frame, &mut data, &err);
+                    return self.error_reply(frame, &err);
+                }
+            };
+            let chain = self
+                .atms_service_mut()
+                .map(|atms| atms.foreground_chain(tag, token.map_or(0, |token| token.0)))
+                .unwrap_or_default();
+            let mut reply = Parcel::new();
+            exception::write_no_exception(&mut reply);
+            reply.write_int32(i32::try_from(chain.len()).unwrap_or(0));
+            for token in chain {
+                reply.write_strong_binder(BinderId(token));
+            }
+            let exported = self.export_for_process(tag, &reply);
+            return frame_from_parcel(F_RSP, frame, &exported);
+        }
+        if frame.code == LAUNCH_ACTIVITY_FINISHED {
+            let parsed = data
+                .enforce_interface("dev.acos.art.ILaunch")
+                .and_then(|()| data.read_strong_binder());
+            let token = match parsed {
+                Ok(token) => token,
+                Err(err) => {
+                    let err: ServiceError = err.into();
+                    self.record_error(frame, &mut data, &err);
+                    return self.error_reply(frame, &err);
+                }
+            };
+            let finished = self
+                .atms_service_mut()
+                .map(|atms| atms.is_activity_finished(token.map_or(0, |token| token.0)))
+                .unwrap_or(false);
+            let mut reply = Parcel::new();
+            exception::write_no_exception(&mut reply);
+            reply.write_bool(finished);
+            let exported = self.export_for_process(tag, &reply);
+            return frame_from_parcel(F_RSP, frame, &exported);
+        }
         let mut reply = Parcel::new();
+        let mut bind_nodes = None;
         let parsed = (|| -> Result<(Option<(String, u32)>, Vec<u8>), ServiceError> {
             let mut key = None;
             if frame.code == LAUNCH_PUSH_REPLY {
@@ -2251,6 +2589,17 @@ impl Peer {
                     method: "pushBindApplication".into(),
                     detail: "missing parcel bytes".into(),
                 })?;
+            if self.instrumentation.is_some()
+                && tag == crate::protocol::TAG_PRIMARY
+                && frame.code != LAUNCH_PUSH_REPLY
+                && frame.code != LAUNCH_PUSH_TRANSACTION
+            {
+                let watcher = data.read_int32()?;
+                let ui_automation = data.read_int32()?;
+                bind_nodes = usize::try_from(watcher)
+                    .ok()
+                    .zip(usize::try_from(ui_automation).ok());
+            }
             Ok((key, bytes))
         })();
         match parsed {
@@ -2302,6 +2651,7 @@ impl Peer {
                         state.txn = Some(bytes);
                     } else {
                         state.bind = Some(bytes);
+                        state.bind_nodes = bind_nodes;
                     }
                 }
                 exception::write_no_exception(&mut reply);
@@ -2322,7 +2672,7 @@ impl Peer {
     /// ([`Self::encode_host_launch`], ADR-0029: the host builds launch
     /// transactions) when the activity manager has a launch pending for this
     /// process. The guest-pushed `txn` is only a fallback for an older guest.
-    fn take_launch_delivery(&mut self, tag: u32) -> Vec<Frame> {
+    fn take_launch_delivery(&mut self, tag: u32) -> Vec<(u32, Frame)> {
         let mut out = Vec::new();
         let Some(wire) = self.launch_state(tag).and_then(|s| s.app_thread) else {
             return out;
@@ -2348,14 +2698,20 @@ impl Peer {
                 bytes.len(),
                 BIND_APPLICATION_CODE
             );
-            out.push(Frame::plain(
+            let mut frame = Frame::plain(
                 F_TXN,
                 seq,
                 BIND_APPLICATION_CODE,
                 0,
                 u64::from(wire),
                 bytes,
-            ));
+            );
+            let offsets = self.launch_state(tag).and_then(|s| s.bind_nodes);
+            if let (Some(seat), Some((watcher, ui_automation))) = (&self.instrumentation, offsets) {
+                put_node(&mut frame, watcher, seat.watcher);
+                put_node(&mut frame, ui_automation, seat.ui_automation);
+            }
+            out.push((tag, frame));
         }
         if !self.launch_state(tag).is_some_and(|s| s.delivered)
             || self.launch_state(tag).is_some_and(|s| s.txn_delivered)
@@ -2376,28 +2732,30 @@ impl Peer {
             }
         };
         if let Some(parcel) = host {
+            out.extend(self.lifecycle_frames());
             if let Some(state) = self.launch_state_mut(tag) {
                 state.txn_delivered = true;
             }
             let seq = self.next_launch_seq();
+            let exported = self.export_for_process(tag, &parcel);
             let mut frame = frame_from_parcel(
                 F_TXN,
                 &Frame {
                     seq,
                     ..Default::default()
                 },
-                &parcel,
+                &exported,
             );
             frame.target = u64::from(wire);
             frame.code = SCHEDULE_TRANSACTION_CODE;
-            frame.flags = 0;
+            frame.flags = crate::protocol::TF_ACOS_ORDERED;
             eprintln!(
                 "acos-binder-peer: process {tag}: delivering ClientTransaction ({} bytes, \
                  IApplicationThread.scheduleTransaction code {}) to java binder wire={wire}",
                 frame.data.len(),
                 SCHEDULE_TRANSACTION_CODE
             );
-            out.push(frame);
+            out.push((tag, frame));
             return out;
         }
         let Some(bytes) = self.launch_state(tag).and_then(|s| s.txn.clone()) else {
@@ -2412,13 +2770,16 @@ impl Peer {
              ({} bytes) to java binder wire={wire}",
             bytes.len()
         );
-        out.push(Frame::plain(
-            F_TXN,
-            seq,
-            SCHEDULE_TRANSACTION_CODE,
-            0,
-            u64::from(wire),
-            bytes,
+        out.push((
+            tag,
+            Frame::plain(
+                F_TXN,
+                seq,
+                SCHEDULE_TRANSACTION_CODE,
+                0,
+                u64::from(wire),
+                bytes,
+            ),
         ));
         out
     }
@@ -2460,6 +2821,8 @@ impl Peer {
                     name: class.clone(),
                     package_name: package.clone(),
                     launch_mode: 0,
+                    document_launch_mode: 0,
+                    max_recents: 0,
                     // ActivityInfo.FLAG_HARDWARE_ACCELERATED, the API default.
                     flags: 0x200,
                     theme: 0,
@@ -2548,15 +2911,7 @@ impl Peer {
     /// skipped; [`Self::take_launch_delivery`] sends the launch right after the
     /// bind.
     fn take_host_transactions(&mut self) -> Vec<(u32, Frame)> {
-        let mut out = Vec::new();
-        if let Some(lifecycle) = self
-            .atms_service_mut()
-            .map(|atms| atms.take_lifecycle_deliveries())
-        {
-            if !lifecycle.is_empty() {
-                out.extend(self.frames_for_deliveries(lifecycle));
-            }
-        }
+        let mut out = self.lifecycle_frames();
         let tags: Vec<u32> = self
             .conns
             .iter()
@@ -2577,22 +2932,24 @@ impl Peer {
             // must not be gated on `txn_delivered`.
             let launch = self.encode_host_launch(tag);
             if let Some(parcel) = launch {
+                out.extend(self.lifecycle_frames());
                 if let Some(state) = self.launch_state_mut(tag) {
                     state.host_txn = Some(parcel.clone());
                     state.txn_delivered = true;
                 }
                 let seq = self.next_launch_seq();
+                let exported = self.export_for_process(tag, &parcel);
                 let mut frame = frame_from_parcel(
                     F_TXN,
                     &Frame {
                         seq,
                         ..Default::default()
                     },
-                    &parcel,
+                    &exported,
                 );
                 frame.target = u64::from(wire);
                 frame.code = SCHEDULE_TRANSACTION_CODE;
-                frame.flags = 0;
+                frame.flags = crate::protocol::TF_ACOS_ORDERED;
                 eprintln!(
                     "acos-binder-peer: process {tag}: delivering host-built ClientTransaction \
                      ({} bytes, IApplicationThread.scheduleTransaction) to java binder wire={wire}",
@@ -2613,6 +2970,7 @@ impl Peer {
                 .flatten()
             };
             if let Some(transaction) = new_intent {
+                out.extend(self.lifecycle_frames());
                 if let Ok(parcel) =
                     acos_services::client_transaction::schedule_transaction_request(&transaction)
                 {
@@ -2628,7 +2986,7 @@ impl Peer {
                     );
                     frame.target = u64::from(wire);
                     frame.code = SCHEDULE_TRANSACTION_CODE;
-                    frame.flags = 0;
+                    frame.flags = crate::protocol::TF_ACOS_ORDERED;
                     eprintln!(
                         "acos-binder-peer: process {tag}: delivering host-built NewIntentItem \
                          ({} bytes) to java binder wire={wire}",
@@ -2639,6 +2997,19 @@ impl Peer {
             }
         }
         out
+    }
+
+    /// The lifecycle items queued so far. A launch or an `onNewIntent` queues the
+    /// pause of the activity it covers, which must leave first.
+    fn lifecycle_frames(&mut self) -> Vec<(u32, Frame)> {
+        let lifecycle = self
+            .atms_service_mut()
+            .map(|atms| atms.take_lifecycle_deliveries())
+            .unwrap_or_default();
+        if lifecycle.is_empty() {
+            return Vec::new();
+        }
+        self.frames_for_deliveries(lifecycle)
     }
 
     fn next_launch_seq(&mut self) -> u32 {
@@ -2705,6 +3076,7 @@ impl Peer {
         // already-running process, so the host transactions are drained here
         // too (they are the same deliveries `handle_tagged` emits after a frame).
         out.extend(self.take_host_transactions());
+        out.extend(self.take_finished_injections());
         // BINDERPID: one stamping step for the whole set, the same place and
         // order as `handle_tagged` (after the last source, so a host
         // transaction is stamped like any other delivery).
@@ -2725,7 +3097,16 @@ impl Peer {
         if !self.local_deliveries.is_empty() {
             return Some(Instant::now());
         }
-        self.host.next_timed_deadline()
+        let waiting = self
+            .instrumentation
+            .as_ref()
+            .is_some_and(|seat| !seat.waiting.is_empty());
+        let host = self.host.next_timed_deadline();
+        if waiting {
+            let poll = Instant::now() + INJECTION_POLL;
+            return Some(host.map_or(poll, |deadline| deadline.min(poll)));
+        }
+        host
     }
 
     fn frames_for_deliveries(
@@ -2872,6 +3253,29 @@ pub fn peer_node(id: BinderId) -> u64 {
     } else {
         NODE_TAG | id.0
     }
+}
+
+/// Replace the null binder at `offset` of a marshalled request with the peer
+/// node `id`. An offset that does not hold a null binder is left alone.
+fn put_node(frame: &mut Frame, offset: usize, id: BinderId) {
+    const OBJECT: usize = 24;
+    let null = frame.data.get(offset..offset + OBJECT).is_some_and(|obj| {
+        let mut bytes = [0u8; OBJECT];
+        bytes.copy_from_slice(obj);
+        let object = FlatObject::from_bytes(&bytes);
+        object.is_binder() && object.id == 0
+    });
+    if !null || frame.data.len() < offset + OBJECT + 4 {
+        eprintln!("acos-binder-peer: bindApplication has no null binder at offset {offset}");
+        return;
+    }
+    let object = &mut frame.data[offset..offset + OBJECT + 4];
+    object[0..4].copy_from_slice(&acos_parcel::binder::BINDER_TYPE_BINDER.to_le_bytes());
+    object[4..8].copy_from_slice(&acos_parcel::binder::STRONG_BINDER_FLAGS.to_le_bytes());
+    object[8..16].copy_from_slice(&peer_node(id).to_le_bytes());
+    object[16..24].copy_from_slice(&0u64.to_le_bytes());
+    object[24..28].copy_from_slice(&12i32.to_le_bytes());
+    frame.offs.extend_from_slice(&(offset as u64).to_le_bytes());
 }
 
 fn peek(frame: &Frame) -> (Option<String>, usize) {

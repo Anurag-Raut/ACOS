@@ -39,7 +39,6 @@ pub const ALARM_DESCRIPTOR: &str = "android.app.IAlarmManager";
 pub const EXTRA_ALARM_COUNT: &str = "android.intent.extra.ALARM_COUNT";
 pub const MAX_RETAINED_EVENTS: usize = 256;
 pub const MAX_EVENT_STRING_BYTES: usize = 256;
-pub const MAX_PENDING_COMPLETIONS: usize = 256;
 
 pub const SERVICES: &[ServiceProvide] = &[
     ServiceProvide {
@@ -1618,11 +1617,6 @@ impl Module for JobsModule {
                     state
                         .pending_completions
                         .retain(|(_, comp)| !comp.is_completed() && !comp.is_detached());
-                    while state.pending_completions.len() >= MAX_PENDING_COMPLETIONS {
-                        let (old_binder, old_comp) = state.pending_completions.remove(0);
-                        old_comp.mark_detached();
-                        host.drop_dynamic_node(old_binder);
-                    }
                     let completion = Arc::new(AlarmCompletion::new(target.seq, listener));
                     let node = if host.retain_binder(listener) > 0 {
                         AlarmCompleteListenerNode::with_retained_listener(
@@ -3998,7 +3992,7 @@ mod tests {
             let payload_start = raw.data_size();
             raw.write_int32(1);
             raw.write_string16("nested").unwrap();
-            raw.write_int32(25);
+            raw.write_int32(10);
             raw.write_int32(0);
             raw.write_int32(crate::parcelable::BUNDLE_MAGIC as i32);
             let payload_end = raw.data_size();

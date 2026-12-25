@@ -1,0 +1,55 @@
+# W-STORAGE: an empty music library still answers a MediaStore query.
+#
+# Vinyl-style audio apps query MediaStore.Audio and register an observer before
+# any music exists. The provider returns an empty cursor with the requested
+# columns and the observer registration succeeds.
+version: 1
+name: storage-empty-music
+description: >-
+  A fresh Session has no audio rows; MediaStore.Audio query returns count 0
+  with the requested columns and content observer registration succeeds.
+app: fixtures/build/apps/storage-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.storageprobe/.MainActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: manager_state, text: {exact: "manager=false"}}
+      timeout_ms: 20000
+
+  - tap:
+      selector: {id: btn_audio}
+
+  - wait_for:
+      selector: {id: status, text: {contains: "audio count="}}
+      timeout_ms: 30000
+
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "audio count=0 playlists=0 observer=ok"}
+
+  - assert_log:
+      tag: AcosStorage
+      since_previous_step: false
+      ordered: true
+      patterns:
+        - '^ACOSSTORAGE audio count=0 playlists=0 observer=ok$'
+
+  - assert_no_crash: {}

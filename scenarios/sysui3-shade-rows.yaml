@@ -1,0 +1,367 @@
+# SYSUI3: the notification shade renders every row kind from the stock content
+# views. The fixture posts standard, BigText, BigPicture, Inbox, Messaging
+# (with an inline reply action), progress, custom RemoteViews, group child and
+# summary, and ongoing notifications. The shade system app rebuilds each row
+# with Notification.Builder.recoverBuilder() and applies the stock RemoteViews;
+# stable ids address each row, action button, and inline reply field.
+version: 1
+name: sysui3-shade-rows
+description: >-
+  Post one notification of every shade row kind, open the shade, assert the rows
+  render through the stock content views, tap a row action (fires its PendingIntent
+  and keeps the record), and send an inline reply (fires the action PendingIntent
+  with RemoteInput results).
+app: fixtures/build/apps/notif-perm-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: system.permissions
+    profile: real
+    config:
+      grant:
+        - android.permission.POST_NOTIFICATIONS
+  - id: system.notifications
+    profile: real
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 240000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.notifpermprobe/.ShadeRowsActivity
+      intent_action: dev.acos.fixtures.notifpermprobe.SHADE_ROWS
+      clear_state: true
+
+  - wait_for:
+      selector: {id: posted}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: posted}
+      text: {exact: "rows posted"}
+
+  - service_ctl:
+      module: system.notifications
+      op: list
+      expect:
+        value:
+          posted:
+            - id: 101
+              tag: std
+            - id: 102
+              tag: bigtext
+            - id: 103
+              tag: bigpicture
+            - id: 104
+              tag: inbox
+            - id: 105
+              tag: msg
+            - id: 106
+              tag: progress
+            - id: 107
+              tag: custom
+            - id: 108
+              tag: group-child
+            - id: 109
+              tag: group-summary
+            - id: 110
+              tag: ongoing
+
+  - service_ctl:
+      module: system.notifications
+      op: open_shade
+      expect:
+        ok: true
+        op: open_shade
+        value:
+          shade:
+            rows: 10
+            keys:
+              - "dev.acos.fixtures.notifpermprobe:0:101:std"
+              - "dev.acos.fixtures.notifpermprobe:0:102:bigtext"
+              - "dev.acos.fixtures.notifpermprobe:0:103:bigpicture"
+              - "dev.acos.fixtures.notifpermprobe:0:104:inbox"
+              - "dev.acos.fixtures.notifpermprobe:0:105:msg"
+              - "dev.acos.fixtures.notifpermprobe:0:106:progress"
+              - "dev.acos.fixtures.notifpermprobe:0:107:custom"
+              - "dev.acos.fixtures.notifpermprobe:0:108:group-child"
+              - "dev.acos.fixtures.notifpermprobe:0:109:group-summary"
+              - "dev.acos.fixtures.notifpermprobe:0:110:ongoing"
+            start_result: 0
+
+  - wait_for:
+      selector: {id: shade_row_0}
+      timeout_ms: 30000
+
+  - assert_text:
+      selector: {text: {contains: "Standard title"}}
+      text: {contains: "Standard title"}
+  - assert_text:
+      selector: {text: {contains: "BigText line one"}}
+      text: {contains: "BigText line one"}
+  - assert_text:
+      selector: {text: {contains: "BigText line two"}}
+      text: {contains: "BigText line two"}
+  - assert_text:
+      selector: {text: {contains: "BigPicture title"}}
+      text: {contains: "BigPicture title"}
+
+  - assert_visible:
+      selector: {id: shade_action_0_0}
+  - tap:
+      selector: {id: shade_action_0_0}
+
+  - assert_log:
+      since_previous_step: false
+      timeout_ms: 30000
+      ordered: true
+      patterns:
+        - '^tapped key=dev.acos.fixtures.notifpermprobe:0:101:std action=0$'
+        - '^TargetActivity opened from=action-101 action=dev\.acos\.fixtures\.notifpermprobe\.ACTION$'
+
+  - service_ctl:
+      module: system.notifications
+      op: list
+      expect:
+        value:
+          posted:
+            - id: 101
+              tag: std
+            - id: 102
+              tag: bigtext
+            - id: 103
+              tag: bigpicture
+            - id: 104
+              tag: inbox
+            - id: 105
+              tag: msg
+            - id: 106
+              tag: progress
+            - id: 107
+              tag: custom
+            - id: 108
+              tag: group-child
+            - id: 109
+              tag: group-summary
+            - id: 110
+              tag: ongoing
+
+  - service_ctl:
+      module: system.notifications
+      op: open_shade
+      expect:
+        value:
+          shade:
+            rows: 10
+            start_result: 0
+
+  - wait_for:
+      selector: {id: shade_row_0}
+      timeout_ms: 30000
+  - scroll_until:
+      selector: {id: shade_row_3}
+      direction: up
+      max_attempts: 3
+  - assert_text:
+      selector: {text: {contains: "Inbox line A"}}
+      text: {contains: "Inbox line A"}
+  - assert_text:
+      selector: {text: {contains: "Inbox line B"}}
+      text: {contains: "Inbox line B"}
+  - assert_text:
+      selector: {text: {contains: "Messaging hello"}}
+      text: {contains: "Messaging hello"}
+  - assert_text:
+      selector: {text: {contains: "Progress title"}}
+      text: {contains: "Progress title"}
+  - assert_text:
+      selector: {text: {contains: "Custom rows text"}}
+      text: {contains: "Custom rows text"}
+  - wait_for:
+      selector: {id: shade_reply_input_4}
+      timeout_ms: 30000
+  - tap:
+      selector: {id: shade_reply_input_4}
+  - type:
+      selector: {id: shade_reply_input_4}
+      text: "hi there"
+  - tap:
+      selector: {id: shade_reply_send_4}
+
+  - assert_log:
+      since_previous_step: false
+      timeout_ms: 30000
+      ordered: true
+      patterns:
+        - '^reply key=dev.acos.fixtures.notifpermprobe:0:105:msg action=0 text=hi there$'
+        - '^ReplyActivity reply=hi there from=reply-105$'
+
+  - service_ctl:
+      module: system.notifications
+      op: list
+      expect:
+        value:
+          posted:
+            - id: 101
+              tag: std
+            - id: 102
+              tag: bigtext
+            - id: 103
+              tag: bigpicture
+            - id: 104
+              tag: inbox
+            - id: 105
+              tag: msg
+            - id: 106
+              tag: progress
+            - id: 107
+              tag: custom
+            - id: 108
+              tag: group-child
+            - id: 109
+              tag: group-summary
+            - id: 110
+              tag: ongoing
+
+  - service_ctl:
+      module: system.notifications
+      op: open_shade
+      expect:
+        value:
+          shade:
+            rows: 10
+            start_result: 0
+  - wait_for:
+      selector: {id: shade_row_0}
+      timeout_ms: 30000
+  - scroll_until:
+      selector: {id: shade_row_9}
+      direction: up
+      max_attempts: 4
+  - assert_text:
+      selector: {text: {contains: "Group child"}}
+      text: {contains: "Group child"}
+  - assert_text:
+      selector: {text: {contains: "Group summary"}}
+      text: {contains: "Group summary"}
+  - assert_text:
+      selector: {text: {contains: "Ongoing title"}}
+      text: {contains: "Ongoing title"}
+  - scroll_until:
+      selector: {id: shade_row_0}
+      direction: down
+      max_attempts: 4
+
+  - wait_for:
+      selector: {id: shade_row_0}
+      timeout_ms: 30000
+  - swipe:
+      from: {x: 850, y: 650}
+      to: {x: 150, y: 650}
+      duration_ms: 300
+  - assert_log:
+      since_previous_step: false
+      timeout_ms: 30000
+      patterns:
+        - '^dismissed key=dev.acos.fixtures.notifpermprobe:0:101:std$'
+  - service_ctl:
+      module: system.notifications
+      op: list
+      expect:
+        value:
+          posted:
+            - id: 102
+              tag: bigtext
+            - id: 103
+              tag: bigpicture
+            - id: 104
+              tag: inbox
+            - id: 105
+              tag: msg
+            - id: 106
+              tag: progress
+            - id: 107
+              tag: custom
+            - id: 108
+              tag: group-child
+            - id: 109
+              tag: group-summary
+            - id: 110
+              tag: ongoing
+
+  - service_ctl:
+      module: system.notifications
+      op: open_shade
+      expect:
+        ok: true
+        op: open_shade
+        value:
+          shade:
+            rows: 9
+            start_result: 0
+  - wait_for:
+      selector: {id: shade_row_0}
+      timeout_ms: 30000
+  - tap:
+      selector: {id: shade_clear_all}
+  - assert_log:
+      since_previous_step: false
+      timeout_ms: 30000
+      patterns:
+        - '^clear_all$'
+  - service_ctl:
+      module: system.notifications
+      op: list
+      expect:
+        value:
+          posted:
+            - id: 110
+              tag: ongoing
+
+  - service_ctl:
+      module: system.notifications
+      op: open_shade
+      expect:
+        ok: true
+        op: open_shade
+        value:
+          shade:
+            rows: 1
+            keys: ["dev.acos.fixtures.notifpermprobe:0:110:ongoing"]
+            start_result: 0
+  - wait_for:
+      selector: {id: shade_row_0}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {text: {contains: "Ongoing title"}}
+      text: {contains: "Ongoing title"}
+  - swipe:
+      from: {x: 850, y: 650}
+      to: {x: 150, y: 650}
+      duration_ms: 300
+  - assert_log:
+      since_previous_step: false
+      timeout_ms: 30000
+      patterns:
+        - '^dismiss refused key=dev.acos.fixtures.notifpermprobe:0:110:ongoing reason=ongoing$'
+  - assert_text:
+      selector: {text: {contains: "Ongoing title"}}
+      text: {contains: "Ongoing title"}
+  - service_ctl:
+      module: system.notifications
+      op: list
+      expect:
+        value:
+          posted:
+            - id: 110
+              tag: ongoing

@@ -1,0 +1,43 @@
+version: 1
+name: storage-name-free
+description: >-
+  Without the second app the name is free, and a MediaStore rename keeps it as it is.
+app: fixtures/build/apps/storage-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.storageprobe/.MainActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: manager_state, text: {exact: "manager=false"}}
+      timeout_ms: 20000
+
+  - tap:
+      selector: {id: btn_used_name}
+
+  - wait_for:
+      selector: {id: status, text: {contains: "used "}}
+      timeout_ms: 30000
+
+  - assert_text:
+      selector: {id: status}
+      text:
+        exact: "used rename=ok updated=1 row=Download/second-path.txt read=used-body other=0/9"
+
+  - assert_no_crash: {}

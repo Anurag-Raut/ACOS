@@ -32,6 +32,7 @@ pub struct WireGuest {
     js_responder: Arc<Mutex<Option<Box<dyn Fn(&Value) -> Value + Send>>>>,
     override_responder: Arc<Mutex<Option<Box<dyn Fn(&str) -> bool + Send>>>>,
     fail_intercepts: Arc<AtomicBool>,
+    ignore_js_calls: Arc<AtomicBool>,
     next: AtomicU32,
     pub closed: Arc<AtomicBool>,
 }
@@ -100,6 +101,7 @@ impl WireGuest {
         let override_responder: Arc<Mutex<Option<Box<dyn Fn(&str) -> bool + Send>>>> =
             Arc::new(Mutex::new(None));
         let fail_intercepts = Arc::new(AtomicBool::new(false));
+        let ignore_js_calls = Arc::new(AtomicBool::new(false));
         let closed = Arc::new(AtomicBool::new(false));
         {
             let pending = Arc::clone(&pending);
@@ -109,6 +111,7 @@ impl WireGuest {
             let js_responder = Arc::clone(&js_responder);
             let override_responder = Arc::clone(&override_responder);
             let fail_intercepts = Arc::clone(&fail_intercepts);
+            let ignore_js_calls = Arc::clone(&ignore_js_calls);
             let closed = Arc::clone(&closed);
             let writer = Arc::clone(&writer);
             let blob_waiters = Arc::clone(&blob_waiters);
@@ -146,6 +149,9 @@ impl WireGuest {
                                             let guard = override_responder.lock().unwrap();
                                             let allow = guard.as_ref().is_none_or(|allow| allow(url));
                                             json!({"allow": allow})
+                                        }
+                                        "js.call" if ignore_js_calls.load(Ordering::SeqCst) => {
+                                            continue;
                                         }
                                         "js.call" => {
                                             let guard = js_responder.lock().unwrap();
@@ -208,6 +214,7 @@ impl WireGuest {
             js_responder,
             override_responder,
             fail_intercepts,
+            ignore_js_calls,
             blob_waiters,
             next: AtomicU32::new(1),
             closed,
@@ -344,6 +351,10 @@ impl WireGuest {
 
     pub fn set_fail_intercepts(&self, fail: bool) {
         self.fail_intercepts.store(fail, Ordering::SeqCst);
+    }
+
+    pub fn set_ignore_js_calls(&self, ignore: bool) {
+        self.ignore_js_calls.store(ignore, Ordering::SeqCst);
     }
 }
 

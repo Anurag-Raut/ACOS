@@ -1,0 +1,64 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>hybrid asset page</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/module.js"></script>
+</head>
+<body>
+  <h1 id="h">hybrid asset page</h1>
+  <div id="styled">styled by asset css</div>
+  <iframe id="f" src="/frame.html"></iframe>
+  <script>
+    window.__ready = false;
+    window.__blocked = false;
+    window.__fromApp = '';
+    window.__portData = '';
+    window.__portFromApp = '';
+    window.onmessage = function (e) {
+      if (e.data === 'blocked') {
+        window.__blocked = true;
+        return;
+      }
+      if (e.data === 'hello-from-app') {
+        window.__fromApp = e.data;
+        var p = e.ports[0];
+        if (!p) {
+          window.__portData = 'no-port';
+          return;
+        }
+        p.onmessage = function (ev) {
+          window.__portFromApp = ev.data;
+          p.postMessage('page-reply:' + ev.data);
+        };
+        p.postMessage('page-ready');
+      }
+    };
+    (async function () {
+      var out = {fetch: 'pending', missing: 'pending'};
+      try {
+        var r = await fetch('/data.txt');
+        out.fetch = (await r.text()).trim();
+      } catch (e) {
+        out.fetch = 'error:' + e;
+      }
+      try {
+        var m = await fetch('/missing.txt');
+        out.missing = m.status + '|' + m.statusText + '|' + (await m.text());
+      } catch (e) {
+        out.missing = 'error:' + e;
+      }
+      window.__fetch = out.fetch;
+      window.__missing = out.missing;
+      try {
+        await fetch('http://127.0.0.1:1/outside');
+        window.__outside = 'loaded';
+      } catch (e) {
+        window.__outside = 'bypass';
+      }
+      window.__ready = true;
+    })();
+  </script>
+</body>
+</html>

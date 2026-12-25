@@ -40,6 +40,11 @@ impl IdentityGuard {
         acos_parcel::push_calling_identity(APP_UID as u32, 2000);
         Self
     }
+
+    fn system() -> Self {
+        acos_parcel::push_calling_identity(1000, 1000);
+        Self
+    }
 }
 
 impl Drop for IdentityGuard {
@@ -277,6 +282,87 @@ fn unmodelled_sensitive_operations_do_not_fall_back_to_allowed() {
 
     // OP_NONE (the reserved slot at index 96) is ignored, not allowed.
     assert_eq!(check_mode(&mut host, 96, APP_UID, PKG), MODE_IGNORED);
+}
+
+#[test]
+fn all_files_access_is_controlled_by_op_92() {
+    const ALL_FILES: &str = "android.permission.MANAGE_EXTERNAL_STORAGE";
+    let mut host = session();
+    let _caller = IdentityGuard::app();
+
+    assert_eq!(check_mode(&mut host, 92, APP_UID, PKG), MODE_ERRORED);
+    let allow = [
+        Value::Int(92),
+        Value::Int(APP_UID),
+        Value::Str(Some(PKG.to_string())),
+        Value::Int(MODE_ALLOWED),
+    ];
+    call(&mut host, "setMode", &allow).expect_err("an app cannot grant itself op 92");
+    assert_eq!(check_mode(&mut host, 92, APP_UID, PKG), MODE_ERRORED);
+    {
+        let _system = IdentityGuard::system();
+        call(&mut host, "setMode", &allow).expect("setMode op 92 replies");
+    }
+    assert_eq!(check_mode(&mut host, 92, APP_UID, PKG), MODE_ALLOWED);
+    {
+        let store = store_of(&host);
+        let store = store.lock().unwrap();
+        assert!(store.entry(ALL_FILES).is_some_and(|entry| entry.granted));
+        assert!(
+            store.pending_kills().is_empty(),
+            "allowing op 92 must not request a process kill"
+        );
+    }
+
+    {
+        let _system = IdentityGuard::system();
+        call(
+            &mut host,
+            "setUidMode",
+            &[Value::Int(92), Value::Int(APP_UID), Value::Int(MODE_IGNORED)],
+        )
+        .expect("setUidMode op 92 replies");
+    }
+    assert_eq!(check_mode(&mut host, 92, APP_UID, PKG), MODE_ERRORED);
+    {
+        let store = store_of(&host);
+        let mut store = store.lock().unwrap();
+        assert!(!store.entry(ALL_FILES).is_some_and(|entry| entry.granted));
+        let kills = store.take_pending_kills();
+        assert_eq!(kills.len(), 1, "revoking op 92 requests one process kill");
+        assert_eq!(kills[0].package, PKG);
+        assert_eq!(
+            kills[0].reason,
+            acos_services::permissions::KILL_REASON_MANAGE_EXTERNAL_STORAGE
+        );
+    }
+
+    let mut legacy = AppOpsService::new(Arc::new(Mutex::new(AppOpsState::new())));
+    let denied = legacy
+        .call(
+            IFACE,
+            method("checkOperation"),
+            &[
+                Value::Int(92),
+                Value::Int(APP_UID),
+                Value::Str(Some(PKG.to_string())),
+            ],
+        )
+        .expect("legacy op 92 replies");
+    assert_eq!(denied.reply, vec![Value::Int(MODE_ERRORED)]);
+    legacy.grant_permission(ALL_FILES);
+    let granted = legacy
+        .call(
+            IFACE,
+            method("checkOperation"),
+            &[
+                Value::Int(92),
+                Value::Int(APP_UID),
+                Value::Str(Some(PKG.to_string())),
+            ],
+        )
+        .expect("legacy op 92 replies after grant");
+    assert_eq!(granted.reply, vec![Value::Int(MODE_ALLOWED)]);
 }
 
 #[test]

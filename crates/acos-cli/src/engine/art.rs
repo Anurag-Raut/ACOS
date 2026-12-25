@@ -214,6 +214,9 @@ pub struct ArtSession {
     /// ADR-0029 item 4: the `services:` specs this session was launched with,
     /// kept so a `reset`/relaunch attaches the same modules.
     services: Vec<serde_json::Value>,
+    /// W-JDWP: host control socket path for the adbconnection provider; only
+    /// set when `acos serve --adb` launched this session.
+    jdwp_control: Option<PathBuf>,
     /// LAUNCHEXTRAS: the launch `Intent` this session was started with (action,
     /// data URI, typed extras). Kept so a `reset` relaunch carries the same
     /// Intent the scenario declared.
@@ -367,6 +370,7 @@ pub struct ArtSession {
     /// v0.6.1: capability prompts emitted during the most recent input command
     /// (empty on normal steps; copied verbatim from the launcher reply).
     last_capability_prompts: Vec<serde_json::Value>,
+    unsupported_markers: Vec<serde_json::Value>,
     /// HUMANVIEW1: highest `event_time` already processed by `panel_touch` on
     /// this session. Because `acos serve` handles each Unix socket connection
     /// on its own thread behind `HeldArtSession::session`, a compensating
@@ -411,6 +415,11 @@ pub struct ArtSession {
     /// (`mode`, `settled`, `probe_seq`, `tree_age_ms`, `bound`). Copied into
     /// the `acos_observe_tree` result; never synthesised.
     last_tree_settle: Option<serde_json::Value>,
+    /// The pinned PiP snapshot from the most recent tree or screenshot reply.
+    /// `None` when that reply carried no `pip` key (nothing pinned).
+    last_pip: Option<serde_json::Value>,
+    /// MD5 of the most recent screenshot written for this session.
+    last_screenshot_md5: Option<String>,
     /// G3f1: the raw probe tree of the most recent tree reply, byte-for-byte as
     /// the guest produced it. The launch's content wait hands this back to the
     /// guest as `baseline_tree`, so "the next tree state" is an exact guest-side
@@ -424,6 +433,9 @@ pub struct ArtSession {
     /// can publish `result.settle` for exactly that frame (a `change-draw` launch
     /// frame says `settled:false` instead of inheriting the pre-launch block).
     first_frame_bound: Option<(bool, Option<String>)>,
+    /// The next fast tree waits until C1 stores the frame of its sample. One
+    /// request long: only the first tree of a launch or a reset needs it.
+    next_await_frame: bool,
     /// P9: the settle mode the **next** `reset` binds its fresh tree with
     /// (`strict` by default). Serve sets it per `acos_reset` call; the reset
     /// body reads it before it replaces the session.
@@ -993,6 +1005,7 @@ pub(crate) struct CapturedFrame {
     pub previous_seq: u64,
     pub captured_at: String,
     pub md5: String,
+    pub app_pixels: String,
     pub path: PathBuf,
     /// Size of the artifact on disk, in bytes.
     pub bytes: u64,
@@ -1009,17 +1022,27 @@ struct DiffBaseline {
 
 #[derive(Clone)]
 struct InputBaseline {
-    md5: String,
+    app_pixels: String,
     tree_signature: u64,
     content_signature: u64,
 }
 
 fn input_baseline_from_frame(frame: &CachedFrame) -> InputBaseline {
     InputBaseline {
-        md5: frame.md5.clone(),
+        app_pixels: frame.app_pixels.clone(),
         tree_signature: frame.signature,
         content_signature: frame.content_signature,
     }
+}
+
+/// What "the pixels changed" compares: the launcher's `app_pixels` while the
+/// opt-in status strip is on (its clock alone changes `md5`), else `md5`.
+fn app_pixels(reply: &serde_json::Value, md5: &str) -> String {
+    reply
+        .get("app_pixels")
+        .and_then(|value| value.as_str())
+        .unwrap_or(md5)
+        .to_string()
 }
 
 #[derive(Clone)]
@@ -1030,6 +1053,8 @@ struct CachedFrame {
     /// Producer frame number the reply carried.
     frame_number: Option<u64>,
     md5: String,
+    /// Identity of the pixels without the status strip (see [`app_pixels`]).
+    app_pixels: String,
     /// The PNG of this traversal as an artifact reference (never its bytes).
     png: Option<FrameArtifact>,
     tree: UiTree,
@@ -1284,6 +1309,8 @@ pub(crate) struct FirstFrameReport {
     /// G3f1: the guest's own bind rule for the bound frame
     /// (`strict-event`, `change-draw`, `probe-fresh`), when it reported one.
     pub bound: Option<String>,
+    /// Why no stored frame shows the bound tree, when none does.
+    pub frame_block: Option<String>,
     /// Nodes in the bound tree.
     pub nodes: usize,
     /// True when the bound tree is still only the window skeleton after the
@@ -1329,6 +1356,7 @@ impl Default for FirstFrameReport {
             event_waits: 0,
             settled: true,
             bound: None,
+            frame_block: None,
             nodes: 0,
             placeholder: false,
             suspect: false,
@@ -1367,7 +1395,7 @@ impl FirstFrameReport {
 
     /// The evidence object a launch reply publishes (`result.first_frame`).
     pub(crate) fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut value = serde_json::json!({
             "traversals": self.traversals,
             "waited_ms": self.waited_ms,
             "event_waits": self.event_waits,
@@ -1385,7 +1413,11 @@ impl FirstFrameReport {
             "pixels_changed": self.pixels_changed,
             "window_ms": self.window_ms,
             "window_spent": self.window_spent,
-        })
+        });
+        if let Some(reason) = &self.frame_block {
+            value["frame_block"] = serde_json::json!(reason);
+        }
+        value
     }
 }
 
@@ -1397,7 +1429,7 @@ impl FirstFrameReport {
 struct FrameIdentity {
     seq: Option<u64>,
     frame_number: Option<u64>,
-    md5: Option<String>,
+    app_pixels: Option<String>,
 }
 
 /// FB2c: what the frame did while the launch's content wait ran.
@@ -1424,7 +1456,7 @@ fn frame_identity(frame: Option<&CachedFrame>) -> FrameIdentity {
         Some(frame) => FrameIdentity {
             seq: Some(frame.seq),
             frame_number: frame.frame_number,
-            md5: (!frame.md5.is_empty()).then(|| frame.md5.clone()),
+            app_pixels: (!frame.app_pixels.is_empty()).then(|| frame.app_pixels.clone()),
         },
         None => FrameIdentity::default(),
     }
@@ -1444,8 +1476,8 @@ fn frame_evidence(
         (Some(before), Some(after)) => after > before,
         _ => false,
     };
-    let pixels_compared = baseline.md5.is_some() && current.md5.is_some();
-    let pixels_changed = match (&baseline.md5, &current.md5) {
+    let pixels_compared = baseline.app_pixels.is_some() && current.app_pixels.is_some();
+    let pixels_changed = match (&baseline.app_pixels, &current.app_pixels) {
         (Some(before), Some(after)) => before != after,
         _ => false,
     };
@@ -1689,7 +1721,7 @@ fn state_changed(mode: &str, baseline: Option<&InputBaseline>, current: Option<&
     };
     match mode {
         "content" => frame.content_signature != baseline.content_signature,
-        _ => frame.md5 != baseline.md5 && frame.signature != baseline.tree_signature,
+        _ => frame.app_pixels != baseline.app_pixels && frame.signature != baseline.tree_signature,
     }
 }
 
@@ -1792,6 +1824,24 @@ pub fn insets_mode_from_env() -> &'static str {
     }
 }
 
+fn services_request_webview_real(services: &[serde_json::Value]) -> bool {
+    let mut specs = acos_services::module::ModuleSpec::parse_list(
+        &serde_json::Value::Array(services.to_vec()),
+    )
+    .unwrap_or_default();
+    if specs.is_empty() {
+        if let Ok(raw) = std::env::var("ACOS_ART_SERVICES") {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
+                specs = acos_services::module::ModuleSpec::parse_list(&value).unwrap_or_default();
+            }
+        }
+    }
+    specs.iter().any(|spec| {
+        spec.id == acos_services::modules::webview::MODULE_ID
+            && spec.profile == acos_services::module::Profile::Real
+    })
+}
+
 fn services_request_network_real(services: &[serde_json::Value]) -> bool {
     let mut specs = acos_services::module::ModuleSpec::parse_list(
         &serde_json::Value::Array(services.to_vec()),
@@ -1808,6 +1858,28 @@ fn services_request_network_real(services: &[serde_json::Value]) -> bool {
         spec.id == acos_services::modules::network::MODULE_ID
             && spec.profile == acos_services::module::Profile::Real
     }) || acos_services::network::spike_override()
+}
+
+/// Read the final log dump of an ended guest (`logd-final.jsonl`) after `since`.
+pub(crate) fn read_log_dump(
+    artifacts: &Path,
+    since: u64,
+) -> (Vec<acos_art::LogEntry>, u64) {
+    let dump = artifacts.join("art-frames").join("logd-final.jsonl");
+    let text = std::fs::read_to_string(dump).unwrap_or_default();
+    let mut total = since;
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        let Ok(row) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let seq = row["seq"].as_u64().unwrap_or(0);
+        if seq > since {
+            total = total.max(seq);
+            entries.extend(serde_json::from_value(row).ok());
+        }
+    }
+    (entries, total)
 }
 
 impl ArtSession {
@@ -1984,12 +2056,17 @@ impl ArtSession {
             services,
             intent,
             None,
+            None,
             app_files,
+            None,
+            false,
         )
     }
 
     /// METRO5: [`Self::start_with_apks_and_session`] plus the React Native
-    /// `debug_http_host` the launcher writes before the guest boots.
+    /// `debug_http_host` the launcher writes before the guest boots, and the
+    /// app data of an earlier guest to start on (`reuse_data`; the caller keeps
+    /// owning it).
     #[allow(clippy::too_many_arguments)]
     pub fn start_with_apks_session_and_rn(
         apk: &Path,
@@ -2005,7 +2082,10 @@ impl ArtSession {
         services: &[serde_json::Value],
         intent: &acos_protocol::LaunchIntent,
         rn_debug_http_host: Option<&str>,
+        reuse_data: Option<&Path>,
         app_files: &[acos_protocol::AppFile],
+        jdwp_control: Option<&Path>,
+        wait_for_debugger: bool,
     ) -> Result<ArtSession, BackendError> {
         let start = zygote.map(|host| ZygoteStart {
             key: zygote_key_of(apk, insets, animations, extra_apks, theme, display_override),
@@ -2026,11 +2106,14 @@ impl ArtSession {
             services,
             intent,
             rn_debug_http_host,
-            None,
+            reuse_data,
             app_files,
+            jdwp_control,
+            wait_for_debugger,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_inner(
         apk: &Path,
         extra_apks: &[PathBuf],
@@ -2047,6 +2130,8 @@ impl ArtSession {
         rn_debug_http_host: Option<&str>,
         reuse_data: Option<&Path>,
         app_files: &[acos_protocol::AppFile],
+        jdwp_control: Option<&Path>,
+        wait_for_debugger: bool,
     ) -> Result<ArtSession, BackendError> {
         // NET4: every session has an id. `acos serve` supplies its own (the id
         // a client addresses); a one-shot run gets one from this process, which
@@ -2125,6 +2210,22 @@ impl ArtSession {
                 details: Some(denied.details()),
             });
         }
+        if services_request_webview_real(services)
+            && acos_art::webview_socket::gate_enabled()
+        {
+            let cache = acos_webview::EngineCache::default_cache();
+            if let Err(error) = cache.ensure() {
+                return Err(BackendError::Protocol {
+                    code: ErrorCode::WebViewEngineUnavailable,
+                    detail: error.to_string(),
+                    hint: Some(ErrorCode::WebViewEngineUnavailable.hint().to_string()),
+                    details: Some(serde_json::json!({
+                        "cache": cache.root().display().to_string(),
+                        "fetch_command": "acos doctor --fetch-webview",
+                    })),
+                });
+            }
+        }
         let binary = resolve_binary()?;
         let out = artifacts.join("art-frames");
         std::fs::create_dir_all(&out).map_err(|error| BackendError::Error {
@@ -2139,6 +2240,7 @@ impl ArtSession {
         for stale in [
             crate::failure::session_exit_path(artifacts),
             out.join("logd-final.jsonl"),
+            out.join("unsupported.jsonl"),
             artifacts.join("logs").join("logcat.txt"),
         ] {
             match std::fs::remove_file(&stale) {
@@ -2330,6 +2432,16 @@ impl ArtSession {
             (data.path().to_path_buf(), Some(data))
         };
         command.env(acos_art::launch::ENV_APP_DATA_DIR, &app_data);
+        if let Some(path) = jdwp_control {
+            command.env("ACOS_JDWP_CONTROL", path);
+        } else {
+            command.env_remove("ACOS_JDWP_CONTROL");
+        }
+        if wait_for_debugger {
+            command.env("ACOSLAUNCH_WAIT_FOR_DEBUGGER", "1");
+        } else {
+            command.env_remove("ACOSLAUNCH_WAIT_FOR_DEBUGGER");
+        }
         if !app_files.is_empty() {
             let package = read_apk_package(apk).ok_or_else(|| BackendError::Protocol {
                 code: ErrorCode::InvalidArgument,
@@ -2498,7 +2610,9 @@ impl ArtSession {
                     match reader.read_line(&mut line) {
                         Ok(0) | Err(_) => break,
                         Ok(_) => {
-                            if forward_stages && line.contains(": stage ") {
+                            if (forward_stages && line.contains(": stage "))
+                                || line.starts_with("acos-webview: engine download")
+                            {
                                 eprint!("{line}");
                             }
                             if let Some(file) = file.as_mut() {
@@ -2646,6 +2760,7 @@ impl ArtSession {
             density: 420,
             services: services.to_vec(),
             intent: intent.clone(),
+            jdwp_control: jdwp_control.map(Path::to_path_buf),
             modules: Vec::new(),
             module_rows: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             boot_image: None,
@@ -2690,6 +2805,7 @@ impl ArtSession {
             last_phase: None,
             last_input_settle: None,
             last_capability_prompts: Vec::new(),
+            unsupported_markers: Vec::new(),
             last_panel_touch_event_time: None,
             last_panel_key_event_time: None,
             next_req_id: 1,
@@ -2699,9 +2815,12 @@ impl ArtSession {
             default_verb_settle: "strict",
             observation_settle: "strict",
             last_tree_settle: None,
+            last_pip: None,
+            last_screenshot_md5: None,
             last_tree_json: None,
             first_frame_report: None,
             first_frame_bound: None,
+            next_await_frame: false,
             reset_settle: "strict",
             reset_pixels: true,
             next_min_probe_seq: None,
@@ -3144,6 +3263,20 @@ impl ArtSession {
     /// P3b: the guest's settle block for the most recent tree request.
     pub fn last_tree_settle(&self) -> Option<&serde_json::Value> {
         self.last_tree_settle.as_ref()
+    }
+
+    /// The pinned PiP snapshot from the most recent tree or screenshot reply.
+    pub fn last_pip(&self) -> Option<&serde_json::Value> {
+        self.last_pip.as_ref()
+    }
+
+    /// MD5 of the most recent screenshot written for this session.
+    pub fn last_screenshot_md5(&self) -> Option<&str> {
+        self.last_screenshot_md5.as_deref()
+    }
+
+    pub fn set_last_screenshot_md5(&mut self, md5: String) {
+        self.last_screenshot_md5 = Some(md5);
     }
 
     /// P1: set the settle mode for the next input command (`fast` navigation or
@@ -3610,12 +3743,13 @@ impl ArtSession {
     /// tuple is the discarded frame's identity, kept for the error details.
     pub fn invalidate_frame(&mut self) -> Option<(u64, String, String)> {
         self.last_pixel = None;
+        self.last_pip = None;
         let cached = self.cached.take()?;
         Some((cached.seq, cached.md5, cached.captured_at))
     }
 
     /// The art child's exit status, if it has already exited (never blocks).
-    fn child_exit_status(&mut self) -> Option<std::process::ExitStatus> {
+    pub fn child_exit_status(&mut self) -> Option<std::process::ExitStatus> {
         self.child.as_mut().and_then(|c| match c.try_wait() {
             Ok(Some(status)) => Some(status),
             _ => None,
@@ -3653,9 +3787,42 @@ impl ArtSession {
     }
 
     /// The display density (dpi).
-    #[allow(dead_code)]
     pub const fn density(&self) -> u32 {
         self.density
+    }
+
+    pub fn artifacts_dir(&self) -> &Path {
+        &self.artifacts
+    }
+
+    pub fn unsupported_calls(&self) -> Vec<serde_json::Value> {
+        let mut calls = Vec::new();
+        if let Ok(text) =
+            std::fs::read_to_string(self.artifacts.join("art-frames").join("unsupported.jsonl"))
+        {
+            for line in text.lines() {
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+                    continue;
+                };
+                if value.get("method").is_some() || value.get("call").is_some() {
+                    calls.push(value);
+                }
+            }
+        }
+        if calls.is_empty() {
+            if let Some(doc) = crate::failure::read_session_exit(&self.artifacts) {
+                if let Some(items) = doc.get("unsupported_apis").and_then(serde_json::Value::as_array)
+                {
+                    calls.extend(items.iter().cloned());
+                }
+            }
+        }
+        for marker in &self.unsupported_markers {
+            if !calls.iter().any(|call| call == marker) {
+                calls.push(marker.clone());
+            }
+        }
+        calls
     }
 
     /// Human-readable app label from the APK manifest/resources, if any.
@@ -3719,6 +3886,25 @@ impl ArtSession {
     /// back to the last bound frame when the screen has not changed since the
     /// last capture).
     #[allow(dead_code)]
+    /// The log entries after the first `since` of this guest and the guest's entry
+    /// count. A guest that ended is answered from its final log dump.
+    pub(crate) fn log_batch(
+        &mut self,
+        since: u64,
+    ) -> Result<(Vec<acos_art::LogEntry>, u64), BackendError> {
+        if self.closed || self.liveness().is_some() {
+            return Ok(read_log_dump(&self.artifacts, since));
+        }
+        let mut reply = self.command(serde_json::json!({"cmd": "logs", "since": since}))?;
+        let total = reply["total"].as_u64().unwrap_or(since);
+        serde_json::from_value(reply["entries"].take())
+            .map(|entries| (entries, total))
+            .map_err(|error| BackendError::Error {
+                code: ErrorCode::Internal,
+                detail: format!("the guest log reply does not parse: {error}"),
+            })
+    }
+
     pub(crate) fn screenshot_png_bytes(&mut self) -> Result<Vec<u8>, BackendError> {
         match self.capture_frame() {
             Ok(captured) => std::fs::read(&captured.path).map_err(|error| {
@@ -3924,7 +4110,13 @@ impl ArtSession {
     fn stderr_tail(&self) -> String {
         let tail = self.stderr_tail.lock().unwrap_or_else(|e| e.into_inner());
         let bytes: Vec<u8> = tail.iter().copied().collect();
-        String::from_utf8_lossy(&bytes).trim().to_string()
+        let text = String::from_utf8_lossy(&bytes);
+        text.lines()
+            .map(crate::failure::redact_crash_stack_text)
+            .collect::<Vec<_>>()
+            .join("\n")
+            .trim()
+            .to_string()
     }
 
     fn read_line(&mut self, timeout: Duration, context: &str) -> Result<String, BackendError> {
@@ -3966,10 +4158,11 @@ impl ArtSession {
     /// evidence (W53): a SIGKILLed launcher is `GUEST_EXITED` with
     /// `details.session_exit.guest_signal`, never `INTERNAL`.
     fn session_lost_mut(&mut self, context: &str, detail: &str) -> BackendError {
-        if let Some((code, facts)) = crate::failure::classify_session_exit(&self.artifacts) {
+        if let Some((code, mut facts)) = crate::failure::classify_session_exit(&self.artifacts) {
             let summary = (code == ErrorCode::AppCrashed)
-                .then(|| crate::failure::crash_summary(&facts))
+                .then(|| crate::failure::crash_headline(&facts))
                 .flatten();
+            let crash = crate::failure::crash_record_for_details(&facts);
             let text = match summary {
                 Some(summary) => format!(
                     "{context}: {detail} ({}: {summary}; classified from {}); stderr tail: {}",
@@ -3983,8 +4176,9 @@ impl ArtSession {
                     self.stderr_tail()
                 ),
             };
+            crate::failure::strip_duplicate_crash_stacks(&mut facts);
             let mut details = serde_json::json!({"session_exit": facts});
-            if let Some(crash) = crate::failure::crash_record(&details["session_exit"]) {
+            if let Some(crash) = crash {
                 details["crash"] = crash;
             }
             return BackendError::Protocol {
@@ -4146,6 +4340,11 @@ impl ArtSession {
                 }
             }
         };
+        // A `cmd: "session"` notice is terminal; do not write further commands
+        // into a launcher that is already shutting down.
+        if reply.get("cmd").and_then(|v| v.as_str()) == Some("session") {
+            self.stdin = None;
+        }
         let t_reply = m5_now_us();
         m5_trace(
             "cli.art_cmd_wait",
@@ -4187,6 +4386,13 @@ impl ArtSession {
                 .get("error")
                 .and_then(|v| v.as_str())
                 .unwrap_or("acos-art session command failed");
+            if code == "UNSUPPORTED_ANDROID_API" {
+                if let Some(marker) = reply.get("unsupported").filter(|v| v.is_object()) {
+                    if !self.unsupported_markers.iter().any(|seen| seen == marker) {
+                        self.unsupported_markers.push(marker.clone());
+                    }
+                }
+            }
             let mut error =
                 crate::failure::art_error_with_reply(code, message, &artifacts, Some(&reply));
             if let Some(object) = error.details.as_mut().and_then(|d| d.as_object_mut()) {
@@ -4529,7 +4735,7 @@ impl ArtSession {
         let mut polls = 0u64;
         let mut last_hash = baseline
             .as_ref()
-            .map(|b| (b.md5.clone(), b.tree_signature, b.content_signature));
+            .map(|b| (b.app_pixels.clone(), b.tree_signature, b.content_signature));
         let mut visual_change = false;
         let mut budget_hit = false;
         loop {
@@ -4540,7 +4746,7 @@ impl ArtSession {
                 (
                     cached.seq,
                     (
-                        cached.md5.clone(),
+                        cached.app_pixels.clone(),
                         cached.signature,
                         cached.content_signature,
                     ),
@@ -4630,6 +4836,15 @@ impl ArtSession {
     /// daemon holds one bound frame per session, and a 1080x2209 PNG is ~9.5 MiB
     /// (D-M2/D-M6).
     fn absorb(&mut self, reply: &serde_json::Value) -> Result<(), BackendError> {
+        // The guest reports the resumed Activity on probe-bound replies, so a
+        // task switch (Home/Back) updates the session even on a tree-less reply.
+        if let Some(activity) = reply
+            .get("activity")
+            .and_then(|v| v.as_str())
+            .filter(|a| !a.is_empty())
+        {
+            self.activity = Some(activity.to_string());
+        }
         let raw_seq = reply.get("frame_seq").and_then(|v| v.as_u64());
         // A relaunched guest restarts its own sequence at 1; the engine's
         // sequence stays monotonic across the reset (see `seq_offset`).
@@ -4690,6 +4905,7 @@ impl ArtSession {
                     if let Some(artifact) = png {
                         cached.png = Some(artifact);
                         if !md5.is_empty() {
+                            cached.app_pixels = app_pixels(reply, &md5);
                             cached.md5 = md5;
                         }
                         cached.captured_at_ms = now_unix_ms();
@@ -4727,6 +4943,7 @@ impl ArtSession {
             seq,
             buffer_generation,
             frame_number,
+            app_pixels: app_pixels(reply, &md5),
             md5,
             png,
             tree,
@@ -4818,11 +5035,13 @@ impl ArtSession {
         phase.absorb_ms = started.elapsed().as_millis() as u64;
         self.last_phase = Some(phase);
         self.seen_seq = seq;
+        self.last_pip = reply.get("pip").filter(|value| !value.is_null()).cloned();
         let captured_at_ms = now_unix_ms();
         Ok(CapturedFrame {
             frame_seq: seq,
             previous_seq: previous,
             captured_at: rfc3339(captured_at_ms),
+            app_pixels: app_pixels(&reply, &md5),
             md5,
             path,
             bytes,
@@ -4891,6 +5110,9 @@ impl ArtSession {
         if let Some(floor) = self.next_min_probe_seq.take() {
             request["min_probe_seq"] = serde_json::json!(floor);
         }
+        if std::mem::take(&mut self.next_await_frame) && settle == "fast" {
+            request["await_frame"] = serde_json::json!(true);
+        }
         if let Some(baseline) = baseline_tree {
             request["baseline_tree"] = baseline;
         }
@@ -4902,6 +5124,7 @@ impl ArtSession {
             self.last_probe_seq = Some(self.last_probe_seq.map_or(seq, |seen| seen.max(seq)));
         }
         self.last_tree_settle = reply.get("settle").cloned();
+        self.last_pip = reply.get("pip").filter(|value| !value.is_null()).cloned();
         self.last_tree_json = reply.get("tree").cloned();
         let t1 = m5_now_us();
         let mut timing = PhaseTiming {
@@ -5069,7 +5292,7 @@ impl ArtSession {
         if !self.session_token.is_empty() {
             let needle = format!("{}={}", SESSION_TOKEN_ENV, self.session_token);
             for pid in all_pids() {
-                if environ_has(pid, &needle) {
+                if environ_has(pid, &needle) && !environ_has(pid, HOST_DAEMON_ENV) {
                     pids.push(pid);
                 }
             }
@@ -6049,6 +6272,26 @@ impl ArtSession {
         Ok(tree)
     }
 
+    /// Read the tree (and the pixels) of a launch again with the launch's own
+    /// settle rule, so the reply describes the screen as it is now.
+    pub(crate) fn reread_launch_tree(
+        &mut self,
+        settle: &str,
+        pixels: bool,
+    ) -> Result<UiTree, BackendError> {
+        if settle == "content" {
+            self.content_settle()?;
+        } else {
+            self.request_tree_with(settle, pixels)?;
+        }
+        let tree = self.require_cached_tree()?;
+        self.first_frame_report = self
+            .first_frame_report
+            .take()
+            .map(|report| report.describes_tree(&tree));
+        Ok(tree)
+    }
+
     /// FB2c: the frame identity the placeholder verdict compares.
     ///
     /// The tree's own identity (`frame_number`/`frame_seq`) is always available;
@@ -6059,10 +6302,10 @@ impl ArtSession {
     /// path where the verdict is genuinely in doubt.
     fn verdict_identity(&mut self, tree: &UiTree) -> FrameIdentity {
         let mut identity = frame_identity(self.cached.as_ref());
-        if first_frame_is_bare_skeleton(tree) && identity.md5.is_none() {
+        if first_frame_is_bare_skeleton(tree) && identity.app_pixels.is_none() {
             if let Ok(captured) = self.capture_frame() {
-                if !captured.md5.is_empty() {
-                    identity.md5 = Some(captured.md5.clone());
+                if !captured.app_pixels.is_empty() {
+                    identity.app_pixels = Some(captured.app_pixels.clone());
                 }
             }
         }
@@ -6128,6 +6371,7 @@ impl ArtSession {
         // 1. The launch's own traversal. Its failure is the launch's failure,
         // exactly as before.
         let started = Instant::now();
+        self.next_await_frame = true;
         let first = self.request_tree_with(settle, pixels);
         traversals += 1;
         waited_ms += started.elapsed().as_millis() as u64;
@@ -6287,6 +6531,12 @@ impl ArtSession {
             event_waits,
             settled,
             bound,
+            frame_block: self
+                .last_tree_settle
+                .as_ref()
+                .and_then(|settle| settle.get("frame_block"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string),
             nodes: ui_tree_node_count(&tree.nodes),
             placeholder,
             suspect,
@@ -6459,6 +6709,15 @@ impl ArtSession {
 
     pub fn app_data_dir(&self) -> Option<&Path> {
         self.session_data.as_ref().map(SessionData::path)
+    }
+
+    /// Hand the app data to the caller, so closing this guest keeps it.
+    pub(crate) fn take_app_data(&mut self) -> Option<SessionData> {
+        self.session_data.take()
+    }
+
+    pub(crate) fn set_app_data(&mut self, data: SessionData) {
+        self.session_data = Some(data);
     }
 
     pub fn task_finished(&self) -> bool {
@@ -7137,9 +7396,9 @@ impl SessionBackend for ArtSession {
     /// channel, delivered exactly like a tap (same channel, same ack
     /// collection, same settle rule).
     ///
-    /// `from`/`to` are display coordinates; the input channel's transform is
-    /// window-local, so both ends are shifted by the first window's measured
-    /// origin (the single-window rule `tap` uses).
+    /// `from`/`to` are display coordinates, like `tap`: the host routes the
+    /// gesture by the window under its start point (including the host-owned
+    /// PiP window) and converts both ends into that window's space.
     fn swipe(
         &mut self,
         from: (f32, f32),
@@ -7147,14 +7406,13 @@ impl SessionBackend for ArtSession {
         duration_ms: u64,
         _fling: bool,
     ) -> Result<(), BackendError> {
-        let (dx, dy) = self.input_offset;
         self.input_command(
             serde_json::json!({
                 "cmd": "swipe",
-                "x1": from.0.round() as i64 - dx as i64,
-                "y1": from.1.round() as i64 - dy as i64,
-                "x2": to.0.round() as i64 - dx as i64,
-                "y2": to.1.round() as i64 - dy as i64,
+                "x1": from.0.round() as i64,
+                "y1": from.1.round() as i64,
+                "x2": to.0.round() as i64,
+                "y2": to.1.round() as i64,
                 "duration_ms": duration_ms.max(1),
             }),
             "input.swipe",
@@ -7356,6 +7614,32 @@ impl SessionBackend for ArtSession {
         })?;
         let data_path = data.path().to_path_buf();
         if clear_data {
+            let state_path = data_path.join(acos_services::permissions::STATE_FILE_NAME);
+            // Stock `pm clear` resets runtime permissions but leaves special
+            // app-op modes (all-files access) alone. Carry the filtered state
+            // across the data wipe so the relaunch sees that split.
+            let permission_state = match std::fs::read(&state_path) {
+                Ok(bytes) => match acos_services::permissions::reset_runtime_permissions_state(&bytes) {
+                    Ok(bytes) => Some(bytes),
+                    Err(error) => {
+                        self.session_data = Some(data);
+                        return Err(session_data_error(
+                            error,
+                            "reset runtime permissions in session app-data",
+                            Some(&state_path),
+                        ));
+                    }
+                },
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => {
+                    self.session_data = Some(data);
+                    return Err(session_data_error(
+                        error,
+                        "read session permission state",
+                        Some(&state_path),
+                    ));
+                }
+            };
             if let Err(error) = data.clear_contents() {
                 self.session_data = Some(data);
                 self.invalidate_frame();
@@ -7364,6 +7648,17 @@ impl SessionBackend for ArtSession {
                     "clear session app-data",
                     Some(&data_path),
                 ));
+            }
+            if let Some(bytes) = permission_state {
+                if let Err(error) = std::fs::write(&state_path, bytes) {
+                    self.session_data = Some(data);
+                    self.invalidate_frame();
+                    return Err(session_data_error(
+                        error,
+                        "write cleared permission state",
+                        Some(&state_path),
+                    ));
+                }
             }
         }
         let relaunch_started = Instant::now();
@@ -7401,6 +7696,8 @@ impl SessionBackend for ArtSession {
                 self.rn_debug_http_host.as_deref(),
                 Some(&data_path),
                 &[],
+                self.jdwp_control.as_deref(),
+                false,
             ) {
                 Ok(session) => {
                     fresh = Some(session);
@@ -7652,7 +7949,10 @@ impl DeferredArtSession {
                 &cfg.services,
                 &cfg.intent,
                 cfg.rn_debug_http_host.as_deref(),
+                None,
                 &cfg.app_files,
+                None,
+                false,
             )?;
             if let Ok(mut meta) = self.meta.lock() {
                 meta.session_id = Some(session.session_id().to_string());
@@ -8453,7 +8753,7 @@ pub(crate) fn p3_mark(proc_name: &str, event: &str, extra: &str) {
     p3_trace(proc_name, event, t, t, extra);
 }
 
-fn resolve_binary() -> Result<PathBuf, BackendError> {
+pub(crate) fn resolve_binary() -> Result<PathBuf, BackendError> {
     if let Ok(value) = std::env::var("ACOS_ART_BIN") {
         let path = PathBuf::from(&value);
         if path.is_file() {
@@ -8738,7 +9038,7 @@ fn descendants_of(root: u32) -> Vec<u32> {
     let mut stack = vec![root as i32];
     while let Some(parent) = stack.pop() {
         for child in children.get(&parent).cloned().unwrap_or_default() {
-            if child == root || out.contains(&child) {
+            if child == root || out.contains(&child) || environ_has(child, HOST_DAEMON_ENV) {
                 continue;
             }
             out.push(child);
@@ -8748,6 +9048,12 @@ fn descendants_of(root: u32) -> Vec<u32> {
     out.sort_unstable();
     out
 }
+
+/// The marker of a process that serves the whole Host (the network relay, the
+/// WebView broker). The first session that needs one starts it, so it carries
+/// that session's token and descends from its launcher, but it serves every
+/// session: no teardown may kill it. `acos-netd` and `acos-webview` set it.
+const HOST_DAEMON_ENV: &str = "ACOS_HOST_DAEMON=1";
 
 /// Whether `pid`'s environment contains the exact `NAME=value` entry `needle`
 /// (F1 proof 3; `\0`-separated, so a prefix/suffix can never match).

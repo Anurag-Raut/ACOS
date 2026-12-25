@@ -389,7 +389,7 @@ class WarmSampler(threading.Thread):
 # ---------------------------------------------------------------- serve control
 class Serve:
     def __init__(self, acos, scratch, engine="art", max_sessions=8, idle=900,
-                 extra_env=None):
+                 extra_env=None, drop_env=(), poll=0.05):
         self.scratch = Path(scratch)
         self.socket_path = str(self.scratch / "serve.sock")
         self.stdout = open(self.scratch / "serve.stdout", "w")
@@ -402,6 +402,8 @@ class Serve:
                    # APK-ready stage ladder, ACOS_ART_STAGE_TIMING). It inherits
                    # to the launcher children, never set globally.
                    **(extra_env or {}))
+        for key in drop_env:
+            env.pop(key, None)
         # SERVELEAK: `--owner-pid` ties this rep's daemon to the harness. If the
         # harness dies hard (kill -9, a killed guard), the daemon destroys its
         # guest sessions and exits instead of holding live ART guests for
@@ -429,7 +431,7 @@ class Serve:
             if self.proc.poll() is not None:
                 raise RuntimeError("acos serve died before binding (rc=%s); see %s"
                                    % (self.proc.returncode, self.stderr.name))
-            time.sleep(0.05)
+            time.sleep(poll)
         raise RuntimeError("acos serve never bound %s" % self.socket_path)
 
     def client(self):

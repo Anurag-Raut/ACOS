@@ -1,0 +1,107 @@
+version: 1
+name: wifi-first-use
+description: >-
+  wifi-probe with no net.wifi service spec: the first wifi lookup attaches the
+  simulated AndroidWifi radio with feature=true before the binder is returned.
+  Scan results and SSID follow ACCESS_FINE_LOCATION (denied, then granted),
+  scan throttle and multicast lock answer, and in-session NSD registers,
+  discovers, resolves and unregisters the fixture's AcosProbe service.
+app: fixtures/build/apps/wifi-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - input
+expectation: pass
+budgets: {memory_mib: 640, wall_ms: 240000}
+services:
+  - id: system.permissions
+    profile: real
+steps:
+  - launch:
+      activity: dev.acos.fixtures.wifiprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "READY wifi=present feature=true service=present"}}
+      timeout_ms: 20000
+  # Without location permission the SSID/BSSID are redacted and scans are empty.
+  - tap:
+      selector: {text: {exact: "Info"}}
+  - wait_for:
+      selector: {text: {contains: "INFO enabled=true state=3 ssid=<unknown ssid> bssid=02:00:00:00:00:00 rssi=-55 freq=2437 speed=72 netid=-1 supp=COMPLETED level=4 5ghz=false"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Scan"}}
+  - wait_for:
+      selector: {text: {contains: "SCAN started=false"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Results"}}
+  - wait_for:
+      selector: {text: {contains: "RESULTS n=0"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Throttle"}}
+  - wait_for:
+      selector: {text: {contains: "THROTTLE enabled=true"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Multicast"}}
+  - wait_for:
+      selector: {text: {contains: "MULTICAST acquired=true"}}
+      timeout_ms: 20000
+  - wait_for:
+      selector: {text: {contains: "MULTICAST released=true"}}
+      timeout_ms: 20000
+  # NSD: register -> discover -> found -> resolve -> stop -> unregister.
+  - tap:
+      selector: {text: {exact: "Nsd"}}
+  - wait_for:
+      selector: {text: {contains: "NSD registered name=AcosProbe port=8080"}}
+      timeout_ms: 20000
+  - wait_for:
+      selector: {text: {contains: "NSD discovery_started type="}}
+      timeout_ms: 20000
+  - wait_for:
+      selector: {text: {contains: "NSD found name=AcosProbe"}}
+      timeout_ms: 20000
+  - wait_for:
+      selector: {text: {contains: "NSD resolved name=AcosProbe host=127.0.0.1 port=8080 path=/probe"}}
+      timeout_ms: 20000
+  - wait_for:
+      selector: {text: {contains: "NSD discovery_stopped type="}}
+      timeout_ms: 20000
+  - wait_for:
+      selector: {text: {contains: "NSD unregistered name=AcosProbe"}}
+      timeout_ms: 20000
+  # Grant ACCESS_FINE_LOCATION: scan results and SSID become visible.
+  - service_ctl:
+      module: system.permissions
+      op: grant
+      args: {permission: "android.permission.ACCESS_FINE_LOCATION"}
+      expect:
+        ok: true
+        value:
+          granted: android.permission.ACCESS_FINE_LOCATION
+          state: 0
+  - tap:
+      selector: {text: {exact: "Info"}}
+  - wait_for:
+      selector: {text: {contains: "INFO enabled=true state=3 ssid=\"AndroidWifi\" bssid=00:13:10:85:fe:01 rssi=-55 freq=2437 speed=72 netid=0 supp=COMPLETED level=4 5ghz=false"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Scan"}}
+  - wait_for:
+      selector: {text: {contains: "SCAN started=true"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Results"}}
+  - wait_for:
+      selector: {text: {contains: "RESULTS n=1 [AndroidWifi 00:13:10:85:fe:01 -55 2437 [WPA2-PSK-CCMP][ESS]]"}}
+      timeout_ms: 20000
+  - assert_no_crash: {}

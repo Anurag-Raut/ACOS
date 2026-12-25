@@ -1,0 +1,36 @@
+version: 1
+name: ordered-broadcast-same-process-wrong
+description: >-
+  Send the two ordered broadcasts and assert that the second sender received
+  the slow receiver's result, which cannot hold when receivers serialize.
+app: fixtures/build/apps/task-start-probe.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - lifecycle
+  - ui.text
+  - input
+  - logs
+expectation: fail
+budgets: {memory_mib: 512, wall_ms: 60000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.taskstart/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: pi_ordered_twice}
+      timeout_ms: 5000
+  - tap:
+      selector: {id: pi_ordered_twice}
+  - assert_log:
+      tag: AcosTaskStart
+      since_previous_step: false
+      ordered: true
+      timeout_ms: 5000
+      patterns:
+        - '^slow-receive one code=1$'
+        - '^slow-result one code=222 data=fast$'
+        - '^slow-result two code=111 data=slow$'

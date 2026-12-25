@@ -881,17 +881,16 @@ impl ServiceObject for DisplayEventConnectionService {
     }
 }
 
-/// A round-robin pool of connection nodes.
+/// A pool of connection nodes.
 ///
 /// `createDisplayEventConnection` may be called more than once per process (the
-/// framework creates one receiver per `Choreographer` thread), but the
-/// `ServiceHost` allocates binder ids at install time, not at call time. The
-/// pool therefore pre-allocates a fixed number of nodes and reuses them in
-/// rotation; a second live connection on the same slot resets its `BitTube`,
-/// which is exactly what `stealReceiveChannel` does to the previous one.
+/// framework creates one receiver per `Choreographer` thread). New connection
+/// nodes are allocated on demand through the host's [`crate::host::NodeRegistrar`];
+/// [`Self::new`] remains a static slot list for a test that supplies binders.
 #[derive(Debug)]
 pub struct ConnectionPool {
     slots: Vec<Arc<ConnectionSlot>>,
+    registrar: Option<crate::host::NodeRegistrar>,
     next: usize,
 }
 
@@ -899,49 +898,57 @@ impl ConnectionPool {
     /// A pool over `slots`.
     #[must_use]
     pub fn new(slots: Vec<Arc<ConnectionSlot>>) -> Self {
-        Self { slots, next: 0 }
+        Self {
+            slots,
+            registrar: None,
+            next: 0,
+        }
     }
 
-    /// The number of pre-allocated connection nodes.
+    /// The number of connection nodes allocated so far.
     #[must_use]
     pub fn len(&self) -> usize {
         self.slots.len()
     }
 
-    /// `true` when the pool has no slots (a misconfiguration: no connection can
-    /// be created).
+    /// `true` when no connection node has been allocated.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.slots.is_empty()
     }
 
-    /// Start the clock on the next slot and return its binder.
+    /// Start the clock on a fresh (or static) slot and return its binder.
     pub fn open_next(&mut self, display_id: u64, period_ns: i64) -> SResult<BinderId> {
-        if self.slots.is_empty() {
+        let slot = if let Some(registrar) = self.registrar.clone() {
+            let slot = Arc::new(ConnectionSlot::new());
+            let build_slot = Arc::clone(&slot);
+            registrar.register_with(DESCRIPTOR, move |binder| {
+                build_slot.bind(binder);
+                Box::new(DisplayEventConnectionService::new(build_slot))
+            });
+            self.slots.push(Arc::clone(&slot));
+            slot
+        } else if self.slots.is_empty() {
             return Err(ServiceError::Internal(
                 "IDisplayEventConnection: no connection node is registered".into(),
             ));
-        }
-        let slot = Arc::clone(&self.slots[self.next % self.slots.len()]);
-        self.next = self.next.wrapping_add(1);
+        } else {
+            let slot = Arc::clone(&self.slots[self.next % self.slots.len()]);
+            self.next = self.next.wrapping_add(1);
+            slot
+        };
         slot.open(display_id, period_ns)
     }
 }
 
-/// Register `count` `IDisplayEventConnection` nodes and return the pool the
-/// `ISurfaceComposer` node allocates from.
-pub fn install(host: &mut crate::host::ServiceHost, count: usize) -> Arc<Mutex<ConnectionPool>> {
-    let mut slots = Vec::with_capacity(count);
-    for _ in 0..count {
-        let slot = Arc::new(ConnectionSlot::new());
-        let binder = host.register_dynamic(
-            DESCRIPTOR,
-            Box::new(DisplayEventConnectionService::new(Arc::clone(&slot))),
-        );
-        slot.bind(binder);
-        slots.push(slot);
-    }
-    Arc::new(Mutex::new(ConnectionPool::new(slots)))
+/// Return an on-demand connection pool the `ISurfaceComposer` node allocates
+/// from; each `createDisplayEventConnection` registers its own node.
+pub fn install(host: &mut crate::host::ServiceHost) -> Arc<Mutex<ConnectionPool>> {
+    Arc::new(Mutex::new(ConnectionPool {
+        slots: Vec::new(),
+        registrar: Some(host.node_registrar()),
+        next: 0,
+    }))
 }
 
 /// Read the two `gui::BitTube` descriptors out of a reply `Parcel` the way the

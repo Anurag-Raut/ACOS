@@ -1,0 +1,92 @@
+# task-start-clear-top: CLEAR_TOP finishes the activities above its target.
+#
+# The log order is the order of AOSP: pause the top, destroy the stopped ones,
+# bring the target up, then stop and destroy the old top.
+version: 1
+name: task-start-clear-top
+description: >-
+  Clear the task down to an existing activity: with SINGLE_TOP it keeps its
+  instance and gets the cancelled result and the new Intent, without it a new
+  instance replaces it.
+app: fixtures/build/apps/task-start-probe.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - lifecycle
+  - ui.text
+  - input
+expectation: pass
+budgets: {memory_mib: 512, wall_ms: 60000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.taskstart/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: second}
+      timeout_ms: 5000
+  - tap:
+      selector: {id: second_result}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: "Second1 first-task"}
+  - tap:
+      selector: {id: third}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: "Third1 first-task"}
+  - tap:
+      selector: {id: main_clear_single}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: "Main1 first-task"}
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "new intent"}
+  - assert_log:
+      tag: AcosTaskStart
+      since_previous_step: false
+      ordered: true
+      patterns:
+        - '^Third1 onPause$'
+        - '^Second1 onDestroy$'
+        - '^Main1 onRestart$'
+        - '^Main1 onStart$'
+        - '^Main1 onActivityResult 5 0$'
+        - '^Main1 onNewIntent$'
+        - '^Main1 onResume$'
+        - '^Third1 onStop$'
+        - '^Third1 onDestroy$'
+  - tap:
+      selector: {id: second}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: "Second2 first-task"}
+  - tap:
+      selector: {id: third}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: "Third2 first-task"}
+  - tap:
+      selector: {id: main_clear_top}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: "Main2 first-task"}
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "created"}
+  - assert_log:
+      tag: AcosTaskStart
+      since_previous_step: false
+      ordered: true
+      patterns:
+        - '^Third2 onPause$'
+        - '^Second2 onDestroy$'
+        - '^Main1 onDestroy$'
+        - '^Main2 onCreate$'
+        - '^Main2 onStart$'
+        - '^Main2 onResume$'
+        - '^Third2 onStop$'
+        - '^Third2 onDestroy$'

@@ -1,0 +1,24 @@
+version: 1
+name: widgets-items-wrong-entry
+description: "NEGATIVE: a wrong expected collection item must fail with ASSERTION_FAILED."
+app: fixtures/build/apps/widget-probe.apk
+engine: art
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities: [ui.offscreen, ui.text]
+services:
+  - id: system.widgets
+    profile: real
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 1024, wall_ms: 240000}
+steps:
+  - launch: {activity: dev.acos.fixtures.widgets/.MainActivity, clear_state: true}
+  - wait_for: {selector: {id: widget_status}, timeout_ms: 20000}
+  - service_ctl:
+      module: system.widgets
+      op: add
+      args: {provider: dev.acos.fixtures.widgets.FixtureCollectionItemsWidgetProvider, width: 320, height: 160}
+  - wait_for: {selector: {text: {exact: "Items Entry 1"}}, timeout_ms: 30000}
+  - assert_text: {selector: {text: {exact: "Items Entry 1"}}, text: {exact: "Items Entry 9"}}

@@ -1,5 +1,5 @@
 FROM archlinux:base
-RUN pacman -Sy --noconfirm --needed \
+RUN pacman -Syu --noconfirm --needed \
         python bubblewrap iproute2 procps-ng util-linux coreutils bash git python-yaml \
         alsa-lib at-spi2-core ca-certificates cairo cups dbus expat fontconfig freetype2 \
         glib2 libdrm libffi libx11 libxau libxcb libxcomposite libxdamage libxdmcp \

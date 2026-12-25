@@ -4,7 +4,8 @@ description: >-
   WebViewFactoryProvider.Statics + getWebViewClassLoader answer honestly: UA
   matches the engine, findAddress is null, safe browsing reports false,
   clearClientCertPreferences runs, file chooser parsing works and the class
-  loader is the provider's.
+  loader is the provider's. WebViewDatabase is empty and refuses to store
+  HTTP-auth credentials.
 app: fixtures/build/apps/webview-settings-probe.apk
 engine: native-preferred
 fallback: report-and-escalate
@@ -73,4 +74,12 @@ steps:
   - assert_text:
       selector: {id: status}
       text: {contains: "parseCancel=true"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "database singleton=true form=false password=false httpAuth=false entry=null"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "database setHttpAuth=refused"}
       timeout_ms: 12000

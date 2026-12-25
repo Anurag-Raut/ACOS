@@ -3,4 +3,5 @@
     <string name="app_name">ACOS Launcher</string>
     <string name="launcher_title">ACOS Home</string>
     <string name="launcher_empty">No launchable apps</string>
+    <string name="widget_host_title">ACOS Widgets</string>
 </resources>

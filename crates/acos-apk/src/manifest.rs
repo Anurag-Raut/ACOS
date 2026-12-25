@@ -176,6 +176,8 @@ pub struct ApplicationInfo {
     /// stock default is applied in [`Manifest::application_flags`], never here.
     pub has_code: Option<bool>,
     pub uses_cleartext_traffic: Option<bool>,
+    /// `android:requestLegacyExternalStorage`.
+    pub request_legacy_external_storage: Option<bool>,
     pub large_heap: Option<bool>,
     pub supports_rtl: Option<bool>,
     pub is_game: Option<bool>,
@@ -236,6 +238,8 @@ pub struct IntentFilter {
     pub actions: Vec<String>,
     pub categories: Vec<String>,
     pub data: Vec<IntentData>,
+    /// `android:priority` (`IntentFilter.getPriority()`), default 0.
+    pub priority: i32,
 }
 
 impl IntentFilter {
@@ -290,10 +294,26 @@ pub struct Component {
     /// copy into the parcelable `metaData` field only under `GET_META_DATA`).
     pub meta_data: Vec<MetaDataEntry>,
     pub resizeable_activity: Option<bool>,
+    /// `android:noHistory` on an `<activity>` (`ActivityInfo.FLAG_NO_HISTORY`).
+    pub no_history: Option<bool>,
+    /// `android:excludeFromRecents` on an `<activity>`
+    /// (`ActivityInfo.FLAG_EXCLUDE_FROM_RECENTS`).
+    pub exclude_from_recents: Option<bool>,
+    /// `android:documentLaunchMode` on an `<activity>` as the `ActivityInfo`
+    /// constant (`DOCUMENT_LAUNCH_*`, 0 when absent or invalid).
+    pub document_launch_mode: Option<i32>,
+    /// `android:maxRecents` on an `<activity>`.
+    pub max_recents: Option<i32>,
+    /// `android:autoRemoveFromRecents` on an `<activity>`
+    /// (`ActivityInfo.FLAG_AUTO_REMOVE_FROM_RECENTS`).
+    pub auto_remove_from_recents: Option<bool>,
+    /// `android:supportsPictureInPicture` on an activity declaration; `None`
+    /// when absent (platform default `false`).
+    pub supports_picture_in_picture: Option<bool>,
 }
 
 /// The typed `AndroidManifest.xml` model.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct Manifest {
     pub package: String,
     pub version_code: Option<i64>,
@@ -314,6 +334,22 @@ pub struct Manifest {
     pub services: Vec<Component>,
     pub receivers: Vec<Component>,
     pub providers: Vec<Component>,
+    /// Every `<instrumentation>` of the package, in manifest order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub instrumentations: Vec<Instrumentation>,
+}
+
+/// One `<instrumentation>` declaration (`ParsedInstrumentationUtils`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Instrumentation {
+    /// Fully qualified runner class.
+    pub name: String,
+    /// `android:targetPackage`.
+    pub target_package: String,
+    /// `android:targetProcesses`, when declared.
+    pub target_processes: Option<String>,
+    pub handle_profiling: bool,
+    pub functional_test: bool,
 }
 
 impl Manifest {
@@ -450,6 +486,7 @@ impl Manifest {
         let mut uses_features = Vec::new();
         let mut permissions = Vec::new();
         let mut protected_broadcasts = Vec::new();
+        let mut instrumentations = Vec::new();
         let mut application = ApplicationInfo::default();
         let mut supports_screens = SupportsScreens::default();
 
@@ -497,6 +534,22 @@ impl Manifest {
                         protected_broadcasts.push(name);
                     }
                 }
+                "instrumentation" => {
+                    if let (Some(name), Some(target_package)) = (
+                        attr_string(child, "name"),
+                        attr_string(child, "targetPackage"),
+                    ) {
+                        instrumentations.push(Instrumentation {
+                            name: fq_name(&package, &name),
+                            target_package,
+                            target_processes: attr_string(child, "targetProcesses"),
+                            handle_profiling: bool_attr_resolved(child, "handleProfiling", res)
+                                .unwrap_or(false),
+                            functional_test: bool_attr_resolved(child, "functionalTest", res)
+                                .unwrap_or(false),
+                        });
+                    }
+                }
                 "supports-screens" => parse_supports_screens(child, &mut supports_screens),
                 "application" => {
                     application = parse_application(child, &package, res);
@@ -539,6 +592,7 @@ impl Manifest {
             services,
             receivers,
             providers,
+            instrumentations,
         })
     }
 
@@ -728,6 +782,7 @@ const APPLICATION_BOOLS: &[&str] = &[
     "resizeableActivity",
     "hasCode",
     "usesCleartextTraffic",
+    "requestLegacyExternalStorage",
     "largeHeap",
     "supportsRtl",
     "isGame",
@@ -743,6 +798,7 @@ const COMPONENT_BOOLS: &[&str] = &[
     "grantUriPermissions",
     "enabled",
     "resizeableActivity",
+    "supportsPictureInPicture",
 ];
 
 fn parse_application(app: &XmlNode, package: &str, res: Option<&ResourceTable>) -> ApplicationInfo {
@@ -759,6 +815,11 @@ fn parse_application(app: &XmlNode, package: &str, res: Option<&ResourceTable>) 
         resizeable_activity: bool_attr_resolved(app, "resizeableActivity", res),
         has_code: bool_attr_resolved(app, "hasCode", res),
         uses_cleartext_traffic: bool_attr_resolved(app, "usesCleartextTraffic", res),
+        request_legacy_external_storage: bool_attr_resolved(
+            app,
+            "requestLegacyExternalStorage",
+            res,
+        ),
         large_heap: bool_attr_resolved(app, "largeHeap", res),
         supports_rtl: bool_attr_resolved(app, "supportsRtl", res),
         is_game: bool_attr_resolved(app, "isGame", res),
@@ -909,7 +970,7 @@ fn parse_component(
     let (label, label_ref) = label_of(node);
     let mut intent_filters = Vec::new();
     for f in node.children_named("intent-filter") {
-        intent_filters.push(parse_intent_filter(f));
+        intent_filters.push(parse_intent_filter(f, res));
     }
     let authorities = attr_string_resolved(node, "authorities", res)
         .map(|value| {
@@ -931,7 +992,7 @@ fn parse_component(
         name: fq_name(package, &raw_name),
         authorities,
         exported: bool_attr_resolved(node, "exported", res),
-        launch_mode: attr_string_resolved(node, "launchMode", res),
+        launch_mode: launch_mode_attr(node, res),
         process: attr_string_resolved(node, "process", res),
         permission,
         foreground_service_type: (kind == ComponentKind::Service)
@@ -950,6 +1011,12 @@ fn parse_component(
         enabled: bool_attr_resolved(node, "enabled", res),
         meta_data: parse_meta_data(node, res),
         resizeable_activity: bool_attr_resolved(node, "resizeableActivity", res),
+        no_history: bool_attr_resolved(node, "noHistory", res),
+        exclude_from_recents: bool_attr_resolved(node, "excludeFromRecents", res),
+        document_launch_mode: document_launch_mode_attr(node, res),
+        max_recents: int_attr_resolved(node, "maxRecents", res),
+        auto_remove_from_recents: bool_attr_resolved(node, "autoRemoveFromRecents", res),
+        supports_picture_in_picture: bool_attr_resolved(node, "supportsPictureInPicture", res),
     })
 }
 
@@ -1012,8 +1079,11 @@ fn meta_data_value(node: &XmlNode, res: Option<&ResourceTable>) -> Option<MetaDa
     }
 }
 
-fn parse_intent_filter(node: &XmlNode) -> IntentFilter {
-    let mut filter = IntentFilter::default();
+fn parse_intent_filter(node: &XmlNode, res: Option<&ResourceTable>) -> IntentFilter {
+    let mut filter = IntentFilter {
+        priority: int_attr_resolved(node, "priority", res).unwrap_or(0),
+        ..IntentFilter::default()
+    };
     for child in &node.children {
         match child.name.as_str() {
             "action" => {
@@ -1107,6 +1177,74 @@ fn init_order_of(node: &XmlNode, res: Option<&ResourceTable>) -> Option<i32> {
             _ => None,
         },
         _ => attr_i32(node, "initOrder"),
+    }
+}
+
+/// `android:launchMode` by name. `aapt2` compiles the enum to its number
+/// (`ActivityInfo.LAUNCH_*`), so an APK carries `2` for `singleTask`.
+fn launch_mode_attr(node: &XmlNode, res: Option<&ResourceTable>) -> Option<String> {
+    const NAMES: [&str; 5] = [
+        "standard",
+        "singleTop",
+        "singleTask",
+        "singleInstance",
+        "singleInstancePerTask",
+    ];
+    match int_attr_resolved(node, "launchMode", res) {
+        Some(mode) => NAMES.get(usize::try_from(mode).ok()?).map(|name| (*name).to_string()),
+        None => attr_string_resolved(node, "launchMode", res),
+    }
+}
+
+/// `android:documentLaunchMode`: a literal enum value or a resource reference
+/// resolved through `res` as `TypedArray.getInt` resolves it. Values follow
+/// `ActivityInfo.DOCUMENT_LAUNCH_*` (`none` 0, `intoExisting` 1, `always` 2,
+/// `never` 3); an unknown value is `None`.
+fn document_launch_mode_attr(node: &XmlNode, res: Option<&ResourceTable>) -> Option<i32> {
+    let from_string = |value: &str| -> Option<i32> {
+        match value.trim() {
+            "none" => Some(0),
+            "intoExisting" => Some(1),
+            "always" => Some(2),
+            "never" => Some(3),
+            _ => value.parse::<i32>().ok().filter(|v| (0..=3).contains(v)),
+        }
+    };
+    match &attribute(node, "documentLaunchMode")?.value {
+        TypedValue::IntDec(value) => (0..=3).contains(value).then_some(*value),
+        TypedValue::IntHex(value) => i32::try_from(*value).ok().filter(|v| (0..=3).contains(v)),
+        TypedValue::String(value) => from_string(value),
+        TypedValue::Reference(id) => match res?.resolve_value(*id)? {
+            ResValue::IntDec(value) => (0..=3).contains(value).then_some(*value),
+            ResValue::IntHex(value) => {
+                i32::try_from(*value).ok().filter(|v| (0..=3).contains(v))
+            }
+            ResValue::String(value) => from_string(value),
+            _ => None,
+        },
+        _ => attribute(node, "documentLaunchMode")?
+            .raw_value
+            .as_deref()
+            .and_then(from_string),
+    }
+}
+
+/// An integer attribute, with an `@integer/...` reference resolved through
+/// `res` the way `TypedArray.getInt` resolves it.
+fn int_attr_resolved(node: &XmlNode, name: &str, res: Option<&ResourceTable>) -> Option<i32> {
+    match &attribute(node, name)?.value {
+        TypedValue::IntDec(value) => Some(*value),
+        TypedValue::IntHex(value) => i32::try_from(*value).ok(),
+        TypedValue::Reference(id) => match res?.resolve_value(*id)? {
+            ResValue::IntDec(value) => Some(*value),
+            ResValue::IntHex(value) => i32::try_from(*value).ok(),
+            ResValue::String(value) => value.trim().parse::<i32>().ok(),
+            _ => None,
+        },
+        _ => attribute(node, name)?
+            .raw_value
+            .as_deref()
+            .and_then(|value| value.trim().parse::<i32>().ok()),
     }
 }
 
@@ -1248,6 +1386,31 @@ mod tests {
 
     fn document_with(target_sdk: Option<i32>, manifest_children: Vec<XmlNode>) -> XmlDocument {
         document_with_sdk(None, target_sdk, manifest_children)
+    }
+
+    #[test]
+    fn an_instrumentation_is_part_of_the_model_with_a_full_class_name() {
+        let declared = node(
+            "instrumentation",
+            vec![
+                attr("name", TypedValue::String(".Runner".into())),
+                attr("targetPackage", TypedValue::String("pkg.app".into())),
+            ],
+            Vec::new(),
+        );
+        let manifest = Manifest::parse(&document_with(Some(34), vec![declared])).expect("parse");
+        assert_eq!(
+            manifest.instrumentations,
+            [Instrumentation {
+                name: "pkg.Runner".into(),
+                target_package: "pkg.app".into(),
+                target_processes: None,
+                handle_profiling: false,
+                functional_test: false,
+            }]
+        );
+        let plain = Manifest::parse(&document_with(Some(34), Vec::new())).expect("parse");
+        assert!(plain.instrumentations.is_empty());
     }
 
     /// SYSUI3B: `<permission>` declarations are part of the typed model, with
@@ -1786,6 +1949,93 @@ mod tests {
         assert_eq!(alias.kind, ComponentKind::ActivityAlias);
         assert_eq!(alias.target_activity.as_deref(), Some("pkg.First"));
     }
+
+    #[test]
+    fn a_compiled_launch_mode_number_becomes_its_name() {
+        let mode = |value: TypedValue| {
+            let dom = document(vec![node(
+                "activity",
+                vec![attr("name", TypedValue::String(".A".into())), attr("launchMode", value)],
+                Vec::new(),
+            )]);
+            Manifest::parse(&dom).expect("manifest").activities[0].launch_mode.clone()
+        };
+        for (number, name) in [
+            (0, "standard"),
+            (1, "singleTop"),
+            (2, "singleTask"),
+            (3, "singleInstance"),
+            (4, "singleInstancePerTask"),
+        ] {
+            assert_eq!(mode(TypedValue::IntDec(number)).as_deref(), Some(name));
+            assert_eq!(mode(TypedValue::IntHex(number as u32)).as_deref(), Some(name));
+        }
+        assert_eq!(mode(TypedValue::String("singleTask".into())).as_deref(), Some("singleTask"));
+        assert_eq!(mode(TypedValue::IntDec(9)), None);
+    }
+
+    #[test]
+    fn recents_and_document_attributes_parse_on_activities_and_aliases() {
+        let dom = document(vec![
+            node(
+                "activity",
+                vec![
+                    attr("name", TypedValue::String(".Doc".into())),
+                    attr("noHistory", TypedValue::IntDec(1)),
+                    attr("excludeFromRecents", TypedValue::IntDec(1)),
+                    attr("documentLaunchMode", TypedValue::IntDec(2)),
+                    attr("maxRecents", TypedValue::IntDec(5)),
+                    attr("autoRemoveFromRecents", TypedValue::IntDec(1)),
+                ],
+                Vec::new(),
+            ),
+            node(
+                "activity",
+                vec![
+                    attr("name", TypedValue::String(".Strings".into())),
+                    attr(
+                        "documentLaunchMode",
+                        TypedValue::String("intoExisting".into()),
+                    ),
+                ],
+                Vec::new(),
+            ),
+            node(
+                "activity-alias",
+                vec![
+                    attr("name", TypedValue::String(".Alias".into())),
+                    attr(
+                        "targetActivity",
+                        TypedValue::String(".Doc".into()),
+                    ),
+                    attr("maxRecents", TypedValue::IntDec(9)),
+                ],
+                Vec::new(),
+            ),
+        ]);
+        let manifest = Manifest::parse(&dom).expect("manifest");
+        let activity = |name: &str| {
+            manifest
+                .activities
+                .iter()
+                .find(|c| c.name == name)
+                .unwrap_or_else(|| panic!("missing {name}"))
+        };
+        let doc = activity("pkg.Doc");
+        assert_eq!(doc.no_history, Some(true));
+        assert_eq!(doc.exclude_from_recents, Some(true));
+        assert_eq!(doc.document_launch_mode, Some(2));
+        assert_eq!(doc.max_recents, Some(5));
+        assert_eq!(doc.auto_remove_from_recents, Some(true));
+        assert_eq!(activity("pkg.Strings").document_launch_mode, Some(1));
+        let alias = activity("pkg.Alias");
+        assert_eq!(alias.max_recents, Some(9));
+        assert_eq!(alias.no_history, None);
+        match alias.kind {
+            ComponentKind::ActivityAlias => {}
+            other => panic!("unexpected kind {other:?}"),
+        }
+    }
 }
 
 /// F6: intent filters on `<activity-alias>` (RefApp's launcher entries) must be
@@ -1924,12 +2174,26 @@ mod launcher_tests {
             ],
             Vec::new(),
         );
-        let filter = parse_intent_filter(&node("intent-filter", Vec::new(), vec![data]));
+        let filter = parse_intent_filter(&node("intent-filter", Vec::new(), vec![data]), None);
         assert_eq!(filter.data[0].path_suffix.as_deref(), Some(".pdf"));
         assert_eq!(
             filter.data[0].path_advanced_pattern.as_deref(),
             Some("/item/[0-9]+")
         );
+    }
+
+    #[test]
+    fn intent_filter_priority_is_parsed() {
+        let filter = parse_intent_filter(
+            &node(
+                "intent-filter",
+                vec![attr("priority", TypedValue::IntDec(100))],
+                Vec::new(),
+            ),
+            None,
+        );
+        assert_eq!(filter.priority, 100);
+        assert_eq!(IntentFilter::default().priority, 0);
     }
 
     #[test]

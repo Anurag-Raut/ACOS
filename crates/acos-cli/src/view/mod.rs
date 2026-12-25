@@ -345,6 +345,8 @@ fn handle(mut connection: TcpStream, token: &str, hub: &Arc<Hub>, port: u16) {
             "application/json; charset=utf-8",
             body.as_bytes(),
         );
+    } else if let Some(session_id) = path.strip_prefix("/api/thumb/") {
+        send_thumbnail(connection, hub, &decode_component(session_id));
     } else if let Some(session_id) = path.strip_prefix("/api/frames/") {
         stream_frames(connection, &request, hub, decode_component(session_id));
     } else if let Some(session_id) = path.strip_prefix("/api/events/") {
@@ -1423,6 +1425,33 @@ fn handle_input_ws(
     // Dropping `client` enqueues ClientDisconnected so active pointers cancel.
 }
 
+/// `GET /api/thumb/<session_id>`: one picture for a session-list card, or `204`
+/// when the session has not produced one yet.
+fn send_thumbnail(mut connection: TcpStream, hub: &Arc<Hub>, session_id: &str) {
+    let _ = match hub.thumbnail(session_id) {
+        Ok(Some(frame)) => respond(
+            &mut connection,
+            200,
+            image_content_type(&frame.format),
+            &frame.bytes,
+        ),
+        Ok(None) => respond(&mut connection, 204, "image/png", b""),
+        Err(_) => respond(
+            &mut connection,
+            404,
+            "text/plain; charset=utf-8",
+            b"404 no live stream for that session\n",
+        ),
+    };
+}
+
+fn image_content_type(format: &str) -> &'static str {
+    match format {
+        "jpeg" | "jpg" => "image/jpeg",
+        _ => "image/png",
+    }
+}
+
 /// MJPEG: the newest frame, repeatedly, on one multipart response.
 fn stream_frames(
     mut connection: TcpStream,
@@ -1498,10 +1527,7 @@ fn stream_frames(
         match watcher.wait_frame(cursor, EOF_POLL) {
             Some(frame) => {
                 cursor = frame.index;
-                let content_type = match frame.format.as_str() {
-                    "jpeg" | "jpg" => "image/jpeg",
-                    _ => "image/png",
-                };
+                let content_type = image_content_type(&frame.format);
                 let prefix = if first {
                     first = false;
                     "--acosframe\r\n"
@@ -1510,10 +1536,11 @@ fn stream_frames(
                 };
                 let part = format!(
                     "{prefix}Content-Type: {content_type}\r\nContent-Length: {}\r\n\
-                     X-Timestamp: {}\r\nX-Frame-Seq: {}\r\nX-Frame-Size: {}x{}\r\n\r\n",
+                     X-Timestamp: {}\r\nX-Frame-Seq: {}\r\nX-Frame-Generation: {}\r\nX-Frame-Size: {}x{}\r\n\r\n",
                     frame.bytes.len(),
                     frame.ts_ms,
                     frame.seq,
+                    frame.generation,
                     frame.w,
                     frame.h,
                 );
@@ -1675,6 +1702,7 @@ fn respond(
 ) -> io::Result<()> {
     let reason = match status {
         200 => "OK",
+        204 => "No Content",
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
@@ -2765,6 +2793,75 @@ mod tests {
             "frame 2 must also end with closing boundary \\r\\n--acosframe\\r\\n before blocking"
         );
         let _ = tx_stop.send(());
+    }
+
+    #[test]
+    fn a_card_picture_costs_one_short_subscription_and_is_then_reused() {
+        let server = Server::start("thumb");
+        let socket_path = server.registry.join("t.sock");
+        let listener = UnixListener::bind(&socket_path).expect("bind producer");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let open = Arc::new(AtomicUsize::new(0));
+        let (accepts_thread, open_thread) = (Arc::clone(&accepts), Arc::clone(&open));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                accepts_thread.fetch_add(1, Ordering::SeqCst);
+                open_thread.fetch_add(1, Ordering::SeqCst);
+                let mut line = String::new();
+                let mut reader = std::io::BufReader::new(stream.try_clone().expect("clone"));
+                let _ = reader.read_line(&mut line);
+                let mut payload =
+                    br#"{"seq":1,"generation":1,"w":1,"h":1,"format":"png","ts_ms":1}"#.to_vec();
+                payload.extend_from_slice(b"\ncard-picture");
+                let _ = send(&mut stream, b'F', &payload);
+                let _ = reader.read_line(&mut line);
+                open_thread.fetch_sub(1, Ordering::SeqCst);
+            }
+        });
+        let entry = |id: &str, socket: serde_json::Value| {
+            let doc = json!({
+                "v": 1,
+                "session_id": id,
+                "daemon_pid": std::process::id(),
+                "started_ms": crate::live_registry::now_ms(),
+                "client": {"name": "thumb-test", "version": "1"},
+                "package": "x",
+                "display": {"w": 1080, "h": 2400},
+                "stream_socket": socket,
+            });
+            std::fs::write(
+                server
+                    .registry
+                    .join(format!("{id}-{}.json", std::process::id())),
+                doc.to_string(),
+            )
+            .expect("write entry");
+        };
+        entry("s_card", json!(socket_path.display().to_string()));
+        entry("s_dark", json!(null));
+
+        let list = server.raw(&format!("/api/sessions?t={}", server.token));
+        assert_eq!(status_of(&list), 200);
+        assert_eq!(accepts.load(Ordering::SeqCst), 0, "listing opens no stream");
+
+        assert_eq!(status_of(&server.raw("/api/thumb/s_card")), 403);
+        for id in ["s_dark", "nope"] {
+            let missing = server.raw(&format!("/api/thumb/{id}?t={}", server.token));
+            assert_eq!(status_of(&missing), 404);
+        }
+
+        for _ in 0..3 {
+            let picture = server.raw(&format!("/api/thumb/s_card?t={}", server.token));
+            assert_eq!(status_of(&picture), 200);
+            assert_eq!(body_of(&picture), b"card-picture");
+        }
+        assert_eq!(accepts.load(Ordering::SeqCst), 1, "one capture per interval");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while open.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(open.load(Ordering::SeqCst), 0, "no subscription is kept");
     }
 
     #[test]

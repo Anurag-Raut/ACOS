@@ -1,0 +1,28 @@
+# Negative twin of storage-bench: the wrong byte count (200,000,000 instead of
+# 209,715,200) must fail with ASSERTION_FAILED. A pass would mean the log
+# assertion does not check the measured summary.
+version: 1
+name: storage-bench-wrong
+description: >-
+  Expecting a summary with bytes=200000000 must fail with ASSERTION_FAILED.
+app: fixtures/build/apps/storage-bench.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 1024, wall_ms: 240000}
+steps:
+  - launch: {activity: dev.acos.fixtures.storagebench/.MainActivity, clear_state: true}
+  - wait_for: {selector: {id: status, text: {exact: "status=done"}}, timeout_ms: 220000}
+  - assert_log:
+      tag: AcosStorageBench
+      patterns:
+        - '^BENCH summary private write_ms=[0-9]+ read_ms=[0-9]+ list5000_ms=[0-9]+ files=5000 bytes=200000000$'
+  - assert_no_crash: {}

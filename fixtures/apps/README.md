@@ -144,6 +144,47 @@ versionName `1.0`, minSdk `26`, targetSdk `34`, launcher `.MainActivity`,
 non-exported `.SecondActivity`, permission `android.permission.INTERNET`,
 label `Multi Activity`.
 
+## task-start-probe
+
+`dev.acos.fixtures.taskstart` — seven activities with the same screen
+(`TextView id/title`, `TextView id/status`, one `Button` per start). `title`
+shows the class, the instance number and `first-task` or `other-task`.
+`status` shows `created`, `new intent` or `canceled`. `OtherAffinityActivity`
+has its own `taskAffinity`; `TopActivity`, `SingleTaskActivity` and
+`SingleInstanceActivity` have the launch mode of their name. Every lifecycle
+callback is logged under tag **`AcosTaskStart`** as `<Class><n> <callback>`.
+The `pi_*` buttons send activity, broadcast, service, one-shot and cancelled
+`PendingIntent`s. `unordered_finish` sends two broadcasts to `AsyncReceiver`, which
+finishes 300 ms late, and then an ordered one. Used by
+`scenarios/task-start-*.yaml`, `scenarios/pending-intent-send.yaml` and
+`scenarios/broadcast-unordered-finish.yaml`.
+
+## opaque-extras-probe
+
+`dev.acos.fixtures.opaqueextras` — `MainActivity` (`Button id/bind`,
+`Button id/rebind`, `Button id/start`, `Button id/pending`,
+`TextView id/result`) sends an enum Parcelable, a nested Parcelable, a
+Serializable, a `short`, a `long[]`, a `Parcelable[]` and a raw binder to
+`ProbeService` and to `TargetActivity` (`TextView id/received`,
+`Button id/again`, `Button id/finish`). ACOS does not know the app classes.
+
+Expected observable behaviour (each line ends with
+**`small=7 longs=[5000000000, -1] choices=[FIRST, SECOND] remote=true`**):
+
+1. `bind` starts and binds the service. `result` shows the Intent of `onBind`:
+   **`probe choice=SECOND args=true/bind/FIRST note=bind/42 …`**.
+2. `rebind` unbinds, then binds with the label `second`. `result` shows
+   `rebind` and the Intent of `onRebind`, which still has the label `bind`: the
+   system ignores extras when it compares bind Intents.
+3. `start` uses `startActivityForResult`; `received` shows
+   **`choice=SECOND args=true/start/FIRST note=start/42 …`**.
+4. `again` reaches the same `singleTop` instance through `onNewIntent`, with the
+   label `again`.
+5. `finish` returns the extras as result data, with the label `result`.
+6. `pending` sends a mutable `PendingIntent` with the extras in the fill-in
+   Intent, with the label `fill-in`.
+7. Each reading is logged under tag **`AcosOpaqueExtras`**.
+
 ## form-validation
 
 `dev.acos.fixtures.formvalidation` — `EditText`s (`id/name`, `id/email`),
@@ -186,6 +227,49 @@ Manifest facts: package `dev.acos.fixtures.prefsseed`, versionCode `1`,
 versionName `1.0`, minSdk `26`, targetSdk `34`, one launcher activity
 `.MainActivity`, label `Prefs Seed`.
 
+## pip-probe
+
+`dev.acos.fixtures.pip` — Picture-in-picture fixture. `PipActivity` declares
+`supportsPictureInPicture="true"` and the config changes for window bounds;
+`PlainActivity` declares neither and is the negative twin.
+
+`PipActivity` controls:
+
+| id | action |
+|---|---|
+| `pip_state` | text: `inPip`, `pipCb`, `lastPip`, `mw`, `wmode`, `feature`, `fired` |
+| `pip_params` | text: requested ratio, auto enter, seamless resize, actions, hint, error |
+| `btn_params` | store 16:9 params with two actions, close action, source hint `[0,0,800,1200]`, auto enter, seamless off |
+| `btn_bad_ratio` | call `setPictureInPictureParams` with `Rational(20, 1)` (stock `IllegalArgumentException`) |
+| `btn_auto` | store 16:9 params with `setAutoEnterEnabled(true)` |
+| `btn_leave` | store 16:9 params with auto enter off and arm `onUserLeaveHint` entry |
+| `btn_enter` | call `enterPictureInPictureMode` with 16:9 params |
+| `btn_plain` | start `PlainActivity` |
+
+The long launch extra `reaction_delay_ms` delays the reaction of `PipActivity` to
+a remote action. A negative value means that it never reacts.
+
+`PlainActivity` has `plain_state` and `plain_enter`; its `enterPictureInPictureMode`
+call throws the stock `IllegalStateException`.
+
+Log tag **`AcosPip`** records `enter result=…`, `leaveEnter result=…`,
+`onPictureInPictureModeChanged inPip=… cb=… wmode=…`,
+`onMultiWindowModeChanged mw=…`, `onConfigurationChanged wmode=…`,
+`onUserLeaveHint …`, lifecycle callbacks, `actionFired action=… count=…`
+(PendingIntent broadcasts), `badRatio=…`, and `plainEnter …`.
+
+Scenarios: `scenarios/pip-lifecycle.yaml` (params, app enter, callbacks,
+bounds, menu tap/actions, drag/snap, expand, close), `scenarios/pip-home-auto.yaml`
+(Home auto-enter, legacy `onUserLeaveHint`, expand, `close_pip`),
+`scenarios/pip-late-action.yaml` (an action with an 800 ms late reaction), and
+negative twins `scenarios/negative/negative-pip-non-pip-wrong.yaml`,
+`scenarios/negative/negative-pip-bad-ratio-wrong.yaml` and
+`scenarios/negative/negative-pip-action-no-reaction.yaml`.
+
+Manifest facts: package `dev.acos.fixtures.pip`, versionCode `1`,
+versionName `1.0`, minSdk `26`, targetSdk `34`, launcher activity `.PipActivity`,
+label `PiP Probe`.
+
 ## slow-first-frame
 
 `dev.acos.fixtures.slowfirstframe` — a red first screen with an application
@@ -193,6 +277,19 @@ overlay on top. **`Open second`** starts a green Activity whose first draw takes
 400 ms. `scenarios/slow-first-frame.yaml` asserts that the reply shows the green
 pixels; `scenarios/negative/slow-first-frame-stale-pixels.yaml` claims the red
 ones and must fail.
+
+## storage-probe and storage-second
+
+`dev.acos.fixtures.storageprobe` uses shared storage through MediaStore and by
+path (`PathProbe.java`: `java.io.File`, `android.system.Os`, `mmap` and a child
+process). `dev.acos.fixtures.storagesecond` owns one MediaStore image and two
+files that it writes by path. `scenarios/storage-paths-own.yaml` checks what an
+app without a permission does with its own files, and the errno of each refusal.
+`scenarios/storage-paths-other.yaml` checks the files of the second app without a
+permission, with `READ_MEDIA_IMAGES`, with all-files access and after each
+revoke. `MoveProbe.java` renames and moves files through MediaStore for
+`scenarios/storage-move-*.yaml` and `scenarios/storage-name-*.yaml`. The other `scenarios/storage-*.yaml` files check MediaStore, the Settings
+switch and the pickers. Each one has a twin in `scenarios/negative/`.
 
 ## Device verification status
 

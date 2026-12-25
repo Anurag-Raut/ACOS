@@ -126,61 +126,23 @@ pub fn decode(class: &str, bytes: &[u8]) -> Result<Parcelable> {
 
 /// The `Intent` payload for an intent the host recorded as [`IntentFacts`].
 ///
-/// `mExtras` is reproduced from the recorded extras (string/int/bool). An extra
-/// whose value ACOS recorded only as *present* (MPROC1 keeps no value for other
-/// types) is a structured refusal: dropping it silently would launch the
-/// activity without data the caller sent.
+/// `mExtras` is reproduced from the recorded extras. An extra whose value ACOS
+/// recorded only as *present* is a structured refusal: dropping it silently
+/// would launch the activity without data the caller sent.
 ///
 /// # Errors
 /// [`ServiceError::UnsupportedParcelable`] for an extra with no recorded value.
 pub fn intent(facts: &IntentFacts) -> Result<Parcelable> {
-    let mut bundle = Bundle::new();
-    for (key, extra) in &facts.extras {
-        let value = match extra {
-            Extra::String(s) => Value::Str(Some(s.clone())),
-            Extra::Int(i) => Value::Int(*i),
-            Extra::Long(l) => Value::Long(*l),
-            Extra::Short(i) => Value::Int(i32::from(*i)),
-            Extra::Bool(b) => Value::Bool(*b),
-            Extra::Strings(items) => {
-                Value::StringArray(Some(items.iter().cloned().map(Some).collect()))
-            }
-            Extra::Ints(items) => Value::IntArray(Some(items.clone())),
-            Extra::Bytes(bytes) => Value::ByteArray(Some(bytes.clone())),
-            Extra::ByteArrays(arrays) => Value::ObjectArray(Some(
-                arrays
-                    .iter()
-                    .cloned()
-                    .map(|bytes| Value::ByteArray(Some(bytes)))
-                    .collect(),
-            )),
-            Extra::Bundle(nested) => Value::Bundle(Some(nested.clone())),
-            Extra::Parcelable(payload) => Value::Parcelable(payload.clone()),
-            Extra::Present => {
-                return Err(ServiceError::UnsupportedParcelable {
-                    class: format!("intent extra `{key}` (ACOS recorded no value)"),
-                })
-            }
-        };
-        bundle.put(key.clone(), value);
+    if let Some((key, _)) = facts
+        .extras
+        .iter()
+        .find(|(_, extra)| matches!(extra, Extra::Present))
+    {
+        return Err(ServiceError::UnsupportedParcelable {
+            class: format!("intent extra `{key}` (ACOS recorded no value)"),
+        });
     }
-    Ok(intent_payload_with_data(
-        facts.action.as_deref(),
-        facts.data.as_deref(),
-        facts.mime_type.as_deref(),
-        facts.flags,
-        facts.package.as_deref(),
-        facts
-            .component
-            .as_ref()
-            .map(|(p, c)| (p.as_str(), c.as_str())),
-        &facts.categories,
-        if bundle.is_empty() {
-            None
-        } else {
-            Some(bundle)
-        },
-    ))
+    Ok(facts.to_parcelable())
 }
 
 /// A bare `android.content.Intent` payload in `Intent.writeToParcel` order.
@@ -261,7 +223,8 @@ pub fn intent_payload_with_data(
 /// so a caller's `intent_action`, `data` and typed `extras` reach the activity's
 /// real `getIntent()` unchanged. The shape is the launcher's stock one:
 ///
-/// * action: the caller's, else `android.intent.action.MAIN`;
+/// * action: the caller's, else `android.intent.action.MAIN` (an Intent that
+///   names a component and no action keeps a null action, as `am start -n` does);
 /// * category `android.intent.category.LAUNCHER` only for the stock launch
 ///   (an explicit action is the caller's own Intent, so ACOS adds no category);
 /// * component = the launched package + the manifest launcher class;
@@ -299,22 +262,23 @@ pub fn launch_intent(
         };
         bundle.put(key.clone(), value);
     }
-    let stock = intent.action.is_none();
-    let action = intent
-        .action
-        .as_deref()
-        .unwrap_or("android.intent.action.MAIN");
-    let categories = if stock {
+    let stock = intent.action.is_none() && intent.component.is_none();
+    let action = if stock {
+        Some("android.intent.action.MAIN")
+    } else {
+        intent.action.as_deref()
+    };
+    let categories = if stock && intent.categories.is_empty() {
         vec!["android.intent.category.LAUNCHER".to_string()]
     } else {
-        Vec::new()
+        intent.categories.clone()
     };
     Ok(intent_payload_with_data(
-        Some(action),
+        action,
         intent.data.as_deref(),
-        None,
-        FLAG_ACTIVITY_NEW_TASK,
-        None,
+        intent.mime_type.as_deref(),
+        FLAG_ACTIVITY_NEW_TASK | intent.flags,
+        intent.package.as_deref(),
         Some((package, activity)),
         &categories,
         if bundle.is_empty() {
@@ -533,6 +497,10 @@ pub struct LaunchActivity {
     pub launched_from_bubble: bool,
     /// `mTaskFragmentToken`.
     pub task_fragment_token: Option<BinderId>,
+    /// `mState` (saved instance state restored by a relaunch).
+    pub state: Option<Bundle>,
+    /// `mPersistentState` (persistent saved state restored by a relaunch).
+    pub persistent_state: Option<Bundle>,
 }
 
 impl LaunchActivity {
@@ -562,6 +530,8 @@ impl LaunchActivity {
             shareable_activity_token: None,
             launched_from_bubble: false,
             task_fragment_token: None,
+            state: None,
+            persistent_state: None,
         }
     }
 
@@ -596,8 +566,8 @@ impl LaunchActivity {
                 Value::Str(self.referrer.clone()),                // mReferrer
                 Value::Binder(None),                              // mVoiceInteractor
                 Value::Int(self.proc_state),                      // mProcState
-                Value::Bundle(None),                              // mState
-                Value::Bundle(None),                              // mPersistentState
+                Value::Bundle(self.state.clone()),                // mState
+                Value::Bundle(self.persistent_state.clone()),     // mPersistentState
                 list(&self.pending_results),                      // mPendingResults
                 list(&self.pending_new_intents),                  // mPendingNewIntents
                 Value::Bundle(None),                              // mActivityOptions
@@ -924,6 +894,10 @@ impl AtmsState {
         // not work the runtime still owes.
         self.ams.take_launch(launch.token);
         self.ams.bind_launch_token(launch.token, token.0);
+        if let Some(saved) = self.saved_instance_states.remove(&launch.token) {
+            self.saved_instance_states.insert(token.0, saved);
+        }
+        self.ams.remember_materialised_launch(&launch, token.0);
         self.ensure_activity(token.0, &launch.class);
         if launch.result_to != 0 && launch.result_to != token.0 {
             self.note_result_route(
@@ -933,6 +907,8 @@ impl AtmsState {
                 launch.result_who.clone(),
             );
         }
+        let user_leaving = launch.intent.flags & crate::ams::NO_USER_ACTION == 0;
+        self.pause_process_top_for(tag, token.0, user_leaving);
         Ok(Some(transaction))
     }
 
@@ -942,7 +918,9 @@ impl AtmsState {
     /// The image's `NewIntentItem.obtain(List, boolean resume)`: one
     /// `ReferrerIntent` in the list and `resume = true`, which is what
     /// `TransactionExecutor` uses to resume the reused activity after
-    /// `onNewIntent` (no separate lifecycle request is needed).
+    /// `onNewIntent`. An activity that is not resumed also gets the
+    /// `ResumeActivityItem` of `TaskFragment.resumeTopActivity`, which reports
+    /// `activityResumed`.
     ///
     /// Returns `None` when the process has no `onNewIntent` pending.
     pub fn take_new_intent_for_tag(&mut self, tag: u32) -> Option<Parcelable> {
@@ -959,13 +937,20 @@ impl AtmsState {
                 return None;
             }
         };
-        let item = new_intent_item(vec![referrer_intent(intent, None)], true);
+        let user_leaving = facts.flags & crate::ams::NO_USER_ACTION == 0;
+        self.pause_process_top_for(tag, token, user_leaving);
+        let mut items: Vec<Parcelable> = self.take_pending_results(token).into_iter().collect();
+        items.push(new_intent_item(vec![referrer_intent(intent, None)], true));
         self.log_event(
             "ActivityManagerNewIntent",
             acos_protocol::LogLevel::Debug,
             format!("tag={tag} token={token:#x} NewIntentItem(resume=true)"),
         );
-        Some(client_transaction(Some(BinderId(token)), None, vec![item]))
+        let resumed = self.activities.iter().any(|a| {
+            a.token == token && (a.resumed || a.lifecycle == crate::atms::ActivityLifecycle::Resumed)
+        });
+        let resume = (!resumed).then(|| resume_item(2, true, false, false));
+        Some(client_transaction(Some(BinderId(token)), resume, items))
     }
 
     /// MPROC7: record that the activity `token` waits for the result of the
@@ -982,7 +967,9 @@ impl AtmsState {
         };
         self.activities[index].result_to = result_to;
         self.activities[index].request_code = request_code;
-        self.activities[index].result_who = result_who;
+        self.activities[index].result_who = result_who.clone();
+        self.ams
+            .note_result_route(token, result_to, request_code, result_who);
     }
 
     /// Encode the `scheduleTransaction` delivery for a recorded launch.
@@ -1068,13 +1055,15 @@ impl AtmsState {
             },
         );
         let config = process_configuration_with_ui_mode(ui_mode);
-        let item = LaunchActivity::plain(
+        let mut item = LaunchActivity::plain(
             intent(&launch.intent)?,
             launched_activity_info(app, activity),
             config.clone(),
             config,
             Some(launch.intent_package()),
         );
+        item.state = launch.state.clone();
+        item.persistent_state = launch.persistent_state.clone();
         // `ResumeActivityItem.obtain(PROCESS_STATE_TOP, false, false)`: the
         // image's factory re-evaluates the process state.
         let resume = resume_item(PROCESS_STATE_TOP, true, false, false);

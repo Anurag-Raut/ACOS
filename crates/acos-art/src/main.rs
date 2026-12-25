@@ -4,6 +4,7 @@
 //! acos-art run   --dex classes.dex [--class Main] [--json]
 //! acos-art verify [--fixtures DIR] [--json OUT]      # the 27-program corpus
 //! acos-art build-image [--out DIR] [--force]         # AOT boot image (dex2oat64)
+//! acos-art warm-boot-image                           # fill the shared cache
 //! acos-art build-shim                                # libartshim.so
 //! acos-art props [print|write|get KEY]
 //! acos-art doctor                                    # layout/capability report
@@ -24,7 +25,10 @@ USAGE:
   acos-art run   --dex FILE [--dex FILE]... [--class NAME] [ARGS...]
   acos-art verify [--programs DIR] [--expected DIR] [--json FILE]
   acos-art build-image [--out DIR] [--force]
+  acos-art warm-boot-image              # build or validate the shared boot image
+                                        # a launch uses; prints cache=built|hit
   acos-art build-shim
+  acos-art build-media-shim
   acos-art props [print|write|get KEY]
   acos-art doctor
   acos-art render-app --apk FILE [--out DIR] [--package PKG] [--layout NAME]
@@ -42,6 +46,11 @@ USAGE:
                                             # session (repeatable)
                      # `ACOSLAUNCH_INTENT` carries the same Intent as one JSON
                      # object (the engine's spelling).
+  acos-art instrument --test FILE [--app FILE] [--runner COMPONENT]
+                     [--instrument-arg KEY=VALUE]... [--out DIR] [--raw]
+                     # `am instrument -w`: run the test APK's own runner.
+                     # Takes the display, --animations, --theme, --service and
+                     # --extra-apk options of `launch`. --json prints the report.
   acos-art session --apk FILE [--out DIR] [--package PKG] [--activity CLASS]
                      [--width PX] [--panel-height PX] [--status-inset PX]
                      [--nav-inset PX] [--density DPI] [--session-id ID]
@@ -81,6 +90,13 @@ fn parse_extra_arg(raw: &str) -> std::result::Result<(String, acos_protocol::Ext
 }
 
 fn main() -> ExitCode {
+    // Before the process guards: their thread would forbid the user namespace.
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == acos_art::shared_mount::COMMAND) {
+        let error = acos_art::shared_mount::exec(&args.collect::<Vec<_>>());
+        eprintln!("acos-art: storage-exec: {error}");
+        return ExitCode::from(127);
+    }
     match real_main() {
         Ok(code) => code,
         Err(e) => {
@@ -133,6 +149,11 @@ fn real_main() -> Result<ExitCode> {
     let mut expected: Option<PathBuf> = None;
     let mut apk: Option<PathBuf> = None;
     let mut until = "application-created".to_string();
+    let mut app_apk: Option<PathBuf> = None;
+    let mut test_apk: Option<PathBuf> = None;
+    let mut runner: Option<String> = None;
+    let mut instrument_args: Vec<(String, String)> = Vec::new();
+    let mut raw = false;
     let mut animations = acos_art::launch::Animations::On;
     let mut theme = std::env::var("ACOSLAUNCH_THEME").unwrap_or_else(|_| "light".to_string());
     let mut extra_apks: Vec<PathBuf> = Vec::new();
@@ -215,6 +236,17 @@ fn real_main() -> Result<ExitCode> {
             "--out" => out = Some(PathBuf::from(next(&mut i)?)),
             "--apk" => apk = Some(PathBuf::from(next(&mut i)?)),
             "--until" => until = next(&mut i)?,
+            "--app" => app_apk = Some(PathBuf::from(next(&mut i)?)),
+            "--test" => test_apk = Some(PathBuf::from(next(&mut i)?)),
+            "--runner" => runner = Some(next(&mut i)?),
+            "--instrument-arg" => {
+                let pair = next(&mut i)?;
+                let (key, value) = pair.split_once('=').ok_or_else(|| {
+                    Error::Layout(format!("--instrument-arg {pair}: expected KEY=VALUE"))
+                })?;
+                instrument_args.push((key.to_string(), value.to_string()));
+            }
+            "--raw" => raw = true,
             "--animations" => {
                 let value = next(&mut i)?;
                 animations = acos_art::launch::Animations::parse(&value).map_err(Error::Layout)?;
@@ -285,6 +317,19 @@ fn real_main() -> Result<ExitCode> {
     }
 
     let root = ArtRoot::resolve(sysroot, data)?;
+    if matches!(
+        cmd.as_str(),
+        "run"
+            | "verify"
+            | "build-image"
+            | "warm-boot-image"
+            | "render-app"
+            | "session"
+            | "launch"
+            | "instrument"
+    ) {
+        root.validate_framework_overlay()?;
+    }
     match cmd.as_str() {
         "run" => {
             if dex.is_empty() {
@@ -342,9 +387,23 @@ fn real_main() -> Result<ExitCode> {
             println!("{}", dir.display());
             Ok(ExitCode::SUCCESS)
         }
+        "warm-boot-image" => {
+            let report = acos_art::boot_image::warm(&root)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                println!("{}", report.line());
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         "build-shim" => {
             let p = acos_art::build_shim(&root.data.join("shim"))?;
             println!("{}", p.display());
+            Ok(ExitCode::SUCCESS)
+        }
+        "build-media-shim" => {
+            acos_art::app::prebuild_media_shim(&root)?;
+            println!("media shim ready");
             Ok(ExitCode::SUCCESS)
         }
         "build-app" => {
@@ -459,10 +518,52 @@ fn real_main() -> Result<ExitCode> {
                 extra_apks,
                 intent,
                 idle_kill_secs,
+                instrumentation: None,
             };
             let res = acos_art::launch::launch(&root, &opts)?;
-            println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            // In interactive mode stdout carries the line-JSON session protocol;
+            // a trailing pretty result would be read as a broken protocol line.
+            if std::env::var_os("ACOSLAUNCH_INTERACTIVE").is_none() {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            }
             Ok(if res.outcome == acos_art::Outcome::Ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            })
+        }
+        "instrument" => {
+            let test = test_apk
+                .ok_or_else(|| Error::Layout("instrument needs --test FILE".into()))?;
+            let opts = acos_art::instrument::InstrumentOpts {
+                app: app_apk,
+                test,
+                runner,
+                args: instrument_args,
+                out: out.unwrap_or_else(|| PathBuf::from("out/acos-test")),
+                launch: acos_art::launch::LaunchOpts {
+                    timeout: Duration::from_secs(timeout),
+                    width: size.0,
+                    panel_height,
+                    density_dpi: size.2,
+                    status_inset,
+                    nav_inset,
+                    insets,
+                    animations,
+                    theme,
+                    services,
+                    extra_apks,
+                    idle_kill_secs,
+                    ..acos_art::launch::LaunchOpts::default()
+                },
+            };
+            let report = acos_art::instrument::instrument(&root, &opts)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                print!("{}", if raw { &report.raw } else { &report.pretty });
+            }
+            Ok(if report.passed {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)
@@ -491,6 +592,7 @@ fn real_main() -> Result<ExitCode> {
             doctor(&root);
             Ok(ExitCode::SUCCESS)
         }
+
         "janitor" => {
             // Same sweep every run performs at startup, callable on its own so a
             // host can reap an orphaned run root without starting a guest.
@@ -695,10 +797,11 @@ fn build_image(root: &ArtRoot, out: Option<PathBuf>, force: bool) -> Result<Path
     std::fs::write(
         out.join("MANIFEST.txt"),
         format!(
-            "boot image for {} built {} from {} boot classpath jars\n",
+            "boot image for {} built {} from {} boot classpath jars, format {}\n",
             "android-34 x86_64",
             chrono_like_now(),
-            report.jars
+            report.jars,
+            acos_art::boot_image::IMAGE_FORMAT_VERSION
         ),
     )?;
     Ok(out)
@@ -735,6 +838,16 @@ fn doctor(root: &ArtRoot) {
             .map(|d| d.to_string())
             .unwrap_or("MISSING".into())
     );
+    match root.framework_overlay() {
+        Ok(acos_art::FrameworkOverlay::V3) => println!("framework over  v3"),
+        Ok(acos_art::FrameworkOverlay::Older(version)) => println!(
+            "framework over  v{version} (MISSING framework overlay v3: run tools/fetch/art-sysroot.sh)"
+        ),
+        Ok(acos_art::FrameworkOverlay::Missing) => println!(
+            "framework over  MISSING (stock framework.jar; needs framework overlay v3)"
+        ),
+        Err(error) => println!("framework over  ERROR ({error})"),
+    }
     let dalvik = root
         .sysroot
         .join("system/apex/com.android.art/bin/dalvikvm64");

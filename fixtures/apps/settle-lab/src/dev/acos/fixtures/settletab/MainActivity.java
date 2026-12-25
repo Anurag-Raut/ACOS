@@ -7,9 +7,13 @@ import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.Dialog;
 import android.content.Intent;
+import android.content.res.ColorStateList;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.view.MotionEvent;
 import android.view.View;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
@@ -35,7 +39,8 @@ import java.util.ArrayList;
  *   <li>ListView smooth scroll: list_status -> "list-idle" with row-20 visible;</li>
  *   <li>indeterminate ProgressBar: never settles (the honest result is timeout);</li>
  *   <li>LayoutTransition add: lt_text -> "lt-added" after the transition;</li>
- *   <li>rapid counter: rapid_count -> "10" after ten taps.</li>
+ *   <li>rapid counter: rapid_count -> "10" after ten taps;</li>
+ *   <li>new ripple in ACTION_DOWN: ripple_count -> "1" after one tap.</li>
  * </ul>
  */
 public class MainActivity extends Activity {
@@ -243,6 +248,27 @@ public class MainActivity extends Activity {
             @Override public void onClick(View v) {
                 rapid = 0;
                 rapidCount.setText("0");
+            }
+        });
+        final TextView rippleCount = (TextView) findViewById(R.id.ripple_count);
+        final View rippleTap = findViewById(R.id.ripple_tap);
+        rippleTap.setOnTouchListener(new View.OnTouchListener() {
+            @Override public boolean onTouch(View v, MotionEvent event) {
+                if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                    // Compose's RippleHostView replaces the background with a
+                    // fresh RippleDrawable during ACTION_DOWN, after the settle
+                    // probe has already seen the old background.
+                    v.setBackground(new RippleDrawable(
+                            ColorStateList.valueOf(0x66FFFFFF),
+                            new ColorDrawable(0xFF3F51B5),
+                            null));
+                }
+                return false;
+            }
+        });
+        rippleTap.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                rippleCount.setText("1");
             }
         });
     }

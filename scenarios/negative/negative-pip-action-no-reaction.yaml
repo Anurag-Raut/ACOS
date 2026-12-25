@@ -1,0 +1,55 @@
+# NEGATIVE twin of pip-late-action: the app gets the PiP action and never draws.
+# The strict settle must end as a TIMEOUT that names the reason; it must never
+# claim a settled reply.
+version: 1
+name: negative-pip-action-no-reaction
+description: >-
+  Tap the PiP Pause action of an app that never reacts; must fail with
+  TIMEOUT.
+app: fixtures/build/apps/pip-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+animations: off
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: multiwindow
+    profile: real
+expectation: non_pass
+expectation_reason: >-
+  No draw follows the PiP action, so the strict settle times out.
+expect_error: {code: TIMEOUT}
+budgets:
+  memory_mib: 1024
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.pip/.PipActivity
+      clear_state: true
+      extras:
+        reaction_delay_ms: {type: long, value: -1}
+  - tap: {selector: {id: btn_params}}
+  - tap: {selector: {id: btn_enter}}
+  - wait_for:
+      selector: {id: pip_state, text: {contains: "inPip=true"}}
+      timeout_ms: 10000
+  - tap: {x: 600, y: 2000}
+  - service_ctl:
+      module: multiwindow
+      op: status
+      expect:
+        ok: true
+        value:
+          pip:
+            menu_open: true
+  - tap: {x: 664, y: 2232, settle_timeout_ms: 3000}

@@ -52,6 +52,7 @@ fn deep_link_ams() -> AmsState {
                             kind: 1, // PATTERN_PREFIX
                         }],
                         mime_types: Vec::new(),
+                        priority: 0,
                     },
                     Filter {
                         actions: vec!["android.intent.action.VIEW".into()],
@@ -70,6 +71,7 @@ fn deep_link_ams() -> AmsState {
                             kind: 2, // PATTERN_SIMPLE_GLOB
                         }],
                         mime_types: Vec::new(),
+                        priority: 0,
                     },
                 ],
                 permission: None,
@@ -96,6 +98,7 @@ fn deep_link_ams() -> AmsState {
                         kind: 0, // PATTERN_LITERAL
                     }],
                     mime_types: Vec::new(),
+                    priority: 0,
                 }],
                 permission: None,
             },
@@ -548,6 +551,7 @@ fn view_activity(
                 })
                 .collect(),
             mime_types: Vec::new(),
+            priority: 0,
         }],
         permission: None,
     }

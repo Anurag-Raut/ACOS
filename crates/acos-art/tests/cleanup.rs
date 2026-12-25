@@ -39,13 +39,13 @@
 //! guests alive at once (the owner's host-safety rule).
 
 use std::collections::BTreeSet;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// Serialises ART-spawning tests: only one guest at a time on this host.
@@ -141,6 +141,9 @@ fn seed_data(scratch: &Path) -> PathBuf {
         .status()
         .expect("cp is available");
     assert!(st.success(), "could not seed /data from {}", warm.display());
+    let runs = data.join("runs");
+    let _ = std::fs::remove_dir_all(&runs);
+    std::fs::create_dir_all(&runs).expect("create the seeded runs dir");
     data
 }
 
@@ -222,8 +225,6 @@ fn proc_ppid_start(pid: u32) -> Option<(u32, u64)> {
 }
 
 fn scan_procs() -> Vec<Proc> {
-    let root = repo_root();
-    let root_s = root.to_string_lossy().to_string();
     let mut out = Vec::new();
     let Ok(rd) = std::fs::read_dir("/proc") else {
         return out;
@@ -265,11 +266,6 @@ fn scan_procs() -> Vec<Proc> {
         // so a foreign build command cannot be mistaken for a leak and the
         // broader match is safe again.
         if !PATTERNS.iter().any(|p| comm.contains(p) || cmd.contains(p)) {
-            continue;
-        }
-        // Every desktop has flatpak/snap bwrap wrappers coming and going; an ART
-        // bwrap always names a path inside this repo (sysroot, data, shim).
-        if comm == "bwrap" && !cmd.contains(&root_s) {
             continue;
         }
         out.push(Proc {
@@ -499,6 +495,9 @@ impl Reaper {
     fn child(&self) -> &Child {
         self.0.as_ref().expect("the child was already collected")
     }
+    fn child_mut(&mut self) -> &mut Child {
+        self.0.as_mut().expect("the child was already collected")
+    }
     fn try_wait(&mut self) -> Option<std::process::ExitStatus> {
         self.0.as_mut()?.try_wait().ok().flatten()
     }
@@ -557,6 +556,98 @@ fn launcher(sub: &str, data: &Path) -> Command {
     c.arg(sub).arg("--data").arg(data);
     c.stdin(Stdio::null());
     c
+}
+
+fn read_stdout_lines(stdout: std::process::ChildStdout) -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut r = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match r.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if tx.send(line.trim_end().to_string()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    rx
+}
+
+fn wait_ready_line(rx: &mpsc::Receiver<String>, within: Duration) -> serde_json::Value {
+    let deadline = Instant::now() + within;
+    let mut seen: Vec<String> = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(line) => {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                    if v.get("cmd").and_then(|c| c.as_str()) == Some("ready") {
+                        return v;
+                    }
+                }
+                seen.push(line);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                panic!(
+                    "no ready line within {} s; stdout: {:?}",
+                    within.as_secs(),
+                    seen
+                );
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                panic!(
+                    "launch stdout ended before its ready line; stdout: {:?}",
+                    seen
+                );
+            }
+        }
+    }
+}
+
+fn spawn_interactive_launch(
+    scratch: &Path,
+    data: &Path,
+    log_name: &str,
+    own_session: bool,
+) -> (Reaper, mpsc::Receiver<String>) {
+    let log = std::fs::File::create(scratch.join(log_name)).expect("launch log");
+    let mut cmd = launcher("launch", data);
+    cmd.arg("--apk")
+        .arg(apk())
+        .arg("--until")
+        .arg("activity-resumed")
+        .arg("--out")
+        .arg(scratch.join("out"))
+        .arg("--timeout")
+        .arg("120")
+        .env("ACOSLAUNCH_INTERACTIVE", "1")
+        .env("ACOSLAUNCH_LIVE_PROBE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(log));
+    if own_session {
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    let mut child = Reaper::spawn(&mut cmd, "acos-art launch");
+    let stdout = child
+        .child_mut()
+        .stdout
+        .take()
+        .expect("interactive launch stdout");
+    let rx = read_stdout_lines(stdout);
+    (child, rx)
 }
 
 // ---------------------------------------------------------------------------
@@ -642,39 +733,16 @@ fn sigkill_of_the_launcher_takes_the_guest_and_bwrap_with_it() {
     let Some(()) = require_art() else { return };
     let scratch = scratch("sigkill");
     let data = seed_data(&scratch);
-    let sock = scratch.join("session.sock");
-    let log = std::fs::File::create(scratch.join("session.log")).expect("session log");
 
     let before = snapshot();
-
-    let mut cmd = launcher("session", &data);
-    cmd.arg("--apk")
-        .arg(apk())
-        .arg("--out")
-        .arg(scratch.join("out"))
-        .arg("--socket")
-        .arg(&sock)
-        .arg("--session-id")
-        .arg("h1sigkill")
-        .arg("--timeout")
-        .arg("120")
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(log));
-    // Own session, so a stray terminal signal or the test harness's group kill
-    // cannot mask (or cause) what this test measures.
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let mut child = Reaper::spawn(&mut cmd, "acos-art session");
+    let (mut child, ready_rx) = spawn_interactive_launch(&scratch, &data, "launch.log", true);
     let launcher_pid = child.pid();
     let mut scope = Scope::new();
     scope.own_run(&scratch, &data);
     scope.add_root(launcher_pid);
+
+    let ready = wait_ready_line(&ready_rx, Duration::from_secs(120));
+    assert_eq!(ready["ok"], true, "interactive launch was not ready: {ready}");
 
     // Wait for *this run's* real guest to be up. Ownership, not "a new process":
     // a concurrent agent's dalvikvm64 is not this test's guest (W52 r2).
@@ -689,9 +757,9 @@ fn sigkill_of_the_launcher_takes_the_guest_and_bwrap_with_it() {
     }
     assert!(
         !guests.is_empty(),
-        "no dalvikvm64 guest of this run appeared within 60 s; session log at {}\n\
+        "no dalvikvm64 guest of this run appeared within 60 s; launch log at {}\n\
          (other processes on this host, not this test's:{})",
-        scratch.join("session.log").display(),
+        scratch.join("launch.log").display(),
         describe(&scope.foreign(&before))
     );
     // Everything this run created, guest and bwrap alike (never a foreign run's).
@@ -1076,47 +1144,25 @@ fn guest_crash_still_removes_the_run_root() {
     let Some(()) = require_art() else { return };
     let scratch = scratch("crash");
     let data = seed_data(&scratch);
-    let sock = scratch.join("session.sock");
-    let log = std::fs::File::create(scratch.join("session.log")).expect("session log");
     let before = snapshot();
 
-    // A real session, then SIGKILL the *guest* (not the launcher): the launcher
-    // must survive the crash, report it, and still remove its run root.
-    let mut cmd = launcher("session", &data);
-    cmd.arg("--apk")
-        .arg(apk())
-        .arg("--out")
-        .arg(scratch.join("out"))
-        .arg("--socket")
-        .arg(&sock)
-        .arg("--session-id")
-        .arg("h1crash")
-        // A session whose guest dies does not end early (it waits for the
-        // protocol relay), so the wall-clock budget is what ends it. Short, so
-        // this test is about the *cleanup*, not about waiting.
-        .arg("--timeout")
-        .arg("8")
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(log));
-    let mut child = Reaper::spawn(&mut cmd, "acos-art session");
+    // A real interactive launch, then SIGKILL the *guest* (not the launcher):
+    // the launcher must survive the crash, report it, and still remove its run
+    // root.
+    let (mut child, ready_rx) = spawn_interactive_launch(&scratch, &data, "launch.log", false);
     let mut scope = Scope::new();
     scope.own_run(&scratch, &data);
     scope.add_root(child.pid());
 
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let mut guests = Vec::new();
-    while Instant::now() < deadline {
-        guests = scope.procs().into_iter().filter(Proc::is_guest).collect();
-        if !guests.is_empty() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
+    let ready = wait_ready_line(&ready_rx, Duration::from_secs(120));
+    assert_eq!(ready["ok"], true, "interactive launch was not ready: {ready}");
+
+    let guests: Vec<Proc> = scope.procs().into_iter().filter(Proc::is_guest).collect();
     assert!(
         !guests.is_empty(),
-        "no dalvikvm64 guest of this run appeared within 60 s; log at {}\n\
+        "no dalvikvm64 guest of this run appeared after the ready line; launch log at {}\n\
          (other processes on this host, not this test's:{})",
-        scratch.join("session.log").display(),
+        scratch.join("launch.log").display(),
         describe(&scope.foreign(&before))
     );
     // Only this run's own guest: the old scan SIGKILLed every *new* dalvikvm64 on
@@ -1127,15 +1173,9 @@ fn guest_crash_still_removes_the_run_root() {
         }
     }
 
-    // A session waits for its client, so close it (the guest is already gone;
-    // the close must not resurrect it) and let the launcher finish on its own.
-    if let Ok(mut s) = UnixStream::connect(&sock) {
-        let _ = s.write_all(b"{\"cmd\":\"close\"}\n");
-        let _ = s.flush();
-    }
     assert!(
         child.wait_or_kill(Duration::from_secs(25)),
-        "the launcher did not exit within 25 s of its guest being SIGKILLed (timeout 8 s)"
+        "the launcher did not exit within 25 s of its guest being SIGKILLed"
     );
     let survivors = scope.wait_until_clean(Duration::from_secs(3));
     let detail = describe(&survivors);

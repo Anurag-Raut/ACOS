@@ -207,8 +207,10 @@ impl ManifestInfo {
 ///   `buildClassName` rule).
 ///
 /// A class name that already contains a `.` is fully qualified and is kept
-/// verbatim, except that it must name the APK's own package (a typo from
-/// another package is a scenario error, and the caller reports it as one).
+/// verbatim. Android does not require it to start with the manifest package
+/// (KDE Connect: package `org.kde.kdeconnect_tp`, activity
+/// `org.kde.kdeconnect.ui.MainActivity`); the manifest declaration check
+/// still rejects a class the APK does not declare.
 pub fn resolve_component(package: &str, component: &str) -> Option<String> {
     let component = component.trim();
     if component.is_empty() {
@@ -241,8 +243,7 @@ pub fn resolve_component(package: &str, component: &str) -> Option<String> {
         return Some(format!("{package}.{rest}"));
     }
     if component.contains('.') {
-        let own_package = component == package || component.starts_with(&format!("{package}."));
-        return own_package.then(|| component.to_string());
+        return Some(component.to_string());
     }
     // A bare class name is relative to the package.
     Some(format!("{package}.{component}"))
@@ -1486,7 +1487,15 @@ mod tests {
             resolve_component(pkg, "Other").as_deref(),
             Some("dev.acos.fixtures.helloviews.Other")
         );
-        assert_eq!(resolve_component(pkg, "com.other.Activity"), None);
+        assert_eq!(
+            resolve_component(pkg, "com.other.Activity").as_deref(),
+            Some("com.other.Activity")
+        );
+        assert_eq!(
+            resolve_component("org.kde.kdeconnect_tp", "org.kde.kdeconnect.ui.MainActivity")
+                .as_deref(),
+            Some("org.kde.kdeconnect.ui.MainActivity")
+        );
         assert_eq!(resolve_component(pkg, ""), None);
     }
 

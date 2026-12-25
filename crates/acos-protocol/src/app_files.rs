@@ -8,6 +8,7 @@ pub const APP_DATA_DIRS: &[&str] = &["files", "shared_prefs", "databases", "cach
 
 /// One host file seeded into the app's private data directory at launch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AppFile {
     /// Path relative to the app's data directory (`files/seed.txt`, ...).
     pub path: String,

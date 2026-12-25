@@ -57,6 +57,8 @@ use crate::error::{Result, ServiceError};
 use crate::host::{CallResult, ServiceObject};
 use crate::value::Value;
 
+const OP_LEGACY_STORAGE: i32 = 87;
+const OP_MANAGE_EXTERNAL_STORAGE: i32 = 92;
 /// `AppOpsManager.MODE_ALLOWED`.
 pub const MODE_ALLOWED: i32 = 0;
 /// `AppOpsManager.MODE_IGNORED`.
@@ -194,7 +196,7 @@ fn direct_attribution_source_arg(
 /// flag. Only a plain (non-Spanned) value is modelled; a Spanned payload comes
 /// back with the inner marker false and is reported as absent rather than
 /// guessed at.
-fn char_sequence_arg(args: &[Value], i: usize) -> Option<String> {
+pub(crate) fn char_sequence_arg(args: &[Value], i: usize) -> Option<String> {
     fn text_of(value: &Value) -> Option<String> {
         match value {
             Value::Cond { present, values } => {
@@ -825,6 +827,27 @@ impl AppOpsService {
         uid: i32,
         store: Option<&crate::permissions::PermissionStore>,
     ) -> i32 {
+        if matches!(code, OP_LEGACY_STORAGE | OP_MANAGE_EXTERNAL_STORAGE) {
+            let granted = match store {
+                Some(store) => {
+                    let caller = crate::shared_storage::StorageCaller::for_uid(store, uid as u32);
+                    if code == OP_LEGACY_STORAGE {
+                        caller.legacy
+                    } else {
+                        caller.all_files
+                    }
+                }
+                None => {
+                    code == OP_MANAGE_EXTERNAL_STORAGE
+                        && self
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .legacy_granted(crate::permissions::MANAGE_EXTERNAL_STORAGE)
+                }
+            };
+            return if granted { MODE_ALLOWED } else { MODE_ERRORED };
+        }
         let meta = &APP_OPS[Self::effective_switch(code) as usize];
         if let Some(permission) = meta.permission {
             let granted = match store {
@@ -854,7 +877,9 @@ impl AppOpsService {
             .map(|store| store.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         let store = guard.as_deref();
         if let Some(store) = store {
-            if !caller_may_act_for(uid, store) || !package_valid_for_uid(store, uid, package) {
+            let may_ask = caller_may_act_for(uid, store)
+                || may_manage_modes(acos_parcel::calling_uid(), store);
+            if !may_ask || !package_valid_for_uid(store, uid, package) {
                 return MODE_ERRORED;
             }
         }
@@ -888,6 +913,13 @@ fn caller_may_act_for(uid: i32, store: &crate::permissions::PermissionStore) -> 
     }
     store.check_uid_permission(caller, "android.permission.UPDATE_APP_OPS_STATS")
         == crate::permissions::PERMISSION_GRANTED
+}
+
+/// `MANAGE_APP_OPS_MODES` is a signature permission: the system, the shell and
+/// the Settings app hold it. An app cannot give itself all-files access.
+fn may_manage_modes(caller: u32, store: &crate::permissions::PermissionStore) -> bool {
+    matches!(caller % 100_000, 0 | 1000 | 2000)
+        || store.package_for_uid(caller).as_deref() == Some("com.android.settings")
 }
 
 /// Validate the requested package against the published UID table. Root and
@@ -1389,28 +1421,48 @@ impl ServiceObject for AppOpsService {
                     ],
                 ))]
             }
-            "setMode" => {
+            "setMode" | "setUidMode" => {
                 let code = int_arg(args, 0);
                 let uid = int_arg(args, 1);
-                let package = str_arg(args, 2);
-                let mode = int_arg(args, 3);
+                let (named, mode) = if method.name == "setMode" {
+                    (Some(str_arg(args, 2)), int_arg(args, 3))
+                } else {
+                    (None, int_arg(args, 2))
+                };
+                if code != OP_MANAGE_EXTERNAL_STORAGE {
+                    return Err(unsupported(interface, method));
+                }
+                let Some(store) = &self.store else {
+                    return Err(unsupported(interface, method));
+                };
+                let mut store = store
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let caller = acos_parcel::calling_uid();
+                if !may_manage_modes(caller, &store) {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_SECURITY,
+                        format!(
+                            "uid {caller} does not have android.permission.MANAGE_APP_OPS_MODES."
+                        ),
+                    ));
+                }
+                let package = named
+                    .or_else(|| store.package_for_uid(uid as u32))
+                    .unwrap_or_default();
+                if !package_valid_for_uid(&store, uid, &package) {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_SECURITY,
+                        format!("Package {package} does not belong to {uid}"),
+                    ));
+                }
+                store.set_all_files_access(&package, mode == MODE_ALLOWED);
                 self.state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .mode_changes
                     .push((code, uid, mode, package));
-                return Err(unsupported(interface, method));
-            }
-            "setUidMode" => {
-                let code = int_arg(args, 0);
-                let uid = int_arg(args, 1);
-                let mode = int_arg(args, 2);
-                self.state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .mode_changes
-                    .push((code, uid, mode, String::new()));
-                return Err(unsupported(interface, method));
+                Vec::new()
             }
             _ => return Err(unsupported(interface, method)),
         };
@@ -2378,12 +2430,33 @@ impl ServiceObject for NotificationService {
 // ---------------------------------------------------------------------------
 
 /// `IStatusBarService` state: panels/IME/icon transactions are recorded no-ops.
-#[derive(Debug, Default)]
 pub struct StatusBarState {
     /// Method names of the recorded calls, in order.
     pub calls: Vec<String>,
     /// `setImeWindowStatus` visibility values.
     pub ime_status: Vec<(BinderId, i32)>,
+    /// SYSUI2: the system-UI action behind `expandNotificationsPanel`.
+    expand_hook: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
+}
+
+impl std::fmt::Debug for StatusBarState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StatusBarState")
+            .field("calls", &self.calls)
+            .field("ime_status", &self.ime_status)
+            .field("has_expand_hook", &self.expand_hook.is_some())
+            .finish()
+    }
+}
+
+impl Default for StatusBarState {
+    fn default() -> Self {
+        Self {
+            calls: Vec::new(),
+            ime_status: Vec::new(),
+            expand_hook: None,
+        }
+    }
 }
 
 impl StatusBarState {
@@ -2391,6 +2464,17 @@ impl StatusBarState {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Install or clear the hook `expandNotificationsPanel` runs.
+    pub fn set_expand_hook(&mut self, hook: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>) {
+        self.expand_hook = hook;
+    }
+
+    /// The installed expand hook, if any.
+    #[must_use]
+    pub fn expand_hook(&self) -> Option<Arc<dyn Fn() -> Result<()> + Send + Sync>> {
+        self.expand_hook.clone()
     }
 }
 
@@ -2413,8 +2497,18 @@ impl ServiceObject for StatusBarService {
             return Err(unsupported(interface, method));
         }
         let reply = match method.name.as_str() {
-            "expandNotificationsPanel"
-            | "collapsePanels"
+            "expandNotificationsPanel" => {
+                let hook = {
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.calls.push(method.name.clone());
+                    state.expand_hook()
+                };
+                if let Some(hook) = hook {
+                    hook()?;
+                }
+                Vec::new()
+            }
+            "collapsePanels"
             | "togglePanel"
             | "expandSettingsPanel"
             | "setIcon"

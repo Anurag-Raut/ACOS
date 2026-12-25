@@ -1050,13 +1050,24 @@ impl ServiceObject for ProviderConnectionService {
 /// `IContentService` handler (`registerContentObserver` + `onChange`).
 pub struct ContentServiceService {
     state: Arc<Mutex<SettingsState>>,
+    shared: Option<Arc<Mutex<crate::shared_storage::SharedStorage>>>,
 }
 
 impl ContentServiceService {
     /// Wrap shared settings state.
     #[must_use]
     pub fn new(state: Arc<Mutex<SettingsState>>) -> Self {
-        Self { state }
+        Self { state, shared: None }
+    }
+
+    /// Also route `content://media` observers to the shared storage state.
+    #[must_use]
+    pub fn with_shared_storage(
+        mut self,
+        shared: Arc<Mutex<crate::shared_storage::SharedStorage>>,
+    ) -> Self {
+        self.shared = Some(shared);
+        self
     }
 }
 
@@ -1073,6 +1084,20 @@ impl ServiceObject for ContentServiceService {
             "registerContentObserver" => {
                 if let Some(observer) = args.get(2).and_then(Value::as_binder) {
                     self.state.lock().unwrap().observers.push(observer.0);
+                    let uri = args
+                        .first()
+                        .and_then(Value::as_parcelable)
+                        .and_then(crate::cursor::uri_string)
+                        .unwrap_or_default();
+                    let descendants = args.get(1).and_then(Value::as_bool).unwrap_or(false);
+                    if uri.starts_with("content://media") {
+                        if let Some(shared) = &self.shared {
+                            shared
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .observe(&uri, descendants, observer);
+                        }
+                    }
                 }
                 Vec::new()
             }
@@ -1083,6 +1108,12 @@ impl ServiceObject for ContentServiceService {
                         .unwrap()
                         .observers
                         .retain(|o| *o != observer.0);
+                    if let Some(shared) = &self.shared {
+                        shared
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .unobserve(observer);
+                    }
                 }
                 Vec::new()
             }

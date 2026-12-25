@@ -1,0 +1,40 @@
+# W-STORAGE negative twin: the Download roundtrip really writes 19 bytes, so
+# asserting a wrong size must fail with ASSERTION_FAILED.
+version: 1
+name: storage-download-roundtrip-wrong
+description: >-
+  NEGATIVE: the Download roundtrip succeeds with size=19; asserting size=99
+  must fail with ASSERTION_FAILED.
+app: fixtures/build/apps/storage-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 1024
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.storageprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: manager_state, text: {exact: "manager=false"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {id: btn_roundtrip}
+  - wait_for:
+      selector: {id: status, text: {contains: "roundtrip query=1"}}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "roundtrip query=1 size=99 read=acos-shared-report"}

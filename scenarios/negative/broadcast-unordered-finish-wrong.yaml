@@ -1,0 +1,36 @@
+version: 1
+name: broadcast-unordered-finish-wrong
+description: >-
+  Negative twin of broadcast-unordered-finish: it claims that the finish of the
+  unordered receiver ends the ordered broadcast. It must fail.
+app: fixtures/build/apps/task-start-probe.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - lifecycle
+  - ui.text
+  - input
+  - logs
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 512, wall_ms: 60000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.taskstart/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: unordered_finish}
+      timeout_ms: 5000
+  - tap:
+      selector: {id: unordered_finish}
+  - assert_log:
+      tag: AcosTaskStart
+      since_previous_step: false
+      ordered: true
+      timeout_ms: 5000
+      patterns:
+        - '^async-receive a ordered=false$'
+        - '^slow-result one code=0 data=null$'

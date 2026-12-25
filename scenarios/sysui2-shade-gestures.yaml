@@ -1,0 +1,162 @@
+version: 1
+name: sysui2-shade-gestures
+description: >-
+  Open the notification shade by top-edge swipe, StatusBarManager.expandNotificationsPanel,
+  and the agent control; close it by swipe up, Back, and a tap outside while the
+  app stays resumed and loses then regains window focus.
+app: fixtures/build/apps/notif-perm-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: system.permissions
+    profile: real
+    config:
+      grant:
+        - android.permission.POST_NOTIFICATIONS
+  - id: system.notifications
+    profile: real
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 240000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.notifpermprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: posted}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: posted}
+      text: {exact: "posted: id 7"}
+  - wait_for:
+      selector: {id: state, text: {exact: "resume=1 pause=0 stop=0 focus=true"}}
+      timeout_ms: 20000
+  - assert_log:
+      tag: AcosNotifProbe
+      since_previous_step: false
+      timeout_ms: 20000
+      ordered: true
+      patterns:
+        - '^onResume$'
+        - '^focus=true$'
+
+  - swipe:
+      from: {x: 540, y: 400}
+      to: {x: 540, y: 1200}
+      duration_ms: 300
+  - assert_visible:
+      selector: {id: expand}
+  - assert_text:
+      selector: {id: state}
+      text: {exact: "resume=1 pause=0 stop=0 focus=true"}
+
+  - swipe:
+      from: {x: 540, y: 80}
+      to: {x: 540, y: 1200}
+      duration_ms: 300
+      settle_timeout_ms: 30000
+  - wait_for:
+      selector: {id: shade_row_0}
+      timeout_ms: 30000
+  - assert_windows:
+      order: [application]
+      focus: application
+      focus_type: TYPE_BASE_APPLICATION
+  - assert_log:
+      tag: AcosNotifProbe
+      patterns:
+        - '^focus=false$'
+      timeout_ms: 20000
+  - assert_log:
+      tag: AcosSystemUI
+      patterns:
+        - '^shade created rows=1 keys=dev.acos.fixtures.notifpermprobe:0:7:probe-notification$'
+      timeout_ms: 20000
+
+  - swipe:
+      from: {x: 540, y: 2200}
+      to: {x: 540, y: 800}
+      duration_ms: 300
+      settle_timeout_ms: 30000
+  - assert_log:
+      tag: AcosSystemUI
+      patterns:
+        - '^closed reason=swipe_up$'
+      timeout_ms: 20000
+  - wait_for:
+      selector: {id: state, text: {exact: "resume=1 pause=0 stop=0 focus=true"}}
+      timeout_ms: 20000
+
+  - tap:
+      selector: {id: expand}
+      settle_timeout_ms: 30000
+  - wait_for:
+      selector: {id: shade_row_0}
+      timeout_ms: 30000
+  - assert_windows:
+      order: [application]
+      focus: application
+      focus_type: TYPE_BASE_APPLICATION
+  - assert_log:
+      tag: AcosNotifProbe
+      patterns:
+        - '^expand requested$'
+      timeout_ms: 20000
+  - assert_log:
+      tag: AcosNotifProbe
+      patterns:
+        - '^focus=false$'
+      timeout_ms: 20000
+
+  - back: {}
+  - assert_log:
+      tag: AcosSystemUI
+      patterns:
+        - '^closed reason=back$'
+      timeout_ms: 20000
+  - wait_for:
+      selector: {id: state, text: {exact: "resume=1 pause=0 stop=0 focus=true"}}
+      timeout_ms: 20000
+
+  - service_ctl:
+      module: system.notifications
+      op: open_shade
+      expect:
+        ok: true
+        op: open_shade
+        value:
+          shade:
+            rows: 1
+            keys: ["dev.acos.fixtures.notifpermprobe:0:7:probe-notification"]
+            start_result: 0
+  - wait_for:
+      selector: {id: shade_row_0}
+      timeout_ms: 30000
+  - assert_windows:
+      order: [application]
+      focus: application
+      focus_type: TYPE_BASE_APPLICATION
+  - tap:
+      x: 540
+      y: 2200
+      settle_timeout_ms: 30000
+  - assert_log:
+      tag: AcosSystemUI
+      patterns:
+        - '^closed reason=outside$'
+      timeout_ms: 20000
+  - wait_for:
+      selector: {id: state, text: {exact: "resume=1 pause=0 stop=0 focus=true"}}
+      timeout_ms: 20000

@@ -1,0 +1,161 @@
+# SYSUI6: the heads-up timeout follows the stock 5700 ms rule and an
+# accessibility recommended UI timeout. When the heads-up times out, the
+# notification stays in the shade and the app keeps focus without focus losses.
+version: 1
+name: sysui6-heads-up-timeout
+description: >-
+  With no accessibility timeout, a high-importance heads-up shows for the stock
+  5700 ms, then hides by timeout while its notification stays posted and the app
+  keeps focus with zero focus losses. With accessibility UI timeout set to
+  8000 ms, the heads-up timer delay becomes 8700 ms, the row is still visible at
+  6200 ms, and it hides by timeout after that.
+app: fixtures/build/apps/notif-perm-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: system.permissions
+    profile: real
+    config:
+      grant:
+        - android.permission.POST_NOTIFICATIONS
+        - android.permission.WRITE_SECURE_SETTINGS
+  - id: system.notifications
+    profile: real
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 240000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.notifpermprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: posted}
+      timeout_ms: 20000
+  - wait_for:
+      selector: {id: state, text: {exact: "resume=1 pause=0 stop=0 focus=true"}}
+      timeout_ms: 20000
+
+  - tap:
+      selector: {id: heads_up}
+      settle_timeout_ms: 30000
+  - wait_for:
+      selector: {id: shade_heads_up}
+      timeout_ms: 30000
+  - assert_log:
+      tag: AcosSystemUI
+      since_previous_step: false
+      timeout_ms: 20000
+      ordered: true
+      patterns:
+        - '^heads-up created rows=1 keys=dev.acos.fixtures.notifpermprobe:0:8:heads-up$'
+        - '^heads-up timer key=dev.acos.fixtures.notifpermprobe:0:8:heads-up delay=5700$'
+  - wait: {ms: 400}
+  - tap:
+      x: 540
+      y: 1200
+      settle: content
+      settle_timeout_ms: 8000
+      expect_change: false
+      expect_handled: false
+  - assert_log:
+      tag: AcosNotifProbe
+      since_previous_step: true
+      timeout_ms: 20000
+      patterns:
+        - '^app_tap x=540 y=1200$'
+  - assert_text:
+      selector: {text: {exact: "Heads-up title"}}
+      text: {exact: "Heads-up title"}
+  - wait: {ms: 2400}
+  - wait_for:
+      selector: {id: state, text: {exact: "resume=1 pause=0 stop=0 focus=true"}}
+      timeout_ms: 10000
+  - assert_not_visible:
+      selector: {id: shade_heads_up}
+  - assert_text:
+      selector: {id: focus_losses}
+      text: {exact: "focus_losses=0"}
+  - assert_log:
+      tag: AcosSystemUI
+      timeout_ms: 20000
+      patterns:
+        - '^closed reason=timeout heads_up=dev.acos.fixtures.notifpermprobe:0:8:heads-up$'
+  - service_ctl:
+      module: system.notifications
+      op: list
+      expect:
+        value:
+          posted:
+            - id: 7
+              tag: probe-notification
+            - id: 8
+              tag: heads-up
+          heads_up: []
+          top_heads_up: null
+
+  - tap:
+      selector: {id: set_timeout}
+      settle_timeout_ms: 10000
+  - assert_log:
+      tag: AcosNotifProbe
+      since_previous_step: true
+      timeout_ms: 10000
+      patterns:
+        - '^timeout set ms=8000 interactive=true non_interactive=true$'
+  - tap:
+      selector: {id: heads_up}
+      settle_timeout_ms: 30000
+  - wait_for:
+      selector: {id: shade_heads_up}
+      timeout_ms: 30000
+  - assert_log:
+      tag: AcosSystemUI
+      since_previous_step: false
+      timeout_ms: 20000
+      ordered: true
+      patterns:
+        - '^heads-up created rows=1 keys=dev.acos.fixtures.notifpermprobe:0:8:heads-up$'
+        - '^heads-up timer key=dev.acos.fixtures.notifpermprobe:0:8:heads-up delay=8700$'
+  - wait: {ms: 6200}
+  - assert_text:
+      selector: {text: {exact: "Heads-up title"}}
+      text: {exact: "Heads-up title"}
+  - wait: {ms: 3200}
+  - wait_for:
+      selector: {id: state, text: {exact: "resume=1 pause=0 stop=0 focus=true"}}
+      timeout_ms: 10000
+  - assert_not_visible:
+      selector: {id: shade_heads_up}
+  - assert_log:
+      tag: AcosSystemUI
+      timeout_ms: 20000
+      patterns:
+        - '^closed reason=timeout heads_up=dev.acos.fixtures.notifpermprobe:0:8:heads-up$'
+      min_matches: 2
+  - assert_text:
+      selector: {id: focus_losses}
+      text: {exact: "focus_losses=0"}
+  - service_ctl:
+      module: system.notifications
+      op: list
+      expect:
+        value:
+          posted:
+            - id: 7
+              tag: probe-notification
+            - id: 8
+              tag: heads-up
+          heads_up: []
+          top_heads_up: null

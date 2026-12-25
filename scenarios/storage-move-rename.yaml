@@ -1,0 +1,44 @@
+version: 1
+name: storage-move-rename
+description: >-
+  One MediaStore update with a new name and a new directory moves the file once:
+  the row names the new path, the bytes are there, and a ContentObserver sees it.
+app: fixtures/build/apps/storage-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.storageprobe/.MainActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: manager_state, text: {exact: "manager=false"}}
+      timeout_ms: 20000
+
+  - tap:
+      selector: {id: btn_move}
+
+  - wait_for:
+      selector: {id: status, text: {contains: "move "}}
+      timeout_ms: 30000
+
+  - assert_text:
+      selector: {id: status}
+      text:
+        exact: "move updated=1 row=Download/moved/move-after.txt read=move-body before=false notified=true"
+
+  - assert_no_crash: {}

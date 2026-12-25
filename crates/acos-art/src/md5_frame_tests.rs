@@ -7,7 +7,7 @@
 //! frame, and the streamed encoder emits exactly the bytes the buffered encoder
 //! used to emit.
 
-use super::{encode_png_rgba, encode_png_rgba_stream};
+use super::{encode_png_rgba, encode_png_rgba_stream, join_or_compute};
 use acos_render::md5::{md5_hex, Md5};
 use std::path::{Path, PathBuf};
 
@@ -97,6 +97,23 @@ fn content_hash_matches_md5sum_on_a_real_frame() {
         .to_string();
     assert_eq!(ours, theirs, "content_hash must not change");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fnv_hash_survives_a_thread_that_cannot_start() {
+    let pixels = vec![1u8, 2, 3, 4];
+    let inline = acos_services::frame_hash::fnv1a_pixels(&pixels).0;
+    let value = join_or_compute(Err(std::io::Error::other("thread limit")), || {
+        acos_services::frame_hash::fnv1a_pixels(&pixels).0
+    });
+    assert_eq!(value, inline);
+    std::thread::scope(|scope| {
+        let spawned = std::thread::Builder::new()
+            .name("fnv-test".to_string())
+            .spawn_scoped(scope, || acos_services::frame_hash::fnv1a_pixels(&pixels).0);
+        let value = join_or_compute(spawned, || panic!("must not compute inline"));
+        assert_eq!(value, inline);
+    });
 }
 
 /// The streaming hasher gives the same digest however the file write splits it.

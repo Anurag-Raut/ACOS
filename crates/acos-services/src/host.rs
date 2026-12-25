@@ -216,6 +216,10 @@ pub trait ServiceObject: Send {
         None
     }
 
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
+
     /// Handle a transaction whose wire format the decoded `WireOp` vocabulary
     /// cannot express. `data` is positioned just after the interface token and
     /// the implementation writes the **whole** reply (exception header first).
@@ -233,6 +237,13 @@ pub trait ServiceObject: Send {
     ) -> Result<bool> {
         let _ = (interface, code, data, reply);
         Ok(false)
+    }
+
+    /// Whether this object's transactions carry no interface token, as the plain
+    /// `Binder` subclasses `ParcelableListBinder` and the `ParceledListSlice`
+    /// retriever do. The host then skips the token check for this node.
+    fn tokenless(&self) -> bool {
+        false
     }
 
     /// `IContentProvider.query`: a provider returns its rows here and the host
@@ -400,7 +411,17 @@ impl std::fmt::Debug for NodeRegistrar {
 impl NodeRegistrar {
     /// Allocate a binder and park `object` for installation under it.
     pub fn register(&self, descriptor: &'static str, object: Box<dyn ServiceObject>) -> BinderId {
+        self.register_with(descriptor, move |_| object)
+    }
+
+    /// Allocate a binder, build the object with its own handle, and park it.
+    pub fn register_with(
+        &self,
+        descriptor: &'static str,
+        build: impl FnOnce(BinderId) -> Box<dyn ServiceObject>,
+    ) -> BinderId {
         let binder = self.registry.register_local(descriptor);
+        let object = build(binder);
         self.pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -505,6 +526,8 @@ pub enum FirstUseHookOutcome {
 type FirstUseHook =
     Box<dyn Fn(&mut ServiceHost, u32, &Parcel) -> FirstUseHookOutcome + Send + Sync>;
 
+type ServiceLookupHook = Box<dyn Fn(&mut ServiceHost) -> crate::error::Result<()> + Send + Sync>;
+
 /// `(sender binder, code, fill-in) -> evidence` for one `IIntentSender.send`.
 ///
 /// The delivery is `AmsState::send_pending_intent_with_fill_in`, which owns the
@@ -526,17 +549,29 @@ pub type FireSender = Arc<
         + Sync,
 >;
 
-/// SYSUI2: `(the result Intent a system-UI app set) -> the sender binders the
-/// system must fire`.
+/// One sender a system-UI result asks the AMS to fire, with an optional
+/// fill-in intent (inline reply carries `RemoteInput` results in its clip and
+/// extras).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SystemUiFire {
+    /// The `PendingIntent` sender binder to send.
+    pub sender: u64,
+    /// Optional fill-in facts; `None` sends with `FillIn::None`.
+    pub fill_in: Option<crate::ams::IntentFacts>,
+}
+
+/// SYSUI2: `(the result Intent a system-UI app set) -> the senders the system
+/// must fire`.
 ///
-/// The shade answers a row tap with `acos.shade.tapped`; the notification layer
-/// owns the record (which notification that key names, and that the row leaves
-/// the list), while the `PendingIntent` sender table and the activity start live
-/// in the AMS. Publishing one closure keeps the notification records out of the
-/// ATMS while still letting the tap fire the real content sender, which is what
+/// The shade answers a row tap/dismiss/action/reply through its result intent;
+/// the notification module owns the records (which notification that key
+/// names, whether it leaves the list, and the reply fill-in), while the
+/// `PendingIntent` sender table and the activity start live in the AMS.
+/// Publishing one closure keeps the notification records out of the ATMS
+/// while still letting the result fire the real senders, which is what
 /// systemui's own process does on a device.
 pub type SystemUiResultSink =
-    Arc<dyn Fn(&crate::ams::IntentFacts) -> Vec<u64> + Send + Sync>;
+    Arc<dyn Fn(&crate::ams::IntentFacts) -> Vec<SystemUiFire> + Send + Sync>;
 
 /// The slot an [`crate::atms::AtmsState`] holds for a [`SystemUiResultSink`].
 ///
@@ -686,6 +721,7 @@ pub struct ServiceHost {
     /// manager tombstone's hook). The hook sees the request before normal
     /// dispatch and may attach a module; it never consumes the request.
     first_use_hooks: HashMap<u64, FirstUseHook>,
+    service_lookup_hooks: HashMap<String, ServiceLookupHook>,
 
     /// `ServiceManager` names a shipped module may provide later: AOSP's VINTF
     /// declaration (`isDeclared`), which is what lets `waitForService` wait for a
@@ -732,6 +768,9 @@ pub struct ServiceHost {
     /// a text toast from `NotificationManagerService` in the system process;
     /// ACOS has one process, so the runtime renders the recorded request.
     notification: Option<std::sync::Arc<std::sync::Mutex<crate::declared::NotificationState>>>,
+    /// The `IStatusBarService` state, so a module can install the system-UI
+    /// action behind `expandNotificationsPanel`.
+    statusbar: Option<std::sync::Arc<std::sync::Mutex<crate::declared::StatusBarState>>>,
     /// The accessibility module's state, when a session installed it. The
     /// dispatcher needs it for the two system -> app steps that are not an
     /// `IAccessibilityManager` call: capturing the app thread from
@@ -821,8 +860,15 @@ pub struct ServiceHost {
     job_bind: Option<std::sync::Weak<std::sync::Mutex<crate::job_bind::JobBindState>>>,
     job_history: Option<std::sync::Weak<std::sync::Mutex<crate::modules::jobs::JobHistory>>>,
     alarm: Option<std::sync::Arc<std::sync::Mutex<crate::alarm_manager::AlarmState>>>,
+    audio: Option<std::sync::Arc<std::sync::Mutex<crate::misc::AudioState>>>,
     picker: Option<std::sync::Arc<std::sync::Mutex<crate::picker_provider::PickerRegistry>>>,
+    shared_storage: Option<std::sync::Arc<std::sync::Mutex<crate::shared_storage::SharedStorage>>>,
     battery: Option<std::sync::Arc<std::sync::Mutex<crate::modules::battery::BatteryState>>>,
+    wifi: Option<std::sync::Arc<std::sync::Mutex<crate::modules::wifi::WifiState>>>,
+    status_strip: Option<
+        std::sync::Arc<std::sync::Mutex<crate::status_strip::StatusStripState>>,
+    >,
+    status_strip_timezone: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     pending_alarm_completion: Option<std::sync::Arc<crate::alarm_manager::AlarmCompletion>>,
     alarm_delivery_watch: Vec<(BinderId, std::sync::Arc<crate::alarm_manager::AlarmCompletion>)>,
 }
@@ -847,6 +893,16 @@ pub enum GuestCommand {
         app_bounds: acos_wm::RectI,
         /// `WindowConfiguration.WINDOWING_MODE_*` (`1` = fullscreen, `6` = multi-window, …).
         windowing_mode: i32,
+        activity: Option<String>,
+    },
+    /// Deliver an app-initiated PiP window update to the owning guest process
+    /// (`PIPWINDOW <l> <t> <r> <b> <al> <at> <ar> <ab> [activity]`), i.e.
+    /// `WINDOW 2 …` without consuming the multi-window command ack counter.
+    PipWindow {
+        task: i32,
+        process: u32,
+        rect: acos_wm::RectI,
+        app_bounds: acos_wm::RectI,
         activity: Option<String>,
     },
     LaunchAdjacent {
@@ -881,6 +937,7 @@ impl GuestCommand {
     pub fn process(&self) -> u32 {
         match self {
             Self::Window { process, .. }
+            | Self::PipWindow { process, .. }
             | Self::LaunchAdjacent { process, .. }
             | Self::FinishActivity { process, .. }
             | Self::TopResumed { process, .. }
@@ -906,6 +963,28 @@ impl GuestCommand {
             } => {
                 let base = format!(
                     "WINDOW {windowing_mode} {} {} {} {} {} {} {} {}",
+                    rect.left,
+                    rect.top,
+                    rect.right,
+                    rect.bottom,
+                    app_bounds.left,
+                    app_bounds.top,
+                    app_bounds.right,
+                    app_bounds.bottom
+                );
+                match activity {
+                    Some(activity) => format!("{base} {activity}"),
+                    None => base,
+                }
+            }
+            Self::PipWindow {
+                rect,
+                app_bounds,
+                activity,
+                ..
+            } => {
+                let base = format!(
+                    "PIPWINDOW {} {} {} {} {} {} {} {}",
                     rect.left,
                     rect.top,
                     rect.right,
@@ -1057,10 +1136,10 @@ pub(crate) fn manifest_schedule_receiver_args(
         crate::value::Value::Parcelable(intent.to_parcelable()),
         crate::value::Value::Parcelable(info.clone()),
         crate::value::Value::Parcelable(crate::a11y_bind::default_compat_info()),
-        crate::value::Value::Int(0),
-        crate::value::Value::Str(None),
-        crate::value::Value::Parcelable(crate::value::Parcelable::Null),
-        crate::value::Value::Bool(false),
+        crate::value::Value::Int(receiver.result_code),
+        crate::value::Value::Str(receiver.result_data.clone()),
+        crate::value::Value::Bundle(receiver.result_extras.clone()),
+        crate::value::Value::Bool(receiver.ordered),
         crate::value::Value::Bool(false),
         crate::value::Value::Int(0),
         crate::value::Value::Int(PROCESS_STATE_RECEIVER),
@@ -1095,6 +1174,7 @@ impl ServiceHost {
             aux: HashMap::new(),
             dynamic: HashMap::new(),
             first_use_hooks: HashMap::new(),
+            service_lookup_hooks: HashMap::new(),
 
             declared: Vec::new(),
             notifications: Vec::new(),
@@ -1109,6 +1189,7 @@ impl ServiceHost {
             seq: AtomicU64::new(1),
             constructions: 0,
             notification: None,
+            statusbar: None,
             a11y: None,
             connectivity: None,
             a11y_connection: None,
@@ -1130,8 +1211,13 @@ impl ServiceHost {
             job_bind: None,
             job_history: None,
             alarm: None,
+            audio: None,
             picker: None,
+            shared_storage: None,
             battery: None,
+            wifi: None,
+            status_strip: None,
+            status_strip_timezone: std::sync::Arc::new(std::sync::Mutex::new(None)),
             pending_alarm_completion: None,
             alarm_delivery_watch: Vec::new(),
         }
@@ -1321,6 +1407,23 @@ impl ServiceHost {
     #[must_use]
     pub fn has_first_use_hook(&self, binder: BinderId) -> bool {
         self.first_use_hooks.contains_key(&binder.0)
+    }
+
+    pub fn set_service_lookup_hook(
+        &mut self,
+        name: &str,
+        hook: impl Fn(&mut ServiceHost) -> crate::error::Result<()> + Send + Sync + 'static,
+    ) {
+        self.service_lookup_hooks.insert(name.to_string(), Box::new(hook));
+    }
+
+    pub fn clear_service_lookup_hook(&mut self, name: &str) {
+        self.service_lookup_hooks.remove(name);
+    }
+
+    #[must_use]
+    pub fn has_service_lookup_hook(&self, name: &str) -> bool {
+        self.service_lookup_hooks.contains_key(name)
     }
 
     /// Drop any dynamic node registered under `descriptor` (there is at most one
@@ -2150,16 +2253,100 @@ impl ServiceHost {
         }
     }
 
+    fn handle_widget_remote_views_bind(
+        &mut self,
+        request: crate::modules::widgets::RemoteBindRequest,
+    ) -> bool {
+        let connection = request.connection;
+        if connection == 0 {
+            return false;
+        }
+        let Some(state) = self.ams_state() else {
+            return false;
+        };
+        let (resolved, target) = {
+            let state = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(resolved) = state.ams.manifests.find_service(&request.intent) else {
+                return false;
+            };
+            let target = state
+                .processes
+                .iter()
+                .find(|p| p.package_name == resolved.package && p.app_thread.is_some())
+                .and_then(|p| p.app_thread.map(|thread| (p.tag, thread)));
+            (resolved, target)
+        };
+        let Some((service_info, app_info)) =
+            self.service_record(&resolved.package, &resolved.class)
+        else {
+            return false;
+        };
+        let token = self.register_dynamic(
+            "android.app.ServiceToken",
+            Box::new(crate::service_bind::ServiceToken),
+        );
+        let auto_create = request.flags & crate::service_bind::BIND_AUTO_CREATE != 0;
+        let (already_held, bound, now_held, token_used) = {
+            let mut state = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let already_held =
+                state.ams.host_services.holds_connection(connection);
+            let result = state.ams.host_services.bind(
+                &resolved,
+                token,
+                connection,
+                &request.intent,
+                &service_info,
+                &app_info,
+                target,
+                auto_create,
+            );
+            if auto_create && target.is_none() && result.is_ok() {
+                state.ams.request_process(
+                    &resolved.package,
+                    &resolved.class,
+                    "bindRemoteViewsService",
+                );
+            }
+            let now_held = state.ams.host_services.holds_connection(connection);
+            let token_used = state.ams.host_services.by_token(token.0).is_some();
+            (already_held, result, now_held, token_used)
+        };
+        if !token_used {
+            self.drop_dynamic_node(token);
+        }
+        match bound {
+            Ok(deliveries) => {
+                if !already_held && now_held {
+                    self.retain_binder(BinderId(connection));
+                }
+                self.deliveries.extend(deliveries);
+                true
+            }
+            Err(error) => {
+                eprintln!(
+                    "acos-services: bindRemoteViewsService({}/{}) could not be recorded: {error}",
+                    resolved.package, resolved.class
+                );
+                false
+            }
+        }
+    }
+
     fn host_service_hook(&mut self, method: &str, args: &[crate::value::Value]) {
         match method {
             "bindService" | "bindServiceInstance" => {
-                let Some(mut intent) = args
+                let Some(sent) = args
                     .get(2)
                     .and_then(crate::value::Value::as_parcelable)
                     .map(crate::ams::IntentFacts::from_parcelable)
                 else {
                     return;
                 };
+                let mut intent = sent.clone();
                 if intent.component.is_none() && intent.mime_type.is_none() {
                     intent.mime_type = args
                         .get(3)
@@ -2226,7 +2413,7 @@ impl ServiceHost {
                         &resolved,
                         token,
                         connection,
-                        &intent,
+                        &sent,
                         &service_info,
                         &app_info,
                         target,
@@ -2285,6 +2472,29 @@ impl ServiceHost {
                     self.release_binder(BinderId(connection));
                 }
                 self.deliveries.extend(deliveries);
+            }
+            "unbindFinished" => {
+                let token = args.first().and_then(crate::value::Value::as_binder);
+                let intent = args.get(1).and_then(crate::value::Value::as_parcelable);
+                let (Some(token), Some(intent)) = (token, intent) else {
+                    return;
+                };
+                let intent = crate::ams::IntentFacts::from_parcelable(intent);
+                let Some(state) = self.ams_state() else {
+                    return;
+                };
+                let rebind = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .ams
+                    .host_services
+                    .unbind_finished(token.0, &intent);
+                match rebind {
+                    Ok(deliveries) => self.deliveries.extend(deliveries),
+                    Err(error) => {
+                        eprintln!("acos-services: onRebind could not be delivered: {error}");
+                    }
+                }
             }
             "attachApplication" => {
                 let thread = args
@@ -2636,6 +2846,20 @@ impl ServiceHost {
         self.alarm = Some(alarm);
     }
 
+    pub fn set_audio_state(
+        &mut self,
+        audio: std::sync::Arc<std::sync::Mutex<crate::misc::AudioState>>,
+    ) {
+        self.audio = Some(audio);
+    }
+
+    #[must_use]
+    pub fn audio_state(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::misc::AudioState>>> {
+        self.audio.clone()
+    }
+
     #[must_use]
     pub fn alarm_state(
         &self,
@@ -2757,6 +2981,54 @@ impl ServiceHost {
         self.compositor.clone()
     }
 
+    /// Tell the compositor about the layer handles in a parcel that goes from
+    /// one guest process to another.
+    pub fn share_layer_handles(&mut self, binders: &[BinderId]) {
+        for binder in binders {
+            if self.descriptor_of(*binder) != Some(crate::surface_client::LAYER_HANDLE_DESCRIPTOR) {
+                continue;
+            }
+            if let Some(compositor) = self.compositor.get() {
+                compositor
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .share_layer_handle(*binder);
+            }
+        }
+    }
+
+    /// Retire a guest-released compositor layer handle unless its frame is
+    /// still shown.
+    pub fn guest_released_node(&mut self, binder: BinderId) -> usize {
+        if self.descriptor_of(binder) == Some(crate::pending_intent::DESCRIPTOR) {
+            let removed = self
+                .atms
+                .as_ref()
+                .map(|atms| {
+                    let mut state = atms
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.ams.intent_senders.guest_released(binder.0)
+                })
+                .unwrap_or(false);
+            if removed && self.held_refs(binder) == 0 {
+                return usize::from(self.drop_dynamic_node(binder));
+            }
+            return 0;
+        }
+        if self.descriptor_of(binder) != Some(crate::surface_client::LAYER_HANDLE_DESCRIPTOR) {
+            return 0;
+        }
+        let Some(compositor) = self.compositor.get() else {
+            return 0;
+        };
+        let dropped = compositor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .release_layer_handle(binder);
+        dropped
+    }
+
     /// Release every compositor `BufferCache` entry owned by process `tag` or
     /// any of its recorded binder tokens.
     pub fn release_process_compositor_buffers(
@@ -2833,6 +3105,134 @@ impl ServiceHost {
         &self,
     ) -> Option<std::sync::Arc<std::sync::Mutex<crate::modules::battery::BatteryState>>> {
         self.battery.clone()
+    }
+
+    pub fn set_wifi_state(
+        &mut self,
+        state: Option<std::sync::Arc<std::sync::Mutex<crate::modules::wifi::WifiState>>>,
+    ) {
+        self.wifi = state;
+        self.refresh_status_strip();
+    }
+
+    #[must_use]
+    pub fn wifi_state(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::modules::wifi::WifiState>>> {
+        self.wifi.clone()
+    }
+
+    pub fn set_status_strip_timezone(&mut self, timezone: Option<String>) {
+        *self
+            .status_strip_timezone
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = timezone;
+        self.refresh_status_strip();
+    }
+
+    fn ensure_status_strip(
+        &mut self,
+    ) -> std::sync::Arc<std::sync::Mutex<crate::status_strip::StatusStripState>> {
+        self.status_strip
+            .get_or_insert_with(|| {
+                std::sync::Arc::new(std::sync::Mutex::new(
+                    crate::status_strip::StatusStripState::default(),
+                ))
+            })
+            .clone()
+    }
+
+    #[must_use]
+    pub fn status_strip_state(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::status_strip::StatusStripState>>> {
+        self.status_strip.clone()
+    }
+
+    /// Refresh the strip snapshot from the session's scripted time, battery,
+    /// Wi-Fi and notification state.
+    pub fn refresh_status_strip(&mut self) {
+        let strip = self.ensure_status_strip();
+        let offset_ms = self
+            .guest_clock_offset_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let timezone = self
+            .status_strip_timezone
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let (battery_level, battery_charging) = self
+            .battery
+            .as_ref()
+            .map(|battery| {
+                let battery = battery
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (battery.level.clamp(0, 100), battery.charging)
+            })
+            .unwrap_or((100, false));
+        let (wifi_enabled, wifi_connected) = self
+            .wifi
+            .as_ref()
+            .map(|wifi| {
+                let wifi = wifi
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (wifi.enabled, wifi.is_associated())
+            })
+            .unwrap_or((false, false));
+        let mut strip = strip
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        strip.offset_ms = offset_ms;
+        strip.timezone = timezone;
+        strip.battery_level = battery_level;
+        strip.battery_charging = battery_charging;
+        strip.wifi_enabled = wifi_enabled;
+        strip.wifi_connected = wifi_connected;
+    }
+
+    /// Turn the opt-in status bar strip on or off; off removes it from the
+    /// compositor so capture is pixel-identical with no strip work.
+    pub fn set_status_strip_enabled(&mut self, enabled: bool) {
+        let strip = self.ensure_status_strip();
+        self.refresh_status_strip();
+        strip
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .enabled = enabled;
+        let compositor = self.compositor.get();
+        if let Some(compositor) = &compositor {
+            compositor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .set_status_strip(enabled.then(|| strip.clone()));
+        }
+        if enabled {
+            if let (Some(wms), Some(compositor)) = (&self.wms, &compositor) {
+                wms.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .refresh_bound_layer_placements(compositor);
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn status_strip_snapshot(&mut self) -> serde_json::Value {
+        self.refresh_status_strip();
+        let chrome = self
+            .wms
+            .as_ref()
+            .and_then(|wms| {
+                wms.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .status_bar_chrome()
+            });
+        let strip = self.ensure_status_strip();
+        let strip = strip
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        strip.snapshot(crate::status_strip::host_now_ms(), chrome)
     }
 
     /// The state behind the `connectivity` service that is answering right now.
@@ -2913,6 +3313,23 @@ impl ServiceHost {
         &self,
     ) -> Option<std::sync::Arc<std::sync::Mutex<crate::declared::NotificationState>>> {
         self.notification.as_ref().map(std::sync::Arc::clone)
+    }
+
+    /// Register the `IStatusBarService` state (called by
+    /// [`crate::registry::install`]).
+    pub fn set_statusbar_state(
+        &mut self,
+        state: std::sync::Arc<std::sync::Mutex<crate::declared::StatusBarState>>,
+    ) {
+        self.statusbar = Some(state);
+    }
+
+    /// The `IStatusBarService` state, when the standard set is installed.
+    #[must_use]
+    pub fn statusbar_state(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::declared::StatusBarState>>> {
+        self.statusbar.as_ref().map(std::sync::Arc::clone)
     }
 
     /// Publish the session's `PendingIntent` delivery path (called by
@@ -3138,6 +3555,11 @@ impl ServiceHost {
     /// `acos-aidl` table, so they are registered with
     /// [`ServiceHost::register_dynamic`] rather than a factory.
     pub fn check_service(&mut self, name: &str) -> Result<Option<BinderId>> {
+        if !self.names.contains_key(name) {
+            if let Some(hook) = self.service_lookup_hooks.remove(name) {
+                hook(self)?;
+            }
+        }
         let Some(descriptor) = self.names.get(name).copied() else {
             return Ok(None);
         };
@@ -3534,7 +3956,7 @@ impl ServiceHost {
         let dynamic_queued = injected.deliveries.len() as i32;
         self.deliveries.extend(injected.deliveries);
         let manifest_deliveries = self.encode_manifest_receiver_deliveries(injected.manifest_receivers);
-        let manifest_queued = manifest_deliveries.len() as i32;
+        let manifest_queued = (manifest_deliveries.len() + injected.waiting) as i32;
         self.deliveries.extend(manifest_deliveries);
         Ok(BroadcastOutcome {
             matched,
@@ -3566,6 +3988,7 @@ impl ServiceHost {
             let manifest_threads = candidates
                 .manifest
                 .iter()
+                .chain(&candidates.waiting)
                 .map(|receiver| state.attached_thread_for_package(&receiver.package))
                 .collect::<Vec<_>>();
             (processes, manifest_threads)
@@ -3611,20 +4034,29 @@ impl ServiceHost {
                 tag: process.tag,
             });
         }
-        for (receiver, thread) in candidates.manifest.into_iter().zip(manifest_threads) {
-            let Some(thread) = thread else {
-                continue;
-            };
-            if thread == 0 || thread & GUEST_BINDER_TAG == 0 {
+        let ready = candidates.manifest.len();
+        let manifest = candidates.manifest.into_iter().chain(candidates.waiting);
+        for (index, (receiver, thread)) in manifest.zip(manifest_threads).enumerate() {
+            let process = thread
+                .filter(|thread| *thread != 0 && thread & GUEST_BINDER_TAG != 0)
+                .and_then(|thread| {
+                    processes.iter().find(|process| {
+                        process.app_thread == Some(thread)
+                            && process_matches_strict(process, &receiver.package, receiver.owner_uid)
+                    })
+                });
+            let delivery = process
+                .filter(|_| index < ready)
+                .and_then(|process| process.app_thread)
+                .and_then(|thread| self.manifest_delivery_for_thread(&receiver, thread));
+            if index < ready && delivery.is_none() {
+                atms.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .ams
+                    .manifest_receiver_undelivered(&receiver);
                 continue;
             }
-            let Some(process) = processes.iter().find(|process| {
-                process.app_thread == Some(thread)
-                    && process_matches_strict(process, &receiver.package, receiver.owner_uid)
-            }) else {
-                continue;
-            };
-            let Some(delivery) = self.manifest_delivery_for_thread(&receiver, thread) else {
+            let Some(process) = process else {
                 continue;
             };
             let uid = if receiver.owner_uid != 0 {
@@ -3637,14 +4069,14 @@ impl ServiceHost {
             } else {
                 receiver.package.clone()
             };
-            deliveries.push(delivery);
+            deliveries.extend(delivery);
             targets.push(StrictDeliveryReceipt {
                 uid,
                 package,
                 tag: process.tag,
             });
         }
-        let matched = i32::try_from(deliveries.len()).unwrap_or(i32::MAX);
+        let matched = i32::try_from(targets.len()).unwrap_or(i32::MAX);
         self.deliveries.extend(deliveries);
         Ok(StrictBroadcastOutcome { matched, targets })
     }
@@ -3933,6 +4365,22 @@ impl ServiceHost {
         self.picker.clone()
     }
 
+    /// Attach the session's shared storage state.
+    pub fn set_shared_storage(
+        &mut self,
+        shared: std::sync::Arc<std::sync::Mutex<crate::shared_storage::SharedStorage>>,
+    ) {
+        self.shared_storage = Some(shared);
+    }
+
+    /// Shared handle to the session's shared storage state, if wired.
+    #[must_use]
+    pub fn shared_storage(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::shared_storage::SharedStorage>>> {
+        self.shared_storage.clone()
+    }
+
     /// Deliver a host-initiated deep link (`ACTION_VIEW`) through ATMS to a
     /// matching installed activity, failing honestly with `START_NOT_FOUND`
     /// when no activity matches.
@@ -3951,6 +4399,89 @@ impl ServiceHost {
                 ServiceError::Internal("activity task service is not an AtmsService".into())
             })?;
         atms.open_url(url, package, mime_type, flags)
+    }
+
+    /// `am start` into the running session.
+    pub fn start_activity_from_shell(
+        &mut self,
+        intent: &crate::ams::IntentFacts,
+    ) -> Result<std::result::Result<crate::ams::ShellStartOutcome, crate::ams::ShellStartError>>
+    {
+        self.atms_service()?.start_activity_from_shell(intent)
+    }
+
+    /// `am broadcast`: send `intent` as the adb shell uid. Returns the matched and
+    /// queued receiver counts and one line per receiver the checks skipped.
+    pub fn broadcast_from_shell(
+        &mut self,
+        intent: &crate::ams::IntentFacts,
+    ) -> Result<(i32, i32, Vec<String>)> {
+        let before = self.atms_service()?.broadcast_skips_since(0).len();
+        let sender = crate::ams::BroadcastSender {
+            uid: crate::ams::SHELL_UID,
+            package: "com.android.shell".into(),
+        };
+        let outcome = self.broadcast_from(&sender, intent)?;
+        let skipped = self.atms_service()?.broadcast_skips_since(before);
+        Ok((outcome.matched, outcome.queued, skipped))
+    }
+
+    /// `dumpsys activity`'s facts: the live activities of every task, front first.
+    pub fn activity_stack(&mut self) -> Result<Vec<(i32, Vec<(String, String)>)>> {
+        Ok(self.atms_service()?.activity_stack())
+    }
+
+    /// `settings get|put|delete|list` on the session's settings provider state.
+    /// `Ok(None)` is an unset key. A put bumps the generation the framework's
+    /// settings cache checks; content observers are not notified.
+    pub fn shell_settings(
+        &mut self,
+        verb: &str,
+        namespace: &str,
+        key: &str,
+        value: Option<&str>,
+    ) -> Result<Option<String>> {
+        let refused = |detail: String| ServiceError::BadRequest {
+            interface: "settings".into(),
+            method: verb.to_string(),
+            detail,
+        };
+        let namespace = match namespace {
+            "global" => crate::provider::Namespace::Global,
+            "secure" => crate::provider::Namespace::Secure,
+            "system" => crate::provider::Namespace::System,
+            other => return Err(refused(format!("unknown namespace {other:?}"))),
+        };
+        let settings = self
+            .settings()
+            .ok_or_else(|| ServiceError::Internal("no settings provider state".into()))?;
+        let mut settings = settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match (verb, value) {
+            ("get", _) => Ok(settings.get(namespace, key)),
+            ("list", _) => Ok(Some(
+                settings
+                    .map(namespace)
+                    .iter()
+                    .map(|(key, value)| format!("{key}={value}\n"))
+                    .collect(),
+            )),
+            ("put", Some(value)) => {
+                settings.put(namespace, key, value);
+                Ok(None)
+            }
+            _ => Err(refused("use get, put or list".into())),
+        }
+    }
+
+    fn atms_service(&mut self) -> Result<&mut crate::atms::AtmsService> {
+        self.ensure("android.app.IActivityTaskManager")?
+            .as_any_mut()
+            .and_then(|any| any.downcast_mut::<crate::atms::AtmsService>())
+            .ok_or_else(|| {
+                ServiceError::Internal("activity task service is not an AtmsService".into())
+            })
     }
 
     /// Whether the package manager binds `package` to `uid`.
@@ -4164,14 +4695,22 @@ impl ServiceHost {
 
         // The interface token is authoritative (it is what `enforceInterface`
         // checks). A missing token is a malformed request.
-        let descriptor = match data.peek_interface_token()? {
-            Some(d) => d,
-            None => {
-                return Err(ServiceError::BadRequest {
-                    interface: binder_descriptor,
-                    method: format!("code {code}"),
-                    detail: "missing interface token".into(),
-                })
+        let tokenless = self
+            .dynamic
+            .get(&binder.0)
+            .is_some_and(|object| object.tokenless());
+        let descriptor = if tokenless {
+            binder_descriptor
+        } else {
+            match data.peek_interface_token()? {
+                Some(d) => d,
+                None => {
+                    return Err(ServiceError::BadRequest {
+                        interface: binder_descriptor,
+                        method: format!("code {code}"),
+                        detail: "missing interface token".into(),
+                    })
+                }
             }
         };
 
@@ -4200,7 +4739,9 @@ impl ServiceHost {
         // hand-written `Binder` subclass in the framework. Its transactions are
         // answered by the object itself, in the framework's own reply shape.
         if self.dynamic.contains_key(&binder.0) {
-            data.enforce_interface(&descriptor)?;
+            if !tokenless {
+                data.enforce_interface(&descriptor)?;
+            }
             if descriptor == "android.content.IContentProvider" && code == 1 {
                 let cursor = {
                     let object = self.dynamic.get_mut(&binder.0).expect("checked above");
@@ -4419,12 +4960,17 @@ impl ServiceHost {
                     .and_then(crate::value::Value::as_binder)
                     .map(|b| b.0)
                     .unwrap_or(0);
+                let intent = args
+                    .get(1)
+                    .and_then(crate::value::Value::as_parcelable)
+                    .map(crate::ams::IntentFacts::from_parcelable)
+                    .unwrap_or_default();
                 if let Some(state) = self.ams_state() {
                     let published = {
                         let mut state = state
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        state.ams.host_services.publish_service(token, binder)?
+                        state.ams.host_services.publish_service(token, &intent, binder)?
                     };
                     if let Some(deliveries) = published {
                         self.deliveries.extend(deliveries);
@@ -4627,6 +5173,31 @@ impl ServiceHost {
         }
         if descriptor == "android.app.IActivityManager" && self.host_side_services {
             self.host_service_hook(&method.name, &args);
+        }
+        if descriptor == crate::modules::widgets::DESCRIPTOR
+            && method.name == "bindRemoteViewsService"
+        {
+            let requests = self
+                .ensure(crate::modules::widgets::DESCRIPTOR)
+                .ok()
+                .and_then(|object| object.as_any_mut())
+                .and_then(|any| any.downcast_mut::<crate::modules::widgets::WidgetService>())
+                .map(crate::modules::widgets::WidgetService::take_remote_bind_requests)
+                .unwrap_or_default();
+            let handled = if self.host_side_services {
+                let mut handled = false;
+                for request in requests {
+                    handled |= self.handle_widget_remote_views_bind(request);
+                }
+                handled
+            } else {
+                false
+            };
+            if let Some(first) = call.reply.first_mut() {
+                *first = crate::value::Value::Bool(handled);
+            } else {
+                call.reply.push(crate::value::Value::Bool(handled));
+            }
         }
 
         if oneway {
@@ -4836,15 +5407,38 @@ impl ServiceHost {
     /// delivery path for host-originated broadcasts, module broadcasts and a
     /// fired `PendingIntent`.
     fn take_ams_receiver_deliveries(&mut self) -> Vec<PendingDelivery> {
-        let mut out = self
+        let missing = self
             .entries
-            .get_mut("android.app.IActivityManager")
-            .and_then(|entry| entry.object.as_mut())
-            .and_then(|object| object.as_any_mut())
-            .and_then(|any| any.downcast_mut::<crate::atms::AtmsService>())
-            .map(crate::atms::AtmsService::take_receiver_deliveries)
-            .unwrap_or_default();
-        out.extend(self.take_manifest_receiver_deliveries());
+            .get("android.app.IActivityManager")
+            .map_or(true, |entry| entry.object.is_none());
+        if missing {
+            if let Some(state) = self.atms.as_ref() {
+                let expired = state
+                    .lock()
+                    .map(|mut state| {
+                        state
+                            .ams
+                            .expire_ordered_broadcasts(std::time::Instant::now())
+                    })
+                    .unwrap_or(false);
+                if expired {
+                    let _ = self.ensure("android.app.IActivityManager");
+                }
+            }
+        }
+        let mut out = Vec::new();
+        loop {
+            if let Some(service) = self.activity_service() {
+                out.extend(service.take_receiver_deliveries());
+            }
+            out.extend(self.take_manifest_receiver_deliveries());
+            let more = self
+                .activity_service()
+                .is_some_and(|service| service.has_receiver_deliveries());
+            if !more {
+                break;
+            }
+        }
         out.extend(self.take_accessibility_deliveries());
         out.extend(self.take_started_service_deliveries());
         out
@@ -5119,6 +5713,7 @@ impl ServiceHost {
                 .and_then(|service| service.app_thread_for_package(&receiver.package));
             let Some(thread) = thread else {
                 eprintln!("ACOSATMS scheduleReceiver: no app thread for {}", receiver.package);
+                self.manifest_receiver_undelivered(&receiver);
                 continue;
             };
             if let Some(delivery) = self.manifest_delivery_for_thread(&receiver, thread) {
@@ -5136,9 +5731,26 @@ impl ServiceHost {
                     "acos-services: manifest receiver {}/{} not delivered or not encodable",
                     receiver.package, receiver.class
                 );
+                self.manifest_receiver_undelivered(&receiver);
             }
         }
         out
+    }
+
+    /// Free the process of a manifest receiver that got no delivery, so the next
+    /// receiver can start.
+    fn manifest_receiver_undelivered(&mut self, receiver: &crate::ams::PendingManifestReceiver) {
+        if let Some(service) = self.activity_service() {
+            service.manifest_receiver_undelivered(receiver);
+        }
+    }
+
+    fn activity_service(&mut self) -> Option<&mut crate::atms::AtmsService> {
+        self.entries
+            .get_mut("android.app.IActivityManager")
+            .and_then(|entry| entry.object.as_mut())
+            .and_then(|object| object.as_any_mut())
+            .and_then(|any| any.downcast_mut::<crate::atms::AtmsService>())
     }
 
     fn manifest_delivery_for_thread(
@@ -5189,6 +5801,8 @@ impl ServiceHost {
                 name: class.to_string(),
                 package_name: package.to_string(),
                 launch_mode: 0,
+                document_launch_mode: 0,
+                max_recents: 0,
                 flags: 0,
                 theme: 0,
                 label_res: 0,
@@ -5215,6 +5829,13 @@ impl ServiceHost {
         for object in self.dynamic.values_mut() {
             object.advance_timed(now);
         }
+        let mut broadcasts = Vec::new();
+        for object in self.dynamic.values_mut() {
+            broadcasts.append(&mut object.drain_broadcasts());
+        }
+        for intent in broadcasts {
+            let _ = self.broadcast_intent(&intent);
+        }
         let mut out = std::mem::take(&mut self.deliveries);
         for object in self.dynamic.values_mut() {
             out.append(&mut object.drain_raw_deliveries());
@@ -5233,10 +5854,28 @@ impl ServiceHost {
     /// Read-only, and saturating: an object that is due *now* answers `now`.
     #[must_use]
     pub fn next_timed_deadline(&self) -> Option<std::time::Instant> {
-        self.dynamic
+        let modules = self
+            .dynamic
             .values()
             .filter_map(|object| object.next_delivery_deadline())
-            .min()
+            .min();
+        let ordered = self
+            .entries
+            .get("android.app.IActivityManager")
+            .and_then(|entry| entry.object.as_ref())
+            .and_then(|object| object.as_any())
+            .and_then(|any| any.downcast_ref::<crate::atms::AtmsService>())
+            .and_then(crate::atms::AtmsService::next_receiver_deadline)
+            .or_else(|| {
+                self.atms.as_ref().and_then(|state| {
+                    let state = state.lock().ok()?;
+                    state.ams.next_ordered_broadcast_deadline()
+                })
+            });
+        match (modules, ordered) {
+            (Some(modules), Some(ordered)) => Some(modules.min(ordered)),
+            (modules, ordered) => modules.or(ordered),
+        }
     }
 
     /// Drain lifecycle/log events from every constructed service.

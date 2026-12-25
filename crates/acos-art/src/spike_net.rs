@@ -565,6 +565,14 @@ fn handle(mut s: UnixStream) -> std::io::Result<()> {
     let family = num(it.next());
     let socktype = num(it.next());
     let protocol = num(it.next());
+    if acos_services::network::host_blocked(host) {
+        acos_services::network::note_blocked_lookup();
+        log_request(&text, "500 blocked-name");
+        s.write_all(b"500\0")?;
+        s.write_all(b"000\0")?;
+        s.shutdown(Shutdown::Both).ok();
+        return Ok(());
+    }
 
     // NET4: hand the guest only addresses the session can actually route.
     //
@@ -897,6 +905,38 @@ mod dns_tests {
             !path.exists(),
             "the socket is removed when the session ends"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_blocked_name_answers_failure_while_another_name_resolves() {
+        let dir = scratch("block");
+        let proxy = serve_dnsproxyd(&dir).expect("the responder binds");
+        acos_services::network::set_blocked(&[
+            "blocked.test".to_string(),
+            "*.wild.test".to_string(),
+        ]);
+        for host in ["blocked.test", "a.wild.test"] {
+            let mut s = UnixStream::connect(proxy.path()).expect("connect");
+            s.write_all(format!("getaddrinfo {host} ^ 1024 0 1 0 0\0").as_bytes())
+                .expect("request");
+            s.shutdown(Shutdown::Write).ok();
+            let mut head = [0u8; 4];
+            s.read_exact(&mut head).expect("a query result code");
+            assert_eq!(&head[..3], b"500", "{host} must fail: {head:?}");
+            let mut zero = [0u8; 4];
+            s.read_exact(&mut zero).expect("the empty terminator");
+            assert_eq!(&zero[..3], b"000", "{host}: {zero:?}");
+        }
+        let mut s = UnixStream::connect(proxy.path()).expect("connect");
+        s.write_all(b"getaddrinfo localhost ^ 1024 0 1 0 0\0")
+            .expect("request");
+        s.shutdown(Shutdown::Write).ok();
+        let mut head = [0u8; 4];
+        s.read_exact(&mut head).expect("a query result code");
+        assert_eq!(&head[..3], b"222", "a name not in the list resolves: {head:?}");
+        acos_services::network::set_blocked(&[]);
+        drop(proxy);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

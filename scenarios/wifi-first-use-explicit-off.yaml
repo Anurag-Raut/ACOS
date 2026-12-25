@@ -1,0 +1,50 @@
+version: 1
+name: wifi-first-use-explicit-off
+description: >-
+  Explicit net.wifi off wins over the first-use attach: the app gets no
+  WifiManager, FEATURE_WIFI is false, the wifi service name is null, and the
+  NSD manager is null.
+app: fixtures/build/apps/wifi-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - input
+expectation: pass
+budgets: {memory_mib: 512, wall_ms: 180000}
+services:
+  - id: net.wifi
+    profile: off
+steps:
+  - launch:
+      activity: dev.acos.fixtures.wifiprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "READY wifi=none feature=false service=null"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Info"}}
+  - wait_for:
+      selector: {text: {contains: "INFO none"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Throttle"}}
+  - wait_for:
+      selector: {text: {contains: "THROTTLE none"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Multicast"}}
+  - wait_for:
+      selector: {text: {contains: "MULTICAST none"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Nsd"}}
+  - wait_for:
+      selector: {text: {contains: "NSD none"}}
+      timeout_ms: 20000
+  - assert_no_crash: {}

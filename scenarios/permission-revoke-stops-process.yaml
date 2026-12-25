@@ -1,0 +1,69 @@
+# W-STORAGE-C item 2: revoking a runtime permission stops the app process.
+#
+# Stock PermissionManagerServiceImpl calls killUidForPermissionChange with
+# KILL_APP_REASON_PERMISSIONS_REVOKED after a granted runtime permission becomes
+# denied. A grant never kills. The grant keeps the probe alive; the revoke ends
+# the primary guest, so the next command reports GUEST_EXITED.
+version: 1
+name: permission-revoke-stops-process
+description: >-
+  Granting READ_MEDIA_IMAGES leaves the app running; revoking it stops the app
+  process, so the next tap reports GUEST_EXITED.
+app: fixtures/build/apps/storage-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+services:
+  - id: system.permissions
+    profile: real
+# The revoke deliberately stops the app process; GUEST_EXITED is the proof.
+expectation: non_pass
+expectation_reason: >-
+  The revoke kills the primary app process as stock Android does, so the next
+  command fails with GUEST_EXITED.
+expect_error: {code: GUEST_EXITED}
+budgets:
+  memory_mib: 1024
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.storageprobe/.MainActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: manager_state, text: {exact: "manager=false"}}
+      timeout_ms: 20000
+
+  - service_ctl:
+      module: system.permissions
+      op: grant
+      args: {permission: "android.permission.READ_MEDIA_IMAGES"}
+      expect:
+        ok: true
+
+  - tap:
+      selector: {id: btn_probe_other}
+
+  - wait_for:
+      selector: {id: status, text: {exact: "other manager=false query=0 read=no-uri"}}
+      timeout_ms: 30000
+
+  - service_ctl:
+      module: system.permissions
+      op: revoke
+      args: {permission: "android.permission.READ_MEDIA_IMAGES"}
+      expect:
+        ok: true
+
+  - tap:
+      selector: {id: btn_probe_other}

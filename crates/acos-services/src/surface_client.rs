@@ -182,9 +182,9 @@ pub mod what {
     ///
     /// `Transaction::reparent(sc, nullptr)` is what `SurfaceControl::destroy()`
     /// in the image does first: the layer is detached from its parent and the
-    /// client drops the handle. ACOS has no binder-death signal for a layer
-    /// handle, so a reparent-to-null of a **window surface** layer (one the
-    /// window manager created) is the observable half of that destroy.
+    /// client drops the handle. A **window surface** layer (one the window manager
+    /// created) is destroyed at that moment; any other layer is destroyed once
+    /// its handle is released as well.
     pub const REPARENT: u64 = 0x0000_8000;
     /// `eBufferChanged`.
     pub const BUFFER: u64 = 0x0020_0000;
@@ -316,12 +316,18 @@ pub struct FrameCapture {
     pub producer_id: u32,
     /// C1 store counter at the time this buffer became `latest`.
     pub generation: u64,
+    /// [`SurfaceState::composite_revision`] at the time of this capture.
+    pub revision: u64,
     /// Bytes per row (`stride * 4`).
     pub row_bytes: usize,
     /// Raw pixels (`row_bytes * height`, RGBA_8888-class layout).
     pub rgba: Vec<u8>,
     /// Fast in-process pixel identity (never serialized).
     pub pixel_hash: u128,
+    /// Identity of the picture the guest controls: `pixel_hash` without the
+    /// opt-in status strip, whose clock changes by itself. Compare this one to
+    /// decide "the pixels changed". Equal to `pixel_hash` while the strip is off.
+    pub change_hash: u128,
     /// Pixels with any non-zero byte (0 means a blank buffer).
     pub non_zero_pixels: usize,
     /// How many layers this frame is composed of (1 for a single-layer pass
@@ -584,6 +590,8 @@ pub struct LayerRecord {
     pub alpha: f32,
     /// The window manager's placement, when this layer is a window surface.
     pub placement: Option<LayerPlacement>,
+    /// The owning window's chrome bits for the optional status bar strip.
+    pub chrome: Option<crate::status_strip::WindowChrome>,
     /// `layer_state_t.destinationFrame` (BLAST's `Rect(mSize)`, the buffer's
     /// display size). Empty means "no destination frame", i.e. the
     /// position/matrix path (`RequestedLayerState.cpp:363`).
@@ -610,6 +618,50 @@ pub struct LayerRecord {
     /// stopped Activity's surface stops appearing in the composite before its
     /// window is removed.
     pub hidden: bool,
+    /// `RequestedLayerState::canBeRoot`: false after the first `eReparent`. A
+    /// layer with no parent that cannot be a root is offscreen, not drawn.
+    pub can_be_root: bool,
+}
+
+/// Everything of a [`LayerRecord`] that the composite reads, except the chrome
+/// of the opt-in status strip.
+#[derive(PartialEq)]
+struct CompositeInputs {
+    parent: Option<BinderId>,
+    generation: u64,
+    geometry: LayerGeometry,
+    alpha: f32,
+    placement: Option<LayerPlacement>,
+    destination_frame: Option<Rect>,
+    crop: Option<Rect>,
+    task_crop: Option<Rect>,
+    buffer_crop: Option<Rect>,
+    buffer_transform: u32,
+    transform_to_display_inverse: bool,
+    matrix: [f32; 4],
+    hidden: bool,
+    can_be_root: bool,
+}
+
+impl CompositeInputs {
+    fn of(layer: &LayerRecord) -> Self {
+        Self {
+            parent: layer.parent,
+            generation: layer.latest_generation,
+            geometry: layer.geometry,
+            alpha: layer.alpha,
+            placement: layer.placement,
+            destination_frame: layer.destination_frame,
+            crop: layer.crop,
+            task_crop: layer.task_crop,
+            buffer_crop: layer.buffer_crop,
+            buffer_transform: layer.buffer_transform,
+            transform_to_display_inverse: layer.transform_to_display_inverse,
+            matrix: layer.matrix,
+            hidden: layer.hidden,
+            can_be_root: layer.can_be_root,
+        }
+    }
 }
 
 /// A `GraphicBuffer` the client sent inline, kept so a later `client_cache_t`
@@ -681,6 +733,8 @@ pub struct SurfaceState {
     /// the compositor-client's own "a new frame landed" signal (the W10 live
     /// session binds its captures to it).
     buffer_generations: u64,
+    /// See [`SurfaceState::composite_revision`].
+    composite_revision: u64,
     /// `BufferCache` entries keyed by `(cachedBuffer.token, GraphicBuffer.id)`
     /// (matching AOSP `ClientCache::getBuffer` on `client_cache_t { token, id }`;
     /// see [`SurfaceState::cache_buffer`]). Each process runs in its own PID
@@ -693,6 +747,8 @@ pub struct SurfaceState {
     /// Monotonic entry generation for [`SurfaceState::buffer_cache`] so
     /// destroying an older layer cannot evict a newer replacement entry.
     next_cache_gen: u64,
+    /// The opt-in status bar strip; `None` while off.
+    status_strip: Option<std::sync::Arc<std::sync::Mutex<crate::status_strip::StatusStripState>>>,
     /// Layer-handle binder ids that were destroyed (W42). A transaction that
     /// still names one must not resurrect the record: the auto-insert in
     /// [`apply_layer_state`] is how a destroyed layer would otherwise come back
@@ -701,6 +757,12 @@ pub struct SurfaceState {
     destroyed: std::collections::HashSet<u64>,
     /// Layers dropped by [`SurfaceState::destroy_layer_tree`] (evidence).
     destroyed_layers: u64,
+    /// Layer handles the guest released whose layer must stay until superseded.
+    released: std::collections::HashSet<u64>,
+    /// Layer handles that one guest process passed to another. One process that
+    /// releases such a handle does not end it, so its layer is never retired by
+    /// a release.
+    shared: std::collections::HashSet<u64>,
     /// Stored buffers dropped with their layer (evidence: memfds released).
     released_buffers: u64,
     video_frames_posted: u64,
@@ -732,11 +794,15 @@ impl SurfaceState {
                 .unwrap_or(crate::compositor_client::DEFAULT_MAX_ACQUIRED_BUFFERS),
             transactions_decoded: 0,
             buffer_generations: 0,
+            composite_revision: 0,
             buffer_cache: HashMap::new(),
             buffer_cache_order: Vec::new(),
             next_cache_gen: 1,
+            status_strip: None,
             destroyed: std::collections::HashSet::new(),
             destroyed_layers: 0,
+            released: std::collections::HashSet::new(),
+            shared: std::collections::HashSet::new(),
             released_buffers: 0,
             video_frames_posted: 0,
             display,
@@ -746,6 +812,23 @@ impl SurfaceState {
     #[must_use]
     pub fn video_frames_posted(&self) -> u64 {
         self.video_frames_posted
+    }
+
+    #[must_use]
+    pub fn display(&self) -> DisplayDescriptor {
+        self.display
+    }
+
+    /// Update the display viewport after a WMS rotation.
+    pub fn set_display_geometry(&mut self, width: i32, height: i32, orientation: i32) {
+        if (self.display.width, self.display.height, self.display.orientation)
+            != (width, height, orientation)
+        {
+            self.raise_revision();
+        }
+        self.display.width = width;
+        self.display.height = height;
+        self.display.orientation = orientation;
     }
 
     /// Layers dropped by [`SurfaceState::destroy_layer_tree`] so far.
@@ -807,50 +890,10 @@ impl SurfaceState {
         let mut dropped = 0usize;
         let mut released = 0u64;
         for handle in doomed {
-            let Some(layer) = self.layers.remove(&handle) else {
-                continue;
-            };
-            dropped += 1;
-            if let Some(buffer) = layer.latest.as_ref() {
-                released += 1;
-                // The client's `BufferCache` holds a second dup of the same
-                // `(token, GraphicBuffer.id)` (see `cache_buffer`). Only evict
-                // it when the cache still holds this exact entry generation
-                // (not a newer replacement) and no other live layer retains it.
-                let key = (buffer.cached_token, buffer.buffer_id);
-                let still_shared = self.layers.values().any(|other| {
-                    other.latest.as_ref().is_some_and(|b| {
-                        b.cached_token == buffer.cached_token
-                            && b.buffer_id == buffer.buffer_id
-                            && b.cache_gen == buffer.cache_gen
-                    })
-                });
-                let matches_current = buffer.cache_gen != 0
-                    && self
-                        .buffer_cache
-                        .get(&key)
-                        .is_some_and(|entry| entry.cache_gen == buffer.cache_gen);
-                if matches_current && !still_shared && self.buffer_cache.remove(&key).is_some() {
-                    self.buffer_cache_order.retain(|k| *k != key);
-                }
+            if let Some(buffer_released) = self.drop_layer_record(handle) {
+                dropped += 1;
+                released += u64::from(buffer_released);
             }
-            // Dropping `layer.latest` closes this process's memfd dup.
-            self.stats.remove(&handle);
-            self.destroyed.insert(handle);
-            // Give the handle binder back. The pool is pre-allocated (a
-            // `createSurface` has no `&mut ServiceHost` to mint a node), so a
-            // destroyed layer that kept its handle leaked one of the
-            // `LAYER_HANDLE_POOL` entries for the life of the session: every
-            // window/popup/dialog consumed two (the window surface and its
-            // BLAST child) and the Nth one failed `createSurface` with
-            // `layer-handle pool exhausted` -> `BLASTBufferQueue: mSurfaceControl
-            // must not be NULL` -> SIGABRT (a React Native dev loop hit it on
-            // the 4th reload: each reload shows and dismisses a loading popup).
-            // Reuse is FIFO (`take_handle` pops the tail, this inserts at the
-            // head) so a handle is the last one handed out again, and the
-            // `destroyed` tombstone above stays until `create_layer` reissues
-            // it, so a late transaction naming the dead layer is still refused.
-            self.handle_pool.insert(0, BinderId(handle));
         }
         self.destroyed_layers += dropped as u64;
         self.released_buffers += released;
@@ -867,16 +910,186 @@ impl SurfaceState {
         dropped
     }
 
+    /// Drop one layer record, its retained buffer and frame stats, add its
+    /// handle to the tombstone set and return the handle to the pool.
+    ///
+    /// Evicts the client `BufferCache` entry only when it still holds this
+    /// exact buffer generation and no other live layer retains it: dropping
+    /// `layer.latest` closes this process's memfd dup. Returns
+    /// `Some(buffer_released)` when the record existed.
+    ///
+    /// The handle goes back to the FIFO pool because a destroyed layer that
+    /// kept it leaked a pre-allocated `LAYER_HANDLE_POOL` slot (`createSurface`
+    /// has no `&mut ServiceHost` to mint a node) until `layer-handle pool
+    /// exhausted` -> `BLASTBufferQueue: mSurfaceControl must not be NULL` ->
+    /// SIGABRT. The `destroyed` tombstone stays until `create_layer` reissues
+    /// the id, so a late transaction naming the dead layer is still refused.
+    fn drop_layer_record(&mut self, handle: u64) -> Option<bool> {
+        let layer = self.layers.remove(&handle)?;
+        self.raise_revision();
+        let released = if let Some(buffer) = layer.latest.as_ref() {
+            let key = (buffer.cached_token, buffer.buffer_id);
+            let still_shared = self.layers.values().any(|other| {
+                other.latest.as_ref().is_some_and(|b| {
+                    b.cached_token == buffer.cached_token
+                        && b.buffer_id == buffer.buffer_id
+                        && b.cache_gen == buffer.cache_gen
+                })
+            });
+            let matches_current = buffer.cache_gen != 0
+                && self
+                    .buffer_cache
+                    .get(&key)
+                    .is_some_and(|entry| entry.cache_gen == buffer.cache_gen);
+            if matches_current && !still_shared && self.buffer_cache.remove(&key).is_some() {
+                self.buffer_cache_order.retain(|k| *k != key);
+            }
+            true
+        } else {
+            false
+        };
+        self.stats.remove(&handle);
+        self.destroyed.insert(handle);
+        self.released.remove(&handle);
+        self.shared.remove(&handle);
+        self.handle_pool.insert(0, BinderId(handle));
+        Some(released)
+    }
+
+    fn layer_root(&self, handle: u64) -> Option<u64> {
+        if !self.layers.contains_key(&handle) {
+            return None;
+        }
+        let mut current = handle;
+        for _ in 0..64 {
+            let Some(layer) = self.layers.get(&current) else {
+                break;
+            };
+            let Some(parent) = layer.parent else {
+                break;
+            };
+            if !self.layers.contains_key(&parent.0) {
+                break;
+            }
+            current = parent.0;
+        }
+        Some(current)
+    }
+
+    /// Retire the released UI layers of a window that a newer drawn one
+    /// replaced. The guest hangs the window's bounds layer, and every
+    /// `SurfaceView` below it, under the UI layer of its first `Surface`, so
+    /// the children of a retired layer move to the drawn one.
+    fn reap_released(&mut self, root: BinderId) -> usize {
+        if self.released.is_empty() {
+            return 0;
+        }
+        let Some((carrier, carrier_id)) = self
+            .window_ui_layer(root)
+            .map(|layer| (layer.handle, layer.layer_id))
+        else {
+            return 0;
+        };
+        let doomed: Vec<BinderId> = self
+            .window_ui_layers(root)
+            .filter(|layer| self.released.contains(&layer.handle.0) && layer.placement.is_none())
+            .filter(|layer| layer.layer_id < carrier_id)
+            .map(|layer| layer.handle)
+            .collect();
+        for handle in &doomed {
+            for child in self.layers.values_mut() {
+                if child.parent == Some(*handle) {
+                    child.parent = Some(carrier);
+                }
+            }
+            self.retire_layer(*handle);
+        }
+        doomed.len()
+    }
+
+    /// Drop a layer that nobody can show again: its handle is released and it
+    /// has no parent (`RequestedLayerState::canBeDestroyed`). Its children lose
+    /// their parent, and each of them goes too when its own handle is released
+    /// (`LayerLifecycleManager::onHandlesDestroyed`). A window surface stays,
+    /// because the window manager owns it.
+    fn destroy_unreachable(&mut self, handle: BinderId) -> usize {
+        let mut queue = vec![handle];
+        let mut dropped = 0;
+        while let Some(handle) = queue.pop() {
+            let unreachable = self.released.contains(&handle.0)
+                && self
+                    .layers
+                    .get(&handle.0)
+                    .is_some_and(|layer| layer.parent.is_none() && layer.placement.is_none());
+            if !unreachable {
+                continue;
+            }
+            for child in self.layers.values_mut() {
+                if child.parent == Some(handle) {
+                    child.parent = None;
+                    child.can_be_root = false;
+                    queue.push(child.handle);
+                }
+            }
+            self.retire_layer(handle);
+            dropped += 1;
+        }
+        dropped
+    }
+
+    fn retire_layer(&mut self, handle: BinderId) {
+        if let Some(buffer_released) = self.drop_layer_record(handle.0) {
+            self.destroyed_layers += 1;
+            self.released_buffers += u64::from(buffer_released);
+        }
+    }
+
+    /// The guest dropped its last reference to a layer handle. The layer goes
+    /// when it has no parent, or when a newer drawn UI layer of its window
+    /// replaced it. Otherwise it stays, and can still be shown.
+    pub fn release_layer_handle(&mut self, handle: BinderId) -> usize {
+        if self.shared.contains(&handle.0) {
+            return 0;
+        }
+        let Some(root) = self.layer_root(handle.0) else {
+            return 0;
+        };
+        self.released.insert(handle.0);
+        match self.destroy_unreachable(handle) {
+            0 => self.reap_released(BinderId(root)),
+            dropped => dropped,
+        }
+    }
+
+    /// Record that a guest process passed this layer handle to another one.
+    pub fn share_layer_handle(&mut self, handle: BinderId) {
+        if self.layers.contains_key(&handle.0) {
+            self.shared.insert(handle.0);
+        }
+    }
+
     /// Set a layer's `eLayerHidden` state. `false` when the handle is not a
     /// live layer (destroyed or never created).
     pub fn set_layer_hidden(&mut self, handle: BinderId, hidden: bool) -> bool {
-        match self.layers.get_mut(&handle.0) {
-            Some(layer) => {
-                layer.hidden = hidden;
-                true
-            }
-            None => false,
+        self.update_layer(handle, |layer| layer.hidden = hidden)
+    }
+
+    /// Change one layer and raise the revision when the change can alter the
+    /// composite. `false` when the handle is not a live layer.
+    fn update_layer(&mut self, handle: BinderId, update: impl FnOnce(&mut LayerRecord)) -> bool {
+        let Some(layer) = self.layers.get_mut(&handle.0) else {
+            return false;
+        };
+        let before = CompositeInputs::of(layer);
+        update(layer);
+        if CompositeInputs::of(layer) != before {
+            self.raise_revision();
         }
+        true
+    }
+
+    fn raise_revision(&mut self) {
+        self.composite_revision = self.composite_revision.saturating_add(1);
     }
 
     /// Remember a buffer the client sent inline so a later `client_cache_t`
@@ -1009,7 +1222,8 @@ impl SurfaceState {
     /// * `destinationFrame`, `crop`, `bufferCrop`, `bufferTransform`,
     ///   `transformToDisplayInverse`, `matrix` — the decoded transaction;
     /// * buffer `(w, h)` — the newest stored `LatestBuffer`;
-    /// * `hidden` — `eLayerHidden` (`LayerRecord::hidden`).
+    /// * `hidden` — `eLayerHidden` (`LayerRecord::hidden`), or a detached layer
+    ///   (stock keeps it below the offscreen root, `LayerHierarchy.cpp:220-226`).
     ///
     /// `eIgnoreDestinationFrame` is always false: C1 does not decode that flag
     /// (it is not on the wire for the app windows ACOS runs), so the kernel
@@ -1065,7 +1279,9 @@ impl SurfaceState {
                     buffer_transform: record.buffer_transform,
                     transform_to_display_inverse: record.transform_to_display_inverse,
                     alpha,
-                    hidden: record.hidden || task_excluded,
+                    hidden: record.hidden
+                        || task_excluded
+                        || (record.parent.is_none() && !record.can_be_root),
                 },
             });
         }
@@ -1144,6 +1360,18 @@ impl SurfaceState {
             .max_by_key(|(layer, _)| layer.latest_generation)
     }
 
+    /// Counts every change that can alter the composite: a stored buffer, and a
+    /// layer that goes away, hides, moves, or gets another parent, crop, alpha
+    /// or z, and a new display geometry. Two captures with the same revision
+    /// show the same picture (except the clock of the opt-in status strip).
+    ///
+    /// [`Self::latest_generation`] answers another question: "was a buffer
+    /// stored?". A layer that goes away does not raise it.
+    #[must_use]
+    pub fn composite_revision(&self) -> u64 {
+        self.composite_revision
+    }
+
     /// Copy the newest stored C1 buffer out of its memfd.
     ///
     /// This is the **ACOS C1 buffer capture** (`capture_source`): the pixels
@@ -1203,10 +1431,9 @@ impl SurfaceState {
         // canvas sort. C1 still decodes the wire, owns the buffers, and supplies
         // the window manager's placement (x/y/z/alpha/dim) as kernel *inputs*.
         //
-        // One unrotated display: ACOS drives a single internal display and no
-        // live surface sets a display rotation, so `rotation_flags` is 0
-        // (`transformToDisplayInverse` therefore has no display swap), and the
-        // display viewport is `self.display` (the app area, W58).
+        // One display: WMS rotates the display frame and the app draws in the
+        // rotated coordinate space, so `rotation_flags` is 0 and the display
+        // viewport is `self.display` (the current rotated area, W58).
         let rows = self.kernel_rows();
         let inputs: Vec<LayerIn> = rows.iter().map(|row| row.input).collect();
         let snapshots = acos_sfgeom::compute(
@@ -1337,7 +1564,32 @@ impl SurfaceState {
                 && p.row.dim_amount <= 0.0
                 && p.snapshot.alpha >= 1.0
             {
-                return Self::capture_layer(p.row.record, buffer);
+                let mut frame = Self::capture_layer(p.row.record, buffer, self.composite_revision)?;
+                if let (Some(strip), Some(chrome)) = (
+                    &self.status_strip,
+                    self.inherited_chrome(p.row.record).filter(|chrome| chrome.is_app),
+                ) {
+                    let state = strip
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    crate::status_strip::draw_status_strip(
+                        &mut frame.rgba,
+                        frame.row_bytes,
+                        frame.width,
+                        frame.height,
+                        0,
+                        0,
+                        self.display.width,
+                        &state,
+                        chrome,
+                        crate::status_strip::host_now_ms(),
+                    );
+                    frame.change_hash = strip_change_hash(frame.pixel_hash, chrome);
+                    let (pixel_hash, non_zero_pixels) = frame_hash(&frame.rgba);
+                    frame.pixel_hash = pixel_hash;
+                    frame.non_zero_pixels = non_zero_pixels;
+                }
+                return Ok(frame);
             }
         }
 
@@ -1388,6 +1640,10 @@ impl SurfaceState {
                 list.join(" + ")
             );
         }
+        let strip_chrome = placed
+            .iter()
+            .rev()
+            .find_map(|p| self.inherited_chrome(p.row.record).filter(|chrome| chrome.is_app));
         let mut canvas = vec![0u8; row * height as usize];
         let (top_layer, top_buffer) = {
             let last = placed.last().expect("non-empty");
@@ -1425,6 +1681,25 @@ impl SurfaceState {
             blend_layer(&mut canvas, row, width, height, &pixels, src_stride, &spec);
             drawn += 1;
         }
+        let mut change_hash = None;
+        if let (Some(strip), Some(chrome)) = (&self.status_strip, strip_chrome) {
+            change_hash = Some(strip_change_hash(frame_hash(&canvas).0, chrome));
+            let state = strip
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            crate::status_strip::draw_status_strip(
+                &mut canvas,
+                row,
+                width,
+                height,
+                min_x,
+                min_y,
+                self.display.width,
+                &state,
+                chrome,
+                crate::status_strip::host_now_ms(),
+            );
+        }
         let (pixel_hash, non_zero_pixels) = frame_hash(&canvas);
         Ok(FrameCapture {
             layer_id: top_layer,
@@ -1439,9 +1714,11 @@ impl SurfaceState {
             buffer_id: top_buffer.buffer_id,
             producer_id: top_buffer.producer_id,
             generation: self.buffer_generations,
+            revision: self.composite_revision,
             row_bytes: row,
             rgba: canvas,
             pixel_hash,
+            change_hash: change_hash.unwrap_or(pixel_hash),
             non_zero_pixels,
             layers: drawn,
             composite: true,
@@ -1452,6 +1729,7 @@ impl SurfaceState {
     fn capture_layer(
         layer: &LayerRecord,
         buffer: &LatestBuffer,
+        revision: u64,
     ) -> Result<FrameCapture, CompositeError> {
         let (pixels, stride, format) = if is_yuv420(buffer.format) {
             let (rgba, stride) = layer_rgba(layer.layer_id, buffer)?;
@@ -1475,9 +1753,11 @@ impl SurfaceState {
             buffer_id: buffer.buffer_id,
             producer_id: buffer.producer_id,
             generation: layer.latest_generation,
+            revision,
             row_bytes: row,
             rgba: pixels,
             pixel_hash,
+            change_hash: pixel_hash,
             non_zero_pixels,
             layers: 1,
             composite: false,
@@ -1485,13 +1765,7 @@ impl SurfaceState {
     }
 
     pub fn set_layer_task_crop(&mut self, handle: BinderId, task_crop: Option<Rect>) -> bool {
-        match self.layers.get_mut(&handle.0) {
-            Some(layer) => {
-                layer.task_crop = task_crop;
-                true
-            }
-            None => false,
-        }
+        self.update_layer(handle, |layer| layer.task_crop = task_crop)
     }
 
     /// Record the window manager's placement for a layer (W35).
@@ -1500,13 +1774,94 @@ impl SurfaceState {
     /// dim amount follow the window, not the guest's own transaction. Returns
     /// `false` when the handle is not a layer of this registry.
     pub fn set_layer_placement(&mut self, handle: BinderId, placement: LayerPlacement) -> bool {
-        match self.layers.get_mut(&handle.0) {
-            Some(layer) => {
-                layer.placement = Some(placement);
-                true
-            }
-            None => false,
+        self.update_layer(handle, |layer| layer.placement = Some(placement))
+    }
+
+    /// Record the owning window's status bar chrome bits for a bound layer.
+    pub fn set_layer_chrome(
+        &mut self,
+        handle: BinderId,
+        chrome: crate::status_strip::WindowChrome,
+    ) -> bool {
+        let redraws_strip = self.status_strip.is_some()
+            && self
+                .layer(handle)
+                .is_some_and(|layer| layer.chrome != Some(chrome));
+        if redraws_strip {
+            self.raise_revision();
         }
+        self.update_layer(handle, |layer| layer.chrome = Some(chrome))
+    }
+
+    /// Install or remove the opt-in status bar strip; `None` keeps capture
+    /// pixel-identical and does no strip work.
+    pub fn set_status_strip(
+        &mut self,
+        strip: Option<std::sync::Arc<std::sync::Mutex<crate::status_strip::StatusStripState>>>,
+    ) {
+        self.status_strip = strip;
+        self.raise_revision();
+    }
+
+    /// True while the opt-in status bar strip is installed.
+    #[must_use]
+    pub const fn status_strip_enabled(&self) -> bool {
+        self.status_strip.is_some()
+    }
+
+    /// Create a host-owned RGBA_8888 layer with one already-rendered buffer,
+    /// for a SystemUI-style overlay (the pinned PiP menu). The layer has no
+    /// parent and carries its own placement, so it draws above the app windows
+    /// at the requested z without touching any guest window or surface.
+    pub fn create_host_layer(
+        &mut self,
+        name: &str,
+        placement: LayerPlacement,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Option<BinderId> {
+        use std::io::Write as _;
+        let bytes = checked_buffer_bytes(width, height, width)?;
+        if bytes != rgba.len() as u64 {
+            return None;
+        }
+        let memfd = acos_parcel::ParcelFd::memfd_sized("acos-host-overlay", bytes).ok()?;
+        let mut writer = std::fs::File::from(memfd.try_clone().ok()?.into_owned());
+        writer.write_all(rgba).ok()?;
+        writer.flush().ok()?;
+        let fd = memfd.into_owned();
+        let (handle, _layer_id) = self.create_layer(
+            name,
+            width,
+            height,
+            HAL_PIXEL_FORMAT_RGBA_8888,
+            0,
+            None,
+        )?;
+        self.buffer_generations = self.buffer_generations.saturating_add(1);
+        let generation = self.buffer_generations;
+        let record = self.layers.get_mut(&handle.0)?;
+        record.placement = Some(placement);
+        record.alpha = 1.0;
+        record.latest = Some(LatestBuffer {
+            fd,
+            width,
+            height,
+            stride: width,
+            format: HAL_PIXEL_FORMAT_RGBA_8888,
+            frame_number: generation,
+            buffer_id: generation,
+            cached_token: BinderId(0),
+            cache_gen: 0,
+            producer_id: 0,
+            crop: None,
+        });
+        record.latest_generation = generation;
+        record.transactions += 1;
+        record.posted_frames.push(generation);
+        self.raise_revision();
+        Some(handle)
     }
 
     /// A layer by its handle binder.
@@ -1528,6 +1883,29 @@ impl SurfaceState {
         self.layers
             .values()
             .any(|layer| layer.placement.is_some_and(|placement| placement.secure) && !layer.hidden)
+    }
+
+    /// The status bar chrome bits of `layer` or its nearest ancestor window
+    /// surface (the buffer may sit on a BLAST child layer).
+    fn inherited_chrome(&self, layer: &LayerRecord) -> Option<crate::status_strip::WindowChrome> {
+        const MAX_DEPTH: usize = 8;
+        let mut current = layer;
+        for _ in 0..MAX_DEPTH {
+            if let Some(chrome) = current.chrome {
+                return Some(chrome);
+            }
+            let Some(parent) = current.parent else {
+                break;
+            };
+            let Some(next) = self.layers.get(&parent.0) else {
+                break;
+            };
+            if next.handle == current.handle {
+                break;
+            }
+            current = next;
+        }
+        None
     }
 
     /// Every layer (callers should key by handle; the map order is not a
@@ -1575,6 +1953,7 @@ impl SurfaceState {
         let handle = self.take_handle()?;
         // A recycled handle is a *new* layer: it must not stay tombstoned.
         self.destroyed.remove(&handle.0);
+        self.released.remove(&handle.0);
         let layer_id = self.next_layer_id;
         self.next_layer_id += 1;
         let record = LayerRecord {
@@ -1595,6 +1974,7 @@ impl SurfaceState {
             geometry: LayerGeometry::default(),
             alpha: 1.0,
             placement: None,
+            chrome: None,
             destination_frame: None,
             crop: None,
             task_crop: None,
@@ -1603,6 +1983,7 @@ impl SurfaceState {
             transform_to_display_inverse: false,
             matrix: [1.0, 0.0, 0.0, 1.0],
             hidden: false,
+            can_be_root: true,
         };
         self.layers.insert(handle.0, record);
         self.stats.entry(handle.0).or_default();
@@ -1887,6 +2268,8 @@ pub fn apply_transaction_state(
     let latch_time = now_ns();
     let dbg = std::env::var_os("ACOS_W5_BUF").is_some();
     for composer in &transaction.composers {
+        let handle = composer.surface.map_or(0, |handle| handle.0);
+        let before = s.layers.get(&handle).map(CompositeInputs::of);
         apply_layer_state(
             &mut s,
             composer,
@@ -1894,6 +2277,9 @@ pub fn apply_transaction_state(
             latch_time,
             &transaction.listener_callbacks,
         );
+        if s.layers.get(&handle).map(CompositeInputs::of) != before {
+            s.raise_revision();
+        }
     }
     for &(token, id) in &transaction.uncached_buffers {
         if id != 0 {
@@ -2172,6 +2558,7 @@ fn apply_layer_state(
         geometry: LayerGeometry::default(),
         alpha: 1.0,
         placement: None,
+        chrome: None,
         destination_frame: None,
         crop: None,
         task_crop: None,
@@ -2180,6 +2567,7 @@ fn apply_layer_state(
         transform_to_display_inverse: false,
         matrix: [1.0, 0.0, 0.0, 1.0],
         hidden: false,
+        can_be_root: true,
     });
 
     // `eFlagsChanged`: the client's own visibility bit. A stopped Activity's
@@ -2194,10 +2582,9 @@ fn apply_layer_state(
     // `eReparent`: a *window surface* layer (one the window manager created and
     // placed) reparented to null is being destroyed — that is exactly what the
     // image's `SurfaceControl::destroy()` applies (`reparent(sc, nullptr)`) when
-    // `ViewRootImpl` releases a destroyed Activity's surface. ACOS cannot see the
-    // layer-handle binder die, so this is the observable destroy signal; the
-    // layer's pixels and memfd must go with it. A client layer with no placement
-    // is just detached (stock moves it to the display's root layer).
+    // `ViewRootImpl` releases a destroyed Activity's surface; the layer's pixels
+    // and memfd must go with it. A client layer with no placement is detached:
+    // stock does not draw it, and destroys it when its handle is released too.
     if let Some(parent) = layer.reparent {
         let is_window_surface = state
             .layers
@@ -2209,6 +2596,7 @@ fn apply_layer_state(
         }
         if let Some(record) = state.layers.get_mut(&handle.0) {
             record.parent = parent;
+            record.can_be_root = false;
         }
     }
 
@@ -2292,6 +2680,7 @@ fn apply_layer_state(
     }
     let mut release: Option<(BinderId, ReleaseCallbackId)> = None;
     let mut latched_frame_number = 0u64;
+    let mut stored = false;
     if let Some(buffer) = &layer.buffer {
         // The client strips a `GraphicBuffer` it has already sent from later
         // parcels: `Transaction::cacheBuffers()` replaces it with a
@@ -2330,6 +2719,7 @@ fn apply_layer_state(
             // a stored buffer always advances C1's monotonic store counter.
             state.buffer_generations = state.buffer_generations.saturating_add(1);
             let generation = state.buffer_generations;
+            stored = true;
             let record = state.layers.get_mut(&handle.0).expect("inserted above");
             let previous = record.latest.take();
             let old_listener = record.latest_listener;
@@ -2409,7 +2799,6 @@ fn apply_layer_state(
     } else if let Some(record) = state.layers.get_mut(&handle.0) {
         record.transactions += 1;
     }
-
     // The completion stats carry two different frame numbers and the client
     // (`BLASTBufferQueue`) uses both:
     //
@@ -2494,6 +2883,14 @@ fn apply_layer_state(
             latch_time,
             state.max_acquired_buffers,
         ));
+    }
+    if layer.reparent == Some(None) {
+        state.destroy_unreachable(handle);
+    }
+    if stored {
+        if let Some(root) = state.layer_root(handle.0) {
+            state.reap_released(BinderId(root));
+        }
     }
 }
 
@@ -2797,6 +3194,12 @@ fn layer_rgba(layer_id: i32, buffer: &LatestBuffer) -> Result<(Vec<u8>, u32), Co
         &raw,
     )?;
     Ok((rgba, buffer.width))
+}
+
+fn strip_change_hash(guest_hash: u128, chrome: crate::status_strip::WindowChrome) -> u128 {
+    guest_hash.wrapping_mul(4)
+        + u128::from(chrome.visible())
+        + 2 * u128::from(chrome.light_icons())
 }
 
 /// Darken the pixels already drawn by `amount` (`0.0..=1.0`), the window
@@ -3722,17 +4125,20 @@ fn read_graphic_buffer(data: &mut Parcel) -> SResult<GraphicBufferMeta> {
             // this call; `dup` reads only the number. If it is not a live
             // descriptor the dup fails and this stays a structured error (never a
             // silently zero-filled buffer).
+            //
+            // Type check first: a frame must be an anonymous (memfd/unlinked)
+            // regular file, never a live path or a non-file descriptor. Otherwise a guest could make the compositor
+            // read a named file (its own APK, a framework file) or a
+            // pipe/socket/device as "pixels". A file of the shared storage mount
+            // is worse: this process serves the mount, so an open or a read of it
+            // can wait for this process itself.
+            validate_guest_buffer_fd(raw)?;
             let cloned = match data.borrowed_file_descriptor(raw) {
                 Some(borrowed) => borrowed.try_clone_to_owned().map_err(|e| e.to_string()),
                 None => received_file_descriptor(raw).map_err(|e| e.to_string()),
             };
             let cloned = cloned
                 .map_err(|e| ServiceError::Internal(format!("dup(GraphicBuffer fd {raw}): {e}")))?;
-            // Type check: a frame must be an anonymous (memfd/unlinked) regular
-            // file the producer owns, never a live path or a non-file descriptor.
-            // Otherwise a guest could make the compositor read a named file (its
-            // own APK, a framework file) or a pipe/socket/device as "pixels".
-            validate_guest_buffer_fd(raw)?;
             fd = Some(cloned);
         }
     }
@@ -3761,7 +4167,8 @@ fn read_graphic_buffer(data: &mut Parcel) -> SResult<GraphicBufferMeta> {
 /// framework resource) and store its bytes as a "frame". A `GraphicBuffer` is
 /// always a `memfd_create()` object (the ACOS gralloc shim) or an unlinked
 /// scratch file, so the accepted set is: regular file **and** an anonymous path
-/// (`/memfd:...` or `... (deleted)`).
+/// (`/memfd:...` or `... (deleted)`), but no file of the shared storage mount.
+/// The name is checked first, because reading it sends no request to a mount.
 fn validate_guest_buffer_fd(raw: RawFd) -> SResult<()> {
     if raw < 0 {
         return Err(bad_transaction(format!(
@@ -3769,6 +4176,17 @@ fn validate_guest_buffer_fd(raw: RawFd) -> SResult<()> {
         )));
     }
     let proc_path = format!("/proc/self/fd/{raw}");
+    let target = std::fs::read_link(&proc_path).map_err(|e| {
+        ServiceError::Internal(format!("readlink({proc_path}) for a GraphicBuffer fd: {e}"))
+    })?;
+    let shown = target.to_string_lossy();
+    let anonymous = shown.starts_with("/memfd:") || shown.ends_with(" (deleted)");
+    if !anonymous || shown.starts_with("/storage/") {
+        return Err(bad_transaction(format!(
+            "GraphicBuffer fd {raw} names a live path ({shown}); a frame must be an anonymous \
+             memfd/unlinked regular file"
+        )));
+    }
     let meta = std::fs::metadata(&proc_path).map_err(|e| {
         ServiceError::Internal(format!("stat({proc_path}) for a GraphicBuffer fd: {e}"))
     })?;
@@ -3776,16 +4194,6 @@ fn validate_guest_buffer_fd(raw: RawFd) -> SResult<()> {
         return Err(bad_transaction(format!(
             "GraphicBuffer fd {raw} is not a regular file (mode {:o})",
             std::os::unix::fs::MetadataExt::mode(&meta)
-        )));
-    }
-    let target = std::fs::read_link(&proc_path).map_err(|e| {
-        ServiceError::Internal(format!("readlink({proc_path}) for a GraphicBuffer fd: {e}"))
-    })?;
-    let shown = target.to_string_lossy();
-    if !(shown.starts_with("/memfd:") || shown.ends_with(" (deleted)")) {
-        return Err(bad_transaction(format!(
-            "GraphicBuffer fd {raw} names a live path ({shown}); a frame must be an anonymous \
-             memfd/unlinked regular file"
         )));
     }
     // Keep the borrow honest: the descriptor we validated is the descriptor the

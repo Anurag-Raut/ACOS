@@ -621,9 +621,13 @@ pub fn write_window_info(
     parcel.write_int32(top);
     parcel.write_int32(right);
     parcel.write_int32(bottom);
-    // `writeCharSequence(null)`: no span marker, then a null string.
-    parcel.write_int32(0);
-    parcel.write_int32(-1);
+    if let Some(title) = &window.title {
+        parcel.write_int32(1);
+        parcel.write_string8_opt(Some(title))?;
+    } else {
+        parcel.write_int32(0);
+        parcel.write_int32(-1);
+    }
     parcel.write_int64(0); // mAnchorId
     parcel.write_int64(0); // mTransitionTime
     parcel.write_int32(0); // child count
@@ -632,8 +636,12 @@ pub fn write_window_info(
     } else {
         -1
     }); // mConnectionId
-        // `writeParcelable(null)`: a null class name.
-    parcel.write_int32(-1);
+    if let Some(locales) = &window.locales {
+        parcel.write_string16("android.os.LocaleList")?;
+        parcel.write_string8_opt(Some(locales))?;
+    } else {
+        parcel.write_int32(-1);
+    }
     Ok(())
 }
 
@@ -903,8 +911,11 @@ impl A11yConnectionNode {
     /// The reply is `true` now (the request was accepted); the answer is
     /// `IAccessibilityServiceClient.onPerformGestureResult(sequence, delivered)`
     /// (`code 11`) **after the last event was published** — a `true` there
-    /// means the dispatcher accepted every event, never that the app handled
-    /// it.
+    /// means every event went into a live window channel, never that the app
+    /// handled it. A gesture with no touchable live window under its first
+    /// point, or with no touch events at all, has no target: it answers
+    /// `onPerformGestureResult(sequence, false)` (cancelled) and publishes
+    /// nothing.
     fn dispatch_gesture(
         &mut self,
         sequence: i32,
@@ -946,21 +957,30 @@ impl A11yConnectionNode {
                 "dispatchGesture({sequence}): no motion event injector for display {display_id}"
             ));
         }
-        let token = match state.gesture_token() {
-            Ok(token) => token,
+        let events = crate::a11y_native::GestureStep::gesture_events(steps);
+        let Some(first) = events.first() else {
+            let delivery = gesture_result_delivery(&bound, sequence, false);
+            self.deliveries.push(delivery);
+            return denied(format!(
+                "dispatchGesture({sequence}): the gesture has no touch events"
+            ));
+        };
+        let (start_x, start_y) = first.points.first().copied().unwrap_or((0.0, 0.0));
+        let (token, origin) = match state.gesture_target(start_x, start_y) {
+            Ok(target) => target,
             Err(error) => {
                 let delivery = gesture_result_delivery(&bound, sequence, false);
                 self.deliveries.push(delivery);
                 return denied(format!("dispatchGesture({sequence}): {error}"));
             }
         };
-        let events = crate::a11y_native::GestureStep::gesture_events(steps);
         // The stroke's clock starts now (the same `CLOCK_MONOTONIC` base a real
         // `InputDispatcher` stamps events with) and every event keeps the
         // guest's own offset from it, so a 200 ms swipe is a 200 ms event-time
         // span *and* a 200 ms arrival span.
         let down_time_ns = crate::input_channel::monotonic_nanos();
-        let channel_events = crate::a11y_native::channel_events(&events, down_time_ns, display_id);
+        let channel_events =
+            crate::a11y_native::channel_events(&events, down_time_ns, display_id, origin);
         for event in &events {
             let point = event.points.first().copied().unwrap_or((0.0, 0.0));
             crate::trace::line(format!(
@@ -1901,7 +1921,7 @@ pub fn sync_enabled_services(state: &mut A11yState) -> Vec<PendingDelivery> {
         // module's back, and `enable_services` already keeps the state in step.
         return Vec::new();
     };
-    let (enabled, services, generation, written) = {
+    let (enabled, services, generation, written, ui_timeout) = {
         let settings = settings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1914,6 +1934,15 @@ pub fn sync_enabled_services(state: &mut A11yState) -> Vec<PendingDelivery> {
             || settings
                 .secure
                 .contains_key("enabled_accessibility_services");
+        let read_timeout = |key: &str| -> i64 {
+            settings
+                .secure
+                .get(key)
+                .and_then(|value| value.trim().parse::<i32>().ok())
+                .map_or(0, i64::from)
+        };
+        let interactive = read_timeout("accessibility_interactive_ui_timeout_ms");
+        let non_interactive = read_timeout("accessibility_non_interactive_ui_timeout_ms");
         (
             settings
                 .secure
@@ -1931,10 +1960,31 @@ pub fn sync_enabled_services(state: &mut A11yState) -> Vec<PendingDelivery> {
                 .unwrap_or_default(),
             settings.generation(crate::provider::Namespace::Secure),
             written,
+            (interactive << 32) | (non_interactive & 0xffff_ffff),
         )
     };
+    let timeout_changed = state.notified_ui_timeout != Some(ui_timeout);
     if !written {
-        return Vec::new();
+        let mut deliveries = Vec::new();
+        if timeout_changed {
+            const MANAGER_CLIENT: &str =
+                "android.view.accessibility.IAccessibilityManagerClient";
+            for &client in &state.clients {
+                let mut notify = Parcel::new();
+                if notify.write_interface_token(MANAGER_CLIENT).is_ok() {
+                    notify.write_int64(ui_timeout);
+                    deliveries.push(PendingDelivery {
+                        target: BinderId(client),
+                        interface: MANAGER_CLIENT.to_string(),
+                        code: 2,
+                        method: "notifyServicesStateChanged".into(),
+                        data: notify,
+                    });
+                }
+            }
+            state.notified_ui_timeout = Some(ui_timeout);
+        }
+        return deliveries;
     }
     // The observer runs when the `Settings.Secure` generation moves — whether
     // the write came from a guest `ContentResolver` or from the module's own
@@ -1944,6 +1994,7 @@ pub fn sync_enabled_services(state: &mut A11yState) -> Vec<PendingDelivery> {
     if state.observed_secure_generation == Some(generation)
         && enabled == state.enabled
         && services == state.enabled_services
+        && !timeout_changed
     {
         return retry_waiting_bind(state);
     }
@@ -1958,6 +2009,7 @@ pub fn sync_enabled_services(state: &mut A11yState) -> Vec<PendingDelivery> {
     let new_flags = state.flags();
     state.notified_flags = new_flags;
     state.notified_services = state.enabled_services.clone();
+    state.notified_ui_timeout = Some(ui_timeout);
     // A service that is no longer enabled (or was replaced by another one) is
     // unbound first: `setEnabledServices` unbinds the services that left the
     // set before it binds the ones that joined it.
@@ -1998,7 +2050,9 @@ pub fn sync_enabled_services(state: &mut A11yState) -> Vec<PendingDelivery> {
     // process that called `addClient` before the user toggled the service in
     // Settings) so `AccessibilityManager.isEnabled()` and service-state
     // listeners update live without restarting the app.
-    if (new_flags != prev_flags || state.enabled_services != prev_services)
+    if (new_flags != prev_flags
+        || state.enabled_services != prev_services
+        || timeout_changed)
         && !state.clients.is_empty()
     {
         const MANAGER_CLIENT: &str = "android.view.accessibility.IAccessibilityManagerClient";
@@ -2018,7 +2072,7 @@ pub fn sync_enabled_services(state: &mut A11yState) -> Vec<PendingDelivery> {
             }
             let mut notify = Parcel::new();
             if notify.write_interface_token(MANAGER_CLIENT).is_ok() {
-                notify.write_int64(0);
+                notify.write_int64(ui_timeout);
                 deliveries.push(PendingDelivery {
                     target: BinderId(client),
                     interface: MANAGER_CLIENT.to_string(),

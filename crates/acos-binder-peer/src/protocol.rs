@@ -61,11 +61,14 @@ pub const F_REF: u32 = 6;
 /// registered for, so `IBinder.DeathRecipient.binderDied` runs — the same
 /// event a real kernel driver produces when a remote process dies.
 pub const F_DEATH: u32 = 7;
+/// Driver -> peer: the guest dropped its last reference to a host node.
+/// `target` is the peer node id of the host binder.
+pub const F_UNREF: u32 = 8;
 
 /// The wire protocol this build speaks. Bump it for every change to the frame
 /// meanings (v2: `F_HELLO` + `F_REF`; v3: the hello also names the process tag,
 /// `F_DEATH` exists; v4: the header's last 8 bytes carry the sender's pid and
-/// euid instead of being reserved).
+/// euid instead of being reserved; v5: `F_UNREF` exists).
 ///
 /// v4 is the BINDERPID change. The 8 bytes were `reserved` (zero) through v3,
 /// so the frame is the same size and an older peer/driver still round-trips:
@@ -77,7 +80,7 @@ pub const F_DEATH: u32 = 7;
 /// what an unknown sender always looked like. Peers newer than this build are
 /// recorded as unsupported (see `Peer::handle_tagged`'s `F_HELLO` arm) and are
 /// never assumed to know a frame this build does not.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 /// The host took one more strong reference on the node.
 pub const REF_ACQUIRE: u32 = 1;
 /// The host dropped one strong reference; at zero the node is released and the
@@ -115,6 +118,10 @@ pub const PING_TRANSACTION: u32 = 0x5F50_4E47;
 /// `asInterface` for the native AIDL backends (`android.gui.*`, which have no
 /// `acos-aidl` table) asks for it before dispatching any interface call.
 pub const INTERFACE_TRANSACTION: u32 = 0x5F4E_5446;
+/// Sui/Shizuku `BRIDGE_TRANSACTION_CODE` (`B_PACK_CHARS('_','S','U','I')`).
+/// The provider probes the ActivityManager binder for a hooked process and
+/// ignores the result on a stock image.
+pub const SUI_BRIDGE_TRANSACTION: u32 = 0x5F53_5549;
 /// The tag of the primary (launched) app process. Every session has it; a
 /// second process gets 1..=[`MAX_PROCESS_TAG`].
 pub const TAG_PRIMARY: u32 = 0;
@@ -720,6 +727,7 @@ mod tests {
     fn special_transaction_codes_match_ibinder_b_pack_chars() {
         assert_eq!(PING_TRANSACTION, pack_chars(*b"_PNG"));
         assert_eq!(INTERFACE_TRANSACTION, pack_chars(*b"_NTF"));
+        assert_eq!(SUI_BRIDGE_TRANSACTION, pack_chars(*b"_SUI"));
     }
 
     #[test]

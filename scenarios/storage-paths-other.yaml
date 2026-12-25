@@ -1,0 +1,114 @@
+# W-STORAGE part B: direct file paths on the files of a second app.
+#
+# The grants change in one run. Each refusal has the errno of `FuseDaemon.cpp`
+# and `MediaProvider.java`.
+version: 1
+name: storage-paths-other
+description: >-
+  By path, an app is refused the files of a second app, reads its images with
+  READ_MEDIA_IMAGES, does everything with all-files access, and is refused
+  again after the revoke, all in one run.
+app: fixtures/build/apps/storage-probe.apk
+extra_apks:
+  - fixtures/build/apps/storage-second.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+services:
+  - id: system.permissions
+    profile: real
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 240000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.storageprobe/.MainActivity
+      clear_state: true
+
+  - tap:
+      selector: {id: btn_second}
+
+  - wait_for:
+      selector: {id: status, text: {contains: "second uri=content://media/external/images/media/"}}
+      timeout_ms: 30000
+
+  - tap:
+      selector: {id: btn_paths_other}
+
+  - wait_for:
+      selector: {id: status, text: {exact: "other manager=false text_exists=true text_access=false text_read=EACCES text_write=EACCES text_child=1: image_read=EACCES image_write=EACCES downloads= pictures= in_root=EPERM text_delete=ENOENT"}}
+      timeout_ms: 30000
+
+  - service_ctl:
+      module: system.permissions
+      op: grant
+      args: {permission: "android.permission.READ_MEDIA_IMAGES"}
+      expect:
+        ok: true
+
+  - tap:
+      selector: {id: btn_paths_other}
+
+  - wait_for:
+      selector: {id: status, text: {exact: "other manager=false text_exists=true text_access=false text_read=EACCES text_write=EACCES text_child=1: image_read=second image_write=EACCES downloads= pictures=second-owned.jpg,second-path.jpg in_root=EPERM text_delete=ENOENT"}}
+      timeout_ms: 30000
+
+  - service_ctl:
+      module: system.permissions
+      op: revoke
+      args: {permission: "android.permission.READ_MEDIA_IMAGES"}
+      expect:
+        ok: true
+
+  # Revoking a runtime permission stops the app process, as on stock Android.
+  - reset: {scope: task}
+
+  - tap:
+      selector: {id: btn_paths_other}
+
+  - wait_for:
+      selector: {id: status, text: {exact: "other manager=false text_exists=true text_access=false text_read=EACCES text_write=EACCES text_child=1: image_read=EACCES image_write=EACCES downloads= pictures= in_root=EPERM text_delete=ENOENT"}}
+      timeout_ms: 30000
+
+  - service_ctl:
+      module: system.permissions
+      op: grant
+      args: {permission: "android.permission.MANAGE_EXTERNAL_STORAGE"}
+      expect:
+        ok: true
+
+  - tap:
+      selector: {id: btn_paths_other}
+
+  - wait_for:
+      selector: {id: status, text: {exact: "other manager=true text_exists=true text_access=true text_read=second text_write=ok text_child=0:second+ image_read=second image_write=ok downloads=second-path.txt pictures=second-owned.jpg,second-path.jpg in_root=ok text_delete=ok"}}
+      timeout_ms: 30000
+
+  - service_ctl:
+      module: system.permissions
+      op: revoke
+      args: {permission: "android.permission.MANAGE_EXTERNAL_STORAGE"}
+      expect:
+        ok: true
+
+  - reset: {scope: task}
+
+  - tap:
+      selector: {id: btn_paths_other}
+
+  - wait_for:
+      selector: {id: status, text: {exact: "other manager=false text_exists=false text_access=false text_read=ENOENT text_write=ENOENT text_child=1: image_read=EACCES image_write=EACCES downloads= pictures= in_root=EPERM text_delete=ENOENT"}}
+      timeout_ms: 30000
+
+  - assert_no_crash: {}

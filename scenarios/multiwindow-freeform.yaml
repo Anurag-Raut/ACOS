@@ -353,5 +353,4 @@ steps:
         - "Main\\.splitTap taps=3"
       ordered: true
 
-  - assert_no_crash:
-      allow_anr: false
+  - assert_no_crash: {}

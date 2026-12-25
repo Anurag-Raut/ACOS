@@ -256,6 +256,8 @@ pub fn settings_action_supported(action: &str) -> bool {
             | "android.settings.ACCESSIBILITY_SETTINGS"
             | "android.settings.action.MANAGE_OVERLAY_PERMISSION"
             | "android.settings.APP_NOTIFICATION_SETTINGS"
+            | "android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION"
+            | "android.settings.MANAGE_ALL_FILES_ACCESS_PERMISSION"
     )
 }
 
@@ -268,6 +270,8 @@ pub fn settings_action_title(action: &str) -> &'static str {
         "android.settings.APPLICATION_DETAILS_SETTINGS" => "App Info Settings",
         "android.settings.action.MANAGE_OVERLAY_PERMISSION" => "Display Over Other Apps",
         "android.settings.APP_NOTIFICATION_SETTINGS" => "App Notification Settings",
+        "android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION" => "All Files Access",
+        "android.settings.MANAGE_ALL_FILES_ACCESS_PERMISSION" => "All Files Access",
         _ => "System Settings",
     }
 }
@@ -797,6 +801,34 @@ impl CapabilityPromptState {
         Some(self.push_prompt(prompt))
     }
 
+    /// Record a picker action ACOS cannot serve, so the agent and human see a
+    /// clear refusal instead of a generic missing activity.
+    pub fn record_unsupported_picker(&mut self, action: &str, now_ms: u64) -> CapabilityPrompt {
+        self.next_seq += 1;
+        let prompt = CapabilityPrompt {
+            seq: self.next_seq,
+            utc_ms: now_ms,
+            trigger: PromptTrigger::IntentNotFound,
+            request: action.to_string(),
+            title: "Directory tree picker unsupported".into(),
+            message: format!(
+                "App requested {action}. ACOS has no DocumentsUI directory tree provider and does not return a tree URI; use ACTION_OPEN_DOCUMENT, ACTION_CREATE_DOCUMENT, GET_CONTENT, PICK or PICK_IMAGES with pick_file for single files."
+            ),
+            options: vec![PromptOption {
+                id: "use_file_picker".into(),
+                label: "Use a single-file picker instead".into(),
+                kind: PromptOptionKind::InfoOnly,
+                modules: Vec::new(),
+                control: None,
+                replay_intent: None,
+                url: None,
+                capture_seq: None,
+                accept: None,
+            }],
+        };
+        self.push_prompt(prompt)
+    }
+
     /// Record an external intent captured by [`crate::intents::IntentState`].
     pub fn record_captured_intent(&mut self, record: &CapturedIntent) -> CapabilityPrompt {
         let data = record.data.as_deref().unwrap_or("");
@@ -916,6 +948,22 @@ impl CapabilityPromptState {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn unsupported_tree_picker_prompt_names_the_refusal() {
+        let mut state = CapabilityPromptState::new();
+        let prompt = state.record_unsupported_picker(
+            crate::intents::ACTION_OPEN_DOCUMENT_TREE,
+            2_000,
+        );
+        assert_eq!(prompt.trigger, PromptTrigger::IntentNotFound);
+        assert_eq!(prompt.request, crate::intents::ACTION_OPEN_DOCUMENT_TREE);
+        assert_eq!(prompt.title, "Directory tree picker unsupported");
+        assert!(prompt.message.contains("DocumentsUI"));
+        assert!(prompt.message.contains("ACTION_OPEN_DOCUMENT"));
+        assert_eq!(prompt.options.len(), 1);
+        assert_eq!(prompt.options[0].kind, PromptOptionKind::InfoOnly);
+    }
 
     #[test]
     fn parses_play_store_and_market_uris() {

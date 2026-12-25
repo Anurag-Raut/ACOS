@@ -1,0 +1,69 @@
+# An app asks for a permission at its first start and then shows a welcome
+# dialog. As in AOSP, the dialog is a window of the covered activity, so the
+# permission request stays on top and keeps the focus. After the answer, the
+# dialog has the focus.
+version: 1
+name: permission-covers-late-dialog
+description: >-
+  A dialog that a covered activity shows late stays below the permission request;
+  the request keeps the focus, and the dialog gets it after the answer.
+app: fixtures/build/apps/perm-probe.apk
+engine: art
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+services:
+  - id: system.permissions
+    profile: real
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 240000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.permprobe/.MainActivity
+      intent_action: dev.acos.fixtures.permprobe.FIRST_START
+      clear_state: true
+
+  - wait_for:
+      selector: {id: allow_button}
+      timeout_ms: 30000
+
+  - assert_log:
+      since_previous_step: false
+      timeout_ms: 20000
+      patterns:
+        - '^welcome shown focus=false$'
+
+  - assert_windows:
+      order: [application]
+      focus: application
+      focus_type: TYPE_BASE_APPLICATION
+      types: [TYPE_BASE_APPLICATION]
+
+  - tap:
+      selector: {id: allow_button}
+
+  - wait_for:
+      selector: {id: message}
+      timeout_ms: 30000
+
+  - assert_windows:
+      order: [application, application]
+      focus: application
+      focus_type: TYPE_APPLICATION
+
+  - tap:
+      selector: {id: button1}
+
+  - assert_text:
+      selector: {id: result}
+      text: {exact: "result request=7 n=2 m=2 CAMERA=0 LOCATION=0"}
+      timeout_ms: 10000

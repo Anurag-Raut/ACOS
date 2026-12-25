@@ -30,7 +30,7 @@ void txn_heap_init(void* map, size_t size);
 // Allocate `n` bytes of transaction buffer, or NULL when the region is
 // exhausted. Thread-safe. Never returns a block that is still referenced: the
 // freed-block list is built only by `txn_free`, and the driver calls that only
-// for a buffer the receiving thread owns (`BC_FREE_BUFFER`), so a block is
+// for a live buffer of the process (`BC_FREE_BUFFER`), so a block is
 // reusable exactly when libbinder's `Parcel` has released it --
 // `binder_alloc_new_buf` over `alloc->free_buffers`.
 void* txn_alloc(size_t n);

@@ -42,6 +42,8 @@ import java.util.Set;
 
 public final class PatchFramework {
     private static final String HELPER = "Landroid/graphics/HardwareBitmapOverlay;";
+    private static final String TEXTURE_HELPER = "Landroid/view/TextureViewOverlay;";
+    private static final String TEXTURE_VIEW = "Landroid/view/TextureView;";
     private static final String VIEW_ROOT = "Landroid/view/ViewRootImpl;";
     private static final String BITMAP = "Landroid/graphics/Bitmap;";
     private static final List<String> DRAW_SOFTWARE_PARAMS = Arrays.asList(
@@ -55,6 +57,96 @@ public final class PatchFramework {
     private static final ImmutableMethodReference ENABLE_HW_IN_SW_MODE =
             new ImmutableMethodReference("Landroid/graphics/Canvas;", "setHwFeaturesInSwModeEnabled",
                     Collections.singletonList("Z"), "V");
+
+    private static ImmutableMethodReference textureHelper(String name, String... params) {
+        return new ImmutableMethodReference(TEXTURE_HELPER, name, Arrays.asList(params), "V");
+    }
+
+    private static MethodReference calledMethod(Instruction ins) {
+        if (!(ins instanceof ReferenceInstruction)) return null;
+        Reference ref = ((ReferenceInstruction) ins).getReference();
+        return ref instanceof MethodReference ? (MethodReference) ref : null;
+    }
+
+    /**
+     * Call {@code TextureViewOverlay.draw(this, canvas)} just before the stock
+     * {@code canvas.isHardwareAccelerated()} test, after the view cleared its
+     * dirty flags, so that an {@code invalidate()} from a listener is kept.
+     */
+    private static MethodImplementation drawTextureInSoftware(MethodImplementation original) {
+        MutableMethodImplementation impl = new MutableMethodImplementation(original);
+        int canvas = impl.getRegisterCount() - 1;
+        List<? extends Instruction> instructions = impl.getInstructions();
+        for (int i = 0; i < instructions.size(); i++) {
+            MethodReference called = calledMethod(instructions.get(i));
+            if (called != null && called.getName().equals("isHardwareAccelerated")) {
+                impl.addInstruction(i, new BuilderInstruction35c(Opcode.INVOKE_STATIC, 2,
+                        canvas - 1, canvas, 0, 0, 0,
+                        textureHelper("draw", TEXTURE_VIEW, "Landroid/graphics/Canvas;")));
+                return impl;
+            }
+        }
+        throw new IllegalStateException("TextureView.draw isHardwareAccelerated not found");
+    }
+
+    private static MethodImplementation prependTextureCall(
+            MethodImplementation original, int args, ImmutableMethodReference target) {
+        MutableMethodImplementation impl = new MutableMethodImplementation(original);
+        int first = impl.getRegisterCount() - args;
+        impl.addInstruction(0, new BuilderInstruction35c(Opcode.INVOKE_STATIC, args,
+                first, args > 1 ? first + 1 : 0, 0, 0, 0, target));
+        return impl;
+    }
+
+    /**
+     * {@code invalidateParentIfNeeded()} does nothing in a software window, so a
+     * new transform or a new texture would not be drawn. Call {@code invalidate()}.
+     */
+    private static MethodImplementation invalidateSelf(MethodImplementation original) {
+        MutableMethodImplementation impl = new MutableMethodImplementation(original);
+        List<? extends Instruction> instructions = impl.getInstructions();
+        for (int i = 0; i < instructions.size(); i++) {
+            MethodReference called = calledMethod(instructions.get(i));
+            if (called != null && called.getName().equals("invalidateParentIfNeeded")) {
+                int view = ((FiveRegisterInstruction) instructions.get(i)).getRegisterC();
+                impl.replaceInstruction(i, new BuilderInstruction35c(Opcode.INVOKE_VIRTUAL, 1,
+                        view, 0, 0, 0, 0, new ImmutableMethodReference(TEXTURE_VIEW, "invalidate",
+                                Collections.<String>emptyList(), "V")));
+                return impl;
+            }
+        }
+        throw new IllegalStateException("TextureView invalidateParentIfNeeded not found");
+    }
+
+    /** The patched body of a {@code TextureView} method, or null for the others. */
+    private static MethodImplementation patchTextureView(Method m) {
+        List<String> none = Collections.emptyList();
+        MethodImplementation body = m.getImplementation();
+        if (matches(m, "draw", Arrays.asList("Landroid/graphics/Canvas;"), "V")) {
+            return drawTextureInSoftware(body);
+        }
+        if (matches(m, "getBitmap", Arrays.asList(BITMAP), BITMAP)) {
+            return prependTextureCall(body, 2, textureHelper("copyInto", TEXTURE_VIEW, BITMAP));
+        }
+        if (matches(m, "getLayerType", none, "I")) {
+            MethodImplementationBuilder b = new MethodImplementationBuilder(2);
+            b.addInstruction(new BuilderInstruction35c(Opcode.INVOKE_STATIC, 1, 1, 0, 0, 0, 0,
+                    new ImmutableMethodReference(TEXTURE_HELPER, "layerType",
+                            Collections.singletonList(TEXTURE_VIEW), "I")));
+            b.addInstruction(new BuilderInstruction11x(Opcode.MOVE_RESULT, 0));
+            b.addInstruction(new BuilderInstruction11x(Opcode.RETURN, 0));
+            return b.getMethodImplementation();
+        }
+        if (matches(m, "destroyHardwareLayer", none, "V")) {
+            return prependTextureCall(body, 1, textureHelper("destroy", TEXTURE_VIEW));
+        }
+        if (matches(m, "setTransform", Arrays.asList("Landroid/graphics/Matrix;"), "V")
+                || matches(m, "setSurfaceTexture",
+                        Arrays.asList("Landroid/graphics/SurfaceTexture;"), "V")) {
+            return invalidateSelf(body);
+        }
+        return null;
+    }
 
     private static MethodImplementation replaceGetNativeInstance() {
         MethodImplementationBuilder b = new MethodImplementationBuilder(4);
@@ -160,6 +252,16 @@ public final class PatchFramework {
             }
             return new PatchedClass(cls, "viewroot");
         }
+        if (cls.getType().equals(TEXTURE_VIEW)) {
+            int patched = 0;
+            for (Method m : cls.getMethods()) {
+                if (patchTextureView(m) != null) patched++;
+            }
+            if (patched != 6) {
+                throw new IllegalStateException("target method missing in " + cls.getType());
+            }
+            return new PatchedClass(cls, "textureview");
+        }
         return cls;
     }
 
@@ -185,6 +287,10 @@ public final class PatchFramework {
                 MethodImplementation orig = m.getImplementation();
                 if (orig == null) throw new IllegalStateException("drawSoftware has no code");
                 return new PatchedMethod(m, enableHwInDrawSoftware(orig));
+            }
+            if (kind.equals("textureview")) {
+                MethodImplementation impl = patchTextureView(m);
+                if (impl != null) return new PatchedMethod(m, impl);
             }
             return m;
         }
@@ -259,6 +365,16 @@ public final class PatchFramework {
         @Override public boolean equals(Object other) { return d.equals(other); }
     }
 
+    private static void internHelper(DexPool pool, DexBackedDexFile helperDex, String type) {
+        for (ClassDef cls : helperDex.getClasses()) {
+            if (cls.getType().equals(type)) {
+                pool.internClass(cls);
+                return;
+            }
+        }
+        throw new IllegalStateException("helper class not in helper dex: " + type);
+    }
+
     public static void main(String[] args) throws Exception {
         if (args.length != 3) {
             System.err.println("usage: PatchFramework <in-classes.dex> <helper-classes.dex> <out-classes.dex>");
@@ -271,27 +387,22 @@ public final class PatchFramework {
         DexPool pool = new DexPool(dex.getOpcodes());
         boolean replacedBitmap = false;
         boolean replacedViewRoot = false;
+        boolean replacedTextureView = false;
         for (ClassDef cls : dex.getClasses()) {
             if (cls.getType().equals(BITMAP)) replacedBitmap = true;
             if (cls.getType().equals(VIEW_ROOT)) replacedViewRoot = true;
+            if (cls.getType().equals(TEXTURE_VIEW)) replacedTextureView = true;
             pool.internClass(patchClass(cls));
         }
-        if (replacedBitmap) {
-            int helperCount = 0;
-            for (ClassDef cls : helperDex.getClasses()) {
-                if (cls.getType().equals(HELPER)) {
-                    pool.internClass(cls);
-                    helperCount++;
-                }
-            }
-            if (helperCount != 1) throw new IllegalStateException("helper class not in helper dex");
-        }
-        if (!replacedBitmap && !replacedViewRoot) {
+        if (replacedBitmap) internHelper(pool, helperDex, HELPER);
+        if (replacedTextureView) internHelper(pool, helperDex, TEXTURE_HELPER);
+        if (!replacedBitmap && !replacedViewRoot && !replacedTextureView) {
             System.out.println("unchanged");
             return;
         }
         if (replacedBitmap) System.out.println("patched:bitmap");
         if (replacedViewRoot) System.out.println("patched:viewroot");
+        if (replacedTextureView) System.out.println("patched:textureview");
         File out = new File(args[2]);
         FileDataStore store = new FileDataStore(out);
         try {

@@ -76,6 +76,9 @@ struct Session {
     /// The loopback forwarders this session opted in to (one per port): a
     /// process inside the session netns binding `127.0.0.1:<port>`.
     forwards: Vec<(u16, Child)>,
+    /// Guest-port forwarders for `adb forward tcp:N tcp:M`: a Host Unix socket
+    /// (path) dialing `127.0.0.1:<port>` from inside the session netns.
+    guest_forwards: Vec<(u16, Child, PathBuf)>,
     join_token: Option<String>,
 }
 
@@ -138,6 +141,13 @@ fn wait_for_new_netns(pid: i32) -> bool {
     }
 }
 
+/// The binary this supervisor runs, for its helper processes. The link in `/proc`
+/// also works after a rebuild or an upgrade replaced the file, and the supervisor
+/// outlives both.
+fn own_binary() -> PathBuf {
+    PathBuf::from(format!("/proc/{}/exe", std::process::id()))
+}
+
 /// The supervisor's state. One instance per host.
 pub struct Relay {
     state_dir: PathBuf,
@@ -156,6 +166,7 @@ pub struct Relay {
     hold_down: bool,
     /// This supervisor's own identity (binary path + content build id).
     identity: SupervisorInfo,
+    last_use: Instant,
 }
 
 impl Relay {
@@ -175,7 +186,30 @@ impl Relay {
             attach_ms_last: None,
             hold_down: false,
             identity: crate::client::self_identity(),
+            last_use: Instant::now(),
         }
+    }
+
+    /// Record a request that uses the relay, for [`Self::shutdown_idle`].
+    pub fn note_use(&mut self) {
+        self.last_use = Instant::now();
+    }
+
+    /// Stop everything when no session is attached and the relay was not used for
+    /// `unused`; otherwise change nothing and say what still uses it.
+    pub fn shutdown_idle(&mut self, unused: Duration) -> Result<(), ProtoError> {
+        let busy = if !self.sessions.is_empty() {
+            format!("it serves {} live session(s)", self.sessions.len())
+        } else if self.last_use.elapsed() < unused {
+            format!("it was used in the last {} s", unused.as_secs())
+        } else {
+            self.shutdown();
+            return Ok(());
+        };
+        Err(ProtoError {
+            code: ErrorCode::SupervisorBusy,
+            message: busy,
+        })
     }
 
     /// This supervisor's identity (`Status` reports it; clients compare it with
@@ -231,7 +265,7 @@ impl Relay {
         }
         let sock = self.fabric_sock();
         let _ = std::fs::remove_file(&sock);
-        let exe = std::env::current_exe().map_err(io_err)?;
+        let exe = own_binary();
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -662,6 +696,7 @@ impl Relay {
             signal: None,
             cgroup: cgroup.clone(),
             forwards: Vec::new(),
+            guest_forwards: Vec::new(),
             join_token: Some(join_token.clone()),
         };
         // `Command::spawn` returns after `exec`, not after the child has
@@ -754,6 +789,7 @@ impl Relay {
             let _ = fwd.kill();
             let _ = fwd.wait();
         }
+        stop_guest_forwarders(s);
         for r in std::mem::take(&mut s.rules) {
             let inverse = invert_rule(&r);
             if let Err(e) = self.fabric_run(&inverse) {
@@ -872,13 +908,7 @@ impl Relay {
             }
             return Err(io_err(e));
         }
-        let exe = std::env::current_exe().map_err(|e| {
-            unsafe {
-                libc::close(read_fd);
-                libc::close(write_fd);
-            }
-            io_err(e)
-        })?;
+        let exe = own_binary();
         let t0 = Instant::now();
         let mut cmd = Command::new(exe);
         cmd.arg("joined-exec")
@@ -946,6 +976,7 @@ impl Relay {
             signal: None,
             cgroup: cgroup.clone(),
             forwards: Vec::new(),
+            guest_forwards: Vec::new(),
             join_token: None,
         };
         let info = self.info_for(&session_state);
@@ -996,6 +1027,7 @@ impl Relay {
             signal: None,
             cgroup: None,
             forwards: Vec::new(),
+            guest_forwards: Vec::new(),
             join_token: None,
         };
         let info = s.info();
@@ -1088,6 +1120,7 @@ impl Relay {
             let _ = fwd.kill();
             let _ = fwd.wait();
         }
+        stop_guest_forwarders(&mut s);
         for r in std::mem::take(&mut s.rules) {
             let inverse = invert_rule(&r);
             cmds.push(inverse);
@@ -1417,7 +1450,7 @@ impl Relay {
             // The session's own loopback listener: bind 127.0.0.1:port inside
             // the session netns (a separate borrow: `start_forwarder` needs
             // `&self.state_dir` too).
-            let exe = std::env::current_exe().map_err(io_err)?;
+            let exe = own_binary();
             let state_dir = self.state_dir.clone();
             let log = std::fs::OpenOptions::new()
                 .create(true)
@@ -1438,6 +1471,67 @@ impl Relay {
         }
         self.log(&format!("hostport {port} on={on} sessions={:?}", targets));
         Ok(self.status())
+    }
+
+    /// Start (or reuse) the Host Unix socket that dials `127.0.0.1:<port>`
+    /// inside the session netns (`adb forward tcp:N tcp:M`). The forwarder is a
+    /// child of the supervisor, joins the session's netns and dies with the
+    /// session, so the guest port stays inside the Session boundary.
+    pub fn guest_port(&mut self, session: &str, port: u16) -> Result<String, ProtoError> {
+        if port == 0 {
+            return Err(ProtoError {
+                code: ErrorCode::Invalid,
+                message: "port 0".into(),
+            });
+        }
+        self.require_up()?;
+        {
+            let s = self.session_mut(session)?;
+            if let Some(target) = s.joined_to.as_deref() {
+                return Err(ProtoError {
+                    code: ErrorCode::Invalid,
+                    message: format!("session {session} is joined to {target}"),
+                });
+            }
+            if let Some((_, _, path)) = s.guest_forwards.iter().find(|(p, _, _)| *p == port) {
+                return Ok(path.to_string_lossy().into_owned());
+            }
+        }
+        let exe = own_binary();
+        let state_dir = self.state_dir.clone();
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(state_dir.join("forwarder.log"))
+            .map_err(io_err)?;
+        let s = self.session_mut(session)?;
+        let pid = s.pid.filter(|p| pid_alive(*p)).ok_or_else(|| ProtoError {
+            code: ErrorCode::NetworkUnavailable,
+            message: format!("session {} has no running guest to join", s.name),
+        })?;
+        let path = state_dir.join(format!("guest-{}-{port}.sock", s.net.idx));
+        let ready = state_dir.join(format!("guest-{}-{port}.ready", s.net.idx));
+        let _ = std::fs::remove_file(&path);
+        let args = vec![
+            "guest-forward".to_string(),
+            "--listen".to_string(),
+            path.display().to_string(),
+            "--target".to_string(),
+            format!("127.0.0.1:{port}"),
+        ];
+        let child = spawn_in_netns(
+            pid,
+            &s.name,
+            &exe,
+            &args,
+            &ready,
+            log,
+            &format!("the guest forwarder for {port}"),
+        )?;
+        let socket = path.to_string_lossy().into_owned();
+        s.guest_forwards.push((port, child, path));
+        self.log(&format!("guest port {port} session {session} socket {socket}"));
+        Ok(socket)
     }
 
     /// Apply the relay's own host-port opt-ins to one session at attach.
@@ -1577,36 +1671,30 @@ impl Relay {
 /// to the host's loopback). It lives and dies with the session, and it exists
 /// only for ports the session opted in to, so a connection to any other host
 /// loopback port is refused rather than proxied.
-fn start_forwarder(
-    s: &mut Session,
-    port: u16,
+/// Spawn `exe args --ready <ready>` inside session `pid`'s netns and wait until
+/// the child writes `ready` (or fails/exits). The netns fd is opened in the
+/// parent and `setns` runs in the child before exec, because a path lookup is
+/// not async-signal-safe there.
+fn spawn_in_netns(
+    pid: i32,
+    session: &str,
     exe: &Path,
-    state_dir: &Path,
+    args: &[String],
+    ready: &Path,
     log: std::fs::File,
-) -> Result<(), ProtoError> {
-    if s.forwards.iter().any(|(p, _)| *p == port) {
-        return Ok(());
-    }
-    let pid = s.pid.filter(|p| pid_alive(*p)).ok_or_else(|| ProtoError {
-        code: ErrorCode::NetworkUnavailable,
-        message: format!("session {} has no running guest to join", s.name),
-    })?;
-    // Join the session's netns with `setns` in the child, before exec: the
-    // descriptor is opened here (async-signal-safe in the forked child, unlike a
-    // path lookup), and `unshare --net=<file>` is not usable — util-linux
-    // bind-mounts over `/proc/self/ns/net`, which is EPERM in a user namespace.
+    what: &str,
+) -> Result<Child, ProtoError> {
     use std::os::unix::io::AsRawFd;
     let ns = std::fs::File::open(format!("/proc/{pid}/ns/net")).map_err(|e| ProtoError {
         code: ErrorCode::NetworkUnavailable,
-        message: format!("session {}: /proc/{pid}/ns/net: {e}", s.name),
+        message: format!("session {session}: /proc/{pid}/ns/net: {e}"),
     })?;
-    let ready = state_dir.join(format!("forward-{}-{port}.ready", s.net.idx));
-    let _ = std::fs::remove_file(&ready);
+    let _ = std::fs::remove_file(ready);
     let ns_fd = ns.as_raw_fd();
     let mut cmd = Command::new(exe);
-    cmd.args(plan::forwarder_args(port, &plan::forwarder_target(port)))
+    cmd.args(args)
         .arg("--ready")
-        .arg(&ready)
+        .arg(ready)
         .stdin(Stdio::null())
         .stdout(log.try_clone().map_err(io_err)?)
         .stderr(log);
@@ -1621,34 +1709,59 @@ fn start_forwarder(
     }
     let mut child = cmd.spawn().map_err(|e| ProtoError {
         code: ErrorCode::Io,
-        message: format!("cannot start the loopback forwarder for {port}: {e}"),
+        message: format!("cannot start {what}: {e}"),
     })?;
-    // Wait until `TcpListener::bind` has succeeded inside the session netns
-    // (forwarder writes `ready` right after bind), or fail immediately on exit.
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if ready.is_file() {
-            let _ = std::fs::remove_file(&ready);
-            break;
+            let _ = std::fs::remove_file(ready);
+            return Ok(child);
         }
         if let Ok(Some(status)) = child.try_wait() {
-            let _ = std::fs::remove_file(&ready);
+            let _ = std::fs::remove_file(ready);
             return Err(ProtoError {
                 code: ErrorCode::Io,
-                message: format!("the loopback forwarder for {port} exited: {status}"),
+                message: format!("{what} exited: {status}"),
             });
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = std::fs::remove_file(&ready);
+            let _ = std::fs::remove_file(ready);
             return Err(ProtoError {
                 code: ErrorCode::Io,
-                message: format!("the loopback forwarder for {port} did not bind within 5s"),
+                message: format!("{what} did not bind within 5s"),
             });
         }
         std::thread::sleep(Duration::from_millis(2));
     }
+}
+
+fn start_forwarder(
+    s: &mut Session,
+    port: u16,
+    exe: &Path,
+    state_dir: &Path,
+    log: std::fs::File,
+) -> Result<(), ProtoError> {
+    if s.forwards.iter().any(|(p, _)| *p == port) {
+        return Ok(());
+    }
+    let pid = s.pid.filter(|p| pid_alive(*p)).ok_or_else(|| ProtoError {
+        code: ErrorCode::NetworkUnavailable,
+        message: format!("session {} has no running guest to join", s.name),
+    })?;
+    let ready = state_dir.join(format!("forward-{}-{port}.ready", s.net.idx));
+    let args = plan::forwarder_args(port, &plan::forwarder_target(port));
+    let child = spawn_in_netns(
+        pid,
+        &s.name,
+        exe,
+        &args,
+        &ready,
+        log,
+        &format!("the loopback forwarder for {port}"),
+    )?;
     s.forwards.push((port, child));
     Ok(())
 }
@@ -1659,6 +1772,15 @@ fn stop_forwarder(s: &mut Session, port: u16) {
         let (_, mut child) = s.forwards.remove(pos);
         let _ = child.kill();
         let _ = child.wait();
+    }
+}
+
+/// Stop every guest-port forwarder of a session and remove its socket files.
+fn stop_guest_forwarders(s: &mut Session) {
+    for (_, mut child, path) in s.guest_forwards.drain(..) {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -2096,13 +2218,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn failed_unattached_session_removes_rules_and_veth() {
-        let dir = temp_state("unattached-cleanup");
-        let (stop, handle) = fake_fabric(&dir, String::new());
-        let mut relay = Relay::new(dir.clone());
-        let net = plan::session(1).expect("net");
-        let mut session = Session {
+    fn unattached_session(net: &SessionNet) -> Session {
+        Session {
             net: net.clone(),
             name: "test".into(),
             joined_to: None,
@@ -2116,14 +2233,41 @@ mod tests {
             down_kbps: 0,
             up_kbps: 0,
             host_ports: BTreeSet::new(),
-            rules: plan::hostport_default_rules(&net),
+            rules: plan::hostport_default_rules(net),
             owner_pid: None,
             exit: None,
             signal: None,
             cgroup: None,
             forwards: Vec::new(),
+            guest_forwards: Vec::new(),
             join_token: None,
-        };
+        }
+    }
+
+    #[test]
+    fn an_idle_shutdown_spares_a_session_and_a_relay_in_use() {
+        let dir = temp_state("idle-shutdown");
+        let mut relay = Relay::new(dir.clone());
+        let net = plan::session(1).expect("net");
+        relay.sessions.insert("test".into(), unattached_session(&net));
+        let error = relay.shutdown_idle(Duration::ZERO).expect_err("a session");
+        assert_eq!(error.code, ErrorCode::SupervisorBusy);
+        assert_eq!(relay.sessions.len(), 1, "the session stays attached");
+        relay.sessions.clear();
+        relay
+            .shutdown_idle(Duration::from_secs(60))
+            .expect_err("used a moment ago");
+        relay.shutdown_idle(Duration::ZERO).expect("nothing uses it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_unattached_session_removes_rules_and_veth() {
+        let dir = temp_state("unattached-cleanup");
+        let (stop, handle) = fake_fabric(&dir, String::new());
+        let mut relay = Relay::new(dir.clone());
+        let net = plan::session(1).expect("net");
+        let mut session = unattached_session(&net);
         relay.cleanup_unattached(&mut session);
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let seen = handle.join().expect("fake fabric");

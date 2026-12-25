@@ -1,0 +1,46 @@
+version: 1
+name: wifi-compat-wifianalyzer
+description: >-
+  WiFiAnalyzer 3.3.1 main screen with no services spec: first Wi-Fi lookup
+  attaches simulated net.wifi, ACCESS_FINE_LOCATION and the location provider
+  are granted so the permission and location gates pass, and the scan list
+  shows the simulated AndroidWifi network without a crash. Cached F-Droid APK;
+  live run allowed only when the host lock and LIVE-OK are present.
+app: .cache/compat-apks/com.vrem.wifianalyzer_72.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 240000}
+services:
+  - id: system.permissions
+    profile: real
+    config:
+      grant:
+        - android.permission.ACCESS_FINE_LOCATION
+  - id: location
+    profile: scripted
+    config:
+      permissions: fine
+      initial: "none"
+steps:
+  - launch:
+      activity: com.vrem.wifianalyzer.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "Access Points"}}
+      timeout_ms: 60000
+  - wait_for:
+      selector: {text: {contains: "AndroidWifi"}}
+      timeout_ms: 60000
+  - capture:
+      name: wifianalyzer-main
+      format: png
+      fresh: true
+  - assert_no_crash: {}

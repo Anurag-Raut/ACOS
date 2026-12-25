@@ -67,6 +67,21 @@ fn run(args: &[String]) -> Result<i32, ProtoError> {
             .map(|()| 0)
             .map_err(io)
         }
+        // The device side of `adb forward tcp:N tcp:M`: a Unix socket in the
+        // supervisor's state directory that dials the guest's `127.0.0.1:<port>`
+        // from inside the session netns.
+        "guest-forward" => {
+            let listen = flag_value(rest, "--listen").ok_or_else(|| invalid("--listen"))?;
+            let target = flag_value(rest, "--target").ok_or_else(|| invalid("--target"))?;
+            let ready = flag_value(rest, "--ready");
+            acos_netd::forward::serve_unix_ready(
+                std::path::Path::new(&listen),
+                &target,
+                ready.as_deref().map(std::path::Path::new),
+            )
+            .map(|()| 0)
+            .map_err(io)
+        }
         "up" => {
             let pasta = flag_value(rest, "--pasta");
             let mut c = Client::ensure_up()?;
@@ -129,7 +144,7 @@ fn run(args: &[String]) -> Result<i32, ProtoError> {
             // pretending the guest died with the proxy's own failure code. (A
             // launcher reads this process's exit status as the guest's, so a
             // proxy error used to surface as `GUEST_EXITED … status 1`.)
-            let code = wait_exit(&name, &mut c);
+            let code = wait_exit(&name, s.pid, &mut c);
             // The proxy owns the session's end: veth, rules, guest. Best effort:
             // the supervisor detaches a session whose owner died anyway.
             if let Err(e) = c.detach(&name) {
@@ -174,7 +189,7 @@ fn run(args: &[String]) -> Result<i32, ProtoError> {
                 "acos-netd: session {name} joined {target} idx={} addr={} gw={} pid={:?} attach_ms={ms:.1}",
                 s.index, s.address, s.gateway, s.pid
             );
-            let code = wait_exit(&name, &mut c);
+            let code = wait_exit(&name, s.pid, &mut c);
             if let Err(e) = c.detach(&name) {
                 eprintln!("acos-netd: detach {name}: {}", e.message);
             }
@@ -431,10 +446,11 @@ fn stdio_fds() -> Vec<std::os::unix::io::RawFd> {
 }
 
 /// The guest's exit code, asked over a connection that is re-established when
-/// the control plane hiccups. `136` (128 + `SIGKILL`) when the session is gone
+/// the control plane hiccups. `137` (128 + `SIGKILL`) when the session is gone
 /// without a recorded status: a proxy that cannot answer must not invent a
-/// guest status, and it must not turn its own failure into one.
-fn wait_exit(name: &str, c: &mut Client) -> i32 {
+/// guest status, and it must not turn its own failure into one. A guest dies with
+/// its supervisor, so a dead `guest` behind a closed socket ends the wait at once.
+fn wait_exit(name: &str, guest: Option<i32>, c: &mut Client) -> i32 {
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let mut last = String::new();
     while std::time::Instant::now() < deadline {
@@ -442,7 +458,7 @@ fn wait_exit(name: &str, c: &mut Client) -> i32 {
             Ok(Some(code)) => return code,
             Ok(None) => {
                 eprintln!("acos-netd: session {name} ended without a recorded status");
-                return 136;
+                return 137;
             }
             Err(e) => {
                 last = e.message;
@@ -453,6 +469,9 @@ fn wait_exit(name: &str, c: &mut Client) -> i32 {
                     Ok(fresh) => *c = fresh,
                     Err(e) => {
                         last = e.message;
+                        if guest.is_some_and(|pid| unsafe { libc::kill(pid, 0) } != 0) {
+                            break;
+                        }
                         std::thread::sleep(Duration::from_millis(100));
                     }
                 }
@@ -460,7 +479,7 @@ fn wait_exit(name: &str, c: &mut Client) -> i32 {
         }
     }
     eprintln!("acos-netd: session {name}: no exit status ({last})");
-    136
+    137
 }
 
 fn pretty<T: serde::Serialize>(v: &T) -> Result<String, ProtoError> {
@@ -486,7 +505,7 @@ fn invalid(msg: &str) -> ProtoError {
 
 fn usage() {
     eprintln!(
-        "usage: acos-netd <up|status|identity|spawn|run|join|detach|offline|online|delay|clear|speed|hostport|pasta|kill-pasta|shutdown|serve|fabric|forward> [args]"
+        "usage: acos-netd <up|status|identity|spawn|run|join|detach|offline|online|delay|clear|speed|hostport|pasta|kill-pasta|shutdown|serve|fabric|forward|guest-forward> [args]"
     );
 }
 

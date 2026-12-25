@@ -226,8 +226,10 @@ fn round3(value: f64) -> f64 {
     (value * 1000.0).round() / 1000.0
 }
 
-fn dropped_between(previous_seq: u64, next_seq: u64) -> u64 {
-    next_seq.saturating_sub(previous_seq.saturating_add(1))
+/// Stored buffers between two recorded frames that no recorded frame shows. The
+/// stream `seq` also counts pictures that changed with no new buffer.
+fn dropped_between(previous_generation: u64, next_generation: u64) -> u64 {
+    next_generation.saturating_sub(previous_generation.saturating_add(1))
 }
 
 fn limit_reason(
@@ -864,6 +866,7 @@ impl RecordingJob {
         let mut dropped: u64 = 0;
         let mut bytes_written: u64 = 0;
         let mut last_seq: Option<u64> = None;
+        let mut last_generation: Option<u64> = None;
         let mut width: u32 = 0;
         let mut height: u32 = 0;
         let mut stop_reason = "stream_closed";
@@ -905,10 +908,6 @@ impl RecordingJob {
             let message = match reader.read_until(Instant::now() + read_wait) {
                 Ok(Some(message)) => message,
                 Ok(None) => {
-                    if stopping {
-                        stop_reason = "stopped";
-                        break;
-                    }
                     continue;
                 }
                 Err(error) => {
@@ -1015,9 +1014,14 @@ impl RecordingJob {
                 height: frame_h,
                 secure,
             });
-            if let Some(previous) = last_seq {
-                dropped += dropped_between(previous, seq);
+            let generation = header
+                .get("generation")
+                .and_then(Value::as_u64)
+                .unwrap_or(seq);
+            if let Some(previous) = last_generation {
+                dropped += dropped_between(previous, generation);
             }
+            last_generation = Some(generation);
             last_seq = Some(seq);
             width = frame_w;
             height = frame_h;
@@ -1143,7 +1147,7 @@ impl RecordingJob {
             "frames": frames.iter().map(FrameEntry::to_json).collect::<Vec<_>>(),
             "frame_count": frame_count,
             "dropped": dropped,
-            "dropped_note": "observed C1 frame_seq gaps between recorded frames; drops after the last received frame are not observable from the stream",
+            "dropped_note": "observed C1 buffer generation gaps between recorded frames; drops after the last received frame are not observable from the stream",
             "fps": fps,
             "actual_fps": fps,
             "variable_frame_rate": true,
@@ -2012,6 +2016,34 @@ exec sleep 30"#,
         assert!(start["frames"].as_u64().unwrap_or(0) >= 1, "{start}");
         let stop = recorder.stop().expect("stop");
         assert_eq!(stop["frames"], 1, "{stop}");
+        producer.join().expect("producer");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_waits_the_full_drain_deadline_for_a_late_frame() {
+        let dir = test_dir("stop-late-drain");
+        let socket = dir.join("view.sock");
+        let producer = fake_producer(
+            &socket,
+            vec![(1, vec![b'a'; 4], 0), (2, vec![b'b'; 4], 160)],
+        );
+        let artifacts = dir.join("artifacts");
+        let mut recorder = SessionRecorder::default();
+        recorder
+            .start(
+                &json!({"action": "start", "format": "frames"}),
+                Some(&socket),
+                &artifacts,
+                "sess",
+            )
+            .expect("start");
+        let stop = recorder.stop().expect("stop");
+        assert_eq!(
+            stop["frames"], 2,
+            "stop must drain until the 300 ms deadline: {stop}"
+        );
+        assert_eq!(stop["stop_reason"], "stopped", "{stop}");
         producer.join().expect("producer");
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -49,8 +49,18 @@ release asset.
 ### `chrome-headless-shell` (only for `webview: real`)
 
 ACOS does not include Chrome. When a Session first uses `webview: real`,
-`acos-webview` runs `curl` to download the pinned Chrome for Testing build. The
-download is about 122 MiB and does not ask for confirmation:
+`acos-webview` runs `curl` to download the pinned Chrome for Testing build
+before the guest starts and shows progress on stderr (about 122 MiB; it does
+not ask for confirmation). To fetch and verify it early, run:
+
+```bash
+acos doctor --fetch-webview
+```
+
+The first launch waits for the download. If the download or checksum check
+fails, the launch refuses before any guest starts with
+`WEBVIEW_ENGINE_UNAVAILABLE` (retryable); the error names the URL and the
+reason.
 
 | Item | Value |
 | --- | --- |
@@ -65,13 +75,14 @@ accept them, do not attach `webview: real`; the module is `off` by default. The
 WebView engine tests, which run only with `ACOS_WEBVIEW_TEST=1`, can start the
 same download. To prevent the download, put the verified zip at
 `<cache>/engine/chrome-headless-shell-linux64.zip` first. Do not redistribute the
-browser or its cache.
+browser or its cache. `acos doctor` reports the engine cache as `webview_engine`
+(`ok`, or `warn` with the fetch command when missing).
 
 ## Install
 
 ```bash
 tools/release/install.sh --prefix ~/.local
-# build the five release binaries and install the workspace version (idempotent; ~1.5 GB)
+# build the five release binaries and install the workspace version (idempotent; ~1.7 GB)
 ```
 
 ```bash
@@ -80,13 +91,50 @@ tools/release/install.sh --prefix ~/.local --from-target target
 # reuse binaries already built in <dir>/release
 ```
 
+The installer writes the `acos` and `acos-mcp` wrappers to `<prefix>/bin`; add
+that directory to `PATH` to call them by name.
+
 Options: `--prefix DIR` (default `$ACOS_PREFIX`, else `~/.local`), `--version V`
 (default: workspace version in `Cargo.toml`), `--from-target DIR`, `--pasta PATH`, `--force`,
-`--register-mcp`. It prints the install size and the next steps. The installer needs
+`--register-mcp`, `--strip`, `--symbols-dir DIR`, `--no-boot-image`. It prints the install size and the next steps. The installer needs
 no root and downloads nothing. The installed prefix contains Android SDK files, so
 do not redistribute it. `--force` is
 required only when the version directory already exists and was not left by this
 installer for that version.
+
+`--strip` (default off) removes the symbol tables from the **installed** copies
+of the five binaries (about 16 MiB on disk; no RAM change). The built binaries
+stay untouched. Panic messages, source locations and the `HOST_PANIC` envelope
+are compiled-in strings, so they do not change. `RUST_BACKTRACE` and `perf` lose
+Rust function names. Add `--symbols-dir DIR` to keep each unstripped binary as
+`DIR/<sha256>/<name>`; `MANIFEST.txt` records those SHA-256 values. Keep `DIR`
+outside Git and outside the install. The `binary_size_bytes.*` metrics measure
+the built binaries, not the stripped copies.
+
+The installer builds the shared ART boot image with `acos-art warm-boot-image`
+(about 4 s and 173 MiB), so the first launch does not pay for it. The image is
+always built on this Host and never shipped: its cache key holds the file times
+of the installed sysroot. It lands in
+`<version>/.cache/acos/art/boot-images`, and a later install of the same version
+reports `hit`. If the build fails, the installer prints a warning and
+completes; the first launch then builds the image. `--no-boot-image` skips the
+step. If you launch with `ACOS_CACHE_DIR`, `ACOS_BOOT_IMAGE_CACHE` or
+`ACOS_ART_BOOT_IMAGE`, the launch uses that setting and not this image.
+
+The installer also validates the sysroot and prebuilds low-latency launch assets:
+
+* the framework jar must carry the v3 overlay (`acos-framework-overlay/v3`). An
+  older or stock `framework.jar` stops the install before the swap and tells you
+  to run `tools/fetch/art-sysroot.sh --force` and reinstall. `acos doctor` and
+  `acos verify` report the same missing v3 overlay on an installed tree.
+  `tools/build/build-framework-overlay.sh --in <jar>` exits 3 when its input jar
+  has an older overlay; it prints the command to restore the stock jar.
+* a sysroot LZ4 boot image without `format 2` is rebuilt during the install. A
+  failed rebuild stops the install before the swap.
+* the media bridge (`libacos_media.so`) is compiled into
+  `<version>/.cache/art/build-cache`, so the first audio use does not compile
+  it. If the prebuild fails (for example without the NDK), the installer warns
+  and completes; the first media use then builds the bridge.
 
 `--register-mcp` (default off) registers the **installed wrappers** with Claude
 Code at user scope by calling `tools/release/register-mcp.sh --prefix <prefix>`;
@@ -217,6 +265,10 @@ the current directory:
 `acos serve` and every `acos verify` keep their artifacts where you point
 `--artifacts`.
 
+An in-place update of the same version keeps existing mutable caches under the
+version root. It moves entries that the new staging tree does not carry and
+merges `build-cache` entries by key.
+
 ## Run
 
 ```bash
@@ -263,13 +315,42 @@ can drive another tree.
 
 ## Upgrade
 
-`current` is a symlink; the wrapper pins `ACOS_HOME` to the **versioned**
-directory, so installing a new version cannot swap the tree under a running
-session.
+`current` is a symlink to the installed version directory. Each wrapper resolves
+`current` at start, so a running process keeps its versioned `ACOS_HOME`, and a
+switch affects the next start. An explicit `ACOS_HOME` always wins.
+
+Stop sessions that use the prefix before the upgrade. Build all five release
+binaries from the release commit, then install the new version directory:
 
 ```bash
-tools/release/install.sh --prefix ~/.local   # installs the workspace version, flips current
+cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview
+tools/release/install.sh --prefix ~/.local --from-target target --version 0.11.0
 ```
+
+Use `--version` when the workspace version differs from the release version.
+The installer writes into a hidden staging directory
+(`<prefix>/share/acos/.<version>.staging.<pid>`), validates the framework
+overlay, rebuilds an old LZ4 boot image, prebuilds the media bridge, and swaps
+the version directory into place. It keeps existing version directories and
+updates `current` only after the swap. If an install fails or is interrupted
+before the swap, the previous version stays current and works. You can remove a
+stale `.staging.<pid>` directory from an interrupted install.
+
+Check the new version:
+
+```bash
+~/.local/bin/acos doctor
+~/.local/bin/acos verify scenarios/counter.yaml --artifacts out/upgrade-counter
+```
+
+To return to the previous version, point `current` at it atomically:
+
+```bash
+ln -s 0.10.0 ~/.local/share/acos/.current.tmp
+mv -Tf ~/.local/share/acos/.current.tmp ~/.local/share/acos/current
+```
+
+The next wrapper start uses 0.10.0. The new version directory stays in place.
 
 ## Uninstall
 

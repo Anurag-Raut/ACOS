@@ -24,4 +24,82 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:text="channel: -" />
+
+    <TextView
+        android:id="@+id/state"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="state: -" />
+
+    <TextView
+        android:id="@+id/focus_losses"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="focus_losses=0" />
+
+    <Button
+        android:id="@+id/expand"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Expand notifications" />
+
+    <Button
+        android:id="@+id/heads_up"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Post heads-up" />
+
+    <Button
+        android:id="@+id/heads_up_fsi"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Post FSI heads-up" />
+
+    <Button
+        android:id="@+id/heads_up_second"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Post second heads-up" />
+
+    <Button
+        android:id="@+id/call_ongoing"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Post ongoing call" />
+
+    <Button
+        android:id="@+id/set_timeout"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Set UI timeout 8000" />
+
+    <Button
+        android:id="@+id/clear_timeout"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Clear UI timeout" />
+
+    <Button
+        android:id="@+id/status_light"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Light status icons" />
+
+    <Button
+        android:id="@+id/status_dark"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Dark status icons" />
+
+    <Button
+        android:id="@+id/hide_bars"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Hide system bars" />
+
+    <Button
+        android:id="@+id/show_bars"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Show system bars" />
 </LinearLayout>

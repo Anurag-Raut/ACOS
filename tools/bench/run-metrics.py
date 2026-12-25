@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import time
+import zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -67,6 +68,25 @@ MODULE_SILENCE_ARMS = frozenset((
 MODULE_BATCHES = ("1", "2", "3", "4", "5", "6")
 MODULE_CONCURRENCIES = (1, 5)
 MODULE_REPS = (1, 2, 3, 4, 5)
+# Opt-in large-APK arm. It has its own schema and report, so its metrics can
+# never enter a pr/release report or an accepted release baseline.
+LARGE_APK_ARM = "large-apk"
+LARGE_APK_SCHEMA = "acos-large-apk-report/1"
+LARGE_APK_PAD_PREFIX = "assets/acos-padding/"
+LARGE_APK_FIELDS = {
+    "launch_strict_ms": ("latency", "ms", "strict launch"),
+    "apk_ready_ms": ("latency", "ms", "APK ready (launch-entry to guest-exec)"),
+    "controller_peak_rss_mib": ("memory", "MiB", "Session Controller peak RSS"),
+}
+LARGE_APK_ROLES = ("large", "control")
+FIRST_LAUNCH_ARM = "first-launch"
+FIRST_LAUNCH_SCHEMA = "acos-first-launch-report/1"
+FIRST_LAUNCH_METRICS = {
+    "m3_first_launch_after_install_ms":
+        "M3 first launch after install.sh (boot image already built) -> first correct screen",
+    "install_boot_image_ms": "boot-image build time inside install.sh",
+}
+STANDALONE_ARMS = (LARGE_APK_ARM, FIRST_LAUNCH_ARM)
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -321,7 +341,8 @@ def enrich_metric(key, block):
     return out
 
 
-def bench_phase(phase, acos, artifacts, run_dir, rep, reps, fast_reps, loops, animations, env=None):
+def bench_phase(phase, acos, artifacts, run_dir, rep, reps, fast_reps, loops, animations,
+                env=None, extra_args=()):
     scratch = Path(artifacts) / "scratch" / ("r%d-%s" % (rep, phase))
     if scratch.exists():
         shutil.rmtree(scratch)
@@ -336,6 +357,7 @@ def bench_phase(phase, acos, artifacts, run_dir, rep, reps, fast_reps, loops, an
            "--animations", animations]
     if loops is not None:
         cmd.extend(["--loops", str(loops)])
+    cmd.extend(extra_args)
     rc, stdout, stderr = run_cmd(cmd, artifacts, "rep%d-%s" % (rep, phase), env=env)
     if scratch.exists():
         shutil.rmtree(scratch, ignore_errors=True)
@@ -2816,6 +2838,268 @@ def publication_refusal(report, args, kind):
     return None
 
 
+def validate_standalone_args(args):
+    errors = []
+    if args.tier != "pr":
+        errors.append("--arm %s runs alone; do not combine it with --tier %s"
+                      % (args.arm, args.tier))
+    for flag in ("accept_baseline", "emit_release", "baseline_acos", "phases",
+                 "batch", "concurrency"):
+        if getattr(args, flag) is not None:
+            errors.append("--%s is not supported for --arm %s"
+                          % (flag.replace("_", "-"), args.arm))
+    for flag in ("reps", "latency_reps"):
+        value = getattr(args, flag)
+        if value is not None and value < 1:
+            errors.append("--%s must be at least 1" % flag.replace("_", "-"))
+    return errors
+
+
+def standalone_baseline(args, schema, fixture):
+    """Read `--compare` for a standalone arm; return (baseline, problems)."""
+    baseline = read_json(args.compare)
+    if not isinstance(baseline, dict) or baseline.get("schema") != schema:
+        return None, ["--compare needs an %s report" % schema]
+    problems = []
+    if baseline.get("fixture") != fixture:
+        problems.append("--compare baseline used different APKs")
+    if baseline.get("animations") != args.animations:
+        problems.append("--compare baseline used animations=%s, this run uses %s"
+                        % (baseline.get("animations"), args.animations))
+    return baseline, problems
+
+
+def finish_standalone_report(args, out_path, report, baseline):
+    if baseline is not None:
+        apply_comparison(report, args.compare, baseline_doc=baseline)
+    else:
+        finalize_without_baseline(report)
+    benchlib.write_json(out_path, report)
+    print_summary(report)
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    return int(report["exit_code"])
+
+
+def large_apk_fixture(large, control):
+    """Describe the fixture pair; raise ValueError unless they differ by padding only.
+
+    A stale or foreign large APK would turn a code difference into a false size
+    cost, so every other entry (signatures aside) must match the control APK.
+    """
+    def content(path):
+        with zipfile.ZipFile(path) as archive:
+            infos = [i for i in archive.infolist() if not i.filename.startswith("META-INF/")]
+        pads = [i for i in infos if i.filename.startswith(LARGE_APK_PAD_PREFIX)]
+        code = {i.filename: (i.CRC, i.file_size) for i in infos if i not in pads}
+        return code, pads
+
+    large_code, pads = content(large)
+    control_code, control_pads = content(control)
+    if control_pads or large_code != control_code:
+        raise ValueError("%s is not a padded copy of %s; rebuild it with "
+                         "tools/build/make-large-apk.py" % (large, control))
+    if not pads or any(i.compress_type != zipfile.ZIP_STORED for i in pads):
+        raise ValueError("%s has no STORED padding entries" % large)
+    return {
+        "large_sha256": benchlib.sha256_file(large),
+        "large_bytes": Path(large).stat().st_size,
+        "control_sha256": benchlib.sha256_file(control),
+        "control_bytes": Path(control).stat().st_size,
+        "padding_bytes": sum(i.file_size for i in pads),
+    }
+
+
+def large_apk_metrics(docs):
+    """Pool the phase rows of every rep into `large_apk_<role>_<field>` metrics."""
+    out = {}
+    for role in LARGE_APK_ROLES:
+        for field, (category, unit, label) in LARGE_APK_FIELDS.items():
+            reps = [[row[field] for row in doc.get("rows") or [] if row["arm"] == role]
+                    for doc in docs]
+            key = "large_apk_%s_%s" % (role, field)
+            out[key] = enrich_metric(key, {
+                "category": category, "unit": unit, "direction": "lower",
+                "metric_type": "RSS" if category == "memory" else category,
+                "label": "%s: %s APK" % (label, role),
+                "samples": [v for rep in reps for v in rep],
+                "rep_p50s": [benchlib.summary(rep)["p50"] for rep in reps if rep],
+            })
+    return out
+
+
+def large_apk_size_cost(metrics, fixture):
+    """Large minus control medians: what the extra APK bytes cost."""
+    out = {"extra_mib": round((fixture["large_bytes"] - fixture["control_bytes"])
+                              / (1024.0 * 1024.0), 3)}
+    for field in LARGE_APK_FIELDS:
+        large, control = (metrics["large_apk_%s_%s" % (role, field)]["p50"]
+                          for role in LARGE_APK_ROLES)
+        out[field] = (round(large - control, 3)
+                      if large is not None and control is not None else None)
+    return out
+
+
+def validate_large_apk_report(report, samples):
+    """Return schema errors; `samples` is the expected sample count per metric."""
+    errors = []
+    if report.get("schema") != LARGE_APK_SCHEMA:
+        errors.append("schema must be %s" % LARGE_APK_SCHEMA)
+    fixture = report.get("fixture") or {}
+    for key in ("large_sha256", "control_sha256"):
+        if not _is_hex64(fixture.get(key)):
+            errors.append("fixture.%s is not a SHA-256" % key)
+    if report.get("animations") not in ("on", "off"):
+        errors.append("animations must be on or off")
+    expected = {"large_apk_%s_%s" % (role, field)
+                for role in LARGE_APK_ROLES for field in LARGE_APK_FIELDS}
+    metrics = report.get("metrics") or {}
+    if set(metrics) != expected:
+        errors.append("metric ids differ: %s" % sorted(set(metrics) ^ expected))
+    for key in sorted(expected & set(metrics)):
+        values = metrics[key].get("samples") or []
+        if len(values) != samples:
+            errors.append("%s has %d samples, expected %d" % (key, len(values), samples))
+        if not all(_is_number(v) and v > 0 for v in values):
+            errors.append("%s has a non-positive or non-numeric sample" % key)
+    return errors
+
+
+def run_large_apk_arm(args, out_path, artifacts):
+    """Measure the padded APK against counter.apk and write a separate report.
+
+    Returns the exit code. A bad fixture, a failed host gate, a failed launch or
+    a missing sample never yields PASS.
+    """
+    acos = resolve_binary("acos", args.acos)
+    acoses = {"acos": acos, "acos-art": resolve_binary("acos-art", args.acos_art, sibling=acos)}
+    large = Path(args.large_apk).resolve()
+    control = APPS / "counter.apk"
+    problems = validate_standalone_args(args)
+    missing = [str(p) for p in (*acoses.values(), control, large) if not p.is_file()]
+    if missing:
+        problems.append("missing prerequisite(s): %s (build the large APK with "
+                        "tools/build/make-large-apk.py)" % ", ".join(missing))
+    fixture = baseline = None
+    if not problems:
+        try:
+            fixture = large_apk_fixture(large, control)
+        except (OSError, ValueError, zipfile.BadZipFile) as exc:
+            problems.append(str(exc))
+    if fixture and args.compare:
+        baseline, compare_problems = standalone_baseline(args, LARGE_APK_SCHEMA, fixture)
+        problems.extend(compare_problems)
+    if problems:
+        for problem in problems:
+            print("run-metrics: %s" % problem, file=sys.stderr)
+        return 2
+    for name, env_key in (("acos", "ACOS_BIN"), ("acos-art", "ACOS_ART_BIN")):
+        os.environ[env_key] = str(acoses[name])
+    host_gate = wait_host(args.wait_host, os.environ.get("ACOS_ART_LOCK_SLOT") != "all")
+    outer_reps = args.reps or 3
+    launches = args.latency_reps or 10
+    docs, errors = [], []
+    if host_gate.get("ok"):
+        for rep in range(1, outer_reps + 1):
+            rc, doc = bench_phase(LARGE_APK_ARM, acos, artifacts, Path(artifacts) / "bench-run",
+                                  rep, launches, launches, None, args.animations,
+                                  extra_args=("--large-apk", str(large)))
+            docs.append(doc or {})
+            if not (doc or {}).get("ok"):
+                errors.append("%s rep %d failed (rc=%d): %s" % (
+                    LARGE_APK_ARM, rep, rc, "; ".join((doc or {}).get("errors") or ["no result"])))
+    else:
+        errors.append("host gate failed: %s" % "; ".join(host_gate.get("reasons") or []))
+    provenance = benchlib.provenance(REPO, binaries=list(acoses.values()), profile="release",
+                                     gate=host_gate, engine="art",
+                                     extra={"arm": LARGE_APK_ARM, "artifacts": str(artifacts)})
+    metrics = large_apk_metrics(docs)
+    report = make_report(args, LARGE_APK_ARM, acos, acoses, metrics, host_gate, provenance,
+                         fixture["large_sha256"], errors, {
+                             "schema": LARGE_APK_SCHEMA,
+                             "phases": [LARGE_APK_ARM],
+                             "fixture": fixture,
+                             "animations": args.animations,
+                             "size_cost": large_apk_size_cost(metrics, fixture),
+                             "notes": ["Opt-in large-APK arm; not part of the release metric set.",
+                                       "Large and control APKs carry the same code; size_cost is "
+                                       "the median difference."],
+                         })
+    errors.extend(validate_large_apk_report(report, outer_reps * launches))
+    print("run-metrics: size cost %s" % json.dumps(report["size_cost"], sort_keys=True))
+    return finish_standalone_report(args, out_path, report, baseline)
+
+
+def run_first_launch_arm(args, out_path, artifacts):
+    """Measure the first launch of a fresh install and write a separate report.
+
+    Each rep is one new `install.sh` prefix (about 1.7 GB, deleted afterwards)
+    and one launch. A rep without a boot-image cache hit adds no sample, so the
+    report cannot pass.
+    """
+    acos = resolve_binary("acos", args.acos)
+    acoses = {name: acos.with_name(name) for name in BINARIES}
+    control = APPS / "counter.apk"
+    problems = validate_standalone_args(args)
+    if any(getattr(args, n.replace("-", "_")) for n in BINARIES[1:]) or args.latency_reps:
+        problems.append("--arm first-launch installs the siblings of --acos and launches once "
+                        "per install; it takes only --acos and --reps")
+    if acos.parent.name not in ("release", "debug"):
+        problems.append("--acos must be in a cargo release/ or debug/ directory")
+    missing = [str(p) for p in (*acoses.values(), control) if not p.is_file()]
+    if not shutil.which("javac"):
+        missing.append("javac (a fresh install compiles its guest code; the metrics "
+                       "container has none, so run this arm on the Host)")
+    if missing:
+        problems.append("missing prerequisite(s): %s" % ", ".join(missing))
+    fixture = baseline = None
+    if not problems:
+        fixture = {"control_sha256": benchlib.sha256_file(control)}
+        if args.compare:
+            baseline, problems = standalone_baseline(args, FIRST_LAUNCH_SCHEMA, fixture)
+    if problems:
+        for problem in problems:
+            print("run-metrics: %s" % problem, file=sys.stderr)
+        return 2
+    host_gate = wait_host(args.wait_host, os.environ.get("ACOS_ART_LOCK_SLOT") != "all")
+    reps = args.reps or 5
+    rows, errors = [], []
+    if host_gate.get("ok"):
+        for rep in range(1, reps + 1):
+            rc, doc = bench_phase(FIRST_LAUNCH_ARM, acos, artifacts, Path(artifacts) / "bench-run",
+                                  rep, 1, 1, None, args.animations)
+            doc = doc or {}
+            rows.extend(doc.get("rows") or [])
+            if not doc.get("ok"):
+                errors.append("%s rep %d failed (rc=%d): %s" % (
+                    FIRST_LAUNCH_ARM, rep, rc, "; ".join(doc.get("errors") or ["no result"])))
+    else:
+        errors.append("host gate failed: %s" % "; ".join(host_gate.get("reasons") or []))
+    if len(rows) != reps:
+        errors.append("%d of %d first launches measured" % (len(rows), reps))
+    metrics = {
+        key: enrich_metric(key, {
+            "category": "latency", "unit": "ms", "direction": "lower",
+            "metric_type": "latency", "state": "cold", "label": label,
+            "samples": [row[key] for row in rows],
+        }) for key, label in FIRST_LAUNCH_METRICS.items()}
+    provenance = benchlib.provenance(REPO, binaries=list(acoses.values()),
+                                     profile=acos.parent.name, gate=host_gate, engine="art",
+                                     extra={"arm": FIRST_LAUNCH_ARM, "artifacts": str(artifacts)})
+    report = make_report(args, FIRST_LAUNCH_ARM, acos, acoses, metrics, host_gate, provenance,
+                         fixture["control_sha256"], errors, {
+                             "schema": FIRST_LAUNCH_SCHEMA,
+                             "phases": [FIRST_LAUNCH_ARM],
+                             "fixture": fixture,
+                             "animations": args.animations,
+                             "notes": ["Opt-in first-launch arm; not part of the release metric set.",
+                                       "m3_cold_start_ms keeps its definition: it still includes the "
+                                       "boot-image build. install_boot_image_ms shows where that "
+                                       "cost moved."],
+                         })
+    return finish_standalone_report(args, out_path, report, baseline)
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description="ACOS unified metrics runner")
     parser.add_argument("--tier", choices=["pr", "release", "ab", "modules"],
@@ -2830,7 +3114,11 @@ def build_parser():
     parser.add_argument("--accept-baseline")
     parser.add_argument("--emit-release")
     parser.add_argument("--allow-partial-baseline", action="store_true")
-    parser.add_argument("--arm", choices=MODULE_ARMS)
+    parser.add_argument("--arm", choices=MODULE_ARMS + STANDALONE_ARMS,
+                        help="a --tier modules arm, or a standalone arm (%s)"
+                             % ", ".join(STANDALONE_ARMS))
+    parser.add_argument("--large-apk", default=str(APPS / "counter-large.apk"),
+                        help="padded APK for --arm large-apk")
     parser.add_argument("--batch")
     parser.add_argument("--concurrency", type=int)
     parser.add_argument("--out")
@@ -2860,6 +3148,10 @@ def main(argv=None):
     out_path = Path(args.out) if args.out else (base_artifacts / "report.json")
     if args.tier == "modules":
         return run_modules_tier(args, out_path, base_artifacts)
+    if args.arm == LARGE_APK_ARM:
+        return run_large_apk_arm(args, out_path, base_artifacts)
+    if args.arm == FIRST_LAUNCH_ARM:
+        return run_first_launch_arm(args, out_path, base_artifacts)
     acos = resolve_binary("acos", args.acos)
     acos_art = resolve_binary("acos-art", args.acos_art, sibling=acos)
     acos_mcp = resolve_binary("acos-mcp", args.acos_mcp, sibling=acos)

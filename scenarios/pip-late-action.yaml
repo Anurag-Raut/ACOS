@@ -1,0 +1,57 @@
+# A tap on a PiP menu action settles on the picture that shows the reaction of
+# the app, here 800 ms after the broadcast. The assertion reads the tree of the
+# tap reply, with no wait_for in between. The negative twin
+# negative-pip-action-no-reaction uses an app that never reacts.
+version: 1
+name: pip-late-action
+description: >-
+  Tap the PiP Pause action of an app that reacts 800 ms later; the settled
+  reply must show the reaction.
+app: fixtures/build/apps/pip-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+animations: off
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: multiwindow
+    profile: real
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.pip/.PipActivity
+      clear_state: true
+      extras:
+        reaction_delay_ms: {type: long, value: 800}
+  - tap: {selector: {id: btn_params}}
+  - tap: {selector: {id: btn_enter}}
+  - wait_for:
+      selector: {id: pip_state, text: {contains: "inPip=true"}}
+      timeout_ms: 10000
+  - tap: {x: 600, y: 2000}
+  - service_ctl:
+      module: multiwindow
+      op: status
+      expect:
+        ok: true
+        value:
+          pip:
+            menu_open: true
+  - tap: {x: 664, y: 2232, expect_change: true}
+  - assert_text:
+      selector: {id: pip_state}
+      text: {contains: "fired=1"}
+  - assert_no_crash: {}

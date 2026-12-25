@@ -44,7 +44,7 @@ pub enum TypedValue {
     Attribute(u32),
     String(String),
     Float(f32),
-    Dimension { value: f32, unit: String },
+    Dimension { value: f32, unit: String, raw: u32 },
     Fraction { value: f32, unit: String },
     IntDec(i32),
     IntHex(u32),
@@ -65,7 +65,7 @@ impl TypedValue {
             TypedValue::Attribute(a) => format!("?{a:#010x}"),
             TypedValue::String(s) => s.clone(),
             TypedValue::Float(f) => f.to_string(),
-            TypedValue::Dimension { value, unit } => format!("{value}{unit}"),
+            TypedValue::Dimension { value, unit, .. } => format!("{value}{unit}"),
             TypedValue::Fraction { value, unit } => format!("{value}{unit}"),
             TypedValue::IntDec(i) => i.to_string(),
             TypedValue::IntHex(h) => format!("0x{h:08x}"),
@@ -294,7 +294,7 @@ fn decode_value(pool: &StringPool, data_type: u8, data: u32) -> TypedValue {
         TYPE_FLOAT => TypedValue::Float(f32::from_bits(data)),
         TYPE_DIMENSION => {
             let (value, unit) = complex_to_float(data, &DIMENSION_UNITS);
-            TypedValue::Dimension { value, unit }
+            TypedValue::Dimension { value, unit, raw: data }
         }
         TYPE_FRACTION => {
             let (value, unit) = complex_to_float(data, &FRACTION_UNITS);

@@ -90,7 +90,7 @@ pub const PAGE: u32 = 4096;
 
 /// The ACOS image-format version. Bump when the recipe, the flags or the
 /// on-disk layout changes: every cached entry then misses once and is rebuilt.
-pub const IMAGE_FORMAT_VERSION: u32 = 1;
+pub const IMAGE_FORMAT_VERSION: u32 = 2;
 /// Cache manifest identity (independent of [`IMAGE_FORMAT_VERSION`]).
 pub const CACHE_FORMAT: &str = "acos-art-boot-image/1";
 /// Entry directories kept in the cache (current + one previous input set).
@@ -301,16 +301,24 @@ pub fn resolve(root: &ArtRoot) -> Result<Resolution> {
                 report,
             })
         }
-        (Mode::Lz4, None) => Ok(Resolution {
-            image: None,
-            report: BootImageReport::lz4(Some(format!("{ENV_BOOT_IMAGE}=lz4"))),
-        }),
+        (Mode::Lz4, None) => {
+            validate_lz4_image(root)?;
+            Ok(Resolution {
+                image: None,
+                report: BootImageReport::lz4(Some(format!("{ENV_BOOT_IMAGE}=lz4"))),
+            })
+        }
         (Mode::SharedFixed, None) => match ensure_fixed(root) {
             Ok(plan) => Ok(Resolution {
                 report: plan.report.clone(),
                 image: Some(plan),
             }),
             Err(error) if !explicit_knob => {
+                if let Err(lz4_error) = validate_lz4_image(root) {
+                    return Err(Error::Layout(format!(
+                        "{error}; fallback lz4 boot image is unusable: {lz4_error}"
+                    )));
+                }
                 // The default must never be less available than LZ4 was: fall
                 // back, log it, and say so in the launch reply.
                 let reason = format!("shared-fixed build failed: {error}");
@@ -334,6 +342,63 @@ pub fn resolve(root: &ArtRoot) -> Result<Resolution> {
             })
         }
     }
+}
+
+/// Fill the `shared-fixed` cache without a guest (`acos-art warm-boot-image`).
+///
+/// It runs the launch's own preparation steps and [`resolve`], so the entry it
+/// leaves is the one the next launch looks up. Only a cached default image is a
+/// success: the LZ4 fallback or an environment override is an error, because
+/// the next launch would still pay the build.
+pub fn warm(root: &ArtRoot) -> Result<BootImageReport> {
+    root.ensure_data()?;
+    root.ensure_linkerconfig(false)?;
+    root.ensure_classpath_env(false)?;
+    require_cached(resolve(root)?.report)
+}
+
+fn require_cached(report: BootImageReport) -> Result<BootImageReport> {
+    if report.mode == Mode::SharedFixed.as_str()
+        && matches!(report.cache.as_str(), "built" | "hit")
+    {
+        Ok(report)
+    } else {
+        Err(Error::Layout(format!(
+            "no cached shared-fixed image ({})",
+            report.line()
+        )))
+    }
+}
+
+/// Refuse a sysroot LZ4 boot image that predates the ACOS image format.
+pub fn validate_lz4_image(root: &ArtRoot) -> Result<()> {
+    validate_lz4_at(&root.sysroot)
+}
+
+fn validate_lz4_at(sysroot: &Path) -> Result<()> {
+    let dir = sysroot.join("bootimg");
+    let manifest = dir.join("MANIFEST.txt");
+    let art = dir.join("x86_64/boot.art");
+    let oat = dir.join("x86_64/boot.oat");
+    let manifest_text = fs::read_to_string(&manifest).ok();
+    let suffix = format!(", format {IMAGE_FORMAT_VERSION}");
+    let format_ok = manifest_text
+        .as_deref()
+        .is_some_and(|text| text.lines().any(|line| line.trim_end().ends_with(&suffix)));
+    if format_ok && art.is_file() && oat.is_file() {
+        return Ok(());
+    }
+    let found = match manifest_text {
+        Some(text) => text.trim().lines().last().unwrap_or("empty manifest").to_string(),
+        None => "no usable MANIFEST.txt".to_string(),
+    };
+    Err(Error::Layout(format!(
+        "lz4 boot image at {} is missing or old ({found}); this build needs format {IMAGE_FORMAT_VERSION} \
+         with the ACOS VarHandle repair. Rebuild it with `acos-art build-image --out {} --force` \
+         (or run tools/fetch/art-sysroot.sh).",
+        dir.display(),
+        dir.display()
+    )))
 }
 
 impl Resolution {
@@ -1203,6 +1268,17 @@ pub fn build_to(root: &ArtRoot, out: &Path, image_format: &str, base: u32) -> Re
             named.join("boot.art").display()
         )));
     }
+    let report = crate::oat_repair::repair_dir(&named)?;
+    eprintln!(
+        "acos-art: dex2oat64: repaired {} VarHandle slow paths",
+        report.repaired
+    );
+    if report.unrepaired > 0 {
+        eprintln!(
+            "acos-art: warning: {} call-shaped VarHandle site(s) did not match the repair pattern",
+            report.unrepaired
+        );
+    }
     Ok(BuildReport {
         elapsed_ms,
         jars: jars.len(),
@@ -1289,6 +1365,45 @@ mod tests {
         assert!(err.to_string().contains("no x86_64/boot.art"), "got {err}");
     }
 
+    fn lz4_sysroot(tag: &str, manifest: Option<&str>) -> PathBuf {
+        let sysroot = scratch(tag).join("sysroot");
+        let bootimg = sysroot.join("bootimg");
+        fs::create_dir_all(bootimg.join("x86_64")).unwrap();
+        fs::write(bootimg.join("x86_64/boot.art"), b"art").unwrap();
+        fs::write(bootimg.join("x86_64/boot.oat"), b"oat").unwrap();
+        if let Some(text) = manifest {
+            fs::write(bootimg.join("MANIFEST.txt"), text).unwrap();
+        }
+        sysroot
+    }
+
+    #[test]
+    fn a_format_2_lz4_image_is_accepted() {
+        let sysroot = lz4_sysroot(
+            "lz4-ok",
+            Some("boot image for android-34 x86_64 built unix:1 from 35 boot classpath jars, format 2\n"),
+        );
+        validate_lz4_at(&sysroot).unwrap();
+    }
+
+    #[test]
+    fn an_old_or_missing_lz4_image_is_refused() {
+        for (tag, manifest) in [
+            (
+                "lz4-old",
+                Some("boot image for android-34 x86_64 built unix:1 from 35 boot classpath jars\n"),
+            ),
+            ("lz4-absent", None),
+        ] {
+            let sysroot = lz4_sysroot(tag, manifest);
+            let err = validate_lz4_at(&sysroot).expect_err("old lz4 image must be refused");
+            assert!(matches!(err, Error::Layout(_)), "got {err}");
+            let text = err.to_string();
+            assert!(text.contains("lz4 boot image"), "got {text}");
+            assert!(text.contains("format 2"), "got {text}");
+        }
+    }
+
     #[test]
     fn cold_miss_builds_and_the_second_run_hits() {
         let cache = scratch("cold-then-hit");
@@ -1320,6 +1435,28 @@ mod tests {
             pointer.contains("00000000000000aa"),
             "pointer names the entry: {pointer}"
         );
+    }
+
+    #[test]
+    fn warming_accepts_only_a_cached_default_image() {
+        let report = |mode: &str, cache: &str| BootImageReport {
+            mode: mode.into(),
+            cache: cache.into(),
+            ..BootImageReport::default()
+        };
+        for cache in ["built", "hit"] {
+            let kept = require_cached(report("shared-fixed", cache)).unwrap();
+            assert!(kept.line().contains(&format!("cache={cache}")));
+        }
+        for (mode, cache) in [
+            ("lz4", "fallback"),
+            ("lz4", "none"),
+            ("shared-fixed", "external"),
+            ("shared-aslr", "built"),
+        ] {
+            let error = require_cached(report(mode, cache)).expect_err(cache);
+            assert!(error.to_string().contains(&format!("cache={cache}")));
+        }
     }
 
     #[test]

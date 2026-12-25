@@ -8,4 +8,5 @@
     <string name="stop_svc_b">Stop svc B</string>
     <string name="idle">A</string>
     <string name="state_inc">State +1</string>
+    <string name="finish_a2">Finish A2</string>
 </resources>
