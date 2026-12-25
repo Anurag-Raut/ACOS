@@ -1,6 +1,29 @@
 # ACOS — Status
 
-**As of 2026-12-25, HEAD `f9306c362` (v0.11.1 release candidate, `release/0.11.1`)**
+**As of 2026-12-25, HEAD `04acfcf55` (v0.12 split-APK development, branch `v0120/splits`)**
+
+## v0.12 split-APK development (2026-12-25)
+
+- **New:** apps that ship as a base APK plus config and feature splits now run on
+  the ART path. Inputs: multiple APK paths, one `.apks`/`.xapk`/`.apkm` archive,
+  or a folder of APKs. Supported in `acos launch`, `acos inspect`, `acos verify`,
+  scenario YAML, MCP (`apk` plus `splits`), and ADB commits
+  (`install-multiple`, `install-create/_write/_commit/_abandon`).
+- **Split checks:** package name, version code, signer, single base, duplicate
+  split name, required splits, and ABI gate match Android rules. Archive
+  selection picks ABI/density/locale splits for the Session and reports selected
+  and skipped splits.
+- **Runtime:** `ApplicationInfo`/`PackageInfo` split fields, split DEX,
+  resources, assets, native libraries, and components declared in feature splits
+  load through the stock ART framework. `--replace` keeps app data with a
+  different split set.
+- **Known limits (v0.12 branch):** split APKs need the ART engine. Pocket Casts
+  reports an honest `UNSUPPORTED_ANDROID_API` for
+  `IMediaRouterService.getSystemRoutes` at launch. The frozen Rust VM does not
+  run split packages. The corpus editor APK and `testlab` APKs are build
+  prerequisites for two crate test targets (see `fixtures/build` and
+  `.cache/corpus`).
+- **Evidence:** `results/handoff/V012-SPLITS/REPORT.md`.
 
 ## v0.11.1 release candidate (2026-12-25)
 
