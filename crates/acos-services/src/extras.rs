@@ -1091,6 +1091,120 @@ impl ServiceObject for RestrictionsService {
 }
 
 // ---------------------------------------------------------------------------
+// IDeviceIdleController ("deviceidle")
+// ---------------------------------------------------------------------------
+
+/// Descriptor of `android.os.IDeviceIdleController`.
+pub const DEVICEIDLE_DESCRIPTOR: &str = "android.os.IDeviceIdleController";
+const DEVICEIDLE_ADD_POWER_SAVE_WHITELIST_APP: u32 = 1;
+const DEVICEIDLE_ADD_POWER_SAVE_WHITELIST_APPS: u32 = 2;
+const DEVICEIDLE_REMOVE_POWER_SAVE_WHITELIST_APP: u32 = 3;
+const DEVICEIDLE_REMOVE_SYSTEM_POWER_WHITELIST_APP: u32 = 4;
+const DEVICEIDLE_RESTORE_SYSTEM_POWER_WHITELIST_APP: u32 = 5;
+const DEVICEIDLE_GET_REMOVED_SYSTEM_POWER_WHITELIST_APPS: u32 = 6;
+const DEVICEIDLE_GET_SYSTEM_POWER_WHITELIST_EXCEPT_IDLE: u32 = 7;
+const DEVICEIDLE_GET_SYSTEM_POWER_WHITELIST: u32 = 8;
+const DEVICEIDLE_GET_USER_POWER_WHITELIST: u32 = 9;
+const DEVICEIDLE_GET_FULL_POWER_WHITELIST_EXCEPT_IDLE: u32 = 10;
+const DEVICEIDLE_GET_FULL_POWER_WHITELIST: u32 = 11;
+const DEVICEIDLE_GET_APP_ID_WHITELIST_EXCEPT_IDLE: u32 = 12;
+const DEVICEIDLE_GET_APP_ID_WHITELIST: u32 = 13;
+const DEVICEIDLE_GET_APP_ID_USER_WHITELIST: u32 = 14;
+const DEVICEIDLE_GET_APP_ID_TEMP_WHITELIST: u32 = 15;
+const DEVICEIDLE_IS_POWER_SAVE_WHITELIST_EXCEPT_IDLE_APP: u32 = 16;
+const DEVICEIDLE_IS_POWER_SAVE_WHITELIST_APP: u32 = 17;
+const DEVICEIDLE_ADD_POWER_SAVE_TEMP_WHITELIST_APP: u32 = 18;
+const DEVICEIDLE_ADD_POWER_SAVE_TEMP_WHITELIST_APP_FOR_MMS: u32 = 19;
+const DEVICEIDLE_ADD_POWER_SAVE_TEMP_WHITELIST_APP_FOR_SMS: u32 = 20;
+const DEVICEIDLE_WHITELIST_APP_TEMPORARILY: u32 = 21;
+const DEVICEIDLE_EXIT_IDLE: u32 = 22;
+const DEVICEIDLE_SET_PRE_IDLE_TIMEOUT_MODE: u32 = 23;
+const DEVICEIDLE_RESET_PRE_IDLE_TIMEOUT_MODE: u32 = 24;
+
+/// `android.os.IDeviceIdleController`: a fresh device with no power-save
+/// whitelist entries and no idle restriction active.
+#[derive(Debug, Default)]
+pub struct DeviceIdleService;
+
+impl DeviceIdleService {
+    /// New handler.
+    #[must_use]
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl ServiceObject for DeviceIdleService {
+    fn call(
+        &mut self,
+        interface: &str,
+        method: &MethodInfo,
+        _args: &[Value],
+    ) -> Result<CallResult> {
+        Err(unsupported(interface, method))
+    }
+
+    fn raw_transact(
+        &mut self,
+        interface: &str,
+        code: u32,
+        data: &mut acos_parcel::Parcel,
+        reply: &mut acos_parcel::Parcel,
+    ) -> Result<bool> {
+        if interface != DEVICEIDLE_DESCRIPTOR {
+            return Ok(false);
+        }
+        match code {
+            DEVICEIDLE_GET_REMOVED_SYSTEM_POWER_WHITELIST_APPS
+            | DEVICEIDLE_GET_SYSTEM_POWER_WHITELIST_EXCEPT_IDLE
+            | DEVICEIDLE_GET_SYSTEM_POWER_WHITELIST
+            | DEVICEIDLE_GET_USER_POWER_WHITELIST
+            | DEVICEIDLE_GET_FULL_POWER_WHITELIST_EXCEPT_IDLE
+            | DEVICEIDLE_GET_FULL_POWER_WHITELIST => {
+                crate::exception::write_no_exception(reply);
+                reply.write_string16_array(Some(&[]))?;
+                Ok(true)
+            }
+            DEVICEIDLE_GET_APP_ID_WHITELIST_EXCEPT_IDLE
+            | DEVICEIDLE_GET_APP_ID_WHITELIST
+            | DEVICEIDLE_GET_APP_ID_USER_WHITELIST
+            | DEVICEIDLE_GET_APP_ID_TEMP_WHITELIST => {
+                crate::exception::write_no_exception(reply);
+                reply.write_int32_array(Some(&[]))?;
+                Ok(true)
+            }
+            DEVICEIDLE_IS_POWER_SAVE_WHITELIST_EXCEPT_IDLE_APP
+            | DEVICEIDLE_IS_POWER_SAVE_WHITELIST_APP => {
+                let _ = data.read_string16_lenient();
+                crate::exception::write_no_exception(reply);
+                reply.write_int32(0);
+                Ok(true)
+            }
+            DEVICEIDLE_ADD_POWER_SAVE_WHITELIST_APP
+            | DEVICEIDLE_ADD_POWER_SAVE_WHITELIST_APPS
+            | DEVICEIDLE_REMOVE_POWER_SAVE_WHITELIST_APP
+            | DEVICEIDLE_REMOVE_SYSTEM_POWER_WHITELIST_APP
+            | DEVICEIDLE_RESTORE_SYSTEM_POWER_WHITELIST_APP
+            | DEVICEIDLE_ADD_POWER_SAVE_TEMP_WHITELIST_APP
+            | DEVICEIDLE_ADD_POWER_SAVE_TEMP_WHITELIST_APP_FOR_MMS
+            | DEVICEIDLE_ADD_POWER_SAVE_TEMP_WHITELIST_APP_FOR_SMS
+            | DEVICEIDLE_WHITELIST_APP_TEMPORARILY
+            | DEVICEIDLE_EXIT_IDLE
+            | DEVICEIDLE_SET_PRE_IDLE_TIMEOUT_MODE
+            | DEVICEIDLE_RESET_PRE_IDLE_TIMEOUT_MODE => {
+                crate::exception::write_exception(
+                    reply,
+                    crate::exception::EX_UNSUPPORTED_OPERATION,
+                    "device idle whitelist and mode changes are not supported on ACOS",
+                )?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // ILocationManager ("location")
 // ---------------------------------------------------------------------------
 
