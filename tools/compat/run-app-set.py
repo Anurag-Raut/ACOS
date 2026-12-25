@@ -392,6 +392,7 @@ MIN_GLYPH_LINE_PX = 21
 
 TARGET_WAIT_SECS = 6.0
 TARGET_POLL_SECS = 0.25
+PLACEHOLDER_SETTLE_TIMEOUT_MS = 3000
 
 
 def _clip_rect(rect, width, height):
@@ -936,6 +937,9 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_win
     if unchecked:
         return "TEXT_UNVERIFIED", "%d covered text(s) not checked, first: %s" % (
             len(unchecked), unchecked[0])
+    full_stats = pixel_region_stats(image, (0, 0, width, height))
+    if full_stats is not None and full_stats[1] < 2:
+        return "UNIFORM_SCREEN", "screenshot %dx%d is one colour" % (width, height)
     return None
 
 CHROMIUM_ERROR_MARKERS = (
@@ -1018,6 +1022,79 @@ def has_placeholder_frame(value):
     if isinstance(value, list):
         return any(has_placeholder_frame(v) for v in value)
     return False
+
+
+def settle_unsettled_problem(result, label):
+    if not isinstance(result, dict):
+        return "%s has no result" % label
+    settle = result.get("settle")
+    if not isinstance(settle, dict):
+        return "%s has no settle block" % label
+    settled = settle.get("settled")
+    if not isinstance(settled, bool):
+        return "%s settle block has no settled flag" % label
+    if settled:
+        return None
+    endless = (
+        settle.get("animating") is True
+        or bool(settle.get("infinite_animators"))
+        or bool(settle.get("active_view_animations"))
+    )
+    if endless:
+        return None
+    reason = settle.get("reason") or settle.get("frame_block") or "unsettled"
+    return "%s is not settled (%s)" % (label, reason)
+
+
+def reobserve_placeholder_problem(envelope, node_count, placeholder):
+    if placeholder:
+        return "placeholder frame after a second observation"
+    if node_count == 0:
+        return "empty tree after a second observation"
+    return settle_unsettled_problem((envelope or {}).get("result"),
+                                    "the second observation")
+
+
+def last_observation_problem(envelope):
+    result = (envelope or {}).get("result")
+    if not isinstance(result, dict):
+        return "the last observation has no result"
+    settle = result.get("settle")
+    if not isinstance(settle, dict):
+        return "the last observation has no settle block"
+    settled = settle.get("settled")
+    if not isinstance(settled, bool):
+        return "the last observation settle block has no settled flag"
+    frame = result.get("frame")
+    screenshot = result.get("screenshot")
+    frame_seq = frame.get("frame_seq") if isinstance(frame, dict) else None
+    frame_bound = (
+        settle.get("frame_bound") is not False
+        and isinstance(frame, dict)
+        and isinstance(frame_seq, int)
+        and not isinstance(frame_seq, bool)
+        and frame_seq > 0
+        and isinstance(frame.get("md5"), str)
+        and bool(frame.get("md5"))
+        and frame.get("meaningful") is not False
+        and frame.get("placeholder") is not True
+        and isinstance(screenshot, dict)
+        and isinstance(screenshot.get("frame_seq"), int)
+        and not isinstance(screenshot.get("frame_seq"), bool)
+        and screenshot.get("frame_seq") > 0
+        and isinstance(screenshot.get("width"), int)
+        and not isinstance(screenshot.get("width"), bool)
+        and screenshot.get("width") > 0
+        and isinstance(screenshot.get("height"), int)
+        and not isinstance(screenshot.get("height"), bool)
+        and screenshot.get("height") > 0
+        and isinstance(screenshot.get("bytes"), int)
+        and not isinstance(screenshot.get("bytes"), bool)
+        and screenshot.get("bytes") > 0
+    )
+    if not frame_bound:
+        return "the last observation has no bound frame"
+    return settle_unsettled_problem(result, "the last observation")
 
 
 def initial_outcome(node_count, placeholder):
@@ -1884,22 +1961,34 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
         end_session(acos, env, pids)
         return "degraded", "SESSION_REUSED", "launch returned the Session of an earlier launch"
 
-    placeholder = has_placeholder_frame(launch_env.get("result", launch_env))
+    reobserve_placeholder = has_placeholder_frame(launch_env.get("result", launch_env))
+    placeholder = False
+    if reobserve_placeholder:
+        evidence["second_observation_needed"] = True
     final_result = None
 
     # Observe the full tree. Return (bad outcome or None, tap selectors).
     def observe_targets():
-        nonlocal placeholder
+        nonlocal placeholder, reobserve_placeholder
+        obs_args = ["session", "observe", "--session", "s_cli", "--tree", "--full",
+                    "--json"]
+        if reobserve_placeholder:
+            obs_args += ["--settle-timeout-ms", str(PLACEHOLDER_SETTLE_TIMEOUT_MS)]
         _rc, obs_env, obs_err, obs_to = run_cli(
-            acos, ["session", "observe", "--session", "s_cli", "--tree", "--full",
-                   "--json"], env, min(timeout, 120))
+            acos, obs_args, env, min(timeout, 120))
         ok, code, message = env_status(obs_env, obs_to)
         if not ok:
             record_envelope(evidence, obs_env, code, message or obs_err)
             return (classify(code, message, "degraded"), code,
                     one_line(message or obs_err)), []
-        placeholder = placeholder or has_placeholder_frame(obs_env.get("result", obs_env))
+        obs_placeholder = has_placeholder_frame(obs_env.get("result", obs_env))
         nodes = tree_nodes(obs_env)
+        if reobserve_placeholder:
+            reobserve_placeholder = False
+            problem = reobserve_placeholder_problem(obs_env, len(nodes), obs_placeholder)
+            if problem is not None:
+                return ("degraded", "PLACEHOLDER_CONTENT", problem), []
+        placeholder = placeholder or obs_placeholder
         bad = initial_outcome(len(nodes), placeholder)
         if bad is not None:
             return bad, []
@@ -1952,6 +2041,10 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
             final_result = "degraded"
             return "degraded", classify(code, message, "degraded"), one_line(
                 message or shot_err)
+        observation_problem = last_observation_problem(shot_env)
+        if observation_problem is not None:
+            final_result = "degraded"
+            return "degraded", "OBSERVATION_UNSETTLED", observation_problem
         placeholder = placeholder or has_placeholder_frame(
             shot_env.get("result", shot_env))
         shot_nodes = tree_nodes(shot_env)

@@ -131,11 +131,15 @@ SHARE="$PREFIX/share/acos"
 FINAL_DEST="$SHARE/$VERSION"
 STAGE=
 STAGE_INSTALL=
+STRIP_DIR=
 OLD_BACKUP=
 cleanup_install() {
     local rc=$?
     if [ -n "$STAGE_INSTALL" ] && [ -d "$STAGE_INSTALL" ]; then
         rm -rf -- "$STAGE_INSTALL"
+    fi
+    if [ -n "$STRIP_DIR" ] && [ -d "$STRIP_DIR" ]; then
+        rm -rf -- "$STRIP_DIR"
     fi
     if [ -n "$OLD_BACKUP" ] && [ -d "$OLD_BACKUP" ]; then
         if [ ! -e "$FINAL_DEST" ]; then
@@ -198,8 +202,8 @@ if [ "$STRIP" -eq 1 ]; then
         esac
     fi
     mkdir -p "$PREFIX"
-    INSTALL_BIN_DIR=$(mktemp -d "$PREFIX/.acos-strip.XXXXXX")
-    trap 'rm -rf -- "$INSTALL_BIN_DIR"' EXIT
+    STRIP_DIR=$(mktemp -d "$PREFIX/.acos-strip.XXXXXX")
+    INSTALL_BIN_DIR="$STRIP_DIR"
     for bin in "${BINS[@]}"; do
         # One private copy feeds the hash, the archive and the strip, so a build
         # that replaces the binary meanwhile cannot mix two versions.

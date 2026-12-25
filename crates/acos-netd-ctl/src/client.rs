@@ -322,11 +322,60 @@ impl Client {
 
     /// Stop the supervisors of other builds that nobody uses any more, so that a
     /// rebuild or an upgrade leaves no relay behind.
-    fn stop_unused_builds() {
-        let Ok(entries) = std::fs::read_dir(default_state_root()) else {
+    fn raw_json(&mut self, line: &str) -> Result<serde_json::Value, ProtoError> {
+        self.stream.write_all(line.as_bytes()).map_err(io)?;
+        self.stream.flush().map_err(io)?;
+        let mut reply_line = String::new();
+        BufReader::new(self.stream.try_clone().map_err(io)?)
+            .read_line(&mut reply_line)
+            .map_err(io)?;
+        if reply_line.trim().is_empty() {
+            return Err(ProtoError {
+                code: ErrorCode::SupervisorGone,
+                message: "the supervisor closed the connection".into(),
+            });
+        }
+        serde_json::from_str(reply_line.trim_end()).map_err(|e| ProtoError {
+            code: ErrorCode::Io,
+            message: format!("reply: {e} ({reply_line:?})"),
+        })
+    }
+
+    fn stop_legacy_supervisor(root: &std::path::Path, own: &std::path::Path) {
+        if own == root {
+            return;
+        }
+        let Ok(client) = Self::connect_at(&root.join(NETD_SOCK)) else {
             return;
         };
+        let Ok(mut client) = client.with_io_timeout(Duration::from_secs(1)) else {
+            return;
+        };
+        for attempt in 0..2 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            let Ok(reply) = client.raw_json("{\"op\":\"status\"}\n") else {
+                return;
+            };
+            let idle = reply.get("ok").and_then(serde_json::Value::as_bool) == Some(true)
+                && reply
+                    .pointer("/status/sessions")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(Vec::is_empty);
+            if !idle {
+                return;
+            }
+        }
+        let _ = client.raw_json("{\"op\":\"shutdown\"}\n");
+    }
+
+    fn stop_unused_builds() {
+        let root = default_state_root();
         let own = state_dir();
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            return;
+        };
         for entry in entries.flatten() {
             if entry.path() == own {
                 continue;
@@ -340,6 +389,7 @@ impl Client {
                 })
             });
         }
+        Self::stop_legacy_supervisor(&root, &own);
     }
 
     fn start_supervisor() -> Result<(), ProtoError> {
@@ -1104,5 +1154,103 @@ mod tests {
         assert_eq!(error.code, ErrorCode::Io);
         assert!(error.message.contains("join token"), "{}", error.message);
         handle.join().expect("server thread");
+    }
+
+    fn legacy_server(
+        root: PathBuf,
+        statuses: Vec<serde_json::Value>,
+    ) -> std::thread::JoinHandle<Vec<serde_json::Value>> {
+        std::fs::create_dir_all(&root).expect("root");
+        let listener = std::os::unix::net::UnixListener::bind(root.join(NETD_SOCK))
+            .expect("bind legacy socket");
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut writer = stream;
+            let mut seen: Vec<serde_json::Value> = Vec::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).expect("read") == 0 {
+                    break;
+                }
+                let request: serde_json::Value =
+                    serde_json::from_str(line.trim_end()).expect("request json");
+                let op = request["op"].as_str().unwrap_or_default().to_string();
+                seen.push(request);
+                let reply = if op == "status" {
+                    let index = seen.iter().filter(|r| r["op"] == "status").count() - 1;
+                    let sessions = statuses.get(index).cloned().unwrap_or_else(|| serde_json::json!([]));
+                    serde_json::json!({"ok": true, "status": {"sessions": sessions}})
+                } else {
+                    serde_json::json!({"ok": true})
+                };
+                writer
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .expect("write reply");
+                if op == "shutdown" {
+                    break;
+                }
+            }
+            seen
+        })
+    }
+
+    #[test]
+    fn legacy_root_supervisor_is_stopped_only_after_two_idle_status_replies() {
+        let base = std::env::temp_dir().join(format!("acos-netd-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let own = root.join("own-build");
+        let handle = legacy_server(root.clone(), vec![serde_json::json!([]), serde_json::json!([])]);
+        Client::stop_legacy_supervisor(&root, &own);
+        let seen = handle.join().expect("server");
+        let ops: Vec<&str> = seen.iter().filter_map(|r| r["op"].as_str()).collect();
+        assert_eq!(ops, vec!["status", "status", "shutdown"]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_root_supervisor_with_a_session_is_not_stopped() {
+        let base = std::env::temp_dir().join(format!("acos-netd-legacy-busy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let own = root.join("own-build");
+        let handle = legacy_server(
+            root.clone(),
+            vec![
+                serde_json::json!([{"name": "live"}]),
+                serde_json::json!([]),
+            ],
+        );
+        Client::stop_legacy_supervisor(&root, &own);
+        let seen = handle.join().expect("server");
+        let ops: Vec<&str> = seen.iter().filter_map(|r| r["op"].as_str()).collect();
+        assert_eq!(ops, vec!["status"]);
+        let _ = std::fs::remove_dir_all(&base);
+
+        let base = std::env::temp_dir().join(format!("acos-netd-legacy-busy2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let own = root.join("own-build");
+        let handle = legacy_server(
+            root.clone(),
+            vec![
+                serde_json::json!([]),
+                serde_json::json!([{"name": "live"}]),
+            ],
+        );
+        Client::stop_legacy_supervisor(&root, &own);
+        let seen = handle.join().expect("server");
+        let ops: Vec<&str> = seen.iter().filter_map(|r| r["op"].as_str()).collect();
+        assert_eq!(ops, vec!["status", "status"]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_root_supervisor_is_not_contacted_when_it_is_the_own_state_dir() {
+        let base = std::env::temp_dir().join(format!("acos-netd-legacy-own-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        Client::stop_legacy_supervisor(&base.join("missing-root"), &base.join("missing-root"));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

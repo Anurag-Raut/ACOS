@@ -1268,8 +1268,17 @@ pub fn build_to(root: &ArtRoot, out: &Path, image_format: &str, base: u32) -> Re
             named.join("boot.art").display()
         )));
     }
-    let repaired = crate::oat_repair::repair_dir(&named)?;
-    eprintln!("acos-art: dex2oat64: repaired {repaired} VarHandle slow paths");
+    let report = crate::oat_repair::repair_dir(&named)?;
+    eprintln!(
+        "acos-art: dex2oat64: repaired {} VarHandle slow paths",
+        report.repaired
+    );
+    if report.unrepaired > 0 {
+        eprintln!(
+            "acos-art: warning: {} call-shaped VarHandle site(s) did not match the repair pattern",
+            report.unrepaired
+        );
+    }
     Ok(BuildReport {
         elapsed_ms,
         jars: jars.len(),

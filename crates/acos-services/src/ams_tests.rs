@@ -4465,6 +4465,212 @@
     }
 
     #[test]
+    fn finish_receiver_matches_only_its_binder_not_another_receiver_of_the_same_uid() {
+        let mut state = AmsState::new();
+        state.install_accepted_receiver(
+            0x101,
+            "same.one",
+            10_200,
+            None,
+            ReceiverFilter {
+                actions: vec!["ord.ONE".into()],
+                priority: 9,
+                ..ReceiverFilter::default()
+            },
+            0,
+        );
+        state.install_accepted_receiver(
+            0x102,
+            "same.two",
+            10_200,
+            None,
+            ReceiverFilter {
+                actions: vec!["ord.TWO".into()],
+                priority: 5,
+                ..ReceiverFilter::default()
+            },
+            0,
+        );
+        state.note_receiver_caller(0x101, 0x501);
+        state.note_receiver_caller(0x102, 0x502);
+        for (action, expected) in [("ord.ONE", 1), ("ord.TWO", 1)] {
+            assert_eq!(
+                state
+                    .broadcast_with_options(
+                        &IntentFacts::action(action),
+                        0x99,
+                        1,
+                        None,
+                        &BroadcastSender::system(),
+                        BroadcastOptions::default(),
+                    )
+                    .expect("ordered"),
+                expected
+            );
+        }
+        let pending = state.take_pending_receivers();
+        assert_eq!(
+            pending.iter().map(|p| p.receiver).collect::<Vec<_>>(),
+            vec![0x101, 0x102],
+            "each broadcast starts at its own receiver"
+        );
+        assert_eq!(state.ordered_broadcasts.len(), 2);
+        assert_eq!(state.ordered_broadcasts[0].current_receiver, 0x101);
+        assert_eq!(state.ordered_broadcasts[1].current_receiver, 0x102);
+        acos_parcel::registry::push_calling_identity(10_200, 4200);
+        assert!(
+            !state.finish_receiver(0xDEAD, 9, None, None, false),
+            "an unknown binder does not finish a record of the caller uid"
+        );
+        assert!(
+            !state.finish_receiver(0, 9, None, None, false),
+            "a manifest finish does not match a dynamic receiver of the caller uid"
+        );
+        assert_eq!(state.ordered_broadcasts.len(), 2);
+        assert!(state.finish_receiver(0x102, 7, Some("second".into()), None, false));
+        let pending = state.take_pending_receivers();
+        assert_eq!(
+            (
+                pending[0].receiver,
+                pending[0].result_code,
+                pending[0].result_data.as_deref()
+            ),
+            (0x99, 7, Some("second")),
+            "the second broadcast finishes, not the first broadcast of the same uid"
+        );
+        assert_eq!(state.ordered_broadcasts.len(), 1);
+        assert_eq!(
+            state.ordered_broadcasts[0].current_receiver, 0x101,
+            "the first broadcast still waits for its own receiver"
+        );
+        assert!(state.finish_receiver(0x101, 6, Some("first".into()), None, false));
+        let pending = state.take_pending_receivers();
+        assert_eq!(
+            (
+                pending[0].receiver,
+                pending[0].result_code,
+                pending[0].result_data.as_deref()
+            ),
+            (0x99, 6, Some("first"))
+        );
+        acos_parcel::registry::pop_calling_identity();
+        assert!(state.ordered_broadcasts.is_empty());
+    }
+
+    #[test]
+    fn finish_receiver_for_a_manifest_receiver_requires_the_owners_uid() {
+        let mut state = ordered_receivers_state();
+        let intent = IntentFacts::action("ord.ACTION");
+        assert_eq!(
+            state
+                .broadcast_with_options(
+                    &intent,
+                    0x99,
+                    1,
+                    None,
+                    &BroadcastSender::system(),
+                    BroadcastOptions::default(),
+                )
+                .expect("ordered"),
+            3
+        );
+        assert_eq!(state.take_pending_receivers()[0].receiver, 0x88);
+        assert!(state.finish_receiver(0x88, 1, None, None, false));
+        assert_eq!(state.take_pending_manifest_receivers().len(), 1);
+        acos_parcel::registry::push_calling_identity(10_151, 4200);
+        assert!(
+            !state.finish_receiver(0, 2, None, None, false),
+            "a different uid cannot finish a manifest receiver"
+        );
+        assert_eq!(state.ordered_broadcasts.len(), 1);
+        acos_parcel::registry::pop_calling_identity();
+        acos_parcel::registry::push_calling_identity(10_150, 4200);
+        assert!(state.finish_receiver(0, 2, None, None, false));
+        assert_eq!(state.take_pending_receivers()[0].receiver, 0x77);
+        acos_parcel::registry::pop_calling_identity();
+    }
+
+    #[test]
+    fn finish_receiver_matches_the_registered_application_thread_binder() {
+        let mut state = AmsState::new();
+        state.install_accepted_receiver(
+            0x101,
+            "same.one",
+            10_200,
+            None,
+            ReceiverFilter {
+                actions: vec!["ord.ONE".into()],
+                priority: 9,
+                ..ReceiverFilter::default()
+            },
+            0,
+        );
+        state.install_accepted_receiver(
+            0x102,
+            "same.two",
+            10_200,
+            None,
+            ReceiverFilter {
+                actions: vec!["ord.TWO".into()],
+                priority: 5,
+                ..ReceiverFilter::default()
+            },
+            0,
+        );
+        state.note_receiver_caller(0x101, 0x501);
+        state.note_receiver_caller(0x102, 0x502);
+        for action in ["ord.ONE", "ord.TWO"] {
+            assert_eq!(
+                state
+                    .broadcast_with_options(
+                        &IntentFacts::action(action),
+                        0x99,
+                        1,
+                        None,
+                        &BroadcastSender::system(),
+                        BroadcastOptions::default(),
+                    )
+                    .expect("ordered"),
+                1
+            );
+        }
+        assert_eq!(state.take_pending_receivers().len(), 2);
+        acos_parcel::registry::push_calling_identity(10_200, 4200);
+        assert!(
+            !state.finish_receiver(0x503, 9, None, None, false),
+            "an application thread that did not register a receiver cannot finish it"
+        );
+        assert!(
+            !state.finish_receiver(0, 9, None, None, false),
+            "no binder does not finish a dynamic receiver"
+        );
+        assert_eq!(state.ordered_broadcasts.len(), 2);
+        assert!(state.finish_receiver(0x502, 7, Some("second".into()), None, false));
+        let pending = state.take_pending_receivers();
+        assert_eq!(
+            (
+                pending[0].receiver,
+                pending[0].result_code,
+                pending[0].result_data.as_deref()
+            ),
+            (0x99, 7, Some("second")),
+            "the second broadcast finishes through its application thread"
+        );
+        assert!(state.finish_receiver(0x501, 6, Some("first".into()), None, false));
+        let pending = state.take_pending_receivers();
+        assert_eq!(
+            (
+                pending[0].receiver,
+                pending[0].result_code,
+                pending[0].result_data.as_deref()
+            ),
+            (0x99, 6, Some("first"))
+        );
+        acos_parcel::registry::pop_calling_identity();
+        assert!(state.ordered_broadcasts.is_empty());
+    }
+
+    #[test]
     fn ordered_broadcast_abort_stops_delivery_unless_no_abort_is_set() {
         let mut state = ordered_receivers_state();
         let intent = IntentFacts::action("ord.ACTION");
@@ -4531,4 +4737,638 @@
             ),
             (0x99, 5, Some("done"))
         );
+    }
+
+    #[test]
+    fn app_task_clear_top_finishes_cleared_activities_and_cancels_their_results() {
+        const PKG: &str = "dev.acos.fixtures.apptask";
+        const MAIN: &str = "dev.acos.fixtures.apptask.MainActivity";
+        const SECOND: &str = "dev.acos.fixtures.apptask.SecondActivity";
+        const THIRD: &str = "dev.acos.fixtures.apptask.ThirdActivity";
+        let mut state = AmsState::new();
+        state.manifests.packages.push(PackageRecord {
+            package: PKG.into(),
+            uid: 10_300,
+            activities: [MAIN, SECOND, THIRD]
+                .into_iter()
+                .map(|class| DeclaredComponent {
+                    package: PKG.into(),
+                    class: class.into(),
+                    exported: true,
+                    permission: None,
+                    launch_mode: 0,
+                    filters: Vec::new(),
+                })
+                .collect(),
+            ..PackageRecord::default()
+        });
+        assert_eq!(
+            state
+                .start_activity(&IntentFacts::explicit(PKG, MAIN), 0, 0, -1)
+                .expect("start main"),
+            START_SUCCESS
+        );
+        let main_token = state.activities[0].token;
+        let task_id = state.tasks[0].id;
+        assert_eq!(
+            state
+                .start_activity(&IntentFacts::explicit(PKG, SECOND), 0, main_token, 5)
+                .expect("start second"),
+            START_SUCCESS
+        );
+        let second_token = state.activities[1].token;
+        assert_eq!(
+            state
+                .start_activity(&IntentFacts::explicit(PKG, THIRD), 0, second_token, 6)
+                .expect("start third"),
+            START_SUCCESS
+        );
+        let third_token = state.activities[2].token;
+        let mut clear = IntentFacts::explicit(PKG, MAIN);
+        clear.flags = CLEAR_TOP | 0x2000_0000;
+        assert_eq!(
+            state
+                .start_activity_in_task(task_id, &clear, None)
+                .expect("app task clear top"),
+            START_DELIVERED_TO_TOP
+        );
+        assert_eq!(
+            state.tasks.iter().find(|task| task.id == task_id).unwrap().activities,
+            vec![main_token],
+            "cleared activities leave the task list"
+        );
+        assert!(state.activities.iter().filter(|a| a.token == second_token).all(|a| a.finished));
+        assert!(state.activities.iter().filter(|a| a.token == third_token).all(|a| a.finished));
+        assert_eq!(
+            state.pending_finishes,
+            vec![third_token, second_token],
+            "cleared activities finish top first"
+        );
+        assert_eq!(
+            state
+                .cancelled_results
+                .iter()
+                .map(|route| (route.result_to, route.request_code))
+                .collect::<Vec<_>>(),
+            vec![(main_token, 5)],
+            "the result to a live caller cancels; the result to a cleared caller does not"
+        );
+        assert!(state.cleared_by_top.contains(&second_token));
+        assert!(state.cleared_by_top.contains(&third_token));
+    }
+
+    fn install_ordered_test_receiver(
+        state: &mut AmsState,
+        receiver: u64,
+        package: &str,
+        uid: u32,
+        app_thread: u64,
+        actions: &[&str],
+        priority: i32,
+    ) {
+        state.install_accepted_receiver(
+            receiver,
+            package,
+            uid,
+            None,
+            ReceiverFilter {
+                actions: actions.iter().map(|action| (*action).to_string()).collect(),
+                priority,
+                ..ReceiverFilter::default()
+            },
+            0,
+        );
+        if app_thread != 0 {
+            state.note_receiver_caller(receiver, app_thread);
+        }
+    }
+
+    fn ordered_result(state: &mut AmsState, receiver: u64) -> (i32, Option<String>) {
+        let pending = state.take_pending_receivers();
+        let entry = pending
+            .into_iter()
+            .find(|pending| pending.receiver == receiver)
+            .expect("expected ordered result delivery");
+        (entry.result_code, entry.result_data)
+    }
+
+    #[test]
+    fn ordered_broadcasts_to_one_process_serialize_on_the_application_thread() {
+        let mut state = AmsState::new();
+        install_ordered_test_receiver(&mut state, 0x101, "same.pkg", 10_200, 0x501, &["ord.ONE"], 9);
+        install_ordered_test_receiver(&mut state, 0x102, "same.pkg", 10_200, 0x501, &["ord.TWO"], 5);
+
+        assert_eq!(
+            state
+                .broadcast_with_options(
+                    &IntentFacts::action("ord.ONE"),
+                    0x91,
+                    10,
+                    None,
+                    &BroadcastSender::system(),
+                    BroadcastOptions::default(),
+                )
+                .expect("first ordered"),
+            1
+        );
+        let first = state.take_pending_receivers();
+        assert_eq!(
+            (first.len(), first[0].receiver, first[0].result_code, first[0].ordered),
+            (1, 0x101, 10, true)
+        );
+        assert_eq!(state.ordered_broadcasts[0].current_app_thread, 0x501);
+
+        assert_eq!(
+            state
+                .broadcast_with_options(
+                    &IntentFacts::action("ord.TWO"),
+                    0x92,
+                    20,
+                    None,
+                    &BroadcastSender::system(),
+                    BroadcastOptions::default(),
+                )
+                .expect("second ordered"),
+            1
+        );
+        assert!(
+            state.take_pending_receivers().is_empty(),
+            "the second broadcast waits while the same application thread is active"
+        );
+        assert_eq!(state.ordered_broadcasts.len(), 1);
+        assert_eq!(state.pending_ordered_broadcasts.len(), 1);
+        assert!(
+            !state.finish_receiver(0x102, 222, Some("fast".into()), None, false),
+            "a receiver binder cannot finish a receiver that has not started"
+        );
+
+        assert!(state.finish_receiver(0x501, 111, Some("slow".into()), None, false));
+        let pending = state.take_pending_receivers();
+        assert_eq!(pending.len(), 2);
+        let first_result = pending
+            .iter()
+            .find(|pending| pending.receiver == 0x91)
+            .expect("the first sender gets the first receiver's result");
+        assert_eq!(
+            (first_result.result_code, first_result.result_data.as_deref()),
+            (111, Some("slow"))
+        );
+        let second_delivery = pending
+            .iter()
+            .find(|pending| pending.receiver == 0x102)
+            .expect("the second receiver starts only after the first finishes");
+        assert_eq!(
+            (second_delivery.result_code, second_delivery.ordered),
+            (20, true)
+        );
+        assert_eq!(state.ordered_broadcasts[0].current_app_thread, 0x501);
+
+        assert!(state.finish_receiver(0x501, 222, Some("fast".into()), None, false));
+        assert_eq!(
+            ordered_result(&mut state, 0x92),
+            (222, Some("fast".into())),
+            "the second sender gets its own result"
+        );
+        assert!(state.ordered_broadcasts.is_empty());
+        assert!(state.pending_ordered_broadcasts.is_empty());
+    }
+
+    #[test]
+    fn ordered_manifest_and_dynamic_receivers_in_one_process_wait_by_uid() {
+        let mut state = AmsState::new();
+        state.manifests.packages.push(PackageRecord {
+            package: "man.pkg".into(),
+            uid: 20_000,
+            receivers: vec![DeclaredComponent {
+                package: "man.pkg".into(),
+                class: "man.pkg.Broadcast".into(),
+                exported: true,
+                permission: None,
+                launch_mode: 0,
+                filters: vec![Filter {
+                    actions: vec!["ord.ACTION".into()],
+                    priority: 9,
+                    ..Filter::default()
+                }],
+            }],
+            ..PackageRecord::default()
+        });
+        install_ordered_test_receiver(&mut state, 0x101, "man.pkg", 20_000, 0, &["ord.ACTION"], 5);
+
+        assert_eq!(
+            state
+                .broadcast_with_options(
+                    &IntentFacts::action("ord.ACTION"),
+                    0x90,
+                    1,
+                    None,
+                    &BroadcastSender::system(),
+                    BroadcastOptions::default(),
+                )
+                .expect("ordered"),
+            2
+        );
+        let manifest = state.take_pending_manifest_receivers();
+        assert_eq!(
+            (manifest.len(), manifest[0].class.as_str(), manifest[0].result_code),
+            (1, "man.pkg.Broadcast", 1)
+        );
+        assert!(
+            state.take_pending_receivers().is_empty(),
+            "the dynamic receiver in the manifest receiver's uid waits"
+        );
+
+        acos_parcel::registry::push_calling_identity(20_000, 4100);
+        assert!(state.finish_receiver(0, 33, Some("manifest".into()), None, false));
+        acos_parcel::registry::pop_calling_identity();
+        let dynamic = state.take_pending_receivers();
+        assert_eq!(
+            (dynamic.len(), dynamic[0].receiver, dynamic[0].result_code),
+            (1, 0x101, 33)
+        );
+        assert!(state.finish_receiver(0x101, 44, Some("dynamic".into()), None, false));
+        assert_eq!(ordered_result(&mut state, 0x90), (44, Some("dynamic".into())));
+
+        let mut dynamic_active = AmsState::new();
+        dynamic_active.manifests.packages.push(PackageRecord {
+            package: "man.pkg".into(),
+            uid: 20_001,
+            receivers: vec![DeclaredComponent {
+                package: "man.pkg".into(),
+                class: "man.pkg.Broadcast".into(),
+                exported: true,
+                permission: None,
+                launch_mode: 0,
+                filters: vec![Filter {
+                    actions: vec!["ord.ACTION".into()],
+                    priority: 1,
+                    ..Filter::default()
+                }],
+            }],
+            ..PackageRecord::default()
+        });
+        install_ordered_test_receiver(
+            &mut dynamic_active,
+            0x201,
+            "man.pkg",
+            20_001,
+            0x501,
+            &["ord.ACTION"],
+            9,
+        );
+        assert_eq!(
+            dynamic_active
+                .broadcast_with_options(
+                    &IntentFacts::action("ord.ACTION"),
+                    0x91,
+                    2,
+                    None,
+                    &BroadcastSender::system(),
+                    BroadcastOptions::default(),
+                )
+                .expect("ordered"),
+            2
+        );
+        assert_eq!(dynamic_active.take_pending_receivers()[0].receiver, 0x201);
+        assert!(dynamic_active.take_pending_manifest_receivers().is_empty());
+        assert!(dynamic_active.finish_receiver(0x201, 55, Some("dyn".into()), None, false));
+        let manifest = dynamic_active.take_pending_manifest_receivers();
+        assert_eq!(
+            (manifest.len(), manifest[0].result_code, manifest[0].result_data.as_deref()),
+            (1, 55, Some("dyn"))
+        );
+        acos_parcel::registry::push_calling_identity(20_001, 4101);
+        assert!(dynamic_active.finish_receiver(0, 66, Some("done".into()), None, false));
+        acos_parcel::registry::pop_calling_identity();
+        assert_eq!(
+            ordered_result(&mut dynamic_active, 0x91),
+            (66, Some("done".into()))
+        );
+    }
+
+    #[test]
+    fn unregister_during_ordered_broadcasts_advances_and_preserves_results() {
+        let mut state = AmsState::new();
+        install_ordered_test_receiver(&mut state, 0x101, "u.pkg", 30_001, 0x501, &["ord.A"], 9);
+        install_ordered_test_receiver(&mut state, 0x103, "u.pkg", 30_001, 0x501, &["ord.A"], 5);
+        install_ordered_test_receiver(&mut state, 0x102, "u.pkg", 30_001, 0x501, &["ord.B"], 9);
+
+        assert_eq!(
+            state
+                .broadcast_with_options(
+                    &IntentFacts::action("ord.A"),
+                    0x91,
+                    1,
+                    None,
+                    &BroadcastSender::system(),
+                    BroadcastOptions::default(),
+                )
+                .expect("first ordered"),
+            2
+        );
+        assert_eq!(state.take_pending_receivers()[0].receiver, 0x101);
+        assert_eq!(
+            state
+                .broadcast_with_options(
+                    &IntentFacts::action("ord.B"),
+                    0x92,
+                    2,
+                    None,
+                    &BroadcastSender::system(),
+                    BroadcastOptions::default(),
+                )
+                .expect("second ordered"),
+            1
+        );
+        assert!(state.take_pending_receivers().is_empty());
+
+        assert!(state.unregister_receiver(0x101));
+        let pending = state.take_pending_receivers();
+        assert_eq!(
+            (pending.len(), pending[0].receiver, pending[0].result_code),
+            (1, 0x103, 1),
+            "unregistering the active receiver advances to the next one with its result"
+        );
+        assert!(!state.receiver_callers.contains_key(&0x101));
+        assert!(state.receivers.iter().all(|receiver| receiver.receiver != 0x101));
+
+        assert!(state.unregister_receiver(0x102));
+        let pending = state.take_pending_receivers();
+        assert_eq!(
+            (pending.len(), pending[0].receiver, pending[0].result_code),
+            (1, 0x92, 2),
+            "unregistering a queued receiver completes its resultTo with preserved fields"
+        );
+        assert!(state.ordered_broadcasts.iter().all(|record| record.current_receiver != 0x102));
+
+        assert!(state.finish_receiver(0x501, 111, Some("done".into()), None, false));
+        assert_eq!(ordered_result(&mut state, 0x91), (111, Some("done".into())));
+        assert!(state.ordered_broadcasts.is_empty());
+        assert!(state.pending_ordered_broadcasts.is_empty());
+    }
+
+    #[test]
+    fn abort_ordered_broadcast_releases_the_process_for_waiting_records() {
+        let mut state = AmsState::new();
+        install_ordered_test_receiver(&mut state, 0x101, "a.pkg", 30_002, 0x501, &["ord.A"], 9);
+        install_ordered_test_receiver(&mut state, 0x102, "a.pkg", 30_002, 0x501, &["ord.B"], 9);
+        for (action, result_to, code) in [("ord.A", 0x91, 1), ("ord.B", 0x92, 2)] {
+            assert_eq!(
+                state
+                    .broadcast_with_options(
+                        &IntentFacts::action(action),
+                        result_to,
+                        code,
+                        None,
+                        &BroadcastSender::system(),
+                        BroadcastOptions::default(),
+                    )
+                    .expect("ordered"),
+                1
+            );
+        }
+        assert_eq!(state.take_pending_receivers()[0].receiver, 0x101);
+        assert!(state.finish_receiver(0x501, 77, Some("stop".into()), None, true));
+        let pending = state.take_pending_receivers();
+        assert_eq!(
+            (pending.len(), pending[0].receiver, pending[0].result_code, pending[0].result_data.as_deref()),
+            (2, 0x91, 77, Some("stop"))
+        );
+        assert_eq!(
+            (pending[1].receiver, pending[1].result_code, pending[1].ordered),
+            (0x102, 2, true)
+        );
+        assert!(state.finish_receiver(0x501, 88, Some("next".into()), None, false));
+        assert_eq!(ordered_result(&mut state, 0x92), (88, Some("next".into())));
+        assert!(state.ordered_broadcasts.is_empty());
+    }
+
+    #[test]
+    fn process_death_skips_dead_ordered_targets_and_cleans_receivers() {
+        let mut state = AmsState::new();
+        install_ordered_test_receiver(&mut state, 0x101, "dead.pkg", 40_001, 0x501, &["ord.CHAIN"], 9);
+        install_ordered_test_receiver(&mut state, 0x102, "dead.pkg", 40_001, 0x501, &["ord.CHAIN"], 8);
+        install_ordered_test_receiver(
+            &mut state,
+            0x103,
+            "dead.pkg",
+            40_001,
+            0x501,
+            &["ord.CHAIN", "ord.OTHER"],
+            7,
+        );
+        install_ordered_test_receiver(&mut state, 0x201, "live.pkg", 40_002, 0x502, &["ord.CHAIN"], 5);
+
+        let initial = extra_bundle("k", "init");
+        assert_eq!(
+            state
+                .broadcast_with_options(
+                    &IntentFacts::action("ord.CHAIN"),
+                    0x90,
+                    5,
+                    Some("start".into()),
+                    &BroadcastSender::system(),
+                    BroadcastOptions {
+                        share_identity: false,
+                        required_permissions: &[],
+                        result_extras: Some(&initial),
+                    },
+                )
+                .expect("chain ordered"),
+            4
+        );
+        assert_eq!(state.take_pending_receivers()[0].receiver, 0x101);
+        assert_eq!(
+            state
+                .broadcast_with_options(
+                    &IntentFacts::action("ord.OTHER"),
+                    0x93,
+                    6,
+                    None,
+                    &BroadcastSender::system(),
+                    BroadcastOptions::default(),
+                )
+                .expect("queued ordered"),
+            1
+        );
+        assert!(state.take_pending_receivers().is_empty());
+
+        let dead = state.process_died(Some(0x501), Some(40_001));
+        assert_eq!(
+            dead,
+            vec![0x101, 0x102, 0x103],
+            "all dynamic receivers owned by the dead process are removed"
+        );
+        assert!(state.receivers.iter().all(|receiver| receiver.receiver == 0x201));
+        assert_eq!(state.receiver_callers.len(), 1);
+        assert_eq!(state.receiver_callers.get(&0x201), Some(&0x502));
+        let pending = state.take_pending_receivers();
+        let live = pending
+            .iter()
+            .find(|receiver| receiver.receiver == 0x201)
+            .expect("live process receives the chain broadcast");
+        assert_eq!(
+            (live.ordered, live.result_code, live.result_data.as_deref()),
+            (true, 5, Some("start"))
+        );
+        assert_eq!(live.result_extras.as_ref(), Some(&initial));
+        let queued = pending
+            .iter()
+            .find(|receiver| receiver.receiver == 0x93)
+            .expect("queued broadcast completes its resultTo");
+        assert_eq!((queued.result_code, queued.result_data.as_deref()), (6, None));
+        assert!(state.finish_receiver(0x201, 55, Some("live".into()), None, false));
+        assert_eq!(ordered_result(&mut state, 0x90), (55, Some("live".into())));
+        assert!(state.ordered_broadcasts.is_empty());
+        assert!(state.pending_ordered_broadcasts.is_empty());
+    }
+
+    #[test]
+    fn manifest_ordered_process_death_completes_preserved_results() {
+        let mut state = AmsState::new();
+        state.manifests.packages.push(PackageRecord {
+            package: "man.dead".into(),
+            uid: 40_010,
+            receivers: vec![DeclaredComponent {
+                package: "man.dead".into(),
+                class: "man.dead.Broadcast".into(),
+                exported: true,
+                permission: None,
+                launch_mode: 0,
+                filters: vec![Filter {
+                    actions: vec!["ord.MAN".into()],
+                    priority: 9,
+                    ..Filter::default()
+                }],
+            }],
+            ..PackageRecord::default()
+        });
+        install_ordered_test_receiver(&mut state, 0x301, "man.dead", 40_010, 0, &["ord.Q"], 9);
+
+        assert_eq!(
+            state
+                .broadcast_with_options(
+                    &IntentFacts::action("ord.MAN"),
+                    0x90,
+                    7,
+                    Some("init".into()),
+                    &BroadcastSender::system(),
+                    BroadcastOptions::default(),
+                )
+                .expect("manifest ordered"),
+            1
+        );
+        assert_eq!(state.take_pending_manifest_receivers().len(), 1);
+        assert_eq!(
+            state
+                .broadcast_with_options(
+                    &IntentFacts::action("ord.Q"),
+                    0x94,
+                    8,
+                    None,
+                    &BroadcastSender::system(),
+                    BroadcastOptions::default(),
+                )
+                .expect("queued dynamic ordered"),
+            1
+        );
+        assert!(state.take_pending_receivers().is_empty());
+
+        let dead = state.process_died(None, Some(40_010));
+        assert_eq!(dead, vec![0x301]);
+        assert!(state.pending_manifest_receivers.is_empty());
+        assert!(state.receivers.is_empty());
+        assert!(state.receiver_callers.is_empty());
+        let pending = state.take_pending_receivers();
+        assert_eq!(pending.len(), 2);
+        let manifest_result = pending
+            .iter()
+            .find(|pending| pending.receiver == 0x90)
+            .expect("dead manifest broadcast completes its resultTo");
+        assert_eq!(
+            (manifest_result.result_code, manifest_result.result_data.as_deref()),
+            (7, Some("init"))
+        );
+        let queued_result = pending
+            .iter()
+            .find(|pending| pending.receiver == 0x94)
+            .expect("dead queued broadcast completes its resultTo");
+        assert_eq!(queued_result.result_code, 8);
+        assert!(state.ordered_broadcasts.is_empty());
+        assert!(state.pending_ordered_broadcasts.is_empty());
+    }
+
+    #[test]
+    fn ordered_broadcast_timeout_advances_without_hanging_the_queue() {
+        let mut state = AmsState::new();
+        install_ordered_test_receiver(
+            &mut state,
+            0x101,
+            "time.pkg",
+            50_001,
+            0x501,
+            &["ord.T", "ord.WAIT"],
+            9,
+        );
+        install_ordered_test_receiver(&mut state, 0x102, "time.pkg", 50_002, 0x502, &["ord.T"], 5);
+
+        assert_eq!(
+            state
+                .broadcast_with_options(
+                    &IntentFacts::action("ord.T"),
+                    0x90,
+                    1,
+                    Some("init".into()),
+                    &BroadcastSender::system(),
+                    BroadcastOptions::default(),
+                )
+                .expect("ordered"),
+            2
+        );
+        assert_eq!(state.take_pending_receivers()[0].receiver, 0x101);
+        assert_eq!(
+            state
+                .broadcast_with_options(
+                    &IntentFacts::action("ord.WAIT"),
+                    0x91,
+                    9,
+                    None,
+                    &BroadcastSender::system(),
+                    BroadcastOptions::default(),
+                )
+                .expect("queued ordered"),
+            1
+        );
+        assert!(state.take_pending_receivers().is_empty());
+        let deadline = state
+            .next_ordered_broadcast_deadline()
+            .expect("active ordered broadcast has a deadline");
+        assert!(!state.expire_ordered_broadcasts(deadline - std::time::Duration::from_millis(1)));
+        assert_eq!(state.ordered_broadcasts.len(), 1);
+        assert_eq!(state.pending_ordered_broadcasts.len(), 1);
+
+        assert!(state.expire_ordered_broadcasts(deadline));
+        let pending = state.take_pending_receivers();
+        assert_eq!(pending.len(), 2, "timed-out process is released and both broadcasts advance");
+        let next = pending
+            .iter()
+            .find(|receiver| receiver.receiver == 0x102)
+            .expect("next receiver of the timed-out broadcast");
+        assert_eq!(
+            (next.result_code, next.result_data.as_deref()),
+            (1, Some("init")),
+            "timeout preserves the result fields"
+        );
+        let waiting = pending
+            .iter()
+            .find(|receiver| receiver.receiver == 0x101)
+            .expect("waiting broadcast starts on the released process");
+        assert_eq!(waiting.result_code, 9);
+
+        assert!(state.finish_receiver(0x502, 22, Some("second".into()), None, false));
+        assert_eq!(ordered_result(&mut state, 0x90), (22, Some("second".into())));
+        assert!(state.finish_receiver(0x501, 33, Some("waiting".into()), None, false));
+        assert_eq!(ordered_result(&mut state, 0x91), (33, Some("waiting".into())));
+        assert!(state.ordered_broadcasts.is_empty());
+        assert!(state.pending_ordered_broadcasts.is_empty());
     }

@@ -1429,6 +1429,24 @@ impl AtmsState {
         if let Some(hook) = &self.process_death_hook {
             (hook.0)(tag);
         }
+        let dead_process = self
+            .processes
+            .iter()
+            .find(|p| p.tag == tag)
+            .map(|p| (p.app_thread, p.uid));
+        if let Some((app_thread, uid)) = dead_process {
+            let dead_receivers = self.ams.process_died(
+                app_thread,
+                u32::try_from(uid).ok().filter(|uid| *uid != 0),
+            );
+            for receiver in dead_receivers {
+                self.receiver_registrations
+                    .retain(|registration| registration.receiver != receiver);
+                if receiver != 0 {
+                    self.refs.release(acos_parcel::BinderId(receiver));
+                }
+            }
+        }
         let before = self.processes.len();
         let was_top = self.tops.contains_key(&tag)
             || self
@@ -6922,6 +6940,14 @@ impl AtmsService {
         take_receiver_deliveries(&mut state)
     }
 
+    #[must_use]
+    pub fn next_receiver_deadline(&self) -> Option<std::time::Instant> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|state| state.ams.next_ordered_broadcast_deadline())
+    }
+
     /// Drain queued `IApplicationThread.scheduleTransaction` lifecycle
     /// deliveries (pause/stop/resume), including any queued by host control
     /// ops (`launch_home`).
@@ -7053,6 +7079,9 @@ fn encode_receiver_deliveries(
 }
 
 fn take_receiver_deliveries(state: &mut AtmsState) -> Vec<crate::host::PendingDelivery> {
+    state
+        .ams
+        .expire_ordered_broadcasts(std::time::Instant::now());
     let queued = state.ams.take_pending_receivers();
     encode_receiver_deliveries(state, queued)
 }
@@ -7422,6 +7451,11 @@ impl AtmsService {
                 } else {
                     (2, 3, 6, "")
                 };
+                let caller = args
+                    .first()
+                    .and_then(Value::as_binder)
+                    .map(|b| b.0)
+                    .unwrap_or(0);
                 let receiver = args
                     .get(receiver_index)
                     .and_then(Value::as_binder)
@@ -7444,6 +7478,7 @@ impl AtmsService {
                 registration.uid = acos_parcel::calling_uid();
                 registration.required_permission = required_permission;
                 let sticky = state.register_receiver(registration)?;
+                state.ams.note_receiver_caller(receiver, caller);
                 let reply_intent = sticky
                     .map(|intent| intent.to_parcelable())
                     .unwrap_or(Parcelable::Null);
@@ -7458,6 +7493,7 @@ impl AtmsService {
                 // broadcast cannot match a receiver that the guest removed.
                 let receiver = binder_u64(args.first());
                 state.unregister_receiver(receiver);
+                deliveries.extend(take_receiver_deliveries(state));
                 Vec::new()
             }
             (AtmsInterface::ActivityManager, "finishAttachApplication") => {
@@ -8009,6 +8045,10 @@ impl ServiceObject for AtmsService {
     }
 
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
 }

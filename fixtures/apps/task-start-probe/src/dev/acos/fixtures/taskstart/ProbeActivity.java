@@ -9,6 +9,8 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
 import android.widget.TextView;
 
@@ -29,10 +31,12 @@ public abstract class ProbeActivity extends Activity {
     private static final List<PendingIntent> LIVE_SENDERS = new ArrayList<>();
     private static final List<Notification> LIVE_NOTIFICATIONS = new ArrayList<>();
     private static final String ORDERED_ACTION = "dev.acos.fixtures.taskstart.ORDERED";
+    private static final String SLOW_ORDERED_ACTION = "dev.acos.fixtures.taskstart.SLOW_ORDERED";
 
     private String name;
     private BroadcastReceiver orderedHigh;
     private BroadcastReceiver orderedLow;
+    private BroadcastReceiver slowOrdered;
 
     private void report(String callback) {
         Log.i(TAG, name + " " + callback);
@@ -108,6 +112,7 @@ public abstract class ProbeActivity extends Activity {
         findViewById(R.id.pi_result).setOnClickListener(view -> sendPendingResult(100, false));
         findViewById(R.id.pi_result_cancel).setOnClickListener(view -> sendPendingResult(101, true));
         findViewById(R.id.pi_ordered).setOnClickListener(view -> sendOrderedBroadcast());
+        findViewById(R.id.pi_ordered_twice).setOnClickListener(view -> sendSlowOrderedBroadcasts());
         findViewById(R.id.close).setOnClickListener(view -> finish());
     }
 
@@ -143,6 +148,49 @@ public abstract class ProbeActivity extends Activity {
         IntentFilter lowFilter = new IntentFilter(ORDERED_ACTION);
         lowFilter.setPriority(0);
         registerReceiver(orderedLow, lowFilter, Context.RECEIVER_EXPORTED);
+        slowOrdered = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                String which = intent.getStringExtra("which");
+                Log.i(TAG, "slow-receive " + which + " code=" + getResultCode());
+                if ("one".equals(which)) {
+                    final PendingResult pending = goAsync();
+                    new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                        Log.i(TAG, "slow-finish one");
+                        pending.setResultCode(111);
+                        pending.setResultData("slow");
+                        pending.finish();
+                    }, 800);
+                } else {
+                    setResultCode(222);
+                    setResultData("fast");
+                }
+            }
+        };
+        registerReceiver(slowOrdered, new IntentFilter(SLOW_ORDERED_ACTION),
+                Context.RECEIVER_EXPORTED);
+    }
+
+    private BroadcastReceiver slowResultReceiver(String which) {
+        return new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                Log.i(TAG, "slow-result " + which + " code=" + getResultCode()
+                        + " data=" + getResultData());
+            }
+        };
+    }
+
+    private void sendSlowOrderedBroadcasts() {
+        Intent first = new Intent(SLOW_ORDERED_ACTION)
+                .setPackage(getPackageName())
+                .putExtra("which", "one");
+        sendOrderedBroadcast(first, null, slowResultReceiver("one"), null, 1, null, null);
+        Intent second = new Intent(SLOW_ORDERED_ACTION)
+                .setPackage(getPackageName())
+                .putExtra("which", "two");
+        sendOrderedBroadcast(second, null, slowResultReceiver("two"), null, 2, null, null);
+        Log.i(TAG, "slow-sent both");
     }
 
     private PendingIntent manyActivity(int requestCode) {
@@ -326,6 +374,10 @@ public abstract class ProbeActivity extends Activity {
         if (orderedLow != null) {
             unregisterReceiver(orderedLow);
             orderedLow = null;
+        }
+        if (slowOrdered != null) {
+            unregisterReceiver(slowOrdered);
+            slowOrdered = null;
         }
     }
 }
