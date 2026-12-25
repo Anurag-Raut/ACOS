@@ -1,6 +1,7 @@
 package dev.acos.fixtures.permprobe;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.pm.PackageManager;
 import android.os.Bundle;
 import android.util.Log;
@@ -16,10 +17,16 @@ import android.widget.TextView;
  * system app's `GrantPermissionsActivity` → `ActivityResultItem` back →
  * `onRequestPermissionsResult`, then `checkSelfPermission` answers from the one
  * runtime-permission table.
+ *
+ * <p>Launched with {@link #ACTION_FIRST_START}, it asks in `onCreate` and shows a
+ * welcome dialog while the permission request already covers it. The dialog
+ * belongs to this activity, so it stays below the request.
  */
 public class MainActivity extends Activity {
     private static final String TAG = "AcosPermProbe";
     private static final int REQUEST_CODE = 7;
+    private static final String ACTION_FIRST_START = "dev.acos.fixtures.permprobe.FIRST_START";
+    private static final long WELCOME_DELAY_MS = 5000;
     private static final String[] PERMISSIONS = {
         android.Manifest.permission.CAMERA,
         android.Manifest.permission.ACCESS_FINE_LOCATION,
@@ -51,6 +58,18 @@ public class MainActivity extends Activity {
                 requestPermissions(PERMISSIONS, REQUEST_CODE);
             }
         });
+        if (ACTION_FIRST_START.equals(getIntent().getAction())) {
+            requestPermissions(PERMISSIONS, REQUEST_CODE);
+            stateView.postDelayed(this::showWelcome, WELCOME_DELAY_MS);
+        }
+    }
+
+    private void showWelcome() {
+        new AlertDialog.Builder(this)
+                .setMessage("First start")
+                .setPositiveButton("OK", null)
+                .show();
+        Log.i(TAG, "welcome shown focus=" + hasWindowFocus());
     }
 
     // SYSUI2: the caller's own lifecycle, so a run that does not reach

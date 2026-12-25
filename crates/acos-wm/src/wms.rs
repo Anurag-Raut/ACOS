@@ -473,6 +473,7 @@ impl WindowManager {
             s.windows.push(id);
         }
         self.raise_above_base(id);
+        self.keep_later_activities_above(id);
         self.renumber_z();
         if let (Some(focused), Some(new_task)) = (self.focused_task, task.map(|t| t.task_id)) {
             if focused != new_task && self.tasks.contains_key(&focused) {
@@ -695,7 +696,10 @@ impl WindowManager {
             }
         };
         if changed {
-            self.raise_above_base(window);
+            if visible {
+                self.raise_above_base(window);
+                self.keep_later_activities_above(window);
+            }
             self.renumber_z();
             self.raise_pinned_task_windows();
             self.publish_focus_transition();
@@ -725,6 +729,49 @@ impl WindowManager {
             .collect();
         above.sort_unstable();
         for (_, id) in above {
+            if let Some(record) = self.windows.get_mut(&id) {
+                record.seq = self.next_window_seq;
+                self.next_window_seq += 1;
+            }
+        }
+    }
+
+    /// AOSP stacks the windows of one activity inside its `ActivityRecord`, so a
+    /// dialog that a covered activity shows late stays below the activity that
+    /// covers it (a first-start dialog under a permission request).
+    fn keep_later_activities_above(&mut self, added: WindowId) {
+        let Some(token) = self
+            .windows
+            .get(&added)
+            .filter(|win| win.kind.is_application())
+            .and_then(|win| win.params.token)
+        else {
+            return;
+        };
+        let Some(own_top) = self
+            .windows
+            .iter()
+            .filter(|(id, win)| {
+                **id != added && win.kind.is_application() && win.params.token == Some(token)
+            })
+            .map(|(_, win)| win.seq)
+            .max()
+        else {
+            return;
+        };
+        let mut later: Vec<(u64, WindowId)> = self
+            .windows
+            .iter()
+            .filter(|(id, win)| {
+                **id != added
+                    && win.kind.is_application()
+                    && win.params.token.is_some_and(|other| other != token)
+                    && win.seq > own_top
+            })
+            .map(|(id, win)| (win.seq, *id))
+            .collect();
+        later.sort_unstable();
+        for (_, id) in later {
             if let Some(record) = self.windows.get_mut(&id) {
                 record.seq = self.next_window_seq;
                 self.next_window_seq += 1;
@@ -2743,6 +2790,48 @@ mod tests {
         assert_eq!(add(0x01, TYPE_APPLICATION, 0xA), Some(0x01));
         assert_eq!(add(0x02, TYPE_BASE_APPLICATION, 0xA), Some(0x01));
         assert_eq!(add(0x03, TYPE_BASE_APPLICATION, 0xB), Some(0x03));
+    }
+
+    /// A covered activity that shows a dialog must not take the focus from the
+    /// activity above it; a dialog of the top activity does.
+    #[test]
+    fn a_dialog_of_a_covered_activity_stays_below_the_activity_above() {
+        use crate::layers::{TYPE_APPLICATION, TYPE_BASE_APPLICATION};
+        let mut wm = WindowManager::new(DisplaySpec::reference_1080x2400());
+        let (sess, _b) = wm.open_session(None);
+        let mut add = |id: u64, type_: i32, token: u64| {
+            let mut params = overlay_params(type_, 0);
+            params.token = Some(BinderId(token));
+            wm.add_to_display_as_user(sess, BinderId(id), params, 0).unwrap();
+            wm.focus_target()
+        };
+        assert_eq!(add(0x01, TYPE_BASE_APPLICATION, 0xA), Some(0x01));
+        assert_eq!(add(0x02, TYPE_BASE_APPLICATION, 0xB), Some(0x02));
+        assert_eq!(add(0x03, TYPE_APPLICATION, 0xA), Some(0x02));
+        assert_eq!(add(0x04, TYPE_APPLICATION, 0xB), Some(0x04));
+        assert_eq!(add(0x05, TYPE_APPLICATION, 0xA), Some(0x04));
+    }
+
+    /// Stopping a covered activity hides its base window; its dialog must not
+    /// rise above the activity that covers it.
+    #[test]
+    fn hiding_a_covered_activity_does_not_raise_its_dialog() {
+        use crate::layers::{TYPE_APPLICATION, TYPE_BASE_APPLICATION};
+        let mut wm = WindowManager::new(DisplaySpec::reference_1080x2400());
+        let (sess, _b) = wm.open_session(None);
+        let mut add = |id: u64, type_: i32, token: u64| {
+            let mut params = overlay_params(type_, 0);
+            params.token = Some(BinderId(token));
+            wm.add_to_display_as_user(sess, BinderId(id), params, 0).unwrap().window
+        };
+        let dialog = add(0x01, TYPE_APPLICATION, 0xA);
+        let covered = add(0x02, TYPE_BASE_APPLICATION, 0xA);
+        let top = add(0x03, TYPE_BASE_APPLICATION, 0xB);
+        wm.set_window_visible(covered, false).unwrap();
+        assert_eq!(wm.focus, Some(top));
+        wm.set_window_visible(top, false).unwrap();
+        wm.set_window_visible(covered, true).unwrap();
+        assert_eq!(wm.focus, Some(dialog));
     }
 
     /// WVTAP: the input host needs the **ordered** candidates under a point
