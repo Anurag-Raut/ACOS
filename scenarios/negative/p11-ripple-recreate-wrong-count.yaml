@@ -1,0 +1,41 @@
+# NEGATIVE: the tap is correct and the counter reads "1", so asserting "2"
+# must fail with ASSERTION_FAILED, never pass.
+version: 1
+name: negative-p11-ripple-recreate-wrong-count
+description: >-
+  After the strict tap replaces the ripple and updates the counter, assert a
+  count the fixture never renders.
+app: fixtures/build/apps/settle-lab.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - input
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 512
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.settletab/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: ripple_tap}
+      timeout_ms: 5000
+  - tap:
+      selector: {id: ripple_tap}
+      settle: strict
+      settle_timeout_ms: 2000
+  - assert_text:
+      selector: {id: ripple_count}
+      text: {exact: "2"}

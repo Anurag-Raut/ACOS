@@ -1,0 +1,45 @@
+# P11: settle-lab case `ripple-recreate`.
+#
+# The target replaces its background with a new RippleDrawable during
+# ACTION_DOWN (Compose's RippleHostView pattern). When the settle probe sees
+# the fresh ripple and switches it to the solid style, the patterned 7 s noise
+# loop must be ended too; otherwise strict settle cannot bind a frame inside
+# the 2000 ms tap budget.
+version: 1
+name: p11-ripple-recreate
+description: >-
+  A tap that puts a new RippleDrawable on the background in ACTION_DOWN changes
+  the counter and strict settle finishes within 2000 ms.
+app: fixtures/build/apps/settle-lab.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - input
+expectation: pass
+budgets:
+  memory_mib: 512
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.settletab/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: ripple_tap}
+      timeout_ms: 5000
+  - tap:
+      selector: {id: ripple_tap}
+      settle: strict
+      settle_timeout_ms: 2000
+  - assert_text:
+      selector: {id: ripple_count}
+      text: {exact: "1"}
