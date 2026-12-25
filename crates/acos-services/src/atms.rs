@@ -3510,6 +3510,9 @@ impl AtmsState {
                 );
             }
         }
+        if self.activities[index].finished {
+            self.deliver_result(token);
+        }
         Ok(())
     }
 
@@ -3877,6 +3880,81 @@ impl AtmsState {
         }
         self.recompute_orientation_for_top();
         Ok(())
+    }
+
+    /// `finishActivityAffinity`: finish `token` and the activities below it in
+    /// its task with the same manifest task affinity, top to bottom.
+    pub fn finish_activity_affinity(&mut self, token: u64) -> Result<bool> {
+        let Some(index) = self.activities.iter().position(|a| a.token == token) else {
+            return Ok(false);
+        };
+        if self.activities[index].finished {
+            return Ok(true);
+        }
+        let Some((package, class)) = self.activity_component(token) else {
+            return Ok(false);
+        };
+        let target_affinity = self
+            .ams
+            .manifests
+            .activity_affinity(&package, &class)
+            .map(str::to_string);
+        let Some(task_id) = self.token_task_id(token) else {
+            self.finish_activity(token, 0, None)?;
+            return Ok(true);
+        };
+        let task_tokens: Vec<u64> = self
+            .ams
+            .tasks
+            .iter()
+            .find(|t| t.id == task_id)
+            .map(|t| t.activities.clone())
+            .unwrap_or_default();
+        let mut to_finish = Vec::new();
+        let mut started = false;
+        for tkn in task_tokens.iter().rev() {
+            if *tkn == token {
+                started = true;
+            }
+            if !started {
+                continue;
+            }
+            let same = match self.activity_component(*tkn) {
+                Some((p, c)) => self
+                    .ams
+                    .manifests
+                    .activity_affinity(&p, &c)
+                    .map(str::to_string)
+                    == target_affinity,
+                None => false,
+            };
+            if !same {
+                break;
+            }
+            to_finish.push(*tkn);
+        }
+        if !to_finish.contains(&token) {
+            to_finish.push(token);
+        }
+        for tkn in to_finish {
+            self.finish_activity(tkn, 0, None)?;
+        }
+        Ok(true)
+    }
+
+    /// Whether the host recorded `token` as finished.
+    #[must_use]
+    pub fn is_activity_finished(&self, token: u64) -> bool {
+        self.activities
+            .iter()
+            .find(|a| a.token == token)
+            .is_some_and(|a| a.finished)
+            || self
+                .ams
+                .activities
+                .iter()
+                .find(|a| a.token == token)
+                .is_some_and(|a| a.finished)
     }
 
     /// MPROC7: deliver a finished activity's result to its caller.
@@ -6388,6 +6466,15 @@ impl AtmsService {
             .unwrap_or_default()
     }
 
+    /// See [`AtmsState::is_activity_finished`].
+    #[must_use]
+    pub fn is_activity_finished(&self, token: u64) -> bool {
+        self.state
+            .lock()
+            .map(|state| state.is_activity_finished(token))
+            .unwrap_or(false)
+    }
+
     /// Whether the primary guest's local launch for the start just recorded must
     /// schedule its own `PauseActivityItem(autoEnteringPip=true)`.
     pub fn take_local_launch_auto_pip(&mut self, tag: u32) -> bool {
@@ -7613,6 +7700,11 @@ impl AtmsService {
                     .map(crate::ams::IntentFacts::from_parcelable);
                 state.finish_activity(token, result_code, result_data)?;
                 vec![Value::Bool(true)]
+            }
+            (AtmsInterface::ClientController, "finishActivityAffinity") => {
+                let token = binder_u64(args.first());
+                let finished = state.finish_activity_affinity(token)?;
+                vec![Value::Bool(finished)]
             }
             // `ActivityThread.handleRelaunchActivityLocally` already executes its
             // own `ActivityRelaunchItem` + lifecycle request; the server only

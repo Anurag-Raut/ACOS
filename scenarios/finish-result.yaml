@@ -1,0 +1,45 @@
+version: 1
+name: finish-result
+description: >-
+  ResultActivity finishes with a result. The caller receives it in
+  onActivityResult and starts Home. The finished ResultActivity is gone from
+  the tree and stops and destroys after the caller resumes.
+app: fixtures/build/apps/finish-start.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.finishstart/.SplashActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: result}
+      timeout_ms: 20000
+  - tap:
+      selector: {id: result}
+  - wait_for:
+      selector: {id: result_done}
+      timeout_ms: 20000
+  - tap:
+      selector: {id: result_done}
+  - assert_log:
+      tag: AcosFinishStart
+      since_previous_step: true
+      ordered: true
+      timeout_ms: 5000
+      patterns:
+        - '^Result.onPause$'
+        - '^Splash.onActivityResult 5 -1 result=42$'
+        - '^Home.onResume$'
+        - '^Result.onStop$'
+        - '^Result.onDestroy$'
+  - assert_text:
+      selector: {id: home_title}
+      text: {exact: Home}
+  - assert_not_visible:
+      selector: {id: result_title}
+  - assert_no_crash: {}
