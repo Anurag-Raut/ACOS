@@ -1,12 +1,13 @@
 # ACOS — Status
 
-**As of 2026-12-25, HEAD `9ebc18e70` (v0.11.1 release candidate, `release/0.11.1`)**
+**As of 2026-12-25, HEAD `f9306c362` (v0.11.1 release candidate, `release/0.11.1`)**
 
 ## v0.11.1 release candidate (2026-12-25)
 
 - **Baseline:** what works on the stock API 34 emulator must work on ACOS. Last release: v0.11.0 (`1e9860c14`). Notes: [`results/release/v0.11.1-NOTES.md`](results/release/v0.11.1-NOTES.md).
 - **New:** the WebView API that real apps use (callbacks, history, POST, dialogs, keys, size), named CLI Sessions, a private runtime folder, the keyboard rules of Android 14, touch mode as on the emulator.
 - **Compatibility:** 49 of 50 real apps work (measured with v0.11.0).
+- **Speed and memory:** the same as v0.11.0, see [`results/metrics/v0.11.1.md`](results/metrics/v0.11.1.md).
 - **Known limits:** some WebView callbacks are missing (see the notes), audio effects do not change the sound, no microphone, no split APKs, service worker requests are not intercepted, `am instrument` runs in its own Session.
 
 ## Current direction (ART)
