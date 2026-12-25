@@ -7,7 +7,7 @@
   "fixtures/build/apps/sqlite-crud.apk": "08ac68b0ac6b842462114c6bf16425d3262f59204eece4efc1c338a92e24c5b9",
   "fixtures/build/apps/todo-list.apk": "0a28b126fc1970b5c87248e12be806957bf2e17c31b2f72a40ebb74c14c05351",
   "fixtures/build/apps/widget-gallery.apk": "3c88c146de5f27432a6deee2872bb66e57762910f34d7ad4de15b5b514f5dd64",
-  "scenarios/suite/INDEX.yaml": "2cf10d27bb41fac563879e7091d8d23ecf51797b0c06728bb8bca5b9b428bffd",
+  "scenarios/suite/INDEX.yaml": "732bef9d5adb8d19a8f6db3e5b949e61349b7ceb4877e10d6bbab117ab101107",
   "scenarios/suite/T01-install-good.yaml": "20d66dc223a6457aa8dfc51354de54b3262b52a8cafe5dba466f8f5a9071e956",
   "scenarios/suite/T01-install-wrong.yaml": "a7066374c768c03b50b7f8701e405ee437ea58399e10631b49369d44523b1617",
   "scenarios/suite/T02-state-good.yaml": "bac65f5f770e7e8338fadf6e5e8511e3ed213c1a7fbdfd175751ab654676da20",
