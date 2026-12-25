@@ -4858,6 +4858,27 @@ impl ServiceObject for PmsService {
                     .collect();
                 vec![Value::TypedObject(parcelable::parceled_list_of(items))]
             }
+            "getInstalledApplications" => {
+                let flags = args.first().and_then(Value::as_long).unwrap_or(0);
+                trace_query(
+                    "getInstalledApplications",
+                    "",
+                    flags,
+                    state.packages.len(),
+                );
+                let platform = state
+                    .lookup(Some(PLATFORM_PACKAGE))
+                    .is_none()
+                    .then(|| state.platform.record())
+                    .flatten();
+                let items: Vec<Value> = state
+                    .packages
+                    .iter()
+                    .chain(platform)
+                    .map(|r| Value::Parcelable(r.app.to_parcelable_with_flags(flags)))
+                    .collect();
+                vec![Value::TypedObject(parcelable::parceled_list_of(items))]
+            }
             // `checkSignatures(String, String, int) -> int`
             // (`ComputerEngine.checkSignatures`): `SIGNATURE_UNKNOWN_PACKAGE`
             // when either name is not an installed package, else the
