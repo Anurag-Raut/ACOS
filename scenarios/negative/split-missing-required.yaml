@@ -1,0 +1,19 @@
+version: 1
+name: negative-split-missing-required
+description: >-
+  A base APK with isSplitRequired=true launched without its required splits must
+  be rejected with INSTALL_FAILED_MISSING_SPLIT.
+app: fixtures/build/apps/split-lab/base.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: non_pass
+expectation_reason: Missing required splits must fail with INSTALL_FAILED_MISSING_SPLIT.
+expect_error: {code: INSTALL_FAILED_MISSING_SPLIT}
+budgets: {memory_mib: 1536, wall_ms: 60000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.splitlab/.MainActivity
+      clear_state: true

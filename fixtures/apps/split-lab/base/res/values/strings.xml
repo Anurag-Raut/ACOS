@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="split_greeting">BASE_FALLBACK</string>
+    <string name="density_banner">DENSITY_BASE</string>
+    <string name="locale_banner">LOCALE_BASE</string>
+</resources>

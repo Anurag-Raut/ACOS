@@ -1,0 +1,19 @@
+version: 1
+name: negative-split-archive-traversal
+description: >-
+  A split archive containing a path traversal entry (../escape.apk) must be
+  rejected with APK_ARCHIVE_UNSAFE before any file is extracted.
+app: fixtures/build/apps/split-lab/malicious-traversal.apks
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: non_pass
+expectation_reason: Archive with path traversal entry must fail with APK_ARCHIVE_UNSAFE.
+expect_error: {code: APK_ARCHIVE_UNSAFE}
+budgets: {memory_mib: 1536, wall_ms: 60000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.splitlab/.MainActivity
+      clear_state: true

@@ -215,6 +215,199 @@ build_time_probe() {
     build_apk time-probe "$jni_work:lib"
 }
 
+build_split_lab() {
+    if [ -n "${ACOS_BUILD_ONLY:-}" ] && [ "split-lab" != "$ACOS_BUILD_ONLY" ]; then return 0; fi
+    local app_dir="$APPS_DIR/split-lab"
+    local work="$BUILD_DIR/split-lab-work"
+    local out_dir="$BUILD_DIR/split-lab"
+    local other_ks="$BUILD_DIR/debug-other.p12"
+
+    rm -rf "$work" "$out_dir"
+    mkdir -p "$work/base/gen" "$work/base/classes" "$work/base/dex" \
+        "$work/feature/gen" "$work/feature/classes" "$work/feature/dex" \
+        "$work/jni_x86_64/x86_64" "$work/jni_arm64/arm64-v8a" \
+        "$out_dir/dir"
+
+    python3 "$KEYSTORE_PY" "$other_ks" "otherkey" "$KEY_PASS" \
+        || die "failed to create $other_ks"
+
+    sign_split_apk() {
+        local in_apk="$1"
+        local out_apk="$2"
+        local ks="${3:-$KEYSTORE}"
+        local alias="${4:-$KEY_ALIAS}"
+        local aligned="${in_apk%.apk}.aligned.apk"
+        "$ZIPALIGN" -f 4 "$in_apk" "$aligned"
+        "$APKSIGNER" sign \
+            --ks "$ks" \
+            --ks-pass "pass:$KEY_PASS" \
+            --key-pass "pass:$KEY_PASS" \
+            --ks-key-alias "$alias" \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "$out_apk" \
+            "$aligned"
+    }
+
+    echo "build-apps: [split-lab] building base APK"
+    "$AAPT2" compile --dir "$app_dir/base/res" -o "$work/base/res.zip"
+    "$AAPT2" link \
+        -o "$work/base/unsigned.apk" \
+        -I "$ANDROID_JAR" \
+        --manifest "$app_dir/base/AndroidManifest.xml" \
+        -R "$work/base/res.zip" \
+        --emit-ids "$work/base/ids.txt" \
+        --java "$work/base/gen" \
+        --min-sdk-version 26 \
+        --target-sdk-version 34 \
+        --auto-add-overlay
+
+    javac --release 11 -encoding UTF-8 -cp "$ANDROID_JAR" \
+        -d "$work/base/classes" \
+        $(find "$app_dir/base/src" "$work/base/gen" -name '*.java')
+    "$D8" --lib "$ANDROID_JAR" --min-api 26 --output "$work/base/dex" \
+        $(find "$work/base/classes" -name '*.class')
+    python3 "$APPEND_PY" "$work/base/unsigned.apk" "$work/base/dex/classes.dex"
+    sign_split_apk "$work/base/unsigned.apk" "$out_dir/base.apk"
+
+    echo "build-apps: [split-lab] building isolatedSplits base APK"
+    "$AAPT2" link \
+        -o "$work/base/unsigned-isolated.apk" \
+        -I "$ANDROID_JAR" \
+        --manifest "$app_dir/base/AndroidManifest.isolated.xml" \
+        -R "$work/base/res.zip" \
+        --stable-ids "$work/base/ids.txt" \
+        --min-sdk-version 26 \
+        --target-sdk-version 34 \
+        --auto-add-overlay
+    python3 "$APPEND_PY" "$work/base/unsigned-isolated.apk" "$work/base/dex/classes.dex"
+    sign_split_apk "$work/base/unsigned-isolated.apk" "$out_dir/base_isolated.apk"
+
+    echo "build-apps: [split-lab] building resource splits"
+    for spec in \
+        "split_res:split_config.res.apk:$app_dir/split_res/assets" \
+        "split_res_v2:split_config.alt_res.apk:$app_dir/split_res_v2/assets" \
+        "split_xxhdpi:split_config.xxhdpi.apk:" \
+        "split_xhdpi:split_config.xhdpi.apk:" \
+        "split_en:split_config.en.apk:" \
+        "split_fr:split_config.fr.apk:"; do
+        IFS=':' read -r subdir apk_name assets_dir <<< "$spec"
+        "$AAPT2" compile --dir "$app_dir/$subdir/res" -o "$work/$subdir.res.zip"
+        local aapt_args=(
+            -o "$work/$subdir.unsigned.apk"
+            -I "$ANDROID_JAR"
+            -I "$out_dir/base.apk"
+            --manifest "$app_dir/$subdir/AndroidManifest.xml"
+            -R "$work/$subdir.res.zip"
+            --stable-ids "$work/base/ids.txt"
+            --no-resource-removal
+            --min-sdk-version 26
+            --target-sdk-version 34
+            --auto-add-overlay
+        )
+        if [ -n "$assets_dir" ]; then
+            aapt_args+=(-A "$assets_dir")
+        fi
+        "$AAPT2" link "${aapt_args[@]}"
+        sign_split_apk "$work/$subdir.unsigned.apk" "$out_dir/$apk_name"
+    done
+
+    echo "build-apps: [split-lab] building native splits (x86_64 + arm64-v8a)"
+    "$NDK_BIN/x86_64-linux-android26-clang" -shared -fPIC -O2 \
+        -o "$work/jni_x86_64/x86_64/libsplitjni.so" "$app_dir/jni/splitjni.c"
+    "$NDK_BIN/aarch64-linux-android26-clang" -shared -fPIC -O2 \
+        -o "$work/jni_arm64/arm64-v8a/libsplitjni.so" "$app_dir/jni/splitjni.c"
+
+    "$AAPT2" link \
+        -o "$work/abi_x86_64.unsigned.apk" \
+        -I "$ANDROID_JAR" \
+        --manifest "$app_dir/split_abi_x86_64/AndroidManifest.xml" \
+        --min-sdk-version 26 \
+        --target-sdk-version 34
+    python3 "$APPEND_PY" "$work/abi_x86_64.unsigned.apk" "$work/jni_x86_64:lib"
+    sign_split_apk "$work/abi_x86_64.unsigned.apk" "$out_dir/split_config.x86_64.apk"
+
+    "$AAPT2" link \
+        -o "$work/abi_arm64.unsigned.apk" \
+        -I "$ANDROID_JAR" \
+        --manifest "$app_dir/split_abi_arm64/AndroidManifest.xml" \
+        --min-sdk-version 26 \
+        --target-sdk-version 34
+    python3 "$APPEND_PY" "$work/abi_arm64.unsigned.apk" "$work/jni_arm64:lib"
+    sign_split_apk "$work/abi_arm64.unsigned.apk" "$out_dir/split_config.arm64_v8a.apk"
+
+    echo "build-apps: [split-lab] building feature split with Activity + DEX"
+    "$AAPT2" compile --dir "$app_dir/split_feature/res" -o "$work/feature/res.zip"
+    "$AAPT2" link \
+        -o "$work/feature/unsigned.apk" \
+        -I "$ANDROID_JAR" \
+        -I "$out_dir/base.apk" \
+        --manifest "$app_dir/split_feature/AndroidManifest.xml" \
+        -R "$work/feature/res.zip" \
+        --package-id 0x80 \
+        --custom-package dev.acos.fixtures.splitlab.feature \
+        --java "$work/feature/gen" \
+        --min-sdk-version 26 \
+        --target-sdk-version 34 \
+        --auto-add-overlay
+    javac --release 11 -encoding UTF-8 -cp "$ANDROID_JAR:$work/base/classes" \
+        -d "$work/feature/classes" \
+        $(find "$app_dir/split_feature/src" "$work/feature/gen" -name '*.java')
+    "$D8" --lib "$ANDROID_JAR" --classpath "$work/base/classes" \
+        --min-api 26 --output "$work/feature/dex" \
+        $(find "$work/feature/classes" -name '*.class')
+    python3 "$APPEND_PY" "$work/feature/unsigned.apk" "$work/feature/dex/classes.dex"
+    sign_split_apk "$work/feature/unsigned.apk" "$out_dir/split_feature.apk"
+
+    echo "build-apps: [split-lab] building negative test artifacts and .apks bundle"
+    sign_split_apk "$work/split_res.unsigned.apk" "$out_dir/split_wrong_signer.apk" "$other_ks" "otherkey"
+    "$AAPT2" link \
+        -o "$work/wrong_version.unsigned.apk" \
+        -I "$ANDROID_JAR" \
+        -I "$out_dir/base.apk" \
+        --manifest "$app_dir/split_wrong_version/AndroidManifest.xml" \
+        -R "$work/split_res.res.zip" \
+        --stable-ids "$work/base/ids.txt" \
+        --min-sdk-version 26 \
+        --target-sdk-version 34 \
+        --auto-add-overlay
+    sign_split_apk "$work/wrong_version.unsigned.apk" "$out_dir/split_wrong_version.apk"
+    cp "$out_dir/split_config.res.apk" "$out_dir/split_dup_res.apk"
+
+    cp "$out_dir/base.apk" \
+       "$out_dir/split_config.res.apk" \
+       "$out_dir/split_config.x86_64.apk" \
+       "$out_dir/split_feature.apk" \
+       "$out_dir/dir/"
+
+    python3 - "$out_dir" <<'PY'
+import os, sys, zipfile
+
+out_dir = sys.argv[1]
+bundle = os.path.join(out_dir, "split-lab.apks")
+entries = [
+    ("splits/base-master.apk", "base.apk"),
+    ("splits/base-config.res.apk", "split_config.res.apk"),
+    ("splits/base-config.x86_64.apk", "split_config.x86_64.apk"),
+    ("splits/base-config.arm64_v8a.apk", "split_config.arm64_v8a.apk"),
+    ("splits/base-config.xxhdpi.apk", "split_config.xxhdpi.apk"),
+    ("splits/base-config.xhdpi.apk", "split_config.xhdpi.apk"),
+    ("splits/base-config.en.apk", "split_config.en.apk"),
+    ("splits/base-config.fr.apk", "split_config.fr.apk"),
+    ("splits/feature-master.apk", "split_feature.apk"),
+]
+with zipfile.ZipFile(bundle, "w", compression=zipfile.ZIP_STORED) as zf:
+    for arc, fname in entries:
+        zf.write(os.path.join(out_dir, fname), arc)
+
+bad = os.path.join(out_dir, "malicious-traversal.apks")
+with zipfile.ZipFile(bad, "w", compression=zipfile.ZIP_STORED) as zf:
+    zf.writestr("../escape.apk", b"not-an-apk")
+PY
+    echo "build-apps: [split-lab] -> $out_dir"
+}
+
 # K5b: `ACOS_APP_ONLY="a b"` builds just the named fixtures, so one app can be
 # iterated without rebuilding the whole corpus.
 if [ -n "${ACOS_APP_ONLY:-}" ]; then
@@ -231,6 +424,8 @@ if [ -n "${ACOS_APP_ONLY:-}" ]; then
             "$ROOT/tools/build/build-camerax-probe.sh"
         elif [ "$app" = "time-probe" ]; then
             build_time_probe
+        elif [ "$app" = "split-lab" ]; then
+            build_split_lab
         else
             build_apk "$app"
         fi
@@ -486,6 +681,8 @@ build_apk widget-probe
 # prints the frame and the reported system-bar insets. It is the only fixture
 # built at targetSdk 35, the Android 15 edge-to-edge default.
 APP_TARGET_SDK=35 build_apk insets-probe
+
+build_split_lab
 
 # --- optional device smoke test ---------------------------------------------
 # Opt-in only (2026-11-12): a physical phone may be attached (the owner's own
