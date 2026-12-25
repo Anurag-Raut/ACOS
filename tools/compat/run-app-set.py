@@ -393,6 +393,8 @@ MIN_GLYPH_LINE_PX = 21
 TARGET_WAIT_SECS = 6.0
 TARGET_POLL_SECS = 0.25
 PLACEHOLDER_SETTLE_TIMEOUT_MS = 3000
+ENDLESS_ANIMATION_FRAME_COUNT = 3
+ENDLESS_ANIMATION_MIN_SPAN_SECS = 2.0
 
 
 def _clip_rect(rect, width, height):
@@ -1055,21 +1057,16 @@ def reobserve_placeholder_problem(envelope, node_count, placeholder):
                                     "the second observation")
 
 
-def last_observation_problem(envelope):
-    result = (envelope or {}).get("result")
+def result_has_bound_frame(result):
     if not isinstance(result, dict):
-        return "the last observation has no result"
+        return False
     settle = result.get("settle")
-    if not isinstance(settle, dict):
-        return "the last observation has no settle block"
-    settled = settle.get("settled")
-    if not isinstance(settled, bool):
-        return "the last observation settle block has no settled flag"
     frame = result.get("frame")
     screenshot = result.get("screenshot")
     frame_seq = frame.get("frame_seq") if isinstance(frame, dict) else None
-    frame_bound = (
-        settle.get("frame_bound") is not False
+    return (
+        isinstance(settle, dict)
+        and settle.get("frame_bound") is not False
         and isinstance(frame, dict)
         and isinstance(frame_seq, int)
         and not isinstance(frame_seq, bool)
@@ -1092,9 +1089,206 @@ def last_observation_problem(envelope):
         and not isinstance(screenshot.get("bytes"), bool)
         and screenshot.get("bytes") > 0
     )
-    if not frame_bound:
+
+
+def last_observation_only_unsettled(envelope):
+    result = (envelope or {}).get("result")
+    if not isinstance(result, dict):
+        return False
+    if not result_has_bound_frame(result):
+        return False
+    if has_placeholder_frame(result):
+        return False
+    settle = result.get("settle")
+    if not isinstance(settle, dict) or settle.get("settled") is not False:
+        return False
+    if (settle.get("animating") is True
+            or bool(settle.get("infinite_animators"))
+            or bool(settle.get("active_view_animations"))):
+        return False
+    return True
+
+
+def last_observation_problem(envelope):
+    result = (envelope or {}).get("result")
+    if not isinstance(result, dict):
+        return "the last observation has no result"
+    settle = result.get("settle")
+    if not isinstance(settle, dict):
+        return "the last observation has no settle block"
+    settled = settle.get("settled")
+    if not isinstance(settled, bool):
+        return "the last observation settle block has no settled flag"
+    if not result_has_bound_frame(result):
         return "the last observation has no bound frame"
     return settle_unsettled_problem(result, "the last observation")
+
+
+def normalized_tree_nodes(nodes):
+    normalized = []
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        cls = node.get("class")
+        text = node.get("text")
+        desc = node.get("content_desc")
+        bounds = node.get("bounds")
+        normalized.append((
+            cls if isinstance(cls, str) else "",
+            text.strip() if isinstance(text, str) else "",
+            desc.strip() if isinstance(desc, str) else "",
+            bounds if isinstance(bounds, str) else "",
+            _node_visible(node),
+        ))
+    return normalized
+
+
+def _descendants(nodes, index):
+    return [
+        other for other in range(len(nodes))
+        if other != index and index in _ancestors(nodes, other)
+    ]
+
+
+def _endless_animation_node(nodes, index, width, height):
+    node = nodes[index]
+    if not isinstance(node, dict) or not _node_visible(node):
+        return None
+    rect = node_bounds(node)
+    if rect is None:
+        return None
+    clipped = _clip_rect(rect, width, height)
+    if clipped is None:
+        return None
+    area = (clipped[2] - clipped[0]) * (clipped[3] - clipped[1])
+    if area * 2 >= width * height:
+        return None
+    if _node_text(node):
+        return None
+    descendants = _descendants(nodes, index)
+    if any(_node_text(nodes[other]) for other in descendants):
+        return None
+    cls = str(node.get("class") or "")
+    short = cls.rsplit(".", 1)[-1]
+    if short in ("ImageView", "SurfaceView", "TextureView", "ProgressBar"):
+        return clipped, rect, node
+    if short == "View" and not descendants:
+        return clipped, rect, node
+    return None
+
+
+def changed_pixel_bbox(images):
+    if not images:
+        return None
+    width, height, bpp, rows = images[0]
+    changed = False
+    min_x, min_y = width, height
+    max_x = max_y = -1
+    for other in images[1:]:
+        if other[0] != width or other[1] != height or other[2] != bpp:
+            return None
+        other_rows = other[3]
+        for y in range(height):
+            base = rows[y]
+            row = other_rows[y]
+            if row == base:
+                continue
+            for x in range(width):
+                off = x * bpp
+                if row[off:off + bpp] != base[off:off + bpp]:
+                    changed = True
+                    if x < min_x:
+                        min_x = x
+                    if x > max_x:
+                        max_x = x
+                    if y < min_y:
+                        min_y = y
+                    if y > max_y:
+                        max_y = y
+    if not changed:
+        return None
+    return min_x, min_y, max_x + 1, max_y + 1
+
+
+def prove_endless_animation(samples):
+    if len(samples) != ENDLESS_ANIMATION_FRAME_COUNT:
+        return None
+    trees = [normalized_tree_nodes(nodes) for nodes, _path, _env in samples]
+    if any(tree != trees[0] for tree in trees[1:]):
+        return None
+    try:
+        images = [_png_rows(path) for _nodes, path, _env in samples]
+    except (OSError, ValueError, zlib.error, struct.error):
+        return None
+    bbox = changed_pixel_bbox(images)
+    if bbox is None:
+        return None
+    width, height = images[0][0], images[0][1]
+    nodes = samples[-1][0]
+    candidates = []
+    for index, _node in enumerate(nodes):
+        eligible = _endless_animation_node(nodes, index, width, height)
+        if eligible is None:
+            continue
+        clipped, rect, node = eligible
+        if _contains(clipped, bbox):
+            area = (clipped[2] - clipped[0]) * (clipped[3] - clipped[1])
+            candidates.append((area, index, node, rect))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    _area, _index, node, rect = candidates[0]
+    bounds = node.get("bounds")
+    if not isinstance(bounds, str) or parse_bounds(bounds) is None:
+        bounds = "[%d,%d][%d,%d]" % rect
+    return {
+        "node": str(node.get("class") or ""),
+        "bounds": bounds,
+        "frames": len(samples),
+    }
+
+
+def sample_endless_animation_frames(acos, env, entry, timeout):
+    samples = []
+    started = time.monotonic()
+    for index in range(ENDLESS_ANIMATION_FRAME_COUNT):
+        if index:
+            target = started + (
+                ENDLESS_ANIMATION_MIN_SPAN_SECS * index
+                / (ENDLESS_ANIMATION_FRAME_COUNT - 1)
+            )
+            wait = target - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+        path = screenshot_path(env, entry.get("name"))
+        path.unlink(missing_ok=True)
+        _rc, sample_env, _err, sample_to = run_cli(
+            acos, ["session", "observe", "--session", "s_cli", "--screenshot",
+                   str(path), "--tree", "--full", "--json"], env,
+            min(timeout, 120))
+        ok, _code, _message = env_status(sample_env, sample_to)
+        if not ok:
+            return None
+        result = sample_env.get("result")
+        if not result_has_bound_frame(result) or has_placeholder_frame(result):
+            return None
+        nodes, problem = paint_check_tree(sample_env)
+        if problem is not None:
+            return None
+        samples.append((nodes, path, sample_env))
+    return samples
+
+
+def endless_animation_last_problem(sample):
+    _nodes, path, sample_env = sample
+    nodes, problem = paint_check_tree(sample_env)
+    bad = initial_outcome(len(nodes), has_placeholder_frame(
+        sample_env.get("result", sample_env)))
+    if bad is not None:
+        return bad
+    if problem:
+        return "degraded", "TEXT_UNVERIFIED", problem
+    return blank_webview_outcome(nodes, path, None, [], [])
 
 
 def initial_outcome(node_count, placeholder):
@@ -2042,7 +2236,9 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
             return "degraded", classify(code, message, "degraded"), one_line(
                 message or shot_err)
         observation_problem = last_observation_problem(shot_env)
-        if observation_problem is not None:
+        unsettled_only = (
+            observation_problem is not None and last_observation_only_unsettled(shot_env))
+        if observation_problem is not None and not unsettled_only:
             final_result = "degraded"
             return "degraded", "OBSERVATION_UNSETTLED", observation_problem
         placeholder = placeholder or has_placeholder_frame(
@@ -2066,6 +2262,16 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
         if bad is not None:
             final_result = bad[0]
             return bad
+        if unsettled_only:
+            samples = sample_endless_animation_frames(acos, env, entry, timeout)
+            animation = prove_endless_animation(samples) if samples else None
+            if animation is None or endless_animation_last_problem(samples[-1]) is not None:
+                final_result = "degraded"
+                return "degraded", "OBSERVATION_UNSETTLED", observation_problem
+            evidence["endless_animation"] = animation
+            final_result = "works"
+            return "works", "-", "endless animation: %s %s (%d frames)" % (
+                animation["node"], animation["bounds"], animation["frames"])
         outcome = final_outcome(len(shot_nodes), placeholder, taps)
         final_result = outcome[0]
         return outcome

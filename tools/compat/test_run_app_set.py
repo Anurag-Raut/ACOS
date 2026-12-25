@@ -257,6 +257,79 @@ def write_three_band_png(path, width, height, rect):
     write_pixels_png(path, width, height, pixel)
 
 
+class EndlessAnimationProofTest(unittest.TestCase):
+    NODE = {"class": "android.widget.ImageView", "bounds": "[50,100][130,180]",
+            "visible": True}
+
+    def _frame(self, tmp, name, marks):
+        path = Path(tmp) / name
+        marks = tuple(marks)
+
+        def pixel(x, y):
+            for x1, y1, x2, y2, color in marks:
+                if x1 <= x < x2 and y1 <= y < y2:
+                    return color
+            return (255, 255, 255, 255)
+
+        write_pixels_png(path, 200, 300, pixel)
+        return path
+
+    def _proof(self, nodes, frames):
+        with tempfile.TemporaryDirectory() as tmp:
+            samples = [
+                ([dict(node) for node in nodes], self._frame(tmp, "f%d.png" % i, marks), {})
+                for i, marks in enumerate(frames)
+            ]
+            return mod.prove_endless_animation(samples)
+
+    def _moving_marks(self, color=(0, 0, 0, 255)):
+        return (
+            ((60, 120, 70, 140, color),),
+            ((70, 120, 80, 140, color),),
+            ((80, 120, 90, 140, color),),
+        )
+
+    def test_accepted_animation_returns_node_bounds_and_frames(self):
+        result = self._proof([self.NODE], self._moving_marks())
+        self.assertEqual(result, {
+            "node": "android.widget.ImageView",
+            "bounds": "[50,100][130,180]",
+            "frames": 3,
+        })
+
+    def test_changed_pixels_in_text_are_rejected(self):
+        text = {"class": "android.widget.TextView", "bounds": "[50,100][130,180]",
+                "text": "Hello", "visible": True}
+        self.assertIsNone(self._proof([text], self._moving_marks()))
+        parent = dict(self.NODE)
+        child = {"class": "android.widget.TextView", "bounds": "[60,120][90,150]",
+                 "text": "Hello", "visible": True, "_parent": 0}
+        self.assertIsNone(self._proof([parent, child], self._moving_marks()))
+
+    def test_change_outside_the_node_is_rejected(self):
+        frames = list(self._moving_marks())
+        frames[1] = frames[1] + ((10, 10, 12, 12, (0, 0, 0, 255)),)
+        self.assertIsNone(self._proof([self.NODE], frames))
+
+    def test_equal_pictures_are_rejected(self):
+        self.assertIsNone(self._proof([self.NODE], [self._moving_marks()[0]] * 3))
+
+    def test_changed_tree_is_rejected(self):
+        later = dict(self.NODE, text="changed")
+        with tempfile.TemporaryDirectory() as tmp:
+            samples = []
+            for i, marks in enumerate(self._moving_marks()):
+                nodes = [self.NODE if i < 2 else later]
+                samples.append(([dict(n) for n in nodes],
+                                self._frame(tmp, "f%d.png" % i, marks), {}))
+            self.assertIsNone(mod.prove_endless_animation(samples))
+
+    def test_moving_node_covering_half_the_screen_is_rejected(self):
+        large = {"class": "android.widget.ImageView", "bounds": "[0,0][200,160]",
+                 "visible": True}
+        self.assertIsNone(self._proof([large], self._moving_marks()))
+
+
 class WebViewPixelHonestyTest(unittest.TestCase):
     def test_parse_bounds(self):
         self.assertEqual(mod.parse_bounds("[1,2][30,40]"), (1, 2, 30, 40))
@@ -2628,8 +2701,9 @@ class MainFlowTest(unittest.TestCase):
     # `launch(n)` returns the n-th launch reply: a result dict, or "timeout". `error` in the
     # dict makes the launch fail with that code.
     def _main(self, reply=None, inked=(), launch=None, names=("A",), environ=None, flags=(),
-              png=None, calls=None):
+              png=None, calls=None, shot_pngs=None):
         envs, launches = [], []
+        shot_calls = [0]
 
         def pixel(x, y):
             for x1, y1, x2, y2 in ((0, 0, 40, 40), *inked):
@@ -2663,7 +2737,11 @@ class MainFlowTest(unittest.TestCase):
                 result = settled(dict(reply or {"tree": {"nodes": [self.BUTTON]}}))
                 if "--screenshot" in args:
                     shot = Path(args[args.index("--screenshot") + 1])
-                    if png is None:
+                    if shot_pngs is not None:
+                        index = min(shot_calls[0], len(shot_pngs) - 1)
+                        shot.write_bytes(shot_pngs[index])
+                        shot_calls[0] += 1
+                    elif png is None:
                         write_pixels_png(shot, 200, 300, pixel)
                     else:
                         shot.write_bytes(png)
@@ -2773,6 +2851,36 @@ class MainFlowTest(unittest.TestCase):
                                          "animating": True, "bound": "timeout"}})
         app = doc["apps"][0]
         self.assertEqual((app["result"], app["code"]), ("works", "-"))
+
+    def test_unsettled_page_with_only_an_animated_picture_works(self):
+        image = self._node("android.widget.ImageView", "[100,100][160,160]")
+        reply = {"tree": {"nodes": [self.BUTTON, image]},
+                 "settle": {"settled": False, "reason": "queue",
+                            "animating": False, "bound": "timeout"}}
+        shots = []
+        for shift in range(4):
+            shot = io.BytesIO()
+            with tempfile.NamedTemporaryFile(suffix=".png") as tmp:
+                def pixel(x, y, shift=shift):
+                    if x < 40 and y < 40 and x % 6 < 3:
+                        return (0, 0, 0, 255) if x % 6 else (120, 0, 0, 255)
+                    if 110 + shift * 8 <= x < 120 + shift * 8 and 120 <= y < 140:
+                        return (0, 0, 0, 255)
+                    return (255, 255, 255, 255)
+                write_pixels_png(tmp.name, 200, 300, pixel)
+                shots.append(Path(tmp.name).read_bytes())
+        with mock.patch.object(mod, "ENDLESS_ANIMATION_MIN_SPAN_SECS", 0.0):
+            doc, _launches, _envs, out = self._main(reply, shot_pngs=shots)
+        app = doc["apps"][0]
+        self.assertEqual((app["result"], app["code"]), ("works", "-"))
+        self.assertEqual(app["endless_animation"], {
+            "node": "android.widget.ImageView",
+            "bounds": "[100,100][160,160]",
+            "frames": 3,
+        })
+        self.assertIn("endless animation: android.widget.ImageView [100,100][160,160] (3 frames)",
+                      app["cause"])
+        self.assertIn("endless animation: android.widget.ImageView", out)
 
     LOW = "[100,200][160,230]"
 
