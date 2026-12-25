@@ -425,7 +425,24 @@ acos view: http://127.0.0.1:54321/?t=<token>
 * **Look.** The page follows `prefers-color-scheme`; a button switches between
   system, light and dark, and the browser remembers the choice for that origin.
   `Back`, `Home` and `Recents` sit under the device, the other controls beside
-  it, and the `?` button lists the gestures.
+  it, and the `?` button lists the gestures. The Activity/Annotations side panel
+  starts hidden so the device fills the viewport (including narrow 500 px panes);
+  a toolbar button toggles it and saves the choice in `localStorage` (`acos-view-panel`).
+* **Mirror DOM for host element pickers (T3 Code, Paseo, react-grab).** The page
+  overlays one transparent `div.<ShortClass>.acos-mirror-node` per visible Android
+  view inside `#mirror-dom`, ordered in `z-index` so the smallest/deepest view at
+  any point is on top (matching `findDeepestNodeAt`). Each element carries
+  `data-testid` (full Android resource id when present), `role` (derived from the
+  Android class), `aria-label` (class, text or content description, id, bounds,
+  and activity), and `data-android-class` / `data-resource-id` / `data-bounds` /
+  `data-activity`. Password field text (`password: true`) is never exposed in the
+  DOM or `/api/tree` responses. Refreshes reconcile elements in place by stable
+  key (window + class + resource id, or tree path) so picked elements stay
+  connected across animations and foreign hover classes (such as Paseo's
+  `__paseo-hover`) survive updates; activity or orientation changes clear stale
+  boxes immediately. Leftover `pointerup` events and host-picker keystrokes
+  (`defaultPrevented`, shadow-DOM inputs, or Paseo select mode) never reach the
+  guest app.
 * **Interactive input (`/api/input/<session_id>?t=<token>&g=<guest_gen>`, ADR-0033).**
   - Opened **lazily** on the first human pointer, wheel, keyboard, or toolbar
     (`Back`, `Home`, `Recents`, `Rotate`) interaction over an RFC 6455
@@ -522,7 +539,11 @@ acos view: http://127.0.0.1:54321/?t=<token>
   own error codes and emit no watch-only marker). Refusals for `touch down`,
   `scroll`, `key down`/`press`, `text`, and `rotate` (not `touch move`/`up` or
   `key up`) are recorded in the event feed; the verify verdict and settle rules
-  are unaffected.
+  are unaffected. To support read-only element picking during verify runs, the
+  verifier writes its latest parsed UI tree (with password text redacted) to an
+  atomic `0600` `.tree` snapshot alongside its registry entry and publishes
+  `has_tree: true` (`can_annotate: false`); `/api/tree/<session_id>` serves that
+  read-only snapshot without opening a control socket or injecting guest input.
 * **One upstream per session, only while watched.** The first browser
   connection to a session makes the hub connect to its `stream_socket` and send
   the one subscribe line; later connections join the same subscription (one

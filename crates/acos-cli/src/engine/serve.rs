@@ -452,6 +452,7 @@ impl ServeEngine {
                     .display()
                     .to_string(),
             ),
+            tree_snapshot: None,
         }
     }
 

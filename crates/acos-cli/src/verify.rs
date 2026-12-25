@@ -810,12 +810,13 @@ pub fn run(args: VerifyArgs) -> ExitCode {
             // the debug app executes `Application.onCreate`.
             let publish_verify_live = |registry: &crate::live_registry::LiveRegistry,
                                        sid_slot: &Arc<std::sync::Mutex<Option<String>>>,
-                                       session: &crate::engine::art::ArtSession| {
+                                       session: &mut crate::engine::art::ArtSession| {
                 let (client_name, client_version) = registry.client();
                 let id = session.session_id().to_string();
                 if let Ok(mut guard) = sid_slot.lock() {
                     *guard = Some(id.clone());
                 }
+                let tree_path = registry.tree_snapshot_path(&id, std::process::id());
                 let entry = crate::live_registry::LiveEntry {
                     session_id: id,
                     daemon_pid: std::process::id(),
@@ -838,20 +839,23 @@ pub fn run(args: VerifyArgs) -> ExitCode {
                         .map(|path| path.display().to_string()),
                     has_home: session.has_home(),
                     artifacts_dir: None,
+                    tree_snapshot: Some(tree_path.display().to_string()),
                 };
                 if let Err(error) = registry.write(&entry) {
                     eprintln!(
                         "acos verify: live view: cannot publish watch-only entry to {}: {error}",
                         registry.dir().display()
                     );
+                } else {
+                    session.set_tree_snapshot_path(tree_path);
                 }
             };
             if scenario_starts_dev_server_before_launch(&parsed_scenario) {
                 let registry = verify_live_registry.clone();
                 let sid_slot = Arc::clone(&verify_live_session_id);
-                let on_started = Box::new(move |session: &crate::engine::art::ArtSession| {
+                let on_started = Box::new(move |session: &mut crate::engine::art::ArtSession| {
                     publish_verify_live(&registry, &sid_slot, session);
-                }) as Box<dyn FnOnce(&crate::engine::art::ArtSession) + Send>;
+                }) as Box<dyn FnOnce(&mut crate::engine::art::ArtSession) + Send>;
                 let (deferred, meta) = crate::engine::art::DeferredArtSession::new(
                     crate::engine::art::DeferredArtStart {
                         apk: resolved_apk,
@@ -893,7 +897,7 @@ pub fn run(args: VerifyArgs) -> ExitCode {
                     &launch_intent,
                     &app_files,
                 ) {
-                    Ok(session) => {
+                    Ok(mut session) => {
                         session_id = Some(session.session_id().to_string());
                         session_boot_ms = Some(session.session_start_ms());
                         session_animations = Some(session.animations());
@@ -904,7 +908,7 @@ pub fn run(args: VerifyArgs) -> ExitCode {
                         publish_verify_live(
                             &verify_live_registry,
                             &verify_live_session_id,
-                            &session,
+                            &mut session,
                         );
                         EngineBackend::session(Box::new(session))
                     }

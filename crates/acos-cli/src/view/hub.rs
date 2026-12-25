@@ -55,6 +55,25 @@ pub const THUMB_INTERVAL: Duration = Duration::from_secs(10);
 /// How long one card picture may wait for the producer's first frame.
 const THUMB_TIMEOUT: Duration = Duration::from_secs(2);
 
+fn redact_password_text(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            if map.get("password").and_then(Value::as_bool) == Some(true) {
+                map.insert("text".to_string(), json!(""));
+            }
+            for child in map.values_mut() {
+                redact_password_text(child);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_password_text(item);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// One published session, parsed from a registry entry (`docs/LIVE_VIEW.md` §5).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -77,6 +96,7 @@ pub struct Entry {
     pub has_home: Option<bool>,
     pub launch_token: Option<String>,
     pub artifacts_dir: Option<String>,
+    pub tree_snapshot: Option<String>,
 }
 
 impl Entry {
@@ -90,6 +110,7 @@ impl Entry {
             && self.stream_socket == other.stream_socket
             && self.serve_socket == other.serve_socket
             && self.watch_only == other.watch_only
+            && self.tree_snapshot == other.tree_snapshot
     }
 
     /// Parse a registry document; a document without a session id or a daemon
@@ -130,6 +151,11 @@ impl Entry {
             .map(str::to_string);
         let artifacts_dir = doc
             .get("artifacts_dir")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let tree_snapshot = doc
+            .get("tree_snapshot")
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
             .map(str::to_string);
@@ -188,6 +214,7 @@ impl Entry {
             has_home,
             launch_token,
             artifacts_dir,
+            tree_snapshot,
         })
     }
 
@@ -209,6 +236,7 @@ impl Entry {
             "device_name": self.device_name,
             "watch_only": self.watch_only,
             "can_annotate": self.serve_socket.is_some(),
+            "has_tree": self.serve_socket.is_some() || self.tree_snapshot.is_some(),
             "activity": self.activity,
             "display": {"w": self.display.0, "h": self.display.1},
             "stream": self.stream_socket.is_some(),
@@ -838,14 +866,11 @@ impl Hub {
             .map_err(map_service_ctl_call_err)
     }
 
-    /// Resolve a live session's registry entry and `serve_socket` while
-    /// enforcing optional `guest_gen` matching. Releases `self.inner` before
-    /// returning so socket I/O never blocks other hub callers.
-    fn resolve_serve_entry(
+    fn resolve_live_entry(
         &self,
         session_id: &str,
         expected_guest_gen: Option<u64>,
-    ) -> Result<(Entry, String), SessionRpcError> {
+    ) -> Result<Entry, SessionRpcError> {
         let mut inner = self.inner.lock().expect("hub");
         self.refresh_locked(&mut inner);
         let entry = inner
@@ -859,6 +884,15 @@ impl Hub {
                 return Err(SessionRpcError::Replaced);
             }
         }
+        Ok(entry)
+    }
+
+    fn resolve_serve_entry(
+        &self,
+        session_id: &str,
+        expected_guest_gen: Option<u64>,
+    ) -> Result<(Entry, String), SessionRpcError> {
+        let entry = self.resolve_live_entry(session_id, expected_guest_gen)?;
         let socket = entry
             .serve_socket
             .clone()
@@ -867,14 +901,61 @@ impl Hub {
         Ok((entry, socket))
     }
 
-    /// Fetch the lightweight UI hierarchy (`acos_observe_tree` without
-    /// screenshots) over the session's `serve_socket`.
+    fn read_tree_snapshot(&self, entry: &Entry, raw_path: &str) -> Result<Value, SessionRpcError> {
+        use std::os::unix::fs::MetadataExt;
+        let path = PathBuf::from(raw_path);
+        if path.parent() != Some(self.dir.as_path()) {
+            return Err(SessionRpcError::NoServeSocket);
+        }
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Ok(json!({
+                    "ok": true,
+                    "tree": Value::Null,
+                    "activity": entry.activity,
+                    "package": entry.package,
+                    "display": {"w": entry.display.0, "h": entry.display.1},
+                }));
+            }
+            Err(err) => {
+                return Err(SessionRpcError::DaemonError {
+                    code: "TREE_UNAVAILABLE".to_string(),
+                    message: err.to_string(),
+                });
+            }
+        };
+        let uid = unsafe { libc::getuid() };
+        if !meta.file_type().is_file() || meta.uid() != uid {
+            return Err(SessionRpcError::NoServeSocket);
+        }
+        let text = std::fs::read_to_string(&path).map_err(|err| SessionRpcError::DaemonError {
+            code: "TREE_UNAVAILABLE".to_string(),
+            message: err.to_string(),
+        })?;
+        let mut doc: Value =
+            serde_json::from_str(&text).map_err(|err| SessionRpcError::DaemonError {
+                code: "TREE_INVALID".to_string(),
+                message: err.to_string(),
+            })?;
+        if let Some(tree) = doc.get_mut("tree") {
+            redact_password_text(tree);
+        }
+        Ok(doc)
+    }
+
     pub fn observe_tree(
         &self,
         session_id: &str,
         expected_guest_gen: Option<u64>,
     ) -> Result<Value, SessionRpcError> {
-        let (entry, socket) = self.resolve_serve_entry(session_id, expected_guest_gen)?;
+        let entry = self.resolve_live_entry(session_id, expected_guest_gen)?;
+        let Some(socket) = entry.serve_socket.clone().filter(|s| !s.is_empty()) else {
+            if let Some(ref snapshot) = entry.tree_snapshot {
+                return self.read_tree_snapshot(&entry, snapshot);
+            }
+            return Err(SessionRpcError::NoServeSocket);
+        };
         let mut conn = DaemonConn::connect(&socket).map_err(|(code, message)| {
             SessionRpcError::DaemonError { code, message }
         })?;
@@ -890,7 +971,8 @@ impl Hub {
         let result = conn
             .call("acos_observe_tree", args)
             .map_err(|err| map_daemon_rpc_err(err, false))?;
-        let tree = result.get("tree").cloned().unwrap_or(Value::Null);
+        let mut tree = result.get("tree").cloned().unwrap_or(Value::Null);
+        redact_password_text(&mut tree);
         let activity = result
             .get("activity")
             .and_then(Value::as_str)
@@ -4152,6 +4234,7 @@ mod tests {
             has_home: Some(false),
             launch_token: None,
             artifacts_dir: None,
+            tree_snapshot: None,
         };
         crate::live_registry::LiveRegistry::at(dir.to_path_buf())
             .write(&entry)
@@ -4498,6 +4581,7 @@ mod tests {
             has_home: Some(false),
             launch_token: None,
             artifacts_dir: None,
+            tree_snapshot: None,
         };
         crate::live_registry::LiveRegistry::at(dir.to_path_buf())
             .write(&entry)
@@ -4829,6 +4913,7 @@ mod tests {
                 has_home: Some(false),
                 launch_token: Some(token.to_string()),
                 artifacts_dir: None,
+                tree_snapshot: None,
             };
             crate::live_registry::LiveRegistry::at(registry.clone())
                 .write(&entry)

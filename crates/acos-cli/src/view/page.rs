@@ -149,6 +149,7 @@ pub const PAGE: &str = r####"<!doctype html>
   .segment button.active { background: var(--text); color: var(--surface); }
 
   .stage { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 344px; }
+  .stage.panel-hidden { grid-template-columns: minmax(0, 1fr); }
   .viewport { container-type: size; min-width: 0; min-height: 0; padding: 20px 16px 14px; background: var(--tray);
     display: grid; grid-template-columns: 44px auto 44px; grid-template-rows: auto auto;
     place-content: center; align-items: center; gap: 10px 14px; }
@@ -263,6 +264,7 @@ pub const PAGE: &str = r####"<!doctype html>
   .url-pop, #help-pop { position: absolute; z-index: 20; border: 1px solid var(--line-strong); border-radius: 8px;
     background: var(--surface); box-shadow: var(--shadow); }
   .url-pop { top: 68px; left: calc((100% - 344px) / 2); transform: translateX(-50%); width: min(580px, calc(100% - 360px)); padding: 10px; }
+  #detail.panel-hidden .url-pop { left: 50%; width: min(580px, calc(100% - 24px)); }
   .url-pop form { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   .url-pop input { flex: 1; min-width: 160px; min-height: 32px; padding: 0 10px; border: 1px solid var(--line-strong);
     border-radius: 6px; background: var(--bg); font: 13px var(--mono); }
@@ -311,6 +313,8 @@ pub const PAGE: &str = r####"<!doctype html>
     #back { padding: 0 6px; }
     .bar .spacer { display: none; }
     .stage { flex: none; grid-template-columns: minmax(0, 1fr); }
+    .stage.panel-hidden { flex: 1; min-height: 0; }
+    .stage.panel-hidden .viewport { height: 100%; }
     .viewport { height: calc(100dvh - 116px); min-height: 340px; padding: 14px 12px 8px;
       grid-template-columns: auto; gap: 6px; justify-items: center; }
     .device { grid-area: 1 / 1; }
@@ -331,7 +335,7 @@ pub const PAGE: &str = r####"<!doctype html>
     .rail .tool { width: 36px; }
     .bar .actions { display: contents; }
     .titles { min-width: 90px; }
-    #btn-help, #theme-detail { width: 32px; }
+    #btn-panel, #btn-help, #theme-detail { width: 32px; }
     #annot-tools { order: 1; }
     #btn-annotate { order: 2; flex: 1; }
     .bar::after { content: ""; order: 0; flex-basis: 100%; }
@@ -362,6 +366,7 @@ pub const PAGE: &str = r####"<!doctype html>
   <symbol id="i-pick" viewBox="0 0 24 24"><path d="M6 4.5l12.5 7-5.5 1.5-2.5 5.5z"/></symbol>
   <symbol id="i-box" viewBox="0 0 24 24"><rect x="5" y="6.5" width="14" height="11" stroke-dasharray="3 2.6"/></symbol>
   <symbol id="i-draw" viewBox="0 0 24 24"><path d="M4 15c3-8 6-8 6-3s3 5 5 1 3-5 5-4"/></symbol>
+  <symbol id="i-panel" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M14.5 4.5v15"/></symbol>
   <symbol id="i-help" viewBox="0 0 24 24"><path d="M9 9.2a3 3 0 1 1 4.3 2.7c-.9.5-1.3 1-1.3 2.1M12 17.5v.1"/><circle cx="12" cy="12" r="8.5"/></symbol>
   <symbol id="i-system" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7.5"/><path d="M12 4.5a7.5 7.5 0 0 1 0 15z" fill="currentColor"/></symbol>
   <symbol id="i-light" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.7"/><path d="M12 3.5v2M12 18.5v2M3.5 12h2M18.5 12h2M6 6l1.4 1.4M16.6 16.6 18 18M18 6l-1.4 1.4M7.4 16.6 6 18"/></symbol>
@@ -391,9 +396,10 @@ pub const PAGE: &str = r####"<!doctype html>
           <button id="btn-annot-box" type="button" aria-pressed="false" title="Drag a bounding box to annotate"><svg class="icon"><use href="#i-box"/></svg>Box</button>
           <button id="btn-annot-draw" type="button" aria-pressed="false" title="Draw a freehand highlight to annotate"><svg class="icon"><use href="#i-draw"/></svg>Draw</button>
         </span>
-        <button id="btn-annot-copy" class="btn label-wide" type="button" title="Copy all open annotations for your coding agent">Copy for Agent</button>
+        <button id="btn-annot-copy" class="btn" type="button" title="Copy all open annotations for your coding agent">Copy for Agent</button>
       </span>
       <button id="btn-annotate" class="btn" type="button" aria-pressed="false" title="Inspect Android views and draw visual annotations"><svg class="icon"><use href="#i-mark"/></svg><span id="annotate-label">Annotate</span></button>
+      <button id="btn-panel" class="tool" type="button" aria-expanded="false" aria-controls="side-panel" aria-label="Show activity panel" title="Show activity panel"><svg class="icon"><use href="#i-panel"/></svg></button>
       <button id="btn-help" class="tool" type="button" aria-expanded="false" aria-controls="help-pop" aria-label="Gestures and keys" title="Gestures and keys"><svg class="icon"><use href="#i-help"/></svg></button>
       <button class="tool" id="theme-detail" type="button"><svg class="icon"><use href="#i-system"/></svg></button>
     </div>
@@ -420,7 +426,7 @@ pub const PAGE: &str = r####"<!doctype html>
       <span id="open-url-status" class="url-status" role="status" hidden></span>
     </form>
   </div>
-  <div class="stage">
+  <div id="stage" class="stage panel-hidden">
     <div class="viewport">
       <div class="device">
         <div class="screenwrap" id="screenwrap" tabindex="0">
@@ -460,7 +466,7 @@ pub const PAGE: &str = r####"<!doctype html>
         <button id="btn-shot" class="tool" type="button" aria-label="Save screenshot" title="Save PNG screenshot" disabled><svg class="icon"><use href="#i-shot"/></svg></button>
       </div>
     </div>
-    <aside>
+    <aside id="side-panel" hidden>
       <div class="aside-tabs" role="tablist">
         <button id="tab-activity" class="aside-tab active" type="button" role="tab" aria-selected="true" aria-controls="pane-activity">Activity</button>
         <button id="tab-annotations" class="aside-tab" type="button" role="tab" aria-selected="false" aria-controls="pane-annotations">Annotations (0)</button>
@@ -501,6 +507,7 @@ const tabActivity = $("tab-activity"), tabAnnotations = $("tab-annotations"), pa
 const btnAnnotCopyAll = $("btn-annot-copy-all"), btnAnnotClear = $("btn-annot-clear"), annotShowResolved = $("annot-show-resolved"), annotEmpty = $("annot-empty"), annotList = $("annot-list");
 const verifyBanner = $("verify-banner"), dinput = $("dinput"), annotateLabel = $("annotate-label");
 const btnHelp = $("btn-help"), helpPop = $("help-pop"), themeButtons = [$("theme-list"), $("theme-detail")];
+const stageEl = $("stage"), sidePanel = $("side-panel"), btnPanel = $("btn-panel");
 const THUMB_REFRESH_MS = 10000;
 const START_COMMAND = "acos launch --engine art --keep path/to/app.apk";
 const EVENT_LABELS = {
@@ -550,6 +557,7 @@ let pinchMode = false;
 let panelTouchState = { active: 0, maxPointers: 0, startX: 0, startY: 0, startTs: 0, gesture: null };
 
 let mirrorNodes = [];
+const mirrorElByKey = new Map();
 let mirrorMeta = { activity: "", package: "", display: { w: 0, h: 0 } };
 let mirrorTreeValid = false;
 let mirrorFetchTimer = null;
@@ -569,6 +577,7 @@ let annotItems = [];
 let annotOpenCount = 0;
 let annotShowResolvedFlag = false;
 let asideTab = "activity"; // "activity" | "annotations"
+let panelOpen = false;
 let hoveredMirrorNode = null;
 let annotDraft = null;
 let annotPending = null;
@@ -681,10 +690,48 @@ function projectName(path) {
   return parts.length ? parts[parts.length - 1] : path;
 }
 
+function readPanelOpen() {
+  try {
+    return localStorage.getItem("acos-view-panel") === "open";
+  } catch (_) {
+    return false;
+  }
+}
+
+function applyPanelUi() {
+  if (sidePanel) sidePanel.hidden = !panelOpen;
+  if (stageEl) stageEl.classList.toggle("panel-hidden", !panelOpen);
+  if (detail) detail.classList.toggle("panel-hidden", !panelOpen);
+  if (btnPanel) {
+    btnPanel.setAttribute("aria-expanded", String(panelOpen));
+    btnPanel.classList.toggle("active", panelOpen);
+    const label = panelOpen
+      ? "Hide activity panel"
+      : (annotOpenCount > 0 ? "Show activity panel (" + annotOpenCount + " open annotations)" : "Show activity panel");
+    btnPanel.title = label;
+    btnPanel.setAttribute("aria-label", label);
+  }
+}
+
+function setPanelOpen(open, persist) {
+  panelOpen = !!open;
+  applyPanelUi();
+  if (persist !== false) {
+    try { localStorage.setItem("acos-view-panel", panelOpen ? "open" : "closed"); } catch (_) {}
+  }
+  if (current && !detail.hidden) positionMirrorDom();
+}
+
 function canAnnotateSession(s) {
   if (!s) return false;
   if (typeof s.can_annotate === "boolean") return s.can_annotate;
   return !s.watch_only;
+}
+
+function canReadTree(s) {
+  if (!s) return false;
+  if (typeof s.has_tree === "boolean") return s.has_tree;
+  return canAnnotateSession(s);
 }
 
 function applyToolbarUi() {
@@ -781,6 +828,7 @@ function applyToolbarUi() {
     dinput.textContent = "interactive";
     dinput.className = "pill ok";
   }
+  applyPanelUi();
 }
 
 function setAspect(w, h) {
@@ -1590,8 +1638,10 @@ function openSession(s) {
       }
     });
   }
-  if (canAnnotateSession(s)) {
+  if (canReadTree(s)) {
     scheduleTreeRefresh(150, true);
+  }
+  if (canAnnotateSession(s)) {
     fetchAnnotations();
   }
   location.hash = "s=" + encodeURIComponent(s.session_id);
@@ -1701,11 +1751,18 @@ function connectEvents(s) {
     }
     if (data.connected === false) activityFromStream = false;
     if (current) {
+      const prevCanTree = canReadTree(current);
       if (typeof entry.watch_only === "boolean") {
         current.watch_only = entry.watch_only;
       }
       if (typeof entry.can_annotate === "boolean") {
         current.can_annotate = entry.can_annotate;
+      }
+      if (typeof entry.has_tree === "boolean") {
+        current.has_tree = entry.has_tree;
+      }
+      if (!prevCanTree && canReadTree(current)) {
+        scheduleTreeRefresh(150, true);
       }
       if (typeof entry.has_home === "boolean") {
         current.has_home = entry.has_home;
@@ -2448,12 +2505,49 @@ function trimSnippet(s, maxLen) {
   return clean.length > maxLen ? clean.slice(0, maxLen - 1) + "…" : clean;
 }
 
+function mirrorClassToken(cls) {
+  const raw = shortClassName(cls).replace(/[^A-Za-z0-9_-]+/g, "_").replace(/^_+/, "");
+  return raw && /^[A-Za-z_]/.test(raw) ? raw : "View";
+}
+
+function androidRoleForClass(cls) {
+  const name = shortClassName(cls);
+  if (/EditText|AutoCompleteTextView|SearchAutoComplete/i.test(name)) return "textbox";
+  if (/CheckBox|CheckedTextView/i.test(name)) return "checkbox";
+  if (/Switch/i.test(name)) return "switch";
+  if (/RadioButton/i.test(name)) return "radio";
+  if (/Button/i.test(name)) return "button";
+  if (/ImageView/i.test(name)) return "img";
+  if (/SeekBar|Slider/i.test(name)) return "slider";
+  if (/ProgressBar/i.test(name)) return "progressbar";
+  if (/Spinner/i.test(name)) return "combobox";
+  if (/RecyclerView|ListView|GridView/i.test(name)) return "list";
+  if (/TabLayout|TabWidget/i.test(name)) return "tablist";
+  if (/WebView/i.test(name)) return "document";
+  return "";
+}
+
+function setAttrIfChanged(el, name, val) {
+  if (val === undefined || val === null || val === "") {
+    if (el.hasAttribute ? el.hasAttribute(name) : (el.attrs && el.attrs.has(name))) {
+      if (el.removeAttribute) el.removeAttribute(name);
+      else if (el.attrs) el.attrs.delete(name);
+    }
+    return;
+  }
+  const str = String(val);
+  const cur = el.getAttribute ? el.getAttribute(name) : (el.attrs ? el.attrs.get(name) : null);
+  if (cur !== str) el.setAttribute(name, str);
+}
+
 function formatMirrorAriaLabel(n) {
   const parts = [shortClassName(n.class)];
-  const labelText = trimSnippet(n.text, 60) || trimSnippet(n.content_desc, 60);
+  const safeText = n.password ? "" : trimSnippet(n.text, 60);
+  const labelText = safeText || trimSnippet(n.content_desc, 60);
   if (labelText) parts.push('"' + labelText + '"');
   if (n.resource_id) parts.push("(id: " + shortResourceId(n.resource_id) + ")");
   if (n.bounds) parts.push("[" + n.bounds.join(",") + "]");
+  if (n.activity) parts.push("@ " + n.activity);
   return parts.join(" ");
 }
 
@@ -2537,10 +2631,12 @@ function flattenTreeNodes(tree, activity, pkg, disp) {
   const dw = (disp && disp.w) || currentDisplaySize().w;
   const dh = (disp && disp.h) || currentDisplaySize().h;
   const MAX_MIRROR_NODES = 1500;
+  const keyCounts = new Map();
 
-  function walk(node, depth) {
+  function walk(node, depth, parentPath, siblingIdx) {
     if (!node || typeof node !== "object" || out.length >= MAX_MIRROR_NODES) return false;
     if (node.visible === false) return false;
+    const nodePath = parentPath ? parentPath + "/" + siblingIdx : String(siblingIdx);
     const b = parseBounds(node.visible_bounds) || parseBounds(node.bounds);
     const onScreen = b && b[2] > 0 && b[3] > 0 && b[0] < dw && b[1] < dh;
     const clamped = onScreen
@@ -2554,10 +2650,21 @@ function flattenTreeNodes(tree, activity, pkg, disp) {
     const valid = clamped && clamped[2] > clamped[0] && clamped[3] > clamped[1];
     let rec = null;
     if (valid) {
+      const cls = typeof node.class === "string" ? node.class : "";
+      const rid = typeof node.resource_id === "string" ? node.resource_id : "";
+      const win = (typeof node.window_id === "string" && node.window_id)
+        ? node.window_id
+        : (typeof node.window === "string" ? node.window : "");
+      const baseKey = rid ? (win + "|" + cls + "|id:" + rid) : (win + "|" + nodePath + "|" + cls);
+      const occ = keyCounts.get(baseKey) || 0;
+      keyCounts.set(baseKey, occ + 1);
+      const isPassword = !!node.password;
       rec = {
-        class: typeof node.class === "string" ? node.class : "",
-        resource_id: typeof node.resource_id === "string" ? node.resource_id : "",
-        text: typeof node.text === "string" ? node.text.trim() : "",
+        key: occ === 0 ? baseKey : (baseKey + "#" + occ),
+        class: cls,
+        resource_id: rid,
+        text: isPassword ? "" : (typeof node.text === "string" ? node.text.trim() : ""),
+        password: isPassword,
         content_desc: typeof node.content_desc === "string" ? node.content_desc.trim() : "",
         bounds: clamped,
         clickable: !!node.clickable,
@@ -2573,16 +2680,16 @@ function flattenTreeNodes(tree, activity, pkg, disp) {
     }
     let anyVisibleChild = false;
     if (Array.isArray(node.children)) {
-      for (const child of node.children) {
-        if (walk(child, depth + 1)) anyVisibleChild = true;
+      for (let i = 0; i < node.children.length; i++) {
+        if (walk(node.children[i], depth + 1, nodePath, i)) anyVisibleChild = true;
       }
     }
     if (rec && anyVisibleChild) rec.isLeaf = false;
     return valid || anyVisibleChild;
   }
 
-  for (const root of roots) {
-    walk(root, 0);
+  for (let i = 0; i < roots.length; i++) {
+    walk(roots[i], 0, "", i);
   }
   return out;
 }
@@ -2603,29 +2710,101 @@ function positionMirrorDom() {
 function renderMirrorDom() {
   if (!mirrorDom) return;
   positionMirrorDom();
-  mirrorDom.textContent = "";
-  if (!mirrorTreeValid || !mirrorNodes.length) return;
+  if (!mirrorTreeValid || !mirrorNodes.length) {
+    mirrorElByKey.clear();
+    mirrorDom.textContent = "";
+    return;
+  }
   const { w: dw, h: dh } = currentDisplaySize();
-  if (!(dw > 0 && dh > 0)) return;
-  for (const n of mirrorNodes) {
+  if (!(dw > 0 && dh > 0)) {
+    mirrorElByKey.clear();
+    mirrorDom.textContent = "";
+    return;
+  }
+  const zOrder = mirrorNodes.map((n, idx) => ({
+    idx,
+    area: (n.bounds[2] - n.bounds[0]) * (n.bounds[3] - n.bounds[1]),
+    depth: n.depth,
+    order: n.order,
+  }));
+  zOrder.sort((a, b) => {
+    if (a.area !== b.area) return b.area - a.area;
+    if (a.depth !== b.depth) return a.depth - b.depth;
+    return a.order - b.order;
+  });
+  const zRanks = new Array(mirrorNodes.length);
+  for (let i = 0; i < zOrder.length; i++) {
+    zRanks[zOrder[i].idx] = i + 1;
+  }
+
+  const nextKeys = new Set();
+  const desired = new Array(mirrorNodes.length);
+  for (let i = 0; i < mirrorNodes.length; i++) {
+    const n = mirrorNodes[i];
+    nextKeys.add(n.key);
+    let div = mirrorElByKey.get(n.key);
+    if (!div) {
+      div = document.createElement("div");
+      mirrorElByKey.set(n.key, div);
+    }
+    const clsToken = mirrorClassToken(n.class);
+    if (div._acosCls !== clsToken || !div.classList.contains("acos-mirror-node")) {
+      const prev = div._acosCls;
+      if (prev && prev !== clsToken && prev !== "acos-mirror-node") {
+        div.classList.remove(prev);
+      }
+      const extras = [];
+      if (div.className) {
+        for (const tok of String(div.className).split(/\s+/)) {
+          if (tok && tok !== prev && tok !== clsToken && tok !== "acos-mirror-node") {
+            extras.push(tok);
+          }
+        }
+      }
+      div.className = [clsToken, "acos-mirror-node"].concat(extras).join(" ");
+      div.classList.add(clsToken, "acos-mirror-node");
+      div._acosCls = clsToken;
+    }
     const [l, t, r, b] = n.bounds;
-    const div = el("div", "acos-mirror-node");
-    div.style.left = ((l / dw) * 100).toFixed(4) + "%";
-    div.style.top = ((t / dh) * 100).toFixed(4) + "%";
-    div.style.width = (((r - l) / dw) * 100).toFixed(4) + "%";
-    div.style.height = (((b - t) / dh) * 100).toFixed(4) + "%";
-    div.setAttribute("data-acos-node", "1");
-    if (n.class) div.setAttribute("data-android-class", n.class);
-    if (n.resource_id) div.setAttribute("data-resource-id", n.resource_id);
-    if (n.text) div.setAttribute("data-text", trimSnippet(n.text, 120));
-    if (n.content_desc) div.setAttribute("data-content-desc", trimSnippet(n.content_desc, 120));
-    div.setAttribute("data-bounds", "[" + n.bounds.join(",") + "]");
-    div.setAttribute("data-clickable", String(!!n.clickable));
-    if (n.activity) div.setAttribute("data-activity", n.activity);
-    if (n.package) div.setAttribute("data-package", n.package);
-    div.setAttribute("aria-label", formatMirrorAriaLabel(n));
+    const left = ((l / dw) * 100).toFixed(4) + "%";
+    const top = ((t / dh) * 100).toFixed(4) + "%";
+    const width = (((r - l) / dw) * 100).toFixed(4) + "%";
+    const height = (((b - t) / dh) * 100).toFixed(4) + "%";
+    const zIndex = String(zRanks[i]);
+    if (div.style.left !== left) div.style.left = left;
+    if (div.style.top !== top) div.style.top = top;
+    if (div.style.width !== width) div.style.width = width;
+    if (div.style.height !== height) div.style.height = height;
+    if (div.style.zIndex !== zIndex) div.style.zIndex = zIndex;
+
+    setAttrIfChanged(div, "data-acos-node", "1");
+    setAttrIfChanged(div, "data-android-class", n.class);
+    setAttrIfChanged(div, "data-resource-id", n.resource_id);
+    setAttrIfChanged(div, "data-testid", n.resource_id);
+    setAttrIfChanged(div, "role", androidRoleForClass(n.class));
+    setAttrIfChanged(div, "data-text", n.password ? "" : trimSnippet(n.text, 120));
+    setAttrIfChanged(div, "data-content-desc", trimSnippet(n.content_desc, 120));
+    setAttrIfChanged(div, "data-bounds", "[" + n.bounds.join(",") + "]");
+    setAttrIfChanged(div, "data-clickable", String(!!n.clickable));
+    setAttrIfChanged(div, "data-activity", n.activity);
+    setAttrIfChanged(div, "data-package", n.package);
+    setAttrIfChanged(div, "aria-label", formatMirrorAriaLabel(n));
     div._acosNode = n;
-    mirrorDom.appendChild(div);
+    desired[i] = div;
+  }
+
+  for (const [key, div] of mirrorElByKey.entries()) {
+    if (!nextKeys.has(key)) {
+      div.remove();
+      mirrorElByKey.delete(key);
+    }
+  }
+  for (let i = 0; i < desired.length; i++) {
+    const want = desired[i];
+    const actual = mirrorDom.children[i] || null;
+    if (actual !== want) {
+      mirrorDom.insertBefore(want, actual);
+    }
   }
 }
 
@@ -2651,6 +2830,7 @@ function cancelMirrorFetch() {
 function invalidateMirrorTree(triggerRefresh) {
   mirrorTreeValid = false;
   mirrorNodes = [];
+  mirrorElByKey.clear();
   mirrorMeta = {
     activity: "",
     package: (current && current.package) || "",
@@ -2659,7 +2839,7 @@ function invalidateMirrorTree(triggerRefresh) {
   hoveredMirrorNode = null;
   if (mirrorDom) mirrorDom.textContent = "";
   renderAnnotOverlay();
-  if (triggerRefresh && current && !sessionEnded && canAnnotateSession(current)) {
+  if (triggerRefresh && current && !sessionEnded && canReadTree(current)) {
     cancelMirrorFetch();
     scheduleTreeRefresh(0, true);
   }
@@ -2669,6 +2849,7 @@ function resetMirrorDom() {
   cancelMirrorFetch();
   mirrorTreeValid = false;
   mirrorNodes = [];
+  mirrorElByKey.clear();
   mirrorMeta = { activity: "", package: "", display: { w: 0, h: 0 } };
   lastTreeFrameSeq = -1;
   hoveredMirrorNode = null;
@@ -2676,7 +2857,7 @@ function resetMirrorDom() {
 }
 
 function scheduleTreeRefresh(delayMs, urgent) {
-  if (!current || sessionEnded || !canAnnotateSession(current)) return;
+  if (!current || sessionEnded || !canReadTree(current)) return;
   const wait = Math.max(0, typeof delayMs === "number" ? delayMs : 300);
   const desiredAt = Date.now() + wait;
   if (mirrorFetchTimer) {
@@ -2698,7 +2879,7 @@ function scheduleTreeRefresh(delayMs, urgent) {
 }
 
 async function fetchTreeNow() {
-  if (!current || sessionEnded || !canAnnotateSession(current)) return;
+  if (!current || sessionEnded || !canReadTree(current)) return;
   if (isMirrorFetchInFlight()) {
     mirrorFetchPending = true;
     return;
@@ -2769,7 +2950,7 @@ async function fetchTreeNow() {
     if (mirrorFetchCtrl === ctrl && mirrorFetchGen === gen) {
       mirrorFetchCtrl = null;
       mirrorFetchGen = 0;
-      if ((mirrorFetchPending || staleEpoch) && mirrorGeneration === gen && current && current.session_id === sid && !sessionEnded && canAnnotateSession(current)) {
+      if ((mirrorFetchPending || staleEpoch) && mirrorGeneration === gen && current && current.session_id === sid && !sessionEnded && canReadTree(current)) {
         mirrorFetchPending = false;
         scheduleTreeRefresh(staleEpoch ? 100 : 300, staleEpoch);
       }
@@ -4167,15 +4348,31 @@ screenWrap.addEventListener("wheel", (e) => {
   });
 }, { passive: false });
 
+function isHostPickerActive() {
+  return !!(document.documentElement && document.documentElement.classList &&
+    document.documentElement.classList.contains("__paseo-select-mode"));
+}
+
 function isTextInputFocused() {
-  const active = document.activeElement;
+  let active = document.activeElement;
+  while (active && active.shadowRoot && active.shadowRoot.activeElement) {
+    active = active.shadowRoot.activeElement;
+  }
   if (!active) return false;
   const tag = active.tagName;
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
   return !!active.isContentEditable;
 }
 
+function isShadowHostFocused(target) {
+  const active = document.activeElement;
+  if (active && active !== screenWrap && active.shadowRoot) return true;
+  if (target && target !== screenWrap && target.shadowRoot) return true;
+  return false;
+}
+
 document.addEventListener("keydown", (e) => {
+  if (e.defaultPrevented || isHostPickerActive()) return;
   if (!current || detail.hidden || sessionEnded) return;
   if (!helpPop.hidden && e.key === "Escape") {
     e.preventDefault();
@@ -4203,7 +4400,8 @@ document.addEventListener("keydown", (e) => {
     screenWrap.focus({ preventScroll: true });
     return;
   }
-  if (isEditableElement(e.target) || isTextInputFocused()) return;
+  const origin = (e.composedPath && e.composedPath()[0]) || e.target;
+  if (isEditableElement(origin) || isEditableElement(e.target) || isTextInputFocused() || isShadowHostFocused(e.target)) return;
   if (annotMode) {
     if (e.key === "Escape") {
       e.preventDefault();
@@ -4240,8 +4438,10 @@ document.addEventListener("keydown", (e) => {
 });
 
 document.addEventListener("keyup", (e) => {
+  if (e.defaultPrevented || isHostPickerActive()) return;
   if (!current || detail.hidden) return;
-  if (heldGuestKeys.size === 0 && (!annotPopover.hidden || annotMode || isEditableElement(e.target) || isTextInputFocused())) {
+  const origin = (e.composedPath && e.composedPath()[0]) || e.target;
+  if (heldGuestKeys.size === 0 && (!annotPopover.hidden || annotMode || isEditableElement(origin) || isEditableElement(e.target) || isTextInputFocused() || isShadowHostFocused(e.target))) {
     return;
   }
   const kc = KEY_MAP[e.key];
@@ -4252,8 +4452,10 @@ document.addEventListener("keyup", (e) => {
 });
 
 document.addEventListener("paste", (e) => {
+  if (e.defaultPrevented || isHostPickerActive()) return;
   if (!current || detail.hidden || current.watch_only || sessionEnded) return;
-  if (!annotPopover.hidden || annotMode || isEditableElement(e.target) || isTextInputFocused()) {
+  const origin = (e.composedPath && e.composedPath()[0]) || e.target;
+  if (!annotPopover.hidden || annotMode || isEditableElement(origin) || isEditableElement(e.target) || isTextInputFocused() || isShadowHostFocused(e.target)) {
     return;
   }
   const raw = (e.clipboardData && e.clipboardData.getData("text/plain")) || "";
@@ -4472,6 +4674,11 @@ annotShowResolved.addEventListener("change", () => {
 });
 
 btnHelp.addEventListener("click", () => toggleHelp(helpPop.hidden));
+if (btnPanel) {
+  btnPanel.addEventListener("click", () => setPanelOpen(!panelOpen, true));
+}
+panelOpen = readPanelOpen();
+applyPanelUi();
 document.addEventListener("pointerdown", (e) => {
   if (!helpPop.hidden && !isInsideElement(e.target, helpPop) && !isInsideElement(e.target, btnHelp)) toggleHelp(false);
 });
@@ -4518,8 +4725,10 @@ window.addEventListener("pageshow", (e) => {
   if (e.persisted && current && !sessionEnded && current.stream) {
     connectEvents(current);
     startFrameStream(current.session_id);
-    if (canAnnotateSession(current)) {
+    if (canReadTree(current)) {
       scheduleTreeRefresh(200);
+    }
+    if (canAnnotateSession(current)) {
       fetchAnnotations();
     }
   }
@@ -4695,6 +4904,17 @@ function createHarness(opts = {{}}) {{
       this.children.push(child);
       return child;
     }}
+    insertBefore(child, ref) {{
+      if (child.parentNode) child.remove();
+      child.parentNode = this;
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      if (idx >= 0) this.children.splice(idx, 0, child);
+      else this.children.push(child);
+      return child;
+    }}
+    get isConnected() {{
+      return this.parentNode !== null;
+    }}
     prepend(child) {{
       if (child.parentNode) child.remove();
       child.parentNode = this;
@@ -4727,6 +4947,9 @@ function createHarness(opts = {{}}) {{
       this.dispatchEvent({{ type: "click", preventDefault() {{}} }});
     }}
     setAttribute(k, v) {{ this.attrs.set(k, String(v)); }}
+    getAttribute(k) {{ return this.attrs.has(k) ? this.attrs.get(k) : null; }}
+    hasAttribute(k) {{ return this.attrs.has(k); }}
+    removeAttribute(k) {{ this.attrs.delete(k); }}
     getContext() {{
       const el = this;
       return {{
@@ -4768,11 +4991,13 @@ function createHarness(opts = {{}}) {{
   const docListeners = new Map();
   const winListeners = new Map();
   const bodyEl = new StubElement("body");
+  const docEl = new StubElement("html");
   const documentStub = {{
     readyState: "complete",
     hidden: false,
     activeElement: null,
     body: bodyEl,
+    documentElement: docEl,
     getElementById(id) {{
       if (!elementsById.has(id)) elementsById.set(id, new StubElement("div", id));
       return elementsById.get(id);
@@ -4844,6 +5069,13 @@ function createHarness(opts = {{}}) {{
 
   let fetchHandler = opts.fetch || (async () => ({{ ok: true, status: 200, json: async () => ({{ sessions: [] }}) }}));
 
+  const storageMap = new Map(Object.entries(opts.storage || {{}}));
+  const localStorageStub = opts.localStorage || {{
+    getItem(k) {{ return storageMap.has(k) ? storageMap.get(k) : null; }},
+    setItem(k, v) {{ storageMap.set(String(k), String(v)); }},
+    removeItem(k) {{ storageMap.delete(String(k)); }},
+  }};
+
   const sandbox = {{
     console,
     Date: FakeDate,
@@ -4856,6 +5088,7 @@ function createHarness(opts = {{}}) {{
     EventSource: MockEventSource,
     document: documentStub,
     window: windowStub,
+    localStorage: localStorageStub,
     navigator: {{}},
     location: {{
       search: "?t=test-token",
@@ -4881,6 +5114,10 @@ function createHarness(opts = {{}}) {{
     const list = winListeners.get(type) || [];
     for (const fn of list) fn(Object.assign({{ type }}, ev));
   }}
+  function dispatchDocument(type, ev = {{}}) {{
+    const list = docListeners.get(type) || [];
+    for (const fn of list) fn(Object.assign({{ type, preventDefault() {{ this.defaultPrevented = true; }} }}, ev));
+  }}
 
   return {{
     ctx,
@@ -4890,6 +5127,8 @@ function createHarness(opts = {{}}) {{
     createdSockets,
     createdEventSources,
     dispatchWindow,
+    dispatchDocument,
+    storageMap,
     setFetch: (fn) => {{ fetchHandler = fn; }},
     setCanvasToDataUrl: (fn) => {{ canvasToDataUrlHook = fn; }},
     setCanvasDrawImage: (fn) => {{ canvasDrawImageHook = fn; }},
@@ -5388,7 +5627,7 @@ assert.equal(h.eval(`mirrorDom.children[1].attrs.get("data-bounds")`), "[100,400
 assert.equal(h.eval(`mirrorDom.children[1].attrs.get("data-clickable")`), "true");
 assert.equal(
   h.eval(`mirrorDom.children[1].attrs.get("aria-label")`),
-  'Button "Sign in" (id: btn_login) [100,400,900,600]'
+  'Button "Sign in" (id: btn_login) [100,400,900,600] @ com.example.shop/.LoginActivity'
 );
 
 // 2. Normal phone interaction still works when Annotate mode is OFF even if target is a mirror node.
@@ -6283,7 +6522,7 @@ assert.equal(screenMsg.textContent, "");
         let at = |needle: &str| PAGE.find(needle).unwrap_or_else(|| panic!("missing {needle}"));
         let notice = at(r#"id="annot-screen-msg" role="status""#);
         assert!(at(r#"id="screenwrap""#) < notice);
-        assert!(notice < at("<aside>"));
+        assert!(notice < at("<aside"));
     }
 
     #[test]
@@ -6854,6 +7093,274 @@ await assertCopyable(true, "rejected Clear");
 h.eval(`markAnnotListUnverified()`);
 await start(item(1, "one"));
 await assertCopyable(true, "new session");
+"#,
+        );
+    }
+
+    #[test]
+    fn mirror_dom_reconciles_identity_z_order_password_and_activity_change() {
+        run_page_js_scenario(
+            r#"
+const h = createHarness();
+h.eval(`
+  openSession({
+    session_id: "sess-reconcile",
+    guest_gen: 1,
+    stream: false,
+    watch_only: false,
+    can_annotate: true,
+    package: "com.example.anim",
+    activity: "com.example.anim/.MainActivity",
+    display: { w: 1000, h: 2000 },
+  });
+  frame.width = 1000;
+  frame.height = 2000;
+  frameSize = { w: 1000, h: 2000 };
+  display = { w: 1000, h: 2000 };
+  mirrorMeta = {
+    activity: "com.example.anim/.MainActivity",
+    package: "com.example.anim",
+    display: { w: 1000, h: 2000 },
+  };
+  mirrorNodes = flattenTreeNodes(
+    {
+      nodes: [
+        {
+          class: "android.widget.FrameLayout",
+          bounds: "[0,0][1000,2000]",
+          visible: true,
+          children: [
+            {
+              class: "android.widget.Button",
+              resource_id: "com.example.anim:id/blink",
+              text: "Blink",
+              bounds: "[100,200][500,320]",
+              visible: true,
+              clickable: true,
+              children: [],
+            },
+            {
+              class: "android.widget.EditText",
+              resource_id: "com.example.anim:id/pass",
+              text: "super-secret-123",
+              content_desc: "Password",
+              password: true,
+              bounds: "[100,400][900,520]",
+              visible: true,
+              clickable: true,
+              children: [],
+            },
+            {
+              class: "android.widget.TextView",
+              text: "GoneSoon",
+              bounds: "[100,600][300,680]",
+              visible: true,
+              children: [],
+            },
+          ],
+        },
+      ],
+    },
+    "com.example.anim/.MainActivity",
+    "com.example.anim",
+    { w: 1000, h: 2000 }
+  );
+  mirrorTreeValid = true;
+  renderMirrorDom();
+  globalThis._btnRef = mirrorDom.children[1];
+  globalThis._passRef = mirrorDom.children[2];
+  globalThis._goneRef = mirrorDom.children[3];
+  globalThis._btnRef.className += " __paseo-hover";
+  globalThis._btnRef.classList.add("__paseo-hover");
+`);
+
+assert.equal(h.eval(`mirrorDom.children.length`), 4);
+assert.equal(h.eval(`_btnRef.className.startsWith("Button acos-mirror-node")`), true);
+assert.equal(h.eval(`_btnRef.getAttribute("data-testid")`), "com.example.anim:id/blink");
+assert.equal(h.eval(`_btnRef.getAttribute("role")`), "button");
+assert.equal(h.eval(`_btnRef.textContent`), "");
+assert.equal(h.eval(`_passRef.getAttribute("role")`), "textbox");
+assert.equal(h.eval(`_passRef.getAttribute("data-text")`), null);
+assert.equal(h.eval(`_passRef.getAttribute("aria-label").includes("super-secret")`), false);
+assert.equal(h.eval(`_passRef.getAttribute("aria-label").includes("Password")`), true);
+assert.equal(
+  h.eval(`Number(_goneRef.style.zIndex) > Number(_btnRef.style.zIndex) && Number(_btnRef.style.zIndex) > Number(mirrorDom.children[0].style.zIndex)`),
+  true
+);
+
+h.eval(`
+  mirrorNodes = flattenTreeNodes(
+    {
+      nodes: [
+        {
+          class: "android.widget.FrameLayout",
+          bounds: "[0,0][1000,2000]",
+          visible: true,
+          children: [
+            {
+              class: "android.widget.Button",
+              resource_id: "com.example.anim:id/blink",
+              text: "Blinking",
+              bounds: "[120,240][520,360]",
+              visible: true,
+              clickable: true,
+              children: [],
+            },
+            {
+              class: "android.widget.EditText",
+              resource_id: "com.example.anim:id/pass",
+              text: "another-secret",
+              content_desc: "Password",
+              password: true,
+              bounds: "[100,400][900,520]",
+              visible: true,
+              clickable: true,
+              children: [],
+            },
+          ],
+        },
+      ],
+    },
+    "com.example.anim/.MainActivity",
+    "com.example.anim",
+    { w: 1000, h: 2000 }
+  );
+  renderMirrorDom();
+`);
+
+assert.equal(h.eval(`mirrorDom.children.length`), 3);
+assert.equal(h.eval(`mirrorDom.children[1] === _btnRef`), true);
+assert.equal(h.eval(`_btnRef.isConnected`), true);
+assert.equal(h.eval(`_btnRef.style.left`), "12.0000%");
+assert.equal(h.eval(`_btnRef.style.top`), "12.0000%");
+assert.equal(h.eval(`_btnRef.getAttribute("data-text")`), "Blinking");
+assert.equal(h.eval(`_btnRef.classList.contains("__paseo-hover")`), true);
+assert.equal(h.eval(`_goneRef.isConnected`), false);
+assert.equal(h.eval(`_passRef.getAttribute("data-text")`), null);
+
+h.eval(`onEvent({ activity: "com.example.anim/.SecondActivity" }, "activity");`);
+assert.equal(h.eval(`mirrorDom.children.length`), 0);
+assert.equal(h.eval(`_btnRef.isConnected`), false);
+"#,
+        );
+    }
+
+    #[test]
+    fn activity_panel_hidden_by_default_persists_and_survives_throwing_storage() {
+        run_page_js_scenario(
+            r#"
+const h = createHarness();
+assert.equal(h.getEl("side-panel").hidden, true);
+assert.equal(h.getEl("btn-panel").getAttribute("aria-expanded"), "false");
+assert.equal(h.getEl("stage").classList.contains("panel-hidden"), true);
+
+h.getEl("btn-panel").click();
+assert.equal(h.getEl("side-panel").hidden, false);
+assert.equal(h.getEl("btn-panel").getAttribute("aria-expanded"), "true");
+assert.equal(h.getEl("stage").classList.contains("panel-hidden"), false);
+assert.equal(h.storageMap.get("acos-view-panel"), "open");
+
+const h2 = createHarness({ storage: { "acos-view-panel": "open" } });
+assert.equal(h2.getEl("side-panel").hidden, false);
+assert.equal(h2.getEl("btn-panel").getAttribute("aria-expanded"), "true");
+h2.getEl("btn-panel").click();
+assert.equal(h2.getEl("side-panel").hidden, true);
+assert.equal(h2.storageMap.get("acos-view-panel"), "closed");
+
+const h3 = createHarness({
+  localStorage: {
+    getItem() { throw new Error("blocked"); },
+    setItem() { throw new Error("blocked"); },
+  },
+});
+assert.equal(h3.getEl("side-panel").hidden, true);
+h3.getEl("btn-panel").click();
+assert.equal(h3.getEl("side-panel").hidden, false);
+assert.equal(h3.getEl("btn-panel").getAttribute("aria-expanded"), "true");
+"#,
+        );
+    }
+
+    #[test]
+    fn watch_only_verify_with_has_tree_fetches_readonly_boxes_and_host_picker_blocks_leftover_events() {
+        run_page_js_scenario(
+            r#"
+const urls = [];
+const verifySess = {
+  session_id: "verify-1",
+  guest_gen: 1,
+  stream: false,
+  watch_only: true,
+  can_annotate: false,
+  has_tree: true,
+  package: "com.example.v",
+  activity: ".Main",
+  display: { w: 1000, h: 2000 },
+};
+const h = createHarness({
+  fetch: async (url) => {
+    const u = String(url);
+    urls.push(u);
+    if (u.includes("/api/tree/")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          activity: ".Main",
+          package: "com.example.v",
+          display: { w: 1000, h: 2000 },
+          tree: {
+            nodes: [
+              { class: "android.widget.Button", text: "VerifyBtn", bounds: "[10,10][200,100]", visible: true, clickable: true, children: [] },
+            ],
+          },
+        }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({ sessions: [verifySess] }) };
+  },
+});
+await flushMicrotasks();
+urls.length = 0;
+
+h.eval(`
+  openSession(${JSON.stringify(verifySess)});
+  frame.width = 1000;
+  frame.height = 2000;
+  frameSize = { w: 1000, h: 2000 };
+`);
+h.advanceTimers(200);
+await flushMicrotasks();
+assert.equal(urls.some((u) => u.includes("/api/tree/verify-1")), true);
+assert.equal(urls.some((u) => u.includes("/api/annotations/")), false);
+assert.equal(h.getEl("btn-annotate").disabled, true);
+assert.equal(h.getEl("mirror-dom").children.length, 1);
+
+const h2 = createHarness();
+h2.eval(`
+  openSession({
+    session_id: "sess-input",
+    guest_gen: 1,
+    stream: false,
+    watch_only: false,
+    can_annotate: true,
+    display: { w: 1000, h: 2000 },
+  });
+  frame.width = 1000;
+  frame.height = 2000;
+  frameSize = { w: 1000, h: 2000 };
+  screenWrap.dispatchEvent({ type: "pointerup", pointerId: 77, clientX: 50, clientY: 50 });
+`);
+assert.equal(h2.createdSockets.length, 0);
+
+h2.dispatchDocument("keydown", { key: "a", defaultPrevented: true });
+h2.eval(`document.documentElement.classList.add("__paseo-select-mode")`);
+h2.dispatchDocument("keydown", { key: "Escape" });
+h2.eval(`document.documentElement.classList.remove("__paseo-select-mode")`);
+h2.eval(`document.activeElement = { tagName: "DIV", shadowRoot: { activeElement: { tagName: "TEXTAREA" } } }`);
+h2.dispatchDocument("keydown", { key: "x" });
+assert.equal(h2.createdSockets.length, 0);
 "#,
         );
     }

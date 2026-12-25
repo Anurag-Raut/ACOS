@@ -237,6 +237,7 @@ pub struct ArtSession {
     recorder: crate::engine::record::SessionRecorder,
     /// Whether this session has an installed `CATEGORY_HOME` activity.
     has_home: Option<bool>,
+    tree_snapshot_path: Option<PathBuf>,
     /// The newest *bound* frame seen (tree and, when the reply carried one,
     /// PNG of one traversal). A tree-only reply updates the tree but never
     /// invents pixels.
@@ -2767,6 +2768,7 @@ impl ArtSession {
             stream_socket: None,
             recorder: Default::default(),
             has_home: None,
+            tree_snapshot_path: None,
             cached: None,
             last_pixel: None,
             seen_seq: 0,
@@ -4975,6 +4977,7 @@ impl ArtSession {
         }
         self.cached = Some(frame);
         self.trees_bound += 1;
+        self.write_tree_snapshot();
         // FB2c: the placeholder label describes the frame it was bound to. A
         // later traversal that binds app content clears it, so a sticky report
         // can never block a launch/screenshot of an app that has since mounted.
@@ -5063,6 +5066,49 @@ impl ArtSession {
             path,
             bytes,
         })
+    }
+
+    pub fn set_tree_snapshot_path(&mut self, path: PathBuf) {
+        self.tree_snapshot_path = Some(path);
+        self.write_tree_snapshot();
+    }
+
+    fn write_tree_snapshot(&self) {
+        let Some(path) = &self.tree_snapshot_path else {
+            return;
+        };
+        let Some(frame) = &self.cached else {
+            return;
+        };
+        fn redact_node(node: &UiNode) -> serde_json::Value {
+            serde_json::json!({
+                "id": node.id,
+                "class": node.class,
+                "resource_id": node.resource_id,
+                "text": if node.password { "" } else { node.text.as_str() },
+                "content_desc": node.content_desc,
+                "bounds": node.bounds.to_string(),
+                "visible_bounds": node.visible_bounds.map(|b| b.to_string()),
+                "visible": node.visible,
+                "clickable": node.clickable,
+                "scrollable": node.scrollable,
+                "password": node.password,
+                "window": node.window,
+                "window_id": node.window_id,
+                "package": node.package,
+                "children": node.children.iter().map(redact_node).collect::<Vec<_>>(),
+            })
+        }
+        let doc = serde_json::json!({
+            "ok": true,
+            "tree": {
+                "nodes": frame.tree.nodes.iter().map(redact_node).collect::<Vec<_>>(),
+            },
+            "activity": self.activity,
+            "package": self.package,
+            "display": {"w": self.width, "h": self.height},
+        });
+        let _ = crate::live_registry::write_atomic(path, &doc.to_string());
     }
 
     /// Ask for the live tree. The `tree` command re-traverses, draws and
@@ -7887,7 +7933,7 @@ pub struct DeferredArtStart {
     pub services: Vec<serde_json::Value>,
     pub intent: acos_protocol::LaunchIntent,
     pub app_files: Vec<acos_protocol::AppFile>,
-    pub on_started: Option<Box<dyn FnOnce(&ArtSession) + Send>>,
+    pub on_started: Option<Box<dyn FnOnce(&mut ArtSession) + Send>>,
     /// METRO5: `dev_server: {op: start, debug_http_host: true}` before launch.
     pub rn_debug_http_host: Option<String>,
 }
@@ -7982,7 +8028,7 @@ impl DeferredArtSession {
                 meta.module_rows = Some(session.module_rows());
             }
             if let Some(on_started) = cfg.on_started {
-                on_started(&session);
+                on_started(&mut session);
             }
             if let Some(timeout) = self.pending_settle_timeout.take() {
                 SessionBackend::set_settle_timeout(&mut session, timeout);
