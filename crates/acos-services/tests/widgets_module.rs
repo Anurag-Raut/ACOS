@@ -1301,6 +1301,146 @@ fn create_app_widget_config_intent_sender_and_start_sender_flow() {
 }
 
 #[test]
+fn configure_result_sets_configured_and_cancel_deletes_widget() {
+    let (mut host, mut registry) = session();
+    let apk = Path::new("../../fixtures/build/apps/widget-probe.apk");
+    assert!(
+        apk.exists(),
+        "the widget-probe fixture is built: {}",
+        apk.display()
+    );
+    let config_receiver = "dev.acos.fixtures.widgets.FixtureConfigWidgetProvider";
+    install_provider_info(
+        &mut host,
+        PROVIDER_PACKAGE,
+        config_receiver,
+        1,
+        provider_info_with(
+            PROVIDER_PACKAGE,
+            config_receiver,
+            1,
+            Some(".FixtureConfigActivity"),
+            0,
+        ),
+    );
+    let launcher = Path::new("../../fixtures/build/apps/launcher.apk");
+    assert!(
+        launcher.exists(),
+        "the launcher fixture is built: {}",
+        launcher.display()
+    );
+    {
+        let atms = host.atms().expect("ams state");
+        let mut atms = atms.lock().unwrap();
+        atms.ams
+            .manifests
+            .add_apk(apk, acos_services::pms::FIXTURE_UID)
+            .expect("widget-probe manifest installs");
+        atms.ams
+            .manifests
+            .add_apk(launcher, acos_services::pms::FIXTURE_UID)
+            .expect("launcher manifest installs");
+    }
+
+    let added = registry
+        .control(
+            &mut host,
+            "system.widgets",
+            "add",
+            &json!({"provider": config_receiver, "update_period_ms": 1000}),
+        )
+        .expect("add config widget");
+    let id = added["id"].as_i64().expect("id") as i32;
+    assert_eq!(
+        added["widget"]["configured"].as_bool(),
+        Some(false),
+        "configured stays false until the configure activity returns RESULT_OK"
+    );
+    let launch_token = {
+        let atms = host.atms().expect("ams state");
+        let state = atms.lock().unwrap();
+        state
+            .ams
+            .pending_launches
+            .iter()
+            .rev()
+            .find(|launch| launch.class == "dev.acos.fixtures.widgets.FixtureConfigActivity")
+            .map(|launch| launch.token)
+            .expect("configure activity launch")
+    };
+    {
+        let atms = host.atms().expect("ams state");
+        let mut state = atms.lock().unwrap();
+        state.ensure_activity(launch_token, "dev.acos.fixtures.widgets.FixtureConfigActivity");
+        state
+            .finish_activity(launch_token, 0, None)
+            .expect("cancel configure activity");
+    }
+    let _ = host.take_timed_deliveries();
+    let state = registry
+        .control(&mut host, "system.widgets", "state", &json!({}))
+        .expect("state after cancel");
+    assert!(
+        state["widgets"]
+            .as_array()
+            .expect("widgets")
+            .iter()
+            .all(|widget| widget["id"].as_i64() != Some(i64::from(id))),
+        "a cancelled configure deletes the widget id: {state:?}"
+    );
+    assert!(
+        host.next_timed_deadline().is_none(),
+        "a cancelled configure leaves no periodic update timer"
+    );
+
+    let added = registry
+        .control(
+            &mut host,
+            "system.widgets",
+            "add",
+            &json!({"provider": config_receiver, "update_period_ms": 1000}),
+        )
+        .expect("add config widget again");
+    let id = added["id"].as_i64().expect("id") as i32;
+    assert_eq!(added["widget"]["configured"].as_bool(), Some(false));
+    let launch_token = {
+        let atms = host.atms().expect("ams state");
+        let state = atms.lock().unwrap();
+        state
+            .ams
+            .pending_launches
+            .iter()
+            .rev()
+            .find(|launch| launch.class == "dev.acos.fixtures.widgets.FixtureConfigActivity")
+            .map(|launch| launch.token)
+            .expect("second configure activity launch")
+    };
+    {
+        let atms = host.atms().expect("ams state");
+        let mut state = atms.lock().unwrap();
+        state.ensure_activity(launch_token, "dev.acos.fixtures.widgets.FixtureConfigActivity");
+        state
+            .finish_activity(launch_token, -1, None)
+            .expect("configure activity returns RESULT_OK");
+    }
+    let _ = host.take_timed_deliveries();
+    let state = registry
+        .control(&mut host, "system.widgets", "state", &json!({}))
+        .expect("state after RESULT_OK");
+    let widget = state["widgets"]
+        .as_array()
+        .expect("widgets")
+        .iter()
+        .find(|widget| widget["id"].as_i64() == Some(i64::from(id)))
+        .expect("widget remains after RESULT_OK");
+    assert_eq!(widget["configured"].as_bool(), Some(true));
+    assert!(
+        host.next_timed_deadline().is_some(),
+        "RESULT_OK resumes the periodic update timer"
+    );
+}
+
+#[test]
 fn configure_and_period_controls_handle_timers_and_reject_bad_states() {
     let (mut host, mut registry) = session();
     install_provider_info(

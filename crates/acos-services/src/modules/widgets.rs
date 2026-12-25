@@ -43,6 +43,8 @@ pub const ACTION_APPWIDGET_CONFIGURE: &str = "android.appwidget.action.APPWIDGET
 pub const PERMISSION_BIND_REMOTEVIEWS: &str = "android.permission.BIND_REMOTEVIEWS";
 const TIMER_DESCRIPTOR: &str = "acos.widgets.timer";
 const INTENT_IMMUTABLE_FLAGS: i32 = 0x0000_00c3;
+const ACTIVITY_RESULT_OK: i32 = -1;
+const CONFIGURE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 pub const EXTRA_APPWIDGET_ID: &str = "appWidgetId";
 pub const EXTRA_APPWIDGET_IDS: &str = "appWidgetIds";
@@ -160,6 +162,14 @@ struct HostRecord {
 }
 
 #[derive(Debug, Clone)]
+struct PendingConfigure {
+    token: u64,
+    package: String,
+    class: String,
+    baseline: Vec<u64>,
+}
+
+#[derive(Debug, Clone)]
 struct WidgetRecord {
     id: i32,
     host_package: String,
@@ -233,6 +243,9 @@ struct WidgetState {
     pending_retained: Vec<BinderId>,
     pending_released: Vec<BinderId>,
     pending_remote_binds: Vec<RemoteBindRequest>,
+    pending_configure: BTreeMap<i32, PendingConfigure>,
+    configure_poll_at: Option<Instant>,
+    pending_host_deliveries: Vec<PendingDelivery>,
     next_periodic: BTreeMap<(String, String), Instant>,
     lifecycle: Vec<Json>,
     taps: Vec<Json>,
@@ -460,6 +473,7 @@ impl WidgetState {
     }
 
     fn complete_configure(&mut self, id: i32) -> Option<(String, String)> {
+        self.pending_configure.remove(&id);
         let widget = self.widgets.get_mut(&id)?;
         let package = widget.provider_package.clone()?;
         let component = widget.provider_component.clone()?;
@@ -545,6 +559,7 @@ impl WidgetState {
     }
 
     fn remove_widget(&mut self, id: i32) -> Option<WidgetRecord> {
+        self.pending_configure.remove(&id);
         let widget = self.widgets.remove(&id)?;
         if let (Some(package), Some(component)) = (
             widget.provider_package.as_ref(),
@@ -1152,8 +1167,91 @@ fn remote_views_tree(views: &Parcelable, depth: usize) -> Json {
     })
 }
 
+fn reconcile_pending_configure(
+    state: &Arc<Mutex<WidgetState>>,
+    atms: &Option<Arc<Mutex<AtmsState>>>,
+) {
+    let pending: Vec<(i32, PendingConfigure)> = {
+        let state = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .pending_configure
+            .iter()
+            .map(|(id, pending)| (*id, pending.clone()))
+            .collect()
+    };
+    if pending.is_empty() {
+        return;
+    }
+    let Some(atms) = atms else {
+        return;
+    };
+    let observations: Vec<(i32, u64, Option<bool>)> = {
+        let atms = atms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pending
+            .into_iter()
+            .map(|(id, pending)| {
+                let token = if atms.activities.iter().any(|a| a.token == pending.token) {
+                    pending.token
+                } else {
+                    atms.ams
+                        .activities
+                        .iter()
+                        .rev()
+                        .find(|a| {
+                            a.package == pending.package
+                                && a.class == pending.class
+                                && !pending.baseline.contains(&a.token)
+                        })
+                        .map(|a| a.token)
+                        .unwrap_or(pending.token)
+                };
+                let result = atms
+                    .activities
+                    .iter()
+                    .find(|a| a.token == token)
+                    .filter(|a| a.finished)
+                    .map(|a| a.result_code == ACTIVITY_RESULT_OK);
+                (id, token, result)
+            })
+            .collect()
+    };
+    let mut state = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (id, token, result) in observations {
+        if let Some(pending) = state.pending_configure.get_mut(&id) {
+            pending.token = token;
+        }
+        let Some(ok) = result else {
+            continue;
+        };
+        if !state.pending_configure.contains_key(&id) {
+            continue;
+        }
+        state.pending_configure.remove(&id);
+        if ok {
+            state.complete_configure(id);
+        } else {
+            let callback = state
+                .widgets
+                .get(&id)
+                .and_then(|widget| state.callback_for(widget));
+            if state.remove_widget(id).is_some() {
+                if let Some(callback) = callback {
+                    state.pending_host_deliveries.push(delivery_removed(callback, id));
+                }
+            }
+        }
+    }
+}
+
 struct WidgetTimerNode {
     state: Arc<Mutex<WidgetState>>,
+    atms: Option<Arc<Mutex<AtmsState>>>,
 }
 
 impl ServiceObject for WidgetTimerNode {
@@ -1175,15 +1273,35 @@ impl ServiceObject for WidgetTimerNode {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.next_periodic.values().min().copied()
+        let periodic = state.next_periodic.values().min().copied();
+        let configure = if state.pending_configure.is_empty() {
+            None
+        } else {
+            state.configure_poll_at
+        };
+        match (periodic, configure) {
+            (Some(periodic), Some(configure)) => Some(periodic.min(configure)),
+            (periodic, configure) => periodic.or(configure),
+        }
     }
 
     fn advance_timed(&mut self, now: Instant) {
+        reconcile_pending_configure(&self.state, &self.atms);
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.configure_poll_at = (!state.pending_configure.is_empty())
+            .then_some(now + CONFIGURE_POLL_INTERVAL);
         state.advance_periodic(now);
+    }
+
+    fn drain_raw_deliveries(&mut self) -> Vec<PendingDelivery> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut state.pending_host_deliveries)
     }
 
     fn drain_broadcasts(&mut self) -> Vec<IntentFacts> {
@@ -2199,15 +2317,54 @@ impl WidgetsModule {
         intent
             .extras
             .insert(EXTRA_APPWIDGET_ID.to_string(), Extra::Int(id));
-        let start_result = atms
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .ams
-            .start_activity_from_host(&intent, FLAG_ACTIVITY_NEW_TASK, 0, -1)?;
-        state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .complete_configure(id);
+        let (start_result, token, baseline) = {
+            let mut atms = atms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let baseline: Vec<u64> = atms.ams.activities.iter().map(|a| a.token).collect();
+            let start_result =
+                atms.ams
+                    .start_activity_from_host(&intent, FLAG_ACTIVITY_NEW_TASK, 0, -1)?;
+            let token = atms
+                .ams
+                .pending_launches
+                .iter()
+                .rev()
+                .find(|launch| {
+                    launch.package == configure.0
+                        && launch.class == configure.1
+                        && !baseline.contains(&launch.token)
+                })
+                .map(|launch| launch.token)
+                .or_else(|| {
+                    atms.ams
+                        .activities
+                        .iter()
+                        .rev()
+                        .find(|activity| {
+                            activity.package == configure.0
+                                && activity.class == configure.1
+                                && !activity.finished
+                        })
+                        .map(|activity| activity.token)
+                });
+            (start_result, token, baseline)
+        };
+        if let Some(token) = token {
+            let mut state = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.pending_configure.insert(
+                id,
+                PendingConfigure {
+                    token,
+                    package: configure.0.clone(),
+                    class: configure.1.clone(),
+                    baseline,
+                },
+            );
+            state.configure_poll_at = Some(Instant::now() + CONFIGURE_POLL_INTERVAL);
+        }
         Ok(json!({
             "id": id,
             "component": format!("{}/{}", configure.0, configure.1),
@@ -2268,9 +2425,13 @@ impl Module for WidgetsModule {
             }) as Box<dyn ServiceObject>
         });
         let timer_state = Arc::clone(&state);
+        let timer_atms = atms.clone();
         let timer = host.register_dynamic(
             TIMER_DESCRIPTOR,
-            Box::new(WidgetTimerNode { state: timer_state }),
+            Box::new(WidgetTimerNode {
+                state: timer_state,
+                atms: timer_atms,
+            }),
         );
         self.state = Some(state);
         self.pms = pms;
