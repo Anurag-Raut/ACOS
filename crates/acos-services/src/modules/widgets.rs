@@ -167,6 +167,7 @@ struct PendingConfigure {
     package: String,
     class: String,
     baseline: Vec<u64>,
+    adopted: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1167,6 +1168,8 @@ fn remote_views_tree(views: &Parcelable, depth: usize) -> Json {
     })
 }
 
+/// Read the result of each open configure activity: `RESULT_OK` configures its
+/// widget, and a cancel or the death of the activity's process deletes it.
 fn reconcile_pending_configure(
     state: &Arc<Mutex<WidgetState>>,
     atms: &Option<Arc<Mutex<AtmsState>>>,
@@ -1187,44 +1190,52 @@ fn reconcile_pending_configure(
     let Some(atms) = atms else {
         return;
     };
-    let observations: Vec<(i32, u64, Option<bool>)> = {
+    let mut held: std::collections::BTreeSet<u64> =
+        pending.iter().map(|(_, pending)| pending.token).collect();
+    let observations: Vec<(i32, u64, bool, Option<bool>)> = {
         let atms = atms
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         pending
             .into_iter()
             .map(|(id, pending)| {
-                let token = if atms.activities.iter().any(|a| a.token == pending.token) {
+                let known = pending.adopted
+                    || atms.activities.iter().any(|a| a.token == pending.token)
+                    || atms.ams.activities.iter().any(|a| a.token == pending.token);
+                let token = if known {
                     pending.token
                 } else {
                     atms.ams
                         .activities
                         .iter()
-                        .rev()
                         .find(|a| {
                             a.package == pending.package
                                 && a.class == pending.class
                                 && !pending.baseline.contains(&a.token)
+                                && !held.contains(&a.token)
                         })
                         .map(|a| a.token)
                         .unwrap_or(pending.token)
                 };
-                let result = atms
-                    .activities
-                    .iter()
-                    .find(|a| a.token == token)
-                    .filter(|a| a.finished)
-                    .map(|a| a.result_code == ACTIVITY_RESULT_OK);
-                (id, token, result)
+                held.insert(token);
+                let result = match atms.activities.iter().find(|a| a.token == token) {
+                    Some(activity) => activity
+                        .finished
+                        .then_some(activity.result_code == ACTIVITY_RESULT_OK),
+                    None => pending.adopted.then_some(false),
+                };
+                let adopted = atms.activities.iter().any(|a| a.token == token);
+                (id, token, adopted, result)
             })
             .collect()
     };
     let mut state = state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for (id, token, result) in observations {
+    for (id, token, adopted, result) in observations {
         if let Some(pending) = state.pending_configure.get_mut(&id) {
             pending.token = token;
+            pending.adopted |= adopted;
         }
         let Some(ok) = result else {
             continue;
@@ -1233,6 +1244,9 @@ fn reconcile_pending_configure(
             continue;
         }
         state.pending_configure.remove(&id);
+        for other in state.pending_configure.values_mut() {
+            other.baseline.push(token);
+        }
         if ok {
             state.complete_configure(id);
         } else {
@@ -2354,16 +2368,23 @@ impl WidgetsModule {
             let mut state = state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.pending_configure.insert(
-                id,
-                PendingConfigure {
-                    token,
-                    package: configure.0.clone(),
-                    class: configure.1.clone(),
-                    baseline,
-                },
-            );
-            state.configure_poll_at = Some(Instant::now() + CONFIGURE_POLL_INTERVAL);
+            let open_for_another_widget = state
+                .pending_configure
+                .iter()
+                .any(|(other, pending)| *other != id && pending.token == token);
+            if !open_for_another_widget {
+                state.pending_configure.insert(
+                    id,
+                    PendingConfigure {
+                        token,
+                        package: configure.0.clone(),
+                        class: configure.1.clone(),
+                        baseline,
+                        adopted: false,
+                    },
+                );
+                state.configure_poll_at = Some(Instant::now() + CONFIGURE_POLL_INTERVAL);
+            }
         }
         Ok(json!({
             "id": id,

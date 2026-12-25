@@ -1301,6 +1301,114 @@ fn create_app_widget_config_intent_sender_and_start_sender_flow() {
 }
 
 #[test]
+fn a_configure_activity_answers_only_for_the_widget_it_was_opened_for() {
+    let (mut host, mut registry) = session();
+    let apk = Path::new("../../fixtures/build/apps/widget-probe.apk");
+    assert!(
+        apk.exists(),
+        "the widget-probe fixture is built: {}",
+        apk.display()
+    );
+    let config_receiver = "dev.acos.fixtures.widgets.FixtureConfigWidgetProvider";
+    install_provider_info(
+        &mut host,
+        PROVIDER_PACKAGE,
+        config_receiver,
+        1,
+        provider_info_with(
+            PROVIDER_PACKAGE,
+            config_receiver,
+            1,
+            Some(".FixtureConfigActivity"),
+            0,
+        ),
+    );
+    let launcher = Path::new("../../fixtures/build/apps/launcher.apk");
+    assert!(
+        launcher.exists(),
+        "the launcher fixture is built: {}",
+        launcher.display()
+    );
+    {
+        let atms = host.atms().expect("ams state");
+        let mut atms = atms.lock().unwrap();
+        atms.ams
+            .manifests
+            .add_apk(apk, acos_services::pms::FIXTURE_UID)
+            .expect("widget-probe manifest installs");
+        atms.ams
+            .manifests
+            .add_apk(launcher, acos_services::pms::FIXTURE_UID)
+            .expect("launcher manifest installs");
+    }
+
+    let class = "dev.acos.fixtures.widgets.FixtureConfigActivity";
+    let mut open = Vec::new();
+    for _ in 0..2 {
+        let added = registry
+            .control(&mut host, "system.widgets", "add", &json!({"provider": config_receiver}))
+            .expect("add config widget");
+        let atms = host.atms().expect("ams state");
+        let state = atms.lock().unwrap();
+        let token = state
+            .ams
+            .pending_launches
+            .iter()
+            .rev()
+            .find(|launch| launch.class == class)
+            .map(|launch| launch.token)
+            .expect("configure activity launch");
+        open.push((added["id"].as_i64().expect("id"), token));
+    }
+    let token = open[0].1;
+    assert_eq!(token, open[1].1, "the second start brings the open activity to the front");
+    let widgets = |host: &mut ServiceHost, registry: &mut ModuleRegistry| -> Vec<(i64, bool)> {
+        let _ = host.take_timed_deliveries();
+        let state = registry
+            .control(host, "system.widgets", "state", &json!({}))
+            .expect("state");
+        state["widgets"]
+            .as_array()
+            .expect("widgets")
+            .iter()
+            .map(|widget| {
+                (widget["id"].as_i64().expect("id"), widget["configured"].as_bool() == Some(true))
+            })
+            .collect()
+    };
+    let atms = host.atms().expect("ams state");
+    {
+        let mut state = atms.lock().unwrap();
+        state.ensure_activity(token, class);
+        state.finish_activity(token, -1, None).expect("RESULT_OK");
+    }
+    assert_eq!(widgets(&mut host, &mut registry), [(open[0].0, true), (open[1].0, false)]);
+
+    registry
+        .control(&mut host, "system.widgets", "configure", &json!({"id": open[1].0}))
+        .expect("open the configure activity of the second widget");
+    let token = atms
+        .lock()
+        .unwrap()
+        .ams
+        .pending_launches
+        .iter()
+        .rev()
+        .find(|launch| launch.class == class)
+        .map(|launch| launch.token)
+        .expect("configure activity launch");
+    assert_ne!(token, open[0].1);
+    atms.lock().unwrap().ensure_activity(token, class);
+    assert_eq!(widgets(&mut host, &mut registry), [(open[0].0, true), (open[1].0, false)]);
+    atms.lock().unwrap().activities.retain(|activity| activity.token != token);
+    assert_eq!(
+        widgets(&mut host, &mut registry),
+        [(open[0].0, true)],
+        "a dead configure activity is a cancel"
+    );
+}
+
+#[test]
 fn configure_result_sets_configured_and_cancel_deletes_widget() {
     let (mut host, mut registry) = session();
     let apk = Path::new("../../fixtures/build/apps/widget-probe.apk");

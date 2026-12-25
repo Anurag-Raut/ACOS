@@ -6345,6 +6345,11 @@ impl AmsState {
             return;
         };
         let process = self.ordered_target_process(&target);
+        let timeout = if record.intent.flags & FLAG_RECEIVER_FOREGROUND == 0 {
+            BACKGROUND_BROADCAST_TIMEOUT
+        } else {
+            ORDERED_BROADCAST_TIMEOUT
+        };
         match target {
             OrderedReceiverTarget::Dynamic(mut receiver) => {
                 receiver.ordered = true;
@@ -6354,7 +6359,7 @@ impl AmsState {
                 record.current_receiver = receiver.receiver;
                 record.current_app_thread = process.app_thread;
                 record.current_uid = receiver.owner_uid;
-                record.delivery_deadline = Some(now + ORDERED_BROADCAST_TIMEOUT);
+                record.delivery_deadline = Some(now + timeout);
                 self.ordered_broadcasts.push(record);
                 self.pending_receivers.push(receiver);
             }
@@ -6366,15 +6371,7 @@ impl AmsState {
                 record.current_receiver = 0;
                 record.current_app_thread = 0;
                 record.current_uid = receiver.owner_uid;
-                let background =
-                    !record.ordered && record.intent.flags & FLAG_RECEIVER_FOREGROUND == 0;
-                record.delivery_deadline = Some(
-                    now + if background {
-                        BACKGROUND_BROADCAST_TIMEOUT
-                    } else {
-                        ORDERED_BROADCAST_TIMEOUT
-                    },
-                );
+                record.delivery_deadline = Some(now + timeout);
                 self.ordered_broadcasts.push(record);
                 self.pending_manifest_receivers.push(receiver);
             }
@@ -6565,7 +6562,9 @@ impl AmsState {
     /// starts this activity at once. Unordered receivers have no results to mix up.
     pub(crate) fn start_injected_broadcasts(&mut self, first: usize) {
         let now = std::time::Instant::now();
-        let waiting = self.pending_ordered_broadcasts.split_off(first);
+        let waiting = self
+            .pending_ordered_broadcasts
+            .split_off(first.min(self.pending_ordered_broadcasts.len()));
         for mut record in waiting {
             let process = match (record.ordered, record.targets.front()) {
                 (false, Some(target)) => Some(self.ordered_target_process(target)),

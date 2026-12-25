@@ -314,6 +314,11 @@ class EndlessAnimationProofTest(unittest.TestCase):
     def test_equal_pictures_are_rejected(self):
         self.assertIsNone(self._proof([self.NODE], [self._moving_marks()[0]] * 3))
 
+    def test_a_picture_that_changes_once_is_rejected(self):
+        first, second, _third = self._moving_marks()
+        for frames in ([first, second, second], [first, first, second]):
+            self.assertIsNone(self._proof([self.NODE], frames))
+
     def test_changed_tree_is_rejected(self):
         later = dict(self.NODE, text="changed")
         with tempfile.TemporaryDirectory() as tmp:
@@ -2881,9 +2886,9 @@ class MainFlowTest(unittest.TestCase):
         app = doc["apps"][0]
         self.assertEqual((app["result"], app["code"]), ("works", "-"))
 
-    def test_unsettled_page_with_only_an_animated_picture_works(self):
+    def _animated_page(self, *nodes):
         image = self._node("android.widget.ImageView", "[100,100][160,160]")
-        reply = {"tree": {"nodes": [self.BUTTON, image]},
+        reply = {"tree": {"nodes": [*nodes, image]},
                  "settle": {"settled": False, "reason": "queue",
                             "animating": False, "bound": "timeout"}}
         shots = []
@@ -2900,7 +2905,15 @@ class MainFlowTest(unittest.TestCase):
                 shots.append(Path(tmp.name).read_bytes())
         with mock.patch.object(mod, "ENDLESS_ANIMATION_MIN_SPAN_SECS", 0.0):
             doc, _launches, _envs, out = self._main(reply, shot_pngs=shots)
-        app = doc["apps"][0]
+        return doc["apps"][0], out
+
+    def test_endless_animation_without_a_tap_is_only_launched(self):
+        app, _out = self._animated_page()
+        self.assertEqual((app["result"], app["code"]), ("launched", "-"))
+        self.assertEqual(app["endless_animation"]["frames"], 3)
+
+    def test_unsettled_page_with_only_an_animated_picture_works(self):
+        app, out = self._animated_page(self.BUTTON)
         self.assertEqual((app["result"], app["code"]), ("works", "-"))
         self.assertEqual(app["endless_animation"], {
             "node": "android.widget.ImageView",

@@ -6571,6 +6571,26 @@ fn latest_probe(state: &Arc<std::sync::Mutex<ProbeState>>) -> Option<ProbeSample
         .or_else(|| state.latest.clone())
 }
 
+/// The newest sample, and why it may not be bound to C1's pixels. When C1 only
+/// waits for the frame of this sample, wait up to 100 ms for it: a screen that
+/// always draws has a newer sample than its stored frame half of the time.
+fn latest_probe_with_frame(
+    live: &acos_services::registry::LiveHandles,
+    state: &Arc<std::sync::Mutex<ProbeState>>,
+) -> Option<(ProbeSample, Option<&'static str>)> {
+    let probe = latest_probe(state)?;
+    let started = Instant::now();
+    loop {
+        let block = sample_bind_block(live, &probe);
+        if block != Some(acos_services::window_bind::WINDOW_FRAME_BEHIND)
+            || started.elapsed() >= Duration::from_millis(100)
+        {
+            return Some((probe, block));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 /// Read the foreground process tag and its own newest sample sequence under one
 /// lock, with no fallback to another process's sample. Pacing for a switched
 /// tag must never compare against a sample that process does not own.
@@ -14166,8 +14186,23 @@ fn interactive_serve(
                             settled.probe
                         }
                         SettleEnd::Timeout { timing, .. } => {
+                            let mut timing = timing;
+                            let latest = latest_probe_with_frame(live, probe_state);
+                            if let Some((probe, None)) = &latest {
+                                if timing.reason.as_deref()
+                                    == Some(acos_services::window_bind::WINDOW_FRAME_BEHIND)
+                                {
+                                    timing.reason = Some(
+                                        probe
+                                            .pending
+                                            .first()
+                                            .cloned()
+                                            .unwrap_or_else(|| "deadline".to_string()),
+                                    );
+                                }
+                            }
                             tree_timeout = Some(timing);
-                            match latest_probe(probe_state) {
+                            match latest.map(|(probe, _)| probe) {
                                 Some(probe) => probe,
                                 None => {
                                     let reply = serde_json::json!({

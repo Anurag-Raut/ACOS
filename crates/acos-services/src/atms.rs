@@ -6843,6 +6843,7 @@ impl AtmsService {
         intent: &crate::ams::IntentFacts,
     ) -> Result<(i32, Vec<crate::host::PendingDelivery>)> {
         let mut state = self.state.lock().unwrap();
+        state.ams.expire_ordered_broadcasts(std::time::Instant::now());
         let before = state.ams.pending_receivers.len();
         let matched = state.ams.broadcast(
             intent,
@@ -6863,6 +6864,7 @@ impl AtmsService {
         intent: &crate::ams::IntentFacts,
     ) -> Result<BroadcastCandidates> {
         let mut state = self.state.lock().unwrap();
+        state.ams.expire_ordered_broadcasts(std::time::Instant::now());
         let dynamic_before = state.ams.pending_receivers.len();
         let manifest_before = state.ams.pending_manifest_receivers.len();
         let waiting_before = state.ams.waiting_broadcasts();
@@ -6883,6 +6885,7 @@ impl AtmsService {
         intent: &crate::ams::IntentFacts,
     ) -> Result<InjectedBroadcast> {
         let mut state = self.state.lock().unwrap();
+        state.ams.expire_ordered_broadcasts(std::time::Instant::now());
         let dynamic_before = state.ams.pending_receivers.len();
         let manifest_before = state.ams.pending_manifest_receivers.len();
         let waiting_before = state.ams.waiting_broadcasts();

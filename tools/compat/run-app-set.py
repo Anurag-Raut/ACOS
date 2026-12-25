@@ -1223,6 +1223,8 @@ def prove_endless_animation(samples):
     bbox = changed_pixel_bbox(images)
     if bbox is None:
         return None
+    if any(changed_pixel_bbox(pair) is None for pair in zip(images, images[1:])):
+        return None
     width, height = images[0][0], images[0][1]
     nodes = samples[-1][0]
     candidates = []
@@ -2265,10 +2267,10 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
                 final_result = "degraded"
                 return "degraded", "OBSERVATION_UNSETTLED", observation_problem
             evidence["endless_animation"] = animation
-            final_result = "works"
-            return "works", "-", "endless animation: %s %s (%d frames)" % (
-                animation["node"], animation["bounds"], animation["frames"])
         outcome = final_outcome(len(shot_nodes), placeholder, taps)
+        if unsettled_only:
+            outcome = outcome[0], outcome[1], "%s; endless animation: %s %s (%d frames)" % (
+                outcome[2], animation["node"], animation["bounds"], animation["frames"])
         final_result = outcome[0]
         return outcome
     finally:

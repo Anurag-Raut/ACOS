@@ -4701,6 +4701,48 @@
     }
 
     #[test]
+    fn a_host_broadcast_survives_the_timeout_of_the_receiver_that_others_wait_for() {
+        let mut host = crate::ServiceHost::new();
+        crate::registry::install(&mut host);
+        let atms = host.atms().expect("activity manager state");
+        {
+            let mut state = atms.lock().unwrap();
+            state.ams = unordered_manifest_state();
+            send(&mut state.ams, "async.WORK", 0);
+            assert_eq!(state.ams.waiting_broadcasts(), 1);
+            state.ams.ordered_broadcasts[0].delivery_deadline = Some(std::time::Instant::now());
+        }
+        assert_eq!(
+            host.broadcast_intent(&IntentFacts::action("async.NOBODY")).expect("host broadcast"),
+            0
+        );
+        let mut state = atms.lock().unwrap();
+        assert_eq!(state.ams.waiting_broadcasts(), 0);
+        let started: Vec<String> = state
+            .ams
+            .take_pending_manifest_receivers()
+            .into_iter()
+            .map(|receiver| receiver.class)
+            .collect();
+        assert_eq!(started, ["async.app.Second"]);
+    }
+
+    #[test]
+    fn only_a_foreground_broadcast_has_the_short_receiver_timeout() {
+        for (flags, seconds) in [(0, 60), (FLAG_RECEIVER_FOREGROUND, 10)] {
+            let mut state = unordered_manifest_state();
+            let mut intent = IntentFacts::action("async.ORDERED");
+            intent.flags = flags;
+            let before = std::time::Instant::now();
+            state
+                .broadcast(&intent, 0x99, 1, None, &BroadcastSender::system())
+                .expect("ordered broadcast");
+            let left = state.next_ordered_broadcast_deadline().expect("deadline") - before;
+            assert_eq!(left.as_secs(), seconds);
+        }
+    }
+
+    #[test]
     fn schedule_receiver_never_assumes_the_delivery() {
         let mut state = unordered_manifest_state();
         send(&mut state, "async.WORK", 0);

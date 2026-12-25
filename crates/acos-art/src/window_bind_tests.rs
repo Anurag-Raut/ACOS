@@ -1085,3 +1085,23 @@ fn a_fast_launch_waits_for_the_frame_of_its_first_tree() {
     assert_eq!((same, block), (seq, None));
     assert_eq!(frame.map(|f| f.frame_number), Some(1));
 }
+
+#[test]
+fn a_timed_out_tree_waits_for_its_own_frame() {
+    let mut s = Scene::new();
+    let app = s.session(0);
+    let mut a = s.first_screen(app);
+    a.pending = true;
+    s.sample(0, "spinner", &[&a]);
+    let (_, block) = latest_probe_with_frame(&s.live, &s.probes).expect("a sample");
+    assert_eq!(block, Some(WINDOW_FRAME_BEHIND), "no frame comes");
+
+    let live = s.live.clone();
+    let probes = Arc::clone(&s.probes);
+    let waiter = std::thread::spawn(move || latest_probe_with_frame(&live, &probes));
+    std::thread::sleep(Duration::from_millis(10));
+    s.draw(&mut a);
+    let (sample, block) = waiter.join().expect("waiter").expect("a sample");
+    assert_eq!(block, None);
+    assert_eq!(sample.tree["nodes"][0]["id"], "spinner");
+}
