@@ -28,6 +28,7 @@ pub const FLAG_IS_GAME: i32 = 1 << 25;
 pub const FLAG_USES_CLEARTEXT_TRAFFIC: i32 = 1 << 27;
 pub const FLAG_EXTRACT_NATIVE_LIBS: i32 = 1 << 28;
 pub const FLAG_HARDWARE_ACCELERATED: i32 = 1 << 29;
+pub const PRIVATE_FLAG_ISOLATED_SPLIT_LOADING: i32 = 1 << 15;
 
 /// `<uses-permission>`.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -198,6 +199,9 @@ pub struct ApplicationInfo {
     /// (``PackageParser.parseBaseApplication`` -> `ApplicationInfo.enabled`;
     /// `false` means none of them can be the launcher entry).
     pub enabled: Option<bool>,
+    /// `android:classLoaderName` on `<application>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class_loader_name: Option<String>,
     /// `<meta-data>` children of `<application>`, in declaration order
     /// (`PackageParser.mAppMetaData`).
     pub meta_data: Vec<MetaDataEntry>,
@@ -320,12 +324,33 @@ pub struct Component {
     pub task_affinity: Option<String>,
     /// `android:parentActivityName` as a fully qualified class name.
     pub parent_activity_name: Option<String>,
+    /// `android:splitName` or the declaring split APK's `split` attribute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_name: Option<String>,
 }
 
 /// The typed `AndroidManifest.xml` model.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct Manifest {
     pub package: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<String>,
+    #[serde(default)]
+    pub revision_code: i32,
+    #[serde(default)]
+    pub is_feature_split: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_for_split: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uses_split_names: Vec<String>,
+    #[serde(default)]
+    pub is_split_required: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_split_types: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub split_types: Vec<String>,
+    #[serde(default)]
+    pub isolated_splits: bool,
     pub version_code: Option<i64>,
     pub version_code_major: Option<i32>,
     pub version_name: Option<String>,
@@ -484,6 +509,14 @@ impl Manifest {
     ) -> Result<Manifest> {
         let root = &doc.root;
         let package = attr_string(root, "package").unwrap_or_default();
+        let split = attr_string(root, "split").filter(|s| !s.is_empty());
+        let revision_code = attr_i32(root, "revisionCode").unwrap_or(0);
+        let is_feature_split = bool_attr_resolved(root, "isFeatureSplit", res).unwrap_or(false);
+        let config_for_split = attr_string(root, "configForSplit").filter(|s| !s.is_empty());
+        let is_split_required = bool_attr_resolved(root, "isSplitRequired", res).unwrap_or(false);
+        let required_split_types = parse_split_type_list(attr_string(root, "requiredSplitTypes"));
+        let split_types = parse_split_type_list(attr_string(root, "splitTypes"));
+        let isolated_splits = bool_attr_resolved(root, "isolatedSplits", res).unwrap_or(false);
         let version_code = attr_i64(root, "versionCode");
         let version_code_major = attr_i32(root, "versionCodeMajor");
         let version_name = attr_string(root, "versionName");
@@ -492,6 +525,7 @@ impl Manifest {
         let mut min_sdk = None;
         let mut target_sdk = None;
         let mut max_sdk = None;
+        let mut uses_split_names = Vec::new();
         let mut uses_permissions = Vec::new();
         let mut uses_features = Vec::new();
         let mut permissions = Vec::new();
@@ -506,6 +540,11 @@ impl Manifest {
                     min_sdk = attr_u32(child, "minSdkVersion");
                     target_sdk = attr_u32(child, "targetSdkVersion");
                     max_sdk = attr_u32(child, "maxSdkVersion");
+                }
+                "uses-split" => {
+                    if let Some(name) = attr_string(child, "name").filter(|n| !n.is_empty()) {
+                        uses_split_names.push(name);
+                    }
                 }
                 "uses-permission" | "uses-permission-sdk-23" => {
                     if let Some(name) = attr_string(child, "name") {
@@ -569,23 +608,31 @@ impl Manifest {
         }
 
         let app_permission = application.permission.as_deref();
+        let manifest_split = split.as_deref();
         let (activities, services, receivers, providers) =
             match root.children_named("application").next() {
                 Some(app) => (
-                    parse_activities(app, &package, res, app_permission),
-                    parse_components(app, ComponentKind::Service, &package, res, app_permission),
-                    parse_components(app, ComponentKind::Receiver, &package, res, app_permission),
-                    parse_components(app, ComponentKind::Provider, &package, res, app_permission),
+                    parse_activities(app, &package, res, app_permission, manifest_split),
+                    parse_components(app, ComponentKind::Service, &package, res, app_permission, manifest_split),
+                    parse_components(app, ComponentKind::Receiver, &package, res, app_permission, manifest_split),
+                    parse_components(app, ComponentKind::Provider, &package, res, app_permission, manifest_split),
                 ),
                 None => (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
             };
 
-        // `<supports-screens>` may appear before or after `<application>`; the
-        // typed model keeps the parsed group on `ApplicationInfo`.
         application.supports_screens = supports_screens;
 
         Ok(Manifest {
             package,
+            split,
+            revision_code,
+            is_feature_split,
+            config_for_split,
+            uses_split_names,
+            is_split_required,
+            required_split_types,
+            split_types,
+            isolated_splits,
             version_code,
             version_code_major,
             version_name,
@@ -842,8 +889,21 @@ fn parse_application(app: &XmlNode, package: &str, res: Option<&ResourceTable>) 
         theme: attr_ref(app, "theme"),
         process: attr_string_resolved(app, "process", res),
         permission: attr_string_resolved(app, "permission", res).filter(|name| !name.is_empty()),
+        class_loader_name: attr_string_resolved(app, "classLoaderName", res)
+            .filter(|name| !name.is_empty()),
         meta_data: parse_meta_data(app, res),
     }
+}
+
+fn parse_split_type_list(raw: Option<String>) -> Vec<String> {
+    raw.map(|text| {
+        text.split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_string)
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 /// `v < 0 || (v > 0 && sdk >= gate)`, with `getInteger`'s absent sentinel
@@ -908,6 +968,7 @@ fn parse_activities(
     package: &str,
     res: Option<&ResourceTable>,
     app_permission: Option<&str>,
+    manifest_split: Option<&str>,
 ) -> Vec<Component> {
     let mut out = Vec::new();
     for node in &parent.children {
@@ -916,7 +977,7 @@ fn parse_activities(
             "activity-alias" => ComponentKind::ActivityAlias,
             _ => continue,
         };
-        if let Some(component) = parse_component(node, kind, package, res, app_permission) {
+        if let Some(component) = parse_component(node, kind, package, res, app_permission, manifest_split) {
             out.push(component);
         }
     }
@@ -950,6 +1011,7 @@ fn parse_components(
     package: &str,
     res: Option<&ResourceTable>,
     app_permission: Option<&str>,
+    manifest_split: Option<&str>,
 ) -> Vec<Component> {
     let tag = match kind {
         ComponentKind::Activity | ComponentKind::ActivityAlias => "activity",
@@ -959,7 +1021,7 @@ fn parse_components(
     };
     let mut out = Vec::new();
     for node in parent.children_named(tag) {
-        if let Some(component) = parse_component(node, kind, package, res, app_permission) {
+        if let Some(component) = parse_component(node, kind, package, res, app_permission, manifest_split) {
             out.push(component);
         }
     }
@@ -972,6 +1034,7 @@ fn parse_component(
     package: &str,
     res: Option<&ResourceTable>,
     app_permission: Option<&str>,
+    manifest_split: Option<&str>,
 ) -> Option<Component> {
     let raw_name = attr_string_resolved(node, "name", res).unwrap_or_default();
     if raw_name.is_empty() {
@@ -1034,6 +1097,9 @@ fn parse_component(
         parent_activity_name: attr_string_resolved(node, "parentActivityName", res)
             .filter(|parent| !parent.is_empty())
             .map(|parent| fq_name(package, &parent)),
+        split_name: attr_string_resolved(node, "splitName", res)
+            .filter(|name| !name.is_empty())
+            .or_else(|| manifest_split.map(str::to_string)),
     })
 }
 

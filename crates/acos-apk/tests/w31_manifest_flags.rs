@@ -234,23 +234,10 @@ fn refapp_release_does_not_claim_cleartext_or_debuggable() {
 fn cleartext_default_follows_target_sdk_28() {
     let mut manifest = Manifest {
         package: "dev.acos.fixtures.target".to_string(),
-        version_code: None,
-        version_code_major: None,
-        version_name: None,
         min_sdk: Some(26),
         target_sdk: Some(27),
-        max_sdk: None,
         compile_sdk: Some(34),
-        uses_permissions: Vec::new(),
-        uses_features: Vec::new(),
-        permissions: Vec::new(),
-        protected_broadcasts: Vec::new(),
-        application: Default::default(),
-        activities: Vec::new(),
-        services: Vec::new(),
-        receivers: Vec::new(),
-        providers: Vec::new(),
-        instrumentations: Vec::new(),
+        ..Manifest::default()
     };
     // `sa.getBoolean(usesCleartextTraffic, targetSdkVersion < P)`.
     assert_ne!(
