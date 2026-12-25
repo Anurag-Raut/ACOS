@@ -296,7 +296,8 @@ fn listing_argument(args: &[(String, String)]) -> Option<&'static str> {
 /// Turn the status callbacks into one record per test, plus `numtests`.
 ///
 /// Code 1 opens a record. A terminal code closes the last open record of the
-/// same method. A terminal code without a start is still a record.
+/// same method. A terminal code without a start is still a record. A failure that
+/// does not name its test is an error, with the bundle as its text.
 fn test_records(events: &[WatcherEvent]) -> (Vec<TestRecord>, Option<usize>) {
     let mut tests: Vec<TestRecord> = Vec::new();
     let mut expected = None;
@@ -308,6 +309,18 @@ fn test_records(events: &[WatcherEvent]) -> (Vec<TestRecord>, Option<usize>) {
             expected = Some(expected.unwrap_or(0).max(count));
         }
         let (Some(class), Some(method)) = (results.get("class"), results.get("test")) else {
+            if matches!(code, -1 | -2) {
+                let name = |key: &str| {
+                    results.get(key).cloned().unwrap_or_else(|| format!("(no {key})"))
+                };
+                let bundle = || format!("status {code} without a test name: {results:?}");
+                tests.push(TestRecord {
+                    class: name("class"),
+                    method: name("test"),
+                    status: TestStatus::Error,
+                    stack: Some(results.get("stack").cloned().unwrap_or_else(bundle)),
+                });
+            }
             continue;
         };
         let status = match code {
@@ -1139,5 +1152,28 @@ mod tests {
             assert!(report.passed, "{args:?}: {:?}", report.reason);
             assert_eq!(report.tests[0].status, TestStatus::Passed);
         }
+    }
+
+    #[test]
+    fn a_failure_status_without_a_test_name_is_an_error() {
+        let green = [test_status(1, &NAMED), test_status(0, &NAMED)];
+        for code in [-1, -2] {
+            for keys in [
+                &[("stack", "boom")][..],
+                &[("class", "A"), ("stack", "boom")],
+                &[("test", "a")],
+            ] {
+                let mut events = green.to_vec();
+                events.push(test_status(code, keys));
+                let report = finished_report(&events, &[]);
+                assert!(!report.passed, "{code} {keys:?}");
+                assert_eq!(report.count(TestStatus::Error), 1);
+                assert!(report.tests[1].stack.is_some());
+            }
+        }
+        let mut events = green.to_vec();
+        events.push(test_status(0, &[("stream", ".")]));
+        events.push(test_status(2, &[("metric", "1")]));
+        assert!(finished_report(&events, &[]).passed);
     }
 }
