@@ -8,7 +8,9 @@ use rustix::fs::OFlags;
 
 use super::index::{Collection, QueryOptions, Values, TYPE_IMAGE};
 use super::paths::relative;
-use super::{MatchTrashed, SharedStorage, StorageCaller};
+use super::{
+    MatchTrashed, SharedStorage, StorageCaller, NOTIFY_DELETE, NOTIFY_INSERT, NOTIFY_UPDATE,
+};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -687,4 +689,43 @@ fn a_delete_that_fails_keeps_the_row() {
     assert_eq!(row(&mut state, id).rel, "Download/busy.txt");
     std::fs::remove_dir(&path).unwrap();
     assert_eq!(state.delete_rows(&owner, Collection::Downloads, Some(id), &options).unwrap(), 1);
+}
+
+#[test]
+fn an_update_notifies_the_observers_of_the_row() {
+    let scratch = Scratch::new();
+    let volume = SharedStorage::for_session(&scratch.storage_root());
+    let owner = app("com.example.a");
+    let mut state = volume.lock().unwrap();
+    for (uri, descendants, binder) in [
+        ("content://media/external/images/media", true, 1),
+        ("content://media/external/images/media", false, 2),
+        ("content://media/external/file", true, 3),
+        ("content://media/external/audio/media", true, 4),
+    ] {
+        assert!(state.observe(uri, descendants, BinderId(binder)));
+    }
+    let pending = values(&[("_display_name", "a.jpg"), ("is_pending", "1")]);
+    let id = state.insert_row(&owner, Collection::Images, &pending).unwrap();
+    let image = vec![format!("content://media/external/images/media/{id}")];
+    let file = vec![format!("content://media/external/file/{id}")];
+    let sent = |flags: i32| {
+        vec![(BinderId(1), image.clone(), flags | 1), (BinderId(3), file.clone(), flags | 1)]
+    };
+    assert_eq!(state.take_notifications(), sent(NOTIFY_INSERT));
+    let options = QueryOptions::default();
+    for change in [("is_pending", "0"), ("_display_name", "b.jpg"), ("relative_path", "DCIM/")] {
+        let change = values(&[change]);
+        assert_eq!(
+            state.update_rows(&owner, Collection::Images, Some(id), &options, &change).unwrap(),
+            1
+        );
+        assert_eq!(state.take_notifications(), sent(NOTIFY_UPDATE), "{change:?}");
+    }
+    let wrong = values(&[("relative_path", "Music/")]);
+    assert!(state.update_rows(&owner, Collection::Images, Some(id), &options, &wrong).is_err());
+    assert!(!state.has_changes(), "a refused update sends nothing");
+    state.rename(&owner, "DCIM/b.jpg", "DCIM/c.jpg").unwrap_err();
+    state.delete_rows(&owner, Collection::Images, Some(id), &options).unwrap();
+    assert_eq!(state.take_notifications(), sent(NOTIFY_DELETE));
 }

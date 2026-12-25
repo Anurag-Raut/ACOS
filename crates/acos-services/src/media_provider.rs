@@ -99,6 +99,8 @@ impl MediaProviderService {
         )
     }
 
+    /// Queue one `onChangeEtc` for each observer of a change. In a `Uri[]` a presence
+    /// marker comes before each element, as `Parcel.createTypedArray` reads it.
     fn flush_notifications(&mut self) {
         let notifications = self
             .shared
@@ -116,6 +118,7 @@ impl MediaProviderService {
             data.write_int32(0); // selfUpdate false
             data.write_int32(i32::try_from(uris.len()).unwrap_or(0));
             for uri in &uris {
+                data.write_int32(1);
                 if write_uri_payload(&mut data, uri).is_err() {
                     break;
                 }
@@ -905,6 +908,8 @@ fn mime_matches(filter: &str, mime: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use acos_parcel::BinderId;
+
     use super::*;
 
     #[test]
@@ -933,5 +938,35 @@ mod tests {
     fn unknown_projection_column_is_an_error() {
         assert!(projection_columns(Some(&["secret".into()])).is_err());
         assert!(projection_columns(None).is_ok());
+    }
+    #[test]
+    fn a_change_reaches_an_observer_as_a_typed_array_of_uris() {
+        let shared = Arc::new(Mutex::new(SharedStorage::default()));
+        let permissions = Arc::new(Mutex::new(PermissionStore::default()));
+        let mut provider = MediaProviderService::new(Arc::clone(&shared), permissions);
+        let uris = ["content://media/external/file/7", "content://media/external/downloads/7"];
+        {
+            let mut shared = shared.lock().unwrap();
+            assert!(shared.observe("content://media/external", true, BinderId(5)));
+            shared.queue_change(shared_storage::MediaChange {
+                uris: uris.map(String::from).to_vec(),
+                flags: shared_storage::NOTIFY_UPDATE,
+            });
+        }
+        let mut sent = provider.drain_raw_deliveries();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].target, BinderId(5));
+        let data = &mut sent[0].data;
+        data.set_data_position(0);
+        data.enforce_interface("android.database.IContentObserver").unwrap();
+        assert_eq!(data.read_int32().unwrap(), 0);
+        assert_eq!(data.read_int32().unwrap(), 2);
+        for uri in uris {
+            assert_eq!(data.read_int32().unwrap(), 1, "the element is present");
+            assert_eq!(read_uri(data, "onChangeEtc").unwrap(), uri);
+        }
+        assert_eq!(data.read_int32().unwrap(), shared_storage::NOTIFY_UPDATE | 1);
+        assert_eq!(data.read_int32().unwrap(), 0);
+        assert_eq!(data.remaining(), 0);
     }
 }

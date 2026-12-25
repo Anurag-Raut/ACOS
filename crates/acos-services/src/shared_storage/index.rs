@@ -1166,9 +1166,12 @@ impl SharedStorage {
         }
         let rows = self.writable_rows(caller, collection, id, options)?;
         for row in &rows {
-            if placed {
-                self.place_again(caller, collection, row, values)?;
-            }
+            let rel = if placed {
+                self.place_again(caller, collection, row, values)?
+            } else {
+                row.rel.clone()
+            };
+            self.notify_update(row, &rel);
         }
         Ok(rows.len())
     }
