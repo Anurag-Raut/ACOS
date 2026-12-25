@@ -916,6 +916,34 @@ pub static SPECS: &[ParcelableSpec] = &[
         fields: &[FieldOp::Float, FieldOp::Float],
         verification: Verification::Full,
     },
+    ParcelableSpec {
+        class: "android.view.Surface",
+        fields: &[
+            FieldOp::Str16,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Binder,
+            FieldOp::Binder,
+        ],
+        verification: Verification::Curated,
+    },
+    ParcelableSpec {
+        class: "android.hardware.display.VirtualDisplayConfig",
+        fields: &[
+            FieldOp::Str8,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Typed("android.view.Surface"),
+            FieldOp::Str8,
+            FieldOp::Int,
+            FieldOp::Bool,
+            FieldOp::ArraySet,
+            FieldOp::Float,
+        ],
+        verification: Verification::Full,
+    },
     // `android.graphics.Insets.writeToParcel` (Insets.java:181-186); the cutout's
     // `waterfallInsets`.
     ParcelableSpec {
@@ -3841,10 +3869,11 @@ fn read_field(field: FieldOp, parcel: &mut Parcel) -> Result<Value> {
                         crate::value::DynamicValue::Parcelable(p) => {
                             out.push(Value::Parcelable(p));
                         }
+                        crate::value::DynamicValue::String(s) => out.push(Value::Str(s)),
                         crate::value::DynamicValue::Null => out.push(Value::Skipped),
                         other => {
                             return Err(bad(format!(
-                                "writeArraySet element {other:?} is not a parcelable"
+                                "writeArraySet element {other:?} is not supported"
                             )))
                         }
                     }
@@ -4341,25 +4370,19 @@ fn write_field(field: FieldOp, parcel: &mut Parcel, value: &Value) -> Result<()>
                     i32::try_from(items.len()).map_err(|_| bad("ArraySet too large"))?,
                 );
                 for item in items {
-                    let p = expect_parcelable(item)?;
-                    write_dynamic(parcel, &crate::value::DynamicValue::Parcelable(p.clone()))?;
-                }
-            }
-            _ => return Err(bad(format!("expected an ArraySet value, got {value:?}"))),
-        },
-        FieldOp::Icon => {
-            let payload = expect_parcelable(value)?;
-            write_icon(parcel, payload)?;
-        }
-        FieldOp::ArraySet => match value {
-            Value::List(None) | Value::Skipped => parcel.write_int32(-1),
-            Value::List(Some(items)) => {
-                parcel.write_int32(
-                    i32::try_from(items.len()).map_err(|_| bad("ArraySet too large"))?,
-                );
-                for item in items {
-                    let p = expect_parcelable(item)?;
-                    write_dynamic(parcel, &crate::value::DynamicValue::Parcelable(p.clone()))?;
+                    let dynamic = match item {
+                        Value::Parcelable(p) => {
+                            crate::value::DynamicValue::Parcelable(p.clone())
+                        }
+                        Value::Str(s) => crate::value::DynamicValue::String(s.clone()),
+                        Value::Skipped => crate::value::DynamicValue::Null,
+                        other => {
+                            return Err(bad(format!(
+                                "expected an ArraySet element, got {other:?}"
+                            )))
+                        }
+                    };
+                    write_dynamic(parcel, &dynamic)?;
                 }
             }
             _ => return Err(bad(format!("expected an ArraySet value, got {value:?}"))),
