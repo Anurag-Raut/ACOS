@@ -65,7 +65,7 @@ steps:
             - id: 7
               tag: probe-notification
           heads_up:
-            - key: 8:heads-up
+            - key: dev.acos.fixtures.notifpermprobe:0:8:heads-up
               full_screen_intent: false
               critical_call: false
-          top_heads_up: 8:heads-up
+          top_heads_up: dev.acos.fixtures.notifpermprobe:0:8:heads-up

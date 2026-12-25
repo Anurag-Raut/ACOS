@@ -66,8 +66,8 @@ steps:
       timeout_ms: 20000
       ordered: true
       patterns:
-        - '^heads-up created rows=1 keys=9:heads-up-fsi$'
-        - '^heads-up sticky key=9:heads-up-fsi$'
+        - '^heads-up created rows=1 keys=dev.acos.fixtures.notifpermprobe:0:9:heads-up-fsi$'
+        - '^heads-up sticky key=dev.acos.fixtures.notifpermprobe:0:9:heads-up-fsi$'
   - assert_text:
       selector: {text: {exact: "FSI title"}}
       text: {exact: "FSI title"}
@@ -84,10 +84,10 @@ steps:
               full_screen_intent: true
               critical_call: false
           heads_up:
-            - key: 9:heads-up-fsi
+            - key: dev.acos.fixtures.notifpermprobe:0:9:heads-up-fsi
               full_screen_intent: true
               critical_call: false
-          top_heads_up: 9:heads-up-fsi
+          top_heads_up: dev.acos.fixtures.notifpermprobe:0:9:heads-up-fsi
           fired: []
 
   - wait: {ms: 6200}
@@ -126,10 +126,10 @@ steps:
             - id: 8
               tag: heads-up
           heads_up:
-            - key: 9:heads-up-fsi
+            - key: dev.acos.fixtures.notifpermprobe:0:9:heads-up-fsi
               full_screen_intent: true
               critical_call: false
-          top_heads_up: 9:heads-up-fsi
+          top_heads_up: dev.acos.fixtures.notifpermprobe:0:9:heads-up-fsi
 
   - swipe:
       from: {x: 540, y: 280}
@@ -139,7 +139,7 @@ steps:
       tag: AcosSystemUI
       timeout_ms: 20000
       patterns:
-        - '^closed reason=swipe_up heads_up=9:heads-up-fsi$'
+        - '^closed reason=swipe_up heads_up=dev.acos.fixtures.notifpermprobe:0:9:heads-up-fsi$'
   - wait_for:
       selector: {id: state, text: {exact: "resume=1 pause=0 stop=0 focus=true"}}
       timeout_ms: 20000
@@ -197,8 +197,8 @@ steps:
       timeout_ms: 20000
       ordered: true
       patterns:
-        - '^heads-up replaced rows=1 keys=10:call-ongoing$'
-        - '^heads-up timer key=10:call-ongoing delay=5700$'
+        - '^heads-up replaced rows=1 keys=dev.acos.fixtures.notifpermprobe:0:10:call-ongoing$'
+        - '^heads-up timer key=dev.acos.fixtures.notifpermprobe:0:10:call-ongoing delay=5700$'
   - service_ctl:
       module: system.notifications
       op: list
@@ -216,10 +216,10 @@ steps:
               ongoing: true
               critical_call: true
           heads_up:
-            - key: 10:call-ongoing
+            - key: dev.acos.fixtures.notifpermprobe:0:10:call-ongoing
               full_screen_intent: false
               critical_call: true
-          top_heads_up: 10:call-ongoing
+          top_heads_up: dev.acos.fixtures.notifpermprobe:0:10:call-ongoing
 
   - wait: {ms: 400}
   - tap:
@@ -247,10 +247,10 @@ steps:
       expect:
         value:
           heads_up:
-            - key: 10:call-ongoing
+            - key: dev.acos.fixtures.notifpermprobe:0:10:call-ongoing
               full_screen_intent: false
               critical_call: true
-          top_heads_up: 10:call-ongoing
+          top_heads_up: dev.acos.fixtures.notifpermprobe:0:10:call-ongoing
 
   - swipe:
       from: {x: 540, y: 280}
@@ -260,7 +260,7 @@ steps:
       tag: AcosSystemUI
       timeout_ms: 20000
       patterns:
-        - '^closed reason=swipe_up heads_up=10:call-ongoing$'
+        - '^closed reason=swipe_up heads_up=dev.acos.fixtures.notifpermprobe:0:10:call-ongoing$'
   - wait_for:
       selector: {id: state, text: {exact: "resume=1 pause=0 stop=0 focus=true"}}
       timeout_ms: 20000

@@ -78,7 +78,7 @@ steps:
         value:
           shade:
             rows: 1
-            keys: ["7:probe-notification"]
+            keys: ["dev.acos.fixtures.notifpermprobe:0:7:probe-notification"]
             start_result: 0
 
   # The shade's own window is what the tree now serves.
@@ -111,7 +111,7 @@ steps:
       timeout_ms: 30000
       ordered: true
       patterns:
-        - '^tapped key=7:probe-notification action=-1$'
+        - '^tapped key=dev.acos.fixtures.notifpermprobe:0:7:probe-notification action=-1$'
         - '^TargetActivity opened from=content action=dev\.acos\.fixtures\.notifpermprobe\.OPEN$'
 
   # The row left the list (the tap dismissed it, like a device's shade does).
