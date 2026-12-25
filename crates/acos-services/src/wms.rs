@@ -1075,19 +1075,15 @@ impl WmsState {
     /// window (the change an app sees on a phone).
     pub fn set_ime_visible(&mut self, visible: bool) -> WmResult<()> {
         let before = self.wm.callbacks.len();
+        let mut frame_changed = false;
         if visible {
             let Some(window) = self.wm.focused_window().map(|w| w.id) else {
                 return Ok(());
             };
+            let old_frame = self.wm.windows.get(&window).map(|w| w.frame);
             self.wm.set_ime_visible(window, true)?;
+            frame_changed = self.wm.windows.get(&window).map(|w| w.frame) != old_frame;
         } else {
-            // When focus moves from an editor window (e.g. an Activity search
-            // box) to a non-editor window (e.g. a dialog or accessibility
-            // overlay), the newly focused window never had IME visible while
-            // the previously focused window still holds `inset_type::IME`.
-            // Clear every window that currently shows IME insets so its
-            // `InsetsController` receives `HideInsets` and does not keep stale
-            // keyboard insets when focus returns.
             let ime_windows: Vec<WindowId> = self
                 .wm
                 .windows
@@ -1099,19 +1095,25 @@ impl WmsState {
                 .collect();
             if ime_windows.is_empty() {
                 if let Some(window) = self.wm.focused_window().map(|w| w.id) {
+                    let old_frame = self.wm.windows.get(&window).map(|w| w.frame);
                     self.wm.set_ime_visible(window, false)?;
+                    frame_changed = self.wm.windows.get(&window).map(|w| w.frame) != old_frame;
                 }
             } else {
                 for window in ime_windows {
+                    let old_frame = self.wm.windows.get(&window).map(|w| w.frame);
                     self.wm.set_ime_visible(window, false)?;
+                    if self.wm.windows.get(&window).map(|w| w.frame) != old_frame {
+                        frame_changed = true;
+                    }
                 }
             }
         }
-        // REL3I3: the IME hide is a key on the input channel, so these `IWindow`
-        // callbacks are queued with no transaction of their own and the binder
-        // peer is asleep in `poll(2)` on its socket. Wake it (same turn, same
-        // session) instead of waiting for the next guest frame. A call that
-        // queued nothing (the IME was already in that state) wakes nobody.
+        if frame_changed {
+            if let Some(compositor) = self.compositor.clone() {
+                self.refresh_bound_layer_placements(&compositor);
+            }
+        }
         self.wake_queued_deliveries(before);
         Ok(())
     }
