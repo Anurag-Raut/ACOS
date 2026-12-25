@@ -8330,9 +8330,10 @@ fn cond_strings(value: Option<&Value>) -> Vec<String> {
     }
 }
 
-/// `Value::Cond { present, values: [List] }` -> its elements.
+/// `Value::Cond { present, values: [List] }` or a plain `Value::List` -> its elements.
 fn cond_list(value: Option<&Value>) -> Vec<&Value> {
     match value {
+        Some(Value::List(Some(items))) => items.iter().collect(),
         Some(Value::Cond {
             present: true,
             values,
