@@ -83,6 +83,12 @@ public class MainActivity extends Activity {
                 view -> report(new PathProbe(getContentResolver()).own()));
         findViewById(R.id.btn_paths_other).setOnClickListener(
                 view -> report(new PathProbe(getContentResolver()).other()));
+        MoveProbe moves = new MoveProbe(getContentResolver());
+        findViewById(R.id.btn_move).setOnClickListener(
+                view -> moves.move("Download/moved/", this::report));
+        findViewById(R.id.btn_move_refused).setOnClickListener(
+                view -> moves.move("Music/", this::report));
+        findViewById(R.id.btn_used_name).setOnClickListener(view -> moves.usedName(this::report));
         Log.i(TAG, "ACOSSTORAGE ready package=" + getPackageName());
     }
 

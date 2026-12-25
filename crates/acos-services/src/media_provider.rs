@@ -16,7 +16,7 @@ use crate::parcelable;
 use crate::permissions::PermissionStore;
 use crate::picker_provider::CONTENT_PROVIDER_DESCRIPTOR;
 use crate::shared_storage::{
-    self as shared_storage, Collection, QueryOptions, Row, SharedStorage, StorageCaller,
+    self as shared_storage, Collection, MatchTrashed, QueryOptions, Row, SharedStorage, StorageCaller,
     StorageError, Values, COLUMNS,
 };
 use acos_sqlite::SqlValue;
@@ -36,6 +36,9 @@ pub const MEDIA_PROCESS: &str = "android.process.media";
 const ASSET_UNKNOWN_LENGTH: i64 = -1;
 /// `DatabaseUtils.writeExceptionToParcel` code for `FileNotFoundException`.
 const DB_EX_FILE_NOT_FOUND: i32 = 1;
+
+/// `DatabaseUtils.writeExceptionToParcel` code for `SQLiteConstraintException`.
+const DB_EX_SQLITE_CONSTRAINT: i32 = 5;
 
 mod tx {
     pub const GET_TYPE: u32 = 2;
@@ -591,6 +594,9 @@ fn storage_error(error: StorageError) -> ServiceError {
     if error.code == rustix::io::Errno::ACCESS.raw_os_error() {
         return ServiceError::android(crate::exception::EX_SECURITY, error.message);
     }
+    if error.code == shared_storage::CONSTRAINT {
+        return ServiceError::android(DB_EX_SQLITE_CONSTRAINT, error.message);
+    }
     ServiceError::BadRequest {
         interface: CONTENT_PROVIDER_DESCRIPTOR.into(),
         method: "query".into(),
@@ -838,6 +844,14 @@ fn parse_query_options(bundle: Option<&Bundle>) -> Result<QueryOptions> {
         sort,
         limit,
         offset,
+        match_trashed: match bundle
+            .get("android:query-arg-match-trashed")
+            .and_then(Value::as_int)
+        {
+            Some(1) => MatchTrashed::Include,
+            Some(3) => MatchTrashed::Only,
+            _ => MatchTrashed::Exclude,
+        },
     })
 }
 
