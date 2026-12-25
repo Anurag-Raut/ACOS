@@ -524,7 +524,6 @@ public final class SessionMain {
         // The insets the oracle's system bars give the window, then the
         // ViewRootImpl half we substitute (AttachInfo + zeroed ViewRootImpl).
         dispatchInsets();
-        installAttachInfo(sDecor);
         // A ripple on a *software* canvas SIGSEGVs inside libhwui (E4H §3.4), so
         // every RippleDrawable is replaced by its content layer once, up front —
         // before any touch, so pressed-state changes never reach the ripple.
@@ -540,6 +539,7 @@ public final class SessionMain {
         // no pixel of the unpressed/pressed *content*, only z-elevation).
         int anim = downgradeStateListAnimators(sDecor);
         if (anim > 0) note("downgraded " + anim + " StateListAnimator -> none (no vsync source)");
+        installAttachInfo(sDecor);
         note("launch in " + (System.currentTimeMillis() - t0) + " ms");
     }
 
@@ -580,16 +580,34 @@ public final class SessionMain {
         Class<?> ai = Class.forName("android.view.View$AttachInfo");
         Field fAttach = View.class.getDeclaredField("mAttachInfo");
         fAttach.setAccessible(true);
-        Object attach = fAttach.get(decor);
-        if (attach == null) throw new IllegalStateException("no View$AttachInfo on the decor");
-        Field h = ai.getDeclaredField("mHandler");
-        h.setAccessible(true);
-        h.set(attach, new Handler(Looper.getMainLooper()));
-        Field req = ai.getDeclaredField("mViewRequestingLayout");
-        req.setAccessible(true);
-        req.set(attach, null);
+        Object old = fAttach.get(decor);
+        if (old == null) throw new IllegalStateException("no View$AttachInfo on the decor");
+        Class<?> iWin = Class.forName("android.view.IWindow");
+        Object win = java.lang.reflect.Proxy.newProxyInstance(
+                iWin.getClassLoader(), new Class<?>[]{iWin}, (p, m, a) -> {
+                    String n = m.getName();
+                    if (n.equals("asBinder")) return new Binder();
+                    if (n.equals("toString")) return "ACOS fake IWindow";
+                    if (n.equals("hashCode")) return System.identityHashCode(p);
+                    if (n.equals("equals")) return p == (a == null ? null : a[0]);
+                    return AppMain.defaultOf(m.getReturnType());
+                });
+        Field rootField = ai.getDeclaredField("mViewRootImpl");
+        rootField.setAccessible(true);
+        Object root = rootField.get(old);
+        Handler handler = new Handler(Looper.getMainLooper());
+        Constructor<?> ctor = ai.getDeclaredConstructor(
+                Class.forName("android.view.IWindowSession"), iWin, Display.class,
+                Class.forName("android.view.ViewRootImpl"), Handler.class,
+                Class.forName("android.view.View$AttachInfo$Callbacks"), Context.class);
+        ctor.setAccessible(true);
+        Object attach = ctor.newInstance(null, win, sDisplay, root, handler, null, sCtx);
+        Field rootView = ai.getDeclaredField("mRootView");
+        rootView.setAccessible(true);
+        rootView.set(attach, decor);
+        fAttach.set(decor, attach);
         sAttachInfo = attach;
-        sHandler = new Handler(Looper.getMainLooper());
+        sHandler = handler;
 
         // @hide, package-private in android.view: reflect, do not stub.
         //
