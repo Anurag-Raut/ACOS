@@ -310,6 +310,14 @@ pub struct Component {
     /// `android:supportsPictureInPicture` on an activity declaration; `None`
     /// when absent (platform default `false`).
     pub supports_picture_in_picture: Option<bool>,
+    /// `android:configChanges` on an `<activity>`, as declared.
+    pub config_changes: Option<i32>,
+    /// `android:screenOrientation` on an `<activity>`.
+    pub screen_orientation: Option<i32>,
+    /// `android:taskAffinity` on an `<activity>`; an empty value stays empty.
+    pub task_affinity: Option<String>,
+    /// `android:parentActivityName` as a fully qualified class name.
+    pub parent_activity_name: Option<String>,
 }
 
 /// The typed `AndroidManifest.xml` model.
@@ -1017,6 +1025,12 @@ fn parse_component(
         max_recents: int_attr_resolved(node, "maxRecents", res),
         auto_remove_from_recents: bool_attr_resolved(node, "autoRemoveFromRecents", res),
         supports_picture_in_picture: bool_attr_resolved(node, "supportsPictureInPicture", res),
+        config_changes: int_attr_resolved(node, "configChanges", res),
+        screen_orientation: int_attr_resolved(node, "screenOrientation", res),
+        task_affinity: attr_string_resolved(node, "taskAffinity", res),
+        parent_activity_name: attr_string_resolved(node, "parentActivityName", res)
+            .filter(|parent| !parent.is_empty())
+            .map(|parent| fq_name(package, &parent)),
     })
 }
 

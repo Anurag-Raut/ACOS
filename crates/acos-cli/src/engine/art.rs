@@ -4192,6 +4192,23 @@ impl ArtSession {
             .lost_child_exit_status()
             .and_then(crate::failure::classify_child_exit)
         {
+            let stderr = self.stderr_tail();
+            if let Some((code, art_code, message)) = crate::failure::launcher_refusal(&stderr) {
+                return BackendError::Protocol {
+                    code,
+                    detail: format!("{context}: {art_code}: {message}"),
+                    hint: (art_code == "MEMORY_CGROUP_UNAVAILABLE").then(|| {
+                        "The Host cannot give the session its memory limit, so nothing \
+                         started. This is not a problem of the app. Run `acos doctor`, and \
+                         check that `systemd-run --user --scope true` works in the shell that \
+                         starts ACOS."
+                            .to_string()
+                    }),
+                    details: Some(serde_json::json!({
+                        "art_code": art_code, "session_exit": facts, "stderr_tail": stderr,
+                    })),
+                };
+            }
             return BackendError::Protocol {
                 code,
                 detail: format!(

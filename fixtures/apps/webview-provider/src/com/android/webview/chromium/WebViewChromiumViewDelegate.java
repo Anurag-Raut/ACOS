@@ -16,8 +16,7 @@ public class WebViewChromiumViewDelegate implements WebViewProvider.ViewDelegate
 
     @Override
     public void autofill(android.util.SparseArray p0) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method ViewDelegate.autofill(Landroid/util/SparseArray;)V");
+        // The provider offers no page fields to autofill.
     }
     @Override
     public void dispatchCreateViewTranslationRequest(java.util.Map p0, int[] p1, android.view.translation.TranslationCapability p2, java.util.List p3) {
@@ -26,8 +25,7 @@ public class WebViewChromiumViewDelegate implements WebViewProvider.ViewDelegate
     }
     @Override
     public boolean dispatchKeyEvent(android.view.KeyEvent p0) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method ViewDelegate.dispatchKeyEvent(Landroid/view/KeyEvent;)Z");
+        return mProvider.core().dispatchKeyEvent(p0);
     }
     @Override
     public android.view.View findFocus(android.view.View p0) {
@@ -43,13 +41,11 @@ public class WebViewChromiumViewDelegate implements WebViewProvider.ViewDelegate
     }
     @Override
     public boolean isVisibleToUserForAutofill(int p0) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method ViewDelegate.isVisibleToUserForAutofill(I)Z");
+        return true;
     }
     @Override
     public void onActivityResult(int p0, int p1, android.content.Intent p2) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method ViewDelegate.onActivityResult(IILandroid/content/Intent;)V");
+        // The provider starts no activity.
     }
     @Override
     public android.view.WindowInsets onApplyWindowInsets(android.view.WindowInsets p0) {
@@ -102,13 +98,11 @@ public class WebViewChromiumViewDelegate implements WebViewProvider.ViewDelegate
     }
     @Override
     public boolean onGenericMotionEvent(android.view.MotionEvent p0) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method ViewDelegate.onGenericMotionEvent(Landroid/view/MotionEvent;)Z");
+        return mProvider.core().onGenericMotionEvent(p0);
     }
     @Override
     public boolean onHoverEvent(android.view.MotionEvent p0) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method ViewDelegate.onHoverEvent(Landroid/view/MotionEvent;)Z");
+        return mProvider.core().onHoverEvent(p0);
     }
     @Override
     public void onInitializeAccessibilityEvent(android.view.accessibility.AccessibilityEvent p0) {
@@ -120,18 +114,15 @@ public class WebViewChromiumViewDelegate implements WebViewProvider.ViewDelegate
     }
     @Override
     public boolean onKeyDown(int p0, android.view.KeyEvent p1) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method ViewDelegate.onKeyDown(ILandroid/view/KeyEvent;)Z");
+        return mProvider.core().onKey(p1, true);
     }
     @Override
     public boolean onKeyMultiple(int p0, int p1, android.view.KeyEvent p2) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method ViewDelegate.onKeyMultiple(IILandroid/view/KeyEvent;)Z");
+        return false;
     }
     @Override
     public boolean onKeyUp(int p0, android.view.KeyEvent p1) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method ViewDelegate.onKeyUp(ILandroid/view/KeyEvent;)Z");
+        return mProvider.core().onKey(p1, false);
     }
     @Override
     public void onMeasure(int p0, int p1) {
@@ -143,23 +134,19 @@ public class WebViewChromiumViewDelegate implements WebViewProvider.ViewDelegate
     }
     @Override
     public void onOverScrolled(int p0, int p1, boolean p2, boolean p3) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method ViewDelegate.onOverScrolled(IIZZ)V");
+        // The engine scrolls the page; the View has no scroller of its own.
     }
     @Override
     public void onProvideAutofillVirtualStructure(android.view.ViewStructure p0, int p1) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method ViewDelegate.onProvideAutofillVirtualStructure(Landroid/view/ViewStructure;I)V");
+        // The provider offers no page fields to autofill.
     }
     @Override
     public void onProvideContentCaptureStructure(android.view.ViewStructure p0, int p1) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method ViewDelegate.onProvideContentCaptureStructure(Landroid/view/ViewStructure;I)V");
+        // Content capture gets no page structure.
     }
     @Override
     public void onProvideVirtualStructure(android.view.ViewStructure p0) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method ViewDelegate.onProvideVirtualStructure(Landroid/view/ViewStructure;)V");
+        // Assist gets no page structure.
     }
     @Override
     public void onScrollChanged(int p0, int p1, int p2, int p3) {
@@ -179,8 +166,7 @@ public class WebViewChromiumViewDelegate implements WebViewProvider.ViewDelegate
     }
     @Override
     public boolean onTrackballEvent(android.view.MotionEvent p0) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method ViewDelegate.onTrackballEvent(Landroid/view/MotionEvent;)Z");
+        return false;
     }
     @Override
     public void onVirtualViewTranslationResponses(android.util.LongSparseArray p0) {
@@ -201,13 +187,11 @@ public class WebViewChromiumViewDelegate implements WebViewProvider.ViewDelegate
     }
     @Override
     public boolean performAccessibilityAction(int p0, android.os.Bundle p1) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method ViewDelegate.performAccessibilityAction(ILandroid/os/Bundle;)Z");
+        return mProvider.core().performAccessibilityAction(p0, p1);
     }
     @Override
     public boolean performLongClick() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method ViewDelegate.performLongClick()Z");
+        return mProvider.core().performLongClick();
     }
     @Override
     public void preDispatchDraw(android.graphics.Canvas p0) {
@@ -215,8 +199,7 @@ public class WebViewChromiumViewDelegate implements WebViewProvider.ViewDelegate
     }
     @Override
     public boolean requestChildRectangleOnScreen(android.view.View p0, android.graphics.Rect p1, boolean p2) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method ViewDelegate.requestChildRectangleOnScreen(Landroid/view/View;Landroid/graphics/Rect;Z)Z");
+        return false;
     }
     @Override
     public boolean requestFocus(int p0, android.graphics.Rect p1) {

@@ -556,6 +556,15 @@ fn write_size_compat_scale(reply: &mut Parcel, values: &[f32], client_len: i32) 
 /// presence markers do not depend on the result: a rejected add still carries a
 /// full `InsetsState`/controls body (the values `acos-wm` returns for the
 /// rejection) and an uninitialised channel.
+/// The `int` that `addToDisplay*` answers: the result code, plus the touch mode.
+fn add_result_code(state: &WmsState, result: i32) -> i32 {
+    if result == acos_wm::wms::ADD_OKAY && state.is_in_touch_mode(0) {
+        result | acos_wm::wms::ADD_FLAG_IN_TOUCH_MODE
+    } else {
+        result
+    }
+}
+
 fn write_add_result(
     state: &mut WmsState,
     input: Option<&input_dispatch::InputHost>,
@@ -563,7 +572,7 @@ fn write_add_result(
     size_compat_scale_len: i32,
     reply: &mut Parcel,
 ) -> SResult<()> {
-    reply.write_int32(add.result);
+    reply.write_int32(add_result_code(state, add.result));
     write_input_channel(state, input, add, reply)?;
     present(reply, Some(&add.insets_state))?;
     present(reply, Some(&add.insets_controls))?;
@@ -935,7 +944,7 @@ impl ServiceObject for WindowSessionService {
                     .add_to_display_as_user_for(self.session, window, params, 0)
                     .map_err(werr)?;
                 crate::exception::write_no_exception(reply);
-                reply.write_int32(add.result);
+                reply.write_int32(add_result_code(&state, add.result));
                 // InsetsState, Rect attachedFrame typed; no InputChannel.
                 present(reply, Some(&add.insets_state))?;
                 present(reply, Some(&add.out_frame))?;

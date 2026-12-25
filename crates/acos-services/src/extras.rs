@@ -1488,6 +1488,7 @@ pub(crate) fn app_widget_providers_from_apk(
             package_name: manifest.package.clone(),
             launch_mode: 0,
             document_launch_mode: 0,
+            declared: Default::default(),
             max_recents: 0,
             flags: 0,
             theme: receiver.theme.unwrap_or(0) as i32,

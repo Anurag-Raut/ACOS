@@ -2248,6 +2248,7 @@ fn package_info_activities_follow_get_activities_flag() {
         package_name: app.package_name.clone(),
         launch_mode: 0,
         document_launch_mode: 0,
+        declared: Default::default(),
         max_recents: 0,
         flags: 0,
         theme: 0,

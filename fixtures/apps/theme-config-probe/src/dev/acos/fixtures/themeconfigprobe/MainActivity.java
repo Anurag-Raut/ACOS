@@ -17,6 +17,9 @@ public class MainActivity extends Activity {
     static final String ACTION_THEME_OVERRIDE =
             "dev.acos.fixtures.themeconfigprobe.ACTION_THEME_OVERRIDE";
 
+    static final String ACTION_LOCAL_NIGHT =
+            "dev.acos.fixtures.themeconfigprobe.ACTION_LOCAL_NIGHT";
+
     private View root;
     private TextView label;
     private int configChanges = 0;
@@ -88,6 +91,11 @@ public class MainActivity extends Activity {
         setContentView(R.layout.main);
         root = findViewById(R.id.root);
         label = (TextView) findViewById(R.id.label);
+        if (ACTION_LOCAL_NIGHT.equals(getIntent().getAction())) {
+            startActivity(new Intent(this, LocalNightActivity.class));
+            finish();
+            return;
+        }
         if (ACTION_THEME_OVERRIDE.equals(getIntent().getAction())) {
             startThemeOverrideProbe();
             return;

@@ -94,6 +94,7 @@ public final class WebViewChromiumCore {
 
     private static final AtomicInteger NEXT_VIEW = new AtomicInteger();
     private static final AtomicInteger NEXT_LOCAL_CHANNEL = new AtomicInteger();
+    private static final long DETACHED_LOAD_DELAY_MS = 250;
     private static final int MAX_INTERCEPT_BODY = 8 * 1024 * 1024;
 
     private final AcosWebViewTransport.Transport mTransport;
@@ -136,6 +137,13 @@ public final class WebViewChromiumCore {
     private volatile String mTitle;
     private volatile boolean mCreated;
     private volatile int mProgress;
+    private volatile boolean mPageStarted;
+    /** What `getUrl()` says for the documents of `loadDataWithBaseURL`, by base URL. */
+    private final Map<String, String> mHistoryUrls = new java.util.concurrent.ConcurrentHashMap<>();
+    /** The same for a document without a base URL, which the engine shows as `data:`. */
+    private volatile String mBlankHistoryUrl;
+    /** Why this provider refused a request. The engine reports only a general failure. */
+    private final Map<String, String> mRefusals = new java.util.concurrent.ConcurrentHashMap<>();
     /** Calls made before the engine view exists, in invocation order. */
     private final java.util.ArrayDeque<Runnable> mPendingCalls = new java.util.ArrayDeque<>();
     private final AtomicInteger mLoadSeq = new AtomicInteger();
@@ -162,6 +170,45 @@ public final class WebViewChromiumCore {
     /** v1.1: the engine's own content size / scroll offset, in device pixels. */
     private volatile int mContentWidth;
     private volatile int mContentHeight;
+    private volatile int mContentCssWidth;
+    private volatile int mContentCssHeight;
+    /** The page's own height, for a View that takes its height from the page. */
+    private volatile int mPreferredCssHeight;
+    private volatile float mPageScale = 1f;
+    private volatile boolean mFitContent;
+    private int mFitSteps;
+    private static final int MAX_FIT_STEPS = 20;
+    private final java.util.concurrent.atomic.AtomicBoolean mMetricsInFlight =
+            new java.util.concurrent.atomic.AtomicBoolean();
+    private volatile boolean mDestroyed;
+    private volatile boolean mResourceEvents;
+    private volatile int mInitialScale;
+    private volatile float mTouchX;
+    private volatile float mTouchY;
+    private float mTouchDownX;
+    private float mTouchDownY;
+    private volatile WebView.PictureListener mPictureListener;
+    /** Callbacks that wait for a frame drawn after they were registered. */
+    private final ArrayList<Runnable> mVisualCallbacks = new ArrayList<>();
+    /** History that `restoreState` brought back, around the engine's own entries. */
+    private List<String[]> mRestoredBack = Collections.emptyList();
+    private List<String[]> mRestoredForward = Collections.emptyList();
+    private volatile boolean mHistoryJump;
+    private final AcosPageTools mTools = new AcosPageTools(this);
+    /** Keys and wheel moves, in order. A key can open a page dialog that waits for the UI thread. */
+    private static final java.util.concurrent.ExecutorService sInput =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread thread = new Thread(r, "acos-webview-input");
+                thread.setDaemon(true);
+                return thread;
+            });
+    private static volatile boolean sClearStorage;
+    private final Runnable mLongPress = () -> {
+        WebView view = mWebView;
+        if (view != null && mCreated) {
+            view.performLongClick();
+        }
+    };
     private volatile int mEngineScrollX;
     private volatile int mEngineScrollY;
     private volatile boolean mHasEngineMetrics;
@@ -212,6 +259,8 @@ public final class WebViewChromiumCore {
 
     private volatile boolean mHasWindowFocus;
     private volatile boolean mViewFocused;
+    private final Object mFocusLock = new Object();
+    private Boolean mFocusSent;
 
     // -- frame pull state (coalesced, `render` per invalidation) -------------
     private final Object mFrameLock = new Object();
@@ -333,7 +382,7 @@ public final class WebViewChromiumCore {
         mDensity = webView.getResources().getDisplayMetrics().density;
         mWidth = webView.getWidth();
         mHeight = webView.getHeight();
-        if (mWidth > 0 && mHeight > 0) {
+        if (mWidth > 0) {
             ensureCreated();
         }
     }
@@ -344,7 +393,20 @@ public final class WebViewChromiumCore {
 
     void setWebViewClient(WebViewClient client) {
         mClient = client;
-        boolean intercept = overridesShouldIntercept(client);
+        boolean resources = overrides(client, "onLoadResource", WebView.class, String.class)
+                || overrides(client, "onReceivedHttpError", WebView.class,
+                        WebResourceRequest.class, WebResourceResponse.class)
+                || overrides(client, "onReceivedError", WebView.class,
+                        WebResourceRequest.class, android.webkit.WebResourceError.class);
+        if (resources != mResourceEvents) {
+            mResourceEvents = resources;
+            if (mCreated) {
+                sendResourceEvents(resources);
+            }
+        }
+        boolean intercept = overrides(client, "shouldInterceptRequest",
+                        WebView.class, WebResourceRequest.class)
+                || overrides(client, "shouldInterceptRequest", WebView.class, String.class);
         if (intercept == mInterceptAll) {
             return;
         }
@@ -354,26 +416,24 @@ public final class WebViewChromiumCore {
         }
     }
 
-    private static boolean overridesShouldIntercept(WebViewClient client) {
+    private static boolean overrides(WebViewClient client, String method, Class<?>... types) {
         if (client == null) {
             return false;
         }
-        Class<?> type = client.getClass();
         try {
-            if (type.getMethod("shouldInterceptRequest", WebView.class, WebResourceRequest.class)
-                    .getDeclaringClass() != WebViewClient.class) {
-                return true;
-            }
-        } catch (NoSuchMethodException ignored) {
+            return client.getClass().getMethod(method, types).getDeclaringClass()
+                    != WebViewClient.class;
+        } catch (NoSuchMethodException e) {
+            return false;
         }
+    }
+
+    private void sendResourceEvents(boolean enabled) {
         try {
-            if (type.getMethod("shouldInterceptRequest", WebView.class, String.class)
-                    .getDeclaringClass() != WebViewClient.class) {
-                return true;
-            }
-        } catch (NoSuchMethodException ignored) {
+            request("view.setResourceEvents", params().put("enabled", enabled));
+        } catch (Exception e) {
+            throw failure("view.setResourceEvents", e);
         }
-        return false;
     }
 
     private void sendInterceptAll(boolean enabled) {
@@ -537,24 +597,18 @@ public final class WebViewChromiumCore {
         return mLayoutParams;
     }
 
+    /**
+     * Ask the View for a draw. An app may override these View methods and read
+     * the WebView in them, so they run on the UI thread only.
+     */
     private void invalidate() {
-        WebView view = mWebView;
-        if (view != null) {
-            // `postInvalidateOnAnimation` dispatches through the guest's
-            // Choreographer animation callback; `postInvalidate` posts an
-            // ordinary UI-thread invalidate. Both must end in the same
-            // traversal, and a frame the guest asked for must be painted, so
-            // the provider asks for both (idempotent; one draw).
-            final WebView target = view;
-            view.post(new Runnable() {
-                @Override
-                public void run() {
-                    target.invalidate();
-                }
-            });
-            view.postInvalidateOnAnimation();
-            view.postInvalidate();
-        }
+        mUi.post(() -> {
+            WebView view = mWebView;
+            if (view != null) {
+                view.invalidate();
+                view.postInvalidateOnAnimation();
+            }
+        });
     }
 
     // -- view lifecycle -----------------------------------------------------
@@ -648,6 +702,13 @@ public final class WebViewChromiumCore {
         synchronized (mPendingCalls) {
             mPendingCalls.addLast(call);
         }
+        // A WebView that is never laid out still loads its page on Android.
+        mUi.postDelayed(() -> {
+            if (!mCreated && !mDestroyed) {
+                mWidth = Math.max(mWidth, (int) Math.ceil(mDensity));
+                ensureCreated();
+            }
+        }, DETACHED_LOAD_DELAY_MS);
     }
 
     private void runPendingCalls() {
@@ -678,6 +739,9 @@ public final class WebViewChromiumCore {
         mHasEngineMetrics = false;
         mContentWidth = 0;
         mContentHeight = 0;
+        mContentCssWidth = 0;
+        mContentCssHeight = 0;
+        mPreferredCssHeight = 0;
         mEngineScrollX = 0;
         mEngineScrollY = 0;
         mLayoutWidth = 0;
@@ -689,7 +753,7 @@ public final class WebViewChromiumCore {
     }
 
     private void ensureCreated() {
-        if (mCreated || mWidth <= 0 || mHeight <= 0) {
+        if (mCreated || mDestroyed || mWidth <= 0) {
             return;
         }
         mCreated = true;
@@ -700,7 +764,7 @@ public final class WebViewChromiumCore {
         try {
             params.put("view", mView);
             params.put("width", mWidth);
-            params.put("height", mHeight);
+            params.put("height", engineHeight(mHeight));
             params.put("density", (double) mDensity);
             params.put("javascriptEnabled", mJavascriptEnabled);
             if (mUserAgent != null) {
@@ -722,8 +786,15 @@ public final class WebViewChromiumCore {
             serverCreated = true;
             Log.i(TAG, "view.create view=" + mView + " " + mWidth + "x" + mHeight
                     + " density=" + mDensity + " js=" + mJavascriptEnabled);
+            if (sClearStorage) {
+                sClearStorage = false;
+                request("view.clearStorage", params().put("origin", "*"));
+            }
             if (mInterceptAll) {
                 sendInterceptAll(true);
+            }
+            if (mResourceEvents) {
+                sendResourceEvents(true);
             }
             replayBridgeState();
             if (adopted) {
@@ -840,12 +911,15 @@ public final class WebViewChromiumCore {
      * is created (`view.create`, `WIRE.md` §4.2).
      */
     void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
-        int w = measureSize(widthMeasureSpec, mMeasuredWidth);
-        int h = measureSize(heightMeasureSpec, mMeasuredHeight);
-        mMeasuredWidth = w;
-        mMeasuredHeight = h;
-        if (w <= 0 || h <= 0) {
-            return;
+        int heightMode = View.MeasureSpec.getMode(heightMeasureSpec);
+        int w = View.MeasureSpec.getMode(widthMeasureSpec) == View.MeasureSpec.UNSPECIFIED
+                ? toPixels(mContentCssWidth)
+                : View.MeasureSpec.getSize(widthMeasureSpec);
+        int h = View.MeasureSpec.getSize(heightMeasureSpec);
+        mFitContent = heightMode != View.MeasureSpec.EXACTLY;
+        if (mFitContent) {
+            int content = toPixels(mPreferredCssHeight);
+            h = heightMode == View.MeasureSpec.AT_MOST ? Math.min(content, h) : content;
         }
         WebView.PrivateAccess access = mWebViewPrivate;
         if (access != null) {
@@ -853,25 +927,21 @@ public final class WebViewChromiumCore {
             // dimension, not a guessed call into the View's own fields.
             access.setMeasuredDimension(w, h);
         }
-        if (!mCreated) {
+        if (!mCreated && w > 0) {
             mWidth = w;
             mHeight = h;
             ensureCreated();
         }
     }
 
-    /**
-     * `View.MeasureSpec` -> pixels, the same rule `View.getDefaultSize` uses
-     * (the framework already measured the View with it): a bounded spec is the
-     * size, an UNSPECIFIED one leaves the previous size.
-     */
-    private static int measureSize(int measureSpec, int previous) {
-        int mode = View.MeasureSpec.getMode(measureSpec);
-        int size = View.MeasureSpec.getSize(measureSpec);
-        if (mode == View.MeasureSpec.UNSPECIFIED) {
-            return previous;
-        }
-        return size;
+    /** CSS pixels of the page as pixels of the View. */
+    private int toPixels(int css) {
+        return (int) Math.ceil(css * mPageScale * mDensity);
+    }
+
+    /** The engine needs a viewport, also for a View that has no height yet. */
+    private int engineHeight(int height) {
+        return Math.max(height, (int) Math.ceil(mDensity));
     }
 
     /**
@@ -897,7 +967,7 @@ public final class WebViewChromiumCore {
         }
         mWidth = w;
         mHeight = h;
-        if (w <= 0 || h <= 0) {
+        if (w <= 0) {
             return changed;
         }
         if (!mCreated) {
@@ -914,7 +984,7 @@ public final class WebViewChromiumCore {
 
     /** `ViewDelegate.onSizeChanged` -> the guest's viewport (`WIRE.md` §4.2). */
     void onSizeChanged(int w, int h, int oldWidth, int oldHeight) {
-        if (w <= 0 || h <= 0) {
+        if (w <= 0) {
             return;
         }
         mWidth = w;
@@ -936,7 +1006,7 @@ public final class WebViewChromiumCore {
         try {
             params.put("view", mView);
             params.put("width", w);
-            params.put("height", h);
+            params.put("height", engineHeight(h));
             params.put("density", (double) mDensity);
             mTransport.call("view.setViewport", params);
             Log.i(TAG, "view.setViewport view=" + mView + " " + w + "x" + h
@@ -1016,7 +1086,16 @@ public final class WebViewChromiumCore {
     }
 
     void destroy() {
+        mDestroyed = true;
+        retire();
+    }
+
+    private void retire() {
         mCreated = false;
+        mUi.removeCallbacks(mLongPress);
+        synchronized (mVisualCallbacks) {
+            mVisualCallbacks.clear();
+        }
         sCores.remove(mView);
         mFrame = null;
         mPorts.clear();
@@ -1120,23 +1199,29 @@ public final class WebViewChromiumCore {
         sendFocus();
     }
 
-    /** `ViewDelegate.requestFocus`: the View takes focus, so the page gets it. */
+    /** `ViewDelegate.requestFocus`: the framework decides, and tells `onFocusChanged`. */
     boolean requestFocus(int direction, Rect previouslyFocusedRect) {
-        mViewFocused = true;
-        sendFocus();
-        return true;
+        WebView.PrivateAccess access = mWebViewPrivate;
+        return access != null && access.super_requestFocus(direction, previouslyFocusedRect);
     }
 
+    /** Off the UI thread: a busy page answers late, and the app must not wait for it. */
     private void sendFocus() {
-        boolean focused = mViewFocused && mHasWindowFocus;
-        JSONObject params = params();
-        try {
-            params.put("view", mView);
-            params.put("focused", focused);
-            mTransport.call("input.setFocus", params);
+        if (mCreated) {
+            inBackground("input.setFocus", this::syncFocus);
+        }
+    }
+
+    /** Give the page the focus that the View has now. Input for the page waits for it. */
+    private void syncFocus() throws Exception {
+        synchronized (mFocusLock) {
+            boolean focused = mViewFocused && mHasWindowFocus;
+            if (mFocusSent != null && mFocusSent == focused) {
+                return;
+            }
+            request("input.setFocus", params().put("focused", focused));
+            mFocusSent = focused;
             Log.i(TAG, "input.setFocus view=" + mView + " focused=" + focused);
-        } catch (Exception e) {
-            Log.w(TAG, "input.setFocus failed: " + e);
         }
     }
 
@@ -1161,22 +1246,50 @@ public final class WebViewChromiumCore {
      * page's load waited out both timeouts and no frame ever reached C1).
      */
     void loadUrl(String url) {
+        loadUrl(url, null, null, false);
+    }
+
+    /**
+     * {@code headers} and {@code post} belong to the page request only.
+     * {@code replaceHistory} makes the page the engine's only history entry.
+     */
+    void loadUrl(String url, Map<String, String> headers, byte[] post, boolean replaceHistory) {
+        if (url == null) {
+            return;
+        }
+        if (url.regionMatches(true, 0, "javascript:", 0, "javascript:".length())) {
+            evaluateJavascript(Uri.decode(url.substring("javascript:".length())), null);
+            return;
+        }
         requireHonourableZoom();
         if (!mCreated) {
             ensureCreated();
             if (!mCreated) {
-                queuePendingCall(() -> loadUrl(url));
+                queuePendingCall(() -> loadUrl(url, headers, post, replaceHistory));
                 mUrl = url;
                 return;
             }
         }
         mUrl = url;
+        mHistoryUrls.remove(documentUrl(url));
         JSONObject params = params();
         try {
             params.put("view", mView);
             params.put("url", url);
+            if (headers != null && !headers.isEmpty()) {
+                params.put("headers", new JSONObject(headers));
+            }
+            if (post != null) {
+                params.put("postB64", Base64.encodeToString(post, Base64.NO_WRAP));
+            }
+            if (replaceHistory) {
+                params.put("replaceHistory", true);
+            }
         } catch (org.json.JSONException e) {
             throw failure("view.loadUrl", e);
+        }
+        if (!replaceHistory) {
+            mRestoredForward = Collections.emptyList();
         }
         final int seq = mLoadSeq.incrementAndGet();
         Log.i(TAG, "view.loadUrl view=" + mView + " url=" + url);
@@ -1195,16 +1308,12 @@ public final class WebViewChromiumCore {
                     Log.i(TAG, "view.loadUrl aborted view=" + mView);
                 } else {
                     Log.w(TAG, "view.loadUrl failed: " + e);
-                    if (seq == mLoadSeq.get() && mClient != null) {
-                        final WebViewClient failedClient = mClient;
-                        final String failedUrl = url;
+                    if (seq == mLoadSeq.get()) {
                         final String message = e.toString();
                         mUi.post(() -> {
-                            if (isRetired(generation)) {
-                                return;
+                            if (!isRetired(generation)) {
+                                mEvents.failed(url, message, false);
                             }
-                            failedClient.onReceivedError(mWebView, -2, message, failedUrl);
-                            failedClient.onPageFinished(mWebView, failedUrl);
                         });
                     }
                 }
@@ -1282,6 +1391,7 @@ public final class WebViewChromiumCore {
         }
         JSONObject params = params();
         try {
+            mBlankHistoryUrl = null;
             params.put("view", mView);
             params.put("data", data == null ? "" : data);
             params.put("mime", mime == null ? "text/html" : mime);
@@ -1309,7 +1419,7 @@ public final class WebViewChromiumCore {
             });
         } catch (Exception e) {
             if (mClient != null) {
-                mUi.post(() -> mClient.onReceivedError(mWebView, -2, e.toString(), mUrl));
+                mUi.post(() -> reportError(mClient, mUrl, e.toString(), "GET", true));
             }
         }
     }
@@ -1332,6 +1442,12 @@ public final class WebViewChromiumCore {
             if (baseUrl != null) {
                 params.put("baseUrl", baseUrl);
             }
+            String history = historyUrl == null || historyUrl.isEmpty() ? "about:blank" : historyUrl;
+            if (baseUrl == null || baseUrl.isEmpty()) {
+                mBlankHistoryUrl = history;
+            } else {
+                mHistoryUrls.put(documentUrl(baseUrl), history);
+            }
             final JSONObject sent = params;
             final int seq = mLoadSeq.incrementAndGet();
             runOnViewExecutor(generation -> {
@@ -1355,9 +1471,31 @@ public final class WebViewChromiumCore {
             });
         } catch (Exception e) {
             if (mClient != null) {
-                mUi.post(() -> mClient.onReceivedError(mWebView, -2, e.toString(), mUrl));
+                mUi.post(() -> reportError(mClient, mUrl, e.toString(), "GET", true));
             }
         }
+    }
+
+    private static String documentUrl(String url) {
+        int fragment = url.indexOf('#');
+        return fragment < 0 ? url : url.substring(0, fragment);
+    }
+
+    private boolean isBlankDocument(String url) {
+        return mBlankHistoryUrl != null && url != null && url.startsWith("data:");
+    }
+
+    /** The URL that `getUrl()` and the history show for an engine URL. */
+    private String shownUrl(String url) {
+        if (url == null) {
+            return null;
+        }
+        return isBlankDocument(url) ? mBlankHistoryUrl : mHistoryUrls.getOrDefault(url, url);
+    }
+
+    /** The URL that the page callbacks get: the base URL of a `loadDataWithBaseURL` document. */
+    private String callbackUrl(String url) {
+        return isBlankDocument(url) ? "about:blank" : url;
     }
 
     void setNetworkAvailable(boolean available) {
@@ -1782,19 +1920,54 @@ public final class WebViewChromiumCore {
     }
 
     boolean canGoBack() {
-        if (!mCreated) {
-            return false;
-        }
-        JSONObject state = historyState();
-        return state != null && state.optBoolean("canGoBack", false);
+        return canGoBackOrForward(-1);
     }
 
     boolean canGoForward() {
-        if (!mCreated) {
+        return canGoBackOrForward(1);
+    }
+
+    boolean canGoBackOrForward(int steps) {
+        History history = mCreated ? history() : null;
+        if (history == null) {
             return false;
         }
+        int target = history.index + steps;
+        return target >= 0 && target < history.entries.size();
+    }
+
+    /** One page visit, with the entries that `restoreState` brought back. */
+    private static final class History {
+        /** Each entry is URL, title and the URL that was asked for. */
+        final List<String[]> entries = new ArrayList<>();
+        int index = -1;
+        int engineStart;
+        int engineEnd;
+    }
+
+    private History history() {
         JSONObject state = historyState();
-        return state != null && state.optBoolean("canGoForward", false);
+        JSONArray engine = state == null ? null : state.optJSONArray("entries");
+        if (engine == null) {
+            return null;
+        }
+        History history = new History();
+        history.entries.addAll(mRestoredBack);
+        history.engineStart = history.entries.size();
+        for (int i = 0; i < engine.length(); i++) {
+            JSONObject entry = engine.optJSONObject(i);
+            String url = entry == null ? "" : entry.optString("url", "");
+            String typed = entry == null ? "" : entry.optString("userTypedURL", "");
+            history.entries.add(new String[] {
+                    shownUrl(url), entry == null ? "" : entry.optString("title", ""),
+                    callbackUrl(typed.isEmpty() ? url : typed)});
+        }
+        history.engineEnd = history.entries.size();
+        history.entries.addAll(mRestoredForward);
+        int index = state.optInt("index", engine.length() - 1);
+        history.index = history.engineStart
+                + Math.max(-1, Math.min(index, engine.length() - 1));
+        return history;
     }
 
     private JSONObject historyState() {
@@ -1824,44 +1997,124 @@ public final class WebViewChromiumCore {
     }
 
     void goBack() {
-        requireHonourableZoom();
-        historyMove("back");
+        goBackOrForward(-1);
     }
 
     void goForward() {
+        goBackOrForward(1);
+    }
+
+    void goBackOrForward(int steps) {
         requireHonourableZoom();
-        historyMove("forward");
+        History history = mCreated ? history() : null;
+        int target = history == null ? -1 : history.index + steps;
+        if (steps == 0 || target < 0 || target >= history.entries.size()) {
+            return;
+        }
+        if (target < history.engineStart || target >= history.engineEnd) {
+            openRestored(history.entries, target);
+            return;
+        }
+        try {
+            request("view.history", params().put("action", "go").put("delta", steps));
+        } catch (Exception e) {
+            Log.w(TAG, "view.history " + steps + " failed: " + e);
+        }
+    }
+
+    private void openRestored(List<String[]> entries, int index) {
+        mRestoredBack = new ArrayList<>(entries.subList(0, index));
+        mRestoredForward = new ArrayList<>(entries.subList(index + 1, entries.size()));
+        mHistoryJump = true;
+        mTitle = entries.get(index)[1];
+        loadUrl(entries.get(index)[0], null, null, true);
+    }
+
+    void clearHistory() {
+        mRestoredBack = Collections.emptyList();
+        mRestoredForward = Collections.emptyList();
+        if (!mCreated) {
+            return;
+        }
+        try {
+            request("view.history", params().put("action", "clear"));
+        } catch (Exception e) {
+            throw failure("clearHistory", e);
+        }
     }
 
     android.webkit.WebBackForwardList copyBackForwardList() {
         if (!mCreated) {
             return new AcosWebBackForwardList(Collections.emptyList(), -1);
         }
-        JSONObject state = historyState();
-        if (state == null) {
+        History history = history();
+        if (history == null) {
             throw new IllegalStateException(
                     "ACOS WebView provider: copyBackForwardList could not read engine history");
         }
-        JSONArray entries = state.optJSONArray("entries");
-        java.util.List<android.webkit.WebHistoryItem> items = new java.util.ArrayList<>();
-        if (entries != null) {
-            for (int i = 0; i < entries.length(); i++) {
-                JSONObject entry = entries.optJSONObject(i);
-                if (entry == null) {
-                    continue;
-                }
-                String entryUrl = entry.optString("url", "");
-                String entryTitle = entry.optString("title", "");
-                int entryId = entry.optInt("id", i);
-                items.add(new AcosWebBackForwardList.AcosWebHistoryItem(
-                        entryId, entryUrl, entryTitle));
-            }
-        }
-        int index = state.optInt("index", items.isEmpty() ? -1 : items.size() - 1);
-        if (index < -1 || index >= items.size()) {
-            index = items.isEmpty() ? -1 : items.size() - 1;
+        return listOf(history.entries, history.index);
+    }
+
+    private static android.webkit.WebBackForwardList listOf(List<String[]> entries, int index) {
+        List<android.webkit.WebHistoryItem> items = new ArrayList<>();
+        for (int i = 0; i < entries.size(); i++) {
+            String[] entry = entries.get(i);
+            items.add(new AcosWebBackForwardList.AcosWebHistoryItem(
+                    i, entry[0], entry[1], entry[2]));
         }
         return new AcosWebBackForwardList(items, index);
+    }
+
+    String originalUrl() {
+        History history = mCreated ? history() : null;
+        return history == null || history.index < 0 ? null : history.entries.get(history.index)[2];
+    }
+
+    private static final String STATE_KEY = "WEBVIEW_CHROMIUM_STATE";
+
+    android.webkit.WebBackForwardList saveState(android.os.Bundle out) {
+        History history = mCreated ? history() : null;
+        if (out == null || history == null || history.index < 0
+                || (history.entries.size() == 1 && "about:blank".equals(history.entries.get(0)[0]))) {
+            return null;
+        }
+        JSONArray entries = new JSONArray();
+        for (String[] entry : history.entries) {
+            entries.put(new JSONArray(java.util.Arrays.asList(entry)));
+        }
+        try {
+            out.putByteArray(STATE_KEY, new JSONObject().put("index", history.index)
+                    .put("entries", entries).toString()
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        } catch (org.json.JSONException e) {
+            throw failure("saveState", e);
+        }
+        return listOf(history.entries, history.index);
+    }
+
+    /** The restored page loads again. The other entries load when the app goes to them. */
+    android.webkit.WebBackForwardList restoreState(android.os.Bundle in) {
+        byte[] saved = in == null ? null : in.getByteArray(STATE_KEY);
+        if (saved == null) {
+            return null;
+        }
+        try {
+            JSONObject state = new JSONObject(
+                    new String(saved, java.nio.charset.StandardCharsets.UTF_8));
+            JSONArray raw = state.getJSONArray("entries");
+            List<String[]> entries = new ArrayList<>();
+            for (int i = 0; i < raw.length(); i++) {
+                JSONArray entry = raw.getJSONArray(i);
+                entries.add(new String[] {
+                        entry.getString(0), entry.getString(1), entry.getString(2)});
+            }
+            int index = state.getInt("index");
+            openRestored(entries, index);
+            return listOf(entries, index);
+        } catch (Exception e) {
+            Log.w(TAG, "restoreState failed: " + e);
+            return null;
+        }
     }
 
     private void handleNewWindow(
@@ -1878,7 +2131,8 @@ public final class WebViewChromiumCore {
             }
             WebViewClient webClient = mClient;
             if (source != null && webClient != null
-                    && webClient.shouldOverrideUrlLoading(source, url)) {
+                    && webClient.shouldOverrideUrlLoading(source, new AcosWebResourceRequest(
+                            url, "GET", Collections.emptyMap(), true, isUserGesture, false))) {
                 return;
             }
             loadUrl(url);
@@ -1940,11 +2194,11 @@ public final class WebViewChromiumCore {
             return;
         }
         if (mCreated) {
-            destroy();
+            retire();
         }
         resetViewExecutor();
         mAdoptTargetId = targetId;
-        if (mWidth > 0 && mHeight > 0) {
+        if (mWidth > 0) {
             ensureCreated();
         }
     }
@@ -1962,6 +2216,10 @@ public final class WebViewChromiumCore {
      * round trip now runs on its own thread and the callback is posted back.
      */
     void evaluateJavascript(String script, ValueCallback<String> callback) {
+        if (!mCreated && !mDestroyed) {
+            queuePendingCall(() -> evaluateJavascript(script, callback));
+            return;
+        }
         final JSONObject params = params();
         try {
             params.put("view", mView);
@@ -1987,6 +2245,18 @@ public final class WebViewChromiumCore {
         }, "acos-webview-js");
         call.setDaemon(true);
         call.start();
+    }
+
+    /** A short read of the page for a WebView call that must answer at once. */
+    String evaluateNow(String script) {
+        try {
+            return mCreated ? request("view.evaluateJavascript",
+                    params().put("script", script).put("timeoutMs", 2000))
+                    .optString("valueJson", "null") : "null";
+        } catch (Exception e) {
+            Log.w(TAG, "page read failed: " + e);
+            return "null";
+        }
     }
 
     void addJavascriptInterface(Object object, String name) {
@@ -2493,13 +2763,15 @@ public final class WebViewChromiumCore {
     /** The page-side call table, resolved on this side at call time. */
     private final class JavascriptInterfaceBridge {
         private final Object target;
-        private final Map<String, java.lang.reflect.Method> methods = new ConcurrentHashMap<>();
+        private final Map<String, List<java.lang.reflect.Method>> methods =
+                new ConcurrentHashMap<>();
 
         JavascriptInterfaceBridge(Object target) {
             this.target = target;
             for (java.lang.reflect.Method m : target.getClass().getMethods()) {
                 if (m.getAnnotation(JavascriptInterface.class) != null) {
-                    methods.put(m.getName(), m);
+                    m.setAccessible(true);
+                    methods.computeIfAbsent(m.getName(), name -> new ArrayList<>()).add(m);
                 }
             }
         }
@@ -2508,45 +2780,94 @@ public final class WebViewChromiumCore {
             return new java.util.ArrayList<>(methods.keySet());
         }
 
+        /** The JSON of the returned value, or null for `undefined`. */
         String invoke(String method, String argsJson) throws Exception {
-            java.lang.reflect.Method m = methods.get(method);
-            if (m == null) {
+            List<java.lang.reflect.Method> named = methods.get(method);
+            if (named == null) {
                 throw new NoSuchMethodException(
                         "not exposed to JavaScript (no @JavascriptInterface): " + method);
             }
             JSONArray args = argsJson == null ? new JSONArray() : new JSONArray(argsJson);
-            Class<?>[] types = m.getParameterTypes();
+            java.lang.reflect.Method chosen = named.get(0);
+            for (java.lang.reflect.Method m : named) {
+                if (m.getParameterCount() == args.length()) {
+                    chosen = m;
+                }
+            }
+            Class<?>[] types = chosen.getParameterTypes();
             Object[] values = new Object[types.length];
             for (int i = 0; i < types.length; i++) {
-                Object raw = args.opt(i);
-                values[i] = coerce(types[i], raw);
+                values[i] = coerce(types[i], args.opt(i));
             }
-            return String.valueOf(m.invoke(target, values));
+            Object result = chosen.invoke(target, values);
+            if (result == null) {
+                return null;
+            }
+            if (result instanceof Boolean || result instanceof Integer || result instanceof Long
+                    || result instanceof Short || result instanceof Byte) {
+                return String.valueOf(result);
+            }
+            if (result instanceof Float || result instanceof Double) {
+                double number = ((Number) result).doubleValue();
+                return Double.isFinite(number) ? JSONObject.numberToString(number) : null;
+            }
+            if (result instanceof Character) {
+                return String.valueOf((int) (Character) result);
+            }
+            if (result instanceof CharSequence) {
+                return JSONObject.quote(result.toString());
+            }
+            throw new UnsupportedOperationException("ACOS UNSUPPORTED: " + method
+                    + " returned a " + result.getClass().getName() + " to JavaScript");
         }
 
+        /** Chromium's conversion of a JavaScript argument to a Java parameter. */
         private Object coerce(Class<?> type, Object raw) {
-            if (raw == null || raw == JSONObject.NULL) {
-                return type.isPrimitive() ? 0 : null;
+            if (raw == JSONObject.NULL) {
+                raw = null;
             }
             if (type == String.class) {
-                return String.valueOf(raw);
+                return raw == null ? null : raw instanceof Double
+                        && (Double) raw == Math.rint((Double) raw) && Math.abs((Double) raw) < 1e15
+                        ? String.valueOf(((Double) raw).longValue()) : String.valueOf(raw);
             }
-            if (type == int.class || type == Integer.class) {
-                return ((Number) raw).intValue();
+            if (type == boolean.class) {
+                return raw instanceof Boolean && (Boolean) raw;
             }
-            if (type == long.class || type == Long.class) {
-                return ((Number) raw).longValue();
+            if (type.isPrimitive()) {
+                Number number = raw instanceof Number ? (Number) raw : Integer.valueOf(0);
+                if (type == int.class) {
+                    return number.intValue();
+                }
+                if (type == long.class) {
+                    return number.longValue();
+                }
+                if (type == float.class) {
+                    return number.floatValue();
+                }
+                if (type == double.class) {
+                    return number.doubleValue();
+                }
+                if (type == short.class) {
+                    return number.shortValue();
+                }
+                if (type == byte.class) {
+                    return number.byteValue();
+                }
+                return (char) number.intValue();
             }
-            if (type == float.class || type == Float.class) {
-                return ((Number) raw).floatValue();
+            if (type.isArray() && raw instanceof JSONArray) {
+                Class<?> element = type.getComponentType();
+                if (element.isPrimitive() || element == String.class) {
+                    JSONArray from = (JSONArray) raw;
+                    Object array = java.lang.reflect.Array.newInstance(element, from.length());
+                    for (int i = 0; i < from.length(); i++) {
+                        java.lang.reflect.Array.set(array, i, coerce(element, from.opt(i)));
+                    }
+                    return array;
+                }
             }
-            if (type == double.class || type == Double.class) {
-                return ((Number) raw).doubleValue();
-            }
-            if (type == boolean.class || type == Boolean.class) {
-                return (Boolean) raw;
-            }
-            return raw;
+            return null;
         }
     }
 
@@ -2580,7 +2901,7 @@ public final class WebViewChromiumCore {
         return changed;
     }
 
-    /** v1.1: copy the engine's content size / scroll offset into the guest. */
+    /** Copy the engine's content size, scroll offset and page scale into the guest. */
     private void updateEngineMetrics(JSONObject result) {
         if (result == null || !result.has("contentHeight")) {
             return;
@@ -2590,6 +2911,263 @@ public final class WebViewChromiumCore {
         mEngineScrollX = result.optInt("scrollX", mEngineScrollX);
         mEngineScrollY = result.optInt("scrollY", mEngineScrollY);
         mHasEngineMetrics = true;
+        int width = (int) Math.ceil(result.optDouble("contentCssWidth", mContentCssWidth));
+        int height = (int) Math.ceil(result.optDouble("contentCssHeight", mContentCssHeight));
+        int preferred = (int) Math.ceil(
+                result.optDouble("preferredCssHeight", mPreferredCssHeight));
+        boolean resized = width != mContentCssWidth || height != mContentCssHeight;
+        boolean refit = preferred != mPreferredCssHeight;
+        mContentCssWidth = width;
+        mContentCssHeight = height;
+        mPreferredCssHeight = preferred;
+        if (resized || refit) {
+            mUi.post(() -> {
+                WebView view = mWebView;
+                if (view == null || !mCreated) {
+                    return;
+                }
+                if (refit && mFitContent && mFitSteps++ < MAX_FIT_STEPS) {
+                    view.requestLayout();
+                }
+                view.invalidate();
+            });
+        }
+        setPageScale((float) result.optDouble("scale", mPageScale));
+    }
+
+    private void setPageScale(float scale) {
+        float old = mPageScale;
+        if (Math.abs(old - scale) < 0.0001f) {
+            return;
+        }
+        mPageScale = scale;
+        mUi.post(() -> {
+            WebViewClient client = mClient;
+            if (client != null && mCreated) {
+                client.onScaleChanged(mWebView, old * mDensity, scale * mDensity);
+            }
+        });
+    }
+
+    /** A View without a height draws no frame, so its content size is read here. */
+    private void refreshMetrics() {
+        if (!mCreated || !(mFitContent || mHeight <= 0)
+                || !mMetricsInFlight.compareAndSet(false, true)) {
+            return;
+        }
+        inBackground("view.metrics", () -> {
+            try {
+                updateEngineMetrics(request("view.metrics", params()));
+            } finally {
+                mMetricsInFlight.set(false);
+            }
+        });
+    }
+
+    private interface Work {
+        void run() throws Exception;
+    }
+
+    private void inBackground(String name, Work work) {
+        Thread thread = new Thread(() -> {
+            try {
+                work.run();
+            } catch (Exception e) {
+                Log.w(TAG, name + " failed: " + e);
+            }
+        }, "acos-webview-work");
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    /** One request about this view, on the calling thread. */
+    JSONObject request(String op, JSONObject params) throws Exception {
+        JSONObject result = mTransport.call(op, params.put("view", mView)).result();
+        return result == null ? params() : result;
+    }
+
+    int contentHeight() {
+        return mContentCssHeight;
+    }
+
+    int contentWidth() {
+        return mContentCssWidth;
+    }
+
+    float pageScale() {
+        return mPageScale;
+    }
+
+    float touchCssX() {
+        return mTouchX / (mDensity * mPageScale);
+    }
+
+    float touchCssY() {
+        return mTouchY / (mDensity * mPageScale);
+    }
+
+    AcosPageTools tools() {
+        return mTools;
+    }
+
+    // -- zoom ---------------------------------------------------------------
+
+    /** Zoom by a factor. A factor of 1 only reads the limits. */
+    private JSONObject zoom(String key, double value) {
+        try {
+            JSONObject result = request("view.zoom", params().put(key, value));
+            setPageScale((float) result.optDouble("scale", mPageScale));
+            return result;
+        } catch (Exception e) {
+            Log.w(TAG, "view.zoom failed: " + e);
+            return params();
+        }
+    }
+
+    boolean canZoomIn() {
+        JSONObject limits = mCreated ? zoom("factor", 1) : params();
+        return limits.optBoolean("scalable", false)
+                && limits.optDouble("max", 0) - limits.optDouble("scale", 0) > 0.007;
+    }
+
+    boolean canZoomOut() {
+        JSONObject limits = mCreated ? zoom("factor", 1) : params();
+        return limits.optBoolean("scalable", false)
+                && limits.optDouble("scale", 0) - limits.optDouble("min", 0) > 0.007;
+    }
+
+    boolean zoomBy(float factor) {
+        JSONObject result = mCreated ? zoom("factor", factor) : params();
+        return result.optDouble("scale", 1) != result.optDouble("previous", 1);
+    }
+
+    void setInitialScale(int percent) {
+        mInitialScale = percent;
+        if (mCreated) {
+            inBackground("view.zoom", this::applyInitialScale);
+        }
+    }
+
+    private void applyInitialScale() {
+        if (mInitialScale > 0) {
+            zoom("scale", mInitialScale / 100.0 / mDensity);
+        }
+    }
+
+    // -- frames the app waits for ---------------------------------------------
+
+    void insertVisualStateCallback(long id, WebView.VisualStateCallback callback) {
+        afterNextFrame(() -> callback.onComplete(id));
+    }
+
+    /** Run {@code done} on the UI thread once a frame holds the page as it is now. */
+    private void afterNextFrame(Runnable done) {
+        if (!mCreated) {
+            if (!mDestroyed) {
+                queuePendingCall(() -> afterNextFrame(done));
+            }
+            return;
+        }
+        if (!renderable() || mHeight <= 0) {
+            inBackground("view.metrics", () -> {
+                updateEngineMetrics(request("view.metrics", params()));
+                postIfCreated(done);
+            });
+            return;
+        }
+        synchronized (mVisualCallbacks) {
+            mVisualCallbacks.add(done);
+        }
+        synchronized (mFrameLock) {
+            if (mFrameInFlight) {
+                mFrameDirtyDuringFlight = true;
+            }
+            mFrameDirty = true;
+        }
+        requestFrame();
+        invalidate();
+    }
+
+    /** Post a page callback that a destroy() in between must silence. */
+    private void postIfCreated(Runnable callback) {
+        mUi.post(() -> {
+            if (mCreated) {
+                callback.run();
+            }
+        });
+    }
+
+    void setPictureListener(WebView.PictureListener listener) {
+        mPictureListener = listener;
+    }
+
+    android.graphics.Picture capturePicture() {
+        android.graphics.Picture picture = new android.graphics.Picture();
+        Canvas canvas = picture.beginRecording(Math.max(mWidth, 1), Math.max(mHeight, 1));
+        canvas.drawColor(mBackgroundColor);
+        Bitmap frame = mFrame;
+        if (frame != null) {
+            canvas.drawBitmap(frame, null, new Rect(0, 0, mWidth, mHeight), mPaint);
+        }
+        picture.endRecording();
+        return picture;
+    }
+
+    void saveWebArchive(String basename, boolean autoname, ValueCallback<String> callback) {
+        inBackground("view.archive", () -> {
+            String saved = mTools.saveArchive(basename, autoname, mUrl);
+            if (callback != null) {
+                mUi.post(() -> callback.onReceiveValue(saved));
+            }
+        });
+    }
+
+    // -- page dialogs, errors and storage --------------------------------------
+
+    void answerDialog(boolean accept, String text) {
+        inBackground("view.answerDialog", () -> request("view.answerDialog",
+                params().put("accept", accept).put("text", text == null ? "" : text)));
+    }
+
+    /** Android calls the newer callback, and its default calls the older one for the page. */
+    private void reportError(WebViewClient client, String url, String message,
+            String method, boolean mainFrame) {
+        String refusal = mRefusals.remove(url);
+        client.onReceivedError(mWebView,
+                new AcosWebResourceRequest(
+                        url, method, Collections.emptyMap(), mainFrame, false, false),
+                new AcosWebResourceError(refusal == null ? message : refusal));
+    }
+
+    /** `*` clears every origin. Without a live page it happens before the next one loads. */
+    static void clearStorage(String origin) {
+        for (WebViewChromiumCore core : sCores.values()) {
+            if (core.mCreated) {
+                try {
+                    core.request("view.clearStorage", core.params().put("origin", origin));
+                    return;
+                } catch (Exception e) {
+                    throw failure("WebStorage.delete", e);
+                }
+            }
+        }
+        if ("*".equals(origin)) {
+            sClearStorage = true;
+        }
+    }
+
+    static void storageUsage(String origin, String field, ValueCallback<Long> callback) {
+        for (WebViewChromiumCore core : sCores.values()) {
+            if (core.mCreated) {
+                core.inBackground("view.storageUsage", () -> {
+                    long value = core.request("view.storageUsage",
+                            core.params().put("origin", origin)).optLong(field, 0);
+                    core.mUi.post(() -> callback.onReceiveValue(value));
+                });
+                return;
+            }
+        }
+        callback.onReceiveValue(0L);
     }
 
     /**
@@ -2742,6 +3320,10 @@ public final class WebViewChromiumCore {
                 + (mFrame == null ? "none" : mFrame.getWidth() + "x" + mFrame.getHeight())
                 + " -> render #" + mFrameRequests);
         Thread pull = new Thread(() -> {
+            final List<Runnable> waiting;
+            synchronized (mVisualCallbacks) {
+                waiting = new ArrayList<>(mVisualCallbacks);
+            }
             try {
                 AcosWebViewTransport.Frame f = mTransport.render(mView);
                 JSONObject result = f.result();
@@ -2750,6 +3332,16 @@ public final class WebViewChromiumCore {
                 updateEngineMetrics(result);
                 if (f.blob != null && f.blob.length > 0) {
                     boolean changed = setFrame(f.blob, seq);
+                    synchronized (mVisualCallbacks) {
+                        mVisualCallbacks.removeAll(waiting);
+                    }
+                    for (Runnable done : waiting) {
+                        postIfCreated(done);
+                    }
+                    WebView.PictureListener pictures = mPictureListener;
+                    if (changed && pictures != null) {
+                        postIfCreated(() -> pictures.onNewPicture(mWebView, null));
+                    }
                     if (hasDamage && pumpFrame(changed)) {
                         synchronized (mFrameLock) {
                             mFrameDirty = true;
@@ -2778,9 +3370,16 @@ public final class WebViewChromiumCore {
                 synchronized (mFrameLock) {
                     mFrameInFlight = false;
                 }
-                if (mFrameDirtyDuringFlight) {
+                boolean wanted;
+                synchronized (mVisualCallbacks) {
+                    wanted = !mVisualCallbacks.isEmpty();
+                }
+                if (mFrameDirtyDuringFlight || wanted) {
                     mUi.postDelayed(() -> {
                         mFrameDirty = true;
+                        if (wanted) {
+                            requestFrame();
+                        }
                         invalidate();
                     }, 30);
                 }
@@ -2794,6 +3393,7 @@ public final class WebViewChromiumCore {
 
     /** `ViewDelegate.onTouchEvent` -> `input.touch` (`WIRE.md` §4.2). */
     boolean onTouchEvent(MotionEvent event) {
+        trackTouch(event);
         JSONObject params = params();
         try {
             params.put("view", mView);
@@ -2814,6 +3414,103 @@ public final class WebViewChromiumCore {
             Log.w(TAG, "input.touch failed: " + e);
         }
         return true;
+    }
+
+    /** The last touch point, for the hit test, and Android's long press on the page. */
+    private void trackTouch(MotionEvent event) {
+        WebView view = mWebView;
+        if (view == null) {
+            return;
+        }
+        int action = event.getActionMasked();
+        mTouchX = event.getX();
+        mTouchY = event.getY();
+        if (action == MotionEvent.ACTION_DOWN) {
+            mTouchDownX = mTouchX;
+            mTouchDownY = mTouchY;
+            if (view.isFocusableInTouchMode() && !view.isFocused()) {
+                view.requestFocus();
+            }
+            mUi.postDelayed(mLongPress, android.view.ViewConfiguration.getLongPressTimeout());
+        } else if (action != MotionEvent.ACTION_MOVE
+                || Math.hypot(mTouchX - mTouchDownX, mTouchY - mTouchDownY)
+                        > android.view.ViewConfiguration.get(view.getContext()).getScaledTouchSlop()) {
+            mUi.removeCallbacks(mLongPress);
+        }
+    }
+
+    // -- keys and wheel -------------------------------------------------------
+
+    /** The View's key listener and the app come first, as on Android. */
+    boolean dispatchKeyEvent(android.view.KeyEvent event) {
+        WebView.PrivateAccess access = mWebViewPrivate;
+        return access != null && access.super_dispatchKeyEvent(event);
+    }
+
+    /** Send a key to the page. False leaves it to the app (Back, volume, media keys). */
+    boolean onKey(android.view.KeyEvent event, boolean down) {
+        WebViewClient client = mClient;
+        if (!mCreated || (client != null && client.shouldOverrideKeyEvent(mWebView, event))) {
+            return false;
+        }
+        try {
+            JSONObject key = AcosKeys.request(event, down);
+            if (key == null) {
+                return false;
+            }
+            sendInput("input.key", key);
+            return true;
+        } catch (org.json.JSONException e) {
+            throw failure("input.key", e);
+        }
+    }
+
+    boolean onGenericMotionEvent(MotionEvent event) {
+        WebView.PrivateAccess access = mWebViewPrivate;
+        if (mCreated && access != null && event.getActionMasked() == MotionEvent.ACTION_SCROLL
+                && event.isFromSource(android.view.InputDevice.SOURCE_CLASS_POINTER)) {
+            try {
+                sendInput("input.scroll", params()
+                        .put("x", (double) event.getX()).put("y", (double) event.getY())
+                        .put("dx", -(double) event.getAxisValue(MotionEvent.AXIS_HSCROLL)
+                                * access.getHorizontalScrollFactor())
+                        .put("dy", -(double) event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+                                * access.getVerticalScrollFactor()));
+                return true;
+            } catch (org.json.JSONException e) {
+                throw failure("input.scroll", e);
+            }
+        }
+        return access != null && access.super_onGenericMotionEvent(event);
+    }
+
+    private void sendInput(String op, JSONObject params) {
+        sInput.execute(() -> {
+            try {
+                syncFocus();
+                request(op, params);
+                invalidateAxSnapshot(true);
+            } catch (Exception e) {
+                Log.w(TAG, op + " failed: " + e);
+            }
+        });
+    }
+
+    boolean onHoverEvent(MotionEvent event) {
+        WebView.PrivateAccess access = mWebViewPrivate;
+        return access != null && access.super_onHoverEvent(event);
+    }
+
+    boolean performAccessibilityAction(int action, android.os.Bundle arguments) {
+        WebView.PrivateAccess access = mWebViewPrivate;
+        return access != null && access.super_performAccessibilityAction(action, arguments);
+    }
+
+    boolean performLongClick() {
+        WebView view = mWebView;
+        WebView.PrivateAccess access = mWebViewPrivate;
+        return view != null && view.getParent() != null && access != null
+                && access.super_performLongClick();
     }
 
     private static String actionName(int action) {
@@ -2920,7 +3617,7 @@ public final class WebViewChromiumCore {
             return;
         }
         mDensity = density;
-        if (!mCreated || mWidth <= 0 || mHeight <= 0) {
+        if (!mCreated || mWidth <= 0) {
             return;
         }
         // A density change is a viewport change (`WIRE.md` §4.2 carries
@@ -2929,12 +3626,9 @@ public final class WebViewChromiumCore {
         sendViewport(mWidth, mHeight);
     }
 
-    /**
-     * `ViewDelegate.findFocus`: this View is the focused one when it holds
-     * focus, otherwise the framework's own answer stands.
-     */
+    /** `ViewDelegate.findFocus`: the framework's own answer stands. */
     View findFocus(View superFocus) {
-        return mViewFocused && mWebView != null ? mWebView : superFocus;
+        return superFocus;
     }
 
     /**
@@ -2978,10 +3672,34 @@ public final class WebViewChromiumCore {
             }
 
             @Override
+            public boolean deleteSurroundingText(int before, int after) {
+                pressKeys(android.view.KeyEvent.KEYCODE_DEL, before);
+                pressKeys(android.view.KeyEvent.KEYCODE_FORWARD_DEL, after);
+                return true;
+            }
+
+            @Override
+            public boolean performEditorAction(int action) {
+                pressKeys(android.view.KeyEvent.KEYCODE_ENTER, 1);
+                return true;
+            }
+
+            @Override
             public boolean finishComposingText() {
                 return true;
             }
         };
+    }
+
+    private void pressKeys(int keyCode, int times) {
+        for (int i = 0; i < times; i++) {
+            try {
+                sendInput("input.key", AcosKeys.request(new android.view.KeyEvent(
+                        android.view.KeyEvent.ACTION_DOWN, keyCode), true).put("action", "press"));
+            } catch (org.json.JSONException e) {
+                throw failure("input.key", e);
+            }
+        }
     }
 
     private void sendInputText(String text) {
@@ -2992,6 +3710,7 @@ public final class WebViewChromiumCore {
         try {
             params.put("view", mView);
             params.put("text", text);
+            syncFocus();
             mTransport.call("input.text", params);
             invalidateAxSnapshot(true);
         } catch (Exception e) {
@@ -3340,62 +4059,194 @@ public final class WebViewChromiumCore {
     // -- host -> guest ------------------------------------------------------
 
     private final class Events implements AcosWebViewTransport.EventHandler {
-        /** Post a page callback that a destroy() in between must silence. */
-        private void postIfCreated(Runnable callback) {
-            mUi.post(() -> {
-                if (mCreated) {
-                    callback.run();
+        private void progress(int value) {
+            if (mProgress == value) {
+                return;
+            }
+            mProgress = value;
+            postIfCreated(() -> {
+                WebChromeClient chrome = mChromeClient;
+                if (chrome != null) {
+                    chrome.onProgressChanged(mWebView, value);
                 }
             });
+        }
+
+        private void title(String title) {
+            if (title == null || title.equals(mTitle)) {
+                return;
+            }
+            mTitle = title;
+            postIfCreated(() -> {
+                WebChromeClient chrome = mChromeClient;
+                if (chrome != null) {
+                    chrome.onReceivedTitle(mWebView, title);
+                }
+            });
+        }
+
+        /** The new document is in place: stock reports the start of a page at its commit. */
+        private void started(WebViewClient client, String url) {
+            mPageStarted = true;
+            if (client != null) {
+                postIfCreated(() -> client.onPageStarted(mWebView, callbackUrl(url), null));
+            }
+        }
+
+        /** The error page of a failed load starts and finishes too, as on Android. */
+        private void failed(String url, String message, boolean aborted) {
+            final WebViewClient client = mClient;
+            if (!aborted && !mPageStarted) {
+                progress(10);
+                started(client, url);
+            }
+            mPageStarted = false;
+            progress(100);
+            if (client != null) {
+                postIfCreated(() -> {
+                    if (!aborted) {
+                        reportError(client, url, message, "GET", true);
+                    }
+                    client.onPageFinished(mWebView, callbackUrl(url));
+                });
+            }
+        }
+
+        private void visited(String url, boolean reload) {
+            final WebViewClient client = mClient;
+            if (client != null) {
+                postIfCreated(() -> client.doUpdateVisitedHistory(mWebView, shownUrl(url), reload));
+            }
+        }
+
+        private void console(JSONObject event) {
+            android.webkit.ConsoleMessage message = new android.webkit.ConsoleMessage(
+                    event.optString("text", ""), event.optString("url", ""),
+                    event.optInt("line", 0), consoleLevel(event.optString("level", "log")));
+            postIfCreated(() -> {
+                WebChromeClient chrome = mChromeClient;
+                if (chrome == null || !chrome.onConsoleMessage(message)) {
+                    Log.i("chromium", "[INFO:CONSOLE(" + message.lineNumber() + ")] \""
+                            + message.message() + "\", source: " + message.sourceId()
+                            + " (" + message.lineNumber() + ")");
+                }
+            });
+        }
+
+        private android.webkit.ConsoleMessage.MessageLevel consoleLevel(String level) {
+            switch (level) {
+                case "error":
+                    return android.webkit.ConsoleMessage.MessageLevel.ERROR;
+                case "warning":
+                    return android.webkit.ConsoleMessage.MessageLevel.WARNING;
+                case "debug":
+                    return android.webkit.ConsoleMessage.MessageLevel.DEBUG;
+                default:
+                    return android.webkit.ConsoleMessage.MessageLevel.LOG;
+            }
+        }
+
+        private void httpError(WebViewClient client, JSONObject event) {
+            String reason = event.optString("reason", "");
+            WebResourceResponse response = new WebResourceResponse(
+                    event.optString("mime", null), null, null);
+            response.setStatusCodeAndReasonPhrase(
+                    event.optInt("status", 400), reason.isEmpty() ? "UNKNOWN" : reason);
+            response.setResponseHeaders(stringMap(event.optJSONObject("headers")));
+            client.onReceivedHttpError(mWebView, new AcosWebResourceRequest(
+                    event.optString("url", ""), event.optString("method", "GET"),
+                    Collections.emptyMap(), event.optBoolean("isForMainFrame", false),
+                    false, false), response);
         }
 
         @Override
         public void onEvent(JSONObject event) {
             String name = event.optString("event", "");
             switch (name) {
-                case "navigation.started": {
-                    final String url = event.optString("url", mUrl);
-                    mUrl = url;
-                    mProgress = 0;
-                    final WebViewClient client = mClient;
-                    if (client != null) {
-                        mUi.post(() -> client.onPageStarted(mWebView, url, null));
-                    }
-                    break;
-                }
                 case "navigation.finished": {
                     final String url = event.optString("url", mUrl);
                     mUrl = url;
-                    mTitle = event.optString("title", mTitle);
-                    mProgress = 100;
+                    updateEngineMetrics(event);
+                    refreshMetrics();
+                    title(event.optString("title", mTitle));
+                    progress(100);
+                    mPageStarted = false;
+                    inBackground("view.zoom", WebViewChromiumCore.this::applyInitialScale);
                     final WebViewClient client = mClient;
                     if (client != null) {
-                        postIfCreated(() -> client.onPageFinished(mWebView, url));
+                        postIfCreated(() -> client.onPageFinished(mWebView, callbackUrl(url)));
                     }
                     break;
                 }
                 case "navigation.failed": {
-                    final String url = event.optString("url", mUrl);
-                    final String message = event.optString("message", "navigation failed");
                     // Stock never reports ERR_ABORTED as an error: a 204,
                     // stopLoading() and an overridden link only finish
                     // (AwContentsClientBridge.onReceivedError).
-                    final boolean aborted = "ERR_ABORTED".equals(event.optString("code", ""));
-                    final WebViewClient client = mClient;
-                    if (client != null) {
-                        postIfCreated(() -> {
-                            if (!aborted) {
-                                client.onReceivedError(mWebView, -2, message, url);
-                            }
-                            client.onPageFinished(mWebView, url);
-                        });
-                    }
+                    failed(event.optString("url", mUrl),
+                            event.optString("message", "navigation failed"),
+                            "ERR_ABORTED".equals(event.optString("code", "")));
                     break;
                 }
                 case "navigation.routeChanged": {
                     // A History API route: getUrl() moves, no page callback.
                     mUrl = event.optString("url", mUrl);
-                    mTitle = event.optString("title", mTitle);
+                    title(event.optString("title", mTitle));
+                    visited(mUrl, false);
+                    break;
+                }
+                case "navigation.committed": {
+                    final String url = event.optString("url", mUrl);
+                    if (mHistoryJump) {
+                        mHistoryJump = false;
+                    } else if (!event.optBoolean("isReload", false)) {
+                        mRestoredForward = Collections.emptyList();
+                    }
+                    mUrl = url;
+                    mFitSteps = 0;
+                    progress(10);
+                    final WebViewClient client = mClient;
+                    started(client, url);
+                    visited(url, event.optBoolean("isReload", false));
+                    if (client != null) {
+                        afterNextFrame(() -> client.onPageCommitVisible(mWebView, callbackUrl(url)));
+                    }
+                    break;
+                }
+                case "js.dialog": {
+                    mUi.post(() -> AcosJsDialogs.show(WebViewChromiumCore.this, event));
+                    break;
+                }
+                case "console.message": {
+                    console(event);
+                    break;
+                }
+                case "window.closed": {
+                    postIfCreated(() -> {
+                        WebChromeClient chrome = mChromeClient;
+                        if (chrome != null) {
+                            chrome.onCloseWindow(mWebView);
+                        }
+                    });
+                    break;
+                }
+                case "resource.load":
+                case "resource.httpError":
+                case "resource.error": {
+                    final WebViewClient client = mClient;
+                    if (client == null) {
+                        break;
+                    }
+                    final String url = event.optString("url", "");
+                    postIfCreated(() -> {
+                        if ("resource.load".equals(name)) {
+                            client.onLoadResource(mWebView, url);
+                        } else if ("resource.httpError".equals(name)) {
+                            httpError(client, event);
+                        } else {
+                            reportError(client, url, event.optString("message", ""),
+                                    event.optString("method", "GET"), false);
+                        }
+                    });
                     break;
                 }
                 case "render.invalidated": {
@@ -3409,6 +4260,7 @@ public final class WebViewChromiumCore {
                     mFrameDirty = true;
                     invalidateAxSnapshot();
                     invalidate();
+                    refreshMetrics();
                     break;
                 }
                 case "download.start": {
@@ -3501,7 +4353,11 @@ public final class WebViewChromiumCore {
                     final java.util.concurrent.CountDownLatch done =
                             new java.util.concurrent.CountDownLatch(1);
                     mUi.post(() -> {
-                        answer[0] = (mWebView != null && client.shouldOverrideUrlLoading(mWebView, url));
+                        answer[0] = mWebView != null && client.shouldOverrideUrlLoading(mWebView,
+                                new AcosWebResourceRequest(url, "GET", Collections.emptyMap(),
+                                        params.optBoolean("isMainFrame", true),
+                                        params.optBoolean("gesture", false),
+                                        params.optBoolean("isRedirect", false)));
                         done.countDown();
                     });
                     try {
@@ -3524,7 +4380,11 @@ public final class WebViewChromiumCore {
                 return result;
             }
             if ("req.intercept".equals(op)) {
-                return intercept(params);
+                JSONObject answer = intercept(params);
+                if ("fail".equals(answer.optString("action", ""))) {
+                    mRefusals.put(params.optString("url", ""), answer.optString("reason", ""));
+                }
+                return answer;
             }
             if ("js.call".equals(op)) {
                 String name = params.optString("name", "");
@@ -3538,7 +4398,7 @@ public final class WebViewChromiumCore {
                     }
                     String value = bridge.invoke(
                             params.optString("method", ""), params.optString("argsJson", "[]"));
-                    result.put("resultJson", JSONObject.quote(value));
+                    result.put("resultJson", value == null ? JSONObject.NULL : value);
                     return result;
                 } catch (Exception e) {
                     try {
@@ -3741,20 +4601,22 @@ public final class WebViewChromiumCore {
             }
         }
 
-        private WebResourceResponse callShouldIntercept(
-                WebViewClient client, JSONObject params, String url) {
-            Map<String, String> headers = new HashMap<>();
-            JSONObject raw = params.optJSONObject("headers");
-            if (raw != null) {
-                java.util.Iterator<String> keys = raw.keys();
-                while (keys.hasNext()) {
-                    String key = keys.next();
-                    Object value = raw.opt(key);
-                    if (value != null && value != JSONObject.NULL) {
-                        headers.put(key, String.valueOf(value));
-                    }
+        private Map<String, String> stringMap(JSONObject raw) {
+            Map<String, String> out = new HashMap<>();
+            java.util.Iterator<String> keys =
+                    raw == null ? Collections.emptyIterator() : raw.keys();
+            while (keys.hasNext()) {
+                String key = keys.next();
+                if (!raw.isNull(key)) {
+                    out.put(key, raw.optString(key, ""));
                 }
             }
+            return out;
+        }
+
+        private WebResourceResponse callShouldIntercept(
+                WebViewClient client, JSONObject params, String url) {
+            Map<String, String> headers = stringMap(params.optJSONObject("headers"));
             String method = params.optString("method", "GET");
             AcosWebResourceRequest request = new AcosWebResourceRequest(
                     url, method, headers, params.optBoolean("isForMainFrame", false),
@@ -3817,56 +4679,6 @@ public final class WebViewChromiumCore {
             }
             result.put("bodyB64", Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP));
             return result;
-        }
-
-        private final class AcosWebResourceRequest implements WebResourceRequest {
-            private final String mUrl;
-            private final String mMethod;
-            private final Map<String, String> mHeaders;
-            private final boolean mMainFrame;
-            private final boolean mGesture;
-            private final boolean mRedirect;
-
-            AcosWebResourceRequest(
-                    String url, String method, Map<String, String> headers,
-                    boolean mainFrame, boolean gesture, boolean redirect) {
-                mUrl = url;
-                mMethod = method;
-                mHeaders = headers;
-                mMainFrame = mainFrame;
-                mGesture = gesture;
-                mRedirect = redirect;
-            }
-
-            @Override
-            public android.net.Uri getUrl() {
-                return android.net.Uri.parse(mUrl);
-            }
-
-            @Override
-            public boolean isForMainFrame() {
-                return mMainFrame;
-            }
-
-            @Override
-            public boolean isRedirect() {
-                return mRedirect;
-            }
-
-            @Override
-            public boolean hasGesture() {
-                return mGesture;
-            }
-
-            @Override
-            public String getMethod() {
-                return mMethod;
-            }
-
-            @Override
-            public Map<String, String> getRequestHeaders() {
-                return mHeaders;
-            }
         }
 
         private JSONObject denied(JSONObject result, String reason) {
@@ -3979,7 +4791,7 @@ public final class WebViewChromiumCore {
     }
 
     String currentUrl() {
-        return mUrl;
+        return shownUrl(mUrl);
     }
 
     String currentTitle() {
@@ -4000,5 +4812,9 @@ public final class WebViewChromiumCore {
 
     void setPaused(boolean paused) {
         mPaused = paused;
+    }
+
+    boolean paused() {
+        return mPaused;
     }
 }

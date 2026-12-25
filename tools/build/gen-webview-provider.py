@@ -124,6 +124,101 @@ PRIVATE_ACCESS_METHODS = [
 ]
 
 
+# Members of the public nested types that the provider calls; `VisualStateCallback`
+# is an abstract class and `HitTestResult` a static one on the device.
+WEBVIEW_NESTED = {
+    "    public interface VisualStateCallback {}":
+        "    public static final int RENDERER_PRIORITY_IMPORTANT = 2;\n"
+        "    public abstract static class VisualStateCallback {\n"
+        "        public abstract void onComplete(long requestId);\n"
+        "    }",
+    "    public interface FindListener {}":
+        "    public interface FindListener {\n"
+        "        void onFindResultReceived(int active, int count, boolean done);\n"
+        "    }",
+    "    public interface PictureListener {}":
+        "    public interface PictureListener {\n"
+        "        void onNewPicture(WebView view, android.graphics.Picture picture);\n"
+        "    }",
+    "    public class HitTestResult {}":
+        "    public static class HitTestResult {\n"
+        "        public static final int PHONE_TYPE = 2;\n"
+        "        public static final int GEO_TYPE = 3;\n"
+        "        public static final int EMAIL_TYPE = 4;\n"
+        "        public static final int IMAGE_TYPE = 5;\n"
+        "        public static final int SRC_ANCHOR_TYPE = 7;\n"
+        "        public static final int SRC_IMAGE_ANCHOR_TYPE = 8;\n"
+        "        public static final int EDIT_TEXT_TYPE = 9;\n"
+        "        public HitTestResult() {}\n"
+        "        public void setType(int type) {}\n"
+        "        public void setExtra(String extra) {}\n"
+        "    }",
+}
+
+# `@SystemApi` classes that the provider extends or creates (API-34 AOSP).
+SYSTEM_API_STUBS = {
+    "JsResult": """public class JsResult {
+    public interface ResultReceiver { void onJsResultComplete(JsResult result); }
+    public JsResult(ResultReceiver receiver) {}
+    public final void cancel() {}
+    public final void confirm() {}
+    public final boolean getResult() { return false; }
+}""",
+    "JsPromptResult": """public class JsPromptResult extends JsResult {
+    public JsPromptResult(ResultReceiver receiver) { super(receiver); }
+    public void confirm(String result) {}
+    public String getStringResult() { return null; }
+}""",
+    "JsDialogHelper": """public class JsDialogHelper {
+    public static final int ALERT = 1;
+    public static final int CONFIRM = 2;
+    public static final int PROMPT = 3;
+    public static final int UNLOAD = 4;
+    public JsDialogHelper(JsPromptResult result, int type, String value, String message, String url) {}
+    public boolean invokeCallback(WebChromeClient client, WebView view) { return false; }
+    public void showDialog(android.content.Context context) {}
+}""",
+    "WebResourceError": """public abstract class WebResourceError {
+    public WebResourceError() {}
+    public abstract int getErrorCode();
+    public abstract CharSequence getDescription();
+}""",
+    "WebViewRenderProcess": """public abstract class WebViewRenderProcess {
+    public WebViewRenderProcess() {}
+    public abstract boolean terminate();
+}""",
+    "GeolocationPermissions": """public class GeolocationPermissions {
+    public interface Callback { void invoke(String origin, boolean allow, boolean retain); }
+    public GeolocationPermissions() {}
+    public void getOrigins(ValueCallback<java.util.Set<String>> callback) {}
+    public void getAllowed(String origin, ValueCallback<Boolean> callback) {}
+    public void clear(String origin) {}
+    public void allow(String origin) {}
+    public void clearAll() {}
+}""",
+    "WebStorage": """public class WebStorage {
+    public interface QuotaUpdater { void updateQuota(long newQuota); }
+    public WebStorage() {}
+    public void getOrigins(ValueCallback<java.util.Map> callback) {}
+    public void getUsageForOrigin(String origin, ValueCallback<Long> callback) {}
+    public void getQuotaForOrigin(String origin, ValueCallback<Long> callback) {}
+    public void setQuotaForOrigin(String origin, long quota) {}
+    public void deleteOrigin(String origin) {}
+    public void deleteAllData() {}
+}""",
+    "WebIconDatabase": """public abstract class WebIconDatabase {
+    public interface IconListener { void onReceivedIcon(String url, android.graphics.Bitmap icon); }
+    public abstract void open(String path);
+    public abstract void close();
+    public abstract void removeAllIcons();
+    public abstract void requestIconForPageUrl(String url, IconListener listener);
+    public abstract void bulkRequestIconForPageUrl(android.content.ContentResolver resolver, String where, IconListener listener);
+    public abstract void retainIconForPageUrl(String url);
+    public abstract void releaseIconForPageUrl(String url);
+}""",
+}
+
+
 def java_type(desc: str) -> str:
     if desc.startswith("["):
         return java_type(desc[1:]) + "[]"
@@ -698,6 +793,9 @@ def main() -> int:
                 "    }",
                 1,
             )
+            for stub, real in WEBVIEW_NESTED.items():
+                assert stub in src, stub
+                src = src.replace(stub, real, 1)
             # WV2: the provider's View side calls `getWidth`/`getHeight`/
             # `getResources`/`postInvalidateOnAnimation`, which the stub did not
             # declare. On the device `WebView` **is** an `AbsoluteLayout` (a
@@ -804,6 +902,37 @@ def main() -> int:
                 "        return mProvider.core().isTextEditor();",
             "onCreateInputConnection(Landroid/view/inputmethod/EditorInfo;)":
                 "        return mProvider.core().onCreateInputConnection(p0);",
+            "dispatchKeyEvent(Landroid/view/KeyEvent;)":
+                "        return mProvider.core().dispatchKeyEvent(p0);",
+            "onKeyDown(ILandroid/view/KeyEvent;)":
+                "        return mProvider.core().onKey(p1, true);",
+            "onKeyUp(ILandroid/view/KeyEvent;)":
+                "        return mProvider.core().onKey(p1, false);",
+            "onKeyMultiple(IILandroid/view/KeyEvent;)": "        return false;",
+            "onGenericMotionEvent(Landroid/view/MotionEvent;)":
+                "        return mProvider.core().onGenericMotionEvent(p0);",
+            "onHoverEvent(Landroid/view/MotionEvent;)":
+                "        return mProvider.core().onHoverEvent(p0);",
+            "onTrackballEvent(Landroid/view/MotionEvent;)": "        return false;",
+            "onOverScrolled(IIZZ)":
+                "        // The engine scrolls the page; the View has no scroller of its own.",
+            "performAccessibilityAction(ILandroid/os/Bundle;)":
+                "        return mProvider.core().performAccessibilityAction(p0, p1);",
+            "performLongClick()":
+                "        return mProvider.core().performLongClick();",
+            "requestChildRectangleOnScreen(Landroid/view/View;Landroid/graphics/Rect;Z)":
+                "        return false;",
+            "autofill(Landroid/util/SparseArray;)":
+                "        // The provider offers no page fields to autofill.",
+            "isVisibleToUserForAutofill(I)": "        return true;",
+            "onProvideAutofillVirtualStructure(Landroid/view/ViewStructure;I)":
+                "        // The provider offers no page fields to autofill.",
+            "onProvideContentCaptureStructure(Landroid/view/ViewStructure;I)":
+                "        // Content capture gets no page structure.",
+            "onProvideVirtualStructure(Landroid/view/ViewStructure;)":
+                "        // Assist gets no page structure.",
+            "onActivityResult(IILandroid/content/Intent;)":
+                "        // The provider starts no activity.",
             "onApplyWindowInsets(Landroid/view/WindowInsets;)":
                 # The WebView consumes no insets: it returns them unchanged, the
                 # same answer a plain View gives.
@@ -880,7 +1009,114 @@ def main() -> int:
             "getTitle()": "        return mCore.currentTitle();",
             "loadUrl(Ljava/lang/String;)": "        mCore.loadUrl(p0);",
             "loadUrl(Ljava/lang/String;Ljava/util/Map;)":
-                "        mCore.loadUrl(p0);",
+                "        mCore.loadUrl(p0, p1, null, false);",
+            "postUrl(Ljava/lang/String;[B)":
+                "        if (android.webkit.URLUtil.isNetworkUrl(p0)) {\n"
+                "            mCore.loadUrl(p0, null, p1 == null ? new byte[0] : p1, false);\n"
+                "        } else {\n"
+                "            mCore.loadUrl(p0);\n"
+                "        }",
+            "canGoBackOrForward(I)": "        return mCore.canGoBackOrForward(p0);",
+            "goBackOrForward(I)": "        mCore.goBackOrForward(p0);",
+            "clearHistory()": "        mCore.clearHistory();",
+            "saveState(Landroid/os/Bundle;)": "        return mCore.saveState(p0);",
+            "restoreState(Landroid/os/Bundle;)": "        return mCore.restoreState(p0);",
+            "getOriginalUrl()": "        return mCore.originalUrl();",
+            "clearView()": "        mCore.loadUrl(\"about:blank\");",
+            "canZoomIn()": "        return mCore.canZoomIn();",
+            "canZoomOut()": "        return mCore.canZoomOut();",
+            "zoomIn()": "        return mCore.canZoomIn() && mCore.zoomBy(1.25f);",
+            "zoomOut()": "        return mCore.canZoomOut() && mCore.zoomBy(0.8f);",
+            "zoomBy(F)": "        return mCore.zoomBy(p0);",
+            "setInitialScale(I)": "        mCore.setInitialScale(p0);",
+            "getScale()": "        return mCore.pageScale() * mCore.density();",
+            "getContentHeight()": "        return mCore.contentHeight();",
+            "getContentWidth()": "        return mCore.contentWidth();",
+            "insertVisualStateCallback(JLandroid/webkit/WebView$VisualStateCallback;)":
+                "        mCore.insertVisualStateCallback(p0, p1);",
+            "capturePicture()": "        return mCore.capturePicture();",
+            "setPictureListener(Landroid/webkit/WebView$PictureListener;)":
+                "        mCore.setPictureListener(p0);",
+            "findAll(Ljava/lang/String;)":
+                "        mCore.tools().findAll(p0);\n        return 0;",
+            "findAllAsync(Ljava/lang/String;)": "        mCore.tools().findAll(p0);",
+            "findNext(Z)": "        mCore.tools().findNext(p0);",
+            "clearMatches()": "        mCore.tools().clearMatches();",
+            "notifyFindDialogDismissed()": "        mCore.tools().clearMatches();",
+            "setFindListener(Landroid/webkit/WebView$FindListener;)":
+                "        mCore.tools().setFindListener(p0);",
+            "getHitTestResult()": "        return mCore.tools().hitTestResult();",
+            "requestFocusNodeHref(Landroid/os/Message;)":
+                "        mCore.tools().requestFocusNodeHref(p0);",
+            "requestImageRef(Landroid/os/Message;)": "        mCore.tools().requestImageRef(p0);",
+            "documentHasImages(Landroid/os/Message;)":
+                "        mCore.tools().documentHasImages(p0);",
+            "pageDown(Z)": "        return mCore.tools().page(1, p0);",
+            "pageUp(Z)": "        return mCore.tools().page(-1, p0);",
+            "flingScroll(II)":
+                "        mCore.tools().flingScroll(mCore.webView().getContext(), p0, p1);",
+            "getCertificate()": "        return mCore.tools().certificate(mCore.currentUrl());",
+            "saveWebArchive(Ljava/lang/String;)":
+                "        mCore.saveWebArchive(p0, false, null);",
+            "saveWebArchive(Ljava/lang/String;ZLandroid/webkit/ValueCallback;)":
+                "        mCore.saveWebArchive(p0, p1, p2);",
+            "onPause()": "        mCore.setPaused(true);",
+            "onResume()": "        mCore.setPaused(false);",
+            "isPaused()": "        return mCore.paused();",
+            # The engine cannot stop the timers of a visible page.
+            "pauseTimers()": "        android.util.Log.w(WebViewChromiumCore.TAG,\n"
+                "                \"pauseTimers: ACOS keeps the page timers running\");",
+            "resumeTimers()": "        // `pauseTimers` stops nothing, so there is nothing to start.",
+            "isPrivateBrowsingEnabled()": "        return mCore.privateBrowsing();",
+            "getTextClassifier()": "        return mTextClassifier != null ? mTextClassifier\n"
+                "                : mCore.webView().getContext()\n"
+                "                        .getSystemService(android.view.textclassifier.TextClassificationManager.class)\n"
+                "                        .getTextClassifier();",
+            "setTextClassifier(Landroid/view/textclassifier/TextClassifier;)":
+                "        mTextClassifier = p0;",
+            "setRendererPriorityPolicy(IZ)":
+                "        mRendererPriority = p0;\n        mPriorityWaivedWhenHidden = p1;",
+            "getRendererRequestedPriority()": "        return mRendererPriority;",
+            "getRendererPriorityWaivedWhenNotVisible()":
+                "        return mPriorityWaivedWhenHidden;",
+            "setWebViewRenderProcessClient(Ljava/util/concurrent/Executor;Landroid/webkit/WebViewRenderProcessClient;)":
+                "        mRenderProcessClient = p1;",
+            "getWebViewRenderProcessClient()": "        return mRenderProcessClient;",
+            "getWebViewRenderProcess()":
+                # `false` is Android's answer for a renderer that cannot be ended.
+                "        return new WebViewRenderProcess() {\n"
+                "            @Override\n"
+                "            public boolean terminate() {\n"
+                "                return false;\n"
+                "            }\n"
+                "        };",
+            "setHttpAuthUsernamePassword(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)":
+                "        WebViewDatabase.getInstance(mCore.webView().getContext())\n"
+                "                .setHttpAuthUsernamePassword(p0, p1, p2, p3);",
+            "getHttpAuthUsernamePassword(Ljava/lang/String;Ljava/lang/String;)":
+                "        return WebViewDatabase.getInstance(mCore.webView().getContext())\n"
+                "                .getHttpAuthUsernamePassword(p0, p1);",
+            # The engine reports no icons, and Android answers null without one.
+            "getFavicon()": "        return null;",
+            "getTouchIconUrl()": "        return null;",
+            # Android's own provider does nothing in the methods below.
+            "clearFormData()": "",
+            "clearSslPreferences()": "",
+            "freeMemory()": "",
+            "invokeZoomPicker()": "",
+            "savePassword(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)": "",
+            "setCertificate(Landroid/net/http/SslCertificate;)": "",
+            "setHorizontalScrollbarOverlay(Z)": "",
+            "setVerticalScrollbarOverlay(Z)": "",
+            "setMapTrackballToArrowKeys(Z)": "",
+            "overlayHorizontalScrollbar()": "        return true;",
+            "overlayVerticalScrollbar()": "        return false;",
+            "getVisibleTitleHeight()": "        return 0;",
+            "getZoomControls()": "        return null;",
+            "savePicture(Landroid/os/Bundle;Ljava/io/File;)": "        return false;",
+            "restorePicture(Landroid/os/Bundle;Ljava/io/File;)": "        return false;",
+            "dumpViewHierarchyWithProperties(Ljava/io/BufferedWriter;I)": "",
+            "findHierarchyView(Ljava/lang/String;I)": "        return null;",
             "clearCache(Z)": "        mCore.clearCache(p0);",
             "loadData(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)":
                 "        mCore.loadData(p0, p1, p2);",
@@ -918,7 +1154,11 @@ def main() -> int:
             "            new WebViewChromiumViewDelegate(this);\n"
             "    private final WebViewChromiumScrollDelegate mScrollDelegate =\n"
             "            new WebViewChromiumScrollDelegate(this);\n"
-            "    private final WebViewChromiumCore mCore;\n\n"
+            "    private final WebViewChromiumCore mCore;\n"
+            "    private android.view.textclassifier.TextClassifier mTextClassifier;\n"
+            "    private int mRendererPriority = WebView.RENDERER_PRIORITY_IMPORTANT;\n"
+            "    private boolean mPriorityWaivedWhenHidden;\n"
+            "    private WebViewRenderProcessClient mRenderProcessClient;\n\n"
             "    WebViewChromium(WebViewChromiumCore core) {\n"
             "        mCore = core;\n    }\n\n"
             "    WebViewChromiumCore core() {\n        return mCore;\n    }\n"
@@ -936,6 +1176,9 @@ def main() -> int:
             "getCookieManager()": "        return cookieManager();",
             "getServiceWorkerController()": "        return serviceWorkerController();",
             "getStatics()": "        return statics();",
+            "getWebStorage()": "        return mWebStorage;",
+            "getGeolocationPermissions()": "        return mGeolocation;",
+            "getWebIconDatabase()": "        return mIcons;",
             "getWebViewDatabase(Landroid/content/Context;)": "        return mDatabase;",
             "getWebViewClassLoader()":
                 "        return WebViewChromiumCore.class.getClassLoader();",
@@ -949,7 +1192,11 @@ def main() -> int:
             "    private AcosCookieManager mCookieManager;\n"
             "    private AcosServiceWorkerController mServiceWorkerController;\n"
             "    private AcosStatics mStatics;\n"
-            "    private final AcosWebViewDatabase mDatabase = new AcosWebViewDatabase();\n\n"
+            "    private final AcosWebViewDatabase mDatabase = new AcosWebViewDatabase();\n"
+            "    private final AcosWebStorage mWebStorage = new AcosWebStorage();\n"
+            "    private final AcosGeolocationPermissions mGeolocation =\n"
+            "            new AcosGeolocationPermissions();\n"
+            "    private final AcosWebIconDatabase mIcons = new AcosWebIconDatabase();\n\n"
             "    WebViewChromiumFactoryProvider(android.webkit.WebViewDelegate delegate) {\n"
             "        mDelegate = delegate;\n    }\n\n"
             "    /**\n"
@@ -1010,6 +1257,10 @@ public abstract class WebMessagePort {
 """,
         check,
     )
+
+    for name, body in SYSTEM_API_STUBS.items():
+        source = f"package android.webkit;\n\n{body}\n"
+        ok &= write(os.path.join(STUBS, name + ".java"), source, check)
 
     ws_impl, ws_members = websettings_spec()
     ok &= write(

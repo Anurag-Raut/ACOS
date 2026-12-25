@@ -241,6 +241,7 @@ pub(crate) enum BridgeEvent {
         kind: String,
         message: String,
         default_prompt: String,
+        url: String,
     },
 }
 
@@ -333,6 +334,7 @@ impl View {
                 kind: text(&p["type"]),
                 message: text(&p["message"]),
                 default_prompt: text(&p["defaultPrompt"]),
+                url: text(&p["url"]),
             }),
             "Runtime.bindingCalled" => {
                 let payload: Value = serde_json::from_str(p["payload"].as_str()?).ok()?;

@@ -118,6 +118,12 @@ public final class AcosWebViewTransport {
         private final Map<String, Pending> pending = new HashMap<>();
         private final AtomicInteger nextId = new AtomicInteger();
         private final CountDownLatch ready = new CountDownLatch(1);
+        private final java.util.concurrent.ExecutorService hostRequests =
+                java.util.concurrent.Executors.newCachedThreadPool(
+                        task -> daemon(task, "acos-webview-request"));
+        private final java.util.concurrent.ExecutorService bridgeCalls =
+                java.util.concurrent.Executors.newSingleThreadExecutor(
+                        task -> daemon(task, "JavaBridge"));
         /** The transport's own error, once the socket is gone (`WIRE.md` §6). */
         private volatile EventHandler handler;
         private volatile TransportException failure;
@@ -130,6 +136,12 @@ public final class AcosWebViewTransport {
             Thread reader = new Thread(this::readLoop, "acos-webview-wire");
             reader.setDaemon(true);
             reader.start();
+        }
+
+        private static Thread daemon(Runnable task, String name) {
+            Thread thread = new Thread(task, name);
+            thread.setDaemon(true);
+            return thread;
         }
 
         /** `hello` must be the first frame (`WIRE.md` §6). */
@@ -431,16 +443,25 @@ public final class AcosWebViewTransport {
             if (json.has("event")) {
                 EventHandler h = handler;
                 if (h != null) {
-                    h.onEvent(json);
+                    try {
+                        h.onEvent(json);
+                    } catch (RuntimeException e) {
+                        android.util.Log.e(WebViewChromiumCore.TAG,
+                                "event " + json.optString("event") + " failed", e);
+                    }
                 }
                 return;
             }
             String id = json.optString("id", "");
             // A host -> guest request (`WIRE.md` §5.2: req.intercept,
-            // nav.shouldOverride, js.call) has an `op`. It runs on this reader
-            // thread and its answer goes back as a normal response frame.
+            // nav.shouldOverride, js.call) has an `op`. App code answers it, and
+            // that code may itself call the WebView, so it never runs on this
+            // reader thread. Interface calls keep their order on one thread, as
+            // on Android's own "JavaBridge" thread.
             if (json.has("op")) {
-                answerHostRequest(id, json.optString("op", ""), json);
+                String op = json.optString("op", "");
+                (op.equals("js.call") ? bridgeCalls : hostRequests)
+                        .execute(() -> answerHostRequest(id, op, json));
                 return;
             }
             Pending slot;

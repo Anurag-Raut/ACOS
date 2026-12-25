@@ -1397,7 +1397,7 @@ fn clear_cache_cold_before_first_navigation_ordering() {
         .events()
         .into_iter()
         .skip(events_before)
-        .filter(|event| event["event"] == json!("navigation.started"))
+        .filter(|event| event["event"] == json!("navigation.committed"))
         .collect();
     assert!(nav_events.is_empty(), "clearCache navigated: {nav_events:?}");
 

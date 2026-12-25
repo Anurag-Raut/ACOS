@@ -1482,6 +1482,7 @@ pub fn schedule_launch(
         package_name: launch.package.clone(),
         launch_mode: 0,
         document_launch_mode: 0,
+        declared: Default::default(),
         max_recents: 0,
         flags: 0x200, // ActivityInfo.FLAG_HARDWARE_ACCELERATED
         theme: 0,

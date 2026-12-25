@@ -1,0 +1,72 @@
+version: 1
+name: webview-dialogs
+description: >-
+  JavaScript dialogs: the app answers the alert, and Android shows its own dialog for confirm and prompt and gives the page the answer.
+app: fixtures/build/apps/webview-api-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 768
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webviewapi/.MainActivity
+      extras: {arm: dialogs}
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "nothing yet"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Ask confirm"}}
+  - wait_for:
+      selector: {text: {contains: "Delete it?"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Cancel"}}
+  - wait_for:
+      selector: {text: {contains: "confirm false"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Ask confirm"}}
+  - wait_for:
+      selector: {text: {contains: "Delete it?"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "OK"}}
+  - wait_for:
+      selector: {text: {contains: "confirm true"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Ask prompt"}}
+  - wait_for:
+      selector: {text: {contains: "Your name?"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "OK"}}
+  - wait_for:
+      selector: {text: {contains: "prompt Ada"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Show alert"}}
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "app alert hello from https://cards.example.invalid/"}
+      timeout_ms: 20000
+  - wait_for:
+      selector: {text: {contains: "alert done"}}
+      timeout_ms: 20000

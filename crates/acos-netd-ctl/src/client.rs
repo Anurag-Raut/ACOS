@@ -846,7 +846,7 @@ fn gone_within(window: Duration) -> bool {
 fn supervisor_command() -> std::process::Command {
     use std::process::{Command, Stdio};
     let scope = ["--user", "--scope", "--quiet", "--collect", "--"];
-    let usable = Command::new("systemd-run")
+    let usable = acos_sandbox::systemd_run("systemd-run")
         .args(scope)
         .arg("true")
         .stdin(Stdio::null())
@@ -861,7 +861,7 @@ fn supervisor_command() -> std::process::Command {
         );
         return Command::new("unshare");
     }
-    let mut cmd = Command::new("systemd-run");
+    let mut cmd = acos_sandbox::systemd_run("systemd-run");
     cmd.args(scope).arg("unshare");
     cmd
 }

@@ -801,20 +801,18 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                 },
                 "native": {
                     "type": "boolean",
-                    "description": "Run the APK's lib/<abi>/*.so under the ADR-0022 confinement. \
-                                    The multi-threaded MCP server re-execs a fresh, \
-                                    single-threaded child session process that enters the \
-                                    sandbox before launching; later observe/action calls are \
-                                    proxied to that confined child."
+                    "description": "Legacy flag for the frozen `engine: \"rust-vm\"` route. On the \
+                                    default ART engine every APK loads its own \
+                                    lib/<abi>/*.so, so `native: true` is ignored and adds a \
+                                    `NATIVE_FLAG_UNNECESSARY_ON_ART` warning."
                 },
                 "flutter": {
                     "type": "boolean",
-                    "description": "Declare this APK a Flutter app: forces the native \
-                                    (confined child) route even before the structural check \
-                                    sees libflutter.so/flutter_assets, and picks the Flutter \
-                                    engine session when the APK really is Flutter. Detection \
-                                    is otherwise structural, never a manifest guess; the \
-                                    reply's `engine` says which engine actually ran."
+                    "description": "Legacy flag for the frozen `engine: \"rust-vm\"` route. Flutter \
+                                    APKs run on the default ART engine with plain \
+                                    `acos_launch {\"apk\": ...}`; there `flutter: true` is \
+                                    ignored and adds a `FLUTTER_FLAG_UNNECESSARY_ON_ART` \
+                                    warning."
                 },
                 "rn": {
                     "type": "boolean",

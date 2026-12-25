@@ -24,6 +24,7 @@ use serde_json::{json, Value};
 use crate::broker::{Broker, Session};
 use crate::error::{Error, Result};
 use crate::view::bridge::{BridgeEvent, CALL_PROMPT};
+use crate::view::page::{MainAnswer, MainRequest};
 use crate::view::{base64_encode, truncate, Viewport};
 use crate::wire::{
     err_response, event, ok_response, read_frame, write_frame, Blob, ErrorBody, Frame,
@@ -1055,6 +1056,7 @@ impl Conn {
                 let initial_ticket = initial_url
                     .as_ref()
                     .map(|_| view.reserve_navigation_ticket());
+                self.ensure_bridge_pump(&view);
                 self.spawn_pump(&view);
                 if deferred {
                     if let Some(target) = adopted_target.as_deref() {
@@ -1158,7 +1160,23 @@ impl Conn {
                         let url = req["url"]
                             .as_str()
                             .ok_or_else(|| Error::proto(code::BAD_REQUEST, "loadUrl needs url"))?;
-                        let mut r = view.load_url(url)?;
+                        let headers = req["headers"]
+                            .as_object()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                            .collect();
+                        let post = match req["postB64"].as_str() {
+                            Some(body) => Some(crate::view::base64_decode(body).ok_or_else(
+                                || Error::proto(code::BAD_REQUEST, "loadUrl: invalid postB64"),
+                            )?),
+                            None => None,
+                        };
+                        let mut request = MainRequest::default();
+                        request.headers = headers;
+                        request.post = post;
+                        request.replace_history = req["replaceHistory"].as_bool().unwrap_or(false);
+                        let mut r = view.load_request(url, request)?;
                         r["view"] = json!(view_id);
                         Ok(Outcome::Value(r))
                     }
@@ -1166,7 +1184,7 @@ impl Conn {
                         let data = req["data"].as_str().ok_or_else(|| {
                             Error::proto(code::BAD_REQUEST, "loadData needs data")
                         })?;
-                        let r = view.load_data(
+                        let r = view.load_document(
                             data,
                             req["mime"].as_str().unwrap_or("text/html"),
                             req["encoding"].as_str().unwrap_or("utf8"),
@@ -1392,7 +1410,10 @@ impl Conn {
                     }
                     "view.history" => {
                         let action = req["action"].as_str().unwrap_or("back");
-                        let mut r = view.history(action)?;
+                        let mut r = match action {
+                            "go" => view.history_go(req["delta"].as_i64().unwrap_or(0))?,
+                            other => view.history(other)?,
+                        };
                         r["view"] = json!(view_id);
                         Ok(Outcome::Value(r))
                     }
@@ -1498,7 +1519,11 @@ impl Conn {
                                     .collect()
                             })
                             .unwrap_or_default();
-                        view.key(action, key, code_name, &modifiers)?;
+                        view.key(action, key, code_name, &modifiers, req["text"].as_str())?;
+                        if action != "down" {
+                            self.emit_focus_event(&view);
+                            self.nudge_render(&view, "damage");
+                        }
                         Ok(Outcome::Value(json!({"view": view_id, "delivered": true})))
                     }
                     "input.text" => {
@@ -1515,6 +1540,49 @@ impl Conn {
                         view.set_focus(focused)?;
                         self.emit_focus_event(&view);
                         Ok(Outcome::Value(json!({"view": view_id, "focused": focused})))
+                    }
+                    "view.metrics" => {
+                        let mut r = view.content_metrics()?;
+                        r["view"] = json!(view_id);
+                        Ok(Outcome::Value(r))
+                    }
+                    "view.zoom" => {
+                        let mut r = view.zoom(req["factor"].as_f64(), req["scale"].as_f64())?;
+                        r["view"] = json!(view_id);
+                        self.nudge_render(&view, "damage");
+                        Ok(Outcome::Value(r))
+                    }
+                    "view.archive" => {
+                        let mut r = view.archive()?;
+                        r["view"] = json!(view_id);
+                        Ok(Outcome::Value(r))
+                    }
+                    "view.certificate" => {
+                        let mut r = view.certificate(req["origin"].as_str().unwrap_or(""))?;
+                        r["view"] = json!(view_id);
+                        Ok(Outcome::Value(r))
+                    }
+                    "view.clearStorage" => {
+                        let origin = req["origin"].as_str().ok_or_else(|| {
+                            Error::proto(code::BAD_REQUEST, "view.clearStorage needs origin")
+                        })?;
+                        view.clear_storage(origin)?;
+                        Ok(Outcome::Value(json!({"view": view_id, "origin": origin})))
+                    }
+                    "view.storageUsage" => {
+                        let r = view.storage_usage(req["origin"].as_str().unwrap_or(""))?;
+                        Ok(Outcome::Value(r))
+                    }
+                    "view.setResourceEvents" => {
+                        let enabled = req["enabled"].as_bool().unwrap_or(false);
+                        view.set_resource_events(enabled)?;
+                        Ok(Outcome::Value(json!({"view": view_id, "enabled": enabled})))
+                    }
+                    "view.answerDialog" => {
+                        let accept = req["accept"].as_bool().unwrap_or(false);
+                        view.answer_dialog(accept, req["text"].as_str().unwrap_or(""))?;
+                        self.nudge_render(&view, "damage");
+                        Ok(Outcome::Value(json!({"view": view_id, "accept": accept})))
                     }
                     "view.setInterceptAll" => {
                         let enabled = req["enabled"].as_bool().unwrap_or(false);
@@ -1670,7 +1738,7 @@ impl Conn {
                     kind,
                     message,
                     default_prompt,
-                    ..
+                    url,
                 } => {
                     if let Some(call_id) = message.strip_prefix(CALL_PROMPT) {
                         let deadline = Instant::now() + HOST_REQUEST_TIMEOUT + Duration::from_secs(5);
@@ -1685,13 +1753,15 @@ impl Conn {
                         };
                         let _ = view.close_dialog(true, &reply);
                     } else {
-                        let _ = view.close_dialog(true, &default_prompt);
+                        view.dialog_opened();
                         self.send_event(
-                            "render.invalidated",
-                            json!({"view": view.id, "reason": "load"}),
+                            "js.dialog",
+                            json!({
+                                "view": view.id, "kind": kind, "message": message,
+                                "defaultPrompt": default_prompt, "url": url,
+                            }),
                         );
                     }
-                    let _ = kind;
                 }
                 BridgeEvent::ListenerMessage {
                     listener,
@@ -1730,16 +1800,6 @@ impl Conn {
                     return;
                 }
                 match ev {
-                    crate::view::ViewEvent::NavigationStarted {
-                        url,
-                        is_new,
-                        is_redirect,
-                    } => {
-                        self.send_event(
-                            "navigation.started",
-                            json!({"view": view.id, "url": url, "isNewNavigation": is_new, "isRedirect": is_redirect}),
-                        );
-                    }
                     crate::view::ViewEvent::NavigationRequested { url, is_redirect } => {
                         // shouldOverrideUrlLoading: the guest decides, and a
                         // "no" cancels the navigation before it commits.
@@ -1747,7 +1807,7 @@ impl Conn {
                             "nav.shouldOverride",
                             json!({
                                 "view": view.id, "url": url, "isRedirect": is_redirect,
-                                "isMainFrame": true, "gesture": true,
+                                "isMainFrame": true, "gesture": view.has_user_gesture(),
                             }),
                         );
                         match answer {
@@ -1768,10 +1828,27 @@ impl Conn {
                         }
                     }
                     crate::view::ViewEvent::NavigationCommitted { url } => {
+                        let _ = view.settle_replaced_history();
                         self.send_event(
                             "navigation.committed",
-                            json!({"view": view.id, "url": url}),
+                            json!({"view": view.id, "url": url, "isReload": view.is_reloading()}),
                         );
+                    }
+                    crate::view::ViewEvent::Resource { name, mut fields } => {
+                        fields["view"] = json!(view.id);
+                        self.send_event(name, fields);
+                    }
+                    crate::view::ViewEvent::Console { level, text, url, line } => {
+                        self.send_event(
+                            "console.message",
+                            json!({"view": view.id, "level": level, "text": text,
+                                   "url": url, "line": line}),
+                        );
+                    }
+                    crate::view::ViewEvent::Closed => {
+                        if !view.closed.load(Ordering::SeqCst) {
+                            self.send_event("window.closed", json!({"view": view.id}));
+                        }
                     }
                     crate::view::ViewEvent::NavigationFinished {
                         url,
@@ -1779,11 +1856,14 @@ impl Conn {
                         can_go_back,
                         can_go_forward,
                     } => {
-                        self.send_event(
-                            "navigation.finished",
-                            json!({"view": view.id, "url": url, "title": title,
-                                   "canGoBack": can_go_back, "canGoForward": can_go_forward}),
-                        );
+                        let replaced = view.settle_replaced_history();
+                        let mut finished = json!({
+                            "view": view.id, "url": url, "title": title,
+                            "canGoBack": can_go_back && !replaced,
+                            "canGoForward": can_go_forward && !replaced,
+                        });
+                        merge(&mut finished, view.layout_metrics().unwrap_or_default());
+                        self.send_event("navigation.finished", finished);
                         // A page can autofocus a field while it loads; report it.
                         self.emit_focus_event(&view);
                         // The first paint of a loaded page is a new frame.
@@ -1891,13 +1971,28 @@ impl Conn {
                         is_asset,
                         is_redirect,
                     } => {
+                        let mut main_request = None;
+                        match view.answer_main_request(&url, &method, &resource_type, &frame_id) {
+                            Some(MainAnswer::Document { mime, body }) => {
+                                let _ = view.fulfill(
+                                    &request_id, &body, 200, None, Some(&mime), json!({}),
+                                );
+                                continue;
+                            }
+                            Some(MainAnswer::Continue(request))
+                                if !view.intercepts_all() && !view.blocks_network_loads() =>
+                            {
+                                let _ = view.continue_main_request(&request_id, &headers, &request);
+                                continue;
+                            }
+                            Some(MainAnswer::Continue(request)) => main_request = Some(request),
+                            None => {}
+                        }
                         if view.mixed_content_blocked(&url, &resource_type, &frame_id) {
                             let _ = view.fail_request(&request_id, "ERR_BLOCKED_BY_CLIENT");
                             continue;
                         }
-                        if (url.starts_with("http://") || url.starts_with("https://"))
-                            && view.blocks_network_loads()
-                        {
+                        if !view.intercepts_all() && view.network_load_blocked(&url) {
                             let _ = view.fail_request(&request_id, "ERR_BLOCKED_BY_CLIENT");
                             continue;
                         }
@@ -1934,6 +2029,7 @@ impl Conn {
                                     is_asset,
                                     guest_scheme,
                                     is_redirect,
+                                    main_request,
                                 );
                                 conn.intercepts.fetch_sub(1, Ordering::SeqCst);
                             })
@@ -2205,6 +2301,7 @@ impl Conn {
         is_asset: bool,
         guest_scheme: bool,
         is_redirect: bool,
+        main_request: Option<MainRequest>,
     ) {
         let is_main_frame = view.is_main_frame_request(&resource_type, &frame_id);
         let has_gesture = view.has_user_gesture();
@@ -2285,11 +2382,22 @@ impl Conn {
             _ => {
                 if guest_scheme {
                     let _ = view.fail_request(&request_id, "ERR_ACCESS_DENIED");
+                } else if view.network_load_blocked(&url) {
+                    let _ = view.fail_request(&request_id, "ERR_BLOCKED_BY_CLIENT");
+                } else if let Some(request) = &main_request {
+                    let _ = view.continue_main_request(&request_id, &headers, request);
                 } else {
                     let _ = view.continue_request(&request_id, &headers);
                 }
             }
         }
+    }
+}
+
+/// Add the fields of `more` to a JSON object.
+fn merge(into: &mut Value, more: Value) {
+    if let (Some(into), Value::Object(more)) = (into.as_object_mut(), more) {
+        into.extend(more);
     }
 }
 

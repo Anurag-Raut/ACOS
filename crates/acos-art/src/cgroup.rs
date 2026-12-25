@@ -168,8 +168,8 @@ fn host_scope_capability() -> Result<(bool, bool)> {
     let probe_dir = capability().probe_dir.clone();
     let run_probe = |args: &[&str]| {
         let mut cmd = match &probe_dir {
-            Some(dir) => Command::new(dir.join("systemd-run")),
-            None => Command::new("systemd-run"),
+            Some(dir) => acos_sandbox::systemd_run(dir.join("systemd-run")),
+            None => acos_sandbox::systemd_run("systemd-run"),
         };
         cmd.args(args).output()
     };
@@ -355,7 +355,7 @@ impl RunCgroup {
     /// The returned command is the thing to spawn (rlimits/`pre_exec` set on it
     /// are inherited by the scope's command tree).
     pub fn wrap(&self, cmd: &Command) -> Result<Command> {
-        let mut wrapped = Command::new("systemd-run");
+        let mut wrapped = acos_sandbox::systemd_run("systemd-run");
         wrapped.args(["--user", "--scope", "-q", "--same-dir"]);
         for p in self.limits.systemd_properties(self.oom_group) {
             wrapped.arg("-p").arg(&p);

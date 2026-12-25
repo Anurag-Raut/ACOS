@@ -81,5 +81,5 @@ steps:
       timeout_ms: 12000
   - assert_text:
       selector: {id: status}
-      text: {contains: "database setHttpAuth=refused"}
+      text: {contains: "database setHttpAuth=stored"}
       timeout_ms: 12000

@@ -20,6 +20,7 @@ use crate::fair::{Attempt, AttemptCtx, FramePriority};
 use crate::wire::{code, FMT_PNG};
 
 pub(crate) mod bridge;
+pub mod page;
 
 /// The page's size in device pixels and the Android density it maps to.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
@@ -466,6 +467,9 @@ fn resolve_zoom_settings(
 }
 
 impl EngineSettings {
+    /// URLs the engine refuses itself. `blockNetworkLoads` is not one of them: the
+    /// app may still answer such a request from `shouldInterceptRequest`, so the
+    /// paused request is refused only after the app had its turn.
     fn blocked_urls(&self) -> Vec<String> {
         let mut urls = Vec::new();
         if !self.loads_images || self.block_network_image {
@@ -476,10 +480,6 @@ impl EngineSettings {
                 .iter()
                 .map(|s| (*s).to_string()),
             );
-        }
-        if self.block_network_loads {
-            urls.push("http://*".to_string());
-            urls.push("https://*".to_string());
         }
         urls
     }
@@ -3191,11 +3191,6 @@ pub const ERR_ABORTED: &str = "ERR_ABORTED";
 /// the connection that owns the view.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ViewEvent {
-    NavigationStarted {
-        url: String,
-        is_new: bool,
-        is_redirect: bool,
-    },
     NavigationRequested {
         url: String,
         is_redirect: bool,
@@ -3237,6 +3232,19 @@ pub enum ViewEvent {
         /// first URL.
         is_redirect: bool,
     },
+    /// A request of the page, for the app's resource callbacks.
+    Resource {
+        name: &'static str,
+        fields: Value,
+    },
+    Console {
+        level: &'static str,
+        text: String,
+        url: String,
+        line: i64,
+    },
+    /// The page closed its own window.
+    Closed,
     /// A WebSocket handshake carried a cookie while cookies are off.
     CookieLeaked {
         url: String,
@@ -3414,6 +3422,15 @@ pub struct View {
     pub seq: AtomicU64,
     /// JavaScript interfaces, message listeners, start scripts and ports.
     bridge: bridge::Bridge,
+    main_requests: Mutex<page::MainRequests>,
+    /// The load in progress takes the place of the whole history.
+    replace_history: AtomicBool,
+    resource_events: AtomicBool,
+    resources: Mutex<HashMap<String, page::Resource>>,
+    /// A JavaScript dialog is open, so the page answers no DevTools call.
+    dialog_open: AtomicBool,
+    /// The newest main-frame navigation is a reload.
+    reloading: AtomicBool,
     /// The last input that gives the page transient user activation.
     last_input: Mutex<Option<Instant>>,
     pub main_frame: Mutex<Option<String>>,
@@ -3536,6 +3553,12 @@ impl View {
             nav_cv: Condvar::new(),
             seq: AtomicU64::new(0),
             bridge: bridge::Bridge::default(),
+            main_requests: Mutex::new(page::MainRequests::default()),
+            replace_history: AtomicBool::new(false),
+            resource_events: AtomicBool::new(false),
+            resources: Mutex::new(HashMap::new()),
+            dialog_open: AtomicBool::new(false),
+            reloading: AtomicBool::new(false),
             last_input: Mutex::new(None),
             main_frame: Mutex::new(None),
             frame_ids: Mutex::new(std::collections::HashSet::new()),
@@ -3687,6 +3710,12 @@ impl View {
             nav_cv: Condvar::new(),
             seq: AtomicU64::new(0),
             bridge: bridge::Bridge::default(),
+            main_requests: Mutex::new(page::MainRequests::default()),
+            replace_history: AtomicBool::new(false),
+            resource_events: AtomicBool::new(false),
+            resources: Mutex::new(HashMap::new()),
+            dialog_open: AtomicBool::new(false),
+            reloading: AtomicBool::new(false),
             last_input: Mutex::new(None),
             main_frame: Mutex::new(None),
             frame_ids: Mutex::new(std::collections::HashSet::new()),
@@ -3787,6 +3816,7 @@ impl View {
                 patterns.push(json!({"urlPattern": "http://*", "resourceType": t, "requestStage": "Request"}));
             }
         }
+        patterns.extend(self.main_request_patterns());
         patterns
     }
 
@@ -4081,6 +4111,11 @@ impl View {
         }
     }
 
+    /// `blockNetworkLoads` refuses this URL unless the app answers it.
+    pub(crate) fn network_load_blocked(&self, url: &str) -> bool {
+        (url.starts_with("http://") || url.starts_with("https://")) && self.blocks_network_loads()
+    }
+
     pub fn blocks_network_loads(&self) -> bool {
         self.engine_settings
             .lock()
@@ -4299,7 +4334,7 @@ impl View {
     }
 
     fn fetch_pauses_navigation(&self, url: &str) -> bool {
-        if self.intercept_all.load(Ordering::SeqCst) {
+        if self.intercept_all.load(Ordering::SeqCst) || self.main_request_armed() {
             return true;
         }
         if url.starts_with("file://") || url.starts_with("content://") {
@@ -4707,7 +4742,6 @@ impl View {
                         fetch_changed = true;
                     }
                     next.block_network_loads = on;
-                    network_changed = true;
                     applied.push(key.clone());
                 }
                 "supportMultipleWindows" => {
@@ -5051,8 +5085,12 @@ impl View {
         self.layout_metrics()
     }
 
-    /// Content size and scroll offset from the engine, in display pixels.
+    /// Content size, scroll offset (display pixels) and page scale from the
+    /// engine. A page with an open dialog cannot answer.
     pub fn layout_metrics(&self) -> Result<Value> {
+        if self.dialog_open.load(Ordering::SeqCst) {
+            return Err(Error::proto(code::TIMEOUT, "the page has an open dialog"));
+        }
         let m = self.call(
             "Page.getLayoutMetrics",
             json!({}),
@@ -5067,13 +5105,47 @@ impl View {
             "contentHeight": round1(f(content, "height") * d),
             "scrollX": round1(f(vv, "pageX") * d),
             "scrollY": round1(f(vv, "pageY") * d),
+            "contentCssWidth": f(content, "width"),
+            "contentCssHeight": f(content, "height"),
+            "scale": vv["scale"].as_f64().unwrap_or(1.0),
         }))
+    }
+
+    /// The metrics for a View that takes its height from the page. The engine
+    /// reports at least the viewport height, so a page that fills the viewport is
+    /// measured by its content instead.
+    pub fn content_metrics(&self) -> Result<Value> {
+        let mut metrics = self.layout_metrics()?;
+        let script = r#"(() => {
+            const root = document.documentElement, body = document.body;
+            if (!root || !body) return null;
+            const full = root.getBoundingClientRect();
+            if (full.height > innerHeight + 0.5) return Math.ceil(full.height);
+            const range = document.createRange();
+            range.selectNodeContents(body);
+            const style = getComputedStyle(body);
+            const bottom = range.getBoundingClientRect().bottom - full.top
+                + parseFloat(style.paddingBottom) + parseFloat(style.marginBottom);
+            return Math.max(0, Math.ceil(bottom));
+        })()"#;
+        let res = self.call(
+            "Runtime.evaluate",
+            json!({"expression": script, "returnByValue": true}),
+            self.browser.call_timeout,
+        )?;
+        if let Some(height) = res["result"]["value"].as_f64() {
+            metrics["preferredCssHeight"] = json!(height);
+        }
+        Ok(metrics)
     }
 
     /// `view.focusChanged` (v1.1): whether the page has a focused editable
     /// field, so the guest can answer `onCheckIsTextEditor` and open a real IME
     /// connection. The report is the page's own `document.activeElement`.
     pub fn focus_report(&self) -> Result<Value> {
+        if self.dialog_open.load(Ordering::SeqCst) {
+            return Err(Error::proto(code::TIMEOUT, "the page has an open dialog"));
+        }
         let script = r#"(() => {
             const a = document.activeElement;
             if (!a || a === document.body || a === document.documentElement) {
@@ -5125,13 +5197,7 @@ impl View {
         let delta = match action {
             "back" => -1i64,
             "forward" => 1,
-            "clear" => {
-                return Err(Error::proto(
-                    code::UNSUPPORTED,
-                    "history.clear is not reachable through DevTools; the provider must \
-                     replace the target (destroy + create) to clear history",
-                ))
-            }
+            "clear" => return self.clear_history(),
             other => {
                 return Err(Error::proto(
                     code::BAD_REQUEST,
@@ -5139,21 +5205,7 @@ impl View {
                 ))
             }
         };
-        let (entries, current) = self.navigation_history()?;
-        let target = current + delta;
-        if target < 0 || target as usize >= entries.len() {
-            return Err(Error::proto(
-                code::NAVIGATION_FAILED,
-                "no history entry in that direction",
-            ));
-        }
-        let entry_id = entries[target as usize]["id"].as_i64().unwrap_or(target);
-        self.call(
-            "Page.navigateToHistoryEntry",
-            json!({"entryId": entry_id}),
-            self.browser.call_timeout,
-        )?;
-        Ok(self.nav.snapshot())
+        self.history_go(delta)
     }
 
     // --- javascript -------------------------------------------------------
@@ -5262,6 +5314,9 @@ impl View {
     /// one, or block it for the whole call timeout.
     fn begin_frame(&self, ctx: AttemptCtx<'_>) -> Attempt {
         let t0 = Instant::now();
+        if self.dialog_open.load(Ordering::SeqCst) {
+            return self.last_frame_or_retry("the page has an open dialog".to_string(), 0.0);
+        }
         if let Err(e) = self.retry_pending_viewport() {
             return Attempt::Failed {
                 code: e.code().to_string(),
@@ -5384,7 +5439,7 @@ impl View {
                     if ctx.preempted() {
                         return Err(Reply::Preempted);
                     }
-                    if left.is_zero() {
+                    if left.is_zero() || self.dialog_open.load(Ordering::SeqCst) {
                         return Err(Reply::Late);
                     }
                 }
@@ -5466,6 +5521,9 @@ impl View {
     // --- accessibility -----------------------------------------------------
 
     pub fn ax(&self, max_nodes: Option<usize>, include_ignored: bool) -> Result<Value> {
+        if self.dialog_open.load(Ordering::SeqCst) {
+            return Err(Error::proto(code::TIMEOUT, "the page has an open dialog"));
+        }
         ax::export(self, max_nodes, include_ignored)
     }
 
@@ -5556,7 +5614,11 @@ impl View {
         for attempt in 0..=ACK_FRAMES {
             match reply.wait_shared(ACK_WAIT) {
                 Ok(_) => return true,
-                Err(CdpError::Timeout(..)) => {}
+                Err(CdpError::Timeout(..)) => {
+                    if self.dialog_open.load(Ordering::SeqCst) {
+                        return true;
+                    }
+                }
                 Err(e) => {
                     eprintln!(
                         "acos-webview: {what} on view {}: the ack failed: {e}",
@@ -5678,6 +5740,7 @@ impl View {
         key: &str,
         code_name: &str,
         modifiers: &[String],
+        typed: Option<&str>,
     ) -> Result<()> {
         let mut mask = 0i64;
         for m in modifiers {
@@ -5695,7 +5758,8 @@ impl View {
             };
         }
         self.mark_user_gesture();
-        let (vk, text) = key_info(key);
+        let (vk, named) = key_info(key);
+        let text = typed.or(named);
         let mut ev = json!({
             "key": key,
             "code": code_name,
@@ -5746,24 +5810,29 @@ impl View {
         Ok(())
     }
 
+    /// The View's focus. The page keeps its active element, as on Android. A page
+    /// with an open dialog cannot answer, and gets the focus back when it closes.
     pub fn set_focus(&self, focused: bool) -> Result<()> {
-        if !focused {
-            self.evaluate(
-                "document.activeElement && document.activeElement.blur()",
-                self.browser.call_timeout,
-                false,
-            )?;
-        } else {
-            self.call(
-                "Emulation.setFocusEmulationEnabled",
-                json!({"enabled": true}),
-                self.browser.call_timeout,
-            )?;
+        if self.dialog_open.load(Ordering::SeqCst) {
+            return Ok(());
         }
+        self.call(
+            "Emulation.setFocusEmulationEnabled",
+            json!({"enabled": focused}),
+            self.browser.call_timeout,
+        )?;
         Ok(())
     }
 
     // --- Fetch interception ------------------------------------------------
+
+    pub(crate) fn dialog_opened(&self) {
+        self.dialog_open.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_reloading(&self) -> bool {
+        self.reloading.load(Ordering::SeqCst)
+    }
 
     /// Whether a paused request is the navigation of the main frame.
     pub(crate) fn is_main_frame_request(&self, resource_type: &str, frame_id: &str) -> bool {
@@ -6048,6 +6117,12 @@ impl View {
             }],
             "Page.frameStartedNavigating" => {
                 let frame_id = p["frameId"].as_str().unwrap_or("");
+                if self.main_frame.lock().expect("main frame").as_deref() == Some(frame_id) {
+                    let reload = p["navigationType"]
+                        .as_str()
+                        .is_some_and(|kind| kind.starts_with("reload"));
+                    self.reloading.store(reload, Ordering::SeqCst);
+                }
                 let effects = self.nav.on_frame_started_navigating(
                     frame_id,
                     p["loaderId"].as_str().unwrap_or(""),
@@ -6192,17 +6267,17 @@ impl View {
                 }
                 Vec::new()
             }
-            "Page.javascriptDialogOpening" => {
-                // A modal dialog would wedge a headless page with no UI to show
-                // it; auto-accept and record it as an invalidated render.
-                let _ = self.call(
-                    "Page.handleJavaScriptDialog",
-                    json!({"accept": true, "promptText": ""}),
-                    Duration::from_secs(5),
-                );
-                vec![ViewEvent::RenderInvalidated {
-                    reason: "load".to_string(),
-                }]
+            "Page.javascriptDialogClosed" => {
+                self.dialog_open.store(false, Ordering::SeqCst);
+                Vec::new()
+            }
+            "__acos_closed__" => vec![ViewEvent::Closed],
+            "Runtime.consoleAPICalled" | "Runtime.exceptionThrown" | "Log.entryAdded" => {
+                self.console_event(method, &p)
+            }
+            "Network.requestWillBeSent" | "Network.responseReceived"
+            | "Network.loadingFailed" | "Network.loadingFinished" => {
+                self.resource_event(method, &p)
             }
             "Fetch.requestPaused"
                 if p.get("responseStatusCode").is_some()

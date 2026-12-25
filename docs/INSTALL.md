@@ -324,7 +324,7 @@ binaries from the release commit, then install the new version directory:
 
 ```bash
 cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview
-tools/release/install.sh --prefix ~/.local --from-target target --version 0.11.0
+tools/release/install.sh --prefix ~/.local --from-target target --version 0.11.1
 ```
 
 Use `--version` when the workspace version differs from the release version.

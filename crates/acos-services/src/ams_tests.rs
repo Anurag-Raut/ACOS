@@ -53,6 +53,10 @@
             max_recents: None,
             auto_remove_from_recents: None,
             supports_picture_in_picture: None,
+            config_changes: None,
+            screen_orientation: None,
+            task_affinity: None,
+            parent_activity_name: None,
         };
         let declared = DeclaredComponent::from_apk("pkg", &component);
         let suffix = &declared.filters[0].paths;
@@ -91,6 +95,10 @@
             max_recents: None,
             auto_remove_from_recents: None,
             supports_picture_in_picture: None,
+            config_changes: None,
+            screen_orientation: None,
+            task_affinity: None,
+            parent_activity_name: None,
         };
         let exported =
             |e, n| DeclaredComponent::from_apk("pkg", &component(e, n)).exported;

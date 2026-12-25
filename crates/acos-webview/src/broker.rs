@@ -746,6 +746,10 @@ fn spawn_root_router(
                                 .map(|v| v.values().cloned().collect())
                                 .unwrap_or_default();
                             for view in views {
+                                if view.target_id == target_id {
+                                    view.events
+                                        .push(json!({"method": "__acos_closed__", "params": {}}));
+                                }
                                 if popup
                                     .as_ref()
                                     .is_none_or(|popup| popup.opener == view.target_id)

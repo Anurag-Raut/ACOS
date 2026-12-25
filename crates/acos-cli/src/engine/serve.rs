@@ -862,17 +862,17 @@ impl ServeEngine {
                 json!({"field": "apk"}),
             );
         };
-        // The Rust loader (`native: true`) and Flutter (`flutter: true`) keep
-        // the legacy confined-child route when no engine is specified. `rn: true`
-        // is legacy-only (`engine: "rust-vm"`) because real ART boots React
-        // Native APKs natively through the normal launcher path and must not be
-        // hijacked into `rn-bridge-probe.dex` on the frozen VM path.
+        // ART loads the APK's own libraries, so `native`, `flutter` and `rn` pick
+        // nothing there: the launch ignores them with a warning. Only a daemon
+        // whose default is the Rust VM still sends the first two to the confined
+        // child.
         let rust_loader = args.get("native").and_then(Value::as_bool).unwrap_or(false);
         let explicit_flutter = args
             .get("flutter")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let legacy_requested = rust_loader || explicit_flutter;
+        let legacy_requested =
+            (rust_loader || explicit_flutter) && self.default_engine == Engine::RustVm;
         if explicit == Some(Engine::Art) && rust_loader {
             return with_hint(
                 art_failure(
@@ -3358,12 +3358,21 @@ fn launch_reply(
             }
         }
     }
-    if args.get("rn").and_then(Value::as_bool).unwrap_or(false) {
+    for (flag, code) in [
+        ("rn", "RN_FLAG_UNNECESSARY_ON_ART"),
+        ("flutter", "FLUTTER_FLAG_UNNECESSARY_ON_ART"),
+        ("native", "NATIVE_FLAG_UNNECESSARY_ON_ART"),
+    ] {
+        if !args.get(flag).and_then(Value::as_bool).unwrap_or(false) {
+            continue;
+        }
         let warning = json!({
-            "code": "RN_FLAG_UNNECESSARY_ON_ART",
-            "message": "`rn: true` is unnecessary on the ART engine and was ignored; \
-                        React Native APKs boot natively via plain `acos_launch {\"apk\": ...}` \
-                        (`rn: true` is only for legacy `engine: \"rust-vm\"`).",
+            "code": code,
+            "message": format!(
+                "`{flag}: true` is unnecessary on the ART engine and was ignored: ART loads the \
+                 APK's own native libraries, so a plain `acos_launch {{\"apk\": ...}}` runs every \
+                 app (the flag is only for legacy `engine: \"rust-vm\"`)."
+            ),
         });
         match result.get_mut("warnings").and_then(Value::as_array_mut) {
             Some(warnings) => warnings.push(warning),

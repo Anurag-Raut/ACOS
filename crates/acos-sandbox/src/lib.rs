@@ -58,7 +58,7 @@ pub use confine::{
 };
 pub use error::{ConfineError, CONFINEMENT_FAILED, CONFINEMENT_UNAVAILABLE};
 pub use live::probe_live;
-pub use probe::{probe, systemd_user_scope_available, Capabilities};
+pub use probe::{probe, systemd_run, systemd_user_scope_available, Capabilities};
 
 /// The kernel Landlock ABI this host supports (`None` when Landlock is absent).
 ///
