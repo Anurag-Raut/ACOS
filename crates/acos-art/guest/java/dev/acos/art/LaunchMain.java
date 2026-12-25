@@ -1885,6 +1885,26 @@ public final class LaunchMain {
         return false;
     }
 
+    /**
+     * End the patterned animations of a ripple before its style changes. The
+     * solid style never ends them, and their 7 s noise loop redraws the window
+     * on every frame. A Compose ripple is created by the first tap, so it can
+     * run before this class sees it.
+     */
+    static void endPatternedRipples(android.graphics.drawable.Drawable ripple) {
+        Object sessions = get(ripple, "mRunningAnimations");
+        if (!(sessions instanceof java.util.List)) return;
+        for (Object session : new java.util.ArrayList<Object>((java.util.List<?>) sessions)) {
+            for (String field : new String[] {"mLoopAnimation", "mCurrentAnimation"}) {
+                Object animator = get(session, field);
+                if (animator instanceof android.animation.Animator) {
+                    ((android.animation.Animator) animator).end();
+                }
+            }
+        }
+        ((java.util.List<?>) sessions).clear();
+    }
+
     static void quietDrawableRipples(android.graphics.drawable.Drawable d, int depth) {
         if (d == null || depth > 6) return;
         try {
@@ -1894,6 +1914,7 @@ public final class LaunchMain {
                         && sRippleStateField != null && sRippleStyleField != null) {
                     Object state = sRippleStateField.get(d);
                     if (state != null && sRippleStyleField.getInt(state) != 0) {
+                        endPatternedRipples(d);
                         sRippleStyleField.setInt(state, 0);
                     }
                 }
