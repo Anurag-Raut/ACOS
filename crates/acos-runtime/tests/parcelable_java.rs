@@ -835,11 +835,17 @@ fn real_java_write_to_parcel_matches_the_rust_codec() {
         version_name: "1.0".into(),
         application: app.clone(),
         activities: vec![act.clone()],
+        services: Vec::new(),
+        receivers: Vec::new(),
+        providers: Vec::new(),
         requested_permissions: Vec::new(),
         first_install_time: 0,
         last_update_time: 0,
         signatures: vec![cert],
         signature_scheme: 0,
+        base_revision_code: 0,
+        split_names: Vec::new(),
+        split_revision_codes: Vec::new(),
     };
     let pkg_bytes = encoded(&pkg.to_parcelable());
     // W155-A: the PackageInfo member arrays + intent resolution specs.
@@ -1098,11 +1104,17 @@ fn webview_provider_package_info_reads_back_in_the_framework_order() {
                 version_name: "1.0".into(),
                 application: app.clone(),
                 activities: Vec::new(),
+                services: Vec::new(),
+                receivers: Vec::new(),
+                providers: Vec::new(),
                 requested_permissions: vec!["android.permission.INTERNET".into()],
                 first_install_time: 0,
                 last_update_time: 0,
                 signatures: Vec::new(),
                 signature_scheme: 0,
+                base_revision_code: 0,
+                split_names: Vec::new(),
+                split_revision_codes: Vec::new(),
             };
             (app, package)
         }

@@ -50,6 +50,7 @@ fn seeded() -> AtmsState {
         providers: Vec::new(),
         disabled: Default::default(),
         target_sdk: None,
+        component_splits: Default::default(),
     });
     db.packages.push(PackageRecord {
         package: PACKAGE_B.into(),
@@ -60,6 +61,7 @@ fn seeded() -> AtmsState {
         providers: Vec::new(),
         disabled: Default::default(),
         target_sdk: None,
+        component_splits: Default::default(),
     });
     let mut atms = AtmsState::new();
     atms.ams.manifests = db;

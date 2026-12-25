@@ -196,6 +196,15 @@ mod tests {
             providers: Vec::new(),
             instrumentations: Vec::new(),
             protected_broadcasts: Vec::new(),
+            split: None,
+            revision_code: 0,
+            is_feature_split: false,
+            config_for_split: None,
+            uses_split_names: Vec::new(),
+            is_split_required: false,
+            required_split_types: Vec::new(),
+            split_types: Vec::new(),
+            isolated_splits: false,
         }
     }
 

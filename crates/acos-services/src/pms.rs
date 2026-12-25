@@ -5259,6 +5259,15 @@ mod tests {
             instrumentations: Vec::new(),
             providers: Vec::new(),
             protected_broadcasts: Vec::new(),
+            split: None,
+            revision_code: 0,
+            is_feature_split: false,
+            config_for_split: None,
+            uses_split_names: Vec::new(),
+            is_split_required: false,
+            required_split_types: Vec::new(),
+            split_types: Vec::new(),
+            isolated_splits: false,
         };
         let app = AppInfo::from_manifest(&manifest, Path::new("/tmp/app.apk"), FIXTURE_UID);
         const FLAG_HAS_CODE: i32 = 0x0000_0004;
