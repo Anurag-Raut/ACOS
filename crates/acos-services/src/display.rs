@@ -6,6 +6,7 @@
 // `NavigationBar0` present) and `device-config.json`.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// A display configuration override applied before an app boots.
@@ -627,6 +628,62 @@ impl DisplayInfo {
         d
     }
 
+    /// Build the logical display record for a virtual display with no surface.
+    #[must_use]
+    pub fn virtual_display(
+        display_id: i32,
+        name: String,
+        width: i32,
+        height: i32,
+        density_dpi: i32,
+        flags: i32,
+        refresh_rate: f32,
+    ) -> Self {
+        let refresh_rate = if refresh_rate > 0.0 { refresh_rate } else { 60.0 };
+        let density = density_dpi as f32;
+        Self {
+            display_id,
+            layer_stack: display_id,
+            display_group_id: 0,
+            logical_width: width,
+            logical_height: height,
+            app_width: width,
+            app_height: height,
+            smallest_nominal_app_width: width,
+            smallest_nominal_app_height: height,
+            largest_nominal_app_width: width,
+            largest_nominal_app_height: height,
+            name,
+            flags,
+            display_type: 5,
+            install_orientation: 0,
+            rotation: 0,
+            mode_id: 1,
+            default_mode_id: 1,
+            user_preferred_mode_id: 0,
+            supported_modes: vec![DisplayMode::new(1, width, height, refresh_rate)],
+            density_dpi,
+            physical_x_dpi: density,
+            physical_y_dpi: density,
+            app_vsync_offset_nanos: 0,
+            presentation_deadline_nanos: 0,
+            state: 2,
+            committed_state: 2,
+            owner_uid: crate::pms::FIXTURE_UID,
+            remove_mode: 0,
+            refresh_rate_override: 0.0,
+            brightness_minimum: 0.0,
+            brightness_maximum: 1.0,
+            brightness_default: 0.5,
+            user_disabled_hdr_types: Vec::new(),
+            refresh_rate,
+            color_mode: 0,
+            supported_color_modes: vec![0],
+            minimal_post_processing_supported: false,
+            cutout: DisplayCutout::None,
+        }
+    }
+
     /// The wire value list, in `DisplayInfo.writeToParcel` order.
     ///
     /// The comments are the framework lines: `DisplayInfo.java:587-647`.
@@ -799,6 +856,12 @@ pub struct DisplayState {
     pub default_display: DisplayInfo,
     /// Registered `IDisplayManagerCallback` binders.
     pub callbacks: Vec<u64>,
+    /// Virtual displays created by applications, keyed by display id.
+    pub virtual_displays: BTreeMap<i32, DisplayInfo>,
+    /// Callback binder to virtual display id.
+    pub virtual_display_callbacks: BTreeMap<u64, i32>,
+    /// Next virtual display id.
+    pub next_virtual_display_id: i32,
 }
 
 impl DisplayState {
@@ -808,7 +871,24 @@ impl DisplayState {
         Self {
             default_display,
             callbacks: Vec::new(),
+            virtual_displays: BTreeMap::new(),
+            virtual_display_callbacks: BTreeMap::new(),
+            next_virtual_display_id: 2,
         }
+    }
+
+    fn display_info(&self, id: i32) -> Option<&DisplayInfo> {
+        if id == 0 {
+            Some(&self.default_display)
+        } else {
+            self.virtual_displays.get(&id)
+        }
+    }
+
+    fn display_ids(&self) -> Vec<i32> {
+        std::iter::once(0)
+            .chain(self.virtual_displays.keys().copied())
+            .collect()
     }
 }
 
@@ -853,15 +933,150 @@ impl ServiceObject for DisplayService {
             ))],
             "getDisplayInfo" => {
                 let id = args.first().and_then(Value::as_int).unwrap_or(0);
-                if id != 0 {
-                    cache_display_info(None);
-                    vec![Value::TypedObject(Parcelable::Null)]
-                } else {
+                if id == 0 {
                     cache_display_info(Some(state.default_display.clone()));
-                    vec![Value::TypedObject(state.default_display.to_parcelable())]
+                }
+                match state.display_info(id) {
+                    Some(info) => vec![Value::TypedObject(info.to_parcelable())],
+                    None => {
+                        if id != 0 {
+                            cache_display_info(None);
+                        }
+                        vec![Value::TypedObject(Parcelable::Null)]
+                    }
                 }
             }
-            "getDisplayIds" => vec![Value::IntArray(Some(vec![0]))],
+            "getDisplayIds" => vec![Value::IntArray(Some(state.display_ids()))],
+            "createVirtualDisplay" => {
+                let Some(Value::TypedObject(Parcelable::Ordered { values: config, .. })) =
+                    args.first()
+                else {
+                    return Ok(CallResult {
+                        reply: vec![Value::Int(-1)],
+                        deliveries: Vec::new(),
+                    });
+                };
+                let surface_present = matches!(
+                    config.get(5),
+                    Some(Value::TypedObject(Parcelable::Ordered { .. }))
+                );
+                let name = config.first().and_then(Value::as_str).unwrap_or_default();
+                let width = config.get(1).and_then(Value::as_int).unwrap_or(0);
+                let height = config.get(2).and_then(Value::as_int).unwrap_or(0);
+                let density = config.get(3).and_then(Value::as_int).unwrap_or(0);
+                let flags = config.get(4).and_then(Value::as_int).unwrap_or(0);
+                let refresh_rate = config
+                    .get(10)
+                    .and_then(|v| match v {
+                        Value::Float(f) => Some(*f),
+                        _ => None,
+                    })
+                    .unwrap_or(0.0);
+                if surface_present
+                    || name.is_empty()
+                    || width <= 0
+                    || height <= 0
+                    || density <= 0
+                {
+                    vec![Value::Int(-1)]
+                } else {
+                    let id = state.next_virtual_display_id;
+                    state.next_virtual_display_id += 1;
+                    let info = DisplayInfo::virtual_display(
+                        id,
+                        name.to_string(),
+                        width,
+                        height,
+                        density,
+                        flags,
+                        refresh_rate,
+                    );
+                    state.virtual_displays.insert(id, info);
+                    if let Some(cb) = args.get(1).and_then(Value::as_binder) {
+                        state.virtual_display_callbacks.insert(cb.0, id);
+                    }
+                    vec![Value::Int(id)]
+                }
+            }
+            "resizeVirtualDisplay" => {
+                let Some(cb) = args.first().and_then(Value::as_binder) else {
+                    return Err(ServiceError::BadRequest {
+                        interface: interface.to_string(),
+                        method: method.name.clone(),
+                        detail: "missing virtual display callback".into(),
+                    });
+                };
+                let Some(id) = state.virtual_display_callbacks.get(&cb.0).copied() else {
+                    return Err(ServiceError::BadRequest {
+                        interface: interface.to_string(),
+                        method: method.name.clone(),
+                        detail: "unknown virtual display callback".into(),
+                    });
+                };
+                let width = args.get(1).and_then(Value::as_int).unwrap_or(0);
+                let height = args.get(2).and_then(Value::as_int).unwrap_or(0);
+                let density = args.get(3).and_then(Value::as_int).unwrap_or(0);
+                if width <= 0 || height <= 0 || density <= 0 {
+                    return Err(ServiceError::BadRequest {
+                        interface: interface.to_string(),
+                        method: method.name.clone(),
+                        detail: "invalid virtual display geometry".into(),
+                    });
+                }
+                if let Some(info) = state.virtual_displays.get_mut(&id) {
+                    info.logical_width = width;
+                    info.logical_height = height;
+                    info.app_width = width;
+                    info.app_height = height;
+                    info.smallest_nominal_app_width = width;
+                    info.smallest_nominal_app_height = height;
+                    info.largest_nominal_app_width = width;
+                    info.largest_nominal_app_height = height;
+                    info.density_dpi = density;
+                    info.physical_x_dpi = density as f32;
+                    info.physical_y_dpi = density as f32;
+                    info.supported_modes = vec![DisplayMode::new(
+                        info.mode_id,
+                        width,
+                        height,
+                        info.refresh_rate,
+                    )];
+                }
+                Vec::new()
+            }
+            "releaseVirtualDisplay" => {
+                if let Some(cb) = args.first().and_then(Value::as_binder) {
+                    if let Some(id) = state.virtual_display_callbacks.remove(&cb.0) {
+                        state.virtual_displays.remove(&id);
+                    }
+                }
+                Vec::new()
+            }
+            "setVirtualDisplayState" => {
+                if let Some(cb) = args.first().and_then(Value::as_binder) {
+                    if let Some(id) = state.virtual_display_callbacks.get(&cb.0).copied() {
+                        let on = args.get(1).is_some_and(|v| matches!(v, Value::Bool(true)));
+                        if let Some(info) = state.virtual_displays.get_mut(&id) {
+                            info.state = if on { 2 } else { 1 };
+                            info.committed_state = info.state;
+                        }
+                    }
+                }
+                Vec::new()
+            }
+            "setVirtualDisplaySurface" => {
+                let surface = args.get(1);
+                match surface {
+                    Some(Value::TypedObject(Parcelable::Null)) => Vec::new(),
+                    _ => {
+                        return Err(ServiceError::UnsupportedAndroidApi {
+                            interface: interface.to_string(),
+                            code: method.code,
+                            method: method.name.clone(),
+                        })
+                    }
+                }
+            }
             "getStableDisplaySize" => vec![Value::Parcelable(Parcelable::ordered(
                 "android.graphics.Point",
                 vec![Value::Int(1080), Value::Int(2400)],
