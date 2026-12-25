@@ -79,6 +79,8 @@ fn daemon_holds_a_native_session_across_cli_invocations_and_idles_out() {
         "launch",
         apk.to_str().unwrap(),
         "--native",
+        "--engine",
+        "rust-vm",
         "--keep",
         "--json",
         "--timeout",

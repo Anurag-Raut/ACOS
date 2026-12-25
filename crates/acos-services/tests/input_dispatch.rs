@@ -260,7 +260,7 @@ fn add_to_display_writes_the_producer_registry_fd_which_carries_focus() {
 
     let mut reply = transact(&mut host, session, ADD_TO_DISPLAY_AS_USER, &mut add);
     assert_eq!(reply.read_int32().expect("exception"), NO_EXCEPTION);
-    assert_eq!(reply.read_int32().expect("result"), 0, "ADD_OKAY");
+    assert_eq!(reply.read_int32().expect("result"), 1, "ADD_OKAY in touch mode");
     assert_eq!(reply.read_int32().expect("channel presence"), 1);
     assert_eq!(reply.read_int32().expect("isInitialized"), 1);
     let token = reply

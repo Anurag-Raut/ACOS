@@ -1529,8 +1529,9 @@ mod tests {
 plan="$ACOS_ZYGOTE_PLAN_DIR"
 [ -n "$ACOS_ZYGOTE_APP" ] || { echo "no zygote build" >&2; exit 64; }
 [ "$ACOS_ZYGOTE_PERSIST" = "1" ] || { echo "not persistent" >&2; exit 64; }
-echo "epoch=$$.1 boot_ms=13" > "$plan/ready"
 echo 2 > "$plan/zygote.pid"
+echo "epoch=$$.1 boot_ms=13" > "$plan/ready.tmp"
+mv "$plan/ready.tmp" "$plan/ready"
 while read -r verb tag; do
   case "$verb" in
     spawn)
