@@ -2934,7 +2934,7 @@
       ]
     },
     "app": {
-      "description": "APK path (workspace-relative or absolute).",
+      "description": "APK path (workspace-relative or absolute); may also be a `.apks`/`.xapk`/`.apkm` archive or APK directory.",
       "type": "string"
     },
     "budgets": {
@@ -3073,6 +3073,16 @@
         "$ref": "#/definitions/ServiceRequest"
       },
       "type": "array"
+    },
+    "splits": {
+      "description": "Optional split APK paths installed alongside `app` for the same package.",
+      "items": {
+        "type": "string"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
     },
     "steps": {
       "description": "Ordered steps.",

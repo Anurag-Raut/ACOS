@@ -640,7 +640,11 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              (native), TIMEOUT, RESOURCE_LIMIT, UNSUPPORTED_JAVA_API/UNSUPPORTED_ANDROID_API (a \
              framework native the engine does not implement yet, naming `details.api`).",
             with_base(json!({
-                "apk": {"type": "string", "description": "Path to the .apk, under ACOS_ALLOWED_ROOTS."},
+                "apk": {"type": "string", "description": "Path to the .apk (or a .apks/.xapk/.apkm archive or APK directory), under ACOS_ALLOWED_ROOTS."},
+                "splits": {
+                    "type": "array", "items": {"type": "string"},
+                    "description": "Optional split APK paths belonging to the same package as `apk` (config and feature splits), under ACOS_ALLOWED_ROOTS. ART only; pass `replace: true` on a live session to update to a different split set for the same package while preserving app data."
+                },
                 "verbose": verbose_property(),
                 "full": {
                     "type": "boolean",
@@ -659,7 +663,7 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                 },
                 "replace": {
                     "type": "boolean",
-                    "description": "E3: on a live session with the same APK, restart the guest \
+                    "description": "E3: on a live session with the same APK (or a different split set for the same package), restart the guest \
                                     process (task reset, app data preserved) instead of returning \
                                     the existing live tree. The reply reports `relaunch:true` and \
                                     `reused_live_session:false`."

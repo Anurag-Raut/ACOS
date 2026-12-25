@@ -1561,6 +1561,22 @@ impl SessionBackend {
             Ok(path) => path,
             Err(reason) => return unsafe_path(request_id, apk, &reason, &ctx.allowed_roots),
         };
+        let has_splits = args
+            .get("splits")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+        let is_split_container = apk.is_dir()
+            || matches!(
+                apk.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).as_deref(),
+                Some("apks" | "xapk" | "apkm")
+            );
+        if has_splits || is_split_container {
+            return unsupported(
+                request_id,
+                "splits",
+                "split APKs and split archives require the real ART engine",
+            );
+        }
         let id = session_id(args);
         if args.get("theme").is_some() {
             return unsupported(
@@ -2667,6 +2683,27 @@ impl SessionBackend {
         // *server's* cwd (which is never the agent's).
         if let Some(envelope) = relative_path_envelope(&request_id(args), args) {
             return Some(envelope);
+        }
+        if name == "acos_launch" {
+            if let Some(splits) = args.get("splits").and_then(Value::as_array) {
+                for (index, item) in splits.iter().enumerate() {
+                    let Some(split) = item.as_str() else {
+                        return Some(invalid_argument(
+                            &request_id(args),
+                            &format!("splits[{index}]"),
+                            "expected string path",
+                        ));
+                    };
+                    if let Err(reason) = crate::safety::validate_path(split, &ctx.allowed_roots) {
+                        return Some(unsafe_path(
+                            &request_id(args),
+                            split,
+                            &reason,
+                            &ctx.allowed_roots,
+                        ));
+                    }
+                }
+            }
         }
         if name == "acos_status" {
             // FB5: `acos_status` lists this server's sessions, so it cannot be a

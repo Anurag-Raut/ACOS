@@ -1614,8 +1614,11 @@ pub struct Scenario {
     /// Optional description.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// APK path (workspace-relative or absolute).
+    /// APK path (workspace-relative or absolute); may also be a `.apks`/`.xapk`/`.apkm` archive or APK directory.
     pub app: String,
+    /// Optional split APK paths installed alongside `app` for the same package.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub splits: Option<Vec<String>>,
     /// Engine preference.
     #[serde(default)]
     pub engine: Engine,
@@ -2477,6 +2480,29 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
     if let Some(insets) = &scenario.insets {
         if !insets.eq_ignore_ascii_case("carve") && !insets.eq_ignore_ascii_case("report") {
             v.push("$.insets", "insets must be `carve` or `report`");
+        }
+    }
+    if let Some(splits) = &scenario.splits {
+        for (index, path) in splits.iter().enumerate() {
+            if path.trim().is_empty() {
+                v.push(
+                    &format!("$.splits[{index}]"),
+                    "a split APK path cannot be empty",
+                );
+            } else if path.trim() == scenario.app.trim() {
+                v.push(
+                    &format!("$.splits[{index}]"),
+                    "a split APK cannot duplicate the scenario's own `app`",
+                );
+            } else if splits[..index]
+                .iter()
+                .any(|earlier| earlier.trim() == path.trim())
+            {
+                v.push(
+                    &format!("$.splits[{index}]"),
+                    "the same split APK is listed twice",
+                );
+            }
         }
     }
     // MPROC1: an extra APK list is explicit — no empty entry, no duplicate

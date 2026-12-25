@@ -176,8 +176,11 @@ impl RequestBase {
 pub struct InspectRequest {
     /// Identity fields.
     pub base: RequestBase,
-    /// APK path (workspace-relative or absolute).
+    /// APK path (workspace-relative or absolute); may also be a `.apks`/`.xapk`/`.apkm` archive or APK directory.
     pub apk: String,
+    /// Optional split APK paths belonging to the same package as `apk`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub splits: Option<Vec<String>>,
     /// Include native library details.
     #[serde(default)]
     pub native_libs: bool,
@@ -321,6 +324,9 @@ pub struct ComponentSummary {
     /// `android:enabled`; absent means enabled.
     #[serde(default)]
     pub enabled: Option<bool>,
+    /// Owning split name when declared in a feature split.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_name: Option<String>,
 }
 
 /// Components grouped by kind.
@@ -558,8 +564,11 @@ pub enum DataPolicy {
 pub struct RunRequest {
     /// Identity fields; `isolation` and `display` are honoured here.
     pub base: RequestBase,
-    /// APK path.
+    /// APK path (or `.apks`/`.xapk`/`.apkm` archive or APK directory).
     pub apk: String,
+    /// Optional split APK paths belonging to the same package as `apk`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub splits: Option<Vec<String>>,
     /// Activity component (`pkg/.Activity` or `.Activity`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<String>,
@@ -1318,9 +1327,12 @@ impl VerifyEngine {
 pub struct VerifyRequest {
     /// Identity fields.
     pub base: RequestBase,
-    /// APK path (overrides the scenario `app` when set).
+    /// APK path (overrides the scenario `app` when set); may also be a `.apks`/`.xapk`/`.apkm` archive or APK directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apk: Option<String>,
+    /// Optional split APK paths belonging to the same package as `apk` (overrides scenario `splits` when set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub splits: Option<Vec<String>>,
     /// Scenario path.
     pub scenario: String,
     /// Artifacts output directory.
@@ -1437,8 +1449,11 @@ pub struct CapabilityCheck {
 pub struct CapabilityReportRequest {
     /// Identity fields.
     pub base: RequestBase,
-    /// APK path.
+    /// APK path (or `.apks`/`.xapk`/`.apkm` archive or APK directory).
     pub apk: String,
+    /// Optional split APK paths belonging to the same package as `apk`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub splits: Option<Vec<String>>,
     /// Optional scenario to check against.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scenario: Option<String>,
@@ -1625,6 +1640,7 @@ mod tests {
         let req = CommandRequest::Inspect(InspectRequest {
             base: RequestBase::new("req_1"),
             apk: "fixtures/build/apps/hello-views.apk".to_string(),
+            splits: None,
             native_libs: true,
             abi_map: false,
         });

@@ -153,6 +153,7 @@ fn inspect_result() -> InspectResult {
                 }],
                 target_activity: None,
                 enabled: Some(true),
+                split_name: None,
             }],
             services: vec![],
             receivers: vec![],
@@ -584,6 +585,7 @@ fn command_requests_and_responses_round_trip() {
         CommandRequest::Inspect(InspectRequest {
             base: base(),
             apk: "a.apk".to_string(),
+            splits: None,
             native_libs: true,
             abi_map: true,
         }),
@@ -598,6 +600,7 @@ fn command_requests_and_responses_round_trip() {
         CommandRequest::Run(RunRequest {
             base: base(),
             apk: "a.apk".to_string(),
+            splits: None,
             activity: Some(".MainActivity".to_string()),
             intent_action: Some("android.intent.action.MAIN".to_string()),
             data: Some("https://example.test".to_string()),
@@ -666,6 +669,7 @@ fn command_requests_and_responses_round_trip() {
         CommandRequest::Verify(VerifyRequest {
             base: base(),
             apk: Some("a.apk".to_string()),
+            splits: None,
             scenario: "s.yaml".to_string(),
             artifacts: "out/".to_string(),
             overwrite: false,
@@ -679,6 +683,7 @@ fn command_requests_and_responses_round_trip() {
         CommandRequest::CapabilityReport(CapabilityReportRequest {
             base: base(),
             apk: "a.apk".to_string(),
+            splits: None,
             scenario: Some("s.yaml".to_string()),
             native_libs: true,
         }),
@@ -1112,6 +1117,7 @@ fn scenario_all_steps_round_trip_json_and_yaml() {
         name: "round-trip".to_string(),
         description: Some("all steps".to_string()),
         app: "a.apk".to_string(),
+        splits: None,
         engine: Engine::RustVm,
         fallback: FallbackPolicy::ReportAndEscalate,
         api_level: Some(34),

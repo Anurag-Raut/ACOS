@@ -256,6 +256,55 @@
           "type": "string"
         },
         {
+          "description": "The base APK requires splits that were not provided.",
+          "enum": [
+            "INSTALL_FAILED_MISSING_SPLIT"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The split APK set is structurally invalid (missing/multiple base, duplicate split name, cycle, or missing dependency).",
+          "enum": [
+            "APK_SPLIT_INVALID"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A split APK's package name or version code does not match the base APK.",
+          "enum": [
+            "APK_SPLIT_MISMATCH"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A split APK's signing certificate does not match the base APK.",
+          "enum": [
+            "APK_SPLIT_SIGNER_MISMATCH"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A split archive exceeds the entry count, per-entry size, or total extracted size limit.",
+          "enum": [
+            "APK_ARCHIVE_LIMIT"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A split archive contains an unsafe path (path traversal, absolute path, or symlink).",
+          "enum": [
+            "APK_ARCHIVE_UNSAFE"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A directory or archive contains an ambiguous set of APK packages.",
+          "enum": [
+            "APK_SPLIT_AMBIGUOUS"
+          ],
+          "type": "string"
+        },
+        {
           "description": "DEX magic is not `dex\\n`.",
           "enum": [
             "DEX_BAD_MAGIC"

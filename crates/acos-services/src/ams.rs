@@ -33,7 +33,7 @@
 //!   `UNSUPPORTED_ANDROID_API`.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 use acos_aidl::MethodInfo;
 

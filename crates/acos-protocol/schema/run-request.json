@@ -293,7 +293,7 @@
       ]
     },
     "apk": {
-      "description": "APK path.",
+      "description": "APK path (or `.apks`/`.xapk`/`.apkm` archive or APK directory).",
       "type": "string"
     },
     "base": {
@@ -340,6 +340,16 @@
       "description": "Human label for the session (also used in artifacts).",
       "type": [
         "string",
+        "null"
+      ]
+    },
+    "splits": {
+      "description": "Optional split APK paths belonging to the same package as `apk`.",
+      "items": {
+        "type": "string"
+      },
+      "type": [
+        "array",
         "null"
       ]
     }

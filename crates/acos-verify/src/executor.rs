@@ -56,6 +56,10 @@ const WAIT_FOR_MAX_POLL_INTERVAL_MS: u64 = 1000;
 pub struct RunOptions {
     /// APK to run (overrides the scenario `app`).
     pub apk: PathBuf,
+    /// Optional split APKs installed alongside `apk`.
+    pub splits: Vec<PathBuf>,
+    /// Optional structured split-selection report for provenance.
+    pub split_report: Option<serde_json::Value>,
     /// Scenario file path (for identity/reproducer).
     pub scenario_path: PathBuf,
     /// Artifacts output directory.
@@ -339,7 +343,7 @@ pub fn run_scenario(
     let inputs =
         acos_protocol::provenance::Inputs::capture(&options.apk, Some(&options.scenario_path));
     let caps = backend.capabilities();
-    let manifest = backend.manifest(&options.apk)?;
+    let manifest = backend.manifest_with_splits(&options.apk, &options.splits)?;
     artifacts::prepare(&options.artifacts_dir)?;
 
     let started_at = clock.now_rfc3339();
@@ -575,6 +579,7 @@ pub fn run_scenario(
                 &manifest,
                 step,
                 &options.apk,
+                &options.splits,
                 scenario,
                 &options.scenario_path,
                 &cause_id,
@@ -1050,6 +1055,20 @@ pub fn run_scenario(
             "scenario_engine".to_string(),
             serde_json::json!(scenario.engine.as_str()),
         );
+        if let Some(split_report) = &options.split_report {
+            object.insert("splits".to_string(), split_report.clone());
+        } else if !options.splits.is_empty() {
+            object.insert(
+                "splits".to_string(),
+                serde_json::json!({
+                    "paths": options
+                        .splits
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>(),
+                }),
+            );
+        }
     }
     for warning in &options.warnings {
         acos_protocol::provenance::push_warning(&mut provenance, warning.clone());
@@ -1329,6 +1348,7 @@ fn execute_step(
     manifest: &crate::backend::ManifestInfo,
     step: &Step,
     apk: &std::path::Path,
+    splits: &[PathBuf],
     scenario: &Scenario,
     scenario_path: &Path,
     cause_id: &str,
@@ -1375,6 +1395,7 @@ fn execute_step(
             backend.set_settle_timeout(launch.settle_timeout_ms);
             let request = LaunchRequest {
                 apk: apk.to_path_buf(),
+                splits: splits.to_vec(),
                 activity,
                 intent_action: launch.intent_action.clone(),
                 data: launch.data.clone(),

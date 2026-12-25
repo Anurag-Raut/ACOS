@@ -220,7 +220,7 @@
       "type": "boolean"
     },
     "apk": {
-      "description": "APK path (workspace-relative or absolute).",
+      "description": "APK path (workspace-relative or absolute); may also be a `.apks`/`.xapk`/`.apkm` archive or APK directory.",
       "type": "string"
     },
     "base": {
@@ -235,6 +235,16 @@
       "default": false,
       "description": "Include native library details.",
       "type": "boolean"
+    },
+    "splits": {
+      "description": "Optional split APK paths belonging to the same package as `apk`.",
+      "items": {
+        "type": "string"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
     }
   },
   "required": [

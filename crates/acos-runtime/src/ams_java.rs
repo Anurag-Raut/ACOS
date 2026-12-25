@@ -638,6 +638,11 @@ fn provider_application_info(vm: &mut Vm, package: &str, process_name: &str) -> 
         icon: 0,
         resource_dirs: Vec::new(),
         split_names: Vec::new(),
+        split_source_dirs: Vec::new(),
+        split_public_source_dirs: Vec::new(),
+        split_class_loader_names: None,
+        split_dependencies: None,
+        primary_cpu_abi: None,
         shared_library_files: Vec::new(),
         target_sandbox_version: 2,
         // The provider's application info carries no `<meta-data>`: the
