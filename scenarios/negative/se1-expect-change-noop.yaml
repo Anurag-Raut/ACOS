@@ -1,6 +1,6 @@
 # se1-expect-change-noop: the negative half of SE1's `expect_change` gate.
 #
-# The tap below focuses the form's Name field on an otherwise untouched screen:
+# The first tap focuses the form's Name field. The second tap, below, repeats it:
 # the host injects the gesture, the guest acks it, a draw happens and the strict
 # settle completes - but **no pixel changes** (`settle.pixels_changed: false`,
 # `bound: strict-event`, `settled: true`). This is the measured no-op case P12
@@ -23,7 +23,7 @@
 version: 1
 name: se1-expect-change-noop
 description: >-
-  Focus the form-validation Name field with `expect_change: true`. The action is
+  Tap the focused form-validation Name field with `expect_change: true`. The action is
   delivered and settles on a pixel-identical frame, so it must fail with
   ASSERTION_FAILED instead of passing on state it never produced.
 app: fixtures/build/apps/form-validation.apk
@@ -52,6 +52,9 @@ steps:
   - wait_for:
       selector: {id: name}
       timeout_ms: 5000
+
+  - tap:
+      selector: {id: name}
 
   # Delivered, settled, and pixel-identical to the frame it was handed.
   - tap:

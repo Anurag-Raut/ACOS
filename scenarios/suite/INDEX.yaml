@@ -67,7 +67,7 @@ tasks:
     app: hello-views
     apk: fixtures/build/apps/hello-views.apk
     apk_sha256: 958a7019f1a0ec94846aed9dfbecc5fa0b941bf836768e6e258981171cf95fba
-    verbs: [launch, wait_for, assert_text, assert_region]
+    verbs: [launch, wait_for, assert_text, tap, assert_region]
     good:
       scenario: T03-render-good.yaml
       expected: pass

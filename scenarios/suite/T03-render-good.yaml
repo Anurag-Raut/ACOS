@@ -5,7 +5,8 @@
 version: 1
 name: T03-render-good
 description: >-
-  Launch hello-views, assert the title and result text, then require the top
+  Launch hello-views, assert the title and result text, focus the input as in the
+  baseline, then require the top
   1080x700 pixels to equal the frozen live-ART baseline.
 app: fixtures/build/apps/hello-views.apk
 engine: native-preferred
@@ -20,4 +21,5 @@ steps:
   - wait_for: {selector: {id: result}, timeout_ms: 5000}
   - assert_text: {selector: {id: title}, text: {exact: "Hello ACOS"}}
   - assert_text: {selector: {id: result}, text: {exact: "clicks: 0"}}
+  - tap: {selector: {id: input}}
   - assert_region: {x: 0, y: 128, w: 1080, h: 700, equals_png: baselines/T03-hello-views-top.png}
