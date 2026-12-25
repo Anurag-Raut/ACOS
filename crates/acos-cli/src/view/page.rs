@@ -2518,7 +2518,7 @@ function androidRoleForClass(cls) {
   if (/CheckBox|CheckedTextView/i.test(name)) return "checkbox";
   if (/Switch/i.test(name)) return "switch";
   if (/RadioButton/i.test(name)) return "radio";
-  if (/Button/i.test(name)) return "button";
+  if (/Button$/i.test(name)) return "button";
   if (/ImageView/i.test(name)) return "img";
   if (/SeekBar|Slider/i.test(name)) return "slider";
   if (/ProgressBar/i.test(name)) return "progressbar";
@@ -2545,7 +2545,7 @@ function setAttrIfChanged(el, name, val) {
 function formatMirrorAriaLabel(n) {
   const parts = [shortClassName(n.class)];
   const safeText = n.password ? "" : trimSnippet(n.text, 60);
-  const labelText = safeText || trimSnippet(n.content_desc, 60);
+  const labelText = safeText || trimSnippet(n.content_desc, 60) || n.name || "";
   if (labelText) parts.push('"' + labelText + '"');
   if (n.resource_id) parts.push("(id: " + shortResourceId(n.resource_id) + ")");
   if (n.bounds) parts.push("[" + n.bounds.join(",") + "]");
@@ -2557,7 +2557,7 @@ function formatNodeSummary(n) {
   if (!n) return "";
   const parts = [shortClassName(n.class)];
   if (n.resource_id) parts.push("#" + shortResourceId(n.resource_id));
-  const txt = trimSnippet(n.text, 44) || trimSnippet(n.content_desc, 44);
+  const txt = trimSnippet(n.text, 44) || trimSnippet(n.content_desc, 44) || trimSnippet(n.name, 44);
   if (txt) parts.push('"' + txt + '"');
   const b = parseBounds(n.bounds);
   if (b) parts.push("[" + b.join(",") + "]");
@@ -2635,7 +2635,7 @@ function flattenTreeNodes(tree, activity, pkg, disp) {
   const MAX_MIRROR_NODES = 1500;
   const keyCounts = new Map();
 
-  function walk(node, depth, parentPath, siblingIdx, rootIdx) {
+  function walk(node, depth, parentPath, siblingIdx, windowZ) {
     if (!node || typeof node !== "object" || out.length >= MAX_MIRROR_NODES) return false;
     if (node.visible === false) return false;
     const nodePath = parentPath ? parentPath + "/" + siblingIdx : String(siblingIdx);
@@ -2662,7 +2662,7 @@ function flattenTreeNodes(tree, activity, pkg, disp) {
       keyCounts.set(baseKey, occ + 1);
       const isPassword = !!node.password;
       rec = {
-        root: rootIdx,
+        root: windowZ,
         key: occ === 0 ? baseKey : (baseKey + "#" + occ),
         class: cls,
         resource_id: rid,
@@ -2684,7 +2684,7 @@ function flattenTreeNodes(tree, activity, pkg, disp) {
     let anyVisibleChild = false;
     if (Array.isArray(node.children)) {
       for (let i = 0; i < node.children.length; i++) {
-        if (walk(node.children[i], depth + 1, nodePath, i, rootIdx)) anyVisibleChild = true;
+        if (walk(node.children[i], depth + 1, nodePath, i, windowZ)) anyVisibleChild = true;
       }
     }
     if (rec && anyVisibleChild) rec.isLeaf = false;
@@ -2692,9 +2692,95 @@ function flattenTreeNodes(tree, activity, pkg, disp) {
   }
 
   for (let i = 0; i < roots.length; i++) {
-    walk(roots[i], 0, "", i, i);
+    walk(roots[i], 0, "", i, roots[i] && typeof roots[i].window_z === "number" ? roots[i].window_z : i);
   }
-  return out;
+  return tidyMirrorNodes(out);
+}
+
+function boundsInside(inner, outer) {
+  return inner[0] >= outer[0] && inner[1] >= outer[1] && inner[2] <= outer[2] && inner[3] <= outer[3];
+}
+
+function boundsArea(b) {
+  return (b[2] - b[0]) * (b[3] - b[1]);
+}
+
+// Turns the raw tree into what a person sees: hidden parts of embedded views
+// are cut at their Compose scroll area, buttons get the name of the label they
+// contain. Views behind later content (a closed side menu, a lower screen) and
+// wrappers that draw nothing of their own are dropped.
+function tidyMirrorNodes(nodes) {
+  const isEmbedded = (n) => shortClassName(n.class) === "ViewFactoryHolder";
+  for (let i = 0; i < nodes.length; i++) {
+    if (!isEmbedded(nodes[i])) continue;
+    const holder = nodes[i].bounds.slice();
+    let area = null;
+    for (const s of nodes) {
+      if (!s.scrollable && !/ScrollView$/.test(s.class)) continue;
+      const b = s.bounds;
+      if (s.root !== nodes[i].root || holder[0] < b[0] || holder[2] > b[2]) continue;
+      if (holder[1] >= b[3] || holder[3] <= b[1] || boundsInside(holder, b)) continue;
+      if (!area || boundsArea(b) < boundsArea(area)) area = b;
+    }
+    if (!area) continue;
+    for (let j = i; j < nodes.length && (j === i || nodes[j].depth > nodes[i].depth); j++) {
+      const b = nodes[j].bounds;
+      nodes[j].bounds = [b[0], Math.max(b[1], area[1]), b[2], Math.min(b[3], area[3])];
+    }
+  }
+  const { w: dw, h: dh } = currentDisplaySize();
+  const covers = [];
+  for (let i = 0; i < nodes.length; i++) {
+    if (boundsArea(nodes[i].bounds) * 4 < dw * dh) continue;
+    let content = false;
+    for (let j = i; j < nodes.length && (j === i || nodes[j].depth > nodes[i].depth); j++) {
+      if (nodes[j].text || nodes[j].content_desc || nodes[j].clickable) content = true;
+    }
+    if (!content) continue;
+    const above = new Set();
+    let depth = nodes[i].depth;
+    for (let j = i - 1; j >= 0 && depth > 0; j--) {
+      if (nodes[j].depth < depth) {
+        above.add(j);
+        depth = nodes[j].depth;
+      }
+    }
+    covers.push({ i, above, bounds: nodes[i].bounds, root: nodes[i].root });
+  }
+  const windows = nodes.filter((n) => n.depth === 0);
+  const behindWindow = (n) => {
+    const x = (n.bounds[0] + n.bounds[2]) / 2;
+    const y = (n.bounds[1] + n.bounds[3]) / 2;
+    return n.depth > 0 && boundsArea(n.bounds) * 2 < dw * dh && windows.some((w) => w.root > n.root &&
+      x >= w.bounds[0] && x < w.bounds[2] && y >= w.bounds[1] && y < w.bounds[3]);
+  };
+  const shown = nodes.filter((n, i) => n.bounds[3] > n.bounds[1] && !behindWindow(n) &&
+    !covers.some((c) => c.i > i && c.root === n.root && !c.above.has(i) && boundsInside(n.bounds, c.bounds)));
+  const isButton = (n) => androidRoleForClass(n.class) === "button";
+  const labels = shown.filter((n) => n.text || n.content_desc);
+  for (const n of shown) {
+    if (n.password || n.text || n.content_desc || !(n.clickable || isButton(n))) continue;
+    if (n.scrollable || boundsArea(n.bounds) > 400000) continue;
+    const inside = labels.filter((l) => l.root === n.root && boundsInside(l.bounds, n.bounds));
+    if (inside.length > 0 && inside.length <= 4) {
+      n.name = trimSnippet(inside.map((l) => l.text || l.content_desc).join(" "), 60);
+    }
+  }
+  const buttons = shown.filter(isButton);
+  const seen = new Set();
+  return shown.filter((n) => {
+    const covered = buttons.some((b) => b !== n && b.root === n.root && (
+      (!n.clickable && !isButton(n) && b.name && (n.isLeaf || !(n.text || n.content_desc || n.resource_id)) && boundsInside(n.bounds, b.bounds)) ||
+      (!n.text && !n.content_desc && !n.resource_id && boundsInside(b.bounds, n.bounds) && boundsArea(b.bounds) * 2 > boundsArea(n.bounds))
+    ));
+    if (covered) return false;
+    if (n.text || n.content_desc || n.resource_id || n.clickable || n.scrollable || isButton(n)) return true;
+    if (shortClassName(n.class) === "View" && n.depth > 0) return false;
+    const place = n.root + ":" + n.bounds.join(",");
+    if (seen.has(place)) return false;
+    seen.add(place);
+    return true;
+  });
 }
 
 function positionMirrorDom() {
@@ -3089,9 +3175,10 @@ function renderAnnotOverlay() {
 
       const lbl = el("div", "annot-hover-label", formatNodeSummary(hoveredMirrorNode));
       const lblTop = box.top >= 26 ? (box.top - 24) : (box.top + box.height + 4);
-      lbl.style.left = Math.max(4, box.left).toFixed(1) + "px";
       lbl.style.top = Math.max(4, lblTop).toFixed(1) + "px";
       annotLayer.appendChild(lbl);
+      const roomLeft = (annotLayer.clientWidth || 0) - (lbl.offsetWidth || 0) - 4;
+      lbl.style.left = Math.max(4, Math.min(box.left, roomLeft > 4 ? roomLeft : box.left)).toFixed(1) + "px";
     }
   }
 
@@ -7287,6 +7374,52 @@ assert.equal(h3.getEl("side-panel").hidden, true);
 h3.getEl("btn-panel").click();
 assert.equal(h3.getEl("side-panel").hidden, false);
 assert.equal(h3.getEl("btn-panel").getAttribute("aria-expanded"), "true");
+"#,
+        );
+    }
+
+    #[test]
+    fn mirror_boxes_match_what_is_visible() {
+        run_page_js_scenario(
+            r#"
+const h = createHarness();
+const node = (cls, bounds, extra) => Object.assign({ class: cls, bounds, visible: true, children: [] }, extra);
+const labels = (nodes) => JSON.parse(h.eval(`JSON.stringify(flattenTreeNodes(${JSON.stringify({ nodes })}, ".Main", "p", { w: 1000, h: 2000 }).map((n) => (n.text || n.name || n.class) + " " + n.bounds.join(",")))`));
+h.eval(`display = { w: 1000, h: 2000 }`);
+
+const page = node("android.widget.FrameLayout", "[0,0][1000,2000]", {
+  window_z: 1,
+  children: [
+    node("android.view.ViewGroup", "[0,0][600,2000]", { children: [node("android.widget.TextView", "[0,100][600,200]", { text: "Closed menu" })] }),
+    node("android.view.ViewGroup", "[0,0][1000,2000]", { children: [
+      node("android.widget.TextView", "[0,100][900,200]", { text: "Content" }),
+      node("android.widget.Button", "[300,900][700,1000]", { clickable: true, text: "Behind" }),
+    ] }),
+  ],
+});
+const dialog = node("android.widget.FrameLayout", "[100,600][900,1400]", {
+  window_z: 2,
+  children: [
+    node("android.view.View", "[200,1190][800,1310]", { clickable: true }),
+    node("android.widget.TextView", "[450,1220][550,1280]", { text: "Done" }),
+    node("android.widget.Button", "[200,1200][800,1300]", { clickable: true }),
+    node("android.widget.ScrollView", "[200,650][800,1100]"),
+    node("androidx.compose.ui.viewinterop.ViewFactoryHolder", "[200,650][800,1400]", {
+      children: [node("android.widget.TextView", "[200,650][800,1400]", { text: "Long" })],
+    }),
+  ],
+});
+
+const alone = labels([page]);
+assert.equal(alone.includes("Content 0,100,900,200"), true);
+assert.equal(alone.includes("Behind 300,900,700,1000"), true);
+assert.equal(alone.some((l) => l.startsWith("Closed menu")), false);
+
+const both = labels([dialog, page]);
+assert.equal(both.some((l) => l.startsWith("Behind")), false);
+assert.equal(both.includes("Content 0,100,900,200"), true);
+assert.equal(both.includes("Long 200,650,800,1100"), true);
+assert.deepEqual(both.filter((l) => l.startsWith("Done")), ["Done 200,1200,800,1300"]);
 "#,
         );
     }
