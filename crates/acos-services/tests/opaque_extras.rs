@@ -275,6 +275,7 @@ fn manifests() -> ManifestDb {
         providers: vec![],
         disabled: Default::default(),
         target_sdk: None,
+        component_splits: Default::default(),
     });
     db
 }
