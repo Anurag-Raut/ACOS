@@ -2178,7 +2178,9 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   and get the errno of the API 34 `MediaProvider`. An app without a permission
   uses its own files in the standard folders, `READ_MEDIA_*` adds the media of
   other apps, and all-files access opens the volume. The MediaStore provider
-  (`content://media/...`) shows the same files with the same owners.
+  (`content://media/...`) shows the same files with the same owners. Its insert
+  and update never replace a file: a used name gets a number (`report (1).txt`),
+  and a pending or trashed file has a hidden `.pending-` or `.trashed-` name.
 * **Change a storage permission during the run** with `system.permissions`
   `grant` or `revoke`, also for `android.permission.MANAGE_EXTERNAL_STORAGE`, or
   with the switch in the Settings app (attach `system.settings`; without it an

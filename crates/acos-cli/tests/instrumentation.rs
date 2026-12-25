@@ -145,3 +145,24 @@ fn the_fixture_failing_and_crashing_twins_are_never_a_pass() {
     assert!(raw.contains("INSTRUMENTATION_CODE: 0"), "{raw}");
     assert!(!crashing.status.success(), "a crashed test exits nonzero");
 }
+
+#[test]
+fn a_run_that_only_lists_the_tests_is_not_a_pass() {
+    let Some((app, test)) = fixtures("a_run_that_only_lists_the_tests_is_not_a_pass") else {
+        return;
+    };
+    let class = ["-e", "class", "dev.acos.fixtures.testlab.NegativeTest"];
+    let out = run_test("listed", &app, &test, &[&class[..], &["-e", "log", "true"]].concat());
+    let json = envelope(&out);
+    assert_eq!(json["ok"], false, "{json}");
+    assert_eq!(json["result"]["outcome"], "finished", "{json}");
+    assert_eq!(json["result"]["counts"]["passed"], 0, "{json}");
+    assert_eq!(json["result"]["tests"][0]["status"], "listed", "{json}");
+    assert!(
+        json["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.starts_with("listed, not run")),
+        "{json}"
+    );
+    assert!(!out.status.success(), "a list exits nonzero");
+}

@@ -1022,6 +1022,7 @@ mod tests {
             },
             outcome,
             events,
+            &[],
         )
     }
 

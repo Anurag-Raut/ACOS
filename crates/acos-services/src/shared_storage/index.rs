@@ -29,6 +29,21 @@ pub const MIME_UNKNOWN: &str = "application/octet-stream";
 const EACCES: i32 = rustix::io::Errno::ACCESS.raw_os_error();
 const EIO: i32 = rustix::io::Errno::IO.raw_os_error();
 const INVALID: i32 = 22;
+/// `SQLITE_CONSTRAINT`: `MediaProvider` lets the exception of SQLite reach the app.
+pub(crate) const CONSTRAINT: i32 = 19;
+/// `FileUtils.DEFAULT_DURATION_PENDING`, in seconds.
+const PENDING_SECONDS: i64 = 7 * 24 * 60 * 60;
+/// `FileUtils.DEFAULT_DURATION_TRASHED`, in seconds.
+const TRASHED_SECONDS: i64 = 30 * 24 * 60 * 60;
+/// `MediaProvider.sPlacementColumns` that an app may change.
+const PLACEMENT_COLUMNS: [&str; 6] = [
+    "relative_path",
+    "_display_name",
+    "display_name",
+    "mime_type",
+    "is_pending",
+    "is_trashed",
+];
 
 /// Columns to insert or update.
 pub type Values = BTreeMap<String, String>;
@@ -103,6 +118,20 @@ pub struct QueryOptions {
     pub limit: Option<i64>,
     /// Row offset.
     pub offset: Option<i64>,
+    /// `QUERY_ARG_MATCH_TRASHED` of a collection query.
+    pub match_trashed: MatchTrashed,
+}
+
+/// `MediaStore.MATCH_*` for trashed rows. An item URI always reaches its row.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MatchTrashed {
+    /// `MATCH_DEFAULT` and `MATCH_EXCLUDE`.
+    #[default]
+    Exclude,
+    /// `MATCH_INCLUDE`.
+    Include,
+    /// `MATCH_ONLY`.
+    Only,
 }
 
 /// Every column of `MediaStore` for files. ACOS does not extract media metadata,
@@ -341,10 +370,55 @@ impl Row {
             "is_notification" => audio_in("Notifications"),
             "is_audiobook" => audio_in("Audiobooks"),
             "is_recording" => audio_in("Recordings"),
-            "is_trashed" | "is_favorite" | "is_drm" | "_user_id" => SqlValue::Integer(0),
+            "is_trashed" => SqlValue::Integer(i64::from(self.trashed())),
+            "date_expires" => {
+                expiring(&self.rel).map_or(SqlValue::Null, |file| SqlValue::Integer(file.expires))
+            }
+            "is_favorite" | "is_drm" | "_user_id" => SqlValue::Integer(0),
             _ => SqlValue::Null,
         }
     }
+}
+
+impl Row {
+    /// `is_trashed`.
+    #[must_use]
+    pub fn trashed(&self) -> bool {
+        is_trashed(&self.rel)
+    }
+}
+
+/// The parts of the name of a pending or trashed file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Expiring<'a> {
+    trashed: bool,
+    expires: i64,
+    name: &'a str,
+}
+
+/// `FileUtils.PATTERN_EXPIRES_FILE`. MediaStore keeps a pending or trashed file as
+/// `.pending-<seconds>-<name>` or `.trashed-<seconds>-<name>`, so it does not use
+/// the name that the app sees.
+fn expiring(rel: &str) -> Option<Expiring<'_>> {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    let (kind, rest) = name.strip_prefix('.')?.split_once('-')?;
+    let (expires, name) = rest.split_once('-')?;
+    let trashed = kind.eq_ignore_ascii_case("trashed");
+    if !(trashed || kind.eq_ignore_ascii_case("pending"))
+        || name.is_empty()
+        || !expires.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(Expiring {
+        trashed,
+        expires: expires.parse().ok()?,
+        name,
+    })
+}
+
+pub(super) fn is_trashed(rel: &str) -> bool {
+    expiring(rel).is_some_and(|file| file.trashed)
 }
 
 fn is_download(rel: &str) -> bool {
@@ -422,7 +496,9 @@ fn row_from(values: &[SqlValue]) -> Row {
 }
 
 fn display_name(rel: &str) -> String {
-    rel.rsplit('/').next().unwrap_or(rel).to_string()
+    expiring(rel)
+        .map_or_else(|| rel.rsplit('/').next().unwrap_or(rel), |file| file.name)
+        .to_string()
 }
 
 fn relative_path(rel: &str) -> String {
@@ -525,24 +601,163 @@ pub fn mime_of_name(rel: &str) -> Option<&'static str> {
     }
 }
 
-fn collection_for(row: &Row) -> &'static str {
-    match row.media_type {
-        TYPE_IMAGE => "images",
-        TYPE_AUDIO => "audio",
-        TYPE_VIDEO => "video",
-        _ => {
-            if is_download(&row.rel) {
-                "downloads"
-            } else {
-                "file"
+/// `MediaProvider.acceptWithExpansion`: the URIs that name one row, on the primary
+/// volume and on the `external` view of all volumes.
+fn change_uris(id: i64, media_type: i64, download: bool) -> Vec<String> {
+    let mut uris = Vec::new();
+    for volume in ["external_primary", "external"] {
+        let root = format!("content://media/{volume}");
+        match media_type {
+            TYPE_AUDIO => {
+                uris.push(format!("{root}/audio/media/{id}"));
+                for view in ["genres", "playlists", "artists", "albums"] {
+                    uris.push(format!("{root}/audio/{view}"));
+                }
+            }
+            TYPE_VIDEO => uris.push(format!("{root}/video/media/{id}")),
+            TYPE_IMAGE => uris.push(format!("{root}/images/media/{id}")),
+            TYPE_PLAYLIST => uris.push(format!("{root}/audio/playlists/{id}")),
+            _ => {}
+        }
+        uris.push(format!("{root}/file/{id}"));
+        if download {
+            uris.push(format!("{root}/downloads/{id}"));
+        }
+    }
+    uris
+}
+
+/// `FileUtils.trimFilename` for the 255 bytes of a file name.
+fn trim_name(name: &str) -> String {
+    if name.len() <= 255 {
+        return name.to_string();
+    }
+    let mut chars: Vec<char> = name.chars().collect();
+    while chars.iter().map(|c| c.len_utf8()).sum::<usize>() > 252 {
+        chars.remove(chars.len() / 2);
+    }
+    let middle = chars.len() / 2;
+    chars.splice(middle..middle, "...".chars());
+    chars.into_iter().collect()
+}
+
+/// `FileUtils.sanitizeDisplayName` with `rewriteHiddenFileName`.
+fn sanitize_name(name: &str) -> String {
+    if name.is_empty() {
+        return "(invalid)".into();
+    }
+    if name.starts_with('.') {
+        return format!("_{name}");
+    }
+    let valid: String = name
+        .chars()
+        .map(|c| if c == '/' || !paths::is_fat_char(c) { '_' } else { c })
+        .collect();
+    trim_name(&valid)
+}
+
+/// `FileUtils.splitFileName`: a name whose extension does not say the MIME type
+/// keeps it as a part of the name and gets the extension of the MIME type.
+fn split_file_name(mime: &str, name: &str) -> (String, String) {
+    let extension = extension_of_mime(mime);
+    match name.rsplit_once('.').filter(|(stem, _)| !stem.is_empty()) {
+        Some((stem, own))
+            if mime_of_name(name).unwrap_or(MIME_UNKNOWN).eq_ignore_ascii_case(mime)
+                || extension.is_some_and(|extension| extension.eq_ignore_ascii_case(own)) =>
+        {
+            (stem.into(), own.into())
+        }
+        _ => (name.into(), extension.unwrap_or("").into()),
+    }
+}
+
+fn join_path(directory: &str, stem: &str, extension: &str) -> String {
+    let slash = if directory.is_empty() { "" } else { "/" };
+    let dot = if extension.is_empty() { "" } else { "." };
+    format!("{directory}{slash}{stem}{dot}{extension}")
+}
+
+/// `FileUtils.buildUniqueNameIterator`: `IMG_1001`, `IMG_20190102_030405~2` in a
+/// `DCIM` directory, else `name (1)`.
+fn candidate_names(directory: &str, stem: &str) -> Box<dyn Iterator<Item = String>> {
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    if directory.split('/').any(|name| name == "DCIM") {
+        if let Some((prefix, number)) = stem.split_at_checked(4) {
+            let strict = prefix
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_');
+            if strict && number.len() == 4 && digits(number) {
+                let prefix = prefix.to_string();
+                let first = number.parse().unwrap_or(0);
+                return Box::new((first..=9999).map(move |number: u32| format!("{prefix}{number:04}")));
+            }
+        }
+        let (prefix, copy) = match stem.split_once('~') {
+            Some((prefix, copy)) => (prefix, Some(copy)),
+            None => (stem, None),
+        };
+        let parts: Vec<&str> = prefix.split('_').collect();
+        if let (["IMG" | "MVIMG" | "VID", date, time], true) =
+            (parts.as_slice(), copy.is_none_or(digits))
+        {
+            if date.len() == 8 && digits(date) && time.len() == 6 && digits(time) {
+                let prefix = prefix.to_string();
+                let first = copy.map_or(1, |copy| copy.parse().unwrap_or(100));
+                return Box::new((first..=99).map(move |copy: u32| match copy {
+                    1 => prefix.clone(),
+                    _ => format!("{prefix}~{copy}"),
+                }));
             }
         }
     }
+    let stem = stem.to_string();
+    Box::new((0..32).map(move |copy: u32| match copy {
+        0 => stem.clone(),
+        _ => format!("{stem} ({copy})"),
+    }))
+}
+
+/// Where MediaStore puts a file: `MediaProvider.ensureFileColumns` before the name
+/// is made unique.
+struct Placement {
+    directory: String,
+    stem: String,
+    extension: String,
+}
+
+/// The columns that decide a [`Placement`].
+struct PlacementValues<'a> {
+    relative_path: &'a str,
+    name: &'a str,
+    mime: &'a str,
+    /// `(is_trashed, date_expires)` of a pending or trashed file.
+    hidden: Option<(bool, i64)>,
+    /// The path before the change. Its directory stays valid.
+    current: Option<&'a str>,
 }
 
 impl SharedStorage {
     fn database(&self) -> Result<&Database, i32> {
         self.db.as_ref().ok_or(EIO)
+    }
+
+    /// Run `op` in one exclusive transaction of the index: an error of `op` leaves
+    /// every row as it was.
+    pub(super) fn transaction<T>(
+        &mut self,
+        op: impl FnOnce(&mut Self) -> Result<T, i32>,
+    ) -> Result<T, i32> {
+        let run = |storage: &Self, sql: &str| {
+            storage.database()?.execute(sql, &[], false).map_err(|_| EIO)
+        };
+        run(self, "BEGIN EXCLUSIVE")?;
+        let result = op(self).and_then(|value| run(self, "COMMIT").map(|_| value));
+        if result.is_err() {
+            if let Err(code) = run(self, "ROLLBACK") {
+                eprintln!("acos-services: cannot roll back the shared storage index: errno {code}");
+            }
+        }
+        result
     }
 
     fn volume_dir(&self) -> Result<std::path::PathBuf, i32> {
@@ -644,7 +859,7 @@ impl SharedStorage {
         let mime = if mime.is_empty() { MIME_UNKNOWN } else { mime };
         let sql = "INSERT INTO files (rel, owner_package_name, media_type, mime_type, \
             _display_name, relative_path, _data, date_added, date_modified, _size, is_pending) \
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0)";
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)";
         let id = self
             .database()?
             .execute_for_last_inserted_row_id(
@@ -660,6 +875,7 @@ impl SharedStorage {
                     SqlValue::Integer(now),
                     SqlValue::Integer(modified),
                     SqlValue::Integer(size.max(0)),
+                    SqlValue::Integer(i64::from(expiring(rel).is_some_and(|file| !file.trashed))),
                 ],
             )
             .map_err(|_| EIO)?;
@@ -674,6 +890,14 @@ impl SharedStorage {
                 &[SqlValue::Text(rel.to_string())],
                 false,
             )
+            .map_err(|_| EIO)?;
+        Ok(())
+    }
+
+    /// Remove one row.
+    pub(super) fn drop_row(&mut self, id: i64) -> Result<(), i32> {
+        self.database()?
+            .execute("DELETE FROM files WHERE _id = ?1", &[SqlValue::Integer(id)], false)
             .map_err(|_| EIO)?;
         Ok(())
     }
@@ -694,11 +918,13 @@ impl SharedStorage {
             .collect())
     }
 
-    /// Move the row of an id to a new relative path.
-    pub(super) fn move_row(&mut self, id: i64, new_rel: &str) -> Result<(), i32> {
-        let mime = mime_of_name(new_rel).unwrap_or(MIME_UNKNOWN);
+    /// Move the row of an id to a new relative path. `mime` is the type of a name
+    /// that does not say one. A name of a pending or trashed file sets the flag.
+    pub(super) fn move_row(&mut self, id: i64, new_rel: &str, mime: &str) -> Result<(), i32> {
+        let mime = mime_of_name(new_rel).unwrap_or(mime);
         let sql = "UPDATE files SET rel = ?1, _display_name = ?2, relative_path = ?3, \
-            _data = ?4, mime_type = ?5, media_type = ?6 WHERE _id = ?7";
+            _data = ?4, mime_type = ?5, media_type = ?6, \
+            is_pending = COALESCE(?7, is_pending) WHERE _id = ?8";
         self.database()?
             .execute(
                 sql,
@@ -709,6 +935,9 @@ impl SharedStorage {
                     SqlValue::Text(data_path(new_rel)),
                     SqlValue::Text(mime.to_string()),
                     SqlValue::Integer(media_type_of(mime)),
+                    expiring(new_rel).map_or(SqlValue::Null, |file| {
+                        SqlValue::Integer(i64::from(!file.trashed))
+                    }),
                     SqlValue::Integer(id),
                 ],
                 false,
@@ -770,39 +999,46 @@ impl SharedStorage {
         });
     }
 
-    /// Queue the notifications for one row.
+    /// Notify the observers of one row. A file without a row has no URI.
     pub(crate) fn notify_row(&mut self, rel: &str, flags: i32) {
         if self.observers.is_empty() {
             return;
         }
-        let row = self.row_at(rel).ok().flatten();
-        let (collection, id) = match &row {
-            Some(row) => (collection_for(row), Some(row.id)),
-            None => {
-                let mime = mime_of_name(rel).unwrap_or(MIME_UNKNOWN);
-                let collection = match media_type_of(mime) {
-                    TYPE_IMAGE => "images",
-                    TYPE_AUDIO => "audio",
-                    TYPE_VIDEO => "video",
-                    _ if is_download(rel) => "downloads",
-                    _ => "file",
-                };
-                (collection, None)
-            }
-        };
-        let mut uris = vec![
-            format!("content://media/external/{collection}/media"),
-            format!("content://media/external/{collection}"),
-        ];
-        if let Some(id) = id {
-            uris.push(format!("content://media/external/{collection}/media/{id}"));
+        if let Some(row) = self.row_at(rel).ok().flatten() {
+            self.notify(&row, flags);
         }
-        uris.push(format!("content://media/external/file/{}", data_path(rel)));
-        let flags = match flags {
-            NOTIFY_INSERT | NOTIFY_UPDATE | NOTIFY_DELETE => flags,
-            _ => NOTIFY_UPDATE,
+    }
+
+    /// Notify the observers of a row that the caller holds.
+    pub(super) fn notify(&mut self, row: &Row, flags: i32) {
+        self.queue_change(MediaChange {
+            uris: change_uris(row.id, row.media_type, is_download(&row.rel)),
+            flags,
+        });
+    }
+
+    /// `MediaProvider`'s `OnFilesChangeListener.onUpdate`: a row that changes its
+    /// media type notifies the old and the new collection.
+    pub(super) fn notify_update(&mut self, old: &Row, new_rel: &str) {
+        if self.observers.is_empty() {
+            return;
+        }
+        let Some(new) = self.row_at(new_rel).ok().flatten() else {
+            return;
         };
-        self.queue_change(MediaChange { uris, flags });
+        let download = is_download(&old.rel) || is_download(&new.rel);
+        let mut uris = change_uris(old.id, old.media_type, download);
+        if new.media_type != old.media_type {
+            for uri in change_uris(old.id, new.media_type, download) {
+                if !uris.contains(&uri) {
+                    uris.push(uri);
+                }
+            }
+        }
+        self.queue_change(MediaChange {
+            uris,
+            flags: NOTIFY_UPDATE,
+        });
     }
 
     /// Every row of the index.
@@ -842,8 +1078,14 @@ impl SharedStorage {
             if !in_collection || id.is_some_and(|wanted| wanted != row.id) {
                 return false;
             }
+            let trashed = match options.match_trashed {
+                _ if id.is_some() => true,
+                MatchTrashed::Include => true,
+                MatchTrashed::Exclude => !row.trashed(),
+                MatchTrashed::Only => row.trashed(),
+            };
             let owner = row.owner.as_deref();
-            (!row.pending || caller.owns(owner)) && caller.can_read(owner, row.media_type)
+            trashed && (!row.pending || caller.owns(owner)) && caller.can_read(owner, row.media_type)
         });
         if options == &QueryOptions::default() {
             return Ok(rows);
@@ -872,9 +1114,6 @@ impl SharedStorage {
                 self.set_owner(id, owner)
                     .map_err(|code| StorageError::new(code, "cannot set owner"))?;
             }
-        }
-        if values.get("is_pending").is_some_and(|value| parse_bool(value)) {
-            self.set_pending(id, true)?;
         }
         self.notify_row(&rel, NOTIFY_INSERT);
         Ok(id)
@@ -905,7 +1144,10 @@ impl SharedStorage {
         Ok(rows)
     }
 
-    /// Update rows from MediaStore update values.
+    /// Update rows from MediaStore update values, as `MediaProvider.updateInternal`.
+    ///
+    /// A change of a placement column gives the file one new path. The file moves
+    /// once, and the row changes in the same step.
     pub fn update_rows(
         &mut self,
         caller: &StorageCaller,
@@ -914,54 +1156,99 @@ impl SharedStorage {
         options: &QueryOptions,
         values: &Values,
     ) -> StorageResult<usize> {
-        let rows = self.writable_rows(caller, collection, id, options)?;
-        let mut changed = 0;
-        for row in rows {
-            if let Some(pending) = values.get("is_pending") {
-                self.set_pending(row.id, parse_bool(pending))?;
-            }
-            if let Some(name) = values.get("_display_name").or_else(|| values.get("display_name")) {
-                let parent = row.rel.rsplit_once('/').map_or("", |(parent, _)| parent);
-                let new_rel = if parent.is_empty() {
-                    name.clone()
-                } else {
-                    format!("{parent}/{name}")
-                };
-                if new_rel != row.rel {
-                    if caller.target_sdk >= 29 && !caller.all_files && row.rel != new_rel {
-                        let old_parent = relative_path(&row.rel);
-                        let new_parent = relative_path(&new_rel);
-                        if old_parent != new_parent {
-                            return Err(StorageError::invalid("Invalid display name"));
-                        }
-                    }
-                    let _ = self.move_file(&row.rel, &new_rel);
-                    self.move_row(row.id, &new_rel)
-                        .map_err(|code| StorageError::new(code, "cannot move row"))?;
-                }
-            }
-            if let Some(rel) = values.get("relative_path") {
-                let clean = rel.trim_matches('/');
-                let name = values
-                    .get("_display_name")
-                    .cloned()
-                    .unwrap_or_else(|| row.display_name.clone());
-                let new_rel = if clean.is_empty() || clean == "." {
-                    name
-                } else {
-                    format!("{clean}/{name}")
-                };
-                if new_rel != row.rel {
-                    let _ = self.make_directories(clean);
-                    self.move_file(&row.rel, &new_rel)
-                        .map_err(|code| StorageError::new(code, "cannot move file"))?;
-                    self.move_row(row.id, &new_rel)
-                        .map_err(|code| StorageError::new(code, "cannot move row"))?;
-                }
-            }
-            changed += 1;
+        let placed = PLACEMENT_COLUMNS.iter().any(|column| values.contains_key(*column));
+        if placed && id.is_none() {
+            return Err(StorageError::invalid(format!(
+                "Movement of content://media/external/{}/media which isn't part of \
+                 well-defined collection not allowed",
+                collection.segment()
+            )));
         }
-        Ok(changed)
+        let rows = self.writable_rows(caller, collection, id, options)?;
+        for row in &rows {
+            let rel = if placed {
+                self.place_again(caller, collection, row, values)?
+            } else {
+                row.rel.clone()
+            };
+            self.notify_update(row, &rel);
+        }
+        Ok(rows.len())
+    }
+
+    /// Give the file of `row` the place that `values` ask for, and return its path.
+    ///
+    /// A used name gets a number (`FileUtils.buildUniqueFile`), so the move never
+    /// replaces a file. A row without a file can still hold the new path. Then an
+    /// app that targets API 30 or higher gets the SQLite error, and an older app
+    /// replaces its own row (`MediaProvider.updateAllowingReplace`).
+    fn place_again(
+        &mut self,
+        caller: &StorageCaller,
+        collection: Collection,
+        row: &Row,
+        values: &Values,
+    ) -> StorageResult<String> {
+        let fail = |code: i32| {
+            let cause = std::io::Error::from_raw_os_error(code);
+            StorageError::new(code, format!("Failed to move {}: {cause}", data_path(&row.rel)))
+        };
+        let flag = |column: &str| values.get(column).map(|value| parse_bool(value));
+        let old = expiring(&row.rel);
+        let pending = flag("is_pending").unwrap_or(row.pending);
+        let trashed = !pending && flag("is_trashed").unwrap_or(row.trashed());
+        let expires = match old {
+            Some(old) if flag("is_pending").is_none() && flag("is_trashed").is_none() => old.expires,
+            _ if trashed => now_seconds() + TRASHED_SECONDS,
+            _ => now_seconds() + PENDING_SECONDS,
+        };
+        let value = |columns: &[&str], current: &str| {
+            let given = columns.iter().find_map(|column| values.get(*column));
+            given.cloned().unwrap_or_else(|| current.to_string())
+        };
+        let mime = value(&["mime_type"], &row.mime_type);
+        let place = self.place(
+            caller,
+            collection,
+            &PlacementValues {
+                relative_path: &value(&["relative_path"], &row.relative_path),
+                name: &value(&["_display_name", "display_name"], &row.display_name),
+                mime: &mime,
+                hidden: (pending || trashed).then_some((trashed, expires)),
+                current: Some(&row.rel),
+            },
+        )?;
+        let mut rel = join_path(&place.directory, &place.stem, &place.extension);
+        if !rel.eq_ignore_ascii_case(&row.rel) {
+            rel = self.unique_path(&place, false)?;
+        }
+        let present = self.file_facts(&row.rel).is_some();
+        let holder = self.row_at(&rel).map_err(fail)?.filter(|other| other.id != row.id);
+        if let Some(holder) = &holder {
+            let replaces = caller.target_sdk < 30 && present && caller.owns(holder.owner.as_deref());
+            if !replaces {
+                return Err(StorageError::new(
+                    CONSTRAINT,
+                    "UNIQUE constraint failed: files._data (code 2067 SQLITE_CONSTRAINT_UNIQUE)",
+                ));
+            }
+        }
+        if rel != row.rel {
+            self.make_directories(&place.directory).map_err(fail)?;
+        }
+        self.relocate(&row.rel, &rel, false, |storage| {
+            if let Some(holder) = &holder {
+                storage.drop_row(holder.id)?;
+            }
+            storage.move_row(row.id, &rel, &mime)?;
+            storage.set_pending(row.id, pending)
+        })
+        .map_err(fail)?;
+        if let Some(holder) = &holder {
+            self.notify(holder, NOTIFY_DELETE);
+        }
+        self.refresh(&rel);
+        Ok(rel)
     }
 
     /// Delete rows from MediaStore.
@@ -973,15 +1260,13 @@ impl SharedStorage {
         options: &QueryOptions,
     ) -> StorageResult<usize> {
         let rows = self.writable_rows(caller, collection, id, options)?;
-        let mut deleted = 0;
-        for row in rows {
-            self.notify_row(&row.rel, NOTIFY_DELETE);
-            let _ = self.remove_file(&row.rel);
-            self.drop_row_at(&row.rel)
-                .map_err(|code| StorageError::new(code, "cannot delete row"))?;
-            deleted += 1;
+        for row in &rows {
+            self.remove_file(&row.rel).map_err(|code| {
+                let cause = std::io::Error::from_raw_os_error(code);
+                StorageError::new(code, format!("Failed to delete {}: {cause}", data_path(&row.rel)))
+            })?;
         }
-        Ok(deleted)
+        Ok(rows.len())
     }
 
     /// `MediaStore.scanFile`: index a file that the caller may see, and refresh
@@ -1024,65 +1309,79 @@ impl SharedStorage {
         self.drop_row_at(rel).map_err(fail)
     }
 
-    fn set_pending(&mut self, id: i64, pending: bool) -> StorageResult<()> {
-        self.database()
-            .map_err(|code| StorageError::new(code, "shared storage is not open"))?
+    fn set_pending(&mut self, id: i64, pending: bool) -> Result<(), i32> {
+        self.database()?
             .execute(
                 "UPDATE files SET is_pending = ?1 WHERE _id = ?2",
                 &[SqlValue::Integer(i64::from(pending)), SqlValue::Integer(id)],
                 false,
             )
-            .map_err(|error| StorageError::new(error.code, error.message))?;
+            .map_err(|_| EIO)?;
         Ok(())
     }
 
+    /// The path of a new row. Only a legacy app with the write grant and an app with
+    /// all-files access may name a raw path: any other app would become the owner of
+    /// a file that it did not make. API 34 refuses the column, and an older target
+    /// loses it.
     fn resolve_insert_path(
         &mut self,
         caller: &StorageCaller,
         collection: Collection,
         values: &Values,
     ) -> StorageResult<String> {
-        if values.contains_key("_data") {
-            let data = values.get("_data").map_or("", String::as_str);
-            if let Some(rel) = paths::relative(data) {
-                if !rel.is_empty() {
-                    return Ok(rel);
-                }
+        if let Some(data) = values.get("_data") {
+            if caller.bypass(true) {
+                return paths::relative(data)
+                    .filter(|rel| !rel.is_empty())
+                    .ok_or_else(|| StorageError::new(1, "Invalid file path"));
             }
-            return Err(StorageError::new(1, "Invalid file path"));
+            if caller.target_sdk >= 34 {
+                return Err(StorageError::invalid("Mutation of _data is not allowed."));
+            }
         }
         let name = values
             .get("_display_name")
             .or_else(|| values.get("display_name"))
             .cloned()
-            .ok_or_else(|| StorageError::invalid("Missing display name"))?;
-        if name.is_empty() || name.contains('/') || name == "." || name == ".." {
-            return Err(StorageError::invalid("Invalid display name"));
-        }
-        let relative = values
-            .get("relative_path")
-            .cloned()
-            .unwrap_or_else(|| match collection {
-                Collection::Images => "Pictures/".into(),
-                Collection::Audio => "Music/".into(),
-                Collection::Video => "Movies/".into(),
-                Collection::Downloads | Collection::Files => "Download/".into(),
-            });
-        let relative = relative.trim_matches('/');
+            .unwrap_or_default();
         let mime = values
             .get("mime_type")
             .cloned()
             .or_else(|| mime_of_name(&name).map(str::to_string))
             .unwrap_or_else(|| MIME_UNKNOWN.into());
-        // `FileUtils.splitFileName`: a name whose extension does not say the MIME
-        // type gets the extension of the MIME type.
-        let name = match extension_of_mime(&mime) {
-            Some(extension) if mime_of_name(&name) != Some(mime.as_str()) => {
-                format!("{name}.{extension}")
-            }
-            _ => name,
+        let flag = |column: &str| values.get(column).is_some_and(|value| parse_bool(value));
+        let hidden = if flag("is_pending") {
+            Some((false, now_seconds() + PENDING_SECONDS))
+        } else if flag("is_trashed") {
+            Some((true, now_seconds() + TRASHED_SECONDS))
+        } else {
+            None
         };
-        let media_type = media_type_of(&mime);
+        let place = self.place(
+            caller,
+            collection,
+            &PlacementValues {
+                relative_path: values.get("relative_path").map_or("", String::as_str),
+                name: &name,
+                mime: &mime,
+                hidden,
+                current: None,
+            },
+        )?;
+        self.unique_path(&place, true)
+    }
+
+    /// `MediaProvider.ensureFileColumns`: check that the caller may put this file in
+    /// this directory of this collection, and make its name valid.
+    fn place(
+        &mut self,
+        caller: &StorageCaller,
+        collection: Collection,
+        wanted: &PlacementValues<'_>,
+    ) -> StorageResult<Placement> {
+        let mime = wanted.mime;
+        let media_type = media_type_of(mime);
         let fits = match collection {
             Collection::Images => media_type == TYPE_IMAGE,
             Collection::Audio => media_type == TYPE_AUDIO,
@@ -1097,6 +1396,40 @@ impl SharedStorage {
                 collection.segment().trim_end_matches('s')
             )));
         }
+        let relative = if wanted.relative_path.is_empty() {
+            match collection {
+                Collection::Images => "Pictures",
+                Collection::Audio => "Music",
+                Collection::Video => "Movies",
+                Collection::Downloads | Collection::Files => "Download",
+            }
+        } else {
+            wanted.relative_path
+        };
+        let directory = relative
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .map(sanitize_name)
+            .collect::<Vec<_>>()
+            .join("/");
+        let name = if wanted.name.is_empty() {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_millis())
+                .to_string()
+        } else {
+            sanitize_name(wanted.name)
+        };
+        let name = match wanted.hidden {
+            Some((trashed, expires)) => {
+                let kind = if trashed { "trashed" } else { "pending" };
+                trim_name(&format!(".{kind}-{expires}-{name}"))
+            }
+            None => name,
+        };
+        let (stem, extension) = split_file_name(mime, &name);
+
+        let current = wanted.current.map(|rel| rel.rsplit_once('/').map_or("", |(parent, _)| parent));
         let allowed: &[&str] = match (collection, media_type) {
             (Collection::Downloads, _) => &["Download"],
             (_, TYPE_IMAGE) => &["DCIM", "Pictures"],
@@ -1112,12 +1445,15 @@ impl SharedStorage {
             ],
             _ => &["Download", "Documents"],
         };
-        let top = relative.split('/').next().unwrap_or("");
+        let top = directory.split('/').next().unwrap_or("");
         let in_shared = collection == Collection::Files
             && ["Download", "Documents"].iter().any(|name| name.eq_ignore_ascii_case(top));
+        let owner = paths::owner_of_path(&directory);
         if !caller.bypass(true)
+            && current != Some(directory.as_str())
             && !in_shared
             && !allowed.iter().any(|name| name.eq_ignore_ascii_case(top))
+            && !paths::is_media_directory_of(&directory, &caller.package)
         {
             return Err(StorageError::invalid(format!(
                 "Primary directory {top} not allowed for \
@@ -1126,31 +1462,44 @@ impl SharedStorage {
                 allowed.join(", ")
             )));
         }
-        self.unique_path(relative, &name)
+        let foreign = |owner: Option<&str>| owner.is_some_and(|owner| owner != caller.package);
+        let before = current.and_then(paths::owner_of_path);
+        if !caller.all_files && before != owner && (foreign(before) || foreign(owner)) {
+            return Err(StorageError::invalid(format!(
+                "Changing ownership from {} to {} not allowed",
+                data_path(current.unwrap_or("")),
+                data_path(&directory)
+            )));
+        }
+        let directory = self
+            .stored_name(&directory)
+            .map_err(|code| StorageError::new(code, "shared storage is not open"))?;
+        Ok(Placement {
+            directory,
+            stem,
+            extension,
+        })
     }
 
-    /// `FileUtils.buildUniqueFile`: `name.ext`, then `name (1).ext` and so on.
-    fn unique_path(&mut self, relative: &str, name: &str) -> StorageResult<String> {
-        self.volume()
-            .map_err(|code| StorageError::new(code, "shared storage is not open"))?;
-        let (stem, extension) = name
-            .rsplit_once('.')
-            .map_or((name, String::new()), |(stem, ext)| (stem, format!(".{ext}")));
-        for number in 0..32 {
-            let rel = if number == 0 {
-                format!("{relative}/{name}")
-            } else {
-                format!("{relative}/{stem} ({number}){extension}")
-            };
-            let taken = self.file_facts(&rel).is_some()
-                || self.row_at(&rel).map_err(|code| StorageError::new(code, "index"))?.is_some();
+    /// `FileUtils.buildUniqueFile`: the first candidate name that no file uses.
+    /// `rows` also counts a row whose file does not exist yet.
+    fn unique_path(&mut self, place: &Placement, rows: bool) -> StorageResult<String> {
+        let fail = |code| StorageError::new(code, "cannot look up a file name");
+        for stem in candidate_names(&place.directory, &place.stem) {
+            let rel = join_path(&place.directory, &stem, &place.extension);
+            let stored = self.stored_name(&rel).map_err(fail)?;
+            let taken = self.exists(&stored).map_err(fail)?
+                || (rows && self.row_at(&rel).map_err(fail)?.is_some());
             if !taken {
                 return Ok(rel);
             }
         }
         Err(StorageError::new(
             INVALID,
-            format!("Failed to build unique file: {relative}/{name}"),
+            format!(
+                "Failed to build unique file: {}",
+                join_path(&place.directory, &place.stem, &place.extension)
+            ),
         ))
     }
 }

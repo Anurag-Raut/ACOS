@@ -79,11 +79,11 @@ fn run(root: &ArtRoot, opts: &InstrumentOpts) -> Result<Report> {
     });
     let result = crate::launch::launch(root, &launch)?;
     if run.finished() {
-        return Ok(Report::new(&plan, RunOutcome::Finished, &run.events()));
+        return Ok(Report::new(&plan, RunOutcome::Finished, &run.events(), &opts.args));
     }
     let code = result.code.clone().unwrap_or_default();
     if result.outcome == Outcome::Timeout {
-        return Ok(Report::new(&plan, RunOutcome::TimedOut, &run.events()));
+        return Ok(Report::new(&plan, RunOutcome::TimedOut, &run.events(), &opts.args));
     }
     if result.outcome == Outcome::Unsupported && !result.application_created {
         let detail = result.notes.last().cloned().unwrap_or_default();
@@ -95,7 +95,7 @@ fn run(root: &ArtRoot, opts: &InstrumentOpts) -> Result<Report> {
         ));
     }
     run.process_died();
-    let mut report = Report::new(&plan, RunOutcome::Crashed, &run.events());
+    let mut report = Report::new(&plan, RunOutcome::Crashed, &run.events(), &opts.args);
     if let Some(reason) = report.reason.as_mut() {
         reason.push_str(&format!(" ({code})"));
     }

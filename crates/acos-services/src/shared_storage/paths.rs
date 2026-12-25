@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, ResolveFlags};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, RenameFlags, ResolveFlags};
 use rustix::io::Errno;
 
 use super::index::{self, Row};
@@ -169,10 +169,33 @@ fn is_own_media(rel: &str, caller: &StorageCaller) -> bool {
 /// `FileUtils.buildValidFatFilename` changes none of the names of the path.
 fn is_sanitary(rel: &str) -> bool {
     parts(rel).iter().all(|name| {
-        !name.chars().any(|c| {
-            c <= '\u{1f}' || matches!(c, '"' | '*' | ':' | '<' | '>' | '?' | '\\' | '|' | '\u{7f}')
-        })
+        name.chars().all(is_fat_char)
     })
+}
+
+/// `FileUtils.isValidFatFilenameChar` for a character of one name of a path.
+pub(super) fn is_fat_char(c: char) -> bool {
+    c > '\u{1f}' && !matches!(c, '"' | '*' | ':' | '<' | '>' | '?' | '\\' | '|' | '\u{7f}')
+}
+
+/// `FileUtils.extractPathOwnerPackageName`: the package whose `Android/data`,
+/// `Android/media` or `Android/obb` directory holds this path.
+pub(super) fn owner_of_path(rel: &str) -> Option<&str> {
+    match parts(rel).as_slice() {
+        [android, kind, package, ..]
+            if android.eq_ignore_ascii_case("Android")
+                && ["data", "media", "obb"].iter().any(|name| name.eq_ignore_ascii_case(kind)) =>
+        {
+            Some(package)
+        }
+        _ => None,
+    }
+}
+
+/// `isExternalMediaDirectory` for the directory of the caller.
+pub(super) fn is_media_directory_of(directory: &str, package: &str) -> bool {
+    parts(directory).get(1).is_some_and(|kind| kind.eq_ignore_ascii_case("media"))
+        && owner_of_path(directory) == Some(package)
 }
 
 fn errno(error: Errno) -> i32 {
@@ -240,6 +263,15 @@ impl SharedStorage {
         match FileType::from_raw_mode(stat.st_mode) {
             FileType::RegularFile | FileType::Directory => Ok(stat),
             _ => Err(ENOENT),
+        }
+    }
+
+    /// Whether a file or a directory has this name.
+    pub(super) fn exists(&mut self, rel: &str) -> Result<bool, i32> {
+        match self.lookup(rel) {
+            Ok(_) => Ok(true),
+            Err(ENOENT) => Ok(false),
+            Err(error) => Err(error),
         }
     }
 
@@ -523,19 +555,73 @@ impl SharedStorage {
         self.remove_file(rel)
     }
 
-    /// Delete a file and its row, with the notification.
+    /// Delete a file and its row as one step, with the notification.
     pub(super) fn remove_file(&mut self, rel: &str) -> Result<(), i32> {
-        let (parent, name) = self.parent_of(rel)?;
-        match rustix::fs::unlinkat(&parent, name.as_str(), AtFlags::empty()) {
-            Ok(()) | Err(Errno::NOENT) => {}
-            Err(error) => return Err(errno(error)),
-        }
-        self.notify_row(rel, NOTIFY_DELETE);
+        let row = self.row_at(rel)?;
+        self.transaction(|storage| {
+            storage.drop_row_at(rel)?;
+            let (parent, name) = match storage.parent_of(rel) {
+                Err(ENOENT) => return Ok(()),
+                other => other?,
+            };
+            match rustix::fs::unlinkat(&parent, name.as_str(), AtFlags::empty()) {
+                Ok(()) | Err(Errno::NOENT) => Ok(()),
+                Err(error) => Err(errno(error)),
+            }
+        })?;
         self.written.remove(rel);
-        self.drop_row_at(rel)
+        if let Some(row) = row {
+            self.notify(&row, NOTIFY_DELETE);
+        }
+        Ok(())
     }
 
-    /// `renameForFuse`.
+    /// Apply `rows` to the index and rename `from` to `to` as one step: an error
+    /// leaves the rows and the file as they were. Without `replace` a used name is
+    /// `EEXIST`. A missing `from` moves only the rows, as in `updateInternal`.
+    pub(super) fn relocate(
+        &mut self,
+        from: &str,
+        to: &str,
+        replace: bool,
+        rows: impl FnOnce(&mut Self) -> Result<(), i32>,
+    ) -> Result<(), i32> {
+        let rename = |storage: &mut Self, from: &str, to: &str, flags: RenameFlags| {
+            let (from_parent, from_name) = storage.parent_of(from)?;
+            let (to_parent, to_name) = storage.parent_of(to)?;
+            rustix::fs::renameat_with(
+                &from_parent,
+                from_name.as_str(),
+                &to_parent,
+                to_name.as_str(),
+                flags,
+            )
+            .map_err(errno)
+        };
+        let moves = from != to && self.exists(from)?;
+        let mut moved = false;
+        let result = self.transaction(|storage| {
+            rows(storage)?;
+            if moves {
+                let flags = if replace { RenameFlags::empty() } else { RenameFlags::NOREPLACE };
+                rename(storage, from, to, flags)?;
+                moved = true;
+            }
+            Ok(())
+        });
+        if result.is_err() && moved {
+            if let Err(code) = rename(self, to, from, RenameFlags::NOREPLACE) {
+                eprintln!("acos-services: cannot move {to} back to {from}: errno {code}");
+            }
+        }
+        if result.is_ok() && self.written.remove(from) {
+            self.written.insert(to.to_string());
+        }
+        result
+    }
+
+    /// `renameForFuse`. The rename may replace a file, but only one that the caller
+    /// may write. A file without a row has no owner, so it needs the bypass.
     pub fn rename(&mut self, caller: &StorageCaller, from: &str, to: &str) -> Result<(), i32> {
         let from = &self.stored_name(from)?;
         let to = &match to.rsplit_once('/') {
@@ -543,6 +629,9 @@ impl SharedStorage {
             Some((parent, name)) => format!("{}/{name}", self.stored_name(parent)?),
             None => to.to_string(),
         };
+        let stored = self.stored_name(to)?;
+        let replaces = stored != *from && self.exists(&stored)?;
+        let to = if replaces { &stored } else { to };
         let (from_parts, to_parts) = (parts(from), parts(to));
         if is_foreign_private(&from_parts, caller) || is_foreign_private(&to_parts, caller) {
             return Err(EACCES);
@@ -575,38 +664,41 @@ impl SharedStorage {
         } else if let Some(row) = self.row_at(from)? {
             moves.push((row, to.clone()));
         }
-        let replaced = if is_dir || from.eq_ignore_ascii_case(to) {
-            None
-        } else {
-            self.row_at(to)?
-        };
+        let mut replaced: Vec<Row> = Vec::new();
+        for (row, new) in &moves {
+            replaced.extend(self.row_at(new)?.filter(|other| other.id != row.id));
+        }
+        if !is_dir && moves.is_empty() {
+            replaced.extend(self.row_at(to)?);
+        }
         if !private && !bypass {
-            let mut all_allowed = moves.iter().all(|(row, new)| {
+            let all_allowed = moves.iter().all(|(row, new)| {
                 let mime = index::mime_of_name(new).unwrap_or(index::MIME_UNKNOWN);
                 caller.can_write(row.owner.as_deref())
                     && (mime_fits(new, mime) || is_own_media(new, caller))
-            });
-            if let Some(row) = &replaced {
-                all_allowed &= caller.can_write(row.owner.as_deref());
-            }
-            if !all_allowed || (!is_dir && moves.is_empty()) {
+            }) && replaced.iter().all(|row| caller.can_write(row.owner.as_deref()));
+            let unknown = !is_dir && replaces && replaced.is_empty() && !self.is_dir(to)?;
+            if !all_allowed || unknown || (!is_dir && moves.is_empty()) {
                 return Err(EPERM);
             }
         }
-        let (from_parent, from_name) = self.parent_of(from)?;
-        let (to_parent, to_name) = self.parent_of(to)?;
-        rustix::fs::renameat(&from_parent, from_name.as_str(), &to_parent, to_name.as_str())
-            .map_err(errno)?;
-        if replaced.is_some() {
-            self.drop_row_at(to)?;
+        self.relocate(from, to, true, |storage| {
+            for row in &replaced {
+                storage.drop_row(row.id)?;
+            }
+            for (row, new) in &moves {
+                storage.move_row(row.id, new, index::MIME_UNKNOWN)?;
+            }
+            Ok(())
+        })?;
+        for row in &replaced {
+            self.notify(row, NOTIFY_DELETE);
         }
         for (row, new) in moves {
-            self.notify_row(&row.rel, NOTIFY_DELETE);
             if self.written.remove(&row.rel) {
                 self.written.insert(new.clone());
             }
-            self.move_row(row.id, &new)?;
-            self.notify_row(&new, NOTIFY_INSERT);
+            self.notify_update(&row, &new);
         }
         Ok(())
     }
@@ -631,7 +723,7 @@ impl SharedStorage {
             let mut names = HashSet::new();
             for (path, (owner, media_type, pending)) in self.visibility_rows(rel)? {
                 if caller.can_read(owner.as_deref(), media_type)
-                    && (!pending || caller.owns(owner.as_deref()))
+                    && (!(pending || index::is_trashed(&path)) || caller.owns(owner.as_deref()))
                 {
                     names.insert(path);
                 }
@@ -752,23 +844,6 @@ impl SharedStorage {
                 Ok(()) | Err(Errno::EXIST) => {}
                 Err(error) => return Err(errno(error)),
             }
-        }
-        Ok(())
-    }
-
-    /// Rename a file for the provider, after its own checks.
-    pub(crate) fn move_file(&mut self, from: &str, to: &str) -> Result<(), i32> {
-        if let Some((parent, _)) = to.rsplit_once('/') {
-            self.make_directories(parent)?;
-        }
-        let (from_parent, from_name) = self.parent_of(from)?;
-        let (to_parent, to_name) = self.parent_of(to)?;
-        match rustix::fs::renameat(&from_parent, from_name.as_str(), &to_parent, to_name.as_str()) {
-            Ok(()) | Err(Errno::NOENT) => {}
-            Err(error) => return Err(errno(error)),
-        }
-        if self.written.remove(from) {
-            self.written.insert(to.to_string());
         }
         Ok(())
     }

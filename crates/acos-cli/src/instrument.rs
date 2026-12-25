@@ -224,6 +224,7 @@ fn envelope(request_id: &str, report: &Report, artifacts: &Path, wall_ms: u64) -
         "error": report.count(TestStatus::Error),
         "ignored": report.count(TestStatus::Ignored),
         "assumption_failed": report.count(TestStatus::AssumptionFailed),
+        "listed": report.count(TestStatus::Listed),
         "no_result": report.count(TestStatus::NoResult),
     });
     let result = json!({
@@ -340,6 +341,7 @@ fn print_summary(report: &Report, artifacts: &Path) {
             TestStatus::Error => "ERROR",
             TestStatus::Ignored => "IGNORED",
             TestStatus::AssumptionFailed => "ASSUMPTION",
+            TestStatus::Listed => "LISTED",
             TestStatus::NoResult => "NO RESULT",
         };
         println!("{status:<10} {}#{}", test.class, test.method);
@@ -365,6 +367,10 @@ mod tests {
     use acos_services::instrumentation::{Plan, TextBundle, WatcherEvent};
 
     fn report(outcome: RunOutcome, code: i32) -> Report {
+        report_with(outcome, code, &[])
+    }
+
+    fn report_with(outcome: RunOutcome, code: i32, args: &[(String, String)]) -> Report {
         let status = |code| WatcherEvent::Status {
             code,
             results: TextBundle::from([
@@ -382,7 +388,18 @@ mod tests {
             code: -1,
             results: TextBundle::new(),
         };
-        Report::new(&plan, outcome, &[status(1), status(code), finished])
+        Report::new(&plan, outcome, &[status(1), status(code), finished], args)
+    }
+
+    #[test]
+    fn a_listed_test_is_not_ok() {
+        let args = [("log".to_string(), "true".to_string())];
+        let report = report_with(RunOutcome::Finished, 0, &args);
+        let envelope = envelope("r", &report, Path::new("out"), 1);
+        envelope.validate().expect("a valid envelope");
+        let error = envelope.error().expect("not a pass");
+        assert_eq!(error.code, ErrorCode::AssertionFailed);
+        assert!(error.message.starts_with("listed, not run"), "{}", error.message);
     }
 
     #[test]

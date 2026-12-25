@@ -678,7 +678,8 @@ boot-classpath cache, host memory) and returns each failing check's `fix`.
 `acos_test` runs `acos test --json` on an app APK and its androidTest APK and
 returns one record per test, the counts, the outcome, and the raw
 `am instrument -w -r` text; a crash, a time limit, zero tests or a missing
-result is never `ok: true`.
+result is never `ok: true`. `-e log true` and `-e listTestsForOrchestrator true`
+only list the tests: each one has the status `listed`, and the reply is not a pass.
 
 `acos_logs` returns an **agent-relevant default view**: records at priority `W`
 and above plus anything that names the app's own package, with `filter` naming

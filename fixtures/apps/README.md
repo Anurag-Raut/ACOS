@@ -154,8 +154,10 @@ has its own `taskAffinity`; `TopActivity`, `SingleTaskActivity` and
 `SingleInstanceActivity` have the launch mode of their name. Every lifecycle
 callback is logged under tag **`AcosTaskStart`** as `<Class><n> <callback>`.
 The `pi_*` buttons send activity, broadcast, service, one-shot and cancelled
-`PendingIntent`s. Used by `scenarios/task-start-*.yaml` and
-`scenarios/pending-intent-send.yaml`.
+`PendingIntent`s. `unordered_finish` sends two broadcasts to `AsyncReceiver`, which
+finishes 300 ms late, and then an ordered one. Used by
+`scenarios/task-start-*.yaml`, `scenarios/pending-intent-send.yaml` and
+`scenarios/broadcast-unordered-finish.yaml`.
 
 ## opaque-extras-probe
 
@@ -285,7 +287,8 @@ files that it writes by path. `scenarios/storage-paths-own.yaml` checks what an
 app without a permission does with its own files, and the errno of each refusal.
 `scenarios/storage-paths-other.yaml` checks the files of the second app without a
 permission, with `READ_MEDIA_IMAGES`, with all-files access and after each
-revoke. The other `scenarios/storage-*.yaml` files check MediaStore, the Settings
+revoke. `MoveProbe.java` renames and moves files through MediaStore for
+`scenarios/storage-move-*.yaml` and `scenarios/storage-name-*.yaml`. The other `scenarios/storage-*.yaml` files check MediaStore, the Settings
 switch and the pickers. Each one has a twin in `scenarios/negative/`.
 
 ## Device verification status

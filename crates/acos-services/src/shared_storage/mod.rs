@@ -22,9 +22,10 @@ mod paths;
 mod tests;
 
 pub use index::{
-    media_type_of, mime_of_name, Collection, QueryOptions, Row, StorageError, StorageResult,
+    media_type_of, mime_of_name, Collection, MatchTrashed, QueryOptions, Row, StorageError, StorageResult,
     Values, COLUMNS, MIME_UNKNOWN, TYPE_AUDIO, TYPE_IMAGE, TYPE_PLAYLIST, TYPE_VIDEO,
 };
+pub(crate) use index::CONSTRAINT;
 pub use mounts::SharedMounts;
 pub use paths::{relative, OpenedFile, PathStat};
 
@@ -189,6 +190,9 @@ pub struct MediaChange {
     pub flags: i32,
 }
 
+/// `ContentResolver.NOTIFY_SYNC_TO_NETWORK`, which `DatabaseHelper.notifyChange`
+/// adds to every notification.
+const NOTIFY_SYNC_TO_NETWORK: i32 = 1;
 /// `ContentResolver.NOTIFY_INSERT`.
 pub const NOTIFY_INSERT: i32 = 1 << 2;
 /// `ContentResolver.NOTIFY_UPDATE`.
@@ -294,7 +298,8 @@ impl SharedStorage {
     }
 
     /// Queue a change. Without an observer nothing is kept.
-    pub fn queue_change(&mut self, change: MediaChange) {
+    pub fn queue_change(&mut self, mut change: MediaChange) {
+        change.flags |= NOTIFY_SYNC_TO_NETWORK;
         if !self.observers.is_empty() && self.changes.len() < MAX_PENDING_CHANGES {
             self.changes.push(change);
         }

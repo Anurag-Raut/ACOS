@@ -38,5 +38,6 @@
             android:taskAffinity="dev.acos.fixtures.taskstart.other" />
         <service android:name=".ProbeService" android:exported="false" />
         <receiver android:name=".ProbeReceiver" android:exported="false" />
+        <receiver android:name=".AsyncReceiver" android:exported="false" />
     </application>
 </manifest>

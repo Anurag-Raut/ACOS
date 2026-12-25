@@ -2150,6 +2150,23 @@
         state
     }
 
+    /// Every queued manifest receiver, each one finished so the next one starts.
+    fn run_manifest_receivers(state: &mut AmsState) -> Vec<PendingManifestReceiver> {
+        let mut all = Vec::new();
+        loop {
+            let started = state.take_pending_manifest_receivers();
+            if started.is_empty() {
+                return all;
+            }
+            for receiver in started {
+                acos_parcel::registry::push_calling_identity(receiver.owner_uid, 1);
+                state.finish_receiver(0, 0, None, None, false);
+                acos_parcel::registry::pop_calling_identity();
+                all.push(receiver);
+            }
+        }
+    }
+
     /// `sendBroadcast(intent, receiverPermission)`: only a receiver whose app
     /// holds the permission gets it (`BroadcastSkipPolicy`), for manifest and
     /// dynamic receivers and both `broadcastIntent` argument layouts.
@@ -2197,8 +2214,7 @@
             acos_parcel::registry::push_calling_identity(10_300, 80);
             let reply = dispatch_ok(&mut state, method, &args);
             acos_parcel::registry::pop_calling_identity();
-            let manifest: Vec<String> = state
-                .take_pending_manifest_receivers()
+            let manifest: Vec<String> = run_manifest_receivers(&mut state)
                 .into_iter()
                 .map(|r| r.package)
                 .collect();
@@ -2508,7 +2524,7 @@
                 acos_parcel::registry::push_calling_identity(1000, 61);
                 dispatch_ok(&mut state, method, &args);
                 acos_parcel::registry::pop_calling_identity();
-                let manifest = state.take_pending_manifest_receivers();
+                let manifest = run_manifest_receivers(&mut state);
                 assert_eq!(manifest.len(), 1, "{method}");
                 assert_eq!(manifest[0].share_identity, expected, "{method}");
                 assert_eq!(manifest[0].sender, BroadcastSender::system(), "{method}");
@@ -3444,7 +3460,7 @@
             )
             .unwrap();
         assert_eq!(count, 2);
-        let pending = state.take_pending_manifest_receivers();
+        let pending = run_manifest_receivers(&mut state);
         assert_eq!(pending.len(), 2);
         assert!(state.broadcast_skips.len() == 2);
         let skips = std::mem::take(&mut state.broadcast_skips);
@@ -3463,12 +3479,12 @@
         assert_eq!(pending[0].class, "dev.receiver.Receiver1");
         assert_eq!(pending[1].class, "dev.receiver.Receiver2");
 
-        state.take_pending_manifest_receivers();
+        run_manifest_receivers(&mut state);
         state.broadcast_skips.clear();
         let count = state
             .broadcast(&intent, 0, 0, None, &sender(10_300, "dev.receiver"))
             .unwrap();
-        let pending = state.take_pending_manifest_receivers();
+        let pending = run_manifest_receivers(&mut state);
         assert_eq!(count, 4);
         assert_eq!(
             pending.iter().map(|r| r.class.as_str()).collect::<Vec<_>>(),
@@ -3486,7 +3502,7 @@
             .broadcast(&intent, 0, 0, None, &BroadcastSender::system())
             .unwrap();
         assert_eq!(count, 4);
-        state.take_pending_manifest_receivers();
+        run_manifest_receivers(&mut state);
         assert!(state.broadcast_skips.is_empty());
 
         state.broadcast_skips.clear();
@@ -3494,14 +3510,14 @@
             .broadcast(&intent, 0, 0, None, &sender(0, ""))
             .unwrap();
         assert_eq!(count, 4);
-        state.take_pending_manifest_receivers();
+        run_manifest_receivers(&mut state);
 
         state.broadcast_skips.clear();
         let count = state
             .broadcast(&intent, 0, 0, None, &sender(90_001, ""))
             .unwrap();
         assert_eq!(count, 0);
-        assert!(state.take_pending_manifest_receivers().is_empty());
+        assert!(run_manifest_receivers(&mut state).is_empty());
         assert!(state
             .broadcast_skips
             .iter()
@@ -3512,7 +3528,7 @@
             .broadcast(&intent, 0, 0, None, &sender(10_311, "dev.nogrant"))
             .unwrap();
         assert_eq!(count, 1);
-        let pending = state.take_pending_manifest_receivers();
+        let pending = run_manifest_receivers(&mut state);
         assert_eq!(pending[0].class, "dev.receiver.Receiver2");
     }
 
@@ -4555,6 +4571,144 @@
         );
         acos_parcel::registry::pop_calling_identity();
         assert!(state.ordered_broadcasts.is_empty());
+    }
+
+    fn unordered_manifest_state() -> AmsState {
+        let receiver = |class: &str, action: &str| DeclaredComponent {
+            package: "async.app".into(),
+            class: format!("async.app.{class}"),
+            exported: true,
+            permission: None,
+            launch_mode: 0,
+            filters: vec![Filter {
+                actions: vec![action.into()],
+                ..Filter::default()
+            }],
+        };
+        let mut state = AmsState::default();
+        state.manifests.packages.push(PackageRecord {
+            package: "async.app".into(),
+            uid: 10_300,
+            receivers: vec![
+                receiver("First", "async.WORK"),
+                receiver("Second", "async.WORK"),
+            ],
+            ..PackageRecord::default()
+        });
+        state.install_accepted_receiver(
+            0x301,
+            "async.app",
+            10_300,
+            None,
+            ReceiverFilter {
+                actions: vec!["async.ORDERED".into()],
+                ..ReceiverFilter::default()
+            },
+            0,
+        );
+        state.note_receiver_caller(0x301, 0x500);
+        state
+    }
+
+    fn send(state: &mut AmsState, action: &str, result_to: u64) {
+        let intent = IntentFacts::action(action);
+        state
+            .broadcast(&intent, result_to, 1, None, &BroadcastSender::system())
+            .expect("broadcast");
+    }
+
+    #[test]
+    fn the_finish_of_an_unordered_manifest_receiver_does_not_end_an_ordered_broadcast() {
+        let mut state = unordered_manifest_state();
+        send(&mut state, "async.WORK", 0);
+        send(&mut state, "async.ORDERED", 0x99);
+        assert!(state.take_pending_receivers().is_empty(), "the process is busy");
+        acos_parcel::registry::push_calling_identity(10_300, 4200);
+        for class in ["async.app.First", "async.app.Second"] {
+            let manifest = state.take_pending_manifest_receivers();
+            assert_eq!(manifest.len(), 1, "one receiver of the process at a time");
+            assert_eq!((manifest[0].class.as_str(), manifest[0].ordered), (class, false));
+            assert!(state.finish_receiver(0x500, 0, None, None, false));
+        }
+        let ordered = state.take_pending_receivers();
+        assert_eq!((ordered[0].receiver, ordered[0].result_code), (0x301, 1));
+        assert!(state.finish_receiver(0x500, 111, Some("own".into()), None, false));
+        acos_parcel::registry::pop_calling_identity();
+        let result = state.take_pending_receivers();
+        assert_eq!(
+            (result[0].receiver, result[0].result_code, result[0].result_data.as_deref()),
+            (0x99, 111, Some("own"))
+        );
+        assert!(state.ordered_broadcasts.is_empty());
+    }
+
+    #[test]
+    fn an_unordered_manifest_receiver_waits_for_the_ordered_receiver_of_its_process() {
+        let mut state = unordered_manifest_state();
+        send(&mut state, "async.ORDERED", 0x99);
+        send(&mut state, "async.WORK", 0);
+        assert!(state.take_pending_manifest_receivers().is_empty());
+        assert_eq!(state.waiting_manifest_receivers(0).len(), 2);
+        assert!(state.finish_receiver(0x500, 7, None, None, false));
+        assert_eq!(state.take_pending_manifest_receivers().len(), 1);
+    }
+
+    #[test]
+    fn a_broadcast_of_the_host_follows_an_unordered_receiver_at_once() {
+        let mut state = unordered_manifest_state();
+        send(&mut state, "async.WORK", 0);
+        state.start_injected_broadcasts(0);
+        assert_eq!(state.take_pending_manifest_receivers().len(), 2);
+        send(&mut state, "async.ORDERED", 0x99);
+        let first = state.waiting_broadcasts();
+        send(&mut state, "async.WORK", 0);
+        state.start_injected_broadcasts(first);
+        assert!(state.take_pending_manifest_receivers().is_empty(), "the ordered one is first");
+        acos_parcel::registry::push_calling_identity(10_300, 4200);
+        assert!(state.finish_receiver(0x500, 0, None, None, false));
+        assert!(state.take_pending_receivers().is_empty(), "one receiver still runs");
+        assert!(state.finish_receiver(0x500, 0, None, None, false));
+        acos_parcel::registry::pop_calling_identity();
+        assert_eq!(state.take_pending_receivers()[0].receiver, 0x301);
+        let first = state.waiting_broadcasts();
+        send(&mut state, "async.WORK", 0);
+        state.start_injected_broadcasts(first);
+        assert!(state.take_pending_manifest_receivers().is_empty(), "an ordered receiver runs");
+    }
+
+    #[test]
+    fn an_unordered_manifest_receiver_frees_its_process_without_a_finish() {
+        let undelivered = |state: &mut AmsState| {
+            let receiver = state.take_pending_manifest_receivers().remove(0);
+            state.manifest_receiver_undelivered(&receiver);
+        };
+        let mut state = unordered_manifest_state();
+        send(&mut state, "async.WORK", 0);
+        undelivered(&mut state);
+        undelivered(&mut state);
+        assert!(state.ordered_broadcasts.is_empty());
+
+        send(&mut state, "async.WORK", 0);
+        state.process_died(Some(0x500), Some(10_300));
+        assert!(state.ordered_broadcasts.is_empty());
+        assert!(state.take_pending_manifest_receivers().is_empty());
+
+        send(&mut state, "async.WORK", 0);
+        let started = std::time::Instant::now();
+        assert!(!state.expire_ordered_broadcasts(started + std::time::Duration::from_secs(59)));
+        assert!(state.expire_ordered_broadcasts(started + std::time::Duration::from_secs(61)));
+        assert_eq!(state.take_pending_manifest_receivers()[0].class, "async.app.Second");
+    }
+
+    #[test]
+    fn schedule_receiver_never_assumes_the_delivery() {
+        let mut state = unordered_manifest_state();
+        send(&mut state, "async.WORK", 0);
+        let receiver = state.take_pending_manifest_receivers().remove(0);
+        let info = crate::value::Parcelable::ordered("android.content.pm.ActivityInfo", Vec::new());
+        let args = crate::host::manifest_schedule_receiver_args(&receiver, &receiver.intent, &info);
+        assert_eq!(args[6], crate::value::Value::Bool(false), "ordered");
+        assert_eq!(args[7], crate::value::Value::Bool(false), "assumeDelivered");
     }
 
     #[test]

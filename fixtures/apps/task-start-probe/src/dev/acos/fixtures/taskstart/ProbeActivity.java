@@ -113,6 +113,7 @@ public abstract class ProbeActivity extends Activity {
         findViewById(R.id.pi_result_cancel).setOnClickListener(view -> sendPendingResult(101, true));
         findViewById(R.id.pi_ordered).setOnClickListener(view -> sendOrderedBroadcast());
         findViewById(R.id.pi_ordered_twice).setOnClickListener(view -> sendSlowOrderedBroadcasts());
+        findViewById(R.id.unordered_finish).setOnClickListener(view -> sendUnorderedThenOrdered());
         findViewById(R.id.close).setOnClickListener(view -> finish());
     }
 
@@ -191,6 +192,18 @@ public abstract class ProbeActivity extends Activity {
                 .putExtra("which", "two");
         sendOrderedBroadcast(second, null, slowResultReceiver("two"), null, 2, null, null);
         Log.i(TAG, "slow-sent both");
+    }
+
+    /** Two unordered broadcasts to a manifest receiver, then one ordered broadcast. */
+    private void sendUnorderedThenOrdered() {
+        for (String which : new String[] {"a", "b"}) {
+            sendBroadcast(new Intent(this, AsyncReceiver.class).putExtra("which", which));
+        }
+        Intent ordered = new Intent(SLOW_ORDERED_ACTION)
+                .setPackage(getPackageName())
+                .putExtra("which", "one");
+        sendOrderedBroadcast(ordered, null, slowResultReceiver("one"), null, 1, null, null);
+        Log.i(TAG, "unordered-sent");
     }
 
     private PendingIntent manyActivity(int requestCode) {
