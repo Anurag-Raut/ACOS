@@ -1,15 +1,13 @@
 # ACOS — Status
 
-**As of 2026-12-25, HEAD `ade27574a` (v0.11.0 release candidate, `release/0.11.0`)**
+**As of 2026-12-25, HEAD `9ebc18e70` (v0.11.1 release candidate, `release/0.11.1`)**
 
-## v0.11.0 release candidate (2026-12-25)
+## v0.11.1 release candidate (2026-12-25)
 
-- **Baseline:** what works on the stock API 34 emulator must work on ACOS. Last release: v0.10.0 (`a47c96656`). Notes: [`results/release/v0.11.0-NOTES.md`](results/release/v0.11.0-NOTES.md).
-- **Compatibility:** 49 of 50 real apps work (v0.10.0: 42). Unitto behaves as on the emulator, but the runner cannot check one covered text.
-- **New:** adb server, instrumented tests, debugger, shared storage, media playback on first use, notification shade, picture-in-picture, widgets, Wi-Fi on first use, hybrid WebView apps, all activity start flags, opt-in telemetry block, new `acos view`.
-- **Scenarios:** 592 ran: 350 pass, 240 fail for their pinned reason, 1 known failure (`gles-mesa-host`), 1 declared unsupported. 0 false passes.
-- **Metrics against v0.10.0 (isolated, same day):** 71 of 74 pass. Better: CPU during strict taps, typing, tasks per GiB-minute. Worse: quick form tap (+2.4 ms), quick launch (+5.5 ms), larger `acos-art`. Details: [`results/metrics/v0.11.0.md`](results/metrics/v0.11.0.md).
-- **Known limits:** audio effects do not change the sound, no microphone, no split APKs, service worker requests are not intercepted, `am instrument` runs in its own Session.
+- **Baseline:** what works on the stock API 34 emulator must work on ACOS. Last release: v0.11.0 (`1e9860c14`). Notes: [`results/release/v0.11.1-NOTES.md`](results/release/v0.11.1-NOTES.md).
+- **New:** the WebView API that real apps use (callbacks, history, POST, dialogs, keys, size), named CLI Sessions, a private runtime folder, the keyboard rules of Android 14, touch mode as on the emulator.
+- **Compatibility:** 49 of 50 real apps work (measured with v0.11.0).
+- **Known limits:** some WebView callbacks are missing (see the notes), audio effects do not change the sound, no microphone, no split APKs, service worker requests are not intercepted, `am instrument` runs in its own Session.
 
 ## Current direction (ART)
 
