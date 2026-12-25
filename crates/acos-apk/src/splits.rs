@@ -621,6 +621,7 @@ pub fn extract_archive_apks(archive_path: &Path, extract_dir: &Path) -> Result<V
     }
 
     let mut has_splits_prefix = false;
+    let mut toc_index: Option<usize> = None;
     let mut candidates: Vec<(usize, String)> = Vec::new();
     for i in 0..archive.len() {
         let entry = archive
@@ -637,11 +638,34 @@ pub fn extract_archive_apks(archive_path: &Path, extract_dir: &Path) -> Result<V
         if entry.is_dir() {
             continue;
         }
+        if name == "toc.pb" {
+            toc_index = Some(i);
+            continue;
+        }
         if name.to_ascii_lowercase().ends_with(".apk") {
             if name.starts_with("splits/") {
                 has_splits_prefix = true;
             }
             candidates.push((i, name));
+        }
+    }
+
+    if let Some(idx) = toc_index {
+        let mut entry = archive
+            .by_index(idx)
+            .map_err(|e| ApkError::new(APK_NOT_ZIP, format!("{}: {e}", archive_path.display())))?;
+        let max_toc: u64 = 16 * 1024 * 1024;
+        if entry.size() <= max_toc {
+            let mut toc_bytes = Vec::new();
+            if entry.take(max_toc + 1).read_to_end(&mut toc_bytes).is_ok()
+                && (toc_bytes.len() as u64) <= max_toc
+            {
+                if let Some(allowed) = select_toc_variant_paths(&toc_bytes, 34) {
+                    if !allowed.is_empty() {
+                        candidates.retain(|(_, name)| allowed.contains(name));
+                    }
+                }
+            }
         }
     }
 
@@ -736,6 +760,158 @@ fn cleanup_paths(paths: &[PathBuf]) {
     for p in paths {
         let _ = fs::remove_file(p);
     }
+}
+
+fn read_pb_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    while *pos < buf.len() && shift < 64 {
+        let b = buf[*pos];
+        *pos += 1;
+        val |= u64::from(b & 0x7f) << shift;
+        if b & 0x80 == 0 {
+            return Some(val);
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn next_pb_field<'a>(buf: &'a [u8], pos: &mut usize) -> Option<(u32, u8, &'a [u8], u64)> {
+    if *pos >= buf.len() {
+        return None;
+    }
+    let tag = read_pb_varint(buf, pos)?;
+    let field = (tag >> 3) as u32;
+    let wire = (tag & 7) as u8;
+    match wire {
+        0 => {
+            let v = read_pb_varint(buf, pos)?;
+            Some((field, wire, &[], v))
+        }
+        1 => {
+            let end = pos.checked_add(8)?;
+            if end > buf.len() {
+                return None;
+            }
+            let slice = &buf[*pos..end];
+            *pos = end;
+            Some((field, wire, slice, 0))
+        }
+        2 => {
+            let len = read_pb_varint(buf, pos)? as usize;
+            let end = pos.checked_add(len)?;
+            if end > buf.len() {
+                return None;
+            }
+            let slice = &buf[*pos..end];
+            *pos = end;
+            Some((field, wire, slice, 0))
+        }
+        5 => {
+            let end = pos.checked_add(4)?;
+            if end > buf.len() {
+                return None;
+            }
+            let slice = &buf[*pos..end];
+            *pos = end;
+            Some((field, wire, slice, 0))
+        }
+        _ => None,
+    }
+}
+
+fn parse_sdk_version_min(targeting: &[u8]) -> Option<u32> {
+    let mut p1 = 0;
+    while let Some((f1, w1, b1, _)) = next_pb_field(targeting, &mut p1) {
+        if f1 == 1 && w1 == 2 {
+            let mut p2 = 0;
+            while let Some((f2, w2, b2, _)) = next_pb_field(b1, &mut p2) {
+                if f2 == 1 && w2 == 2 {
+                    let mut p3 = 0;
+                    while let Some((f3, w3, b3, _)) = next_pb_field(b2, &mut p3) {
+                        if f3 == 1 && w3 == 2 {
+                            let mut p4 = 0;
+                            while let Some((f4, w4, _, v4)) = next_pb_field(b3, &mut p4) {
+                                if f4 == 1 && w4 == 0 {
+                                    return u32::try_from(v4).ok();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn select_toc_variant_paths(toc: &[u8], target_sdk: u32) -> Option<BTreeSet<String>> {
+    struct VariantCandidate {
+        min_sdk: u32,
+        has_split_metadata: bool,
+        paths: BTreeSet<String>,
+    }
+
+    let mut variants = Vec::new();
+    let mut pos = 0;
+    while let Some((f1, w1, vbuf, _)) = next_pb_field(toc, &mut pos) {
+        if f1 != 1 || w1 != 2 {
+            continue;
+        }
+        let mut min_sdk = 1u32;
+        let mut has_split_metadata = false;
+        let mut paths = BTreeSet::new();
+        let mut vp = 0;
+        while let Some((vf, vw, vb, _)) = next_pb_field(vbuf, &mut vp) {
+            if vf == 1 && vw == 2 {
+                if let Some(sdk) = parse_sdk_version_min(vb) {
+                    min_sdk = sdk;
+                }
+            } else if vf == 2 && vw == 2 {
+                let mut sp = 0;
+                while let Some((sf, sw, sb, _)) = next_pb_field(vb, &mut sp) {
+                    if sf == 2 && sw == 2 {
+                        let mut dp = 0;
+                        while let Some((df, dw, db, _)) = next_pb_field(sb, &mut dp) {
+                            if df == 2 && dw == 2 {
+                                if let Ok(path) = std::str::from_utf8(db) {
+                                    paths.insert(path.to_string());
+                                }
+                            } else if df == 3 && dw == 2 {
+                                has_split_metadata = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !paths.is_empty() {
+            variants.push(VariantCandidate {
+                min_sdk,
+                has_split_metadata,
+                paths,
+            });
+        }
+    }
+    if variants.is_empty() {
+        return None;
+    }
+    let split_variants: Vec<&VariantCandidate> = variants
+        .iter()
+        .filter(|v| v.has_split_metadata || v.paths.iter().any(|p| p.starts_with("splits/")))
+        .collect();
+    let pool: Vec<&VariantCandidate> = if !split_variants.is_empty() {
+        split_variants
+    } else {
+        variants.iter().collect()
+    };
+    let best = pool
+        .iter()
+        .filter(|v| v.min_sdk <= target_sdk)
+        .max_by_key(|v| v.min_sdk)
+        .or_else(|| pool.iter().min_by_key(|v| v.min_sdk))?;
+    Some(best.paths.clone())
 }
 
 fn validate_archive_entry_name(name: &str, archive_path: &Path) -> Result<()> {
