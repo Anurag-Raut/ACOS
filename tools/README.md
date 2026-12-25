@@ -118,7 +118,7 @@ python3 tools/tests/test-workability.py
 | Script | What it does |
 |---|---|
 | `tools/bench/metrics.sh` | Wraps `tools/bench/run-metrics.py` in a host-wide ART lock and `guarded.sh` when not already inside one, then forwards all arguments. |
-| `tools/bench/isolated/run.sh` | Runs `tools/bench/metrics.sh` in a resource-allocated Docker container (24 CPUs, 40 GiB, private cgroup namespace, delegated cgroup subtree). Sets `ACOS_METRICS_ISOLATION=container` so the gate uses local cgroup signals instead of host loadavg/MemAvailable. |
+| `tools/bench/isolated/run.sh` | Runs `tools/bench/metrics.sh` in a resource-allocated Docker container (24 CPUs, 40 GiB, private cgroup namespace, delegated cgroup subtree). Sets `ACOS_METRICS_ISOLATION=container` so the gate uses local cgroup signals instead of host loadavg/MemAvailable. Set `ACOS_ISO_TMPFS=.cache/metrics` to keep the scratch files in memory when another program uses the disk. |
 | `tools/bench/isolated/entrypoint.sh` | Delegates a container-local cgroup subtree to the host user and drops privileges before starting the metrics wrapper. |
 | `tools/bench/isolated/systemd-run` | Minimal `systemd-run --user --scope` shim for the container; creates cgroup v2 scopes and applies memory, PID and OOM properties. |
 | `tools/bench/isolated/Dockerfile` | Defines the Arch Linux base image (`acos-iso-base`) used by `tools/bench/isolated/run.sh`. |
