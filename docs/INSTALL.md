@@ -273,7 +273,7 @@ merges `build-cache` entries by key.
 
 ```bash
 acos doctor                     # preflight: is this host able to run ACOS?
-acos inspect app.apk
+acos inspect app.apk            # or: acos inspect base.apk split1.apk ... / app.apks
 acos verify --engine art --scenario my-scenario.yaml --artifacts out/my-run
 ```
 

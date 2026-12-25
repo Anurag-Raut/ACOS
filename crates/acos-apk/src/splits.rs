@@ -651,7 +651,7 @@ pub fn extract_archive_apks(archive_path: &Path, extract_dir: &Path) -> Result<V
     }
 
     if let Some(idx) = toc_index {
-        let mut entry = archive
+        let entry = archive
             .by_index(idx)
             .map_err(|e| ApkError::new(APK_NOT_ZIP, format!("{}: {e}", archive_path.display())))?;
         let max_toc: u64 = 16 * 1024 * 1024;
@@ -1962,5 +1962,64 @@ mod tests {
         assert_eq!(err.code(), APK_SPLIT_AMBIGUOUS);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn pb_varint(out: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    fn pb_bytes(out: &mut Vec<u8>, field: u32, payload: &[u8]) {
+        pb_varint(out, ((field as u64) << 3) | 2);
+        pb_varint(out, payload.len() as u64);
+        out.extend_from_slice(payload);
+    }
+
+    fn pb_variant(min_sdk: u32, paths: &[&str]) -> Vec<u8> {
+        let mut int32_val = Vec::new();
+        pb_varint(&mut int32_val, (1 << 3) | 0);
+        pb_varint(&mut int32_val, min_sdk as u64);
+        let mut sdk_ver = Vec::new();
+        pb_bytes(&mut sdk_ver, 1, &int32_val);
+        let mut sdk_tgt = Vec::new();
+        pb_bytes(&mut sdk_tgt, 1, &sdk_ver);
+        let mut var_tgt = Vec::new();
+        pb_bytes(&mut var_tgt, 1, &sdk_tgt);
+
+        let mut apk_set = Vec::new();
+        for p in paths {
+            let mut desc = Vec::new();
+            pb_bytes(&mut desc, 2, p.as_bytes());
+            pb_bytes(&mut desc, 3, &[]);
+            pb_bytes(&mut apk_set, 2, &desc);
+        }
+
+        let mut var = Vec::new();
+        pb_bytes(&mut var, 1, &var_tgt);
+        pb_bytes(&mut var, 2, &apk_set);
+        var
+    }
+
+    #[test]
+    fn toc_variant_selection_picks_highest_compatible_sdk_variant() {
+        let mut toc = Vec::new();
+        pb_bytes(&mut toc, 1, &pb_variant(21, &["splits/base-master.apk", "splits/base-x86_64.apk"]));
+        pb_bytes(&mut toc, 1, &pb_variant(32, &["splits/base-master_2.apk", "splits/base-x86_64_2.apk"]));
+        pb_bytes(&mut toc, 1, &pb_variant(35, &["splits/base-master_3.apk", "splits/base-x86_64_3.apk"]));
+
+        let chosen = select_toc_variant_paths(&toc, 34).expect("selects variant");
+        assert!(chosen.contains("splits/base-master_2.apk"));
+        assert!(chosen.contains("splits/base-x86_64_2.apk"));
+        assert!(!chosen.contains("splits/base-master.apk"));
+        assert!(!chosen.contains("splits/base-master_3.apk"));
     }
 }

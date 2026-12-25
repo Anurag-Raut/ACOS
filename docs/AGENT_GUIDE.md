@@ -30,8 +30,8 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> ver
 ```
 
 1. `acos_doctor` — host preflight; fix every failing check's `fix:` first.
-2. `acos_inspect {"apk": ...}` — static: package, launcher, SDK, DEX/native.
-3. `acos_launch {"apk": ...}` — boot it (**absolute** paths only), read
+2. `acos_inspect {"apk": ...}` — static: package, launcher, SDK, DEX/native/splits.
+3. `acos_launch {"apk": ...}` — boot it (**absolute** paths; accepts splits/`.apks`), read
    `reached_stage`; the first non-ok rung carries the blocker. The launch reply
    is compact (`tree_path` = full tree). Idle sessions expire after 600 s.
 4. `acos_observe_tree` — text/desc and interactive nodes with
@@ -558,7 +558,11 @@ acos guide workflow                           # one topic: workflow|cli|scenario
 acos guide all                                # the whole guide
 acos doctor --json                            # includes `gles`: angle-swiftshader | none
 acos inspect fixtures/build/apps/counter.apk --json
+acos inspect fixtures/build/apps/split-lab/base.apk fixtures/build/apps/split-lab/split_config.res.apk fixtures/build/apps/split-lab/split_config.x86_64.apk fixtures/build/apps/split-lab/split_feature.apk --json
+acos inspect fixtures/build/apps/split-lab/split-lab.apks --json
 acos launch fixtures/build/apps/counter.apk --engine art --json
+acos launch fixtures/build/apps/split-lab/base.apk fixtures/build/apps/split-lab/split_config.res.apk fixtures/build/apps/split-lab/split_config.x86_64.apk fixtures/build/apps/split-lab/split_feature.apk --engine art --json
+acos launch fixtures/build/apps/split-lab/split-lab.apks --engine art --json
 acos launch fixtures/build/apps/counter.apk --engine art --keep --json   # session survives in the daemon
 acos launch fixtures/build/apps/counter.apk --engine art --service feedback.vibrator:stub --json
 acos launch fixtures/build/apps/counter.apk --engine art --keep --label counter --device-name "Counter Lab" --json
@@ -607,6 +611,8 @@ acos session destroy --json
 acos verify scenarios/counter.yaml --artifacts out/counter --json
 acos verify scenarios/counter.yaml --artifacts out/counter --overwrite --json  # replace a prior run's evidence
 acos verify scenarios/form-validation.yaml --engine art --json
+acos verify scenarios/split-lab.yaml --engine art --json
+acos verify scenarios/split-lab.yaml --split fixtures/build/apps/split-lab/split_config.alt_res.apk --engine art --json
 acos serve                                       # unix-socket session daemon; stop it when done
 acos serve --detach --json                       # new session, log in the runtime dir, prints pid + socket
 acos view                                        # local interactive browser hub (127.0.0.1 + token)
@@ -634,7 +640,10 @@ Notes that save a run:
 * `acos launch --engine art` uses real ART. Without `--engine art` the **CLI's**
   default route is the frozen Rust VM, which verifies far less. The **MCP**
   session tools are not like that: they run real ART by default (see Limits).
-  Use `--engine art` on the CLI for anything you intend to trust.
+  Use `--engine art` on the CLI for anything you intend to trust. Passing
+  multiple APKs, a `.apks`/`.xapk`/`.apkm` archive, or an APK folder to
+  `acos launch` selects `--engine art` automatically; `--engine rust-vm`
+  refuses splits with `UNSUPPORTED_BACKEND`.
 * `--stable-for <seconds>` / `acos_launch {stable_for_ms}` waits after the first frame and fails `APP_CRASHED` if the app dies in that window (off by default). After the wait it reads the screen again, so `tree`, `frame` and `settle` describe the end of the wait; check `acos session status` again before you report a pass.
 * `--service id[:profile][,config]` attaches a service module to the session
   (repeatable; `core` is always attached first at `real`). It needs a session
@@ -678,6 +687,11 @@ A scenario is YAML with `version: 1`. Minimal, runnable shape:
 version: 1
 name: counter-increment
 app: fixtures/build/apps/counter.apk
+# Optional split APKs (or point `app:` at a `.apks`/`.xapk`/`.apkm` archive or APK directory):
+# splits:
+#   - fixtures/build/apps/split-lab/split_config.res.apk
+#   - fixtures/build/apps/split-lab/split_config.x86_64.apk
+#   - fixtures/build/apps/split-lab/split_feature.apk
 engine: rust-vm                 # art | rust-vm (the same names --engine takes)
 fallback: report-and-escalate   # report-and-escalate | report-only | forbid
 api_level: 34
@@ -1936,8 +1950,9 @@ Rules and lifecycle guarantees:
 | `JS_ERROR` | the React Native app threw (redbox / LogBox) | read `details.js_error` (name, message, frames, component_stack); frames are source positions when `symbolicated` is true, otherwise `symbolication_reason` says why. Fix the JS, reload, then `assert_js_error: {none: true, since_previous_step: true}` |
 | `BUNDLE_UNREACHABLE` | the debug app never got its JS bundle (Metro down, port not opted in, app pointed at `10.0.2.2`) — no app code ran | not a JS bug: start Metro, open its port (`acos_net {action: "hostport", port: 8081}`, the `adb reverse` equivalent), point the app at `localhost:PORT` (`debug_http_host`). `details.bundle_unreachable` has `url` and the low-level `error` |
 | `APP_CRASHED`, `APP_NOT_RESPONDING`, `JAVA_EXCEPTION` | the app crashed or hung | read `error.message` (exception class and message), one copy of the stack in `details.crash` (`exception`, `message`, `stack`, `root_cause`), `details.session_exit_path` for the full exit record, and `acos_logs` (`live: false` with the persisted logcat and `crash` after death); fix the app. A crash during `wait_for` fails fast as `APP_CRASHED`, never as a timeout |
-| `APK_*`, `AXML_MALFORMED`, `ARSC_MALFORMED`, `DEX_*`, `ELF_MALFORMED`, `NATIVE_*` | the build artifact is broken | rebuild/re-sign/repackage, then `acos inspect` again. Not an app verdict |
-| `UNSUPPORTED_ABI` | the APK ships native code but no `lib/x86_64/` | rebuild with the x86_64 ABI, or run the pure-Java path |
+| `APK_*`, `AXML_MALFORMED`, `ARSC_MALFORMED`, `DEX_*`, `ELF_MALFORMED`, `NATIVE_*` | the build artifact is broken (includes `APK_SPLIT_INVALID`, `APK_SPLIT_MISMATCH`, `APK_SPLIT_SIGNER_MISMATCH`, `APK_SPLIT_AMBIGUOUS`, `APK_ARCHIVE_UNSAFE`, `APK_ARCHIVE_LIMIT`) | rebuild/re-sign/repackage or fix the split set, then `acos inspect` again. Not an app verdict |
+| `INSTALL_FAILED_MISSING_SPLIT` | the base APK requires splits (`isSplitRequired` or `requiredSplitTypes`) that were not supplied | pass all required config/feature splits (or the `.apks`/`.xapk`/`.apkm` archive / APK directory containing them) |
+| `UNSUPPORTED_ABI` | the APK or its native splits ship native code but no `lib/x86_64/` | rebuild with the x86_64 ABI, include the `x86_64` ABI split, or run the pure-Java path |
 | `SYSTEM_APK_MISSING` | a `real` service module's declared system app APK (`com.android.permissioncontroller`, `com.android.webview`) is not staged | read `details.module`/`package`/`missing_apk`/`staging`, stage that APK or point the module config/env at a built APK, then relaunch. Refused before any guest starts, never a fake success |
 | `UNSUPPORTED_CONFIGURATION` | `network: real` was requested under the persistent Host Zygote (`ACOS_ART_ZYGOTE=on`) | run without the zygote (unset `ACOS_ART_ZYGOTE` and relaunch): the keeper has no session network profile, so the launch is refused before any guest starts, never run silently offline |
 | `SESSION_NOT_FOUND`, `SESSION_BUSY`, `STALE_REF` | session misuse — or the session **expired**: `details.reason=idle_ttl_expired` means the server destroyed it after `details.idle_ttl_s` seconds of idleness. On the CLI, `details.reason=daemon_not_running` means no `acos serve` is listening at `details.socket` | create/relaunch the session (`acos_launch`, or `acos serve --detach` once and then `acos launch --keep`), serialise mutations on one session, re-observe before using a node; pass a longer `idle_ttl_s` if you intend to park it |
@@ -2229,12 +2244,22 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   without inlining an image preview in the MCP reply; only `screenshot: true`
   inlines a preview.
 * **Launching a live session id is idempotent**: `acos_launch` with the same APK
-  returns the existing tree with `reused_live_session:true` and
-  `relaunch:false`. Pass `replace:true` to restart the task through the reset
-  `task` path (app data preserved); the reply says `relaunch:true`,
-  `data_preserved:true`. A launch after the task has finished (`launched:false`,
-  `reason:"task_finished"`) restarts the task with app data preserved and
-  reports `restarted_finished_task:true`.
+  (and same split set) returns the existing tree with `reused_live_session:true`
+  and `relaunch:false`. Pass `replace:true` to restart the task through the
+  reset `task` path (app data preserved) — including when replacing a package
+  with a different split set for the same `package` name; the reply says
+  `relaunch:true`, `data_preserved:true`. A launch after the task has finished
+  (`launched:false`, `reason:"task_finished"`) restarts the task with app data
+  preserved and reports `restarted_finished_task:true`.
+* **Split APKs (ART only)**: `acos_inspect`, `acos_launch`, `acos_verify`, CLI
+  `acos inspect`/`launch`/`verify`, and `adb install-multiple` accept a base
+  APK plus split APKs (`splits: [...]`), a `.apks`/`.xapk`/`.apkm` archive, or
+  an unambiguous APK folder. Archives are untrusted: entry count and byte caps,
+  path-traversal checks, and symlink refusal apply; `bundletool` `toc.pb`
+  selects the highest API <= 34 variant and config splits are selected for the
+  Session ABI (`x86_64`), density, and locale (reported in `selected_splits`
+  and `skipped_splits`). The frozen `rust-vm` engine refuses splits with
+  `UNSUPPORTED_BACKEND`.
 * **`acos_status` after the last activity finishes** reports `launched:false`
   with `reason:"task_finished"` instead of claiming a live task with no window.
 * **`type` needs focus.** Type goes to the focused editor through the real
