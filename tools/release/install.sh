@@ -303,16 +303,19 @@ SYSTEM_APP_SPECS=(
     "systemui:com.android.systemui.apk"
 )
 install_guest_apps() {
-    local spec src dst names=""
-    mkdir -p "$DEST/$SYSTEM_APPS_DIR_REL"
-    rm -f -- "$DEST/$PROVIDER_REL"
-    "$REPO/tools/build/build-webview-provider.sh" --out "$DEST/$PROVIDER_REL" ||
+    local spec src dst names="" wv_dir="$DEST/.webview-provider-build"
+    mkdir -p "$DEST/$SYSTEM_APPS_DIR_REL" "$wv_dir"
+    rm -f -- "$DEST/$PROVIDER_REL" "$DEST/$SYSTEM_APPS_DIR_REL/debug.p12" "$DEST/$SYSTEM_APPS_DIR_REL"/*.idsig
+    "$REPO/tools/build/build-webview-provider.sh" --out "$wv_dir/com.android.webview.apk" --work "$wv_dir/work" ||
         die "building the WebView provider into $DEST failed"
-    [ -f "$DEST/$PROVIDER_REL" ] || die "the WebView provider build produced no $PROVIDER_REL"
+    [ -f "$wv_dir/com.android.webview.apk" ] || die "the WebView provider build produced no $PROVIDER_REL"
+    install -m 0644 -- "$wv_dir/com.android.webview.apk" "$DEST/$PROVIDER_REL" ||
+        die "failed to stage $wv_dir/com.android.webview.apk -> $DEST/$PROVIDER_REL"
+    rm -rf -- "$wv_dir"
     printf 'webview provider: %s (%s bytes)\n' "$PROVIDER_REL" "$(stat -c '%s' "$DEST/$PROVIDER_REL")"
 
     for spec in "${SYSTEM_APP_SPECS[@]}"; do names="$names ${spec%%:*}"; done
-    ACOS_APP_ONLY="${names# }" "$REPO/tools/build/build-apps.sh" ||
+    env -u ACOS_BUILD_ONLY ACOS_APP_ONLY="${names# }" "$REPO/tools/build/build-apps.sh" ||
         die "building the system apps (${names# }) failed"
     for spec in "${SYSTEM_APP_SPECS[@]}"; do
         src=$(readlink -f -- "$REPO/fixtures/build/apps/${spec%%:*}.apk" || true)

@@ -58,10 +58,12 @@ fi
 VERSION=$(awk -F'"' '/^\[workspace\.package\]/{w=1} w && /^version *=/{print $2; exit}' "$REPO/Cargo.toml")
 [ -n "$VERSION" ] || { printf 'smoke-system-apps: failed to read VERSION\n' >&2; exit 1; }
 
-TMP_ROOT=$(mktemp -d /tmp/acos-sysapps-smoke.XXXXXX)
+TMP_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/acos-sysapps-smoke.XXXXXX")
 TMP_PREFIX="$TMP_ROOT/prefix"
-TMP_RUNTIME="$TMP_ROOT/runtime"
-mkdir -p "$TMP_PREFIX" "$TMP_RUNTIME"
+TMP_ARTIFACTS="$TMP_ROOT/artifacts"
+RUNTIME_BASE="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}"
+TMP_RUNTIME=$(mktemp -d "$RUNTIME_BASE/acos-sa.XXXXXX")
+mkdir -p "$TMP_PREFIX" "$TMP_ARTIFACTS"
 chmod 700 "$TMP_RUNTIME"
 
 DAEMON_PID=
@@ -71,7 +73,7 @@ cleanup() {
         kill -TERM "$DAEMON_PID" 2>/dev/null || true
         wait "$DAEMON_PID" 2>/dev/null || true
     fi
-    rm -rf "$TMP_ROOT"
+    rm -rf "$TMP_ROOT" "$TMP_RUNTIME"
     exit "$rc"
 }
 trap cleanup EXIT INT TERM
@@ -126,8 +128,10 @@ cp -f -- "$FIXTURE_APK" "$APP_APK"
 # 1) Verify via installed `acos` CLI wrapper from /tmp with ACOS_HOME unset.
 CLI_SOCK="$TMP_RUNTIME/cli.sock"
 (
-    cd /tmp
+    cd /
     exec env -u ACOS_HOME -u ACOS_BIN -u ACOS_SESSION_DAEMON \
+        -u ACOS_ART_SYSROOT -u ACOS_ART_BIN -u ACOS_BOOT_DIR -u ACOS_FONT_DIR \
+        -u ACOS_WEBVIEW_PROVIDER_APK -u ACOS_WEBVIEW_BIN \
         -u ACOS_LAUNCHER_APK -u ACOS_SETTINGS_APK \
         -u ACOS_PERMISSION_CONTROLLER_APK -u ACOS_SYSTEMUI_APK \
         ACOS_RUNTIME_DIR="$TMP_RUNTIME" \
@@ -149,9 +153,11 @@ done
     exit 1
 }
 
-printf '[smoke-system-apps] running installed acos launch from /tmp (env -u ACOS_HOME)\n'
+printf '[smoke-system-apps] running installed acos launch from / (env -u ACOS_HOME)\n'
 if ! (
-    cd /tmp && env -u ACOS_HOME -u ACOS_BIN -u ACOS_SESSION_DAEMON \
+    cd / && env -u ACOS_HOME -u ACOS_BIN -u ACOS_SESSION_DAEMON \
+        -u ACOS_ART_SYSROOT -u ACOS_ART_BIN -u ACOS_BOOT_DIR -u ACOS_FONT_DIR \
+        -u ACOS_WEBVIEW_PROVIDER_APK -u ACOS_WEBVIEW_BIN \
         -u ACOS_LAUNCHER_APK -u ACOS_SETTINGS_APK \
         -u ACOS_PERMISSION_CONTROLLER_APK -u ACOS_SYSTEMUI_APK \
         ACOS_RUNTIME_DIR="$TMP_RUNTIME" \
@@ -189,7 +195,9 @@ PYEOF
 [ -n "$CLI_SID" ] || { printf 'smoke-system-apps: missing session_id from CLI launch\n' >&2; exit 1; }
 
 (
-    cd /tmp && env -u ACOS_HOME -u ACOS_BIN -u ACOS_SESSION_DAEMON \
+    cd / && env -u ACOS_HOME -u ACOS_BIN -u ACOS_SESSION_DAEMON \
+        -u ACOS_ART_SYSROOT -u ACOS_ART_BIN -u ACOS_BOOT_DIR -u ACOS_FONT_DIR \
+        -u ACOS_WEBVIEW_PROVIDER_APK -u ACOS_WEBVIEW_BIN \
         -u ACOS_LAUNCHER_APK -u ACOS_SETTINGS_APK \
         -u ACOS_PERMISSION_CONTROLLER_APK -u ACOS_SYSTEMUI_APK \
         ACOS_RUNTIME_DIR="$TMP_RUNTIME" \
@@ -200,9 +208,8 @@ kill -TERM "$DAEMON_PID" 2>/dev/null || true
 wait "$DAEMON_PID" 2>/dev/null || true
 DAEMON_PID=
 
-# 2) Verify via installed `acos-mcp` wrapper from /tmp with ACOS_HOME unset.
-printf '[smoke-system-apps] running installed acos-mcp launch from /tmp (env -u ACOS_HOME)\n'
-python3 - "$TMP_PREFIX/bin/acos-mcp" "$APP_APK" "$TMP_RUNTIME" <<'PYEOF'
+printf '[smoke-system-apps] running installed acos-mcp launch from / (env -u ACOS_HOME)\n'
+python3 - "$TMP_PREFIX/bin/acos-mcp" "$APP_APK" "$TMP_RUNTIME" "$TMP_ROOT" "$TMP_ARTIFACTS" <<'PYEOF'
 import json
 import os
 import select
@@ -210,10 +217,16 @@ import subprocess
 import sys
 import time
 
-mcp_bin, app_apk, runtime_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+mcp_bin, app_apk, runtime_dir, tmp_root, artifacts_dir = sys.argv[1:6]
 env = {k: v for k, v in os.environ.items() if k not in {
     "ACOS_HOME",
     "ACOS_BIN",
+    "ACOS_ART_SYSROOT",
+    "ACOS_ART_BIN",
+    "ACOS_BOOT_DIR",
+    "ACOS_FONT_DIR",
+    "ACOS_WEBVIEW_PROVIDER_APK",
+    "ACOS_WEBVIEW_BIN",
     "ACOS_SESSION_SOCKET",
     "ACOS_SESSION_DAEMON",
     "ACOS_LAUNCHER_APK",
@@ -222,10 +235,12 @@ env = {k: v for k, v in os.environ.items() if k not in {
     "ACOS_SYSTEMUI_APK",
 }}
 env["ACOS_RUNTIME_DIR"] = runtime_dir
+env["ACOS_ALLOWED_ROOTS"] = tmp_root
+env["ACOS_ARTIFACTS_DIR"] = artifacts_dir
 
 proc = subprocess.Popen(
     [mcp_bin],
-    cwd="/tmp",
+    cwd="/",
     stdin=subprocess.PIPE,
     stdout=subprocess.PIPE,
     stderr=subprocess.PIPE,
