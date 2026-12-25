@@ -388,6 +388,61 @@ fn with_reply_arguments(mut schema: Value, paging: bool, settle: bool) -> Value 
 /// server layer adds on top of the protocol request (top-level `session_id`, the
 /// reply-shaping/settle pair). One helper for both `tools/list` and the
 /// dispatcher's argument check, so the two cannot drift.
+/// An `acos_action` action takes the arguments of the tool for its verb
+/// (`acos_tap`, `acos_swipe`, `acos_key`, `acos_text`), not only the protocol's
+/// own form. Publish them, so the unknown-argument check knows them.
+fn with_action_verb_arguments(schema: &mut Value) {
+    let Some(branches) = schema
+        .pointer_mut("/definitions/Action/oneOf")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for branch in branches {
+        let kind = branch
+            .pointer("/properties/kind/enum/0")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let own = match kind.as_str() {
+            "tap" | "long_press" => json!({
+                "id": {"type": "string", "description": "Short form of `selector.id`."},
+                "text": {"type": "string", "description": "Exact text of the target."},
+                "content_desc": {"type": "string", "description": "Exact content description."},
+                "index": {"type": "integer", "minimum": 0, "description": "Which match (0-based)."},
+                "bounds": {"type": "string", "description": "`[left,top][right,bottom]`."},
+            }),
+            "swipe" => json!({
+                "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
+                "distance": {"type": "number", "description": "Pixels, with `direction`."},
+                "fling": {"type": "boolean"},
+                "until": {"type": "object", "description": "Selector to scroll to."},
+                "max_attempts": {"type": "integer", "minimum": 1},
+            }),
+            "key" => json!({
+                "code": {"type": ["integer", "string"], "description": "Key code or name."},
+            }),
+            "type" | "back" => json!({}),
+            _ => continue,
+        };
+        let shared = json!({
+            "settle": {"type": "string"},
+            "diff": {"type": ["boolean", "string"]},
+            "expect_change": {"type": "boolean"},
+        });
+        if let Some(properties) = branch.get_mut("properties").and_then(Value::as_object_mut) {
+            for more in [own, shared] {
+                for (name, property) in more.as_object().into_iter().flatten() {
+                    properties.entry(name.clone()).or_insert_with(|| property.clone());
+                }
+            }
+        }
+        if matches!(kind.as_str(), "swipe" | "key") {
+            branch["required"] = json!(["kind"]);
+        }
+    }
+}
+
 fn protocol_tool_schema(tool_name: &str, mut schema: Value) -> Value {
     if SESSION_ADDRESSED_PROTOCOL_TOOLS.contains(&tool_name) {
         schema = with_session_id(schema);
@@ -396,6 +451,9 @@ fn protocol_tool_schema(tool_name: &str, mut schema: Value) -> Value {
     let settle = SETTLE_PROTOCOL_TOOLS.contains(&tool_name);
     if paging || settle {
         schema = with_reply_arguments(schema, paging, settle);
+    }
+    if tool_name == "acos_action" {
+        with_action_verb_arguments(&mut schema);
     }
     if tool_name == "acos_observe" {
         if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
@@ -1719,6 +1777,35 @@ mod tests {
         }))
         .expect("reset verbose accepted");
         assert!(reset.verbose == Some(true));
+    }
+
+    #[test]
+    fn an_action_takes_the_arguments_of_its_verb_and_no_other() {
+        let schema = tool_schema("acos_action").expect("schema");
+        let check = |action: Value| {
+            crate::args::check("acos_action", &json!({"session_id": "s", "action": action}), &schema)
+        };
+        for action in [
+            json!({"kind": "tap", "text": "Increment"}),
+            json!({"kind": "tap", "id": "inc", "index": 1, "settle": "fast"}),
+            json!({"kind": "tap", "selector": {"text": {"exact": "Increment"}}}),
+            json!({"kind": "long_press", "content_desc": "More", "duration_ms": 700}),
+            json!({"kind": "swipe", "direction": "up", "until": {"text": "Last"}}),
+            json!({"kind": "swipe", "from": {"x": 1, "y": 2}, "to": {"x": 3, "y": 4}, "fling": true}),
+            json!({"kind": "key", "code": 4}),
+            json!({"kind": "key", "key": "enter"}),
+            json!({"kind": "type", "text": "a", "expect_change": true}),
+            json!({"kind": "back", "diff": false}),
+        ] {
+            assert!(check(action.clone()).is_none(), "{action}");
+        }
+        for action in [
+            json!({"kind": "tap", "txt": "Increment"}),
+            json!({"kind": "swipe", "direction": "up", "attempts": 3}),
+            json!({"kind": "key", "code": 4, "repeat": 2}),
+        ] {
+            assert!(check(action.clone()).is_some(), "{action}");
+        }
     }
 
     #[test]

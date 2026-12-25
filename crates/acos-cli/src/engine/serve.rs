@@ -4512,40 +4512,8 @@ fn long_press(session: &mut ArtSession, args: &Value) -> Result<Value, BackendEr
             })
         }
     };
-    let has_selector = args.get("selector").is_some_and(|value| !value.is_null())
-        || ["id", "content_desc", "text"].iter().any(|key| {
-            args.get(*key)
-                .and_then(Value::as_str)
-                .is_some()
-        });
-    let has_point = args.get("x").is_some_and(|value| !value.is_null())
-        || args.get("y").is_some_and(|value| !value.is_null());
-    if has_selector && has_point {
-        return Err(BackendError::Protocol {
-            code: ErrorCode::InvalidArgument,
-            detail: "long_press accepts `selector` or `x`/`y`, not both".to_string(),
-            hint: Some("Pass a selector or explicit x and y, never both.".to_string()),
-            details: Some(json!({"field": "selector", "reason": "selector and x/y are mutually exclusive"})),
-        });
-    }
-    let nested_selector = match args.get("selector") {
-        Some(value) if !value.is_null() => Some(
-            serde_json::from_value::<Selector>(value.clone()).map_err(|error| BackendError::Protocol {
-                code: ErrorCode::InvalidArgument,
-                detail: format!("invalid argument `selector`: {error}"),
-                hint: Some("Pass a selector object with `id`, `text` or `content_desc`.".to_string()),
-                details: Some(json!({"field": "selector", "reason": error.to_string()})),
-            })?,
-        ),
-        _ => None,
-    };
-    let selected = nested_selector
-        .map(|selector| {
-            let describe = args.get("selector").cloned().unwrap_or_else(|| json!({}));
-            (selector, describe)
-        })
-        .or(args_selector(args)?);
-    let result = if let Some((selector, describe)) = selected {
+    reject_selector_with_point(args, "long_press")?;
+    let result = if let Some((selector, describe)) = args_selector(args)? {
         let resolve_started = std::time::Instant::now();
         let tree = session.ensure_bound_tree()?;
         let target = resolve_input_node_in(&tree, &selector, &describe)?;
@@ -4703,7 +4671,40 @@ fn fling_requested(args: &Value) -> bool {
 /// with whichever field was used, so `{"text": "Continue", "index": 1}` is the
 /// escape hatch for a legitimately repeated label.
 fn args_selector(args: &Value) -> Result<Option<(Selector, Value)>, BackendError> {
-    selector_of(args)
+    let Some(value) = args.get("selector").filter(|value| !value.is_null()) else {
+        return selector_of(args);
+    };
+    let selector = serde_json::from_value::<Selector>(value.clone()).map_err(|error| {
+        BackendError::Protocol {
+            code: ErrorCode::InvalidArgument,
+            detail: format!("invalid argument `selector`: {error}"),
+            hint: Some("Pass a selector object with `id`, `text` or `content_desc`.".to_string()),
+            details: Some(json!({"field": "selector", "reason": error.to_string()})),
+        }
+    })?;
+    Ok(Some((selector, value.clone())))
+}
+
+/// An input names its target once: with a selector or with a point.
+fn reject_selector_with_point(args: &Value, verb: &str) -> Result<(), BackendError> {
+    let has_selector = args.get("selector").is_some_and(|value| !value.is_null())
+        || ["id", "content_desc", "text"]
+            .iter()
+            .any(|key| args.get(*key).and_then(Value::as_str).is_some());
+    let has_point = ["x", "y"]
+        .iter()
+        .any(|key| args.get(*key).is_some_and(|value| !value.is_null()));
+    if has_selector && has_point {
+        return Err(BackendError::Protocol {
+            code: ErrorCode::InvalidArgument,
+            detail: format!("{verb} accepts `selector` or `x`/`y`, not both"),
+            hint: Some("Pass a selector or explicit x and y, never both.".to_string()),
+            details: Some(
+                json!({"field": "selector", "reason": "selector and x/y are mutually exclusive"}),
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Build a selector from an object's `id` / `content_desc` / `text` (+`index`)
@@ -5174,10 +5175,21 @@ fn action(
             .entry("expect_change")
             .or_insert_with(|| flag.clone());
     }
-    let kind = action.get("kind").and_then(Value::as_str).unwrap_or("tap");
-    match kind {
-        "tap" => tap(session, &action),
-        "key" => key(session, &action),
+    let kind = action.get("kind").and_then(Value::as_str).unwrap_or("tap").to_string();
+    match kind.as_str() {
+        "tap" => {
+            if action.get("selector").is_some_and(|value| !value.is_null()) {
+                reject_selector_with_point(&action, "tap")?;
+            }
+            tap(session, &action)
+        }
+        "key" | "back" => {
+            let name = if kind == "back" { Some(json!("back")) } else { action.get("key").cloned() };
+            if let (Some(name), Some(object)) = (name, action.as_object_mut()) {
+                object.entry("code").or_insert(name);
+            }
+            key(session, &action)
+        }
         "type" | "text" => {
             if action.get("selector").is_some_and(|value| !value.is_null()) {
                 return Err(BackendError::Protocol {
@@ -5197,7 +5209,7 @@ fn action(
         "swipe" | "scroll" => swipe(session, &action),
         other => Err(BackendError::unsupported(
             format!("input.{other}"),
-            "acos_action supports tap, long_press, key, type, text, swipe and scroll on the ART engine",
+            "acos_action supports tap, long_press, key, back, type, text, swipe and scroll on the ART engine",
         )),
     }
 }
