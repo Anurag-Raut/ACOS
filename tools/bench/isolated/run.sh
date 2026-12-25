@@ -72,6 +72,10 @@ for name in ACOS_METRICS_TIME ACOS_METRICS_MEM ACOS_WALL_MAX_SECS \
     fi
 done
 
+if [ -n "${ACOS_ISO_TMPFS:-}" ]; then
+    mounts+=(--tmpfs "$WT/$ACOS_ISO_TMPFS:rw,exec,mode=755,uid=$UID_NUM,gid=$GID_NUM,size=16g")
+fi
+
 exec docker run --rm \
     --privileged --cgroupns=private \
     --memory="$MEMORY" --memory-swap="$MEMORY" \
