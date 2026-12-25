@@ -443,7 +443,8 @@ acos view: http://127.0.0.1:54321/?t=<token>
   boxes immediately. Leftover `pointerup` events and host-picker keystrokes
   (`defaultPrevented`, T3 Code's overlay, Paseo select mode, or focus outside the
   page's own elements) never reach the guest app. A live picture that only changes
-  its scale keeps the boxes.
+  its scale keeps the boxes. The page leaves out views that a person cannot see:
+  views behind a dialog or behind later content, and wrappers without content.
 * **Interactive input (`/api/input/<session_id>?t=<token>&g=<guest_gen>`, ADR-0033).**
   - Opened **lazily** on the first human pointer, wheel, keyboard, or toolbar
     (`Back`, `Home`, `Recents`, `Rotate`) interaction over an RFC 6455
