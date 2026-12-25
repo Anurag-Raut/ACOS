@@ -9227,7 +9227,7 @@ public final class LaunchMain {
         setFieldForce(cls, ai, "taskAffinity", sPkg);
         boolean first = activity.equals(sActivity);
         String targetActivity = first && !sTargetActivity.isEmpty() ? sTargetActivity : null;
-        if (targetActivity == null && sAppBase != null) {
+        if (!first && sAppBase != null) {
             try {
                 android.content.pm.ActivityInfo pmInfo = sAppBase.getPackageManager()
                         .getActivityInfo(new ComponentName(sPkg, activity), 0);
