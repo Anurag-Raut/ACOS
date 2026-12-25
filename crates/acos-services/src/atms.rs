@@ -6707,6 +6707,26 @@ impl AtmsService {
         state.ams.manifests.add_apk(apk, uid)
     }
 
+    /// Seed the component table from a base APK and its split APKs.
+    pub fn seed_manifest_from_apks(
+        &mut self,
+        base: &std::path::Path,
+        splits: &[std::path::PathBuf],
+    ) -> Result<()> {
+        self.seed_manifest_from_apks_with_uid(base, splits, crate::pms::FIXTURE_UID)
+    }
+
+    /// Seed the component table from a base APK and its split APKs under `uid`.
+    pub fn seed_manifest_from_apks_with_uid(
+        &mut self,
+        base: &std::path::Path,
+        splits: &[std::path::PathBuf],
+        uid: i32,
+    ) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        state.ams.manifests.add_package_apks(base, splits, uid)
+    }
+
     /// Remove a hot-detached extra package's manifest entries from ATMS.
     pub fn remove_manifest_package(&mut self, package: &str) -> bool {
         let mut state = self.state.lock().unwrap();

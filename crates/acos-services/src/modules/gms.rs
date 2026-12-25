@@ -1063,9 +1063,11 @@ pub fn synthetic_manifest() -> acos_apk::manifest::Manifest {
             screen_orientation: None,
             task_affinity: None,
             parent_activity_name: None,
+            split_name: None,
         }],
         receivers: Vec::new(),
         providers: Vec::new(),
+        ..acos_apk::manifest::Manifest::default()
     }
 }
 

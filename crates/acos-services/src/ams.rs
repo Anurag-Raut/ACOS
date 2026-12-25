@@ -1001,12 +1001,29 @@ pub struct PackageRecord {
     /// together with `setComponentEnabledSetting`
     /// ([`crate::pms::PmsState::is_component_enabled`]).
     pub disabled: std::collections::BTreeSet<String>,
+    /// Component class name -> declaring split name for split-APK components.
+    pub component_splits: std::collections::BTreeMap<String, String>,
 }
 
 impl PackageRecord {
     /// Build from an `acos-apk` manifest.
     #[must_use]
     pub fn from_manifest(manifest: &acos_apk::manifest::Manifest, uid: i32) -> Self {
+        let mut component_splits = std::collections::BTreeMap::new();
+        for c in manifest
+            .activities
+            .iter()
+            .chain(&manifest.services)
+            .chain(&manifest.receivers)
+            .chain(&manifest.providers)
+        {
+            if let Some(split_name) = &c.split_name {
+                component_splits.insert(
+                    acos_apk::manifest::fq_name(&manifest.package, &c.name),
+                    split_name.clone(),
+                );
+            }
+        }
         Self {
             package: manifest.package.clone(),
             uid,
@@ -1032,8 +1049,6 @@ impl PackageRecord {
                 .map(|c| DeclaredProvider {
                     package: manifest.package.clone(),
                     class: acos_apk::manifest::fq_name(&manifest.package, &c.name),
-                    // `android:authorities` is the real key; the class name is
-                    // only a last-resort fallback for a malformed manifest.
                     authority: c
                         .authorities
                         .first()
@@ -1050,6 +1065,66 @@ impl PackageRecord {
                 .filter(|c| c.enabled == Some(false))
                 .map(|c| acos_apk::manifest::fq_name(&manifest.package, &c.name))
                 .collect(),
+            component_splits,
+        }
+    }
+
+    /// Merge components declared in a split APK manifest into this package record.
+    pub fn merge_split_manifest(&mut self, manifest: &acos_apk::manifest::Manifest) {
+        for c in &manifest.activities {
+            let dc = DeclaredComponent::from_apk(&self.package, c);
+            if let Some(split_name) = c.split_name.as_ref().or(manifest.split.as_ref()) {
+                self.component_splits.insert(dc.class.clone(), split_name.clone());
+            }
+            if c.enabled == Some(false) {
+                self.disabled.insert(dc.class.clone());
+            }
+            if !self.activities.iter().any(|existing| existing.class == dc.class) {
+                self.activities.push(dc);
+            }
+        }
+        for c in &manifest.services {
+            let dc = DeclaredComponent::from_apk(&self.package, c);
+            if let Some(split_name) = c.split_name.as_ref().or(manifest.split.as_ref()) {
+                self.component_splits.insert(dc.class.clone(), split_name.clone());
+            }
+            if c.enabled == Some(false) {
+                self.disabled.insert(dc.class.clone());
+            }
+            if !self.services.iter().any(|existing| existing.class == dc.class) {
+                self.services.push(dc);
+            }
+        }
+        for c in &manifest.receivers {
+            let dc = DeclaredComponent::from_apk(&self.package, c);
+            if let Some(split_name) = c.split_name.as_ref().or(manifest.split.as_ref()) {
+                self.component_splits.insert(dc.class.clone(), split_name.clone());
+            }
+            if c.enabled == Some(false) {
+                self.disabled.insert(dc.class.clone());
+            }
+            if !self.receivers.iter().any(|existing| existing.class == dc.class) {
+                self.receivers.push(dc);
+            }
+        }
+        for c in &manifest.providers {
+            let class = acos_apk::manifest::fq_name(&self.package, &c.name);
+            if let Some(split_name) = c.split_name.as_ref().or(manifest.split.as_ref()) {
+                self.component_splits.insert(class.clone(), split_name.clone());
+            }
+            let dp = DeclaredProvider {
+                package: self.package.clone(),
+                class: class.clone(),
+                authority: c
+                    .authorities
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| c.name.clone()),
+                exported: c.exported.unwrap_or(false),
+            };
+            if !self.providers.iter().any(|existing| existing.class == dp.class && existing.authority == dp.authority) {
+                self.providers.push(dp);
+            }
         }
     }
 }
@@ -1170,6 +1245,99 @@ impl ManifestDb {
         let resources = apk.resources().ok().flatten();
         self.add_manifest_dom(&manifest, &dom, resources.as_ref(), uid);
         Ok(())
+    }
+
+    /// Load a package from a base APK and zero or more split APKs.
+    pub fn add_package_apks(
+        &mut self,
+        base: impl AsRef<std::path::Path>,
+        splits: &[std::path::PathBuf],
+        uid: i32,
+    ) -> Result<()> {
+        self.add_apk(base, uid)?;
+        for split_path in splits {
+            let apk = crate::apk_facts::open_shared(split_path)
+                .map_err(|e| ServiceError::Internal(format!("open {}: {e}", split_path.display())))?;
+            let manifest = apk
+                .manifest()
+                .map_err(|e| ServiceError::Internal(format!("manifest {}: {e}", split_path.display())))?;
+            let dom = apk
+                .manifest_dom()
+                .map_err(|e| ServiceError::Internal(format!("manifest dom {}: {e}", split_path.display())))?;
+            let resources = apk.resources().ok().flatten();
+            self.merge_split_manifest_dom(&manifest, &dom, resources.as_ref());
+        }
+        Ok(())
+    }
+
+    /// Merge a split APK manifest and its DOM activity attributes into an existing package.
+    pub fn merge_split_manifest_dom(
+        &mut self,
+        manifest: &acos_apk::manifest::Manifest,
+        dom: &acos_apk::XmlDocument,
+        resources: Option<&acos_apk::arsc::ResourceTable>,
+    ) {
+        if self.synthetic_packages.contains(&manifest.package) {
+            return;
+        }
+        self.record_manifest_activity_attributes(manifest);
+        let app_default = manifest.application.resizeable_activity;
+        for activity in &manifest.activities {
+            let class = acos_apk::manifest::fq_name(&manifest.package, &activity.name);
+            if let Some(target) = activity.target_activity.as_deref() {
+                self.activity_aliases.insert(
+                    (manifest.package.clone(), class.clone()),
+                    acos_apk::manifest::fq_name(&manifest.package, target),
+                );
+            }
+            if activity.resizeable_activity.or(app_default) == Some(false) {
+                self.non_resizeable_activities
+                    .insert((manifest.package.clone(), class.clone()));
+            }
+            if activity.kind == acos_apk::manifest::ComponentKind::Activity
+                && activity.supports_picture_in_picture == Some(true)
+            {
+                self.picture_in_picture_activities
+                    .insert((manifest.package.clone(), class));
+            }
+        }
+        if let Some(existing) = self
+            .packages
+            .iter_mut()
+            .find(|p| p.package == manifest.package)
+        {
+            existing.merge_split_manifest(manifest);
+        }
+        let package = manifest.package.clone();
+        let Some(application) = dom.root.children_named("application").next() else {
+            return;
+        };
+        let affinity = |node: &acos_apk::XmlNode, inherited: &str| {
+            match manifest_string_attr(node, "taskAffinity", resources) {
+                Some(name) if name.starts_with(':') => format!("{package}{name}"),
+                Some(name) => name,
+                None => inherited.to_string(),
+            }
+        };
+        let application_affinity = affinity(application, &package);
+        for node in &application.children {
+            if node.name != "activity" {
+                continue;
+            }
+            let Some(name) = manifest_string_attr(node, "name", resources) else {
+                continue;
+            };
+            let class = acos_apk::manifest::fq_name(&package, &name);
+            let orientation = manifest_screen_orientation(node, resources)
+                .unwrap_or(crate::atms::SCREEN_ORIENTATION_UNSPECIFIED);
+            self.activity_orientations
+                .insert((package.clone(), class.clone()), orientation);
+            let task_affinity = affinity(node, &application_affinity);
+            if task_affinity != package {
+                self.activity_affinities
+                    .insert((package.clone(), class), task_affinity);
+            }
+        }
     }
 
     /// Add a parsed manifest and its DOM-backed activity orientation table.

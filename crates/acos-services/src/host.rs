@@ -4148,6 +4148,17 @@ impl ServiceHost {
         service.set_package_from_apk_as(apk_path, guest_source_dir)
     }
 
+    /// Install the primary package from a base APK plus split APKs with guest paths.
+    pub fn install_package_from_apks_as(
+        &mut self,
+        apk_path: &std::path::Path,
+        guest_source_dir: Option<&str>,
+        splits: &[(std::path::PathBuf, String)],
+    ) -> Result<()> {
+        let service = self.pms_mut()?;
+        service.set_package_from_apks_as(apk_path, guest_source_dir, splits)
+    }
+
     /// MPROC1: install an **additional** package into this session's package
     /// manager (the launched APK stays installed) and return its uid.
     pub fn install_extra_package_from_apk_as(
@@ -4158,6 +4169,23 @@ impl ServiceHost {
     ) -> Result<i32> {
         let service = self.pms_mut()?;
         service.install_extra_package_from_apk_as(apk_path, guest_source_dir, guest_native_lib_dir)
+    }
+
+    /// Install an additional package with split APKs into this session's package manager.
+    pub fn install_extra_package_from_apks_as(
+        &mut self,
+        apk_path: &std::path::Path,
+        guest_source_dir: Option<&str>,
+        guest_native_lib_dir: Option<&str>,
+        splits: &[(std::path::PathBuf, String)],
+    ) -> Result<i32> {
+        let service = self.pms_mut()?;
+        service.install_extra_package_from_apks_as(
+            apk_path,
+            guest_source_dir,
+            guest_native_lib_dir,
+            splits,
+        )
     }
 
     fn synthetic_atms_state(

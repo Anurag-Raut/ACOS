@@ -137,3 +137,132 @@ pub fn install_from(apk: &Apk, apk_path: &Path, dest_root: &Path) -> Result<Nati
         libs: extracted.into_iter().map(|(name, _)| name).collect(),
     })
 }
+
+/// Extract x86_64 native libraries from a base APK and its split APKs into
+/// `dest_root/x86_64`, enforcing the package-wide ABI gate and total size cap.
+pub fn install_package(
+    base_apk: &Apk,
+    base_path: &Path,
+    splits: &[(PathBuf, &Apk)],
+    dest_root: &Path,
+) -> Result<NativeLibInstall> {
+    if splits.is_empty() {
+        return install_from(base_apk, base_path, dest_root);
+    }
+    let mut all_abis: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut sample: Vec<String> = Vec::new();
+    let mut total: u64 = 0;
+
+    for (_, apk) in std::iter::once((base_path, base_apk))
+        .chain(splits.iter().map(|(p, a)| (p.as_path(), *a)))
+    {
+        for (abi, libs) in &apk.native_libs {
+            if !libs.is_empty() {
+                all_abis.insert(abi.clone());
+                for lib in libs.iter().take(4) {
+                    if sample.len() < 8 {
+                        sample.push(format!("lib/{abi}/{}", lib.name));
+                    }
+                }
+            }
+        }
+        if let Some(libs) = apk.native_libs.get(HOST_ABI) {
+            for lib in libs {
+                total = total.saturating_add(lib.size);
+            }
+        }
+    }
+
+    if all_abis.is_empty() {
+        return Ok(NativeLibInstall::None);
+    }
+    if !all_abis.contains(HOST_ABI) {
+        let available: Vec<String> = all_abis.into_iter().collect();
+        let message = format!(
+            "package has no native libraries for ABI {HOST_ABI:?}; available: [{}]",
+            available.join(", ")
+        );
+        return Ok(NativeLibInstall::UnsupportedAbi {
+            available,
+            sample,
+            message,
+        });
+    }
+    for (split_path, split_apk) in splits {
+        let has_any = split_apk.native_libs.values().any(|libs| !libs.is_empty());
+        if has_any && !split_apk.native_libs.contains_key(HOST_ABI) {
+            let available: Vec<String> = split_apk
+                .native_libs
+                .iter()
+                .filter(|(_, libs)| !libs.is_empty())
+                .map(|(abi, _)| abi.clone())
+                .collect();
+            let split_sample: Vec<String> = split_apk
+                .native_libs
+                .iter()
+                .flat_map(|(abi, libs)| libs.iter().take(4).map(move |l| format!("lib/{abi}/{}", l.name)))
+                .take(8)
+                .collect();
+            let message = format!(
+                "split {} has no native libraries for ABI {HOST_ABI:?}; available: [{}]",
+                split_path.display(),
+                available.join(", ")
+            );
+            return Ok(NativeLibInstall::UnsupportedAbi {
+                available,
+                sample: split_sample,
+                message,
+            });
+        }
+    }
+    if total > MAX_TOTAL_BYTES {
+        return Err(ServiceError::Internal(format!(
+            "native libs: package declares {total} bytes for {HOST_ABI}, over the {MAX_TOTAL_BYTES} byte cap"
+        )));
+    }
+
+    let dir = dest_root.join(HOST_ABI);
+    let mut libs = Vec::new();
+    for (path, apk) in std::iter::once((base_path, base_apk))
+        .chain(splits.iter().map(|(p, a)| (p.as_path(), *a)))
+    {
+        if apk
+            .native_libs
+            .get(HOST_ABI)
+            .is_none_or(Vec::is_empty)
+        {
+            continue;
+        }
+        let extracted = apk.extract_native_libs(HOST_ABI, &dir).map_err(|e| {
+            ServiceError::Internal(format!("native libs: extract {}: {e}", path.display()))
+        })?;
+        libs.extend(extracted.into_iter().map(|(name, _)| name));
+    }
+    Ok(NativeLibInstall::Installed { dir, libs })
+}
+
+/// [`install_package`] taking paths on disk via the shared open cache.
+pub fn install_package_paths(
+    base_path: &Path,
+    split_paths: &[PathBuf],
+    dest_root: &Path,
+) -> Result<NativeLibInstall> {
+    if split_paths.is_empty() {
+        return install(base_path, dest_root);
+    }
+    let base_apk = crate::apk_facts::open_shared(base_path).map_err(|e| {
+        ServiceError::Internal(format!("native libs: open {}: {e}", base_path.display()))
+    })?;
+    let mut opened = Vec::with_capacity(split_paths.len());
+    for p in split_paths {
+        let apk = crate::apk_facts::open_shared(p).map_err(|e| {
+            ServiceError::Internal(format!("native libs: open {}: {e}", p.display()))
+        })?;
+        opened.push((p.clone(), apk));
+    }
+    let split_refs: Vec<(PathBuf, &Apk)> = opened
+        .iter()
+        .map(|(p, a)| (p.clone(), a.as_ref()))
+        .collect();
+    install_package(&base_apk, base_path, &split_refs, dest_root)
+}

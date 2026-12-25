@@ -3563,12 +3563,26 @@ fn read_field(field: FieldOp, parcel: &mut Parcel) -> Result<Value> {
             if n < 0 {
                 Value::Skipped
             } else if n == 0 {
-                // `writeSparseArray(new SparseArray<>())` writes a `0` count
-                // (the framework's `DisplayInfo()` initial value). Only the
-                // empty array is modelled; see `write_field`.
                 Value::List(Some(Vec::new()))
             } else {
-                return Err(unsupported("android.util.SparseArray"));
+                let mut entries = Vec::with_capacity(n as usize);
+                for _ in 0..n {
+                    let key = parcel.read_int32()?;
+                    let tag = parcel.read_int32()?;
+                    if tag != 18 {
+                        return Err(unsupported("android.util.SparseArray"));
+                    }
+                    let len = parcel.read_int32()?;
+                    let mut arr = Vec::new();
+                    if len > 0 {
+                        arr.reserve(len as usize);
+                        for _ in 0..len {
+                            arr.push(parcel.read_int32()?);
+                        }
+                    }
+                    entries.push((key, arr));
+                }
+                Value::SparseIntArray(Some(entries))
             }
         }
         FieldOp::Bundle => Value::Bundle(read_bundle(parcel)?),
@@ -4055,10 +4069,25 @@ fn write_field(field: FieldOp, parcel: &mut Parcel, value: &Value) -> Result<()>
             parcel.append_from(&source, 0, bytes.len())?;
         }
         FieldOp::SparseArray => match value {
-            Value::Skipped | Value::List(None) => parcel.write_int32(-1),
-            // `DisplayInfo.thermalRefreshRateThrottling` defaults to an empty
-            // `SparseArray`, which writes a `0` count, not the null `-1`.
+            Value::Skipped | Value::List(None) | Value::SparseIntArray(None) => {
+                parcel.write_int32(-1)
+            }
             Value::List(Some(items)) if items.is_empty() => parcel.write_int32(0),
+            Value::SparseIntArray(Some(entries)) => {
+                parcel.write_int32(
+                    i32::try_from(entries.len()).map_err(|_| bad("sparse array too large"))?,
+                );
+                for (key, ints) in entries {
+                    parcel.write_int32(*key);
+                    parcel.write_int32(18);
+                    parcel.write_int32(
+                        i32::try_from(ints.len()).map_err(|_| bad("int array too large"))?,
+                    );
+                    for item in ints {
+                        parcel.write_int32(*item);
+                    }
+                }
+            }
             _ => return Err(unsupported("android.util.SparseArray")),
         },
         FieldOp::Bundle => write_bundle(parcel, expect_bundle(value)?)?,
