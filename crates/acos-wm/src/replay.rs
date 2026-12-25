@@ -341,6 +341,7 @@ impl ReplayHarness {
                     display_id: 0,
                     sync_seq_id: 1,
                     drag_resizing: false,
+                    ime: false,
                 })?)
             }
             ("android.view.IWindow", "showInsets") => {

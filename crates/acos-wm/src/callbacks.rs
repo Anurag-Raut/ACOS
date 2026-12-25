@@ -59,6 +59,8 @@ pub enum WmCallback {
         sync_seq_id: i32,
         /// `dragResizing`.
         drag_resizing: bool,
+        /// `true` when queued by an in-process IME visibility frame change.
+        ime: bool,
     },
     /// `insetsControlChanged(InsetsState, InsetsSourceControl[])` (code 3).
     InsetsControlChanged {
@@ -172,6 +174,7 @@ impl WmCallback {
                 display_id,
                 sync_seq_id,
                 drag_resizing,
+                ..
             } => {
                 write_typed_object(p, Some(frames.as_ref()))?;
                 p.write_bool(*report_draw);

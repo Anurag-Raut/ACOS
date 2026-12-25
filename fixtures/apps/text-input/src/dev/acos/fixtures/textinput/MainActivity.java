@@ -34,6 +34,11 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         Intent launch = getIntent();
+        if (launch != null && ImeProbeActivity.ACTION_PROBE.equals(launch.getAction())) {
+            startActivity(new Intent(this, VisibleEditorActivity.class));
+            finish();
+            return;
+        }
         if (launch != null && SoftInputActivity.ACTION_PROBE.equals(launch.getAction())) {
             int pmMode = -1;
             try {

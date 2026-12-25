@@ -94,12 +94,44 @@ pub const SHOW_FORCED: i32 = 0x0002;
 pub const HIDE_IMPLICIT_ONLY: i32 = 0x0001;
 /// `InputMethodManager.HIDE_NOT_ALWAYS`.
 pub const HIDE_NOT_ALWAYS: i32 = 0x0002;
+/// `Build.VERSION_CODES.P` (API 28): threshold for `isSoftInputModeStateVisibleAllowed`.
+pub const TARGET_SDK_P: i32 = 28;
 
 /// `WindowManager.LayoutParams.mayUseInputMethod(int flags)`.
 #[must_use]
 pub const fn may_use_input_method(window_flags: i32) -> bool {
     (window_flags & FLAG_NOT_FOCUSABLE) != FLAG_NOT_FOCUSABLE
         && (window_flags & FLAG_ALT_FOCUSABLE_IM) != FLAG_ALT_FOCUSABLE_IM
+}
+
+/// `InputMethodUtils.isSoftInputModeStateVisibleAllowed`.
+#[must_use]
+pub const fn is_soft_input_mode_state_visible_allowed(
+    target_sdk_version: i32,
+    start_input_flags: i32,
+) -> bool {
+    if target_sdk_version < TARGET_SDK_P {
+        return true;
+    }
+    (start_input_flags & START_INPUT_FLAG_VIEW_HAS_FOCUS) != 0
+        && (start_input_flags & START_INPUT_FLAG_IS_TEXT_EDITOR) != 0
+}
+
+/// Visibility decision from AOSP `InputMethodManagerService.startInputOrWindowGainedFocus`
+/// and `ImeVisibilityStateComputer.computeState`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartInputVisibility {
+    /// Leave soft input visibility unchanged.
+    Unchanged,
+    /// Show the soft input implicitly (`STATE_SHOW_IME_IMPLICIT`).
+    ShowImplicit(&'static str),
+    /// Hide the soft input (`STATE_HIDE_IME_EXPLICIT` = 0, `STATE_HIDE_IME_NOT_ALWAYS` = `HIDE_NOT_ALWAYS`).
+    Hide {
+        /// AOSP `SoftInputShowHideReason` name.
+        reason: &'static str,
+        /// `InputMethodManager` hide flags.
+        flags: i32,
+    },
 }
 
 /// Window-focus and soft-input attributes from
@@ -461,66 +493,99 @@ impl ImeState {
                 self.add_client(Some(c), remote_connection, 0);
             }
         }
+        let same_window_focused =
+            ctx.window_token.is_some() && self.focused_window == ctx.window_token;
         let ime_focus_changed =
             ctx.window_token.is_some() && self.focused_window != ctx.window_token;
-        // Android 13+ (`CLEAR_SHOW_FORCED_FLAG_WHEN_LEAVING`): leaving the
-        // window clears `mShowForced` so `HIDE_NOT_ALWAYS` can dismiss the IME
-        // for the newly focused window.
         if ime_focus_changed
             && self.show_forced
             && (ctx.target_sdk_version >= 33 || ctx.target_sdk_version == 0)
         {
             self.show_forced = false;
         }
+        let visibility = compute_start_input_visibility(
+            same_window_focused,
+            ime_focus_changed,
+            self.ime_visible,
+            ctx,
+        );
         if ctx.window_token.is_some() {
             self.focused_window = ctx.window_token;
         }
-        if self.ime_visible {
-            if let Some((reason, hide_flags)) =
-                compute_start_input_hide(ime_focus_changed, ctx)
-            {
-                if self.can_hide_ime(hide_flags) {
+        let Some(session) = self.session_binder else {
+            if let StartInputVisibility::Hide { flags, .. } = visibility {
+                if self.can_hide_ime(flags) {
                     self.clear_ime_visible();
-                    let win = ctx.window_token.map(|b| b.0).unwrap_or(0);
-                    let line = format!(
-                        "startInput hid the soft input (reason={reason} window={win:#x} \
-                         flags={:#x} softInputMode={:#x} windowFlags={:#x})",
-                        ctx.start_input_flags, ctx.soft_input_mode, ctx.window_flags
-                    );
-                    eprintln!("ACOSIME {line}");
-                    trace(&line);
                 }
             }
-        }
-        let Some(session) = self.session_binder else {
             let client = client.unwrap_or(BinderId(0));
             self.start_inputs.push((client, sequence, BIND_NO_IME));
-            // The null IME never has a session. Keeping `next_session` bumping
-            // here would imply one; it stays untouched so the bound IME can
-            // hand out this range.
             let _ = &mut self.next_session;
             self.ime_visible = false;
             return (BIND_NO_IME, None, None);
         };
-        // AOSP `WINDOW_FOCUS_GAIN_REPORT_ONLY` (no `EditorInfo`): the client
-        // only reported a window focus gain and ignores the `InputBindResult`.
-        // Keep the existing bound `InputChannel` intact rather than replacing
-        // it with a pair whose client end the framework immediately discards.
-        if sequence == START_INPUT_REASON_WINDOW_FOCUS_GAIN_REPORT_ONLY && !ctx.has_editor_info {
-            let client = client.unwrap_or(BinderId(0));
-            self.start_inputs
-                .push((client, sequence, BIND_REPORT_WINDOW_FOCUS_ONLY));
-            return (BIND_REPORT_WINDOW_FOCUS_ONLY, None, None);
+        let has_editor_focused = (ctx.start_input_flags & START_INPUT_FLAG_IS_TEXT_EDITOR) != 0;
+        let report_only = !ctx.has_editor_info
+            && (sequence == START_INPUT_REASON_WINDOW_FOCUS_GAIN_REPORT_ONLY
+                || (same_window_focused && has_editor_focused));
+
+        match visibility {
+            StartInputVisibility::Hide { reason, flags } => {
+                if self.can_hide_ime(flags) {
+                    let was = self.ime_visible;
+                    self.clear_ime_visible();
+                    if was {
+                        let win = ctx.window_token.map(|b| b.0).unwrap_or(0);
+                        let line = format!(
+                            "startInput hid the soft input (reason={reason} window={win:#x} \
+                             flags={:#x} softInputMode={:#x} windowFlags={:#x})",
+                            ctx.start_input_flags, ctx.soft_input_mode, ctx.window_flags
+                        );
+                        eprintln!("ACOSIME {line}");
+                        trace(&line);
+                    }
+                }
+                if report_only {
+                    let client = client.unwrap_or(BinderId(0));
+                    self.start_inputs
+                        .push((client, sequence, BIND_REPORT_WINDOW_FOCUS_ONLY));
+                    return (BIND_REPORT_WINDOW_FOCUS_ONLY, None, None);
+                }
+                self.bind_input_session(client, sequence, session)
+            }
+            StartInputVisibility::ShowImplicit(reason) => {
+                let res = if report_only {
+                    let client = client.unwrap_or(BinderId(0));
+                    self.start_inputs
+                        .push((client, sequence, BIND_REPORT_WINDOW_FOCUS_ONLY));
+                    (BIND_REPORT_WINDOW_FOCUS_ONLY, None, None)
+                } else {
+                    self.bind_input_session(client, sequence, session)
+                };
+                self.show_ime_implicit(reason, ctx);
+                res
+            }
+            StartInputVisibility::Unchanged => {
+                if report_only {
+                    let client = client.unwrap_or(BinderId(0));
+                    self.start_inputs
+                        .push((client, sequence, BIND_REPORT_WINDOW_FOCUS_ONLY));
+                    return (BIND_REPORT_WINDOW_FOCUS_ONLY, None, None);
+                }
+                self.bind_input_session(client, sequence, session)
+            }
         }
+    }
+
+    fn bind_input_session(
+        &mut self,
+        client: Option<BinderId>,
+        sequence: i32,
+        session: BinderId,
+    ) -> (i32, Option<String>, Option<BinderId>) {
         let id = format!("acos-ime-{sequence}");
-        // `InputChannel::openInputChannelPair("<ime> (server)", ...)`: the app
-        // gets the client end in the bind result, this manager keeps the
-        // server end. A previous bind's channel is disposed (the framework
-        // disposed `mCurChannel` for the old sequence before it asked again).
         match open_channel_fds() {
             Ok((server, client_fd)) => {
-                // AOSP: a fresh token per pair (never the session binder, which
-                // is shared by every bind from the same session).
                 let token = self.next_channel_token();
                 let name = format!("{id} (client)");
                 self.channel = Some(ImeChannel {
@@ -546,14 +611,25 @@ impl ImeState {
                 (BIND_SUCCESS, Some(id), Some(session))
             }
             Err(e) => {
-                // No channel means the framework would silently fall back to
-                // the view tree; that is a structured failure, never a success.
                 let client = client.unwrap_or(BinderId(0));
                 self.start_inputs.push((client, sequence, BIND_NO_IME));
                 eprintln!("ACOSIME bind sequence={sequence} channel pair failed: {e}");
                 (BIND_NO_IME, None, None)
             }
         }
+    }
+
+    fn show_ime_implicit(&mut self, reason: &'static str, ctx: StartInputContext) {
+        self.ime_visible = true;
+        self.set_wms_ime_visible(true);
+        let win = ctx.window_token.map(|b| b.0).unwrap_or(0);
+        let line = format!(
+            "startInput showed the soft input (reason={reason} window={win:#x} \
+             flags={:#x} softInputMode={:#x} windowFlags={:#x})",
+            ctx.start_input_flags, ctx.soft_input_mode, ctx.window_flags
+        );
+        eprintln!("ACOSIME {line}");
+        trace(&line);
     }
 
     /// `ImeVisibilityStateComputer.canHideIme(flags)`.
@@ -819,17 +895,20 @@ pub fn soft_input_shown() -> bool {
         .unwrap_or(false)
 }
 
-/// AOSP `ImeVisibilityStateComputer.computeState` hide decision for
-/// `startInputOrWindowGainedFocus` when the soft input is currently shown.
-///
-/// Returns `Some((reason_name, hide_flags))` when the newly focused window's
-/// `softInputMode`, `windowFlags`, and `startInputFlags` call for hiding the
-/// soft input.
-fn compute_start_input_hide(
+/// AOSP API 34 `InputMethodManagerService.startInputOrWindowGainedFocusInternalLocked`
+/// and `ImeVisibilityStateComputer.computeState` decision table.
+#[must_use]
+pub fn compute_start_input_visibility(
+    same_window_focused: bool,
     ime_focus_changed: bool,
+    ime_visible: bool,
     ctx: StartInputContext,
-) -> Option<(&'static str, i32)> {
+) -> StartInputVisibility {
     let has_editor_focused = (ctx.start_input_flags & START_INPUT_FLAG_IS_TEXT_EDITOR) != 0;
+    if same_window_focused && has_editor_focused {
+        return StartInputVisibility::Unchanged;
+    }
+
     let is_start_input_by_gain_focus =
         (ctx.start_input_flags & START_INPUT_FLAG_WINDOW_GAINED_FOCUS) != 0;
     let soft_input_state = ctx.soft_input_mode & SOFT_INPUT_MASK_STATE;
@@ -837,42 +916,72 @@ fn compute_start_input_hide(
         (ctx.soft_input_mode & SOFT_INPUT_MASK_ADJUST) == SOFT_INPUT_ADJUST_RESIZE;
     let is_forward_navigation =
         (ctx.soft_input_mode & SOFT_INPUT_IS_FORWARD_NAVIGATION) != 0;
+    let allow_visible =
+        is_soft_input_mode_state_visible_allowed(ctx.target_sdk_version, ctx.start_input_flags);
 
     match soft_input_state {
         SOFT_INPUT_STATE_UNSPECIFIED => {
-            if ime_focus_changed
-                && (!has_editor_focused || !do_auto_show)
-                && may_use_input_method(ctx.window_flags)
-            {
-                return Some(("HIDE_UNSPECIFIED_WINDOW", HIDE_NOT_ALWAYS));
+            if ime_focus_changed && (!has_editor_focused || !do_auto_show) {
+                if may_use_input_method(ctx.window_flags) {
+                    return StartInputVisibility::Hide {
+                        reason: "HIDE_UNSPECIFIED_WINDOW",
+                        flags: HIDE_NOT_ALWAYS,
+                    };
+                }
+            } else if has_editor_focused && do_auto_show && is_forward_navigation {
+                return StartInputVisibility::ShowImplicit("SHOW_AUTO_EDITOR_FORWARD_NAV");
             }
         }
+        SOFT_INPUT_STATE_UNCHANGED => {}
         SOFT_INPUT_STATE_HIDDEN => {
             if is_forward_navigation {
-                return Some(("HIDE_STATE_HIDDEN_FORWARD_NAV", 0));
+                return StartInputVisibility::Hide {
+                    reason: "HIDE_STATE_HIDDEN_FORWARD_NAV",
+                    flags: 0,
+                };
             }
         }
         SOFT_INPUT_STATE_ALWAYS_HIDDEN => {
             if ime_focus_changed {
-                return Some(("HIDE_ALWAYS_HIDDEN_STATE", 0));
+                return StartInputVisibility::Hide {
+                    reason: "HIDE_ALWAYS_HIDDEN_STATE",
+                    flags: 0,
+                };
+            }
+        }
+        SOFT_INPUT_STATE_VISIBLE => {
+            if is_forward_navigation && allow_visible {
+                return StartInputVisibility::ShowImplicit("SHOW_STATE_VISIBLE_FORWARD_NAV");
+            }
+        }
+        SOFT_INPUT_STATE_ALWAYS_VISIBLE => {
+            if allow_visible && ime_focus_changed {
+                return StartInputVisibility::ShowImplicit("SHOW_STATE_ALWAYS_VISIBLE");
             }
         }
         _ => {}
     }
 
-    // Android 14 fallback (`HIDE_WINDOW_GAINED_FOCUS_WITHOUT_EDITOR`): when
-    // focus moves to a window that can use the IME but has no focused text
-    // editor, hide the stale soft input even if its softInputMode was
-    // UNCHANGED / VISIBLE / ALWAYS_VISIBLE.
+    if same_window_focused && is_start_input_by_gain_focus {
+        return StartInputVisibility::Hide {
+            reason: "HIDE_SAME_WINDOW_FOCUSED_WITHOUT_EDITOR",
+            flags: 0,
+        };
+    }
+
     if ime_focus_changed
         && !has_editor_focused
+        && ime_visible
         && is_start_input_by_gain_focus
         && may_use_input_method(ctx.window_flags)
     {
-        return Some(("HIDE_WINDOW_GAINED_FOCUS_WITHOUT_EDITOR", 0));
+        return StartInputVisibility::Hide {
+            reason: "HIDE_WINDOW_GAINED_FOCUS_WITHOUT_EDITOR",
+            flags: 0,
+        };
     }
 
-    None
+    StartInputVisibility::Unchanged
 }
 
 fn unsupported(interface: &str, method: &acos_aidl::MethodInfo) -> ServiceError {
@@ -1094,5 +1203,372 @@ impl ServiceObject for ImeTrackerService {
             reply: Vec::new(),
             deliveries: Vec::new(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_input_visibility_decision_table() {
+        let editor_gain = START_INPUT_FLAG_VIEW_HAS_FOCUS
+            | START_INPUT_FLAG_IS_TEXT_EDITOR
+            | START_INPUT_FLAG_WINDOW_GAINED_FOCUS;
+        let view_only_gain = START_INPUT_FLAG_VIEW_HAS_FOCUS | START_INPUT_FLAG_WINDOW_GAINED_FOCUS;
+        let editor_unfocused_gain =
+            START_INPUT_FLAG_IS_TEXT_EDITOR | START_INPUT_FLAG_WINDOW_GAINED_FOCUS;
+        let resize_fwd = SOFT_INPUT_ADJUST_RESIZE | SOFT_INPUT_IS_FORWARD_NAVIGATION;
+        let pan_fwd = 0x20 | SOFT_INPUT_IS_FORWARD_NAVIGATION;
+
+        struct Case {
+            name: &'static str,
+            same_window: bool,
+            focus_changed: bool,
+            ime_visible: bool,
+            start_flags: i32,
+            soft_mode: i32,
+            window_flags: i32,
+            target_sdk: i32,
+            expected: StartInputVisibility,
+        }
+
+        let cases = [
+            Case {
+                name: "unspecified_no_editor_hides",
+                same_window: false,
+                focus_changed: true,
+                ime_visible: true,
+                start_flags: view_only_gain,
+                soft_mode: SOFT_INPUT_STATE_UNSPECIFIED | SOFT_INPUT_IS_FORWARD_NAVIGATION,
+                window_flags: 0,
+                target_sdk: 34,
+                expected: StartInputVisibility::Hide {
+                    reason: "HIDE_UNSPECIFIED_WINDOW",
+                    flags: HIDE_NOT_ALWAYS,
+                },
+            },
+            Case {
+                name: "unspecified_alt_focusable_im_stays_unchanged",
+                same_window: false,
+                focus_changed: true,
+                ime_visible: true,
+                start_flags: view_only_gain,
+                soft_mode: SOFT_INPUT_STATE_UNSPECIFIED,
+                window_flags: FLAG_ALT_FOCUSABLE_IM,
+                target_sdk: 34,
+                expected: StartInputVisibility::Unchanged,
+            },
+            Case {
+                name: "unspecified_editor_adjust_pan_hides",
+                same_window: false,
+                focus_changed: true,
+                ime_visible: true,
+                start_flags: editor_gain,
+                soft_mode: SOFT_INPUT_STATE_UNSPECIFIED | pan_fwd,
+                window_flags: 0,
+                target_sdk: 34,
+                expected: StartInputVisibility::Hide {
+                    reason: "HIDE_UNSPECIFIED_WINDOW",
+                    flags: HIDE_NOT_ALWAYS,
+                },
+            },
+            Case {
+                name: "unspecified_editor_adjust_resize_forward_auto_shows",
+                same_window: false,
+                focus_changed: true,
+                ime_visible: false,
+                start_flags: editor_gain,
+                soft_mode: SOFT_INPUT_STATE_UNSPECIFIED | resize_fwd,
+                window_flags: 0,
+                target_sdk: 34,
+                expected: StartInputVisibility::ShowImplicit("SHOW_AUTO_EDITOR_FORWARD_NAV"),
+            },
+            Case {
+                name: "unspecified_editor_adjust_resize_non_forward_unchanged",
+                same_window: false,
+                focus_changed: true,
+                ime_visible: false,
+                start_flags: editor_gain,
+                soft_mode: SOFT_INPUT_STATE_UNSPECIFIED | SOFT_INPUT_ADJUST_RESIZE,
+                window_flags: 0,
+                target_sdk: 34,
+                expected: StartInputVisibility::Unchanged,
+            },
+            Case {
+                name: "unchanged_with_editor_preserves_state",
+                same_window: false,
+                focus_changed: true,
+                ime_visible: true,
+                start_flags: editor_gain,
+                soft_mode: SOFT_INPUT_STATE_UNCHANGED | SOFT_INPUT_IS_FORWARD_NAVIGATION,
+                window_flags: 0,
+                target_sdk: 34,
+                expected: StartInputVisibility::Unchanged,
+            },
+            Case {
+                name: "unchanged_without_editor_when_shown_hides",
+                same_window: false,
+                focus_changed: true,
+                ime_visible: true,
+                start_flags: view_only_gain,
+                soft_mode: SOFT_INPUT_STATE_UNCHANGED,
+                window_flags: 0,
+                target_sdk: 34,
+                expected: StartInputVisibility::Hide {
+                    reason: "HIDE_WINDOW_GAINED_FOCUS_WITHOUT_EDITOR",
+                    flags: 0,
+                },
+            },
+            Case {
+                name: "unchanged_without_editor_when_hidden_unchanged",
+                same_window: false,
+                focus_changed: true,
+                ime_visible: false,
+                start_flags: view_only_gain,
+                soft_mode: SOFT_INPUT_STATE_UNCHANGED,
+                window_flags: 0,
+                target_sdk: 34,
+                expected: StartInputVisibility::Unchanged,
+            },
+            Case {
+                name: "hidden_forward_hides",
+                same_window: false,
+                focus_changed: true,
+                ime_visible: true,
+                start_flags: editor_gain,
+                soft_mode: SOFT_INPUT_STATE_HIDDEN | SOFT_INPUT_IS_FORWARD_NAVIGATION,
+                window_flags: 0,
+                target_sdk: 34,
+                expected: StartInputVisibility::Hide {
+                    reason: "HIDE_STATE_HIDDEN_FORWARD_NAV",
+                    flags: 0,
+                },
+            },
+            Case {
+                name: "hidden_non_forward_with_editor_unchanged",
+                same_window: false,
+                focus_changed: true,
+                ime_visible: true,
+                start_flags: editor_gain,
+                soft_mode: SOFT_INPUT_STATE_HIDDEN,
+                window_flags: 0,
+                target_sdk: 34,
+                expected: StartInputVisibility::Unchanged,
+            },
+            Case {
+                name: "always_hidden_focus_changed_non_forward_hides",
+                same_window: false,
+                focus_changed: true,
+                ime_visible: true,
+                start_flags: editor_gain,
+                soft_mode: SOFT_INPUT_STATE_ALWAYS_HIDDEN,
+                window_flags: 0,
+                target_sdk: 34,
+                expected: StartInputVisibility::Hide {
+                    reason: "HIDE_ALWAYS_HIDDEN_STATE",
+                    flags: 0,
+                },
+            },
+            Case {
+                name: "visible_forward_with_editor_shows",
+                same_window: false,
+                focus_changed: true,
+                ime_visible: false,
+                start_flags: editor_gain,
+                soft_mode: SOFT_INPUT_STATE_VISIBLE | SOFT_INPUT_IS_FORWARD_NAVIGATION,
+                window_flags: 0,
+                target_sdk: 34,
+                expected: StartInputVisibility::ShowImplicit("SHOW_STATE_VISIBLE_FORWARD_NAV"),
+            },
+            Case {
+                name: "visible_forward_no_editor_sdk28_blocked",
+                same_window: false,
+                focus_changed: true,
+                ime_visible: false,
+                start_flags: view_only_gain,
+                soft_mode: SOFT_INPUT_STATE_VISIBLE | SOFT_INPUT_IS_FORWARD_NAVIGATION,
+                window_flags: 0,
+                target_sdk: 28,
+                expected: StartInputVisibility::Unchanged,
+            },
+            Case {
+                name: "visible_forward_no_editor_sdk28_hides_stale_shown",
+                same_window: false,
+                focus_changed: true,
+                ime_visible: true,
+                start_flags: view_only_gain,
+                soft_mode: SOFT_INPUT_STATE_VISIBLE | SOFT_INPUT_IS_FORWARD_NAVIGATION,
+                window_flags: 0,
+                target_sdk: 28,
+                expected: StartInputVisibility::Hide {
+                    reason: "HIDE_WINDOW_GAINED_FOCUS_WITHOUT_EDITOR",
+                    flags: 0,
+                },
+            },
+            Case {
+                name: "visible_forward_no_editor_sdk27_allowed",
+                same_window: false,
+                focus_changed: true,
+                ime_visible: false,
+                start_flags: view_only_gain,
+                soft_mode: SOFT_INPUT_STATE_VISIBLE | SOFT_INPUT_IS_FORWARD_NAVIGATION,
+                window_flags: 0,
+                target_sdk: 27,
+                expected: StartInputVisibility::ShowImplicit("SHOW_STATE_VISIBLE_FORWARD_NAV"),
+            },
+            Case {
+                name: "visible_forward_unfocused_editor_sdk28_blocked",
+                same_window: false,
+                focus_changed: true,
+                ime_visible: false,
+                start_flags: editor_unfocused_gain,
+                soft_mode: SOFT_INPUT_STATE_VISIBLE | SOFT_INPUT_IS_FORWARD_NAVIGATION,
+                window_flags: 0,
+                target_sdk: 28,
+                expected: StartInputVisibility::Unchanged,
+            },
+            Case {
+                name: "visible_non_forward_with_editor_unchanged",
+                same_window: false,
+                focus_changed: true,
+                ime_visible: false,
+                start_flags: editor_gain,
+                soft_mode: SOFT_INPUT_STATE_VISIBLE,
+                window_flags: 0,
+                target_sdk: 34,
+                expected: StartInputVisibility::Unchanged,
+            },
+            Case {
+                name: "always_visible_non_forward_with_editor_shows",
+                same_window: false,
+                focus_changed: true,
+                ime_visible: false,
+                start_flags: editor_gain,
+                soft_mode: SOFT_INPUT_STATE_ALWAYS_VISIBLE,
+                window_flags: 0,
+                target_sdk: 34,
+                expected: StartInputVisibility::ShowImplicit("SHOW_STATE_ALWAYS_VISIBLE"),
+            },
+            Case {
+                name: "always_visible_no_editor_sdk28_blocked",
+                same_window: false,
+                focus_changed: true,
+                ime_visible: false,
+                start_flags: view_only_gain,
+                soft_mode: SOFT_INPUT_STATE_ALWAYS_VISIBLE,
+                window_flags: 0,
+                target_sdk: 28,
+                expected: StartInputVisibility::Unchanged,
+            },
+            Case {
+                name: "always_visible_no_editor_sdk27_allowed",
+                same_window: false,
+                focus_changed: true,
+                ime_visible: false,
+                start_flags: view_only_gain,
+                soft_mode: SOFT_INPUT_STATE_ALWAYS_VISIBLE,
+                window_flags: 0,
+                target_sdk: 27,
+                expected: StartInputVisibility::ShowImplicit("SHOW_STATE_ALWAYS_VISIBLE"),
+            },
+            Case {
+                name: "same_window_with_editor_short_circuits_before_compute_state",
+                same_window: true,
+                focus_changed: false,
+                ime_visible: false,
+                start_flags: editor_gain,
+                soft_mode: SOFT_INPUT_STATE_VISIBLE | SOFT_INPUT_IS_FORWARD_NAVIGATION,
+                window_flags: 0,
+                target_sdk: 34,
+                expected: StartInputVisibility::Unchanged,
+            },
+            Case {
+                name: "same_window_without_editor_gain_focus_hides",
+                same_window: true,
+                focus_changed: false,
+                ime_visible: true,
+                start_flags: view_only_gain,
+                soft_mode: SOFT_INPUT_STATE_UNCHANGED,
+                window_flags: 0,
+                target_sdk: 34,
+                expected: StartInputVisibility::Hide {
+                    reason: "HIDE_SAME_WINDOW_FOCUSED_WITHOUT_EDITOR",
+                    flags: 0,
+                },
+            },
+            Case {
+                name: "same_window_without_editor_no_gain_focus_unchanged",
+                same_window: true,
+                focus_changed: false,
+                ime_visible: true,
+                start_flags: START_INPUT_FLAG_VIEW_HAS_FOCUS,
+                soft_mode: SOFT_INPUT_STATE_UNCHANGED,
+                window_flags: 0,
+                target_sdk: 34,
+                expected: StartInputVisibility::Unchanged,
+            },
+        ];
+
+        for case in cases {
+            let ctx = StartInputContext {
+                window_token: Some(BinderId(0x10)),
+                start_input_flags: case.start_flags,
+                soft_input_mode: case.soft_mode,
+                window_flags: case.window_flags,
+                target_sdk_version: case.target_sdk,
+                has_editor_info: (case.start_flags & START_INPUT_FLAG_IS_TEXT_EDITOR) != 0,
+            };
+            let got = compute_start_input_visibility(
+                case.same_window,
+                case.focus_changed,
+                case.ime_visible,
+                ctx,
+            );
+            assert_eq!(got, case.expected, "case {}", case.name);
+        }
+
+        let mut ime = ImeState::new();
+        ime.attach_session(BinderId(0x5000));
+        let client = Some(BinderId(0x100));
+        let win1 = Some(BinderId(0x201));
+        let win2 = Some(BinderId(0x202));
+
+        let (code, _, _) = ime.start_input_with_context(
+            client,
+            1,
+            None,
+            StartInputContext {
+                window_token: win1,
+                start_input_flags: editor_gain,
+                soft_input_mode: SOFT_INPUT_STATE_VISIBLE | SOFT_INPUT_IS_FORWARD_NAVIGATION,
+                window_flags: 0,
+                target_sdk_version: 34,
+                has_editor_info: true,
+            },
+        );
+        assert_eq!(code, BIND_SUCCESS);
+        assert!(ime.ime_visible, "stateVisible + focused editor must auto-show");
+        assert!(
+            ime.hide_soft_input(client.unwrap(), HIDE_IMPLICIT_ONLY),
+            "auto-show must be implicit so HIDE_IMPLICIT_ONLY can hide it"
+        );
+        assert!(!ime.ime_visible);
+
+        let (code, _, _) = ime.start_input_with_context(
+            client,
+            START_INPUT_REASON_WINDOW_FOCUS_GAIN_REPORT_ONLY,
+            None,
+            StartInputContext {
+                window_token: win2,
+                start_input_flags: view_only_gain,
+                soft_input_mode: SOFT_INPUT_STATE_VISIBLE | SOFT_INPUT_IS_FORWARD_NAVIGATION,
+                window_flags: 0,
+                target_sdk_version: 34,
+                has_editor_info: false,
+            },
+        );
+        assert_eq!(code, BIND_REPORT_WINDOW_FOCUS_ONLY);
+        assert!(!ime.ime_visible, "stateVisible without editor on sdk 34 must not show");
     }
 }

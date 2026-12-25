@@ -133,9 +133,22 @@ pub struct WindowRecord {
     /// that pre-visibility `GONE` prevents a spurious WM focus loss/regain
     /// bounce on every cold start.
     pub ever_visible: bool,
+    /// Last client-reported `requestedWidth` from `relayout` (`UNSPECIFIED_LENGTH` before first relayout).
+    pub last_requested_width: i32,
+    /// Last client-reported `requestedHeight` from `relayout` (`UNSPECIFIED_LENGTH` before first relayout).
+    pub last_requested_height: i32,
 }
 
 impl WindowRecord {
+    /// `true` when this window's current `InsetsState` marks the IME source visible.
+    #[must_use]
+    pub fn ime_visible(&self) -> bool {
+        self.insets_state
+            .sources
+            .iter()
+            .any(|source| source.type_ == inset_type::IME && source.visible)
+    }
+
     /// The frame reported to the client.
     #[must_use]
     pub fn client_frames(&self) -> ClientWindowFrames {
@@ -399,6 +412,7 @@ impl WindowManager {
             UNSPECIFIED_LENGTH,
             UNSPECIFIED_LENGTH,
             task.as_ref(),
+            false,
         );
         let display_frame = task
             .filter(|t| t.is_multi_window())
@@ -467,6 +481,8 @@ impl WindowManager {
             state: WindowState::Added,
             first_relayout_done: false,
             ever_visible: false,
+            last_requested_width: UNSPECIFIED_LENGTH,
+            last_requested_height: UNSPECIFIED_LENGTH,
         };
         self.windows.insert(id, record);
         if let Some(t) = task {
@@ -576,13 +592,17 @@ impl WindowManager {
         let old_frame = record.frame;
         let old_surface_size = record.surface_size();
         let first = !record.first_relayout_done;
+        let ime_visible = record.ime_visible();
         record.params = params;
+        record.last_requested_width = requested_width;
+        record.last_requested_height = requested_height;
         record.frame = compute_frame_for_requested_in_task(
             &display,
             &record.params,
             requested_width,
             requested_height,
             task.as_ref(),
+            ime_visible,
         );
         record.display_frame = task
             .filter(|t| t.is_multi_window())
@@ -645,6 +665,7 @@ impl WindowManager {
                 display_id: display.id,
                 sync_seq_id: sync_seq_out as i32,
                 drag_resizing: false,
+                ime: false,
             },
         );
         self.callbacks.push(
@@ -958,7 +979,14 @@ impl WindowManager {
     /// insets appear and disappear, which is what triggers its relayout).
     pub fn set_ime_visible(&mut self, window: WindowId, visible: bool) -> Result<()> {
         let display = self.display;
-        let (state, controls) = {
+        let task = self.task_for_window(window);
+        let merged = merged_configuration_for_task_with_ui_mode_and_locale(
+            &display,
+            task.as_ref(),
+            self.ui_mode,
+            self.locale.as_deref(),
+        );
+        let (state, controls, resized_frames) = {
             let record = self
                 .windows
                 .get_mut(&window)
@@ -971,11 +999,6 @@ impl WindowManager {
             record.requested_visible_types = types;
             let state = reference_insets_state(&display, visible);
             let mut controls = record.insets_controls.clone();
-            // The control is what the app's `InsetsController` reads first: an
-            // IME control that says `initially_visible=false` while the state
-            // says visible makes the framework request `hideSoftInput` right
-            // back (measured: two `hideSoftInput` calls per show). Keep the
-            // control's flag in step with the state.
             for control in &mut controls.0 {
                 if control.type_ == inset_type::IME {
                     control.initially_visible = visible;
@@ -983,7 +1006,23 @@ impl WindowManager {
             }
             record.insets_controls = controls.clone();
             record.insets_state = state.clone();
-            (state, controls)
+            let old_frame = record.frame;
+            let new_frame = compute_frame_for_requested_in_task(
+                &display,
+                &record.params,
+                record.last_requested_width,
+                record.last_requested_height,
+                task.as_ref(),
+                visible,
+            );
+            let resized_frames = if record.first_relayout_done && new_frame != old_frame {
+                record.frame = new_frame;
+                record.parent_frame = new_frame;
+                Some(record.client_frames())
+            } else {
+                None
+            };
+            (state, controls, resized_frames)
         };
         let token = None;
         if visible {
@@ -1008,11 +1047,28 @@ impl WindowManager {
         self.callbacks.push(
             window,
             WmCallback::InsetsControlChanged {
-                state: Box::new(state),
+                state: Box::new(state.clone()),
                 controls: Box::new(controls),
                 ime: true,
             },
         );
+        if let Some(frames) = resized_frames {
+            self.callbacks.push(
+                window,
+                WmCallback::Resized {
+                    frames: Box::new(frames),
+                    report_draw: false,
+                    merged_configuration: Box::new(merged),
+                    insets_state: Box::new(state),
+                    force_layout: false,
+                    always_consume_system_bars: false,
+                    display_id: display.id,
+                    sync_seq_id: -1,
+                    drag_resizing: false,
+                    ime: true,
+                },
+            );
+        }
         Ok(())
     }
 
@@ -1447,6 +1503,8 @@ pub const MATCH_PARENT: i32 = -1;
 pub const WRAP_CONTENT: i32 = -2;
 /// `WindowLayout.UNSPECIFIED_LENGTH`: no client-measured size yet.
 pub const UNSPECIFIED_LENGTH: i32 = -1;
+/// `WindowManager.LayoutParams.PRIVATE_FLAG_INSET_PARENT_FRAME_BY_IME`.
+pub const PRIVATE_FLAG_INSET_PARENT_FRAME_BY_IME: i32 = 1 << 30;
 
 /// Frame computation for `params` without a client-measured size.
 ///
@@ -1503,22 +1561,24 @@ fn apply_bar_inset(bar: RectI, bounds: RectI, sides: i32, frame: &mut RectI) {
 /// A zero `fitInsetsSides` (the field's pre-initialised value in
 /// [`LayoutParams::default`]) means `Side.all()`, which is the framework's
 /// own default.
-fn fit_insets_frame(display: &DisplaySpec, params: &LayoutParams, bounds: RectI) -> RectI {
+fn fit_insets_frame(
+    display: &DisplaySpec,
+    params: &LayoutParams,
+    bounds: RectI,
+    ime_visible: bool,
+) -> RectI {
     let types = params.fit_insets_types;
     if types == 0 {
         return bounds;
     }
     let sides = if params.fit_insets_sides == 0 {
-        0x0f // WindowInsets.Side.LEFT|TOP|RIGHT|BOTTOM
+        0x0f
     } else {
         params.fit_insets_sides
     };
     let mut frame = bounds;
     if types & inset_type::STATUS_BAR != 0 {
         apply_bar_inset(display.bars.status_bar, bounds, sides, &mut frame);
-        // `reference_insets_state` carries the rotated config strip as a second
-        // STATUS_BAR source; `InsetsState.calculateInsets(frame, types, ..)`
-        // takes `Insets.max` over every source of the type.
         apply_bar_inset(display.bars.status_bar_config, bounds, sides, &mut frame);
     }
     if types & inset_type::NAVIGATION_BAR != 0 {
@@ -1527,6 +1587,9 @@ fn fit_insets_frame(display: &DisplaySpec, params: &LayoutParams, bounds: RectI)
     if types & inset_type::SYSTEM_GESTURES != 0 {
         apply_bar_inset(display.bars.system_gestures_left, bounds, sides, &mut frame);
         apply_bar_inset(display.bars.system_gestures_right, bounds, sides, &mut frame);
+    }
+    if ime_visible && types & inset_type::IME != 0 {
+        apply_bar_inset(display.bars.ime_visible, bounds, sides, &mut frame);
     }
     frame.right = frame.right.max(frame.left);
     frame.bottom = frame.bottom.max(frame.top);
@@ -1562,7 +1625,14 @@ pub fn compute_frame_for_requested(
     requested_width: i32,
     requested_height: i32,
 ) -> RectI {
-    compute_frame_for_requested_in_task(display, params, requested_width, requested_height, None)
+    compute_frame_for_requested_in_task(
+        display,
+        params,
+        requested_width,
+        requested_height,
+        None,
+        false,
+    )
 }
 
 /// `WindowLayout.computeFrames` with an optional multi-window [`TaskRecord`]
@@ -1585,6 +1655,7 @@ pub fn compute_frame_for_requested_in_task(
     requested_width: i32,
     requested_height: i32,
     task: Option<&TaskRecord>,
+    ime_visible: bool,
 ) -> RectI {
     let window_bounds = match task {
         Some(t) if t.is_multi_window() => t.window_frame(display.insets_mode),
@@ -1592,9 +1663,19 @@ pub fn compute_frame_for_requested_in_task(
     };
     let out_display_frame = match display.insets_mode {
         InsetsMode::Carve => window_bounds,
-        InsetsMode::Report => fit_insets_frame(display, params, window_bounds),
+        InsetsMode::Report => fit_insets_frame(display, params, window_bounds, ime_visible),
     };
-    let out_parent_frame = out_display_frame;
+    let mut out_parent_frame = out_display_frame;
+    if ime_visible && (params.private_flags & PRIVATE_FLAG_INSET_PARENT_FRAME_BY_IME) != 0 {
+        apply_bar_inset(
+            display.bars.ime_visible,
+            out_parent_frame,
+            0x0f,
+            &mut out_parent_frame,
+        );
+        out_parent_frame.right = out_parent_frame.right.max(out_parent_frame.left);
+        out_parent_frame.bottom = out_parent_frame.bottom.max(out_parent_frame.top);
+    }
     let pw = out_parent_frame.width();
     let ph = out_parent_frame.height();
 
@@ -3503,5 +3584,210 @@ mod tests {
         sys_gestures.fit_insets_sides = 0;
         let sg_r1 = compute_frame_for(&r1, &sys_gestures);
         assert_eq!(sg_r1, RectI::new(0, 78, 2400, 1002));
+    }
+
+    #[test]
+    fn ime_fit_insets_and_private_flag_frame_table() {
+        let display = DisplaySpec::reference_with_insets(InsetsMode::Report);
+        let sys_bars = inset_type::STATUS_BAR | inset_type::NAVIGATION_BAR;
+        let gravity_bottom = 0x50;
+        let gravity_center = 0x11;
+
+        struct Case {
+            name: &'static str,
+            fit_types: i32,
+            fit_sides: i32,
+            private_flags: i32,
+            gravity: i32,
+            width: i32,
+            height: i32,
+            req_w: i32,
+            req_h: i32,
+            ime_visible: bool,
+            expected: RectI,
+        }
+
+        let cases = [
+            Case {
+                name: "fit_ime_hidden_stays_above_nav_bar",
+                fit_types: sys_bars | inset_type::IME,
+                fit_sides: 0,
+                private_flags: 0,
+                gravity: gravity_bottom,
+                width: WRAP_CONTENT,
+                height: WRAP_CONTENT,
+                req_w: 800,
+                req_h: 400,
+                ime_visible: false,
+                expected: RectI::new(140, 1937, 940, 2337),
+            },
+            Case {
+                name: "fit_ime_visible_bottom_dialog_ends_above_keyboard",
+                fit_types: sys_bars | inset_type::IME,
+                fit_sides: 0,
+                private_flags: 0,
+                gravity: gravity_bottom,
+                width: WRAP_CONTENT,
+                height: WRAP_CONTENT,
+                req_w: 800,
+                req_h: 400,
+                ime_visible: true,
+                expected: RectI::new(140, 1874, 940, 2274),
+            },
+            Case {
+                name: "fit_ime_visible_centered_dialog_shifts_up",
+                fit_types: sys_bars | inset_type::IME,
+                fit_sides: 0,
+                private_flags: 0,
+                gravity: gravity_center,
+                width: WRAP_CONTENT,
+                height: WRAP_CONTENT,
+                req_w: 800,
+                req_h: 400,
+                ime_visible: true,
+                expected: RectI::new(140, 1001, 940, 1401),
+            },
+            Case {
+                name: "fit_ime_visible_tall_dialog_clamped_to_ime_top",
+                fit_types: sys_bars | inset_type::IME,
+                fit_sides: 0,
+                private_flags: 0,
+                gravity: gravity_bottom,
+                width: MATCH_PARENT,
+                height: WRAP_CONTENT,
+                req_w: 1080,
+                req_h: 2200,
+                ime_visible: true,
+                expected: RectI::new(0, 128, 1080, 2274),
+            },
+            Case {
+                name: "fit_ime_without_bottom_side_ignores_ime",
+                fit_types: inset_type::STATUS_BAR | inset_type::IME,
+                fit_sides: 0x02,
+                private_flags: 0,
+                gravity: gravity_bottom,
+                width: WRAP_CONTENT,
+                height: WRAP_CONTENT,
+                req_w: 800,
+                req_h: 400,
+                ime_visible: true,
+                expected: RectI::new(140, 2000, 940, 2400),
+            },
+            Case {
+                name: "no_fit_ime_no_private_flag_ignores_ime",
+                fit_types: sys_bars,
+                fit_sides: 0,
+                private_flags: 0,
+                gravity: gravity_bottom,
+                width: WRAP_CONTENT,
+                height: WRAP_CONTENT,
+                req_w: 800,
+                req_h: 400,
+                ime_visible: true,
+                expected: RectI::new(140, 1937, 940, 2337),
+            },
+            Case {
+                name: "private_flag_ime_hidden_stays_above_nav_bar",
+                fit_types: sys_bars,
+                fit_sides: 0,
+                private_flags: PRIVATE_FLAG_INSET_PARENT_FRAME_BY_IME,
+                gravity: gravity_bottom,
+                width: WRAP_CONTENT,
+                height: WRAP_CONTENT,
+                req_w: 800,
+                req_h: 400,
+                ime_visible: false,
+                expected: RectI::new(140, 1937, 940, 2337),
+            },
+            Case {
+                name: "private_flag_ime_visible_bottom_dialog_ends_above_keyboard",
+                fit_types: sys_bars,
+                fit_sides: 0,
+                private_flags: PRIVATE_FLAG_INSET_PARENT_FRAME_BY_IME,
+                gravity: gravity_bottom,
+                width: WRAP_CONTENT,
+                height: WRAP_CONTENT,
+                req_w: 800,
+                req_h: 400,
+                ime_visible: true,
+                expected: RectI::new(140, 1874, 940, 2274),
+            },
+            Case {
+                name: "private_flag_ime_visible_tall_dialog_keeps_display_frame_clamp",
+                fit_types: sys_bars,
+                fit_sides: 0,
+                private_flags: PRIVATE_FLAG_INSET_PARENT_FRAME_BY_IME,
+                gravity: gravity_bottom,
+                width: MATCH_PARENT,
+                height: WRAP_CONTENT,
+                req_w: 1080,
+                req_h: 2200,
+                ime_visible: true,
+                expected: RectI::new(0, 128, 1080, 2328),
+            },
+            Case {
+                name: "private_flag_ignores_fit_sides_and_insets_parent_frame",
+                fit_types: inset_type::STATUS_BAR,
+                fit_sides: 0x02,
+                private_flags: PRIVATE_FLAG_INSET_PARENT_FRAME_BY_IME,
+                gravity: gravity_bottom,
+                width: WRAP_CONTENT,
+                height: WRAP_CONTENT,
+                req_w: 800,
+                req_h: 400,
+                ime_visible: true,
+                expected: RectI::new(140, 1874, 940, 2274),
+            },
+        ];
+
+        for case in cases {
+            let mut params = app_params();
+            params.fit_insets_types = case.fit_types;
+            params.fit_insets_sides = case.fit_sides;
+            params.private_flags = case.private_flags;
+            params.gravity = case.gravity;
+            params.width = case.width;
+            params.height = case.height;
+            let got = compute_frame_for_requested_in_task(
+                &display,
+                &params,
+                case.req_w,
+                case.req_h,
+                None,
+                case.ime_visible,
+            );
+            assert_eq!(got, case.expected, "case {}", case.name);
+        }
+
+        let mut wm = WindowManager::new(display);
+        let (sess, _) = wm.open_session(None);
+        let mut dialog = app_params();
+        dialog.fit_insets_types = sys_bars | inset_type::IME;
+        dialog.gravity = gravity_bottom;
+        dialog.width = WRAP_CONTENT;
+        dialog.height = WRAP_CONTENT;
+        let win = wm
+            .add_to_display_as_user(sess, BinderId(0x90), dialog.clone(), 0)
+            .unwrap()
+            .window;
+        let initial = wm
+            .relayout_with_requested(sess, win, dialog, 800, 400, 1)
+            .unwrap();
+        assert_eq!(initial.frames.frame, RectI::new(140, 1937, 940, 2337));
+        wm.callbacks.clear();
+
+        wm.set_ime_visible(win, true).unwrap();
+        assert_eq!(wm.windows[&win].frame, RectI::new(140, 1874, 940, 2274));
+        let mut saw_resized = false;
+        while let Some(pc) = wm.callbacks.pop() {
+            if let WmCallback::Resized { frames, ime: true, .. } = pc.callback {
+                assert_eq!(frames.frame, RectI::new(140, 1874, 940, 2274));
+                saw_resized = true;
+            }
+        }
+        assert!(saw_resized, "set_ime_visible(true) must queue IME Resized when frame moves");
+
+        wm.set_ime_visible(win, false).unwrap();
+        assert_eq!(wm.windows[&win].frame, RectI::new(140, 1937, 940, 2337));
     }
 }

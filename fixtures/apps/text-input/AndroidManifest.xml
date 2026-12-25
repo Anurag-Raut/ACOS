@@ -30,5 +30,17 @@
             android:name=".ResizeAlias"
             android:targetActivity=".ResizeActivity"
             android:exported="false" />
+        <activity
+            android:name=".VisibleEditorActivity"
+            android:exported="false"
+            android:windowSoftInputMode="stateVisible" />
+        <activity
+            android:name=".VisibleNoEditorActivity"
+            android:exported="false"
+            android:windowSoftInputMode="stateVisible" />
+        <activity
+            android:name=".ResizeAutoActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
     </application>
 </manifest>

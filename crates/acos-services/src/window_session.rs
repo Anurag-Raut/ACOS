@@ -159,6 +159,7 @@ pub fn ime_inset_delivery(pc: &PendingCallback) -> Option<PendingDelivery> {
         WmCallback::InsetsControlChanged { ime: true, .. }
             | WmCallback::ShowInsets { from_ime: true, .. }
             | WmCallback::HideInsets { from_ime: true, .. }
+            | WmCallback::Resized { ime: true, .. }
     );
     if !is_ime_insets || pc.window == 0 {
         return None;
@@ -734,7 +735,8 @@ impl ServiceObject for WindowSessionService {
                 // does not apply.
                 WmCallback::InsetsControlChanged { ime: true, .. }
                 | WmCallback::ShowInsets { from_ime: true, .. }
-                | WmCallback::HideInsets { from_ime: true, .. } => {
+                | WmCallback::HideInsets { from_ime: true, .. }
+                | WmCallback::Resized { ime: true, .. } => {
                     match ime_inset_delivery(&pc) {
                         Some(delivery) => out.push(delivery),
                         None => self.callbacks_deferred += 1,
@@ -1124,8 +1126,9 @@ impl ServiceObject for WindowSessionService {
                 let _ = data.read_int32().map_err(perr)?;
                 let seq = data.read_int32().map_err(perr)?;
                 let _ = data.read_int32().map_err(perr)?;
+                let mut frame_changed = false;
                 if let Some(params) = params {
-                    let _ = state
+                    let r = state
                         .relayout_with_requested_for(
                             self.session,
                             window.0,
@@ -1135,9 +1138,9 @@ impl ServiceObject for WindowSessionService {
                             seq,
                         )
                         .map_err(werr)?;
+                    frame_changed =
+                        (r.result & acos_wm::wms::RELAYOUT_RES_SURFACE_RESIZED) != 0;
                 }
-                // W42: the async form carries the same `viewVisibility`; honour
-                // a `VISIBLE`/`INVISIBLE`/`GONE` toggle on the WM window & layer.
                 let async_visibility = match view_visibility {
                     0 => Some(true),
                     4 | 8 => Some(false),
@@ -1148,7 +1151,7 @@ impl ServiceObject for WindowSessionService {
                         state.set_window_visible_for(self.session, window.0, visible)
                     {
                         if let Some(compositor) = self.compositor.clone() {
-                            if changed {
+                            if changed || frame_changed {
                                 state.refresh_bound_layer_placements(&compositor);
                             }
                             state.set_surface_visible(window.0, visible, &compositor);
@@ -1160,6 +1163,10 @@ impl ServiceObject for WindowSessionService {
                                 }
                             }
                         }
+                    }
+                } else if frame_changed {
+                    if let Some(compositor) = self.compositor.clone() {
+                        state.refresh_bound_layer_placements(&compositor);
                     }
                 }
             }
