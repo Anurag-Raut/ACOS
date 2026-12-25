@@ -424,8 +424,9 @@ fn history_state_and_navigation_follow_engine_history() {
     assert_eq!(state["entries"].as_array().map(|a| a.len()), Some(2));
     let clear = guest
         .call("view.history", json!({"view": 1, "action": "clear"}))
-        .expect_err("clear is unsupported");
-    assert_eq!(clear["code"], "UNSUPPORTED", "{clear}");
+        .expect("clear");
+    assert_eq!(clear["entries"].as_array().map(|a| a.len()), Some(1), "{clear}");
+    assert_eq!(clear["canGoBack"], json!(false), "{clear}");
 
     teardown(root, guest, g);
 }

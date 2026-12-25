@@ -100,6 +100,15 @@ fn console_text(args: &Value) -> String {
     truncate(&texts.join(" "), 4000)
 }
 
+/// Whether a document names an `http` address other than an XML namespace.
+fn names_http_resource(document: &[u8]) -> bool {
+    String::from_utf8_lossy(document)
+        .to_ascii_lowercase()
+        .split("http://")
+        .skip(1)
+        .any(|rest| !rest.starts_with("www.w3.org/"))
+}
+
 impl View {
     /// `WebView.loadUrl(url, headers)` and `WebView.postUrl`: the extra headers
     /// and the body apply to the main document request only.
@@ -123,7 +132,9 @@ impl View {
 
     /// `WebView.loadDataWithBaseURL`: the document gets the base URL as its own
     /// URL, so relative links, the origin and page storage work as on Android.
-    /// Without a usable base URL it is a `data:` document.
+    /// Without a usable base URL it is a `data:` document. An `https` document that
+    /// may show `http` content is one too: the engine blocks that content in every
+    /// document with an `https` URL of its own, whatever `setMixedContentMode` says.
     pub fn load_document(
         &self,
         data: &str,
@@ -141,6 +152,10 @@ impl View {
         } else {
             data.as_bytes().to_vec()
         };
+        if base.starts_with("https://") && self.allows_mixed_content() && names_http_resource(&body)
+        {
+            return self.load_data(data, mime, encoding, base_url);
+        }
         let mime = if mime.to_ascii_lowercase().contains("charset=") {
             mime.to_string()
         } else {

@@ -37,7 +37,7 @@ use acos_parcel::{BinderId, Parcel};
 use acos_services::exception::NO_EXCEPTION;
 use acos_services::ServiceHost;
 use acos_wm::codec::{LayoutParams, ParcelCodec};
-use acos_wm::wms::ADD_OKAY;
+use acos_wm::wms::{ADD_FLAG_IN_TOUCH_MODE, ADD_OKAY};
 
 const IWINDOW_MANAGER: &str = "android.view.IWindowManager";
 const IWINDOW_SESSION: &str = "android.view.IWindowSession";
@@ -445,7 +445,7 @@ fn add_to_display_as_user_reply_reads_exactly_in_the_framework_order() {
 
     // int result
     let result = reply.read_int32().expect("result");
-    assert_eq!(result, ADD_OKAY);
+    assert_eq!(result, ADD_OKAY | ADD_FLAG_IN_TOUCH_MODE);
 
     // InputChannel: AIDL presence, then
     // nativeReadFromParcel: isInitialized, token, name, fd.

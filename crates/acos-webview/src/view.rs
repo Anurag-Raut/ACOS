@@ -4597,6 +4597,11 @@ impl View {
         )
     }
 
+    /// `setMixedContentMode` is `ALWAYS_ALLOW` or `COMPATIBILITY_MODE`.
+    pub(crate) fn allows_mixed_content(&self) -> bool {
+        self.engine_settings.lock().expect("engine settings").mixed_content_mode != 1
+    }
+
     pub fn mixed_content_blocked(&self, url: &str, resource_type: &str, frame_id: &str) -> bool {
         let mode = self
             .engine_settings
@@ -5082,20 +5087,20 @@ impl View {
             self.browser.call_timeout,
             false,
         )?;
-        self.layout_metrics()
+        self.layout_metrics(false)
     }
 
     /// Content size, scroll offset (display pixels) and page scale from the
     /// engine. A page with an open dialog cannot answer.
-    pub fn layout_metrics(&self) -> Result<Value> {
+    pub fn layout_metrics(&self, pumped: bool) -> Result<Value> {
         if self.dialog_open.load(Ordering::SeqCst) {
             return Err(Error::proto(code::TIMEOUT, "the page has an open dialog"));
         }
-        let m = self.call(
-            "Page.getLayoutMetrics",
-            json!({}),
-            self.browser.call_timeout,
-        )?;
+        let m = if pumped {
+            self.pumped_call("Page.getLayoutMetrics", json!({}))?
+        } else {
+            self.call("Page.getLayoutMetrics", json!({}), self.browser.call_timeout)?
+        };
         let d = self.viewport().density;
         let content = &m["contentSize"];
         let vv = &m["visualViewport"];
@@ -5111,11 +5116,33 @@ impl View {
         }))
     }
 
+    /// A page call on the thread that also answers paused requests. The engine holds
+    /// page calls back while a new document waits for its request or a dialog is open,
+    /// so this one gives up when the queue holds one of them.
+    fn pumped_call(&self, method: &str, params: Value) -> Result<Value> {
+        let reply = self.send(method, params)?;
+        let deadline = Instant::now() + self.browser.call_timeout;
+        loop {
+            match reply.wait_shared(Duration::from_millis(10)) {
+                Err(CdpError::Timeout(..)) if Instant::now() < deadline => {
+                    if self.events.holds(|event| {
+                        event["method"] == "Page.javascriptDialogOpening"
+                            || (event["method"] == "Fetch.requestPaused"
+                                && event["params"]["resourceType"] == "Document")
+                    }) {
+                        return Err(Error::proto(code::TIMEOUT, "the page cannot answer now"));
+                    }
+                }
+                other => return Ok(other?),
+            }
+        }
+    }
+
     /// The metrics for a View that takes its height from the page. The engine
     /// reports at least the viewport height, so a page that fills the viewport is
     /// measured by its content instead.
     pub fn content_metrics(&self) -> Result<Value> {
-        let mut metrics = self.layout_metrics()?;
+        let mut metrics = self.layout_metrics(false)?;
         let script = r#"(() => {
             const root = document.documentElement, body = document.body;
             if (!root || !body) return null;
@@ -5142,7 +5169,7 @@ impl View {
     /// `view.focusChanged` (v1.1): whether the page has a focused editable
     /// field, so the guest can answer `onCheckIsTextEditor` and open a real IME
     /// connection. The report is the page's own `document.activeElement`.
-    pub fn focus_report(&self) -> Result<Value> {
+    pub fn focus_report(&self, pumped: bool) -> Result<Value> {
         if self.dialog_open.load(Ordering::SeqCst) {
             return Err(Error::proto(code::TIMEOUT, "the page has an open dialog"));
         }
@@ -5158,11 +5185,12 @@ impl View {
                 || (tag === 'input' && nonText.indexOf(type.toLowerCase()) < 0));
             return {focused: true, editable: editable, type: type, tag: tag};
         })()"#;
-        let res = self.call(
-            "Runtime.evaluate",
-            json!({"expression": script, "returnByValue": true}),
-            self.browser.call_timeout,
-        )?;
+        let params = json!({"expression": script, "returnByValue": true});
+        let res = if pumped {
+            self.pumped_call("Runtime.evaluate", params)?
+        } else {
+            self.call("Runtime.evaluate", params, self.browser.call_timeout)?
+        };
         Ok(res["result"]["value"].clone())
     }
 

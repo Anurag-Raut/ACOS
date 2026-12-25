@@ -128,6 +128,14 @@ impl EventQueue {
         }
     }
 
+    /// Whether an event that matches `pred` waits in the queue.
+    pub fn holds(&self, pred: impl Fn(&Value) -> bool) -> bool {
+        self.inner.lock().expect("event queue").iter().any(|item| match item {
+            QueueItem::Event(event) => pred(event),
+            _ => false,
+        })
+    }
+
     pub fn drain_items(&self) -> Vec<QueueItem> {
         let mut guard = self.inner.lock().expect("event queue");
         guard.drain(..).collect()

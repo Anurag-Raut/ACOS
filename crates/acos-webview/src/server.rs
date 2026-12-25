@@ -1426,7 +1426,7 @@ impl Conn {
                                 .clamp(1, 120_000),
                         );
                         let f = view.render(format, timeout)?;
-                        let metrics = view.layout_metrics().unwrap_or_else(|_| json!({}));
+                        let metrics = view.layout_metrics(false).unwrap_or_else(|_| json!({}));
                         let (dx, dy, dw, dh) = f.damage;
                         let mut meta = json!({
                             "view": view_id,
@@ -1470,7 +1470,7 @@ impl Conn {
                         let y = req["y"].as_f64().unwrap_or(0.0);
                         let hold = Duration::from_millis(req["holdMs"].as_u64().unwrap_or(40));
                         let acks = view.tap(x, y, hold)?;
-                        self.emit_focus_event(&view);
+                        self.emit_focus_event(&view, false);
                         self.nudge_render(&view, "damage");
                         Ok(Outcome::Value(json!({
                             "view": view_id,
@@ -1521,7 +1521,7 @@ impl Conn {
                             .unwrap_or_default();
                         view.key(action, key, code_name, &modifiers, req["text"].as_str())?;
                         if action != "down" {
-                            self.emit_focus_event(&view);
+                            self.emit_focus_event(&view, false);
                             self.nudge_render(&view, "damage");
                         }
                         Ok(Outcome::Value(json!({"view": view_id, "delivered": true})))
@@ -1531,14 +1531,14 @@ impl Conn {
                             Error::proto(code::BAD_REQUEST, "input.text needs text")
                         })?;
                         view.insert_text(text)?;
-                        self.emit_focus_event(&view);
+                        self.emit_focus_event(&view, false);
                         self.nudge_render(&view, "damage");
                         Ok(Outcome::Value(json!({"view": view_id, "delivered": true})))
                     }
                     "input.setFocus" => {
                         let focused = req["focused"].as_bool().unwrap_or(true);
                         view.set_focus(focused)?;
-                        self.emit_focus_event(&view);
+                        self.emit_focus_event(&view, false);
                         Ok(Outcome::Value(json!({"view": view_id, "focused": focused})))
                     }
                     "view.metrics" => {
@@ -1862,10 +1862,10 @@ impl Conn {
                             "canGoBack": can_go_back && !replaced,
                             "canGoForward": can_go_forward && !replaced,
                         });
-                        merge(&mut finished, view.layout_metrics().unwrap_or_default());
+                        merge(&mut finished, view.layout_metrics(true).unwrap_or_default());
                         self.send_event("navigation.finished", finished);
                         // A page can autofocus a field while it loads; report it.
-                        self.emit_focus_event(&view);
+                        self.emit_focus_event(&view, true);
                         // The first paint of a loaded page is a new frame.
                         self.nudge_render(&view, "load");
                     }
@@ -1881,7 +1881,7 @@ impl Conn {
                             json!({"view": view.id, "url": url, "title": title}),
                         );
                         // The new route can autofocus a field and paints anew.
-                        self.emit_focus_event(&view);
+                        self.emit_focus_event(&view, true);
                         self.nudge_render(&view, "load");
                     }
                     crate::view::ViewEvent::RenderInvalidated { reason } => {
@@ -2053,8 +2053,8 @@ impl Conn {
     /// v1.1: report the page's focused editable field to the guest. Sent after
     /// every action that can move focus (tap, IME text, `input.setFocus`), so
     /// `onCheckIsTextEditor` answers from engine truth instead of guessing.
-    fn emit_focus_event(&self, view: &Arc<crate::view::View>) {
-        if let Ok(report) = view.focus_report() {
+    fn emit_focus_event(&self, view: &Arc<crate::view::View>, pumped: bool) {
+        if let Ok(report) = view.focus_report(pumped) {
             let mut fields = json!({"view": view.id});
             if let (Some(dst), Some(src)) = (fields.as_object_mut(), report.as_object()) {
                 for (k, v) in src {
