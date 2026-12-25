@@ -96,6 +96,8 @@ impl Animations {
 pub struct LaunchOpts {
     /// Host path of the APK.
     pub apk: PathBuf,
+    /// Host paths of split APKs belonging to the primary package.
+    pub split_apks: Vec<PathBuf>,
     /// Stop point: `application-created`, `activity-resumed`, or
     /// `instrumentation` (with [`Self::instrumentation`]).
     pub until: String,
@@ -163,6 +165,7 @@ impl Default for LaunchOpts {
     fn default() -> Self {
         Self {
             apk: PathBuf::new(),
+            split_apks: Vec::new(),
             until: "application-created".into(),
             out: None,
             timeout: Duration::from_secs(120),
@@ -542,6 +545,14 @@ pub fn launch(root: &ArtRoot, opts: &LaunchOpts) -> Result<LaunchResult> {
     if !opts.apk.is_file() {
         return Err(Error::Layout(format!("no APK at {}", opts.apk.display())));
     }
+    for split in &opts.split_apks {
+        if !split.is_file() {
+            return Err(Error::Layout(format!(
+                "no split APK at {}",
+                split.display()
+            )));
+        }
+    }
     let instrumented = opts.until == "instrumentation";
     if instrumented != opts.instrumentation.is_some() {
         return Err(Error::Layout(
@@ -613,6 +624,8 @@ struct ExtraApk {
     guest_lib_dir: String,
     /// The uid the package manager assigned at install time.
     uid: Option<i32>,
+    /// Staged split APKs `(host_staged_path, guest_path)` for this extra package.
+    splits: Vec<(PathBuf, String)>,
 }
 
 /// MPROC8: what a lazily spawned process was started for.
@@ -1460,6 +1473,7 @@ impl SecondaryPool {
             lib_root,
             package: extra_package,
             uid: None,
+            splits: Vec::new(),
         })
     }
 
@@ -2175,6 +2189,59 @@ pub(crate) fn launch_session(
     reconcile_inherited_keystore_module(&mut module_specs, inherited_keystore.as_deref());
     let source_apk = acos_services::apk_facts::open_shared(&opts.apk)
         .map_err(|e| Error::Layout(format!("app APK: open {}: {e}", opts.apk.display())))?;
+    let source_manifest = source_apk
+        .manifest()
+        .map_err(|e| Error::Layout(format!("app APK: manifest {}: {e}", opts.apk.display())))?;
+    let mut opened_splits: Vec<(PathBuf, Arc<acos_apk::Apk>, acos_apk::Manifest)> =
+        Vec::with_capacity(opts.split_apks.len());
+    for split_path in &opts.split_apks {
+        let split_apk = acos_services::apk_facts::open_shared(split_path)
+            .map_err(|e| Error::Layout(format!("split APK: open {}: {e}", split_path.display())))?;
+        let split_manifest = split_apk.manifest().map_err(|e| {
+            Error::Layout(format!(
+                "split APK: manifest {}: {e}",
+                split_path.display()
+            ))
+        })?;
+        opened_splits.push((split_path.clone(), split_apk, split_manifest));
+    }
+    let needs_split_validation = !opened_splits.is_empty()
+        || source_manifest.is_split_required
+        || !source_manifest.required_split_types.is_empty()
+        || source_manifest.split.is_some();
+    if needs_split_validation {
+        let mut items: Vec<(PathBuf, &acos_apk::Apk, acos_apk::Manifest)> =
+            Vec::with_capacity(1 + opened_splits.len());
+        items.push((opts.apk.clone(), source_apk.as_ref(), source_manifest.clone()));
+        for (p, a, m) in &opened_splits {
+            items.push((p.clone(), a.as_ref(), m.clone()));
+        }
+        match acos_apk::splits::validate_opened_apks(&items) {
+            Ok(resolved) => {
+                let order: Vec<PathBuf> = resolved.apks.splits;
+                opened_splits.sort_by_key(|(p, _, _)| {
+                    order.iter().position(|o| o == p).unwrap_or(usize::MAX)
+                });
+            }
+            Err(err) => {
+                let code = err.code();
+                let message = err.message().to_string();
+                let result = split_refusal_result(opts, &source_manifest.package, code, &message);
+                write_session_exit(&out, &result, None, None, None, None);
+                if std::env::var_os("ACOSLAUNCH_INTERACTIVE").is_some() {
+                    protocol_write(&serde_json::json!({
+                        "ok": false,
+                        "cmd": "ready",
+                        "code": code,
+                        "retryable": false,
+                        "error": message,
+                        "package": source_manifest.package,
+                    }));
+                }
+                return Ok(result);
+            }
+        }
+    }
     acos_services::modules::auto_attach::auto_attach_specs(&source_apk, &mut module_specs);
     // K2A/K4: `security.keystore:real` (and the omitted default's first-use
     // hook) gets a Session-private host vault outside every guest bind mount.
@@ -2254,7 +2321,23 @@ pub(crate) fn launch_session(
     // The same file as the guest sees it (H17 binds the per-run copy
     // read-only at `/data/app/<name>`).
     let guest_apk = format!("/data/app/{apk_name}");
-    let package = crate::app::apk_package(&opts.apk)?;
+    let package = source_manifest.package.clone();
+    let mut used_guest_apk_names: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    used_guest_apk_names.insert(apk_name.clone());
+    let mut staged_splits: Vec<(PathBuf, String)> = Vec::with_capacity(opened_splits.len());
+    for (idx, (split_path, _, split_manifest)) in opened_splits.iter().enumerate() {
+        let split_guest_name = unique_guest_apk_name(
+            split_path,
+            split_manifest.split.as_deref(),
+            idx,
+            &mut used_guest_apk_names,
+        );
+        let staged_split = run.dir("app").join(&split_guest_name);
+        crate::app::stage_apk(split_path, &staged_split)?;
+        crate::app::ensure_apk_mountpoint(&root.data, &split_guest_name, split_path)?;
+        staged_splits.push((staged_split, format!("/data/app/{split_guest_name}")));
+    }
     crate::stage("apk-stage");
     if let Some(missing) = acos_services::module::missing_system_apk(&module_specs) {
         let result = system_apk_missing_result(opts, &package, &missing);
@@ -2309,6 +2392,13 @@ pub(crate) fn launch_session(
     // (`system_apps`) and `module::system_apks` resolves the host file, so a
     // scenario needs `services: [{id: webview, profile: real}]` and not a second
     // `extra_apks:` line that could drift from the attached set.
+    let extra_splits_map: std::collections::BTreeMap<String, Vec<PathBuf>> =
+        match std::env::var("ACOS_EXTRA_PACKAGE_SPLITS") {
+            Ok(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw).map_err(|e| {
+                Error::Layout(format!("ACOS_EXTRA_PACKAGE_SPLITS is not valid JSON: {e}"))
+            })?,
+            _ => std::collections::BTreeMap::new(),
+        };
     let extra_apk_paths: Vec<PathBuf> = opts
         .extra_apks
         .iter()
@@ -2326,16 +2416,7 @@ pub(crate) fn launch_session(
                     extra.display()
                 ))
             })?;
-        if name == apk_name {
-            return Err(Error::Layout(format!(
-                "extra APK {}: the launched APK is already staged as {name}",
-                extra.display()
-            )));
-        }
-        if extras
-            .iter()
-            .any(|e| e.guest_path == format!("/data/app/{name}"))
-        {
+        if used_guest_apk_names.contains(&name) {
             return Err(Error::Layout(format!(
                 "extra APK {}: another APK is already staged as {name}",
                 extra.display()
@@ -2354,13 +2435,21 @@ pub(crate) fn launch_session(
                 extra.display()
             )));
         }
+        used_guest_apk_names.insert(name.clone());
         let staged = run.dir("app").join(&name);
         crate::app::stage_apk(extra, &staged)?;
         crate::app::ensure_apk_mountpoint(&root.data, &name, extra)?;
+        let mut extra_staged_splits = Vec::new();
+        if let Some(split_list) = extra_splits_map.get(&extra.display().to_string()) {
+            for (idx, sp) in split_list.iter().enumerate() {
+                let sname = unique_guest_apk_name(sp, None, idx, &mut used_guest_apk_names);
+                let staged_sp = run.dir("app").join(&sname);
+                crate::app::stage_apk(sp, &staged_sp)?;
+                crate::app::ensure_apk_mountpoint(&root.data, &sname, sp)?;
+                extra_staged_splits.push((staged_sp, format!("/data/app/{sname}")));
+            }
+        }
         let guest_lib_root = format!("/data/app-lib-extra/{extra_package}");
-        // An APK without native code still needs its `nativeLibraryDir` to
-        // exist (the primary's tree is created by the native-lib install for
-        // the same reason); bwrap refuses a bind whose source is missing.
         let lib_root = run.dir("app-lib-extra").join(&extra_package);
         fs::create_dir_all(&lib_root)?;
         extras.push(ExtraApk {
@@ -2371,6 +2460,7 @@ pub(crate) fn launch_session(
             lib_root,
             package: extra_package,
             uid: None,
+            splits: extra_staged_splits,
         });
     }
     crate::stage("extra-apk-stage");
@@ -2388,11 +2478,28 @@ pub(crate) fn launch_session(
     // (`prime_from`). The open stays alive until the peer setup below has given
     // the same bytes to the package and activity managers, then it is dropped.
     let (native_libs, installed) = {
-        let native_libs =
-            acos_services::native_libs::install_from(&source_apk, &opts.apk, &native_lib_root)
-                .map_err(|e| Error::Layout(format!("native libs: {e}")))?;
+        let split_refs: Vec<(PathBuf, &acos_apk::Apk)> = opened_splits
+            .iter()
+            .map(|(p, a, _)| (p.clone(), a.as_ref()))
+            .collect();
+        let native_libs = acos_services::native_libs::install_package(
+            &source_apk,
+            &opts.apk,
+            &split_refs,
+            &native_lib_root,
+        )
+        .map_err(|e| Error::Layout(format!("native libs: {e}")))?;
         acos_services::apk_facts::prime_from(&opts.apk, &source_apk);
-        let installed = acos_services::pms::PmsState::from_opened(&opts.apk, &source_apk).ok();
+        let installed = if staged_splits.is_empty() {
+            acos_services::pms::PmsState::from_opened(&opts.apk, &source_apk).ok()
+        } else {
+            let pairs: Vec<(PathBuf, String)> = opened_splits
+                .iter()
+                .zip(staged_splits.iter())
+                .map(|((orig, _, _), (_, guest))| (orig.clone(), guest.clone()))
+                .collect();
+            acos_services::pms::PmsState::from_apks(&opts.apk, &pairs).ok()
+        };
         (native_libs, installed)
     };
     match &native_libs {
@@ -2445,8 +2552,13 @@ pub(crate) fn launch_session(
     // so two packages that ship a library of the same name can never shadow
     // each other, and the package's own `nativeLibraryDir` names it below.
     for extra in &mut extras {
-        let install = acos_services::native_libs::install(&extra.staged, &extra.lib_root)
-            .map_err(|e| Error::Layout(format!("native libs for {}: {e}", extra.package)))?;
+        let extra_split_paths: Vec<PathBuf> = extra.splits.iter().map(|(p, _)| p.clone()).collect();
+        let install = acos_services::native_libs::install_package_paths(
+            &extra.staged,
+            &extra_split_paths,
+            &extra.lib_root,
+        )
+        .map_err(|e| Error::Layout(format!("native libs for {}: {e}", extra.package)))?;
         match install {
             acos_services::native_libs::NativeLibInstall::Installed { libs, .. } => {
                 eprintln!(
@@ -2826,7 +2938,11 @@ pub(crate) fn launch_session(
         }
         // An instrumented process starts with no activity: the test launches it.
         if opts.instrumentation.is_none() {
-            if let Ok(l) = acos_services::manifest_resolve::launch_activity(&opts.apk, &opts.intent) {
+            if let Ok(l) = acos_services::manifest_resolve::launch_activity_from_apks(
+                &opts.apk,
+                &opts.split_apks,
+                &opts.intent,
+            ) {
                 let cls = l.target.unwrap_or(l.component);
                 let _ = host.seed_primary_activity(&package, &cls);
                 if let (Some(state), Ok(intent)) = (
@@ -2849,22 +2965,20 @@ pub(crate) fn launch_session(
         // `PackageItemInfo.loadXmlMetaData` fail with
         // `ApkAssets.nativeLoad: Failed to load asset path <host path>` —
         // which is how FileProvider's `FILE_PROVIDER_PATHS` XML lookup died.
-        if let Err(e) = host.install_package_from_apk_as(&apk_for_peer, Some(&guest_apk)) {
-            eprintln!("acos-art: launch: install_package_from_apk failed: {e}");
+        if let Err(e) =
+            host.install_package_from_apks_as(&apk_for_peer, Some(&guest_apk), &staged_splits)
+        {
+            eprintln!("acos-art: launch: install_package_from_apks failed: {e}");
         }
-        // MPROC1: each extra APK is installed into the same package manager
-        // (its own uid, its own `sourceDir`/`nativeLibraryDir`) and into the
-        // activity manager's manifest table under that same uid. A failure here
-        // fails the launch: a session that silently lacks a package the caller
-        // asked for is exactly the fake success the rules forbid.
         for extra in &mut extras {
             let _extra_open = acos_services::apk_facts::open_shared(&extra.staged)
                 .map_err(|e| Error::Layout(format!("extra APK {}: open: {e}", extra.package)))?;
             let uid = host
-                .install_extra_package_from_apk_as(
+                .install_extra_package_from_apks_as(
                     &extra.staged,
                     Some(&extra.guest_path),
                     Some(&extra.guest_lib_dir),
+                    &extra.splits,
                 )
                 .map_err(|e| {
                     Error::Layout(format!(
@@ -2878,9 +2992,15 @@ pub(crate) fn launch_session(
                     .as_any_mut()
                     .and_then(|any| any.downcast_mut::<acos_services::atms::AtmsService>())
                 {
-                    if let Err(e) = atms.seed_manifest_from_apk_with_uid(&extra.staged, uid) {
+                    let extra_split_paths: Vec<PathBuf> =
+                        extra.splits.iter().map(|(p, _)| p.clone()).collect();
+                    if let Err(e) = atms.seed_manifest_from_apks_with_uid(
+                        &extra.staged,
+                        &extra_split_paths,
+                        uid,
+                    ) {
                         return Err(Error::Layout(format!(
-                            "extra APK {}: seed_manifest_from_apk: {e}",
+                            "extra APK {}: seed_manifest_from_apks: {e}",
                             extra.package
                         )));
                     }
@@ -2891,20 +3011,19 @@ pub(crate) fn launch_session(
                 extra.package, extra.guest_path, extra.guest_lib_dir
             );
         }
-        // W38 (flagged, minimal): the guest's `startActivity` is resolved by the
-        // host ATMS before it records a `PendingLaunch`; seed the same APK's
-        // component table the PMS just got, so an explicit-component launch is
-        // `START_SUCCESS` instead of `START_NOT_FOUND`.
         if let Ok(object) = host.ensure("android.app.IActivityTaskManager") {
             if let Some(atms) = object
                 .as_any_mut()
                 .and_then(|any| any.downcast_mut::<acos_services::atms::AtmsService>())
             {
-                if let Err(e) = atms.seed_manifest_from_apk(&apk_for_peer) {
-                    eprintln!("acos-art: launch: seed_manifest_from_apk failed: {e}");
+                let staged_split_paths: Vec<PathBuf> =
+                    staged_splits.iter().map(|(p, _)| p.clone()).collect();
+                if let Err(e) = atms.seed_manifest_from_apks(&apk_for_peer, &staged_split_paths) {
+                    eprintln!("acos-art: launch: seed_manifest_from_apks failed: {e}");
                 }
             }
         }
+        drop(opened_splits);
         drop(source_apk);
         // UID: the uid the package manager allocated for the launched package.
         // AOSP allocates one uid per installed package, and this process must
@@ -3235,7 +3354,11 @@ pub(crate) fn launch_session(
 
     // --- guest -------------------------------------------------------------
     let launcher = if opts.until == "activity-resumed" {
-        Some(apk_launcher_activity(&opts.apk, &opts.intent)?)
+        Some(apk_launcher_activity_with_splits(
+            &opts.apk,
+            &opts.split_apks,
+            &opts.intent,
+        )?)
     } else {
         None
     };
@@ -3546,7 +3669,11 @@ pub(crate) fn launch_session(
         theme,
         live_probe: interactive || opts.instrumentation.is_some(),
         session_apks: std::iter::once((apk.clone(), guest_apk.clone()))
-            .chain(extras.iter().map(|e| (e.staged.clone(), e.guest_path.clone())))
+            .chain(staged_splits.iter().cloned())
+            .chain(extras.iter().flat_map(|e| {
+                std::iter::once((e.staged.clone(), e.guest_path.clone()))
+                    .chain(e.splits.iter().cloned())
+            }))
             .collect(),
         keystore_env: keystore_env.clone(),
         control_session: control_session.clone(),
@@ -3640,10 +3767,14 @@ pub(crate) fn launch_session(
     sb.ro_bind(&shims.substrate, "/data/app/libacosart.so");
     // H17: this session's own APK shadows the shared `/data/app` entry.
     sb.ro_bind(&apk, &format!("/data/app/{apk_name}"));
-    // MPROC1: each extra package's APK and native-library tree, at the guest
-    // paths the package manager publishes for it.
+    for (staged_split, guest_split) in &staged_splits {
+        sb.ro_bind(staged_split, guest_split);
+    }
     for extra in &extras {
         sb.ro_bind(&extra.staged, &extra.guest_path);
+        for (staged_split, guest_split) in &extra.splits {
+            sb.ro_bind(staged_split, guest_split);
+        }
         sb.ro_bind(&extra.lib_root, &extra.guest_lib_root);
     }
     sb.ro_bind(&shims.gralloc, "/data/libacoshw.so");
@@ -3897,6 +4028,55 @@ pub(crate) fn launch_session(
                 state.app().meta_data.len()
             );
             sb.env("ACOSLAUNCH_APP_META", &meta_spec(&state.app().meta_data));
+        }
+        if let Some(abi) = state.app().primary_cpu_abi.as_deref() {
+            sb.env("ACOSLAUNCH_PRIMARY_ABI", abi);
+        }
+        if !state.app().split_names.is_empty() {
+            sb.env("ACOSLAUNCH_SPLIT_NAMES", &state.app().split_names.join(","));
+            sb.env(
+                "ACOSLAUNCH_SPLIT_DIRS",
+                &state.app().split_source_dirs.join(":"),
+            );
+            if let Some(loaders) = &state.app().split_class_loader_names {
+                let encoded: Vec<&str> = loaders
+                    .iter()
+                    .map(|l| l.as_deref().unwrap_or(""))
+                    .collect();
+                sb.env("ACOSLAUNCH_SPLIT_CLASSLOADERS", &encoded.join(","));
+            }
+            if state.app().private_flags
+                & acos_apk::manifest::PRIVATE_FLAG_ISOLATED_SPLIT_LOADING
+                != 0
+            {
+                sb.env("ACOSLAUNCH_ISOLATED_SPLITS", "1");
+                if let Some(deps) = &state.app().split_dependencies {
+                    let encoded = deps
+                        .iter()
+                        .map(|(k, vals)| {
+                            let rhs = vals
+                                .iter()
+                                .map(i32::to_string)
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            format!("{k}={rhs}")
+                        })
+                        .collect::<Vec<_>>()
+                        .join(";");
+                    sb.env("ACOSLAUNCH_SPLIT_DEPS", &encoded);
+                }
+            }
+            let comp_splits = state
+                .primary()
+                .manifest
+                .component_splits
+                .iter()
+                .map(|(cls, split)| format!("{cls}={split}"))
+                .collect::<Vec<_>>()
+                .join(";");
+            if !comp_splits.is_empty() {
+                sb.env("ACOSLAUNCH_COMPONENT_SPLITS", &comp_splits);
+            }
         }
     }
     if std::env::var_os("ACOSLAUNCH_PROBE").is_some() {
@@ -18654,7 +18834,15 @@ fn apk_launcher_activity(
     apk: &Path,
     intent: &acos_protocol::LaunchIntent,
 ) -> Result<acos_services::manifest_resolve::LauncherActivity> {
-    acos_services::manifest_resolve::launch_activity(apk, intent).map_err(|e| {
+    apk_launcher_activity_with_splits(apk, &[], intent)
+}
+
+fn apk_launcher_activity_with_splits(
+    apk: &Path,
+    splits: &[PathBuf],
+    intent: &acos_protocol::LaunchIntent,
+) -> Result<acos_services::manifest_resolve::LauncherActivity> {
+    acos_services::manifest_resolve::launch_activity_from_apks(apk, splits, intent).map_err(|e| {
         Error::Tool(format!(
             "{}: {} ({}; resolved from AndroidManifest.xml, not aapt2 badging)",
             apk.display(),
@@ -18662,6 +18850,80 @@ fn apk_launcher_activity(
             e.code()
         ))
     })
+}
+
+fn unique_guest_apk_name(
+    path: &Path,
+    split_name: Option<&str>,
+    index: usize,
+    used: &mut std::collections::BTreeSet<String>,
+) -> String {
+    let orig = path
+        .file_name()
+        .map(|f| f.to_string_lossy().to_string())
+        .filter(|n| !n.is_empty() && !n.contains('/') && !n.contains(':'))
+        .unwrap_or_else(|| format!("split_{index}.apk"));
+    if used.insert(orig.clone()) {
+        return orig;
+    }
+    let stem: String = split_name
+        .unwrap_or("split")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    let mut n = index;
+    loop {
+        let candidate = format!("split_{n}_{stem}.apk");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn split_refusal_result(
+    opts: &LaunchOpts,
+    package: &str,
+    code: &str,
+    message: &str,
+) -> LaunchResult {
+    LaunchResult {
+        outcome: Outcome::Unsupported,
+        code: Some(code.to_string()),
+        boot_image: None,
+        apk: opts.apk.display().to_string(),
+        package: package.to_string(),
+        until: opts.until.clone(),
+        application_created: false,
+        activity_launched: false,
+        guest_exit: None,
+        guest_signal: None,
+        wall_ms: 0,
+        activity: None,
+        activity_target: None,
+        timeout_ms: None,
+        application_marker: None,
+        activity_marker: None,
+        looper_trace: Vec::new(),
+        bind_application: BindDelivery {
+            request_bytes: None,
+            delivered: false,
+            app_thread_wire: None,
+            code: acos_binder_peer::peer::BIND_APPLICATION_CODE,
+        },
+        service_calls: Vec::new(),
+        unsupported: Vec::new(),
+        stdout: String::new(),
+        stderr: String::new(),
+        logs: Vec::new(),
+        heap: Some(crate::props::effective_heap_json()),
+        extra_packages: None,
+        processes: None,
+        notes: vec![format!("{code}: {message}")],
+        abi: None,
+        system_apk: None,
+        marker: None,
+    }
 }
 
 /// Lowercase hex of `bytes`: the `ACOSLAUNCH_INTENT_BYTES` spelling (the guest

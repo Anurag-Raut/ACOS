@@ -8534,11 +8534,77 @@ public final class LaunchMain {
         // `getApplicationInfo(GET_META_DATA)` from.
         String appMeta = System.getenv("ACOSLAUNCH_APP_META");
         if (appMeta != null) ai.metaData = metaBundle(appMeta);
+        applySplitAppInfo(ai);
         set(ai, "compileSdkVersion", 34);
         set(ai, "appComponentFactory", "android.app.AppComponentFactory");
         set(ai, "enabled", Boolean.TRUE);
         set(ai, "enabledSetting", 0);
         return ai;
+    }
+
+    static void applySplitAppInfo(ApplicationInfo ai) throws Throwable {
+        String primaryAbi = System.getenv("ACOSLAUNCH_PRIMARY_ABI");
+        if (primaryAbi != null && primaryAbi.length() > 0) {
+            set(ai, "primaryCpuAbi", primaryAbi);
+        }
+        String rawNames = System.getenv("ACOSLAUNCH_SPLIT_NAMES");
+        String rawDirs = System.getenv("ACOSLAUNCH_SPLIT_DIRS");
+        if (rawNames == null || rawNames.length() == 0 || rawDirs == null || rawDirs.length() == 0) {
+            return;
+        }
+        String[] splitNames = rawNames.split(",", -1);
+        String[] splitDirs = rawDirs.split(":", -1);
+        if (splitNames.length == 0 || splitNames.length != splitDirs.length) {
+            return;
+        }
+        ai.splitNames = splitNames;
+        ai.splitSourceDirs = splitDirs;
+        ai.splitPublicSourceDirs = splitDirs;
+        String[] splitLoaders = new String[splitNames.length];
+        String rawLoaders = System.getenv("ACOSLAUNCH_SPLIT_CLASSLOADERS");
+        if (rawLoaders != null) {
+            String[] parts = rawLoaders.split(",", -1);
+            for (int i = 0; i < splitLoaders.length && i < parts.length; i++) {
+                splitLoaders[i] = parts[i].length() == 0 ? null : parts[i];
+            }
+        }
+        set(ai, "splitClassLoaderNames", splitLoaders);
+        if ("1".equals(System.getenv("ACOSLAUNCH_ISOLATED_SPLITS"))) {
+            int pf = ((Integer) get(ai, "privateFlags")).intValue();
+            set(ai, "privateFlags", pf | (1 << 15));
+            String rawDeps = System.getenv("ACOSLAUNCH_SPLIT_DEPS");
+            android.util.SparseArray<int[]> deps = new android.util.SparseArray<int[]>();
+            if (rawDeps != null && rawDeps.length() > 0) {
+                for (String entry : rawDeps.split(";")) {
+                    int eq = entry.indexOf('=');
+                    if (eq <= 0) continue;
+                    int key = Integer.parseInt(entry.substring(0, eq));
+                    String rhs = entry.substring(eq + 1);
+                    String[] nums = rhs.length() == 0 ? new String[0] : rhs.split(",");
+                    int[] arr = new int[nums.length];
+                    for (int i = 0; i < nums.length; i++) {
+                        arr[i] = Integer.parseInt(nums[i]);
+                    }
+                    deps.put(key, arr);
+                }
+            }
+            set(ai, "splitDependencies", deps);
+        }
+    }
+
+    static String componentSplitName(String className) {
+        if (className == null || className.length() == 0) return null;
+        String table = System.getenv("ACOSLAUNCH_COMPONENT_SPLITS");
+        if (table == null || table.length() == 0) return null;
+        for (String entry : table.split(";")) {
+            int eq = entry.lastIndexOf('=');
+            if (eq <= 0) continue;
+            if (entry.substring(0, eq).equals(className)) {
+                String value = entry.substring(eq + 1);
+                return value.length() == 0 ? null : value;
+            }
+        }
+        return null;
     }
 
     /**
@@ -8901,6 +8967,7 @@ public final class LaunchMain {
                 pi.exported = "1".equals(f[3]);
                 pi.grantUriPermissions = f.length > 4 && "1".equals(f[4]);
                 pi.processName = sPkg;
+                pi.splitName = componentSplitName(pi.name);
                 pi.applicationInfo = providerAi;
                 pi.enabled = true;
                 int initOrder = 0;
@@ -9223,6 +9290,10 @@ public final class LaunchMain {
         Object ai = cls.getDeclaredConstructor().newInstance();
         setFieldForce(cls, ai, "applicationInfo", appInfo);
         setFieldForce(cls, ai, "name", activity);
+        String splitName = componentSplitName(activity);
+        if (splitName != null) {
+            setFieldForce(cls, ai, "splitName", splitName);
+        }
         setFieldForce(cls, ai, "packageName", sPkg);
         setFieldForce(cls, ai, "taskAffinity", sPkg);
         boolean first = activity.equals(sActivity);

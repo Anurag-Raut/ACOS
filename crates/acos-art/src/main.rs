@@ -148,6 +148,7 @@ fn real_main() -> Result<ExitCode> {
     let mut programs: Option<PathBuf> = None;
     let mut expected: Option<PathBuf> = None;
     let mut apk: Option<PathBuf> = None;
+    let mut split_apks: Vec<PathBuf> = Vec::new();
     let mut until = "application-created".to_string();
     let mut app_apk: Option<PathBuf> = None;
     let mut test_apk: Option<PathBuf> = None;
@@ -235,6 +236,7 @@ fn real_main() -> Result<ExitCode> {
             "--expected" => expected = Some(PathBuf::from(next(&mut i)?)),
             "--out" => out = Some(PathBuf::from(next(&mut i)?)),
             "--apk" => apk = Some(PathBuf::from(next(&mut i)?)),
+            "--split-apk" => split_apks.push(PathBuf::from(next(&mut i)?)),
             "--until" => until = next(&mut i)?,
             "--app" => app_apk = Some(PathBuf::from(next(&mut i)?)),
             "--test" => test_apk = Some(PathBuf::from(next(&mut i)?)),
@@ -492,6 +494,11 @@ fn real_main() -> Result<ExitCode> {
         }
         "launch" => {
             let apk = apk.ok_or_else(|| Error::Layout("launch needs --apk FILE".into()))?;
+            if split_apks.is_empty() {
+                if let Some(raw) = std::env::var_os("ACOS_SPLIT_APKS") {
+                    split_apks.extend(std::env::split_paths(&raw).filter(|p| !p.as_os_str().is_empty()));
+                }
+            }
             if let Some(action) = flag_action {
                 intent.action = Some(action);
             }
@@ -503,6 +510,7 @@ fn real_main() -> Result<ExitCode> {
             }
             let opts = acos_art::launch::LaunchOpts {
                 apk,
+                split_apks,
                 until,
                 out,
                 timeout: Duration::from_secs(timeout),

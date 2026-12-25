@@ -85,6 +85,8 @@ pub struct ZygoteKey {
     /// child forked for one package set must never serve a session that asks
     /// for another, so the list is part of the identity (and of the hash).
     pub extra_apks: Vec<String>,
+    /// Split APKs for the primary package, in AOSP sorted order.
+    pub split_apks: Vec<String>,
 }
 
 impl ZygoteKey {
@@ -104,6 +106,7 @@ impl ZygoteKey {
             self.theme.as_str(),
         ];
         parts.extend(self.extra_apks.iter().map(String::as_str));
+        parts.extend(self.split_apks.iter().map(String::as_str));
         for part in parts {
             for byte in part.as_bytes() {
                 hash ^= u64::from(*byte);
@@ -137,6 +140,7 @@ impl ZygoteKey {
             "animations": self.animations,
             "theme": self.theme,
             "extra_apks": self.extra_apks,
+            "split_apks": self.split_apks,
         })
     }
 }
@@ -1250,6 +1254,7 @@ mod tests {
             animations: "on".into(),
             theme: "light".into(),
             extra_apks: Vec::new(),
+            split_apks: Vec::new(),
         }
     }
 
