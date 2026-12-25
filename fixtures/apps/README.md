@@ -154,8 +154,10 @@ has its own `taskAffinity`; `TopActivity`, `SingleTaskActivity` and
 `SingleInstanceActivity` have the launch mode of their name. Every lifecycle
 callback is logged under tag **`AcosTaskStart`** as `<Class><n> <callback>`.
 The `pi_*` buttons send activity, broadcast, service, one-shot and cancelled
-`PendingIntent`s. Used by `scenarios/task-start-*.yaml` and
-`scenarios/pending-intent-send.yaml`.
+`PendingIntent`s. `unordered_finish` sends two broadcasts to `AsyncReceiver`, which
+finishes 300 ms late, and then an ordered one. Used by
+`scenarios/task-start-*.yaml`, `scenarios/pending-intent-send.yaml` and
+`scenarios/broadcast-unordered-finish.yaml`.
 
 ## opaque-extras-probe
 

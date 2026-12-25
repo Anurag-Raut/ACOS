@@ -3956,7 +3956,7 @@ impl ServiceHost {
         let dynamic_queued = injected.deliveries.len() as i32;
         self.deliveries.extend(injected.deliveries);
         let manifest_deliveries = self.encode_manifest_receiver_deliveries(injected.manifest_receivers);
-        let manifest_queued = manifest_deliveries.len() as i32;
+        let manifest_queued = (manifest_deliveries.len() + injected.waiting) as i32;
         self.deliveries.extend(manifest_deliveries);
         Ok(BroadcastOutcome {
             matched,
@@ -3988,6 +3988,7 @@ impl ServiceHost {
             let manifest_threads = candidates
                 .manifest
                 .iter()
+                .chain(&candidates.waiting)
                 .map(|receiver| state.attached_thread_for_package(&receiver.package))
                 .collect::<Vec<_>>();
             (processes, manifest_threads)
@@ -4033,20 +4034,29 @@ impl ServiceHost {
                 tag: process.tag,
             });
         }
-        for (receiver, thread) in candidates.manifest.into_iter().zip(manifest_threads) {
-            let Some(thread) = thread else {
-                continue;
-            };
-            if thread == 0 || thread & GUEST_BINDER_TAG == 0 {
+        let ready = candidates.manifest.len();
+        let manifest = candidates.manifest.into_iter().chain(candidates.waiting);
+        for (index, (receiver, thread)) in manifest.zip(manifest_threads).enumerate() {
+            let process = thread
+                .filter(|thread| *thread != 0 && thread & GUEST_BINDER_TAG != 0)
+                .and_then(|thread| {
+                    processes.iter().find(|process| {
+                        process.app_thread == Some(thread)
+                            && process_matches_strict(process, &receiver.package, receiver.owner_uid)
+                    })
+                });
+            let delivery = process
+                .filter(|_| index < ready)
+                .and_then(|process| process.app_thread)
+                .and_then(|thread| self.manifest_delivery_for_thread(&receiver, thread));
+            if index < ready && delivery.is_none() {
+                atms.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .ams
+                    .manifest_receiver_undelivered(&receiver);
                 continue;
             }
-            let Some(process) = processes.iter().find(|process| {
-                process.app_thread == Some(thread)
-                    && process_matches_strict(process, &receiver.package, receiver.owner_uid)
-            }) else {
-                continue;
-            };
-            let Some(delivery) = self.manifest_delivery_for_thread(&receiver, thread) else {
+            let Some(process) = process else {
                 continue;
             };
             let uid = if receiver.owner_uid != 0 {
@@ -4059,14 +4069,14 @@ impl ServiceHost {
             } else {
                 receiver.package.clone()
             };
-            deliveries.push(delivery);
+            deliveries.extend(delivery);
             targets.push(StrictDeliveryReceipt {
                 uid,
                 package,
                 tag: process.tag,
             });
         }
-        let matched = i32::try_from(deliveries.len()).unwrap_or(i32::MAX);
+        let matched = i32::try_from(targets.len()).unwrap_or(i32::MAX);
         self.deliveries.extend(deliveries);
         Ok(StrictBroadcastOutcome { matched, targets })
     }
@@ -5416,15 +5426,19 @@ impl ServiceHost {
                 }
             }
         }
-        let mut out = self
-            .entries
-            .get_mut("android.app.IActivityManager")
-            .and_then(|entry| entry.object.as_mut())
-            .and_then(|object| object.as_any_mut())
-            .and_then(|any| any.downcast_mut::<crate::atms::AtmsService>())
-            .map(crate::atms::AtmsService::take_receiver_deliveries)
-            .unwrap_or_default();
-        out.extend(self.take_manifest_receiver_deliveries());
+        let mut out = Vec::new();
+        loop {
+            if let Some(service) = self.activity_service() {
+                out.extend(service.take_receiver_deliveries());
+            }
+            out.extend(self.take_manifest_receiver_deliveries());
+            let more = self
+                .activity_service()
+                .is_some_and(|service| service.has_receiver_deliveries());
+            if !more {
+                break;
+            }
+        }
         out.extend(self.take_accessibility_deliveries());
         out.extend(self.take_started_service_deliveries());
         out
@@ -5699,6 +5713,7 @@ impl ServiceHost {
                 .and_then(|service| service.app_thread_for_package(&receiver.package));
             let Some(thread) = thread else {
                 eprintln!("ACOSATMS scheduleReceiver: no app thread for {}", receiver.package);
+                self.manifest_receiver_undelivered(&receiver);
                 continue;
             };
             if let Some(delivery) = self.manifest_delivery_for_thread(&receiver, thread) {
@@ -5716,9 +5731,26 @@ impl ServiceHost {
                     "acos-services: manifest receiver {}/{} not delivered or not encodable",
                     receiver.package, receiver.class
                 );
+                self.manifest_receiver_undelivered(&receiver);
             }
         }
         out
+    }
+
+    /// Free the process of a manifest receiver that got no delivery, so the next
+    /// receiver can start.
+    fn manifest_receiver_undelivered(&mut self, receiver: &crate::ams::PendingManifestReceiver) {
+        if let Some(service) = self.activity_service() {
+            service.manifest_receiver_undelivered(receiver);
+        }
+    }
+
+    fn activity_service(&mut self) -> Option<&mut crate::atms::AtmsService> {
+        self.entries
+            .get_mut("android.app.IActivityManager")
+            .and_then(|entry| entry.object.as_mut())
+            .and_then(|object| object.as_any_mut())
+            .and_then(|any| any.downcast_mut::<crate::atms::AtmsService>())
     }
 
     fn manifest_delivery_for_thread(

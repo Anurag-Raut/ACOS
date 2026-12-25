@@ -6318,11 +6318,15 @@ pub(crate) struct InjectedBroadcast {
     pub matched: i32,
     pub deliveries: Vec<crate::host::PendingDelivery>,
     pub manifest_receivers: Vec<crate::ams::PendingManifestReceiver>,
+    /// Manifest receivers whose process must first finish another delivery.
+    pub waiting: usize,
 }
 
 pub(crate) struct BroadcastCandidates {
     pub dynamic: Vec<crate::ams::PendingReceiver>,
     pub manifest: Vec<crate::ams::PendingManifestReceiver>,
+    /// Manifest receivers whose process must first finish another delivery.
+    pub waiting: Vec<crate::ams::PendingManifestReceiver>,
 }
 
 /// `IActivityManager` / `IActivityTaskManager` / `IActivityClientController`.
@@ -6861,10 +6865,16 @@ impl AtmsService {
         let mut state = self.state.lock().unwrap();
         let dynamic_before = state.ams.pending_receivers.len();
         let manifest_before = state.ams.pending_manifest_receivers.len();
+        let waiting_before = state.ams.waiting_broadcasts();
         state.ams.broadcast(intent, 0, 0, None, sender)?;
         let dynamic = state.ams.pending_receivers.split_off(dynamic_before);
         let manifest = state.ams.pending_manifest_receivers.split_off(manifest_before);
-        Ok(BroadcastCandidates { dynamic, manifest })
+        let waiting = state.ams.waiting_manifest_receivers(waiting_before);
+        Ok(BroadcastCandidates {
+            dynamic,
+            manifest,
+            waiting,
+        })
     }
 
     pub(crate) fn inject_broadcast_from(
@@ -6875,9 +6885,12 @@ impl AtmsService {
         let mut state = self.state.lock().unwrap();
         let dynamic_before = state.ams.pending_receivers.len();
         let manifest_before = state.ams.pending_manifest_receivers.len();
+        let waiting_before = state.ams.waiting_broadcasts();
         let matched = state.ams.broadcast(intent, 0, 0, None, sender)?;
+        state.ams.start_injected_broadcasts(waiting_before);
         let new_dynamic = state.ams.pending_receivers.split_off(dynamic_before);
         let new_manifest = state.ams.pending_manifest_receivers.split_off(manifest_before);
+        let waiting = state.ams.waiting_manifest_receivers(waiting_before).len();
         let deliveries = encode_receiver_deliveries(&mut state, new_dynamic);
         let mut manifest_receivers = Vec::new();
         for receiver in new_manifest {
@@ -6890,6 +6903,7 @@ impl AtmsService {
                         receiver.package, receiver.class
                     ),
                 );
+                state.ams.manifest_receiver_undelivered(&receiver);
             } else {
                 manifest_receivers.push(receiver);
             }
@@ -6898,6 +6912,7 @@ impl AtmsService {
             matched,
             deliveries,
             manifest_receivers,
+            waiting,
         })
     }
 
@@ -6981,6 +6996,24 @@ impl AtmsService {
             }
         }
         matches
+    }
+
+    /// [`crate::ams::AmsState::manifest_receiver_undelivered`].
+    pub(crate) fn manifest_receiver_undelivered(
+        &mut self,
+        receiver: &crate::ams::PendingManifestReceiver,
+    ) {
+        self.state
+            .lock()
+            .unwrap()
+            .ams
+            .manifest_receiver_undelivered(receiver);
+    }
+
+    /// Whether a receiver delivery waits for the next drain.
+    pub(crate) fn has_receiver_deliveries(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        !state.ams.pending_receivers.is_empty() || !state.ams.pending_manifest_receivers.is_empty()
     }
 
     /// The `IApplicationThread` of the attached process that owns `package`.

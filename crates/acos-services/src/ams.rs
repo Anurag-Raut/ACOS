@@ -2859,9 +2859,25 @@ impl OrderedProcess {
 pub const ORDERED_BROADCAST_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(10);
 
-/// One ordered broadcast in flight.
+/// `ActivityManagerService.BROADCAST_BG_TIMEOUT`: the time that a manifest receiver
+/// of an unordered broadcast without `FLAG_RECEIVER_FOREGROUND` has.
+pub const BACKGROUND_BROADCAST_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(60);
+
+/// `Intent.FLAG_RECEIVER_FOREGROUND`.
+const FLAG_RECEIVER_FOREGROUND: i32 = 0x1000_0000;
+
+/// One broadcast in flight whose receivers call `finishReceiver`: an ordered
+/// broadcast, or one manifest receiver of an unordered broadcast.
+///
+/// `BroadcastRecord.isAssumedDelivered` is true only for a registered receiver of an
+/// unordered broadcast. A manifest receiver always finishes, so its process has no
+/// other delivery until then. The finish names only the process, so two deliveries
+/// at a time would mix up their results.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OrderedBroadcastRecord {
+    /// `false` for a manifest receiver of an unordered broadcast.
+    pub ordered: bool,
     /// Receivers still to be delivered, in priority order.
     pub targets: std::collections::VecDeque<OrderedReceiverTarget>,
     /// The binder of the currently delivered dynamic receiver (`0` for manifest).
@@ -2955,8 +2971,8 @@ pub struct AmsState {
     pub broadcast_skips: Vec<BroadcastSkipDiagnostic>,
     /// Ordered broadcasts waiting for receivers to call `finishReceiver`.
     pub ordered_broadcasts: Vec<OrderedBroadcastRecord>,
-    /// Ordered broadcasts waiting for their next receiver's process to finish
-    /// its active ordered receiver.
+    /// Broadcasts waiting for their next receiver's process to finish its active
+    /// receiver.
     pending_ordered_broadcasts: Vec<OrderedBroadcastRecord>,
     /// Activity results queued by `Activity.createPendingResult` senders.
     pub pending_activity_results: Vec<PendingActivityResult>,
@@ -6104,7 +6120,8 @@ impl AmsState {
     ///   receiver's result code, data, extras and abort state to the next
     ///   receiver, and the final receiver (or the abort) delivers the result to
     ///   `resultTo`; `FLAG_RECEIVER_NO_ABORT` ignores abort. An unordered
-    ///   broadcast queues every receiver in parallel;
+    ///   broadcast queues every registered receiver at once, and each manifest
+    ///   receiver when its process has no other delivery to finish;
     /// * a sticky broadcast needs a sticky store, and an ordered sticky
     ///   broadcast is refused with a structured `UNSUPPORTED_ANDROID_API`
     ///   rather than delivered as a non-sticky broadcast.
@@ -6220,7 +6237,23 @@ impl AmsState {
             for (_, target) in targets {
                 match target {
                     OrderedReceiverTarget::Manifest(receiver) => {
-                        self.pending_manifest_receivers.push(receiver);
+                        let record = OrderedBroadcastRecord {
+                            ordered: false,
+                            intent: receiver.intent.clone(),
+                            result_code: receiver.result_code,
+                            result_data: receiver.result_data.clone(),
+                            result_extras: receiver.result_extras.clone(),
+                            sender: receiver.sender.clone(),
+                            share_identity: receiver.share_identity,
+                            targets: [OrderedReceiverTarget::Manifest(receiver)].into(),
+                            current_receiver: 0,
+                            current_app_thread: 0,
+                            current_uid: 0,
+                            delivery_deadline: None,
+                            finished_receiver: 0,
+                            no_abort: true,
+                        };
+                        self.deliver_or_queue_ordered_record(record, now);
                     }
                     OrderedReceiverTarget::Dynamic(receiver) => {
                         self.pending_receivers.push(receiver);
@@ -6232,6 +6265,7 @@ impl AmsState {
 
         targets.sort_by(|a, b| b.0.cmp(&a.0));
         let record = OrderedBroadcastRecord {
+            ordered: true,
             targets: targets.into_iter().map(|(_, target)| target).collect(),
             current_receiver: 0,
             current_app_thread: 0,
@@ -6299,9 +6333,18 @@ impl AmsState {
             self.pending_ordered_broadcasts.push(record);
             return;
         }
+        self.start_ordered_record(record, now);
+    }
+
+    fn start_ordered_record(
+        &mut self,
+        mut record: OrderedBroadcastRecord,
+        now: std::time::Instant,
+    ) {
         let Some(target) = record.targets.pop_front() else {
             return;
         };
+        let process = self.ordered_target_process(&target);
         match target {
             OrderedReceiverTarget::Dynamic(mut receiver) => {
                 receiver.ordered = true;
@@ -6316,14 +6359,22 @@ impl AmsState {
                 self.pending_receivers.push(receiver);
             }
             OrderedReceiverTarget::Manifest(mut receiver) => {
-                receiver.ordered = true;
+                receiver.ordered = record.ordered;
                 receiver.result_code = record.result_code;
                 receiver.result_data = record.result_data.clone();
                 receiver.result_extras = record.result_extras.clone();
                 record.current_receiver = 0;
                 record.current_app_thread = 0;
                 record.current_uid = receiver.owner_uid;
-                record.delivery_deadline = Some(now + ORDERED_BROADCAST_TIMEOUT);
+                let background =
+                    !record.ordered && record.intent.flags & FLAG_RECEIVER_FOREGROUND == 0;
+                record.delivery_deadline = Some(
+                    now + if background {
+                        BACKGROUND_BROADCAST_TIMEOUT
+                    } else {
+                        ORDERED_BROADCAST_TIMEOUT
+                    },
+                );
                 self.ordered_broadcasts.push(record);
                 self.pending_manifest_receivers.push(receiver);
             }
@@ -6381,7 +6432,7 @@ impl AmsState {
             } else {
                 let uid = record.current_uid;
                 self.pending_manifest_receivers
-                    .retain(|receiver| !(receiver.ordered && receiver.owner_uid == uid));
+                    .retain(|receiver| receiver.owner_uid != uid);
             }
             self.deliver_or_queue_ordered_record(record, now);
         }
@@ -6459,7 +6510,7 @@ impl AmsState {
         }
         if let Some(uid) = dead_uid {
             self.pending_manifest_receivers
-                .retain(|receiver| !(receiver.ordered && receiver.owner_uid == uid));
+                .retain(|receiver| receiver.owner_uid != uid);
         }
         self.receivers
             .retain(|receiver| !dead_receivers.contains(&receiver.receiver));
@@ -6491,7 +6542,80 @@ impl AmsState {
         });
     }
 
-    /// `IActivityManager.finishReceiver`: one ordered receiver finished.
+    /// The manifest receivers of unordered broadcasts that wait for their process,
+    /// from the `first` waiting broadcast on.
+    pub(crate) fn waiting_manifest_receivers(&self, first: usize) -> Vec<PendingManifestReceiver> {
+        self.pending_ordered_broadcasts
+            .iter()
+            .skip(first)
+            .filter(|record| !record.ordered)
+            .filter_map(|record| match record.targets.front() {
+                Some(OrderedReceiverTarget::Manifest(receiver)) => Some(receiver.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Start the waiting unordered manifest receivers of a broadcast that the Host
+    /// sent, from the `first` waiting broadcast on, unless their process has an
+    /// ordered receiver or an earlier broadcast waits for it.
+    ///
+    /// On a device the next activity starts only after the pause of the current one,
+    /// so the receivers of a control op run before the activity that it starts. ACOS
+    /// starts this activity at once. Unordered receivers have no results to mix up.
+    pub(crate) fn start_injected_broadcasts(&mut self, first: usize) {
+        let now = std::time::Instant::now();
+        let waiting = self.pending_ordered_broadcasts.split_off(first);
+        for mut record in waiting {
+            let process = match (record.ordered, record.targets.front()) {
+                (false, Some(target)) => Some(self.ordered_target_process(target)),
+                _ => None,
+            };
+            let free = process.is_some_and(|process| {
+                let ordered = self.ordered_broadcasts.iter().any(|active| {
+                    active.ordered && Self::active_ordered_process(active).same_process(process)
+                });
+                let earlier = self.pending_ordered_broadcasts.iter().any(|waiting| {
+                    waiting.targets.front().is_some_and(|target| {
+                        self.ordered_target_process(target).same_process(process)
+                    })
+                });
+                !ordered && !earlier
+            });
+            if free {
+                self.start_ordered_record(record, now);
+            } else {
+                record.delivery_deadline = None;
+                self.pending_ordered_broadcasts.push(record);
+            }
+        }
+    }
+
+    /// The number of broadcasts that wait for a busy process.
+    pub(crate) fn waiting_broadcasts(&self) -> usize {
+        self.pending_ordered_broadcasts.len()
+    }
+
+    /// A manifest receiver could not reach its process, so no `finishReceiver` comes:
+    /// continue with the next receiver, as AOSP does after `DELIVERY_FAILURE`.
+    pub(crate) fn manifest_receiver_undelivered(&mut self, receiver: &PendingManifestReceiver) {
+        let now = std::time::Instant::now();
+        let active = self.ordered_broadcasts.iter().position(|record| {
+            record.current_receiver == 0
+                && record.current_uid == receiver.owner_uid
+                && record.ordered == receiver.ordered
+                && record.intent == receiver.intent
+        });
+        if let Some(index) = active {
+            let mut record = self.ordered_broadcasts.remove(index);
+            record.delivery_deadline = None;
+            self.deliver_or_queue_ordered_record(record, now);
+            self.start_waiting_ordered_broadcasts(now);
+        }
+    }
+
+    /// `IActivityManager.finishReceiver`: one receiver finished. Only an ordered
+    /// broadcast takes the result (`BroadcastQueueModernImpl.finishReceiverLocked`).
     pub fn finish_receiver(
         &mut self,
         receiver: u64,
@@ -6514,9 +6638,11 @@ impl AmsState {
             return false;
         };
         let mut record = self.ordered_broadcasts.remove(index);
-        record.result_code = result_code;
-        record.result_data = result_data;
-        record.result_extras = result_extras;
+        if record.ordered {
+            record.result_code = result_code;
+            record.result_data = result_data;
+            record.result_extras = result_extras;
+        }
         record.delivery_deadline = None;
         if abort && !record.no_abort {
             self.queue_ordered_finish(record);
