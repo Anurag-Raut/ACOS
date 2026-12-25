@@ -459,6 +459,8 @@ pub struct ArtSession {
     /// package (the same rule `animations`/`insets` follow), and a `reset`
     /// relaunch installs exactly this list again.
     extra_apks: Vec<PathBuf>,
+    split_apks: Vec<PathBuf>,
+    extra_package_splits: std::collections::BTreeMap<String, Vec<PathBuf>>,
     /// MPROC7: the launcher's idle kill in seconds (`None` keeps the launcher
     /// default of 30; `Some(0)` disables it). Launch-time, like `extra_apks`.
     idle_kill_seconds: Option<u64>,
@@ -2087,14 +2089,69 @@ impl ArtSession {
         jdwp_control: Option<&Path>,
         wait_for_debugger: bool,
     ) -> Result<ArtSession, BackendError> {
+        Self::start_with_splits_session_and_rn(
+            apk,
+            &[],
+            extra_apks,
+            &std::collections::BTreeMap::new(),
+            artifacts,
+            animations,
+            insets,
+            theme,
+            display_override,
+            idle_kill_seconds,
+            zygote,
+            session_id,
+            services,
+            intent,
+            rn_debug_http_host,
+            reuse_data,
+            app_files,
+            jdwp_control,
+            wait_for_debugger,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_splits_session_and_rn(
+        apk: &Path,
+        split_apks: &[PathBuf],
+        extra_apks: &[PathBuf],
+        extra_package_splits: &std::collections::BTreeMap<String, Vec<PathBuf>>,
+        artifacts: &Path,
+        animations: &str,
+        insets: &str,
+        theme: &str,
+        display_override: Option<acos_services::display::DisplayOverride>,
+        idle_kill_seconds: Option<u64>,
+        zygote: Option<Arc<ZygoteHost>>,
+        session_id: Option<&str>,
+        services: &[serde_json::Value],
+        intent: &acos_protocol::LaunchIntent,
+        rn_debug_http_host: Option<&str>,
+        reuse_data: Option<&Path>,
+        app_files: &[acos_protocol::AppFile],
+        jdwp_control: Option<&Path>,
+        wait_for_debugger: bool,
+    ) -> Result<ArtSession, BackendError> {
         let start = zygote.map(|host| ZygoteStart {
-            key: zygote_key_of(apk, insets, animations, extra_apks, theme, display_override),
+            key: zygote_key_of(
+                apk,
+                split_apks,
+                insets,
+                animations,
+                extra_apks,
+                theme,
+                display_override,
+            ),
             host,
             reuse_tag: None,
         });
         Self::start_inner(
             apk,
+            split_apks,
             extra_apks,
+            extra_package_splits,
             artifacts,
             animations,
             insets,
@@ -2116,7 +2173,9 @@ impl ArtSession {
     #[allow(clippy::too_many_arguments)]
     fn start_inner(
         apk: &Path,
+        split_apks: &[PathBuf],
         extra_apks: &[PathBuf],
+        extra_package_splits: &std::collections::BTreeMap<String, Vec<PathBuf>>,
         artifacts: &Path,
         animations: &str,
         insets: &str,
@@ -2325,6 +2384,38 @@ impl ArtSession {
             // resolves the same rule). Always set: a one-shot run publishes its
             // own id, so no session's network is unreachable by construction.
             .env(acos_art::spike_net::SESSION_ID_ENV, &session_id);
+        for split in split_apks {
+            command.arg("--split-apk").arg(split);
+        }
+        if !split_apks.is_empty() {
+            command.env(
+                "ACOS_SPLIT_APKS",
+                std::env::join_paths(split_apks.iter()).map_err(|error| BackendError::Failed {
+                    code: acos_protocol::ErrorCode::InvalidArgument,
+                    detail: format!(
+                        "split APK paths cannot be forwarded in one environment value: {error}"
+                    ),
+                })?,
+            );
+        }
+        if !extra_package_splits.is_empty() {
+            let encoded: std::collections::BTreeMap<&str, Vec<String>> = extra_package_splits
+                .iter()
+                .map(|(pkg, paths)| {
+                    (
+                        pkg.as_str(),
+                        paths.iter().map(|p| p.display().to_string()).collect(),
+                    )
+                })
+                .collect();
+            command.env(
+                "ACOS_EXTRA_PACKAGE_SPLITS",
+                serde_json::to_string(&encoded).map_err(|error| BackendError::Failed {
+                    code: acos_protocol::ErrorCode::InvalidArgument,
+                    detail: format!("extra package splits cannot be serialized: {error}"),
+                })?,
+            );
+        }
         // MPROC1: the extra packages this session installs. Both spellings name
         // the same list: the repeatable flags the launcher parses, and the
         // `ACOSLAUNCH_EXTRA_APKS` env a frozen host-template child reads.
@@ -2832,6 +2923,8 @@ impl ArtSession {
             locale: None,
             display_override,
             extra_apks: extra_apks.to_vec(),
+            split_apks: split_apks.to_vec(),
+            extra_package_splits: extra_package_splits.clone(),
             idle_kill_seconds,
             rn_debug_http_host: rn_debug_http_host.map(str::to_string),
             settle_timeout_ms: None,
@@ -3357,6 +3450,11 @@ impl ArtSession {
     #[must_use]
     pub fn extra_apks(&self) -> &[PathBuf] {
         &self.extra_apks
+    }
+
+    #[must_use]
+    pub fn split_apks(&self) -> &[PathBuf] {
+        &self.split_apks
     }
 
     /// MPROC7: the idle kill this session launched with (`None` = the
@@ -7697,7 +7795,9 @@ impl SessionBackend for ArtSession {
         for attempt in 1..=2 {
             match ArtSession::start_inner(
                 &apk,
+                &self.split_apks.clone(),
                 &self.extra_apks.clone(),
+                &self.extra_package_splits.clone(),
                 &artifacts,
                 self.animations,
                 self.insets(),
@@ -7875,6 +7975,7 @@ impl SessionBackend for ArtSession {
 /// and executes `Application.onCreate`).
 pub struct DeferredArtStart {
     pub apk: PathBuf,
+    pub split_apks: Vec<PathBuf>,
     pub extra_apks: Vec<PathBuf>,
     pub artifacts: PathBuf,
     pub animations: String,
@@ -7952,9 +8053,11 @@ impl DeferredArtSession {
                 code: ErrorCode::Internal,
                 detail: "deferred ART session start parameters already consumed".to_string(),
             })?;
-            let mut session = ArtSession::start_with_apks_session_and_rn(
+            let mut session = ArtSession::start_with_splits_session_and_rn(
                 &cfg.apk,
+                &cfg.split_apks,
                 &cfg.extra_apks,
+                &std::collections::BTreeMap::new(),
                 &cfg.artifacts,
                 &cfg.animations,
                 &cfg.insets,
@@ -8801,6 +8904,7 @@ pub(crate) fn resolve_binary() -> Result<PathBuf, BackendError> {
 /// new source of truth.
 fn zygote_key_of(
     apk: &Path,
+    split_apks: &[PathBuf],
     insets: &str,
     animations: &str,
     extra_apks: &[PathBuf],
@@ -8830,6 +8934,10 @@ fn zygote_key_of(
         .unwrap_or_else(|| num("ACOS_ART_NAV_INSET", 63));
     acos_art::zygote_prod::ZygoteKey {
         apk: apk.display().to_string(),
+        split_apks: split_apks
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect(),
         boot_image: std::env::var("ACOS_ART_BOOT_IMAGE").unwrap_or_else(|_| "default".to_string()),
         width,
         height,

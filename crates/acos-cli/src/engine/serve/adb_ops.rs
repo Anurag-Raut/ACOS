@@ -20,6 +20,7 @@ pub(super) struct ParkedGuest {
 pub(crate) struct GuestView {
     pub(crate) package: String,
     pub(crate) apks: Vec<PathBuf>,
+    pub(crate) splits: Vec<PathBuf>,
     pub(crate) natural: (u32, u32),
     pub(crate) display: (u32, u32),
     pub(crate) rotation: u8,
@@ -72,6 +73,7 @@ impl ServeEngine {
                 apks: std::iter::once(session.apk_path().to_path_buf())
                     .chain(session.extra_apks().iter().cloned())
                     .collect(),
+                splits: session.split_apks().to_vec(),
                 natural: session.natural_display_size(),
                 display: session.display_size(),
                 rotation: session.rotation(),
@@ -175,7 +177,9 @@ impl ServeEngine {
         &self,
         id: &str,
         apk: &Path,
+        splits: &[PathBuf],
         others: &[PathBuf],
+        other_splits: &std::collections::BTreeMap<String, Vec<PathBuf>>,
         intent: &acos_protocol::LaunchIntent,
         options: Value,
     ) -> Result<(), String> {
@@ -183,11 +187,23 @@ impl ServeEngine {
         args["base"] = json!({"session_id": id});
         args["engine"] = json!(ENGINE_ART);
         args["apk"] = json!(apk);
+        if !splits.is_empty() {
+            args["splits"] = json!(splits);
+        }
         args["extra_apks"] = json!(others);
+        if !other_splits.is_empty() {
+            args["_extra_package_splits"] = json!(other_splits);
+        }
         args["_launch_intent"] = json!(intent);
         args["settle"] = json!("fast");
         let allowed_roots = std::iter::once(apk)
+            .chain(splits.iter().map(PathBuf::as_path))
             .chain(others.iter().map(PathBuf::as_path))
+            .chain(
+                other_splits
+                    .values()
+                    .flat_map(|list| list.iter().map(PathBuf::as_path)),
+            )
             .filter_map(|path| path.parent().and_then(|dir| dir.canonicalize().ok()))
             .collect();
         let ctx = CallContext {

@@ -68,9 +68,20 @@ pub const EVIDENCE_HOST_PIXEL: &str = "host-pixel";
 /// The evidence label for anything only the guest asserts (tree, logs, acks).
 pub const EVIDENCE_GUEST_ASSERTED: &str = "guest-asserted";
 
+struct OwnedSplitDir(PathBuf);
+
+impl Drop for OwnedSplitDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// A socket session held by this daemon.
 struct HeldArtSession {
     apk: PathBuf,
+    splits: Vec<PathBuf>,
+    split_report: Option<Value>,
+    _split_extract_dir: Option<OwnedSplitDir>,
     /// Where this guest's frames and its `session-exit.json` go. Needed to
     /// classify a lost guest (W55).
     artifacts: PathBuf,
@@ -1229,7 +1240,7 @@ impl ServeEngine {
                 json!({"field": "extras", "extra_type": "parcelable"}),
             );
         }
-        let apk = match acos_mcp::safety::validate_path(apk_arg, &ctx.allowed_roots) {
+        let apk_input = match acos_mcp::safety::validate_path(apk_arg, &ctx.allowed_roots) {
             Ok(path) => path,
             Err(reason) => {
                 return art_failure(
@@ -1242,9 +1253,150 @@ impl ServeEngine {
                 );
             }
         };
-        // A previous guest for this id that has died is never served. Its frame
-        // is discarded and a fresh guest replaces it below; the reply says so.
+        let raw_splits: Vec<std::path::PathBuf> = match args.get("splits") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(items)) => {
+                let mut out = Vec::with_capacity(items.len());
+                for (index, item) in items.iter().enumerate() {
+                    let Some(raw) = item.as_str() else {
+                        return art_failure(
+                            request_id,
+                            Some(id),
+                            trust,
+                            ErrorCode::InvalidArgument,
+                            format!("splits[{index}] must be a string APK path"),
+                            json!({"field": format!("splits[{index}]")}),
+                        );
+                    };
+                    match acos_mcp::safety::validate_path(raw, &ctx.allowed_roots) {
+                        Ok(path) => out.push(path),
+                        Err(reason) => {
+                            return art_failure(
+                                request_id,
+                                Some(id),
+                                trust,
+                                ErrorCode::UnsafePath,
+                                format!("refusing split APK path `{raw}`: {reason}"),
+                                json!({"field": format!("splits[{index}]"), "apk": raw}),
+                            )
+                        }
+                    }
+                }
+                out
+            }
+            Some(other) => {
+                return art_failure(
+                    request_id,
+                    Some(id),
+                    trust,
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "splits must be an array of APK paths (got {})",
+                        json_kind(other)
+                    ),
+                    json!({"field": "splits"}),
+                )
+            }
+        };
+        let extra_package_splits: std::collections::BTreeMap<String, Vec<PathBuf>> =
+            match args.get("_extra_package_splits") {
+                Some(Value::Object(map)) => {
+                    let mut out = std::collections::BTreeMap::new();
+                    for (pkg, val) in map {
+                        let Some(items) = val.as_array() else {
+                            continue;
+                        };
+                        let mut paths = Vec::with_capacity(items.len());
+                        for item in items {
+                            if let Some(raw) = item.as_str() {
+                                if let Ok(path) =
+                                    acos_mcp::safety::validate_path(raw, &ctx.allowed_roots)
+                                {
+                                    paths.push(path);
+                                }
+                            }
+                        }
+                        if !paths.is_empty() {
+                            out.insert(pkg.clone(), paths);
+                        }
+                    }
+                    out
+                }
+                _ => std::collections::BTreeMap::new(),
+            };
+        let (apk, splits, split_report, split_extract_dir) = if raw_splits.is_empty()
+            && apk_input.is_file()
+            && !acos_apk::is_archive_path(&apk_input)
+        {
+            (apk_input, Vec::new(), None, None)
+        } else {
+            let mut inputs = Vec::with_capacity(1 + raw_splits.len());
+            inputs.push(apk_input.clone());
+            inputs.extend(raw_splits);
+            let extract_path = self.artifacts_root.join(format!(
+                ".splits-{}-{}",
+                sanitize_session_id(id),
+                new_launch_token()
+            ));
+            let needs_extract = inputs.iter().any(|p| acos_apk::is_archive_path(p));
+            let extract_dir = if needs_extract {
+                if let Err(e) = std::fs::create_dir_all(&extract_path) {
+                    return art_failure(
+                        request_id,
+                        Some(id),
+                        trust,
+                        ErrorCode::ApkIo,
+                        format!("cannot create split extraction directory: {e}"),
+                        json!({"apk": apk_arg}),
+                    );
+                }
+                Some(OwnedSplitDir(extract_path))
+            } else {
+                None
+            };
+            let selector = acos_apk::SplitSelector {
+                abi: "x86_64".to_string(),
+                density_dpi: display_override
+                    .map(|d| d.density_dpi as u32)
+                    .unwrap_or(420),
+                locale: "en".to_string(),
+            };
+            let resolved = match acos_apk::resolve_package_inputs(
+                &inputs,
+                &selector,
+                extract_dir.as_ref().map(|d| d.0.as_path()),
+            ) {
+                Ok(resolved) => resolved,
+                Err(err) => {
+                    let code = ErrorCode::from_str_opt(err.code()).unwrap_or(ErrorCode::Internal);
+                    return art_failure(
+                        request_id,
+                        Some(id),
+                        trust,
+                        code,
+                        err.message().to_string(),
+                        json!({"apk": apk_arg}),
+                    );
+                }
+            };
+            let report = if !resolved.apks.selected.is_empty() || !resolved.apks.skipped.is_empty()
+            {
+                Some(json!({
+                    "selected": resolved.apks.selected,
+                    "skipped": resolved.apks.skipped,
+                }))
+            } else {
+                None
+            };
+            (
+                resolved.apks.base,
+                resolved.apks.splits,
+                report,
+                extract_dir,
+            )
+        };
         let mut replaced_guest: Option<Value> = None;
+        let mut replace_with_new_splits = false;
         if let Some(held) = self.held(id) {
             let dead = {
                 let mut session = held.session.lock().unwrap_or_else(|e| e.into_inner());
@@ -1270,36 +1422,45 @@ impl ServeEngine {
                             "served": false,
                         })),
                     });
-                    if held.apk != apk {
+                    if held.apk != apk || held.splits != splits {
                         details["previous_apk"] = json!(held.apk.display().to_string());
                         details["replaced_by_apk"] = json!(apk.display().to_string());
                     }
                     Some(details)
-                } else {
-                if held.apk != apk {
-                    return with_hint(
-                        art_failure(
-                            request_id,
-                            Some(id),
-                            held.trust,
-                            ErrorCode::InvalidArgument,
-                            format!(
-                                "session `{id}` already runs {} and a live guest cannot switch to {}; \
-                                 run `acos session destroy {id}` before launching another APK",
-                                held.apk.display(),
-                                apk.display()
+                } else if held.apk != apk || held.splits != splits {
+                    let same_package = replace
+                        && acos_apk::Apk::open(&apk)
+                            .and_then(|opened| opened.manifest())
+                            .is_ok_and(|manifest| manifest.package == session.package());
+                    if same_package {
+                        replace_with_new_splits = true;
+                        None
+                    } else {
+                        return with_hint(
+                            art_failure(
+                                request_id,
+                                Some(id),
+                                held.trust,
+                                ErrorCode::InvalidArgument,
+                                format!(
+                                    "session `{id}` already runs {} and a live guest cannot switch to {}; \
+                                     run `acos session destroy {id}` before launching another APK",
+                                    held.apk.display(),
+                                    apk.display()
+                                ),
+                                json!({
+                                    "held_apk": held.apk.display().to_string(),
+                                    "requested_apk": apk.display().to_string(),
+                                }),
                             ),
-                            json!({
-                                "held_apk": held.apk.display().to_string(),
-                                "requested_apk": apk.display().to_string(),
-                            }),
-                        ),
-                        &format!(
-                            "One live serve session is one ART guest. Run `acos session destroy {id}` \
-                             (MCP `acos_destroy`), then launch the other APK."
-                        ),
-                    );
-                }
+                            &format!(
+                                "One live serve session is one ART guest. Pass `replace: true` to update \
+                                 the same package with a different split set, or run `acos session destroy {id}` \
+                                 (MCP `acos_destroy`) before launching another package."
+                            ),
+                        );
+                    }
+                } else {
                 // P12: animations are launch-time. A relaunch of a live session
                 // cannot silently change them.
                 if args.get("animations").is_some() && session.animations() != animations {
@@ -1453,6 +1614,9 @@ impl ServeEngine {
                 }
             };
             match dead {
+                None if replace_with_new_splits => {
+                    let _ = self.park_guest(id);
+                }
                 None => {
                     // Re-launch on the live session = hand back its bound live
                     // frame (the daemon's whole point); never boot a second
@@ -1659,9 +1823,11 @@ impl ServeEngine {
             },
             None => (None, None),
         };
-        match ArtSession::start_with_apks_session_and_rn(
+        match ArtSession::start_with_splits_session_and_rn(
             &apk,
+            &splits,
             &extra_apks,
+            &extra_package_splits,
             &artifacts,
             animations,
             insets,
@@ -1751,6 +1917,9 @@ impl ServeEngine {
                 };
                 let held = Arc::new(HeldArtSession {
                     apk: apk.clone(),
+                    splits: splits.clone(),
+                    split_report: split_report.clone(),
+                    _split_extract_dir: split_extract_dir,
                     artifacts: artifacts.clone(),
                     trust,
                     label: Mutex::new(String::new()),
@@ -1777,7 +1946,10 @@ impl ServeEngine {
                     let session = held.session.lock().unwrap_or_else(|e| e.into_inner());
                     self.publish_live(id, &held, &session);
                 }
-                let adb = self.adb.get().map(|adb| adb.attach(id, &apk, &extra_apks));
+                let adb = self
+                    .adb
+                    .get()
+                    .map(|adb| adb.attach(id, &apk, &splits, &extra_apks));
                 let mut guard = held.session.lock().unwrap_or_else(|e| e.into_inner());
                 let mut reply = launch_reply(
                     request_id,
@@ -1787,7 +1959,7 @@ impl ServeEngine {
                     &started,
                     true,
                     false,
-                    false,
+                    replace_with_new_splits,
                     false,
                     replaced_guest,
                     verb_started,
@@ -3318,6 +3490,17 @@ fn launch_reply(
     // launcher's ready line reported them.
     result["modules"] = json!(session.modules());
     result["extra_apks"] = extra_apks_json(session.extra_apks());
+    if !held.splits.is_empty() {
+        result["splits"] = json!(held
+            .splits
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>());
+    }
+    if let Some(report) = &held.split_report {
+        result["selected_splits"] = report["selected"].clone();
+        result["skipped_splits"] = report["skipped"].clone();
+    }
     // H13b: which boot image this session booted and whether its cache hit.
     result["boot_image"] = session
         .boot_image()

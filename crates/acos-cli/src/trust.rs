@@ -282,6 +282,14 @@ impl Backend for TrustGuard {
         self.inner.manifest(apk)
     }
 
+    fn manifest_with_splits(
+        &mut self,
+        apk: &Path,
+        splits: &[std::path::PathBuf],
+    ) -> Result<ManifestInfo, BackendError> {
+        self.inner.manifest_with_splits(apk, splits)
+    }
+
     fn launch(&mut self, request: &LaunchRequest) -> Result<LaunchOutcome, BackendError> {
         self.inner.launch(request)
     }

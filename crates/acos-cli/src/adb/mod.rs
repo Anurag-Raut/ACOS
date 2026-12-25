@@ -24,6 +24,7 @@ mod slots;
 mod tests;
 mod wire;
 
+use std::collections::BTreeMap;
 use std::io::{ErrorKind, Write as _};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -68,6 +69,8 @@ struct DeviceState {
     session_id: String,
     /// In install order.
     packages: Vec<Package>,
+    install_sessions: BTreeMap<u32, package::InstallSession>,
+    next_install_session: u32,
     /// `adb reverse` ports, opened again on every launch.
     reverse: Vec<u16>,
     /// `settings put global animator_duration_scale` for the next launch.
@@ -137,7 +140,7 @@ impl AdbManager {
             .root
             .join(format!("adb-{}-{}", std::process::id(), claim.info.console_port));
         let _ = std::fs::remove_dir_all(&dir);
-        for path in [&dir, &dir.join("packages"), &dir.join("tmp")] {
+        for path in [&dir, &dir.join("packages"), &dir.join("sessions"), &dir.join("tmp")] {
             crate::serve::prepare_runtime_dir(path)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
         }
@@ -180,7 +183,13 @@ impl AdbManager {
     }
 
     /// Give the launched session `id` a device, or find the one it has.
-    pub(crate) fn attach(&self, id: &str, apk: &Path, extra_apks: &[PathBuf]) -> Value {
+    pub(crate) fn attach(
+        &self,
+        id: &str,
+        apk: &Path,
+        splits: &[PathBuf],
+        extra_apks: &[PathBuf],
+    ) -> Value {
         let known = self.find(id);
         let device = match known {
             Some(device) => Ok(device),
@@ -188,9 +197,12 @@ impl AdbManager {
         };
         match device {
             Ok(device) => {
-                for apk in std::iter::once(apk).chain(extra_apks.iter().map(PathBuf::as_path)) {
-                    if let Err(error) = device.record_package(apk) {
-                        eprintln!("acos serve: adb: {}: {error}", apk.display());
+                if let Err(error) = device.record_package_with_splits(apk, splits) {
+                    eprintln!("acos serve: adb: {}: {error}", apk.display());
+                }
+                for extra in extra_apks {
+                    if let Err(error) = device.record_package(extra) {
+                        eprintln!("acos serve: adb: {}: {error}", extra.display());
                     }
                 }
                 device.info()
@@ -370,7 +382,7 @@ impl Device {
             session_id: self.own_session_id(),
             ..DeviceState::default()
         };
-        for name in ["packages", "tmp"] {
+        for name in ["packages", "sessions", "tmp"] {
             let dir = self.dir.join(name);
             let _ = std::fs::remove_dir_all(&dir);
             if let Err(error) = crate::serve::prepare_runtime_dir(&dir) {

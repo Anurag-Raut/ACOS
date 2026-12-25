@@ -2479,6 +2479,9 @@
         let session = ArtSession::start(&apk, dir).expect("fake session starts");
         let held = Arc::new(HeldArtSession {
             apk,
+            splits: Vec::new(),
+            split_report: None,
+            _split_extract_dir: None,
             artifacts: dir.to_path_buf(),
             trust: Trust::Trusted,
             label: Mutex::new(String::new()),
@@ -2881,6 +2884,9 @@
         std::fs::write(&state, b"kept").unwrap();
         let held = Arc::new(HeldArtSession {
             apk: apk.clone(),
+            splits: Vec::new(),
+            split_report: None,
+            _split_extract_dir: None,
             artifacts: dir.clone(),
             trust: Trust::Trusted,
             label: Mutex::new(String::new()),
@@ -3241,6 +3247,9 @@
         let session = ArtSession::start(&apk, &dir).expect("fake session starts");
         let held = Arc::new(HeldArtSession {
             apk: apk.clone(),
+            splits: Vec::new(),
+            split_report: None,
+            _split_extract_dir: None,
             artifacts: dir.clone(),
             trust: Trust::Trusted,
             label: Mutex::new(String::new()),
@@ -3344,6 +3353,9 @@
         let session = ArtSession::start(&apk, &dir).expect("fake session starts");
         let held = Arc::new(HeldArtSession {
             apk: apk.clone(),
+            splits: Vec::new(),
+            split_report: None,
+            _split_extract_dir: None,
             artifacts: dir.clone(),
             trust: Trust::Trusted,
             label: Mutex::new(String::new()),
@@ -3430,6 +3442,9 @@
         let session = ArtSession::start(&apk, &dir).expect("fake session starts");
         let held = Arc::new(HeldArtSession {
             apk: apk.clone(),
+            splits: Vec::new(),
+            split_report: None,
+            _split_extract_dir: None,
             artifacts: dir.clone(),
             trust: Trust::Trusted,
             label: Mutex::new(String::new()),
@@ -3480,6 +3495,9 @@
         let session = ArtSession::start(&apk, &dir).expect("fake session starts");
         let held = Arc::new(HeldArtSession {
             apk: apk.clone(),
+            splits: Vec::new(),
+            split_report: None,
+            _split_extract_dir: None,
             artifacts: dir.clone(),
             trust: Trust::Trusted,
             label: Mutex::new(String::new()),
@@ -3540,6 +3558,9 @@
         let session = ArtSession::start(&apk, &dir).expect("fake session starts");
         let held = Arc::new(HeldArtSession {
             apk: apk.clone(),
+            splits: Vec::new(),
+            split_report: None,
+            _split_extract_dir: None,
             artifacts: dir.clone(),
             trust: Trust::Trusted,
             label: Mutex::new(String::new()),

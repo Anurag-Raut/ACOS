@@ -393,24 +393,30 @@ fn launch_or_deliver(
     let device = shell.device;
     let engine = &shell.engine;
     let id = shell.session_id();
-    let (apk, others) = {
+    let (apk, splits, others, other_splits) = {
         let state = device.state();
-        let apk = state
+        let primary = state
             .packages
             .iter()
             .find(|known| known.name == package)
-            .map(|known| known.apk.clone())
             .ok_or("the package was removed")?;
-        let others: Vec<PathBuf> = state
-            .packages
-            .iter()
-            .filter(|known| known.name != package)
-            .map(|known| known.apk.clone())
-            .collect();
-        (apk, others)
+        let apk = primary.apk.clone();
+        let splits = primary.split_paths();
+        let mut others = Vec::new();
+        let mut other_splits: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+        for known in state.packages.iter().filter(|known| known.name != package) {
+            others.push(known.apk.clone());
+            let sp = known.split_paths();
+            if !sp.is_empty() {
+                other_splits.insert(known.name.clone(), sp);
+            }
+        }
+        (apk, splits, others, other_splits)
     };
     if let Some(guest) = engine.guest_view(&id) {
-        if guest.apks.contains(&apk) {
+        let matches_live =
+            guest.apks.contains(&apk) && (guest.package != package || guest.splits == splits);
+        if matches_live {
             if !wait_for_debugger {
                 let reply = engine.with_guest(&id, |session| {
                     session.ctl("intents", "start_activity", json!({"intent": intent}))
@@ -438,7 +444,9 @@ fn launch_or_deliver(
         .begin_launch()
         .map_err(|error| format!("Error: Activity not started: {error}"))?;
     if wait {
-        if let Err(error) = engine.adb_launch(&id, &apk, &others, intent, options) {
+        if let Err(error) =
+            engine.adb_launch(&id, &apk, &splits, &others, &other_splits, intent, options)
+        {
             if let Some((token, log)) = engine.failed_launch_log(&id) {
                 device.state().log.archive(&token, log);
             }
@@ -460,7 +468,15 @@ fn launch_or_deliver(
     let spawned = std::thread::Builder::new()
         .name("acos-adb-launch".into())
         .spawn(move || {
-            match launch_engine.adb_launch(&id, &apk, &others, &intent, options) {
+            match launch_engine.adb_launch(
+                &id,
+                &apk,
+                &splits,
+                &others,
+                &other_splits,
+                &intent,
+                options,
+            ) {
                 Ok(()) => {
                     for port in ports {
                         if let Err(error) = super::reverse::open(&launch_engine, &id, port) {

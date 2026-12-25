@@ -1176,13 +1176,21 @@ impl Backend for EngineBackend {
     }
 
     fn manifest(&mut self, apk: &Path) -> Result<ManifestInfo, BackendError> {
+        self.manifest_with_splits(apk, &[])
+    }
+
+    fn manifest_with_splits(
+        &mut self,
+        apk: &Path,
+        splits: &[std::path::PathBuf],
+    ) -> Result<ManifestInfo, BackendError> {
         match self {
-            EngineBackend::Native(backend) => backend.manifest(apk),
+            EngineBackend::Native(backend) => backend.manifest_with_splits(apk, splits),
             EngineBackend::Session {
                 manifest, package, ..
             } => {
                 if manifest.is_none() {
-                    let info = acos_verify::manifest::load_manifest(apk)?;
+                    let info = acos_verify::manifest::load_manifest_with_splits(apk, splits)?;
                     *package = Some(info.package.clone());
                     *manifest = Some(info);
                 }
@@ -2800,6 +2808,7 @@ mod engine_tests {
                     .display()
                     .to_string(),
             ),
+            splits: None,
             scenario: repo().join(scenario).display().to_string(),
             artifacts: artifacts.display().to_string(),
             overwrite: false,
@@ -2822,6 +2831,7 @@ mod engine_tests {
             scenario: Some(repo().join(scenario)),
             scenario_flag: None,
             apk: Some(repo().join("fixtures/build/apps/counter.apk")),
+            splits: Vec::new(),
             artifacts: Some(artifacts.to_path_buf()),
             reference: None,
             required_fidelity: None,
@@ -3523,6 +3533,7 @@ mod engine_tests {
     fn launch_request(artifacts: &std::path::Path) -> LaunchRequest {
         LaunchRequest {
             apk: artifacts.join("counter.apk"),
+            splits: Vec::new(),
             activity: Some("dev.acos.fixtures.counter/.MainActivity".to_string()),
             intent_action: None,
             data: None,
