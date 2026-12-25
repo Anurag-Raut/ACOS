@@ -60,6 +60,13 @@ pub struct LauncherActivity {
     /// (`acos_wm::RotationRelaunch::for_rotation`).
     pub config_changes: i32,
     pub activity_config_changes: Vec<(String, i32)>,
+    /// `ActivityInfo.softInputMode` of the chosen launcher: the declared
+    /// `android:windowSoftInputMode` int, or the target's for an
+    /// `<activity-alias>`. `0` when none is declared.
+    pub soft_input_mode: i32,
+    /// Every declared activity's `android:windowSoftInputMode` (aliases carry
+    /// their target's value), `0` when absent.
+    pub activity_soft_input_modes: Vec<(String, i32)>,
     /// `ActivityInfo.theme` of the chosen launcher: its declared `android:theme`
     /// resource id, or the target's for an `<activity-alias>`. `0` when none is
     /// declared, so `ActivityInfo.getThemeResource()` falls back to
@@ -177,6 +184,7 @@ struct Decl {
     icon: Option<u32>,
     launcher: bool,
     config_changes: Option<i32>,
+    soft_input_mode: Option<i32>,
     theme: Option<u32>,
 }
 
@@ -316,6 +324,10 @@ pub fn resolve_activity(
         .config_changes
         .or_else(|| target_decl.and_then(|d| d.config_changes))
         .unwrap_or(0);
+    let soft_input_mode = chosen
+        .soft_input_mode
+        .or_else(|| target_decl.and_then(|d| d.soft_input_mode))
+        .unwrap_or(0);
     // `parseActivityAlias` copies the target's `theme`; an alias has no
     // `android:theme` of its own.
     let theme = chosen
@@ -333,6 +345,22 @@ pub fn resolve_activity(
             .iter()
             .filter(|d| !d.alias)
             .map(|d| (d.name.clone(), get_activity_config_changes(d.config_changes.unwrap_or(0))))
+            .collect(),
+        soft_input_mode,
+        activity_soft_input_modes: decls
+            .iter()
+            .map(|d| {
+                let mode = if d.alias {
+                    d.target
+                        .as_deref()
+                        .and_then(|target| decls.iter().find(|t| !t.alias && t.name == target))
+                        .and_then(|t| t.soft_input_mode)
+                        .unwrap_or(0)
+                } else {
+                    d.soft_input_mode.unwrap_or(0)
+                };
+                (d.name.clone(), mode)
+            })
             .collect(),
         theme,
         activity_themes: decls
@@ -380,6 +408,11 @@ fn parse_component(
     } else {
         attr_int(node, "configChanges")
     };
+    let soft_input_mode = if alias {
+        None
+    } else {
+        attr_int(node, "windowSoftInputMode")
+    };
     // An alias inherits its target's theme (`parseActivityAlias`).
     let theme = if alias {
         None
@@ -395,6 +428,7 @@ fn parse_component(
         icon: attr_ref(node, "icon"),
         launcher,
         config_changes,
+        soft_input_mode,
         theme,
     })
 }
@@ -1017,6 +1051,38 @@ mod tests {
         assert!(got.alias);
         assert_eq!(got.config_changes & 0xD80, 0xD80);
         assert!(!acos_wm::RotationRelaunch::for_rotation(got.config_changes).relaunches());
+    }
+
+    #[test]
+    fn window_soft_input_mode_is_per_activity_and_alias_inherits_target() {
+        let doc = dom(vec![
+            attr_node(
+                "activity",
+                &[("name", s(".Resize")), ("windowSoftInputMode", i(0x12))],
+                vec![],
+            ),
+            attr_node(
+                "activity",
+                &[("name", s(".Pan")), ("windowSoftInputMode", i(0x24))],
+                vec![],
+            ),
+            attr_node(
+                "activity-alias",
+                &[("name", s(".ResizeAlias")), ("targetActivity", s(".Resize"))],
+                vec![filter()],
+            ),
+        ]);
+        let got = resolve_from_dom(&doc).unwrap();
+        assert!(got.alias);
+        assert_eq!(got.soft_input_mode, 0x12);
+        assert_eq!(
+            got.activity_soft_input_modes,
+            vec![
+                ("dev.acos.test.Resize".to_string(), 0x12),
+                ("dev.acos.test.Pan".to_string(), 0x24),
+                ("dev.acos.test.ResizeAlias".to_string(), 0x12),
+            ]
+        );
     }
 
     #[test]

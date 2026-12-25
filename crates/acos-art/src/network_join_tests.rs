@@ -176,6 +176,8 @@ fn secondary_command_joins_primary_network_only_when_network_is_real() {
         theme: 0,
         app_flags: -1,
         config_changes: 0,
+        soft_input_mode: 0,
+        activity_soft_input_modes: String::new(),
         activity_themes: "dev.acos.fixtures.permprobe.Main=305419896".to_string(),
         app_label: (0, String::new()),
         activity_label: (0, String::new()),

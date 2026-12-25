@@ -518,6 +518,8 @@ pub struct ActivityDeclaration {
     /// `configChanges`: what the activity handles itself. AppCompat reads it to
     /// decide between a new configuration and a new activity.
     pub config_changes: i32,
+    /// `softInputMode`: the activity window's manifest `windowSoftInputMode`.
+    pub soft_input_mode: i32,
     /// `screenOrientation` (`SCREEN_ORIENTATION_UNSPECIFIED` is -1).
     pub screen_orientation: i32,
     /// The permission a caller needs.
@@ -532,6 +534,7 @@ impl Default for ActivityDeclaration {
     fn default() -> Self {
         Self {
             config_changes: 0,
+            soft_input_mode: 0,
             screen_orientation: -1,
             permission: None,
             task_affinity: None,
@@ -561,6 +564,7 @@ impl ActivityDeclaration {
             config_changes: crate::manifest_resolve::get_activity_config_changes(
                 source.config_changes.unwrap_or(0),
             ),
+            soft_input_mode: source.soft_input_mode.unwrap_or(0),
             screen_orientation: source.screen_orientation.unwrap_or(-1),
             permission: component.permission.clone(),
             task_affinity: (!affinity.is_empty()).then_some(affinity),
@@ -616,7 +620,7 @@ impl ActivityInfo {
                 Value::Int(0), // privateFlags
                 Value::Int(self.declared.screen_orientation),
                 Value::Int(self.declared.config_changes),
-                Value::Int(0), // softInputMode
+                Value::Int(self.declared.soft_input_mode),
                 Value::Int(0), // uiOptions
                 Value::Str8(opt(
                     self.parent_activity_name.is_empty(),
@@ -4967,6 +4971,105 @@ mod tests {
             labels.activity("pkg.NotDeclared").is_unset(),
             "an unknown activity must not inherit another component's label"
         );
+    }
+
+    #[test]
+    fn activity_declaration_keeps_window_soft_input_mode_and_alias_inherits_target() {
+        use acos_apk::axml::{TypedValue, XmlAttribute, XmlDocument, XmlNode};
+        fn attr(name: &str, value: TypedValue) -> XmlAttribute {
+            XmlAttribute {
+                namespace: None,
+                name: name.to_string(),
+                raw_value: None,
+                value,
+                resource_id: None,
+                name_index: 0,
+            }
+        }
+        fn node(name: &str, attributes: Vec<XmlAttribute>, children: Vec<XmlNode>) -> XmlNode {
+            XmlNode {
+                namespace: None,
+                name: name.to_string(),
+                line: 0,
+                attributes,
+                children,
+            }
+        }
+        let doc = XmlDocument {
+            strings: Vec::new(),
+            resource_ids: Vec::new(),
+            root: node(
+                "manifest",
+                vec![attr(
+                    "package",
+                    TypedValue::String("dev.acos.test".into()),
+                )],
+                vec![node(
+                    "application",
+                    Vec::new(),
+                    vec![
+                        node(
+                            "activity",
+                            vec![
+                                attr("name", TypedValue::String(".Resize".into())),
+                                attr("windowSoftInputMode", TypedValue::IntDec(0x12)),
+                            ],
+                            Vec::new(),
+                        ),
+                        node(
+                            "activity",
+                            vec![
+                                attr("name", TypedValue::String(".Pan".into())),
+                                attr("windowSoftInputMode", TypedValue::IntDec(0x24)),
+                            ],
+                            Vec::new(),
+                        ),
+                        node(
+                            "activity-alias",
+                            vec![
+                                attr("name", TypedValue::String(".ResizeAlias".into())),
+                                attr("targetActivity", TypedValue::String(".Resize".into())),
+                            ],
+                            Vec::new(),
+                        ),
+                    ],
+                )],
+            ),
+        };
+        let manifest = acos_apk::manifest::Manifest::parse(&doc).expect("manifest");
+        let declaration = |name: &str| {
+            let component = manifest
+                .activities
+                .iter()
+                .find(|c| c.name == name)
+                .expect("declared component");
+            ActivityDeclaration::from_manifest(component, &manifest)
+        };
+        assert_eq!(declaration("dev.acos.test.Resize").soft_input_mode, 0x12);
+        assert_eq!(declaration("dev.acos.test.Pan").soft_input_mode, 0x24);
+        assert_eq!(
+            declaration("dev.acos.test.ResizeAlias").soft_input_mode,
+            0x12
+        );
+
+        let app = AppInfo::from_manifest(&manifest, Path::new("/tmp/app.apk"), FIXTURE_UID);
+        let info = ActivityInfo {
+            name: "dev.acos.test.Resize".into(),
+            package_name: manifest.package.clone(),
+            launch_mode: 0,
+            document_launch_mode: 0,
+            max_recents: 0,
+            flags: 0,
+            theme: 0,
+            label_res: 0,
+            non_localized_label: None,
+            exported: true,
+            parent_activity_name: String::new(),
+            meta_data: Vec::new(),
+            declared: declaration("dev.acos.test.Resize"),
+        };
+        let parcel = info.to_parcelable_with_flags(&app, 0);
+        assert_eq!(parcel.field(28), Some(&Value::Int(0x12)));
     }
 
     #[test]

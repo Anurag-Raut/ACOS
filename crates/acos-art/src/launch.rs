@@ -685,6 +685,10 @@ struct SecondarySpec {
     app_flags: i64,
     /// The `<activity android:configChanges>` bitmask.
     config_changes: u32,
+    /// The softInputMode of the package's launcher activity.
+    soft_input_mode: u32,
+    /// Per-class `android:windowSoftInputMode` table (`class=mode`).
+    activity_soft_input_modes: String,
     /// Per-class `android:theme` table (`class=resourceId`, comma separated).
     activity_themes: String,
     /// `ApplicationInfo.labelRes` / literal for the application.
@@ -958,6 +962,14 @@ impl SecondaryShared {
             "ACOSLAUNCH_CONFIG_CHANGES",
             &spec.config_changes.to_string(),
         );
+        sb.env(
+            "ACOSLAUNCH_SOFT_INPUT_MODE",
+            &spec.soft_input_mode.to_string(),
+        );
+        sb.env(
+            "ACOSLAUNCH_ACTIVITY_SOFT_INPUT_MODES",
+            &spec.activity_soft_input_modes,
+        );
         sb.env("ACOSLAUNCH_ACTIVITY_THEMES", &spec.activity_themes);
         sb.env("ACOS_ANIMATIONS", self.animations);
         sb.env("ACOSLAUNCH_THEME", self.theme);
@@ -985,6 +997,19 @@ impl SecondaryShared {
         self.apply_network_join(&mut sb)?;
         sb.command("/system/apex/com.android.art/bin/dalvikvm64", &argv)
     }
+}
+
+/// Per-class `android:windowSoftInputMode` table for the guest's
+/// `ActivityInfo.softInputMode`: `class=mode` pairs from the parsed manifest.
+fn activity_soft_input_mode_table(
+    launcher: &acos_services::manifest_resolve::LauncherActivity,
+) -> String {
+    launcher
+        .activity_soft_input_modes
+        .iter()
+        .map(|(class, mode)| format!("{class}={mode}"))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Per-class `android:theme` table for the guest's `ActivityInfo.theme`:
@@ -1328,6 +1353,13 @@ fn build_secondary_spec(
         config_changes: launcher
             .as_ref()
             .map_or(0, |l| l.config_changes.max(0) as u32),
+        soft_input_mode: launcher
+            .as_ref()
+            .map_or(0, |l| l.soft_input_mode.max(0) as u32),
+        activity_soft_input_modes: launcher
+            .as_ref()
+            .map(activity_soft_input_mode_table)
+            .unwrap_or_default(),
         activity_themes: launcher
             .as_ref()
             .map(activity_theme_table)
@@ -3767,6 +3799,16 @@ pub(crate) fn launch_session(
         acos_services::manifest_resolve::launch_activity(&opts.apk, &opts.intent).ok();
     let config_changes = launcher.as_ref().map_or(0, |l| l.config_changes);
     sb.env("ACOSLAUNCH_CONFIG_CHANGES", &config_changes.to_string());
+    let soft_input_mode = launcher.as_ref().map_or(0, |l| l.soft_input_mode);
+    sb.env("ACOSLAUNCH_SOFT_INPUT_MODE", &soft_input_mode.to_string());
+    let activity_soft_input_modes = launcher
+        .as_ref()
+        .map(activity_soft_input_mode_table)
+        .unwrap_or_default();
+    sb.env(
+        "ACOSLAUNCH_ACTIVITY_SOFT_INPUT_MODES",
+        &activity_soft_input_modes,
+    );
     let activity_config_changes = launcher
         .as_ref()
         .map(|l| {
