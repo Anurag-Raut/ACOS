@@ -1401,8 +1401,10 @@ async function drawDecodedFrame(part, sid, gen, ctrl) {
   }
   const prevW = frameSize.w;
   const prevH = frameSize.h;
+  const sameShape = display.w > 0 && display.h > 0 &&
+    Math.abs(prevW * bmp.height - prevH * bmp.width) <= 2 * Math.max(prevW, prevH, bmp.width, bmp.height);
   const coordSpaceChanged =
-    prevW > 0 && prevH > 0 && (prevW !== bmp.width || prevH !== bmp.height);
+    prevW > 0 && prevH > 0 && !sameShape && (prevW !== bmp.width || prevH !== bmp.height);
   const prevOrientationFlipped =
     prevW > 0 && prevH > 0 && ((prevW < prevH) !== (bmp.width < bmp.height));
   if (prevOrientationFlipped) {
@@ -4349,6 +4351,7 @@ screenWrap.addEventListener("wheel", (e) => {
 }, { passive: false });
 
 function isHostPickerActive() {
+  if (document.querySelector("[data-t3code-annotation-ui]")) return true;
   return !!(document.documentElement && document.documentElement.classList &&
     document.documentElement.classList.contains("__paseo-select-mode"));
 }
@@ -4367,6 +4370,8 @@ function isTextInputFocused() {
 function isShadowHostFocused(target) {
   const active = document.activeElement;
   if (active && active !== screenWrap && active.shadowRoot) return true;
+  if (active && active.getRootNode && active !== document.body && active !== document.documentElement &&
+      !detail.contains(active)) return true;
   if (target && target !== screenWrap && target.shadowRoot) return true;
   return false;
 }
@@ -5002,6 +5007,7 @@ function createHarness(opts = {{}}) {{
       if (!elementsById.has(id)) elementsById.set(id, new StubElement("div", id));
       return elementsById.get(id);
     }},
+    querySelector() {{ return null; }},
     createElement(tag) {{ return new StubElement(tag); }},
     createElementNS(_ns, tag) {{ return new StubElement(tag); }},
     addEventListener(type, fn) {{
@@ -7360,6 +7366,10 @@ h2.dispatchDocument("keydown", { key: "Escape" });
 h2.eval(`document.documentElement.classList.remove("__paseo-select-mode")`);
 h2.eval(`document.activeElement = { tagName: "DIV", shadowRoot: { activeElement: { tagName: "TEXTAREA" } } }`);
 h2.dispatchDocument("keydown", { key: "x" });
+h2.eval(`document.activeElement = null; document.querySelector = (q) => q === "[data-t3code-annotation-ui]" ? {} : null`);
+h2.dispatchDocument("keydown", { key: "y" });
+h2.eval(`document.querySelector = () => null; document.activeElement = { tagName: "DIV", getRootNode: () => document }`);
+h2.dispatchDocument("keydown", { key: "z" });
 assert.equal(h2.createdSockets.length, 0);
 "#,
         );

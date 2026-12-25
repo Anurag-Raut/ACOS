@@ -441,8 +441,9 @@ acos view: http://127.0.0.1:54321/?t=<token>
   connected across animations and foreign hover classes (such as Paseo's
   `__paseo-hover`) survive updates; activity or orientation changes clear stale
   boxes immediately. Leftover `pointerup` events and host-picker keystrokes
-  (`defaultPrevented`, shadow-DOM inputs, or Paseo select mode) never reach the
-  guest app.
+  (`defaultPrevented`, T3 Code's overlay, Paseo select mode, or focus outside the
+  page's own elements) never reach the guest app. A live picture that only changes
+  its scale keeps the boxes.
 * **Interactive input (`/api/input/<session_id>?t=<token>&g=<guest_gen>`, ADR-0033).**
   - Opened **lazily** on the first human pointer, wheel, keyboard, or toolbar
     (`Back`, `Home`, `Recents`, `Rotate`) interaction over an RFC 6455
