@@ -256,7 +256,7 @@ public class MainActivity extends Activity {
                 }
                 long after = rssKb();
                 long delta = after - before;
-                boolean ok = Math.abs(delta) <= LEAK_LIMIT_KB;
+                boolean ok = delta <= LEAK_LIMIT_KB;
                 Log.i(TAG, "leak " + (ok ? "ok" : "fail")
                         + " before_kb=" + before + " after_kb=" + after
                         + " delta_kb=" + delta + " iterations=" + LEAK_ITERATIONS);
