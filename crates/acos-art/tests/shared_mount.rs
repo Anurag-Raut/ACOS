@@ -36,10 +36,7 @@ impl Session {
                 .args(["--unshare-user", "--ro-bind", "/", "/", "true"])
                 .status()
                 .is_ok_and(|status| status.success());
-        if !usable {
-            eprintln!("SKIP shared_mount: this Host has no /dev/fuse or no user namespaces");
-            return None;
-        }
+        acos_test_support::require_prereq(usable, "shared_mount", "/dev/fuse and user namespaces")?;
         let root = acos_test_support::short_scratch_root("ACOS_TEST_SCRATCH", &[], "acos-mount")
             .join(format!(
                 "{}-{}",

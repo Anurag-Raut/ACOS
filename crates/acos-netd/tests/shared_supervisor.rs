@@ -77,13 +77,13 @@ fn a_supervisor_of_another_build_with_a_session_is_never_stopped() {
 #[test]
 fn the_supervisor_leaves_the_cgroup_of_its_starter() {
     let scope = ["--user", "--scope", "--quiet", "--collect", "--", "true"];
-    if !Command::new("systemd-run")
+    let present = Command::new("systemd-run")
         .args(scope)
         .stderr(Stdio::null())
         .status()
-        .is_ok_and(|status| status.success())
-    {
-        eprintln!("SKIP the_supervisor_leaves_the_cgroup_of_its_starter: no systemd --user");
+        .is_ok_and(|status| status.success());
+    let test = "the_supervisor_leaves_the_cgroup_of_its_starter";
+    if acos_test_support::require_prereq(present, test, "systemd --user").is_none() {
         return;
     }
     let (_guard, dir) = state("scope");
@@ -113,13 +113,7 @@ fn a_replaced_binary_does_not_break_the_running_supervisor() {
     let binary = dir.join("acos-netd");
     std::fs::copy(env!("CARGO_BIN_EXE_acos-netd"), &binary).expect("copy");
     std::env::set_var("ACOS_NETD_BIN", &binary);
-    let mut client = match Client::ensure_up() {
-        Ok(client) => client,
-        Err(error) => {
-            eprintln!("SKIP a_replaced_binary_does_not_break_the_running_supervisor: {error:?}");
-            return;
-        }
-    };
+    let mut client = Client::ensure_up().expect("the supervisor starts");
     std::fs::remove_file(&binary).expect("replace the binary");
     let port = client.host_port(18_081, true, None).map(|_| ());
     let attached = client.spawn("s", vec!["/bin/sleep".into(), "30".into()], None, None);
