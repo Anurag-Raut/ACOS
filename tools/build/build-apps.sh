@@ -228,8 +228,18 @@ build_split_lab() {
         "$work/jni_x86_64/x86_64" "$work/jni_arm64/arm64-v8a" \
         "$out_dir/dir"
 
-    python3 "$KEYSTORE_PY" "$other_ks" "otherkey" "$KEY_PASS" \
-        || die "failed to create $other_ks"
+    if [ ! -f "$other_ks" ]; then
+        openssl req -new -x509 -newkey rsa:2048 -nodes \
+            -keyout "$work/other.key" -out "$work/other.crt" \
+            -subj "/CN=Other Debug/O=Android/C=US" -set_serial 2 -days 3650 \
+            -sha256 >/dev/null 2>&1 \
+            || die "failed to generate other key"
+        openssl pkcs12 -export \
+            -inkey "$work/other.key" -in "$work/other.crt" \
+            -name "otherkey" -passout "pass:$KEY_PASS" \
+            -out "$other_ks" >/dev/null 2>&1 \
+            || die "failed to create $other_ks"
+    fi
 
     sign_split_apk() {
         local in_apk="$1"

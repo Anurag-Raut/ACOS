@@ -63,6 +63,13 @@ pub fn map_art_code(code: &str) -> ErrorCode {
         // any guest exists, so this is not a guest death (`GUEST_EXITED`) and
         // never a pass; `details.apk_abis`/`host_abi`/`libs_sample` say why.
         "UNSUPPORTED_ABI" => ErrorCode::UnsupportedAbi,
+        "INSTALL_FAILED_MISSING_SPLIT" => ErrorCode::InstallFailedMissingSplit,
+        "APK_SPLIT_INVALID" => ErrorCode::ApkSplitInvalid,
+        "APK_SPLIT_MISMATCH" => ErrorCode::ApkSplitMismatch,
+        "APK_SPLIT_SIGNER_MISMATCH" => ErrorCode::ApkSplitSignerMismatch,
+        "APK_ARCHIVE_LIMIT" => ErrorCode::ApkArchiveLimit,
+        "APK_ARCHIVE_UNSAFE" => ErrorCode::ApkArchiveUnsafe,
+        "APK_SPLIT_AMBIGUOUS" => ErrorCode::ApkSplitAmbiguous,
         "SYSTEM_APK_MISSING" => ErrorCode::SystemApkMissing,
         "WEBVIEW_ENGINE_UNAVAILABLE" => ErrorCode::WebViewEngineUnavailable,
         "UNSUPPORTED_CONFIGURATION" => ErrorCode::UnsupportedConfiguration,
