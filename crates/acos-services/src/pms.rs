@@ -4080,8 +4080,15 @@ impl ServiceObject for PmsService {
                 };
                 vec![Value::TypedObject(info)]
             }
-            "getPackageInfo" => {
-                let package = args.first().and_then(Value::as_str);
+            "getPackageInfo" | "getPackageInfoVersioned" => {
+                let package = if method.name == "getPackageInfoVersioned" {
+                    args.first()
+                        .and_then(Value::as_parcelable)
+                        .and_then(|p| p.field(0))
+                        .and_then(Value::as_str)
+                } else {
+                    args.first().and_then(Value::as_str)
+                };
                 let flags = flags_arg(args, 1);
                 trace_query(
                     "getPackageInfo",

@@ -258,6 +258,11 @@ pub static SPECS: &[ParcelableSpec] = &[
         verification: Verification::Curated,
     },
     ParcelableSpec {
+        class: "android.content.pm.VersionedPackage",
+        fields: &[FieldOp::Str8, FieldOp::Long],
+        verification: Verification::Full,
+    },
+    ParcelableSpec {
         class: "android.content.pm.PackageItemInfo",
         fields: &[
             FieldOp::Str8,         // name

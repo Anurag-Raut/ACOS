@@ -119,3 +119,47 @@ fn sdk_gap_queries_return_truthful_device_state() {
         vec![Value::Bool(false)]
     );
 }
+
+#[test]
+fn get_package_info_versioned_matches_the_installed_package() {
+    let mut host = ServiceHost::new();
+    let _handles = install(&mut host);
+    let versioned = |package: &str, version_code: i64| {
+        Value::TypedObject(Parcelable::ordered(
+            "android.content.pm.VersionedPackage",
+            vec![Value::Str8(Some(package.into())), Value::Long(version_code)],
+        ))
+    };
+    let reply = call(
+        &mut host,
+        "package",
+        "android.content.pm.IPackageManager",
+        "getPackageInfoVersioned",
+        &[
+            versioned("dev.acos.fixtures.helloviews", 1),
+            Value::Long(0),
+            Value::Int(0),
+        ],
+    );
+    match &reply[0] {
+        Value::TypedObject(Parcelable::Ordered { class, values }) => {
+            assert_eq!(class, "android.content.pm.PackageInfo");
+            assert_eq!(values.first().and_then(Value::as_str), Some("dev.acos.fixtures.helloviews"));
+        }
+        other => panic!("expected PackageInfo, got {other:?}"),
+    }
+    assert_eq!(
+        call(
+            &mut host,
+            "package",
+            "android.content.pm.IPackageManager",
+            "getPackageInfoVersioned",
+            &[
+                versioned("com.example.absent", 1),
+                Value::Long(0),
+                Value::Int(0),
+            ],
+        ),
+        vec![Value::TypedObject(Parcelable::Null)]
+    );
+}
