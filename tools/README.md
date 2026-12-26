@@ -137,6 +137,7 @@ python3 tools/tests/test-workability.py
 | `tools/compat/pick-apps.py` | Builds a seeded random sample of 100 unseen F-Droid apps from `index-v2.json` (seed 20261225). It selects the suggested preferred-signer version, filters minSdk <= 34, last update within 24 months of 2024-12-25, APK <= 150 MB, old-manifest exclusion (repeat `--old-manifest` for several lists), and no native code or x86_64 native code. It counts dropped ARM-only candidates, checks the launcher activity with aapt2, verifies sha256, detects the framework from APK content, and writes a manifest. Run it with `python3 -I` because downloaded APKs are untrusted. |
 | `tools/compat/apps-new-100.tsv` | Frozen 100-app manifest from `tools/compat/pick-apps.py` (name, framework, F-Droid URL, sha256, license). |
 | `tools/compat/apps-new-100-set2.tsv` | Frozen second 100-app manifest from `tools/compat/pick-apps.py` (seed 20261228), excluding apps from `apps.tsv`, `apps-new-100.tsv`, `apps-arm-30.tsv` and `apps-arm-30-set2.tsv`. |
+| `tools/compat/long-use-30.yaml` | 30 long-use tasks for `apps-new-100-set2.tsv`, tested on the API 34 emulator: 5 to 8 steps each, optional first-run setup, and required final text. Format documented at the top of the file. |
 | `tools/compat/scan-sdk-gaps.py` | Scans local APK DEX files (`python3 -I`) and ranks public API 34 SDK manager methods that reach unsupported or tombstoned ACOS Binder APIs by APK count. |
 
 ```bash

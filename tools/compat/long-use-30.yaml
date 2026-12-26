@@ -1,0 +1,420 @@
+# Long-use tasks for the 30 apps that work on the API 34 emulator.
+#
+# Run each task on the API 34 emulator from a fresh install.
+# Fields:
+#   app          exact name in tools/compat/apps-new-100-set2.tsv
+#   framework    framework label from the manifest
+#   setup        optional first-run steps (onboarding, permission choices)
+#   steps        the 5 to 8 task steps, in order
+#   final_text   text that must be visible after the last step
+#
+# Step actions:
+#   launch                              restart the app (am start -S)
+#   tap text|desc|id "<value>" [--index N]   tap the matching visible node
+#   tap descsub "<value>" [--index N]   tap a node whose content-desc contains value
+#   tap xy <x>,<y>                      tap screen coordinates
+#   fill text "<hint>" "<value>"        tap the field with this hint, clear, type
+#   fill xy <x>,<y> "<value>"           tap coordinates, clear, type
+#   fill_dialog "<row>" "<value>"       tap a row, type into its dialog field, tap OK
+#   type "<value>"                      clear the focused field and type
+#   key back                            press Back
+#   wait <seconds>                      wait
+#   swipe <x1>,<y1>,<x2>,<y2>           swipe between two points
+
+tasks:
+  - app: OpenCalc 3.2.0
+    framework: Views
+    steps:
+      - launch
+      - tap id oneButton
+      - tap id twoButton
+      - tap id multiplyButton
+      - tap id threeButton
+      - tap id equalsButton
+      - launch
+      - tap id history_sliding_layout_button
+    final_text: "12×3"
+
+  - app: Counter 36
+    framework: Views
+    steps:
+      - launch
+      - tap id counterFrame
+      - tap id counterFrame
+      - tap desc "Edit counter"
+      - tap id edit_name
+      - type "Reading count"
+      - tap text "APPLY"
+      - launch
+    final_text: "Reading count"
+
+  - app: DriveSoberly 1.2.5
+    framework: Views
+    steps:
+      - launch
+      - tap text "I understand"
+      - tap id editTextWeight
+      - type "85"
+      - tap id radioFemale
+      - tap desc "Validate"
+      - launch
+      - tap desc "Profile settings"
+    final_text: "85"
+
+  - app: Fcitx5 0.1.3-0-g048f581c
+    framework: Views
+    steps:
+      - launch
+      - tap text "I DON'T NEED IT"
+      - tap text "Global Options"
+      - tap text "Reset state on Focus In"
+      - tap text "Program"
+      - launch
+      - tap text "Global Options"
+    final_text: "Program"
+
+  - app: Chess Clock 1.2.2
+    framework: Views
+    steps:
+      - launch
+      - tap id settingsBtn
+      - tap text "3 min"
+      - tap text "Start"
+      - launch
+    final_text: "3 min"
+
+  - app: Yeeemp 1.009
+    framework: Views
+    steps:
+      - launch
+      - tap id fab
+      - tap id queue_list_item__plus
+      - tap id event_edit_comment
+      - type "sample event"
+      - tap id fab
+      - launch
+      - tap id queue_list_item__item
+    final_text: "sample event"
+
+  - app: GymLoga 1.2
+    framework: Jetpack Compose
+    steps:
+      - launch
+      - fill text "Label (recovery, pull...)" "Pull day"
+      - fill text "Add exercise…" "Bench press"
+      - tap text "Bench Press"
+      - fill text "135x5 or 20x10x2" "60x8"
+      - tap text "ADD"
+      - tap text "SAVE SESSION"
+      - launch
+    final_text: "1 SESSION"
+
+  - app: Poop Log 1.2.0
+    framework: Jetpack Compose
+    steps:
+      - launch
+      - tap text "Start logging"
+      - tap desc "Bristol type 4, smooth and soft"
+      - tap text "ADD DETAILS"
+      - swipe 540,1900,540,700
+      - fill text "Optional notes" "Morning routine"
+      - tap text "Save"
+      - launch
+    final_text: "Type 4"
+
+  - app: Quits 0.16.0
+    framework: Jetpack Compose
+    steps:
+      - launch
+      - tap text "Start a new group"
+      - tap xy 670,508
+      - type "Trip to Berlin"
+      - tap text "Create"
+      - tap text "Just me"
+      - launch
+    final_text: "Trip to Berlin"
+
+  - app: NerdCalci 4.9.8
+    framework: Jetpack Compose
+    steps:
+      - launch
+      - tap text "Create file"
+      - tap desc "More options"
+      - tap text "Rename File"
+      - tap text "Untitled"
+      - type "Calc notes"
+      - tap text "Rename"
+      - launch
+    final_text: "Calc notes"
+
+  - app: OSM Dashboard for OpenTracks 6.11.0
+    framework: Jetpack Compose
+    steps:
+      - launch
+      - tap desc "Settings"
+      - tap text "UI Theme"
+      - tap text "Night"
+      - launch
+      - tap desc "Settings"
+    final_text: "Night"
+
+  - app: Urn 1.7.1
+    framework: Jetpack Compose
+    steps:
+      - launch
+      - tap text "Skip"
+      - tap text "New Poll"
+      - fill text "Subject of the Poll" "Best fruit"
+      - fill text "Proposals" "Apple"
+      - tap desc "Add"
+      - tap text "Let's go !"
+      - launch
+    final_text: "Best fruit"
+
+  - app: Screen Off Timer 1.3.9
+    framework: Jetpack Compose
+    steps:
+      - launch
+      - tap text "30"
+      - tap text "10"
+      - wait 1
+      - launch
+    final_text: "10:00"
+
+  - app: Jargon 1.2.0
+    framework: Jetpack Compose
+    steps:
+      - launch
+      - tap text "Search"
+      - type "404"
+      - tap text "404" --index 1
+      - tap desc "Add to favorites"
+      - launch
+      - tap desc "Show favorites only"
+    final_text: "404"
+
+  - app: L5RCM Companion 0.3.0
+    framework: Jetpack Compose
+    steps:
+      - launch
+      - tap text "DATAPACK LIBRARY"
+      - tap text "INSTALL"
+      - tap text "INSTALL"
+      - launch
+      - tap text "DATAPACK LIBRARY"
+    final_text: "book_of_air"
+
+  - app: Sopa de Letras 1.0.5
+    framework: Jetpack Compose
+    steps:
+      - launch
+      - tap text "Jogar nível 1"
+      - tap text "1" --index 1
+      - wait 2
+      - swipe 156,596,156,1058
+      - swipe 619,442,619,904
+      - swipe 310,1058,924,1058
+      - launch
+    final_text: "CAMPANHA · 1 DE 300 NÍVEIS"
+
+  - app: Pappus Travel Planner 1.19.0
+    framework: Flutter
+    steps:
+      - launch
+      - tap desc "New trip"
+      - tap descsub "A trip on the calendar"
+      - fill xy 540,325 "Berlin Weekend"
+      - key back
+      - tap desc "Create trip"
+      - launch
+    final_text: "Berlin Weekend"
+
+  - app: Openreads 2.13.0
+    framework: Flutter
+    setup:
+      - swipe 900,1200,200,1200
+      - swipe 900,1200,200,1200
+      - swipe 900,1200,200,1200
+      - tap desc "Go to the app"
+    steps:
+      - launch
+      - tap xy 964,2011
+      - tap desc "Add book manually"
+      - fill xy 540,708 "Dune"
+      - fill xy 540,1030 "Frank Herbert"
+      - tap desc "Save"
+      - launch
+    final_text: "Dune"
+
+  - app: Freies Radio 1.0.4
+    framework: Flutter
+    steps:
+      - launch
+      - tap desc "Let’s start"
+      - tap desc "Continue"
+      - wait 1
+      - tap xy 1013,551
+      - tap desc "My favourites"
+      - launch
+      - tap desc "My favourites"
+    final_text: "ALEX Radio"
+
+  - app: Rune 0.5.8
+    framework: Flutter
+    setup:
+      - fill xy 540,869 "example-pass-123"
+      - fill xy 540,767 "example-pass-123"
+      - tap xy 160,1163
+      - tap desc "Create vault"
+    steps:
+      - tap desc "New note"
+      - fill xy 540,278 "Shopping list"
+      - fill xy 540,500 "Milk and bread"
+      - tap desc "Back"
+      - launch
+      - fill xy 540,1226 "example-pass-123"
+      - tap desc "Unlock"
+    final_text: "Shopping list"
+
+  - app: Tirailleur 1.2.1
+    framework: Flutter
+    steps:
+      - launch
+      - tap descsub "Settings"
+      - tap desc "m"
+      - tap descsub "Home"
+      - launch
+    final_text: "100"
+
+  - app: Whisper Noise 3.1.0
+    framework: Flutter
+    steps:
+      - launch
+      - tap descsub "Birds"
+      - tap desc "Presets"
+      - fill xy 460,2202 "Rainy night"
+      - tap xy 954,2202
+      - tap xy 954,2202
+      - launch
+      - tap desc "Presets"
+    final_text: "Rainy night"
+
+  - app: SoundTree Recorder 0.10.28
+    framework: WebView
+    steps:
+      - launch
+      - tap text "REC"
+      - tap text "While using the app"
+      - wait 2
+      - tap xy 850,650
+      - launch
+      - tap text "Library"
+    final_text: "Recording –"
+
+  - app: Track Work Time 1.1.27
+    framework: WebView
+    setup:
+      - tap text "OK"
+      - tap text "Documents"
+      - tap text "USE THIS FOLDER"
+      - tap text "ALLOW"
+      - tap text "NO"
+    steps:
+      - launch
+      - tap text "START TRACKING"
+      - wait 2
+      - tap text "STOP TRACKING"
+      - launch
+    final_text: "PM"
+
+  - app: aFreeRDP 3.34.1
+    framework: WebView
+    setup:
+      - tap text "Don’t allow"
+      - launch
+      - tap text "Don’t allow"
+    steps:
+      - launch
+      - tap desc "New Connection"
+      - fill_dialog "Label" "Office desktop"
+      - fill_dialog "Hostname" "example.com"
+      - tap desc "Save"
+      - launch
+    final_text: "Office desktop"
+
+  - app: Bote 3.0
+    framework: WebView
+    setup:
+      - tap text "Don’t allow"
+      - launch
+      - tap text "Don’t allow"
+      - launch
+      - tap desc "New event"
+      - fill text "Your name" "Alex"
+      - tap text "SAVE"
+    steps:
+      - launch
+      - tap desc "New event"
+      - fill text "Title (optional)" "Trip to Hamburg"
+      - key back
+      - tap text "SAVE"
+      - launch
+    final_text: "Trip to Hamburg"
+
+  - app: ssrDroid 5.3.7-nightly
+    framework: WebView
+    steps:
+      - launch
+      - tap xy 762,136
+      - tap text "Manual Settings"
+      - tap text "Profile Name"
+      - fill xy 540,775 "Test profile"
+      - tap text "OK"
+      - tap desc "Apply"
+      - launch
+    final_text: "Test profile"
+
+  - app: Transportr - Public Transit 2.2.7
+    framework: WebView
+    setup:
+      - tap text "Europe"
+      - tap text "Germany"
+      - tap text "BVG"
+      - wait 1
+      - tap text "Don’t allow"
+      - launch
+      - tap text "Don’t allow"
+    steps:
+      - launch
+      - tap desc "Open"
+      - tap text "Settings"
+      - tap text "Theme"
+      - tap text "Dark"
+      - launch
+      - tap desc "Open"
+      - tap text "Settings"
+    final_text: "Dark"
+
+  - app: Closet-Archive 1.2.0
+    framework: React Native
+    setup:
+      - tap text "Don’t allow"
+      - launch
+      - tap text "Don’t allow"
+    steps:
+      - launch
+      - tap xy 536,178
+      - fill text "Username" "Alex"
+      - key back
+      - launch
+    final_text: "Welcome back, Alex"
+
+  - app: TEA Kids 1.1.17
+    framework: React Native
+    steps:
+      - launch
+      - tap desc "Configurar"
+      - tap desc "English"
+      - key back
+      - launch
+    final_text: "Hi! 👋"
