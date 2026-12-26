@@ -234,7 +234,7 @@ public final class SoftwareKeyStore extends Provider {
                 throw new ProviderException("ACOS keystore: cannot register provider");
             }
         }
-        if (Security.getProvider("AndroidKeyStoreGuard") == null
+        if (Security.getProvider(GuardProvider.PROVIDER_NAME) == null
                 && Security.insertProviderAt(new GuardProvider(), 1) == -1) {
             throw new ProviderException("ACOS keystore: cannot register guard provider");
         }
@@ -362,7 +362,7 @@ public final class SoftwareKeyStore extends Provider {
                 throw new ProviderException("ACOS keystore: cannot register provider");
             }
         }
-        if (Security.getProvider("AndroidKeyStoreGuard") == null
+        if (Security.getProvider(GuardProvider.PROVIDER_NAME) == null
                 && Security.insertProviderAt(new GuardProvider(), 1) == -1) {
             throw new ProviderException("ACOS keystore: cannot register guard provider");
         }
@@ -417,6 +417,7 @@ public final class SoftwareKeyStore extends Provider {
 
     private static final class DiagnosticOffProvider extends Provider {
         private static final long serialVersionUID = 1L;
+        public static final String PROVIDER_NAME = "AndroidKeyStoreBCWorkaround";
 
         DiagnosticOffProvider() {
             super(DIAGNOSTIC_NAME, 1.0, "ACOS AndroidKeyStore off-mode diagnostic");
@@ -3307,6 +3308,7 @@ public final class SoftwareKeyStore extends Provider {
      */
     public static final class GuardProvider extends Provider {
         private static final long serialVersionUID = 1L;
+        public static final String PROVIDER_NAME = "AndroidKeyStoreBCWorkaround";
 
         private static final String[][] CIPHERS = {
             {"AES/CBC/PKCS5Padding", "AES/CBC/PKCS7Padding", "AES/CBC/NoPadding",
@@ -3327,7 +3329,7 @@ public final class SoftwareKeyStore extends Provider {
         };
 
         GuardProvider() {
-            super("AndroidKeyStoreGuard", 1.0, "ACOS AndroidKeyStore use-time checks");
+            super(PROVIDER_NAME, 1.0, "ACOS AndroidKeyStore use-time checks");
             for (String[] group : CIPHERS) {
                 for (String t : group) {
                     putService(new GuardService(this, "Cipher", t,
