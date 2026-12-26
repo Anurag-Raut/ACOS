@@ -4079,9 +4079,6 @@ fn system_routing_session(package: &str, volume_max: i32, volume: i32) -> Parcel
             Value::Int(volume),
             Value::Bundle(None),
             Value::Bool(true),
-            Value::Int(0),
-            Value::Int(-1),
-            Value::Str(None),
         ],
     )
 }

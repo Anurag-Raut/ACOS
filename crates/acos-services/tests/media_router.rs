@@ -197,11 +197,9 @@ fn the_system_routing_session_selects_the_builtin_speaker() {
         assert_eq!(values[9], Value::Int(1));
         assert_eq!(values[10], Value::Int(15));
         assert_eq!(values[11], Value::Int(10));
+        assert_eq!(values.len(), 14);
         assert_eq!(values[12], Value::Bundle(None));
         assert_eq!(values[13], Value::Bool(true));
-        assert_eq!(values[14], Value::Int(0));
-        assert_eq!(values[15], Value::Int(-1));
-        assert_eq!(values[16], Value::Str(None));
     }
 }
 
