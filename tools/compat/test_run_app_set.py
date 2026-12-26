@@ -2944,14 +2944,14 @@ class MainFlowTest(unittest.TestCase):
         return doc, launches, envs, out.getvalue()
 
     # Judge a screen whose reply is one compact page. The page holds only the button.
-    def _judge(self, nodes, inked=(), windows=None, truncated=False, tree_path=None):
+    def _judge(self, nodes, inked=(), windows=None, truncated=False, tree_path=None, png=None):
         with tempfile.TemporaryDirectory() as tmp:
             full = Path(tmp) / "1.json"
             full.write_text(json.dumps({"nodes": [self.BUTTON, *nodes], "truncated": truncated,
                                         "windows": windows or []}))
             doc, *_ = self._main({
                 "tree": {"compact": True, "nodes": [self.BUTTON], "next_cursor": 1},
-                "tree_path": tree_path or str(full)}, inked)
+                "tree_path": tree_path or str(full)}, inked, png=png)
         app = doc["apps"][0]
         return (app["result"], app["code"]), app
 
@@ -3147,6 +3147,36 @@ class MainFlowTest(unittest.TestCase):
         pane = self._node("FrameLayout", "[0,0][200,300]", content_desc="Bottom sheet")
         self.assertEqual(judge(sheet), ("degraded", "BLANK_WEBVIEW"))
         self.assertEqual(judge(pane, sheet), ("degraded", "BLANK_WEBVIEW"))
+
+    def test_low_label_under_opaque_card_padding_is_not_blank(self):
+        low = self._node("TextView", "[30,55][100,75]", text="Socials")
+        high = [self._node("TextView", "[30,80][120,110]", window_id="w1", text="Dialog")]
+        nodes = [low, self._node("DecorView", "[20,50][180,290]", window_id="w1",
+                                 children=high)]
+        windows = [{"id": "w0", "z": 0, "bounds": [0, 0, 200, 300]},
+                   {"id": "w1", "z": 1, "bounds": [20, 50, 180, 290]}]
+
+        def card_png(card_color):
+            def pixel(x, y):
+                if x < 40 and y < 40 and x % 6 < 3:
+                    return (0, 0, 0, 255)
+                if 20 <= x < 180 and 50 <= y < 290:
+                    if 30 <= x < 120 and 80 <= y < 110 and x % 6 < 3:
+                        return (0, 0, 0, 255)
+                    return card_color
+                return (255, 255, 255, 255)
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "card.png"
+                write_pixels_png(path, 200, 300, pixel)
+                return path.read_bytes()
+
+        verdict, app = self._judge(nodes, windows=windows, png=card_png((128, 128, 128, 255)))
+        self.assertEqual(verdict, ("works", "-"))
+        self.assertEqual(app["native_text_in_covered_window"],
+                         ["text 'Socials' rect [30,55][100,75]"])
+        transparent, _app = self._judge(nodes, windows=windows,
+                                        png=card_png((255, 255, 255, 255)))
+        self.assertEqual(transparent, ("degraded", "BLANK_WEBVIEW"))
 
     def test_higher_window_without_own_ink_does_not_hide_blank_text(self):
         title = self._node("TextView", "[30,60][120,90]", text="Forecast")

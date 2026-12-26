@@ -635,19 +635,73 @@ def _contains(outer, inner):
             and outer[2] >= inner[2] and outer[3] >= inner[3])
 
 
+def _rect_single_color(image, rect):
+    width, height, bpp, rows = image
+    clipped = _clip_rect(rect, width, height)
+    if clipped is None:
+        return None
+    x1, y1, x2, y2 = clipped
+    xs = sorted({x1, (x1 + x2) // 2, x2 - 1})
+    ys = sorted({y1, (y1 + y2) // 2, y2 - 1})
+    color = None
+    for y in ys:
+        row = rows[y]
+        for x in xs:
+            off = x * bpp
+            pixel = bytes(row[off:off + bpp])
+            if color is None:
+                color = pixel
+            elif pixel != color:
+                return None
+    return color
+
+
+def _contains_point(rect, x, y):
+    return rect[0] <= x < rect[2] and rect[1] <= y < rect[3]
+
+
+def _window_paints_over(rect, lower_bounds, top_bounds, higher_bounds, image):
+    width, height, _bpp, rows = image
+    color = _rect_single_color(image, rect)
+    if color is None:
+        return False
+    bpp = _bpp
+    x1, y1, x2, y2 = top_bounds
+    cx = (rect[0] + rect[2]) // 2
+    cy = (rect[1] + rect[3]) // 2
+    candidates = ((x1 - 2, cy), (x2 + 1, cy), (cx, y1 - 2), (cx, y2 + 1))
+    references = []
+    for x, y in candidates:
+        if not (0 <= x < width and 0 <= y < height):
+            continue
+        if not _contains_point(lower_bounds, x, y):
+            continue
+        if _contains_point(top_bounds, x, y):
+            continue
+        if any(_contains_point(bounds, x, y) for bounds in higher_bounds):
+            continue
+        off = x * bpp
+        references.append(bytes(rows[y][off:off + bpp]))
+        if references[-1] == color:
+            return False
+    return len(references) >= 2
+
+
 def covered_by_window(node, nodes, image):
     """Return True when the painted content of a higher window covers the text of `node`.
 
-    The text must lie inside the box around the labelled nodes of the higher window. The
-    window bounds prove nothing, because a small card can be in a transparent full-screen
-    window. One of these nodes must have ink of its own. Ink where a lower window has
-    content is ignored, because a transparent window lets that content show through.
+    The text must lie inside the box around the labelled nodes of the higher window, or
+    the higher window must cover it with a background colour that the visible lower
+    window does not show outside it. One of the labelled nodes must have ink of its own.
+    Ink where a lower window has content is ignored, because a transparent window lets
+    that content show through.
     """
     rect = node_bounds(node)
     window = node.get("_window")
     if rect is None or window is None:
         return False
-    for top in {n["_window"] for n in nodes if n.get("_window")}:
+    windows = {n["_window"] for n in nodes if n.get("_window")}
+    for top in windows:
         if top[0] <= window[0]:
             continue
         labels = []
@@ -665,10 +719,9 @@ def covered_by_window(node, nodes, image):
                         IMAGE_CLASS_RE.search(str(other.get("class") or ""))
                         or not (other.get("clickable") or _contains(bounds, top[1])))):
                 below.append(bounds)
-        if not labels or not _contains(
-                (min(b[0] for b in labels), min(b[1] for b in labels),
-                 max(b[2] for b in labels), max(b[3] for b in labels)), rect):
+        if not labels:
             continue
+        painted = False
         for bounds in labels:
             clipped = _clip_rect(bounds, image[0], image[1])
             if clipped is None:
@@ -676,7 +729,19 @@ def covered_by_window(node, nodes, image):
             stats = pixel_region_stats(image, clipped, below)
             area = (clipped[2] - clipped[0]) * (clipped[3] - clipped[1])
             if stats is not None and stats[0] >= area * 0.5 and _box_has_ink(stats):
-                return True
+                painted = True
+                break
+        if not painted:
+            continue
+        labels_box = (min(b[0] for b in labels), min(b[1] for b in labels),
+                      max(b[2] for b in labels), max(b[3] for b in labels))
+        if _contains(labels_box, rect):
+            return True
+        if not _contains(top[1], rect):
+            continue
+        higher_bounds = [other[1] for other in windows if other[0] > top[0]]
+        if _window_paints_over(rect, window[1], top[1], higher_bounds, image):
+            return True
     return False
 
 
