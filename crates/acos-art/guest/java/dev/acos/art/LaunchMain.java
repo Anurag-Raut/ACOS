@@ -2319,7 +2319,10 @@ public final class LaunchMain {
      * is not used: it is false between the first traversal and the first draw of
      * every new window, and the Session Controller never hides an app. When the current `Surface` is empty
      * and no draw is due, the screen still shows the last draw to an earlier
-     * `Surface`: the entry then names that frame and counts the replacements. A
+     * `Surface`: the entry then names that frame and counts the replacements. If
+     * this root has no recorded draw (the listeners missed the draw, or the
+     * current `Surface` never queued one), the entry leaves `surface_ns` at 0 and
+     * the controller binds the newest drawn UI layer of the window. A
      * window that this method cannot read
      * throws, so the sample carries no entries and never binds.
      */
@@ -2364,8 +2367,6 @@ public final class LaunchMain {
             replaced = surface - last.surface;
             queued = last.frame;
             since = last.sinceNs;
-        } else if (queued == 0) {
-            since = System.nanoTime();
         }
         return "{\"layer\":" + layer + ",\"content\":\"" + content + "\",\"queued\":" + queued
                 + ",\"pending\":" + pending + ",\"replaced\":" + replaced + ",\"surface_ns\":" + since + "}";

@@ -892,7 +892,7 @@ guest log line that explains it (`UnsatisfiedLinkError`, `SoLoader`, `couldn't
 find`, `FATAL`, else the first `E` line).
 
 Never retry a placeholder launch with a longer timeout: the launch already spent
-its whole `ACOS_ART_FIRST_FRAME_MS` budget (default 5000 ms) and the frame never
+its whole `ACOS_ART_FIRST_FRAME_MS` budget (default 10000 ms) and the frame never
 changed, so a bigger budget only reproduces the same answer more slowly. The
 budget is for the opposite case — a **slow React Native bundle**: a launch whose
 first paint lands after a second is waited for, and the wait is what makes the

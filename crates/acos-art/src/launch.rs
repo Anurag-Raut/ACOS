@@ -13114,20 +13114,25 @@ fn wait_for_fast_tree(
 }
 
 /// S3PERF: how long the startup loop waits for a live C1 frame after the guest's
-/// `activity-resumed` marker reported a **skipped first traversal**.
+/// `activity-resumed` marker reported a first traversal skipped its draw for a
+/// visibility reason (`view_not_visible`).
 ///
-/// A skipped first traversal is the *normal* path: ACOS does not set
-/// `ADD_FLAG_APP_VISIBLE`, so `ViewRootImpl`'s first traversal sees
-/// `mAppVisible=false` and skips the draw; the host's oneway
-/// `dispatchAppVisibility(true)` arrives afterwards and the app draws on the
-/// next frame (F+1). The guest therefore publishes readiness exactly as main
-/// does (no draw wait, no forced traversal) and reports the skip as evidence
-/// (`draw_skip=`, `first_traversal=`) in its marker. Only a skip that never
-/// produces a frame is the S3a failure, and it is bounded here instead of by
-/// the 60 s no-frame budget: two 60 Hz frames plus slack, and never longer
-/// than the guest's own `sResumeReadyMs` (2000 ms). A launch still requires
-/// `c1_generation > 0`, so a skipped draw is never certified ready.
+/// The add reply now carries `ADD_FLAG_APP_VISIBLE`, so a visible window draws
+/// on its first traversal and `view_not_visible` is no longer the normal path.
+/// If it still appears (a window that is not visible to the host), fail fast
+/// instead of waiting out the no-frame budget: two 60 Hz frames plus slack, and
+/// never longer than the guest's own `sResumeReadyMs` (2000 ms). App-postponed
+/// draws (`traversal:predraw_*`, `traversal:cancel_*`) are startup work such as
+/// a splash screen; they wait for the normal no-frame startup deadline. A
+/// launch still requires `c1_generation > 0`, so a skipped draw is never
+/// certified ready.
 const SKIPPED_TRAVERSAL_NO_FRAME_BUDGET: Duration = Duration::from_millis(2000);
+
+/// Whether a skipped-draw reason is a visibility failure the short budget
+/// bounds, not app startup work that must be allowed to finish.
+fn skipped_traversal_fails_fast(skip: &str) -> bool {
+    matches!(skip, "traversal:view_not_visible" | "traversal:not_visible")
+}
 
 /// S3PERF: the bounded no-frame budget for a marker that reported a skipped
 /// first traversal. Factored out of the startup loop so the decision is
@@ -13147,11 +13152,12 @@ impl SkippedTraversalFrameBudget {
     }
 
     /// Has the budget expired? A live C1 frame (`generation > 0`) always wins:
-    /// the marker's skip is then just the normal pre-visibility traversal and
-    /// the launch is ready. Without a frame, the clock starts at the first
-    /// observation of the skip and expires `budget` later.
+    /// the launch is ready. A skip that is app startup work (a pre-draw listener
+    /// postponing the draw) never starts the short clock. Otherwise the clock
+    /// starts at the first observation of the visibility skip and expires
+    /// `budget` later.
     fn expired(&mut self, at: Instant, skip: Option<&str>, generation: u64) -> bool {
-        if skip.is_none() || generation > 0 {
+        if generation > 0 || !skip.is_some_and(skipped_traversal_fails_fast) {
             self.since = None;
             return false;
         }
@@ -14717,9 +14723,9 @@ fn interactive_serve(
             break;
         }
         // S3a/S3PERF: the guest reported a skipped first traversal and no live
-        // frame has arrived. Two frames is generous for the host's oneway
-        // `dispatchAppVisibility(true)`; past it, fail fast and loudly with the
-        // guest's own reason instead of waiting out the 60 s no-frame budget.
+        // frame has arrived. A visibility skip gets the short budget and fails
+        // fast with the guest's own reason; an app-postponed pre-draw (splash
+        // screen, async startup) waits for the normal startup deadline instead.
         let skip = marker_text
             .as_deref()
             .and_then(|text| resumed_marker_draw_skip(text));
@@ -14755,9 +14761,10 @@ fn interactive_serve(
             // S3a evidence: the old line named only `c1_generation=0`. A
             // timeout now carries the C1 layer/transaction state and the
             // newest probe age, so the next occurrence says which side never
-            // produced a frame. A *reported skipped draw* never reaches this
-            // 60 s budget: it fails earlier with `POST_RESUME_NOT_READY` and
-            // `draw_skip=` (SKIPPED_TRAVERSAL_NO_FRAME_BUDGET).
+            // produced a frame. A visibility skip fails earlier with
+            // `POST_RESUME_NOT_READY` and `draw_skip=`
+            // (SKIPPED_TRAVERSAL_NO_FRAME_BUDGET); an app-postponed pre-draw
+            // reaches this deadline with its skip in the marker.
             let c1 = c1_state_summary(live);
             let probe_facts = match probe.as_ref() {
                 Some(p) => format!(
@@ -19994,10 +20001,11 @@ mod probe_channel_tests;
 
 /// S3PERF (E2.17): the skipped-draw evidence is never a readiness gate.
 ///
-/// The guest publishes readiness exactly as main does; a skipped first
-/// traversal is the normal pre-visibility traversal. Only a skip that never
-/// produces a live C1 frame is a failure, and it is bounded (not the 60 s
-/// no-frame budget) and named (`POST_RESUME_NOT_READY` + `draw_skip=`).
+/// The guest publishes readiness exactly as main does, and reports a skipped
+/// first traversal only as evidence. A visibility skip that never produces a
+/// live C1 frame fails early on the short budget (`POST_RESUME_NOT_READY` +
+/// `draw_skip=`); an app-postponed pre-draw waits for the normal startup
+/// deadline.
 #[cfg(test)]
 #[path = "skipped_traversal_tests.rs"]
 mod skipped_traversal_tests;

@@ -1,0 +1,37 @@
+version: 1
+name: negative-traversal-delayed-predraw-wrong
+description: >-
+  NEGATIVE: the delayed pre-draw releases after more than 2500 ms; asserting a
+  release under 1000 ms must fail with ASSERTION_FAILED.
+app: fixtures/build/apps/delayed-draw-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 1024
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.delayeddrawprobe/.DelayedActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: status, text: {exact: "delayed-drawn"}}
+      timeout_ms: 20000
+  - assert_log:
+      tag: AcosTraversalProbe
+      since_previous_step: false
+      ordered: true
+      patterns:
+        - '^ACOSPROBE delayed-predraw-release elapsed_ms=[0-9]{1,3}$'

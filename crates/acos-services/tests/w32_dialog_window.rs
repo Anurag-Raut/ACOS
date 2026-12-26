@@ -20,7 +20,8 @@ use acos_services::ServiceHost;
 use acos_wm::codec::{ParcelCodec, SurfaceControlInfo};
 use acos_wm::geom::RectI;
 use acos_wm::wms::{
-    ADD_BAD_APP_TOKEN, ADD_DUPLICATE_ADD, ADD_FLAG_IN_TOUCH_MODE, ADD_OKAY,
+    ADD_BAD_APP_TOKEN, ADD_DUPLICATE_ADD, ADD_FLAG_APP_VISIBLE, ADD_FLAG_IN_TOUCH_MODE,
+    ADD_OKAY,
 };
 
 const IWINDOW_MANAGER: &str = "android.view.IWindowManager";
@@ -210,7 +211,10 @@ fn a_dialog_window_is_added_relayouted_and_drawn_as_its_own_top_level_window() {
     no_exception(&mut reply);
     let a = read_add_reply(&mut reply);
     assert_eq!(reply.data_avail(), 0, "add reply consumed exactly");
-    assert_eq!(a.result, ADD_OKAY | ADD_FLAG_IN_TOUCH_MODE);
+    assert_eq!(
+        a.result,
+        ADD_OKAY | ADD_FLAG_APP_VISIBLE | ADD_FLAG_IN_TOUCH_MODE
+    );
     assert_eq!(a.attached_frame, RectI::new(0, 128, 1080, 2337));
 
     // 2. The dialog: type 2, no token, WRAP_CONTENT. Stock answers ADD_OKAY.
@@ -220,7 +224,8 @@ fn a_dialog_window_is_added_relayouted_and_drawn_as_its_own_top_level_window() {
     let d = read_add_reply(&mut reply);
     assert_eq!(reply.data_avail(), 0, "add reply consumed exactly");
     assert_eq!(
-        d.result, ADD_OKAY | ADD_FLAG_IN_TOUCH_MODE,
+        d.result,
+        ADD_OKAY | ADD_FLAG_APP_VISIBLE | ADD_FLAG_IN_TOUCH_MODE,
         "a TYPE_APPLICATION dialog is a top-level app window, not a sub-window"
     );
     assert_eq!(d.attached_frame, RectI::new(0, 128, 1080, 2337));
@@ -327,7 +332,10 @@ fn a_duplicate_or_null_dialog_add_is_a_typed_refusal() {
     let mut data = add_request(dialog, &dialog_params());
     let mut reply = transact(&mut host, session, ADD_TO_DISPLAY_AS_USER, 0, &mut data);
     no_exception(&mut reply);
-    assert_eq!(read_add_reply(&mut reply).result, ADD_OKAY | ADD_FLAG_IN_TOUCH_MODE);
+    assert_eq!(
+        read_add_reply(&mut reply).result,
+        ADD_OKAY | ADD_FLAG_APP_VISIBLE | ADD_FLAG_IN_TOUCH_MODE
+    );
 
     // The same IWindow twice is ADD_DUPLICATE_ADD, and the first record is kept.
     let mut data = add_request(dialog, &dialog_params());

@@ -808,6 +808,50 @@ fn a_replaced_surface_without_a_redraw_keeps_the_last_frame() {
 }
 
 #[test]
+fn a_window_without_a_recorded_draw_binds_its_newest_drawn_ui_layer() {
+    for mode in BOTH {
+        let mut s = Scene::new();
+        let app = s.session(0);
+        let mut a = s.open(app, "A");
+        let old = a.ui;
+        s.draws += 1;
+        s.draw_ms = host_ms();
+        s.store(old, 1);
+
+        a.ui = s.rig.create_surface("bbq-wrapper", Some(a.root));
+        let newer = a.ui;
+        let action = s.act();
+        s.draws += 1;
+        s.draw_ms = host_ms();
+        s.store(newer, 1);
+
+        a.ui = s.rig.create_surface("bbq-wrapper", Some(a.root));
+        a.queued = 0;
+        a.pending = false;
+        a.replaced = 0;
+        a.surface_ns = 0;
+        s.sample(0, "a unknown draw", &[&a]);
+        s.binds(mode, &action, "a unknown draw");
+
+        let pending = s.act();
+        a.pending = true;
+        s.sample(0, "a unknown pending", &[&a]);
+        s.blocked(mode, &pending, WINDOW_UNDRAWN);
+
+        let mut none = Scene::new();
+        let app = none.session(0);
+        let mut w = none.open(app, "B");
+        let action = none.act();
+        w.queued = 0;
+        w.pending = false;
+        w.replaced = 0;
+        w.surface_ns = 0;
+        none.sample(0, "b unknown empty", &[&w]);
+        none.blocked(mode, &action, WINDOW_UNDRAWN);
+    }
+}
+
+#[test]
 fn a_recreated_activity_needs_a_frame_of_the_new_tree() {
     for mode in BOTH {
         let mut s = Scene::new();

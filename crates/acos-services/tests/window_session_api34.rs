@@ -44,7 +44,7 @@ use acos_wm::codec::{
     ParcelCodec, SurfaceControlInfo,
 };
 use acos_wm::geom::RectI;
-use acos_wm::wms::{ADD_FLAG_IN_TOUCH_MODE, ADD_OKAY};
+use acos_wm::wms::{ADD_FLAG_APP_VISIBLE, ADD_FLAG_IN_TOUCH_MODE, ADD_OKAY};
 
 const IWINDOW_MANAGER: &str = "android.view.IWindowManager";
 const IWINDOW_SESSION: &str = "android.view.IWindowSession";
@@ -370,7 +370,10 @@ fn add_to_display_as_user_reply_is_api_34_exact() {
         0,
         "the reply must be consumed exactly by the framework's readers"
     );
-    assert_eq!(add.result, ADD_OKAY | ADD_FLAG_IN_TOUCH_MODE);
+    assert_eq!(
+        add.result,
+        ADD_OKAY | ADD_FLAG_APP_VISIBLE | ADD_FLAG_IN_TOUCH_MODE
+    );
     let channel_name = add.channel_name.clone().expect("channel name");
     assert!(
         channel_name.contains("dev.acos.fixtures.helloviews/MainActivity"),

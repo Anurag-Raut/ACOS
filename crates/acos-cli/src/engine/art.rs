@@ -1620,7 +1620,7 @@ const FIRST_FRAME_PROBE_PACE_MS: u64 = 25;
 const FIRST_FRAME_PLACEHOLDER_MAX_NODES: usize = 16;
 
 /// G3c/G3f1: the launch's first-frame content budget (`ACOS_ART_FIRST_FRAME_MS`,
-/// default 5000 ms).
+/// default 10000 ms).
 ///
 /// G3f1: measured **from the end of the launch's own traversal**, because the
 /// wait it bounds is event-driven: it ends as soon as the guest commits the
@@ -1631,12 +1631,14 @@ const FIRST_FRAME_PLACEHOLDER_MAX_NODES: usize = 16;
 /// retry landed *before* the first content paint and the launch published a
 /// labelled placeholder (E13.8, 9/30 launches). Measured on RefApp in this
 /// branch, the RN bundle's first content paint lands 1–3 s after the skeleton,
-/// so a smaller budget only reproduces the placeholder.
+/// so a smaller budget only reproduces the placeholder. Native rendering apps
+/// (Godot Vulkan on SwiftShader) finish engine setup 5-7 s after the skeleton,
+/// so 5000 ms ended the wait just before their first draw.
 fn first_frame_budget_ms() -> u64 {
     std::env::var("ACOS_ART_FIRST_FRAME_MS")
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(5000)
+        .unwrap_or(10000)
 }
 
 /// G3c: is this tree the window skeleton with nothing of the app's mounted yet?
@@ -6647,7 +6649,7 @@ impl ArtSession {
     /// settle rule only accepts a sample whose tree differs from it (one real
     /// draw, its own confirmation window, no pending framework work — the same
     /// signal the launch's own traversal uses), bounded by the
-    /// `ACOS_ART_FIRST_FRAME_MS` window (default 5000 ms, measured from the end
+    /// `ACOS_ART_FIRST_FRAME_MS` window (default 10000 ms, measured from the end
     /// of the launch's own traversal).
     ///
     /// GATEFIX (F1): the mount wait is a **change** wait for every settle rule.

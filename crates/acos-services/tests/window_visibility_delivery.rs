@@ -2,13 +2,13 @@
 //! app's own `IWindow` binder, and **only** that callback.
 //!
 //! `ViewRootImpl` derives `mAppVisible` from the `addToDisplayAsUser` result
-//! (`ADD_FLAG_APP_VISIBLE`), which ACOS does not set, so `getHostVisibility()`
-//! is `GONE` and `performDraw` is skipped until the real WMS's
-//! `dispatchAppVisibility(true)` arrives (W5 §5.1). The same queue also holds
-//! `windowFocusChanged` (code 17 — not a transaction in the API-34 `IWindow`)
-//! and the post-layout `resized`/`insetsControlChanged`; W5's attempt to flush
-//! all of them from both add and relayout hung the guest, so these tests pin the
-//! narrow shape:
+//! (`ADD_FLAG_APP_VISIBLE`, which the add result now sets for an added window),
+//! so `getHostVisibility()` is `VISIBLE` from the first traversal. The real
+//! WMS also sends `dispatchAppVisibility(true)`; this queue holds that callback
+//! together with `windowFocusChanged` (code 17 — not a transaction in the
+//! API-34 `IWindow`) and the post-layout `resized`/`insetsControlChanged`; W5's
+//! attempt to flush all of them from both add and relayout hung the guest, so
+//! these tests pin the narrow shape:
 //!
 //! 1. one delivery per window, code 7, `android.view.IWindow` token, one `true`;
 //! 2. nothing at all from `relayout` (the hang shape);
@@ -17,6 +17,9 @@
 use acos_parcel::{BinderId, Parcel};
 use acos_services::exception::NO_EXCEPTION;
 use acos_services::ServiceHost;
+use acos_wm::wms::{
+    ADD_BAD_APP_TOKEN, ADD_FLAG_APP_VISIBLE, ADD_FLAG_IN_TOUCH_MODE, ADD_OKAY,
+};
 use acos_wm::codec::{LayoutParams, ParcelCodec};
 
 const IWINDOW_MANAGER: &str = "android.view.IWindowManager";
@@ -92,6 +95,29 @@ fn add(host: &mut ServiceHost, session: BinderId, window: BinderId) {
         &mut add_request(Some(window)),
     );
     assert_eq!(reply.read_int32().expect("exception"), NO_EXCEPTION);
+}
+
+#[test]
+fn add_result_marks_a_visible_window_and_a_refused_add_carries_no_visibility_flag() {
+    let mut host = ServiceHost::standard();
+    let session = open_session(&mut host);
+    let mut data = add_request(Some(BinderId(0x5703)));
+    let mut reply = transact(&mut host, session, ADD_TO_DISPLAY_AS_USER, &mut data);
+    assert_eq!(reply.read_int32().expect("exception"), NO_EXCEPTION);
+    assert_eq!(
+        reply.read_int32().expect("result"),
+        ADD_OKAY | ADD_FLAG_APP_VISIBLE | ADD_FLAG_IN_TOUCH_MODE,
+        "an added window is visible on its first traversal (AOSP ADD_FLAG_APP_VISIBLE)"
+    );
+
+    let mut data = add_request(None);
+    let mut reply = transact(&mut host, session, ADD_TO_DISPLAY_AS_USER, &mut data);
+    assert_eq!(reply.read_int32().expect("exception"), NO_EXCEPTION);
+    let refused = reply.read_int32().expect("result");
+    assert_eq!(
+        refused, ADD_BAD_APP_TOKEN,
+        "a refused add returns only the error code, with no visibility or touch-mode flags"
+    );
 }
 
 #[test]

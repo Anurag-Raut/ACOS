@@ -1,0 +1,39 @@
+version: 1
+name: traversal-delayed-predraw
+description: >-
+  A window whose own pre-draw listener postpones the first draw for 2600 ms
+  waits for the app's frame instead of failing at the short visibility budget.
+app: fixtures/build/apps/delayed-draw-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.delayeddrawprobe/.DelayedActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: status, text: {exact: "delayed-drawn"}}
+      timeout_ms: 20000
+  - assert_log:
+      tag: AcosTraversalProbe
+      since_previous_step: false
+      ordered: true
+      patterns:
+        - '^ACOSPROBE delayed-predraw-start elapsed_ms=[0-9]+$'
+        - '^ACOSPROBE delayed-predraw-release elapsed_ms=(2[5-9][0-9]{2}|[3-9][0-9]{3})$'
+        - '^ACOSPROBE delayed-first-draw elapsed_ms=(2[5-9][0-9]{2}|[3-9][0-9]{3})$'
+  - assert_no_crash: {}

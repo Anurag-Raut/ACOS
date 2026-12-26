@@ -81,10 +81,20 @@ pub fn window_frame(window: &WindowDraw, state: &SurfaceState) -> WindowFrame {
         WindowContent::Visible => {}
     }
     let needed = (window.queued + u64::from(window.pending)).max(1);
+    let fallback = window.queued == 0 && !window.pending && window.surface_ns == 0;
     state
         .layers()
         .find(|layer| layer.layer_id == window.layer && !layer.hidden)
-        .and_then(|root| state.window_surface_layer(root.handle, window.replaced))
+        .and_then(|root| {
+            state
+                .window_surface_layer(root.handle, window.replaced)
+                .filter(|layer| layer.latest.is_some())
+                .or_else(|| {
+                    fallback
+                        .then(|| state.window_surface_drawn_layer(root.handle, window.replaced))
+                        .flatten()
+                })
+        })
         .filter(|layer| !layer.hidden)
         .filter(|layer| layer.latest_stored_ns >= window.surface_ns)
         .and_then(|layer| Some((layer, layer.latest.as_ref()?)))
