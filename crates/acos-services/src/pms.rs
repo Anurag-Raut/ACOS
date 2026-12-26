@@ -42,6 +42,7 @@ pub const GET_RECEIVERS: i64 = 0x0000_0002;
 pub const GET_SERVICES: i64 = 0x0000_0004;
 pub const GET_PROVIDERS: i64 = 0x0000_0008;
 pub const GET_META_DATA: i64 = 0x0000_0080;
+pub const GET_RESOLVED_FILTER: i64 = 0x0000_0040;
 pub const MATCH_DISABLED_COMPONENTS: i64 = 0x0000_0200;
 
 /// The typed PMS description most recently produced by the service.
@@ -919,6 +920,25 @@ impl ServiceInfo {
 /// the `ResolveInfo.writeToParcel` order, with no intent filter and the
 /// default match metadata a query result has.
 fn resolve_info_parcelable(component: Parcelable, system: i32) -> Parcelable {
+    resolve_info_parcelable_with(component, system, None, -1)
+}
+
+fn resolve_info_parcelable_with(
+    component: Parcelable,
+    system: i32,
+    filter: Option<&crate::ams::Filter>,
+    specific_index: i32,
+) -> Parcelable {
+    let filter_value = match filter {
+        Some(filter) => Value::Cond {
+            present: true,
+            values: vec![Value::Parcelable(filter_parcelable(filter))],
+        },
+        None => Value::Cond {
+            present: false,
+            values: Vec::new(),
+        },
+    };
     Parcelable::ordered(
         "android.content.pm.ResolveInfo",
         vec![
@@ -926,14 +946,11 @@ fn resolve_info_parcelable(component: Parcelable, system: i32) -> Parcelable {
                 present: true,
                 values: vec![Value::Parcelable(component)],
             },
-            Value::Cond {
-                present: false,
-                values: Vec::new(),
-            },
+            filter_value,
             Value::Int(0),         // priority
             Value::Int(0),         // preferredOrder
             Value::Int(0x10_0000), // match (MATCH_CATEGORY_EMPTY)
-            Value::Int(-1),        // specificIndex
+            Value::Int(specific_index),
             Value::Int(0),         // labelRes (defer to the component / application)
             Value::Str(None),      // nonLocalizedLabel
             Value::Int(0),         // icon
@@ -948,6 +965,124 @@ fn resolve_info_parcelable(component: Parcelable, system: i32) -> Parcelable {
             Value::Int(-2),        // userHandle (USER_CURRENT)
         ],
     )
+}
+
+fn filter_parcelable(filter: &crate::ams::Filter) -> Parcelable {
+    let string_list = |values: &[String]| -> Value {
+        if values.is_empty() {
+            Value::Cond {
+                present: false,
+                values: Vec::new(),
+            }
+        } else {
+            Value::Cond {
+                present: true,
+                values: vec![Value::StringList(Some(
+                    values.iter().cloned().map(Some).collect(),
+                ))],
+            }
+        }
+    };
+    let authorities: Vec<Value> = filter
+        .authorities
+        .iter()
+        .map(|authority| {
+            let original = authority.host.clone().unwrap_or_default();
+            let host = if authority.wild {
+                original.trim_start_matches('*').to_string()
+            } else {
+                original.clone()
+            };
+            Value::Parcelable(Parcelable::ordered(
+                "android.content.IntentFilter$AuthorityEntry",
+                vec![
+                    Value::Str(Some(original)),
+                    Value::Str(Some(host)),
+                    Value::Int(i32::from(authority.wild)),
+                    Value::Int(authority.port),
+                ],
+            ))
+        })
+        .collect();
+    let paths: Vec<Value> = filter
+        .paths
+        .iter()
+        .map(|path| {
+            Value::Parcelable(Parcelable::ordered(
+                "android.os.PatternMatcher",
+                vec![
+                    Value::Str(path.pattern.clone()),
+                    Value::Int(path.kind),
+                    Value::IntArray(None),
+                ],
+            ))
+        })
+        .collect();
+    let types = string_list(&filter.mime_types);
+    let has_partial_types = i32::from(filter.mime_types.iter().any(|t| t.contains('*')));
+    Parcelable::ordered(
+        "android.content.IntentFilter",
+        vec![
+            Value::StringArray(Some(
+                filter.actions.iter().cloned().map(Some).collect(),
+            )),
+            string_list(&filter.categories),
+            string_list(&filter.schemes),
+            types.clone(),
+            types,
+            string_list(&[]),
+            Value::List(Some(Vec::new())),
+            Value::List(Some(authorities)),
+            Value::List(Some(paths)),
+            Value::Int(filter.priority),
+            Value::Int(has_partial_types),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Cond {
+                present: false,
+                values: Vec::new(),
+            },
+        ],
+    )
+}
+
+fn matching_activity_records(
+    state: &PmsState,
+    intent: &crate::ams::IntentFacts,
+    flags: i64,
+) -> Vec<ResolvedActivity> {
+    let db = crate::ams::ManifestDb {
+        packages: state.packages.iter().map(|r| r.manifest.clone()).collect(),
+        ..Default::default()
+    };
+    let mut resolved = Vec::new();
+    for declared in db.matching_activities(intent) {
+        if flags & MATCH_DISABLED_COMPONENTS == 0
+            && !state.is_component_enabled(&declared.package, &declared.class)
+        {
+            continue;
+        }
+        let Some(record) = state.lookup(Some(&declared.package)) else {
+            continue;
+        };
+        let Some(activity) = record
+            .package
+            .activities
+            .iter()
+            .find(|a| a.name == declared.class)
+            .cloned()
+        else {
+            continue;
+        };
+        resolved.push(ResolvedActivity {
+            app: record.app.clone(),
+            activity,
+            declared,
+        });
+    }
+    resolved
 }
 
 fn opt(empty: bool, value: String) -> Option<String> {
@@ -4747,6 +4882,233 @@ impl ServiceObject for PmsService {
                         .collect();
                     vec![Value::TypedObject(parcelable::parceled_list_of(items))]
                 }
+            }
+            "queryIntentActivityOptions" => {
+                let caller = args
+                    .first()
+                    .and_then(Value::as_parcelable)
+                    .and_then(Parcelable::fields)
+                    .and_then(|fields| {
+                        Some((
+                            fields.first()?.as_str()?.to_string(),
+                            fields.get(1)?.as_str()?.to_string(),
+                        ))
+                    });
+                let specifics: Vec<Option<crate::ams::IntentFacts>> = match args.get(1) {
+                    Some(Value::List(Some(items))) => items
+                        .iter()
+                        .map(|item| {
+                            item.as_parcelable()
+                                .filter(|p| !matches!(p, Parcelable::Null))
+                                .map(crate::ams::IntentFacts::from_parcelable)
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let specific_types: Vec<Option<String>> = match args.get(2) {
+                    Some(Value::StringArray(Some(items))) => items.clone(),
+                    _ => Vec::new(),
+                };
+                let mut intent = args
+                    .get(3)
+                    .and_then(Value::as_parcelable)
+                    .map(crate::ams::IntentFacts::from_parcelable)
+                    .unwrap_or_default();
+                if intent.mime_type.is_none() {
+                    intent.mime_type = args
+                        .get(4)
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                }
+                let flags = flags_arg(args, 5);
+                let include_filter = flags & GET_RESOLVED_FILTER != 0;
+                let results_action = intent.action.clone();
+                let mut results: Vec<(
+                    ResolvedActivity,
+                    Option<crate::ams::Filter>,
+                    i32,
+                )> = matching_activity_records(&state, &intent, flags | GET_RESOLVED_FILTER)
+                    .into_iter()
+                    .map(|record| {
+                        let filter = record
+                            .declared
+                            .filters
+                            .iter()
+                            .filter(|f| f.matches(&intent))
+                            .max_by_key(|f| (f.priority, f.specificity(&intent)))
+                            .cloned();
+                        (record, filter, -1)
+                    })
+                    .collect();
+                let mut specifics_pos = 0usize;
+                for (index, specific) in specifics.iter().enumerate() {
+                    let Some(mut specific) = specific.clone() else {
+                        continue;
+                    };
+                    if specific.mime_type.is_none() {
+                        specific.mime_type = specific_types
+                            .get(index)
+                            .and_then(|t| t.as_deref())
+                            .filter(|t| !t.is_empty())
+                            .map(str::to_string);
+                    }
+                    let explicit = specific.component.is_some();
+                    let (resolved, mut filter, component) =
+                        if let Some((package, class)) = specific.component.clone() {
+                            if flags & MATCH_DISABLED_COMPONENTS == 0
+                                && !state.is_component_enabled(&package, &class)
+                            {
+                                continue;
+                            }
+                            let Some(record) = state.lookup(Some(&package)) else {
+                                continue;
+                            };
+                            let Some(activity) = record
+                                .package
+                                .activities
+                                .iter()
+                                .find(|a| a.name == class)
+                                .cloned()
+                            else {
+                                continue;
+                            };
+                            let declared = record
+                                .manifest
+                                .activities
+                                .iter()
+                                .find(|c| c.class == class)
+                                .cloned()
+                                .unwrap_or_else(|| crate::ams::DeclaredComponent {
+                                    package: package.clone(),
+                                    class: class.clone(),
+                                    exported: true,
+                                    permission: None,
+                                    launch_mode: 0,
+                                    filters: Vec::new(),
+                                });
+                            (
+                                ResolvedActivity {
+                                    app: record.app.clone(),
+                                    activity,
+                                    declared,
+                                },
+                                None,
+                                (package, class),
+                            )
+                        } else {
+                            let matches =
+                                matching_activity_records(&state, &specific, flags);
+                            let best = matches.iter().enumerate().max_by_key(|(i, m)| {
+                                let score = m
+                                    .declared
+                                    .filters
+                                    .iter()
+                                    .filter(|f| f.matches(&specific))
+                                    .map(|f| (f.priority, f.specificity(&specific)))
+                                    .max()
+                                    .unwrap_or((0, 0));
+                                (score, std::cmp::Reverse(*i))
+                            });
+                            let Some((_, matched)) = best else {
+                                continue;
+                            };
+                            let best_filter = matched
+                                .declared
+                                .filters
+                                .iter()
+                                .filter(|f| f.matches(&specific))
+                                .max_by_key(|f| (f.priority, f.specificity(&specific)))
+                                .cloned();
+                            (
+                                matched.clone(),
+                                best_filter,
+                                (
+                                    matched.declared.package.clone(),
+                                    matched.declared.class.clone(),
+                                ),
+                            )
+                        };
+                    let mut action = specific.action.clone();
+                    if results_action.is_some() && results_action == action {
+                        action = None;
+                    }
+                    let mut duplicate = specifics_pos;
+                    while duplicate < results.len() {
+                        let same_component = results[duplicate].0.declared.package == component.0
+                            && results[duplicate].0.declared.class == component.1;
+                        let same_action = action.as_deref().is_some_and(|wanted| {
+                            results[duplicate].1.as_ref().is_some_and(|f| {
+                                f.actions.iter().any(|candidate| candidate == wanted)
+                            })
+                        });
+                        if same_component || same_action {
+                            let removed = results.remove(duplicate);
+                            if explicit && filter.is_none() {
+                                filter = removed.1;
+                            }
+                        } else {
+                            duplicate += 1;
+                        }
+                    }
+                    results.insert(specifics_pos, (resolved, filter, index as i32));
+                    specifics_pos += 1;
+                }
+                let mut i = specifics_pos;
+                while i + 1 < results.len() {
+                    let actions = results[i]
+                        .1
+                        .as_ref()
+                        .map(|f| f.actions.clone())
+                        .unwrap_or_default();
+                    for action in actions {
+                        if results_action.as_deref() == Some(action.as_str()) {
+                            continue;
+                        }
+                        let mut j = i + 1;
+                        while j < results.len() {
+                            let has_action = results[j].1.as_ref().is_some_and(|f| {
+                                f.actions.iter().any(|candidate| candidate == &action)
+                            });
+                            if has_action {
+                                results.remove(j);
+                            } else {
+                                j += 1;
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+                if let Some((caller_package, caller_class)) = caller {
+                    if let Some(position) = results.iter().position(|(r, _, _)| {
+                        r.declared.package == caller_package && r.declared.class == caller_class
+                    }) {
+                        results.remove(position);
+                    }
+                }
+                let items: Vec<Value> = results
+                    .iter()
+                    .map(|(matched, filter, specific_index)| {
+                        let enabled = state.is_component_enabled(
+                            &matched.declared.package,
+                            &matched.declared.class,
+                        );
+                        let component = matched.activity.to_parcelable_with_flags_and_enabled(
+                            &matched.app,
+                            flags,
+                            enabled,
+                        );
+                        let resolve_info = resolve_info_parcelable_with(
+                            component,
+                            i32::from((matched.app.flags & 1) != 0),
+                            if include_filter { filter.as_ref() } else { None },
+                            *specific_index,
+                        );
+                        Value::Parcelable(resolve_info)
+                    })
+                    .collect();
+                cache_intent_activities(results.iter().map(|(r, _, _)| r.clone()).collect());
+                vec![Value::TypedObject(parcelable::parceled_list_of(items))]
             }
             // `resolveService(Intent, String, long, int) -> ResolveInfo`,
             // `queryIntentServices` / `queryIntentReceivers(Intent, String,
