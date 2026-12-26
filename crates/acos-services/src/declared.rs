@@ -1770,6 +1770,8 @@ pub const fn ui_mode_for_night_mode(night_mode: i32) -> i32 {
 pub struct UiModeState {
     pub night_mode: i32,
     pub custom_night_mode_type: i32,
+    pub app_night_modes: std::collections::BTreeMap<u32, i32>,
+    pub pending_app_ui_mode: Option<(u32, i32)>,
     pub mutations: Vec<String>,
 }
 
@@ -1779,6 +1781,8 @@ impl UiModeState {
         Self {
             night_mode: MODE_NIGHT_NO,
             custom_night_mode_type: MODE_NIGHT_CUSTOM_TYPE_UNKNOWN,
+            app_night_modes: std::collections::BTreeMap::new(),
+            pending_app_ui_mode: None,
             mutations: Vec::new(),
         }
     }
@@ -1788,6 +1792,8 @@ impl UiModeState {
         Self {
             night_mode,
             custom_night_mode_type: MODE_NIGHT_CUSTOM_TYPE_UNKNOWN,
+            app_night_modes: std::collections::BTreeMap::new(),
+            pending_app_ui_mode: None,
             mutations: Vec::new(),
         }
     }
@@ -1795,6 +1801,34 @@ impl UiModeState {
     pub fn set_night_mode(&mut self, night_mode: i32) {
         self.night_mode = night_mode;
         self.custom_night_mode_type = MODE_NIGHT_CUSTOM_TYPE_UNKNOWN;
+    }
+
+    pub fn set_application_night_mode(&mut self, uid: u32, mode: i32) -> i32 {
+        if mode == MODE_NIGHT_AUTO {
+            self.app_night_modes.remove(&uid);
+        } else {
+            self.app_night_modes.insert(uid, mode);
+        }
+        let ui_mode = self.ui_mode_for_uid(uid);
+        self.pending_app_ui_mode = Some((uid, ui_mode));
+        ui_mode
+    }
+
+    #[must_use]
+    pub fn effective_night_mode_for_uid(&self, uid: u32) -> i32 {
+        self.app_night_modes
+            .get(&uid)
+            .copied()
+            .unwrap_or(self.night_mode)
+    }
+
+    #[must_use]
+    pub fn ui_mode_for_uid(&self, uid: u32) -> i32 {
+        ui_mode_for_night_mode(self.effective_night_mode_for_uid(uid))
+    }
+
+    pub fn take_pending_app_ui_mode(&mut self) -> Option<(u32, i32)> {
+        self.pending_app_ui_mode.take()
     }
 
     #[must_use]
@@ -1923,9 +1957,35 @@ impl ServiceObject for UiModeService {
                     .push(method.name.clone());
                 vec![]
             }
+            "setApplicationNightMode" => {
+                let mode = int_arg(args, 0);
+                match mode {
+                    MODE_NIGHT_AUTO | MODE_NIGHT_NO | MODE_NIGHT_YES => {
+                        let uid = acos_parcel::calling_uid();
+                        let ui_mode = {
+                            let mut state =
+                                self.state.lock().unwrap_or_else(|e| e.into_inner());
+                            state.mutations.push(method.name.clone());
+                            state.set_application_night_mode(uid, mode)
+                        };
+                        self.sync_wms(ui_mode);
+                        vec![]
+                    }
+                    MODE_NIGHT_CUSTOM => {
+                        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        state.mutations.push(method.name.clone());
+                        return Err(unsupported(interface, method));
+                    }
+                    other => {
+                        return Err(ServiceError::android(
+                            crate::exception::EX_ILLEGAL_ARGUMENT,
+                            format!("Unknown mode: {other}"),
+                        ));
+                    }
+                }
+            }
             "setNightModeCustomType"
             | "setAttentionModeThemeOverlay"
-            | "setApplicationNightMode"
             | "enableCarMode"
             | "disableCarMode"
             | "disableCarModeByCallingPackage"

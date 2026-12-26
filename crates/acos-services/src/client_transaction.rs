@@ -1051,7 +1051,7 @@ impl AtmsState {
                 state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .ui_mode()
+                    .ui_mode_for_uid(app.uid as u32)
             },
         );
         let config = process_configuration_with_ui_mode(ui_mode);
