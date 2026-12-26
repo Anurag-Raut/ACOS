@@ -1336,6 +1336,64 @@ impl ServiceObject for DeviceIdleService {
     }
 }
 
+/// Descriptor of `android.os.IDeviceIdentifiersPolicyService`.
+pub const DEVICE_IDENTIFIERS_DESCRIPTOR: &str = "android.os.IDeviceIdentifiersPolicyService";
+const DEVICE_IDENTIFIERS_GET_SERIAL: u32 = 1;
+const DEVICE_IDENTIFIERS_GET_SERIAL_FOR_PACKAGE: u32 = 2;
+const DEVICE_IDENTIFIERS_UNKNOWN: &str = "unknown";
+
+/// `android.os.IDeviceIdentifiersPolicyService`: no app on ACOS holds the
+/// privileged `READ_PRIVILEGED_PHONE_STATE` permission, so every serial query
+/// answers `Build.UNKNOWN` (`"unknown"`) exactly like stock Android.
+#[derive(Debug, Default)]
+pub struct DeviceIdentifiersService;
+
+impl DeviceIdentifiersService {
+    /// New handler.
+    #[must_use]
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl ServiceObject for DeviceIdentifiersService {
+    fn call(
+        &mut self,
+        interface: &str,
+        method: &MethodInfo,
+        _args: &[Value],
+    ) -> Result<CallResult> {
+        Err(unsupported(interface, method))
+    }
+
+    fn raw_transact(
+        &mut self,
+        interface: &str,
+        code: u32,
+        data: &mut acos_parcel::Parcel,
+        reply: &mut acos_parcel::Parcel,
+    ) -> Result<bool> {
+        if interface != DEVICE_IDENTIFIERS_DESCRIPTOR {
+            return Ok(false);
+        }
+        match code {
+            DEVICE_IDENTIFIERS_GET_SERIAL => {
+                crate::exception::write_no_exception(reply);
+                reply.write_string16_opt(Some(DEVICE_IDENTIFIERS_UNKNOWN))?;
+                Ok(true)
+            }
+            DEVICE_IDENTIFIERS_GET_SERIAL_FOR_PACKAGE => {
+                let _ = data.read_string16_lenient();
+                let _ = data.read_string16_lenient();
+                crate::exception::write_no_exception(reply);
+                reply.write_string16_opt(Some(DEVICE_IDENTIFIERS_UNKNOWN))?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // ILocationManager ("location")
 // ---------------------------------------------------------------------------

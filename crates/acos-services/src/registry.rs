@@ -160,6 +160,10 @@ pub const NAMES: &[(&str, &str)] = &[
         "com.android.internal.appwidget.IAppWidgetService",
     ),
     ("deviceidle", "android.os.IDeviceIdleController"),
+    (
+        "device_identifiers",
+        "android.os.IDeviceIdentifiersPolicyService",
+    ),
 ];
 
 /// Names in [`NAMES`] that are backed by an **aux** binder rather than a service
@@ -759,6 +763,11 @@ pub fn install_with_handles_and_insets(
         "deviceidle",
         crate::extras::DEVICEIDLE_DESCRIPTOR,
         Box::new(crate::extras::DeviceIdleService::new()),
+    );
+    host.register_dynamic_named(
+        "device_identifiers",
+        crate::extras::DEVICE_IDENTIFIERS_DESCRIPTOR,
+        Box::new(crate::extras::DeviceIdentifiersService::new()),
     );
     host.register_dynamic_named(
         "uri_grants",
