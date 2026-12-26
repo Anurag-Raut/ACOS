@@ -276,6 +276,40 @@ const TIMERS_SHIM_SOURCE: &str = r#"
 })();
 "#;
 
+const DAMAGE_SHIM_SOURCE: &str = r#"
+(() => {
+  if (window.__acosDamageWatch) return;
+  let last = 0;
+  let timer = null;
+  const report = () => {
+    timer = null;
+    const now = performance.now();
+    if (now - last < 16) {
+      timer = setTimeout(report, Math.ceil(16 - (now - last)));
+      return;
+    }
+    last = now;
+    if (typeof window.__acos_webapi === 'function') {
+      try { window.__acos_webapi(JSON.stringify({ kind: 'damage' })); } catch (e) {}
+    }
+  };
+  const schedule = () => {
+    if (timer === null) timer = setTimeout(report, 0);
+  };
+  const watch = () => {
+    if (!document) return;
+    new MutationObserver(schedule).observe(document, {
+      subtree: true, childList: true, attributes: true, characterData: true,
+    });
+    window.addEventListener('load', schedule);
+    window.addEventListener('resize', schedule);
+  };
+  Object.defineProperty(window, '__acosDamageWatch', { value: true });
+  if (document.documentElement) watch();
+  else window.addEventListener('DOMContentLoaded', watch, { once: true });
+})();
+"#;
+
 const TIMERS_PAUSED_SOURCE: &str = "if (typeof window.__acosSetTimersPaused === 'function') window.__acosSetTimersPaused(true);";
 const TIMERS_RESUMED_SOURCE: &str = "if (typeof window.__acosSetTimersPaused === 'function') window.__acosSetTimersPaused(false);";
 const TIMERS_CALL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -987,6 +1021,7 @@ impl View {
     pub(super) fn install_webapi_shims(&self) -> Result<()> {
         for source in [
             TIMERS_SHIM_SOURCE,
+            DAMAGE_SHIM_SOURCE,
             GEOLOCATION_SHIM_SOURCE,
             PERMISSION_SHIM_SOURCE,
             FULLSCREEN_SHIM_SOURCE,
