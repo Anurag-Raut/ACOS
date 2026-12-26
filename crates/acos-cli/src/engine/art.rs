@@ -5387,6 +5387,17 @@ impl ArtSession {
         baseline_tree: Option<serde_json::Value>,
         timeout_ms: Option<u64>,
     ) -> Result<(), BackendError> {
+        self.request_tree_params_with(settle, pixels, baseline_tree, timeout_ms, false)
+    }
+
+    fn request_tree_params_with(
+        &mut self,
+        settle: &str,
+        pixels: bool,
+        baseline_tree: Option<serde_json::Value>,
+        timeout_ms: Option<u64>,
+        text_boxes: bool,
+    ) -> Result<(), BackendError> {
         let started = Instant::now();
         let t0 = m5_now_us();
         if settle == "strict" {
@@ -5399,6 +5410,9 @@ impl ArtSession {
         }
         if !pixels {
             request["pixels"] = serde_json::json!(false);
+        }
+        if text_boxes && settle == "fast" {
+            request["text_boxes"] = serde_json::json!(true);
         }
         // SE2b: one-shot sample floor. The guest's fast tree refuses to answer
         // with a sample at or below it (`NO_FRESH_TREE`), which is what proves a
@@ -6392,6 +6406,15 @@ impl ArtSession {
         settle: &'static str,
         pixels: bool,
     ) -> Result<UiTree, BackendError> {
+        self.tree_with_settle_pixels_boxes(settle, pixels, false)
+    }
+
+    pub fn tree_with_settle_pixels_boxes(
+        &mut self,
+        settle: &'static str,
+        pixels: bool,
+        text_boxes: bool,
+    ) -> Result<UiTree, BackendError> {
         let settle = match settle {
             "fast" => "fast",
             "content" => "content",
@@ -6401,7 +6424,7 @@ impl ArtSession {
             self.content_settle()?;
             return self.require_cached_tree();
         }
-        self.request_tree_with(settle, pixels)?;
+        self.request_tree_params_with(settle, pixels, None, None, text_boxes)?;
         self.require_cached_tree()
     }
 

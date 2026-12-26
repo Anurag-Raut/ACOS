@@ -5552,6 +5552,7 @@ struct ClearTextOutcome {
 struct ProbeSample {
     seq: u64,
     tree: serde_json::Value,
+    text_layouts: bool,
     /// The resumed Activity class name reported by the guest process, when non-empty.
     activity: Option<String>,
     /// Host wall clock when the line was parsed.
@@ -7660,6 +7661,10 @@ fn drain_tee_lines<R: std::io::Read>(
                             object.insert("windows".into(), windows.clone());
                         }
                     }
+                    let text_layouts = value
+                        .get("text_layouts")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     if p3_enabled() {
                         // Guest traversal + tree JSON build (`emit_us`), guest
                         // stamp at JSON build (`time`), and host receipt after
@@ -7857,6 +7862,7 @@ fn drain_tee_lines<R: std::io::Read>(
                         let sample = ProbeSample {
                             seq,
                             tree,
+                            text_layouts,
                             activity,
                             at_ms,
                             generation,
@@ -12263,10 +12269,20 @@ impl SettleContext<'_> {
         probe_state: &Arc<std::sync::Mutex<ProbeState>>,
         reset: bool,
     ) -> bool {
+        self.request_probe_with_layouts(live, probe_state, reset, false)
+    }
+
+    fn request_probe_with_layouts(
+        &mut self,
+        live: &acos_services::registry::LiveHandles,
+        probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+        reset: bool,
+        layouts: bool,
+    ) -> bool {
         let foreground = live
             .top_process
             .load(std::sync::atomic::Ordering::Relaxed);
-        self.request_probe_of(foreground, probe_state, reset)
+        self.request_probe_of(foreground, probe_state, reset, layouts)
     }
 
     fn request_probe_of(
@@ -12274,11 +12290,13 @@ impl SettleContext<'_> {
         process: u32,
         probe_state: &Arc<std::sync::Mutex<ProbeState>>,
         reset: bool,
+        layouts: bool,
     ) -> bool {
-        let line: &[u8] = if reset {
-            b"PROBE RESET\n"
-        } else {
-            b"PROBE\n"
+        let line: &[u8] = match (reset, layouts) {
+            (true, true) => b"PROBE RESET LAYOUTS\n",
+            (false, true) => b"PROBE LAYOUTS\n",
+            (true, false) => b"PROBE RESET\n",
+            (false, false) => b"PROBE\n",
         };
         if process == 0 {
             return write_guest_probe(self.guest_stdin, probe_state, line);
@@ -12749,12 +12767,14 @@ fn wait_for_fast_tree(
     deadline: Instant,
     min_probe_seq: u64,
     await_frame: bool,
+    want_text_boxes: bool,
 ) -> FastTreeEnd {
     let entry_generation = latest_generation(live);
     let (unsupported_baseline, _) = latest_unsupported(probe_state);
     let base_seq = latest_probe(probe_state).map(|p| p.seq).unwrap_or(0);
     let mut requested = false;
     let mut blocked_ask = Instant::now();
+    let mut layout_ask = Instant::now();
     let wake = settle_wake(probe_state);
     let mut seen = 0u64;
     loop {
@@ -12771,13 +12791,19 @@ fn wait_for_fast_tree(
         if let Some(ref probe) = probe {
             if probe_usable_for_fast_tree(probe, entry_generation, min_probe_seq)
                 && (!requested || probe.seq > base_seq)
+                && (!want_text_boxes || probe.text_layouts)
             {
                 let read = await_frame
                     .then(|| read_bound(live, probe, |state| state.latest_frame_metadata()));
                 let block = read.as_ref().and_then(|(block, _)| *block);
                 if block.is_some() && Instant::now() < deadline {
                     if blocked_ask.elapsed() >= Duration::from_millis(20) {
-                        ctx.request_probe(live, probe_state, false);
+                        ctx.request_probe_with_layouts(
+                            live,
+                            probe_state,
+                            false,
+                            want_text_boxes,
+                        );
                         blocked_ask = Instant::now();
                     }
                     cgroup.sample();
@@ -12800,8 +12826,15 @@ fn wait_for_fast_tree(
         }
         if !requested {
             requested = true;
-            ctx.request_probe(live, probe_state, true);
+            ctx.request_probe_with_layouts(live, probe_state, true, want_text_boxes);
             trace_host(probe_state, "fast-tree requested an immediate guest probe");
+        }
+        if want_text_boxes
+            && probe.as_ref().is_none_or(|p| !p.text_layouts)
+            && layout_ask.elapsed() >= Duration::from_millis(20)
+        {
+            ctx.request_probe_with_layouts(live, probe_state, false, true);
+            layout_ask = Instant::now();
         }
         if Instant::now() >= deadline {
             return FastTreeEnd::Timeout {
@@ -13684,7 +13717,7 @@ fn settle_host_pip(
             }
             Some((tag, _, at)) if tag == process && at.elapsed() < Duration::from_millis(50) => {}
             _ => {
-                ctx.request_probe_of(process, probe_state, false);
+                ctx.request_probe_of(process, probe_state, false, false);
                 asked = Some((process, seq, Instant::now()));
             }
         }
@@ -14892,6 +14925,11 @@ fn interactive_serve(
                     .get("await_frame")
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(false);
+                let want_text_boxes = request
+                    .get("text_boxes")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+                    && mode == SettleMode::Fast;
                 let mut fast_read: Option<FrameRead> = None;
                 let mut tree_timeout: Option<SettleTiming> = None;
                 // G3f1: how a successful strict settle bound the reply (a fully
@@ -14922,6 +14960,7 @@ fn interactive_serve(
                         deadline,
                         min_probe_seq,
                         await_frame,
+                        want_text_boxes,
                     ) {
                         FastTreeEnd::Ready(probe, read) => {
                             fast_read = read;

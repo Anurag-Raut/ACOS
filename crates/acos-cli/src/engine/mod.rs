@@ -21,7 +21,7 @@
 use std::path::Path;
 
 use acos_protocol::commands::{KeyName, ResetScope};
-use acos_protocol::ui::{Bounds, UiNode, UiTree};
+use acos_protocol::ui::{Bounds, TextLayoutBox, UiNode, UiTree};
 use acos_protocol::{Backend as ProtocolBackend, ErrorCode, Fidelity, FrameMeta, Selector};
 use acos_verify::backend::{Capabilities, LaunchRequest};
 use acos_verify::{
@@ -2249,6 +2249,69 @@ fn ui_node_from_json(value: &serde_json::Value, depth: usize) -> UiNode {
         .get("occluded")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    if !node.password {
+        if let Some(boxes) = value.get("text_boxes").and_then(|v| v.as_array()) {
+            let mut paragraphs = 0usize;
+            let mut links = 0usize;
+            for item in boxes {
+                let Some(kind) = item.get("kind").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if kind != "paragraph" && kind != "link" {
+                    continue;
+                }
+                if kind == "paragraph" {
+                    if paragraphs >= 64 {
+                        continue;
+                    }
+                } else if links >= 64 {
+                    continue;
+                }
+                let Some(bounds) = item
+                    .get("bounds")
+                    .and_then(|v| {
+                        v.as_str()
+                            .and_then(parse_bounds)
+                            .or_else(|| {
+                                v.as_array().and_then(|raw| {
+                                    let nums: Vec<i32> = raw
+                                        .iter()
+                                        .filter_map(|n| n.as_i64().and_then(|n| i32::try_from(n).ok()))
+                                        .collect();
+                                    (nums.len() == 4).then(|| Bounds::new(
+                                        nums[0], nums[1], nums[2], nums[3],
+                                    ))
+                                })
+                            })
+                    })
+                    .filter(|b| b.is_valid() && b.width() > 0 && b.height() > 0)
+                else {
+                    continue;
+                };
+                let text = item
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let url = item
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if kind == "paragraph" {
+                    paragraphs += 1;
+                } else {
+                    links += 1;
+                }
+                node.text_boxes.push(TextLayoutBox {
+                    kind: kind.to_string(),
+                    bounds,
+                    text,
+                    url,
+                });
+            }
+        }
+    }
     node.visible_bounds = visible_bounds;
     node.enabled = value
         .get("enabled")
@@ -2449,6 +2512,58 @@ mod tests {
         assert_eq!(wire["nodes"][0]["children"][0]["virtual"], serde_json::json!(true));
         assert!(wire["nodes"][0]["children"][1].get("virtual").is_none());
         assert!(wire["nodes"][0]["children"][1].get("webview").is_none());
+    }
+
+    #[test]
+    fn ui_tree_parses_text_boxes_caps_them_and_drops_password_boxes() {
+        let boxes: Vec<serde_json::Value> = (0..70)
+            .flat_map(|i| {
+                [
+                    serde_json::json!({
+                        "kind": "paragraph",
+                        "bounds": format!("[0,{i}][100,{}]", i + 10),
+                        "text": format!("paragraph {i}")
+                    }),
+                    serde_json::json!({
+                        "kind": "link",
+                        "bounds": format!("[0,{i}][100,{}]", i + 10),
+                        "text": format!("link {i}"),
+                        "url": "https://example.com"
+                    }),
+                ]
+            })
+            .collect();
+        let value = serde_json::json!({
+            "nodes": [{
+                "class": "android.widget.TextView",
+                "text": "Long",
+                "bounds": "[0,0][100,2000]",
+                "visibility": 0,
+                "text_boxes": boxes,
+                "children": []
+            }, {
+                "class": "android.widget.EditText",
+                "text": "secret",
+                "password": true,
+                "bounds": "[0,2000][100,2100]",
+                "visibility": 0,
+                "text_boxes": [{
+                    "kind": "paragraph",
+                    "bounds": "[0,2000][100,2100]",
+                    "text": "secret"
+                }],
+                "children": []
+            }]
+        });
+        let frame = FrameMeta::new(1, "2026-11-11T00:00:00Z", "req", 1080, 2400, 420, "h", true);
+        let tree = ui_tree_from_json("app", frame, &value).unwrap();
+        let boxes = &tree.nodes[0].text_boxes;
+        assert_eq!(boxes.len(), 128);
+        assert_eq!(boxes[0].kind, "paragraph");
+        assert_eq!(boxes[1].kind, "link");
+        assert_eq!(boxes[1].url, "https://example.com");
+        assert_eq!(boxes[1].bounds, Bounds::new(0, 0, 100, 10));
+        assert!(tree.nodes[1].text_boxes.is_empty());
     }
 
     #[test]

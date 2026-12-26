@@ -4432,11 +4432,16 @@ fn observe_tree(
     // default and unchanged; `fast` is for inspection/navigation, labelled in
     // the reply, and never accepted by an assertion.
     let settle = requested_settle_or(args, session.default_verb_settle())?;
+    let text_boxes = args
+        .get("text_boxes")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let t_begin = m5_now_us();
-    // FB2c item 6: a screenshot is captured by the same traversal as the tree,
-    // so the two cannot disagree about which frame is on screen.
-    let tree =
-        session.tree_with_settle_pixels(settle, !matches!(screenshot, ScreenshotRequest::None))?;
+    let tree = session.tree_with_settle_pixels_boxes(
+        settle,
+        !matches!(screenshot, ScreenshotRequest::None),
+        text_boxes,
+    )?;
     let t_tree = m5_now_us();
     let shaped = shaped_tree(artifacts, &tree, max_nodes, args);
     let t_end = m5_now_us();
@@ -8136,6 +8141,24 @@ fn node_json_full(node: &UiNode) -> Value {
     }
     if node.webview {
         value["webview"] = json!(true);
+    }
+    if !node.text_boxes.is_empty() {
+        value["text_boxes"] = json!(
+            node.text_boxes
+                .iter()
+                .map(|b| {
+                    let mut item = json!({
+                        "kind": b.kind,
+                        "bounds": b.bounds.to_string(),
+                        "text": b.text,
+                    });
+                    if !b.url.is_empty() {
+                        item["url"] = json!(b.url);
+                    }
+                    item
+                })
+                .collect::<Vec<_>>()
+        );
     }
     value
 }

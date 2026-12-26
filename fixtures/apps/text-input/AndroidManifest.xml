@@ -51,6 +51,9 @@
             android:exported="true"
             android:windowSoftInputMode="adjustPan|stateHidden" />
         <activity
+            android:name=".LongTextActivity"
+            android:exported="true" />
+        <activity
             android:name=".KeyboardNothingActivity"
             android:exported="true"
             android:windowSoftInputMode="adjustNothing|stateHidden" />

@@ -192,6 +192,7 @@ fn identity_sample(seq: u64, session: &str, tag: u32, generation: u64) -> ProbeS
         activity: None,
         seq,
         tree: serde_json::json!({"nodes": []}),
+        text_layouts: false,
         at_ms: 1,
         generation: 0,
         session: Some(session.to_string()),

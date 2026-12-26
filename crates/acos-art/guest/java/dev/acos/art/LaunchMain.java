@@ -5,10 +5,16 @@ import android.app.Instrumentation;
 import android.content.ComponentName;
 import android.content.pm.ApplicationInfo;
 import android.content.res.Configuration;
+import android.graphics.Path;
+import android.graphics.RectF;
 import android.os.Bundle;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.Parcel;
+import android.text.Layout;
+import android.text.Spanned;
+import android.text.style.ClickableSpan;
+import android.text.style.URLSpan;
 import android.view.View;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityNodeProvider;
@@ -1261,6 +1267,7 @@ public final class LaunchMain {
     /** P3b: wakeup for the probe thread, so a host request is not a 50 ms wait. */
     static final Object sProbeWake = new Object();
     static boolean sProbeRequested = false;
+    static boolean sProbeTextLayouts = false;
     /**
      * CR1FIX #20: count of host WINDOW commands the guest has finished
      * processing, and how many of those failed. Bumped only AFTER the new bounds
@@ -4539,10 +4546,15 @@ public final class LaunchMain {
                     while ((line = reader.readLine()) != null) {
                         String word = line.trim();
                         if (word.equalsIgnoreCase("PROBE")
-                                || word.equalsIgnoreCase("PROBE RESET")) {
+                                || word.equalsIgnoreCase("PROBE RESET")
+                                || word.equalsIgnoreCase("PROBE LAYOUTS")
+                                || word.equalsIgnoreCase("PROBE RESET LAYOUTS")) {
                             synchronized (sProbeWake) {
-                                if (word.equalsIgnoreCase("PROBE RESET")) {
+                                if (word.toUpperCase().startsWith("PROBE RESET")) {
                                     sDirtyWindowReset = true;
+                                }
+                                if (word.toUpperCase().endsWith("LAYOUTS")) {
+                                    sProbeTextLayouts = true;
                                 }
                                 sProbeRequested = true;
                                 sProbeWake.notifyAll();
@@ -5120,6 +5132,11 @@ public final class LaunchMain {
 
     static void emitProbe(Object activity, long seq, String cause) throws Throwable {
         long probeStart = System.nanoTime();
+        final boolean includeTextLayouts;
+        synchronized (sProbeWake) {
+            includeTextLayouts = sProbeTextLayouts;
+            sProbeTextLayouts = false;
+        }
         if (sDirtyWindowReset) {
             sDirtyWindowReset = false;
             sRecentDirtyRegions.clear();
@@ -5217,7 +5234,8 @@ public final class LaunchMain {
                 walk.prepareOccluded(walk.layout.size());
                 markOcclusionTree(root, 0, origin, java.util.Collections.<int[]>emptyList(),
                         true, walk);
-                appendViewJson(root, one, budget, truncated, label, origin, walk);
+                appendViewJson(root, one, budget, truncated, label, origin, walk,
+                        includeTextLayouts);
             } catch (Throwable t) {
                 // A probe must never disturb the app; skip one bad window, but
                 // say which window failed and why (W36).
@@ -5242,7 +5260,8 @@ public final class LaunchMain {
                 walk.prepareOccluded(walk.layout.size());
                 markOcclusionTree((View) decor, 0, origin, java.util.Collections.<int[]>emptyList(),
                         true, walk);
-                appendViewJson((View) decor, one, budget, truncated, "main", origin, walk);
+                appendViewJson((View) decor, one, budget, truncated, "main", origin, walk,
+                        includeTextLayouts);
             } catch (Throwable t) {
                 probeError("decor-fallback", seq, "main", t);
                 return;
@@ -5279,6 +5298,9 @@ public final class LaunchMain {
         } catch (Throwable ignored) {
         }
         j.append(",\"activity\":\"").append(jesc(activityName)).append('"');
+        if (includeTextLayouts) {
+            j.append(",\"text_layouts\":true");
+        }
         if (sControlSession != null && !sControlSession.isEmpty()) {
             j.append(",\"session\":\"").append(jesc(sControlSession)).append('"');
         }
@@ -6501,8 +6523,222 @@ public final class LaunchMain {
                 ? java.util.Collections.<int[]>emptyList() : covers.subtree;
     }
 
+    static boolean appendTextLayoutBox(StringBuilder boxes, boolean[] first, String kind,
+            float l, float t, float r, float b, float baseX, float baseY,
+            int clipL, int clipT, int clipR, int clipB, String text, String url) {
+        int left = (int) Math.floor(baseX + l);
+        int top = (int) Math.floor(baseY + t);
+        int right = (int) Math.ceil(baseX + r);
+        int bottom = (int) Math.ceil(baseY + b);
+        if (left < clipL) left = clipL;
+        if (top < clipT) top = clipT;
+        if (right > clipR) right = clipR;
+        if (bottom > clipB) bottom = clipB;
+        if (right <= left || bottom <= top) return false;
+        if (!first[0]) boxes.append(',');
+        first[0] = false;
+        boxes.append("{\"kind\":\"").append(kind).append('"')
+                .append(",\"bounds\":\"[").append(left).append(',').append(top).append("][")
+                .append(right).append(',').append(bottom).append("]\"")
+                .append(",\"text\":\"").append(jesc(text == null ? "" : text)).append('"');
+        if (url != null && !url.isEmpty()) {
+            boxes.append(",\"url\":\"").append(jesc(url)).append('"');
+        }
+        boxes.append('}');
+        return true;
+    }
+
+    static void appendTextLayoutBoxes(TextView tv, StringBuilder out, int[] screen,
+            int[] visibleRect) {
+        Layout layout = tv.getLayout();
+        if (layout == null) return;
+        CharSequence raw = layout.getText();
+        if (raw == null) raw = tv.getText();
+        if (raw == null) return;
+        int len = raw.length();
+        if (len == 0) return;
+        int cpLeft = tv.getCompoundPaddingLeft();
+        int cpTop = tv.getCompoundPaddingTop();
+        int cpRight = tv.getCompoundPaddingRight();
+        int cpBottom = tv.getCompoundPaddingBottom();
+        int extTop = tv.getExtendedPaddingTop();
+        int extBottom = tv.getExtendedPaddingBottom();
+        int scrollX = tv.getScrollX();
+        int scrollY = tv.getScrollY();
+        int width = tv.getWidth();
+        int height = tv.getHeight();
+        int vspace = height - cpBottom - cpTop;
+        int maxScrollY = layout.getHeight() - vspace;
+        int drawL = screen[0] + cpLeft;
+        int drawR = screen[0] + width - cpRight;
+        int drawT = screen[1] + (scrollY == 0 ? 0 : extTop);
+        int drawB = screen[1] + height - (scrollY == maxScrollY ? 0 : extBottom);
+        int clipL = Math.max(drawL, visibleRect[0]);
+        int clipT = Math.max(drawT, visibleRect[1]);
+        int clipR = Math.min(drawR, visibleRect[2]);
+        int clipB = Math.min(drawB, visibleRect[3]);
+        if (clipR <= clipL || clipB <= clipT) return;
+        float baseX = screen[0] + cpLeft - scrollX;
+        float baseY = screen[1] + tv.getTotalPaddingTop() - scrollY;
+        int[] starts = new int[64];
+        int[] ends = new int[64];
+        int stored = 0;
+        int total = 0;
+        int pStart = 0;
+        for (int i = 0; i <= len; i++) {
+            if (i == len || raw.charAt(i) == '\n') {
+                int end = i;
+                while (end > pStart && raw.charAt(end - 1) == '\r') end--;
+                if (end > pStart) {
+                    total++;
+                    if (stored < 64) {
+                        starts[stored] = pStart;
+                        ends[stored] = end;
+                        stored++;
+                    }
+                }
+                pStart = i + 1;
+            }
+        }
+        StringBuilder boxes = new StringBuilder();
+        boolean[] first = new boolean[]{true};
+        int lineCount = layout.getLineCount();
+        if (total >= 2) {
+            for (int i = 0; i < stored; i++) {
+                int start = starts[i];
+                int end = ends[i];
+                int firstLine = layout.getLineForOffset(start);
+                int lastLine = layout.getLineForOffset(end - 1);
+                if (firstLine < 0) firstLine = 0;
+                if (lastLine >= lineCount) lastLine = lineCount - 1;
+                float l = Float.MAX_VALUE;
+                float t = Float.MAX_VALUE;
+                float r = -Float.MAX_VALUE;
+                float b = -Float.MAX_VALUE;
+                boolean any = false;
+                for (int line = firstLine; line <= lastLine; line++) {
+                    float ll = layout.getLineLeft(line);
+                    float lr = layout.getLineRight(line);
+                    if (lr < ll) {
+                        float swap = ll;
+                        ll = lr;
+                        lr = swap;
+                    }
+                    float lt = layout.getLineTop(line);
+                    float lb = layout.getLineBottom(line);
+                    if (lr > ll && lb > lt) {
+                        if (ll < l) l = ll;
+                        if (lr > r) r = lr;
+                        if (lt < t) t = lt;
+                        if (lb > b) b = lb;
+                        any = true;
+                    }
+                }
+                if (any) {
+                    String text = raw.subSequence(start, end).toString();
+                    appendTextLayoutBox(boxes, first, "paragraph", l, t, r, b,
+                            baseX, baseY, clipL, clipT, clipR, clipB, text, "");
+                }
+            }
+        }
+        if (raw instanceof Spanned) {
+            Spanned spanned = (Spanned) raw;
+            ClickableSpan[] spans = null;
+            try {
+                spans = spanned.getSpans(0, len, ClickableSpan.class);
+            } catch (Throwable ignored) {
+            }
+            int links = 0;
+            if (spans != null) {
+                for (int si = 0; si < spans.length && links < 64; si++) {
+                    ClickableSpan span = spans[si];
+                    if (span == null) continue;
+                    int s = spanned.getSpanStart(span);
+                    int e = spanned.getSpanEnd(span);
+                    if (s < 0) s = 0;
+                    if (e > len) e = len;
+                    if (s >= len || e <= s) continue;
+                    String linkText = raw.subSequence(s, e).toString();
+                    String url = "";
+                    if (span instanceof URLSpan) {
+                        try {
+                            String u = ((URLSpan) span).getURL();
+                            if (u != null) url = u;
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    int firstLine = layout.getLineForOffset(s);
+                    int lastLine = layout.getLineForOffset(e - 1);
+                    if (firstLine < 0) firstLine = 0;
+                    if (lastLine >= lineCount) lastLine = lineCount - 1;
+                    for (int line = firstLine; line <= lastLine && links < 64; line++) {
+                        int lineStart = layout.getLineStart(line);
+                        int lineEnd = layout.getLineEnd(line);
+                        int visibleEnd = layout.getLineVisibleEnd(line);
+                        int segStart = Math.max(s, lineStart);
+                        int segEnd = Math.min(e, lineEnd);
+                        if (visibleEnd < segEnd) segEnd = visibleEnd;
+                        if (segEnd <= segStart) continue;
+                        float lineL = layout.getLineLeft(line);
+                        float lineR = layout.getLineRight(line);
+                        if (lineR < lineL) {
+                            float swap = lineL;
+                            lineL = lineR;
+                            lineR = swap;
+                        }
+                        float lineT = layout.getLineTop(line);
+                        float lineB = layout.getLineBottom(line);
+                        float l = 0f;
+                        float t = 0f;
+                        float r = 0f;
+                        float b = 0f;
+                        boolean hasPath = false;
+                        try {
+                            Path path = new Path();
+                            layout.getSelectionPath(segStart, segEnd, path);
+                            RectF rf = new RectF();
+                            path.computeBounds(rf, true);
+                            if (rf.right > rf.left && rf.bottom > rf.top) {
+                                l = rf.left;
+                                t = rf.top;
+                                r = rf.right;
+                                b = rf.bottom;
+                                hasPath = true;
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        if (!hasPath) {
+                            float x1 = layout.getPrimaryHorizontal(segStart);
+                            float x2 = layout.getPrimaryHorizontal(segEnd);
+                            l = Math.min(x1, x2);
+                            r = Math.max(x1, x2);
+                            t = lineT;
+                            b = lineB;
+                            if (r <= l) {
+                                l = lineL;
+                                r = lineR;
+                            }
+                        }
+                        if (l < lineL) l = lineL;
+                        if (r > lineR) r = lineR;
+                        if (t < lineT) t = lineT;
+                        if (b > lineB) b = lineB;
+                        if (r <= l || b <= t) continue;
+                        if (appendTextLayoutBox(boxes, first, "link", l, t, r, b,
+                                baseX, baseY, clipL, clipT, clipR, clipB, linkText, url)) {
+                            links++;
+                        }
+                    }
+                }
+            }
+        }
+        if (boxes.length() > 0) {
+            out.append(",\"text_boxes\":[").append(boxes).append(']');
+        }
+    }
+
     static void appendViewJson(View v, StringBuilder out, int[] budget, boolean[] truncated,
-            String window, int[] rootOrigin, OcclusionWalk occluded) {
+            String window, int[] rootOrigin, OcclusionWalk occluded, boolean textLayouts) {
         if (budget[0]-- <= 0) {
             truncated[0] = true;
             return;
@@ -6702,6 +6938,12 @@ public final class LaunchMain {
         if (v instanceof android.webkit.WebView) {
             out.append(",\"webview\":true");
         }
+        if (textLayouts && v instanceof TextView && !password && hasVisibleRect && visible) {
+            try {
+                appendTextLayoutBoxes((TextView) v, out, screen, visibleRect);
+            } catch (Throwable ignored) {
+            }
+        }
         StringBuilder kids = new StringBuilder();
         boolean first = true;
         if (v instanceof ViewGroup) {
@@ -6716,7 +6958,8 @@ public final class LaunchMain {
                     break;
                 }
                 StringBuilder one = new StringBuilder();
-                appendViewJson(child, one, budget, truncated, window, rootOrigin, occluded);
+                appendViewJson(child, one, budget, truncated, window, rootOrigin, occluded,
+                        textLayouts);
                 if (one.length() == 0) continue;
                 if (!first) kids.append(',');
                 kids.append(one);

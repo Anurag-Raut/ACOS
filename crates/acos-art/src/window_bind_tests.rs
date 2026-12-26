@@ -1070,6 +1070,7 @@ fn a_fast_launch_waits_for_the_frame_of_its_first_tree() {
                 Instant::now() + Duration::from_millis(if draw { 5_000 } else { 60 }),
                 0,
                 await_frame,
+                false,
             );
             match end {
                 FastTreeEnd::Ready(probe, read) => (probe.seq, read),

@@ -435,8 +435,17 @@ acos view: http://127.0.0.1:54321/?t=<token>
   `data-testid` (full Android resource id when present), `role` (derived from the
   Android class), `aria-label` (class, text or content description, id, bounds,
   and activity), and `data-android-class` / `data-resource-id` / `data-bounds` /
-  `data-activity`. Password field text (`password: true`) is never exposed in the
-  DOM or `/api/tree` responses. Refreshes reconcile elements in place by stable
+  `data-activity`. Long `TextView`s with two or more paragraphs also get one
+  `role="paragraph"` box per paragraph and one `role="link"` box per line of
+  each `ClickableSpan`/`URLSpan`, with `data-kind`, `data-url`, and the URL in
+  `aria-label`. Boxes come from the real `android.text.Layout` (lines, scroll,
+  padding, gravity, RTL), clipped to the visible part, capped at 64 paragraphs
+  and 64 links per view. Link boxes sit above paragraph boxes above the
+  `TextView`; the `TextView` stays selectable where no child covers it. The
+  extra tree work runs only for `/api/tree` (`text_boxes: true`), never for
+  normal observe/MCP tree reads. Compose text semantics have no `Layout`, so
+  they get no child boxes. Password field text (`password: true`) and its
+  `text_boxes` are never exposed in the DOM or `/api/tree` responses. Refreshes reconcile elements in place by stable
   key (window + class + resource id, or tree path) so picked elements stay
   connected across animations and foreign hover classes (such as Paseo's
   `__paseo-hover`) survive updates; activity or orientation changes clear stale
