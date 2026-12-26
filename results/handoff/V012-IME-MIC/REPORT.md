@@ -6,13 +6,13 @@
 |---|---|---|
 | A. On-screen keyboard | Done | Phone geometry 883 px portrait / 686 px landscape at 1080x2400, 420 dpi. Insets, adjust modes, dialog, services frame, tree, picture and `acos view` agree. Taps in the keyboard area never reach the app. |
 | A. Old toolbar state | Done | `ui set_ime_mode` selects `full`/`phone`/`soft` or `toolbar`/`hardware`. Toolbar is 48 dp. |
-| B. Microphone input | Done (Java `AudioRecord` / `IAudioRecord`) | Attaches on first use. Source is silence or a validated WAV. Converts rate, channels and format. Paces in real time. Supports once or loop. Reports source, state and frames read. |
-| B. Permission and status | Done | API 34 `RECORD_AUDIO` errors match the emulator. `IPermissionChecker` answers from the runtime permission store. `getActiveRecordingConfigurations` lists live records. |
-| B. Open items | Listed below | `MediaRecorder` crashes in the JNI listener during stop. AAudio/OpenSL input stays `UNSUPPORTED_ANDROID_API`. Speech recognizer is not built. |
-| Tests | Pass | `acos-services` 1815 passed, `acos-wm` 128 passed, CLI/MCP/protocol 516 passed. All keyboard and sound scenarios match expectation. |
+| B. Microphone input | Done (Java `AudioRecord` / `MediaRecorder`) | Attaches on first use. Source is silence or a validated WAV. Converts rate, channels and format. Paces in real time. Supports once or loop. Reports source, state and frames read. `MediaRecorder` records 3GP/AMR-NB, MP4/AAC and OGG/Opus, with pause, resume and `getMaxAmplitude`. |
+| B. Permission and status | Done | API 34 `RECORD_AUDIO` errors match the emulator. `IPermissionChecker` answers from the runtime permission store. `getActiveRecordingConfigurations` lists live records. `MediaRecorder.setAudioSource` throws `RuntimeException: setAudioSource failed.` without permission. |
+| B. Open items | Listed below | AAudio/OpenSL input stays `UNSUPPORTED_ANDROID_API`. Speech recognizer is not built. Two F-Droid recorders stay blocked on missing system components. |
+| Tests | Pass | `acos-services` 156 suites: 1845 passed, 0 failed, 3 ignored. `acos-wm` 128 passed, CLI/MCP/protocol 516 passed. All 29 audio and media positives pass; 17 negative twins fail with `ASSERTION_FAILED`. |
 | Workability | Pass | Tier 0: 7/7. Tier 1: 46 items, 28 pass, 18 pinned negative twins fail as pinned, 0 failed. |
 | Counter benchmark | No regression | 5 launches each: wall p50 1154 ms before, 1155 ms after. Peak RSS p50 643.5 MiB before, 643.6 MiB after. |
-| F-Droid recorders | 1 of 3 works | `com.dimowner.audiorecorder` records and plays the WAV source. The other two hit missing ACOS APIs. |
+| F-Droid recorders | 1 of 3 works | `com.dimowner.audiorecorder` records M4a with `MediaRecorder` and saves the file. `org.fossify.voicerecorder` is blocked at its folder picker. `com.zygisk_enc.RecorderX` is blocked at screen capture. |
 
 ## Part A: keyboard
 
@@ -69,6 +69,18 @@
   - Without the permission, `AudioRecord.Builder` throws `UnsupportedOperationException: Cannot create AudioRecord`.
   - The direct constructor leaves state 0.
   - `startRecording()` throws `IllegalStateException: startRecording() called on an uninitialized AudioRecord.`
+  - `MediaRecorder.setAudioSource` throws `RuntimeException: setAudioSource failed.` and creates no recording.
+- `MediaRecorder` with `AudioSource.MIC`:
+  - It prepares, starts, pauses, resumes, stops and reports `getMaxAmplitude` from the same microphone source.
+  - Output formats are 3GP/AMR-NB, MP4/AAC and OGG/Opus through the stock software encoders.
+  - Zero-sample root cause: `AudioSource::onMoreData` dropped buffers because `AudioRecord::getTimestamp` returned an invalid timestamp. `record.rs` now publishes the shared-memory `ExtendedTimestampQueue` on every pump that writes frames, using the same 13-word layout and sequence protocol as `sink.rs`.
+  - Stop-crash root cause: `JNIMediaRecorderListener::notify` and its destructor call `AndroidRuntime::getJNIEnv()` on the unattached `MP4WtrAudTrkThr` thread. `render_shim.c` now interposes `_ZN7android14AndroidRuntime9getJNIEnvEv`, and `acos_media_shim.cpp` falls back to `AttachCurrentThread` with a thread-key detach.
+  - The fixture decodes each file with `MediaExtractor` and the stock `MediaCodec` decoder, then measures frequency, duration, RMS and peak.
+  - Live decoded results:
+    - 3GP/AMR-NB: `bytes=4800 amp=4094 mime=audio/3gpp codec=c2.android.amrnb.decoder rate=8000 ch=1 frames=7840 durMs=980 freq=440 rms=2473 peak=4024 eos=true`.
+    - MP4/AAC: `bytes=4618 amp=4094 mime=audio/mp4a-latm codec=c2.android.aac.decoder rate=8000 ch=1 frames=7168 durMs=896 freq=444 rms=2065 peak=4212 eos=true`.
+    - OGG/Opus: `bytes=2405 amp=4094 mime=audio/opus codec=c2.android.opus.decoder rate=48000 ch=1 frames=46989 durMs=978 freq=441 rms=2533 peak=4384 eos=true`.
+    - Pause/resume 3GP: `bytes=4480 amp=4094 mime=audio/3gpp codec=c2.android.amrnb.decoder rate=8000 ch=1 frames=6240 durMs=780 freq=441 rms=2408 peak=5728 eos=true`.
 - `IPermissionChecker` is a new raw Binder service. It answers from the shared runtime permission store and uses the calling UID.
 - `AudioRecord.getMinBufferSize` uses API 34 results:
   - 16 kHz mono PCM16: 1024.
@@ -80,8 +92,9 @@
   - Records sound, measures RMS, peak and frequency, and shows the result.
   - Test WAV files are generated by `tools/build/gen-media-fixtures.sh`. No binary WAV is in git.
 - New scenarios:
-  - Positive: `audio-record-silence`, `audio-record-tone`, `audio-record-conversion`, `audio-record-loop`, `audio-record-permission-refused`, `audio-record-file-playback`, `audio-record-min-buffer`, `audio-record-min-buffer-playback`.
-  - Negative: `audio-record-tone-wrong`, `audio-record-loop-wrong`, `audio-record-permission-wrong`, `audio-record-min-buffer-wrong`.
+  - Positive: `audio-record-silence`, `audio-record-tone`, `audio-record-conversion`, `audio-record-loop`, `audio-record-permission-refused`, `audio-record-file-playback`, `audio-record-min-buffer`, `audio-record-min-buffer-playback`, `audio-record-mediarecorder-3gp`, `audio-record-mediarecorder-aac`, `audio-record-mediarecorder-ogg`, `audio-record-mediarecorder-pause`.
+  - Negative: `audio-record-tone-wrong`, `audio-record-loop-wrong`, `audio-record-permission-wrong`, `audio-record-min-buffer-wrong`, `audio-record-mediarecorder-3gp-wrong`, `audio-record-mediarecorder-aac-wrong`, `audio-record-mediarecorder-permission-wrong`.
+  - `audio-record-permission-refused` also checks the `MediaRecorder` permission exception.
 - Live WAV measurements:
   - `sample.wav` 16 kHz mono: RMS 2895, peak 4094, 440 Hz.
   - `sample.wav` 44.1 kHz stereo: RMS 2896, peak 4095, 440 Hz.
@@ -105,16 +118,17 @@ No check was weakened to pass.
 
 | Check | Result |
 |---|---|
-| `cargo test -p acos-services --lib media_playback` | 58 passed |
+| `cargo test -p acos-services --lib media_playback` | 59 passed |
 | `cargo test -p acos-services --test media_playback_first_use` | 8 passed |
 | `cargo test -p acos-services --lib modules::permissions` | 4 passed |
-| `cargo test -p acos-services` | 147 suites: 1815 passed, 0 failed, 3 ignored |
+| `cargo test -p acos-services` | 156 suites: 1845 passed, 0 failed, 3 ignored |
 | `cargo test -p acos-wm` | 9 suites: 128 passed, 0 failed |
 | `cargo test -p acos-mcp -p acos-protocol -p acos-cli` | 13 suites: 516 passed, 0 failed, 12 ignored |
 | `cargo test -p acos-art` | 4 suites: 389 passed, 1 failed, 1 ignored |
-| AGENTS rule 5 doc tests | Pass: `acos-mcp` docs, guide and documentation_args; `acos-services` modules_doc |
+| AGENTS rule 5 doc tests | Pass: `acos-mcp` docs, guide and documentation_args (19 passed); `acos-services` modules_doc (in the full suite) |
 | Keyboard and IME scenarios | 7 positives pass. 6 negative twins fail with `ASSERTION_FAILED`. |
-| Sound and microphone scenarios | 9 positives pass. 5 negative twins fail with `ASSERTION_FAILED`. |
+| Audio-record scenarios | 12 positives pass. 7 negative twins fail with `ASSERTION_FAILED`. |
+| Media scenarios | 17 positives pass. 10 negative twins fail with `ASSERTION_FAILED`. |
 | `tools/verify/workability.sh --tier 0 --profile release` | 7/7 checks pass |
 | `tools/verify/workability.sh --tier 1 --profile release` | 46 items: 28 pass, 18 pinned negative twins fail as pinned, 0 failed |
 | `tools/verify/check-layout.sh` | Pass |
@@ -142,23 +156,19 @@ The change is inside host noise.
 
 | App | Result | Detail |
 |---|---|---|
-| `com.dimowner.audiorecorder` | Pass | Permission grant works. It records 3 s with `sample.wav` selected. It writes a 526 kB WAV with 440 Hz waveform. `set_microphone sample.wav` shows `recording=true` and `active_records=1`. |
-| `org.fossify.voicerecorder` | Blocked | It crashes at startup or permission result on missing `IUriGrantsManager.getUriPermissions` (NPE). It is not a microphone pass. |
-| `com.zygisk_enc.RecorderX` | Blocked | It launches and accepts the permission grant. Screen recording crashes on missing `MediaProjectionPermissionActivity`. It is not a microphone pass. |
+| `com.dimowner.audiorecorder` | Pass | Permission grant works. With `sample.wav` selected it records 14 s of M4a through `MediaRecorder`; `c2.android.aac.encoder` starts, `set_microphone` shows `recording=true` and `active_records=1`, and MediaScanner indexes `/storage/emulated/0/Documents/AudioRecorder/Record-1.m4a`. The UI shows the saved record and Play control. |
+| `org.fossify.voicerecorder` | Blocked | It launches and grants `RECORD_AUDIO` without the earlier `IUriGrantsManager` NPE. The folder picker cannot confirm a folder because the `com.android.externalstorage.documents` provider is missing (`Failed to find provider info`); tapping OK ends the guest before recording. It is not a microphone pass. |
+| `com.zygisk_enc.RecorderX` | Blocked | It launches and accepts `RECORD_AUDIO` and `CAMERA`. START RECORDING crashes with `ActivityNotFoundException` for `com.android.systemui.media.MediaProjectionPermissionActivity`. It is not a microphone pass. |
 
 ## Open list
 
-- `MediaRecorder` with microphone source:
-  - Permission check passes. The stock `c2.android.amrnb.encoder` starts.
-  - `JNIMediaRecorderListener::notify` crashes with SIGSEGV during stop because of a null `jclass`.
-  - The app sees 0 recorded samples. `MediaRecorder` remains unsupported.
-  - The fixture button for MediaRecorder is exploratory and is not a committed scenario.
-- AAudio input: `media.aaudio` has no service. It returns `UNSUPPORTED_ANDROID_API`.
+- `MediaRecorder` supports 3GP/AMR-NB, MP4/AAC and OGG/Opus with `AudioSource.MIC`. Other output formats and encoders are not tested.
+- AAudio input: `media.aaudio` has no service. It returns `UNSUPPORTED_ANDROID_API`. No tested recorder app needs it; the tested apps use `AudioRecord` or `MediaRecorder`.
 - OpenSL ES input and other native AAudio input paths are not implemented separately.
 - Speech recognition is not built. It stays on this open list.
 - F-Droid blockers:
-  - `IUriGrantsManager.getUriPermissions` service is missing.
-  - `MediaProjectionPermissionActivity` is missing.
+  - `com.android.externalstorage.documents` provider is missing for the Fossify folder picker.
+  - `MediaProjectionPermissionActivity` is missing for RecorderX screen capture.
 - No real Host microphone is opened in any path.
 
 ## Commits
@@ -172,5 +182,6 @@ The change is inside host noise.
 | `a8edc171b` | feat: answer IPermissionChecker from the runtime permission store |
 | `73888519d` | docs: describe microphone source controls and limits |
 | `d112b49e3` | docs: set status HEAD to the current work branch |
+| `e0a140cc8` | feat: support MediaRecorder microphone recording |
 
 Report and tests are local and not pushed. No PR was created.

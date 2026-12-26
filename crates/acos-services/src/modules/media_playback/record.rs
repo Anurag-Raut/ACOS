@@ -6,6 +6,8 @@ const RECORD_TICK: Duration = Duration::from_millis(10);
 const RECORD_MAX_CATCH_UP: Duration = Duration::from_secs(1);
 const OFF_SAMPLE_RATE: u64 = 0x14;
 const OFF_MINIMUM: u64 = 0x0c;
+const OFF_TIMESTAMP_SEQ: u64 = 0x3c;
+const OFF_TIMESTAMP: u64 = 0x40;
 const OFF_BUFFER_SIZE: u64 = 0xa8;
 const CBLK_FLAG_OVERRUN: u32 = 0x100;
 
@@ -449,6 +451,7 @@ pub(super) struct AudioRecordRecord {
     pub(super) frames_produced: u64,
     pub(super) frames_read: u64,
     pub(super) overruns: u64,
+    pub(super) timestamp_seq: u32,
 }
 
 impl AudioRecordRecord {
@@ -624,8 +627,27 @@ impl AudioRecordRecord {
         }
         self.timeline = self.timeline.saturating_add(due);
         if written > 0 {
+            self.publish_timestamp(now);
             self.wake_client();
         }
+    }
+
+    fn publish_timestamp(&mut self, now: Instant) {
+        let monotonic = super::sink::clock_ns(rustix::time::ClockId::Monotonic);
+        let boot_offset = super::sink::clock_ns(rustix::time::ClockId::Boottime) - monotonic;
+        let real_now = super::sink::sink_now();
+        let time_ns = monotonic - real_now.saturating_duration_since(now).as_nanos() as i64;
+        let pos = i64::from(self.server_pos);
+        let words = [
+            0, pos, 0, pos, 0, -1, time_ns, -1, time_ns, -1, 0, boot_offset, 0,
+        ];
+        let bytes: Vec<u8> = words.iter().flat_map(|w: &i64| w.to_le_bytes()).collect();
+        self.write_cblk_u32(OFF_TIMESTAMP_SEQ, self.timestamp_seq.wrapping_add(1));
+        if let Some(file) = self.cblk_file.as_ref() {
+            let _ = file.write_all_at(&bytes, OFF_TIMESTAMP);
+        }
+        self.timestamp_seq = self.timestamp_seq.wrapping_add(2);
+        self.write_cblk_u32(OFF_TIMESTAMP_SEQ, self.timestamp_seq);
     }
 
     pub(super) fn to_json(&self) -> JsonValue {
@@ -806,6 +828,7 @@ mod tests {
             frames_produced: 0,
             frames_read: 0,
             overruns: 0,
+            timestamp_seq: 0,
         };
         rec.init_cblk();
         let t0 = Instant::now();

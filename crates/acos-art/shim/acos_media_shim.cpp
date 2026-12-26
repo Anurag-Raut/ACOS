@@ -1,5 +1,6 @@
 #include <android/log.h>
 #include <dlfcn.h>
+#include <jni.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -179,6 +180,55 @@ void* stagefright_handle() {
     }
     pthread_mutex_unlock(&g_stagefright_lock);
     return handle;
+}
+
+pthread_mutex_t g_runtime_lock = PTHREAD_MUTEX_INITIALIZER;
+void* g_runtime = nullptr;
+JavaVM* g_detach_vm = nullptr;
+pthread_key_t g_detach_key;
+pthread_once_t g_detach_key_once = PTHREAD_ONCE_INIT;
+
+void* android_runtime_handle() {
+    void* handle = __atomic_load_n(&g_runtime, __ATOMIC_ACQUIRE);
+    if (handle) return handle;
+    pthread_mutex_lock(&g_runtime_lock);
+    handle = __atomic_load_n(&g_runtime, __ATOMIC_ACQUIRE);
+    if (!handle) {
+        handle = dlopen("/system/lib64/libandroid_runtime.so", RTLD_NOW | RTLD_GLOBAL);
+        if (!handle) handle = dlopen("libandroid_runtime.so", RTLD_NOW | RTLD_GLOBAL);
+        __atomic_store_n(&g_runtime, handle, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&g_runtime_lock);
+    return handle;
+}
+
+void detach_current_thread(void*) {
+    JavaVM* vm = __atomic_load_n(&g_detach_vm, __ATOMIC_ACQUIRE);
+    if (!vm) return;
+    JNIEnv* env = nullptr;
+    if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_OK) {
+        vm->DetachCurrentThread();
+    }
+}
+
+void create_detach_key() {
+    pthread_key_create(&g_detach_key, detach_current_thread);
+}
+
+JavaVM* runtime_java_vm(void* runtime) {
+    auto get_vm = reinterpret_cast<JavaVM* (*)()>(
+        dlsym(runtime, "_ZN7android14AndroidRuntime9getJavaVMEv"));
+    if (get_vm) {
+        JavaVM* vm = get_vm();
+        if (vm) return vm;
+    }
+    auto get_vms = reinterpret_cast<jint (*)(JavaVM**, jsize, jsize*)>(
+        dlsym(runtime, "JNI_GetCreatedJavaVMs"));
+    if (!get_vms) return nullptr;
+    JavaVM* vm = nullptr;
+    jsize count = 0;
+    if (get_vms(&vm, 1, &count) != JNI_OK || count < 1) return nullptr;
+    return vm;
 }
 
 void preload_swcodec_apex() {
@@ -565,6 +615,25 @@ std::shared_ptr<Codec2Client::InputSurface> Codec2Client::CreateInputSurface(con
     if (!fn) return surface;
     fn(g_client_sp->get(), &surface);
     return surface;
+}
+
+extern "C" JNIEnv* acos_android_get_jni_env()
+    __asm__("_ZN7android14AndroidRuntime9getJNIEnvEv");
+extern "C" JNIEnv* acos_android_get_jni_env() {
+    void* runtime = android_runtime_handle();
+    if (!runtime) return nullptr;
+    auto real = reinterpret_cast<JNIEnv* (*)()>(
+        dlsym(runtime, "_ZN7android14AndroidRuntime9getJNIEnvEv"));
+    JNIEnv* env = real ? real() : nullptr;
+    if (env) return env;
+    JavaVM* vm = runtime_java_vm(runtime);
+    if (!vm) return nullptr;
+    if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_OK) return env;
+    if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return nullptr;
+    __atomic_store_n(&g_detach_vm, vm, __ATOMIC_RELEASE);
+    pthread_once(&g_detach_key_once, create_detach_key);
+    pthread_setspecific(g_detach_key, reinterpret_cast<void*>(1));
+    return env;
 }
 
 const std::string& Codec2Client::getServiceName() const {
