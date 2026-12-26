@@ -2880,9 +2880,10 @@ class MainFlowTest(unittest.TestCase):
     # `launch(n)` returns the n-th launch reply: a result dict, or "timeout". `error` in the
     # dict makes the launch fail with that code.
     def _main(self, reply=None, inked=(), launch=None, names=("A",), environ=None, flags=(),
-              png=None, calls=None, shot_pngs=None):
+              png=None, calls=None, shot_pngs=None, shot_replies=None, settle_retries=0):
         envs, launches = [], []
         shot_calls = [0]
+        reply_calls = [0]
 
         def pixel(x, y):
             for x1, y1, x2, y2 in ((0, 0, 40, 40), *inked):
@@ -2913,7 +2914,12 @@ class MainFlowTest(unittest.TestCase):
                         "code": result["error"], "details": {
                             "session_exit_path": str(frames / "session-exit.json")}}}, "", False
             elif "observe" in args:
-                result = settled(dict(reply or {"tree": {"nodes": [self.BUTTON]}}))
+                base = dict(reply or {"tree": {"nodes": [self.BUTTON]}})
+                if "--screenshot" in args and shot_replies is not None:
+                    index = min(reply_calls[0], len(shot_replies) - 1)
+                    base = dict(shot_replies[index])
+                    reply_calls[0] += 1
+                result = settled(base)
                 if "--screenshot" in args:
                     shot = Path(args[args.index("--screenshot") + 1])
                     if shot_pngs is not None:
@@ -2936,6 +2942,8 @@ class MainFlowTest(unittest.TestCase):
                 rows.append("%s\tC\t%s\t\t" % (name, tmp / (name + ".apk")))
             (tmp / "apps.tsv").write_text("\n".join(rows))
             with mock.patch.object(mod, "REPO", tmp), mock.patch.object(mod, "run_cli", cli), \
+                    mock.patch.object(mod, "OBSERVATION_SETTLE_RETRIES", settle_retries), \
+                    mock.patch.object(mod, "OBSERVATION_SETTLE_POLL_SECS", 0.0), \
                     mock.patch.dict(mod.os.environ, environ or {"ACOS_ART_BOOT_IMAGE": "lz4"}), \
                     redirect_stdout(out):
                 mod.main(["--acos", str(tmp / "acos"), "--manifest", str(tmp / "apps.tsv"),
@@ -3045,6 +3053,16 @@ class MainFlowTest(unittest.TestCase):
         app = doc["apps"][0]
         self.assertEqual((app["result"], app["code"]),
                          ("degraded", "OBSERVATION_UNSETTLED"))
+
+    def test_unsettled_queue_that_settles_on_reobserve_works(self):
+        queue = {"tree": {"nodes": [self.BUTTON]},
+                 "settle": {"settled": False, "reason": "queue",
+                            "animating": False, "bound": "timeout"}}
+        settled_reply = {"tree": {"nodes": [self.BUTTON]}}
+        doc, *_ = self._main(shot_replies=[queue, settled_reply], settle_retries=2)
+        app = doc["apps"][0]
+        self.assertEqual((app["result"], app["code"]), ("works", "-"))
+        self.assertNotIn("periodic_queue", app)
 
     def test_endless_animation_with_bound_frame_still_works(self):
         doc, *_ = self._main({"tree": {"nodes": [self.BUTTON]},

@@ -395,6 +395,9 @@ MIN_GLYPH_LINE_PX = 21
 TARGET_WAIT_SECS = 6.0
 TARGET_POLL_SECS = 0.25
 PLACEHOLDER_SETTLE_TIMEOUT_MS = 3000
+OBSERVATION_SETTLE_RETRIES = 6
+OBSERVATION_SETTLE_WAIT_SECS = 10.0
+OBSERVATION_SETTLE_POLL_SECS = 0.25
 ENDLESS_ANIMATION_FRAME_COUNT = 3
 ENDLESS_ANIMATION_MIN_SPAN_SECS = 2.0
 
@@ -2422,49 +2425,66 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
             if bad is not None:
                 final_result = bad[0]
                 return bad
-        shot_path = screenshot_path(env, entry.get("name"))
-        shot_path.unlink(missing_ok=True)
-        rc, shot_env, shot_err, shot_to = run_cli(
-            acos, ["session", "observe", "--session", "s_cli", "--screenshot",
-                   str(shot_path), "--tree", "--full", "--json"], env,
-            min(timeout, 120))
-        ok, code, message = env_status(shot_env, shot_to)
-        if not ok:
-            record_envelope(evidence, shot_env, code, message or shot_err)
-            final_result = "degraded"
-            return "degraded", classify(code, message, "degraded"), one_line(
-                message or shot_err)
-        observation_problem = last_observation_problem(shot_env)
-        unsettled_only = (
-            observation_problem is not None and last_observation_only_unsettled(shot_env))
-        if observation_problem is not None and not unsettled_only:
-            final_result = "degraded"
-            return "degraded", "OBSERVATION_UNSETTLED", observation_problem
-        placeholder = placeholder or has_placeholder_frame(
-            shot_env.get("result", shot_env))
-        shot_nodes = tree_nodes(shot_env)
-        bad = initial_outcome(len(shot_nodes), placeholder)
-        if bad is not None:
-            final_result = bad[0]
-            return bad
-        unchecked = []
-        other_window = []
-        paint_nodes, problem = paint_check_tree(shot_env)
-        bad = blank_webview_outcome(
-            paint_nodes, shot_path, None, unchecked, other_window)
-        if unchecked:
-            evidence["native_text_unchecked"] = unchecked
-        if other_window:
-            evidence["native_text_in_covered_window"] = other_window
-        if bad is None and problem:
-            bad = "degraded", "TEXT_UNVERIFIED", problem
-        if bad is not None:
-            final_result = bad[0]
-            return bad
-        periodic = None
-        if unsettled_only:
+        settle_retries_used = 0
+        settle_wait_started = None
+        while True:
+            shot_path = screenshot_path(env, entry.get("name"))
+            shot_path.unlink(missing_ok=True)
+            rc, shot_env, shot_err, shot_to = run_cli(
+                acos, ["session", "observe", "--session", "s_cli", "--screenshot",
+                       str(shot_path), "--tree", "--full", "--json"], env,
+                min(timeout, 120))
+            ok, code, message = env_status(shot_env, shot_to)
+            if not ok:
+                record_envelope(evidence, shot_env, code, message or shot_err)
+                final_result = "degraded"
+                return "degraded", classify(code, message, "degraded"), one_line(
+                    message or shot_err)
+            observation_problem = last_observation_problem(shot_env)
+            unsettled_only = (
+                observation_problem is not None and last_observation_only_unsettled(shot_env))
+            if observation_problem is not None and not unsettled_only:
+                final_result = "degraded"
+                return "degraded", "OBSERVATION_UNSETTLED", observation_problem
+            placeholder = placeholder or has_placeholder_frame(
+                shot_env.get("result", shot_env))
+            shot_nodes = tree_nodes(shot_env)
+            bad = initial_outcome(len(shot_nodes), placeholder)
+            if bad is not None:
+                final_result = bad[0]
+                return bad
+            unchecked = []
+            other_window = []
+            paint_nodes, problem = paint_check_tree(shot_env)
+            bad = blank_webview_outcome(
+                paint_nodes, shot_path, None, unchecked, other_window)
+            if unchecked:
+                evidence["native_text_unchecked"] = unchecked
+            else:
+                evidence.pop("native_text_unchecked", None)
+            if other_window:
+                evidence["native_text_in_covered_window"] = other_window
+            else:
+                evidence.pop("native_text_in_covered_window", None)
+            if bad is None and problem:
+                bad = "degraded", "TEXT_UNVERIFIED", problem
+            if bad is not None:
+                final_result = bad[0]
+                return bad
+            if not unsettled_only:
+                break
+            now = time.monotonic()
+            if settle_wait_started is None:
+                settle_wait_started = now
+            if (settle_retries_used < OBSERVATION_SETTLE_RETRIES
+                    and now - settle_wait_started < OBSERVATION_SETTLE_WAIT_SECS):
+                settle_retries_used += 1
+                if OBSERVATION_SETTLE_POLL_SECS > 0:
+                    time.sleep(OBSERVATION_SETTLE_POLL_SECS)
+                continue
             samples = sample_endless_animation_frames(acos, env, entry, timeout)
             animation = prove_endless_animation(samples) if samples else None
+            periodic = None
             if animation is None and samples:
                 periodic = prove_periodic_queue(samples)
             if (animation is None and periodic is None) or samples is None \
@@ -2475,8 +2495,7 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
                 evidence["endless_animation"] = animation
             else:
                 evidence["periodic_queue"] = periodic
-        outcome = final_outcome(len(shot_nodes), placeholder, taps)
-        if unsettled_only:
+            outcome = final_outcome(len(shot_nodes), placeholder, taps)
             if animation is not None:
                 outcome = outcome[0], outcome[1], "%s; endless animation: %s %s (%d frames)" % (
                     outcome[2], animation["node"], animation["bounds"], animation["frames"])
@@ -2484,6 +2503,9 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
                 outcome = outcome[0], outcome[1], (
                     "%s; static UI with periodic app queue (%d frames)" % (
                         outcome[2], periodic["frames"]))
+            final_result = outcome[0]
+            return outcome
+        outcome = final_outcome(len(shot_nodes), placeholder, taps)
         final_result = outcome[0]
         return outcome
     finally:
