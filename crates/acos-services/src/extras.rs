@@ -235,6 +235,96 @@ pub(crate) fn caller_owns_package(pms: Option<&Arc<Mutex<PmsState>>>, package: &
         .any(|name| name == package)
 }
 
+fn mark_appwidget_provider_inherited(
+    pms: &Arc<Mutex<PmsState>>,
+    caller_uid: u32,
+    package: &str,
+    component: &str,
+) -> bool {
+    let Ok(uid) = i32::try_from(caller_uid) else {
+        return false;
+    };
+    let mut state = pms
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut changed = false;
+    for record in &mut state.packages {
+        if record.app.uid != uid {
+            continue;
+        }
+        for provider in &mut record.widget_providers {
+            if provider.package != package || provider.component != component {
+                continue;
+            }
+            if let Parcelable::Ordered { values, .. } = &mut provider.info {
+                if let Some(field) = values.get_mut(23) {
+                    *field = Value::Bool(true);
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// `AppWidgetServiceImpl.notifyProviderInheritance`: refuse the call when the
+/// caller does not own a listed component's package, and otherwise mark the
+/// matching installed providers as extended from `AppWidgetProvider`.
+pub(crate) fn notify_provider_inheritance(
+    pms: Option<&Arc<Mutex<PmsState>>>,
+    args: &[Value],
+) -> Result<()> {
+    let Some(Value::List(Some(items))) = args.first() else {
+        return Ok(());
+    };
+    let mut components = Vec::with_capacity(items.len());
+    for item in items {
+        let parcelable = match item {
+            Value::Parcelable(parcelable) => parcelable,
+            _ => {
+                return Err(ServiceError::BadRequest {
+                    interface: "com.android.internal.appwidget.IAppWidgetService".into(),
+                    method: "notifyProviderInheritance".into(),
+                    detail: "notifyProviderInheritance expects ComponentName[]".into(),
+                })
+            }
+        };
+        let Parcelable::Ordered { class, values } = parcelable else {
+            return Ok(());
+        };
+        if class != "android.content.ComponentName" || values.len() != 2 {
+            return Err(ServiceError::BadRequest {
+                interface: "com.android.internal.appwidget.IAppWidgetService".into(),
+                method: "notifyProviderInheritance".into(),
+                detail: "notifyProviderInheritance expects ComponentName[]".into(),
+            });
+        }
+        let (Some(package), Some(component)) = (
+            values[0].as_str(),
+            values[1].as_str(),
+        ) else {
+            return Ok(());
+        };
+        components.push((package.to_string(), component.to_string()));
+    }
+    let caller_uid = acos_parcel::calling_uid();
+    for (package, _) in &components {
+        if !caller_owns_package(pms, package) {
+            return Err(ServiceError::Android {
+                code: crate::exception::EX_SECURITY,
+                message: format!("Package {package} does not belong to {caller_uid}"),
+            });
+        }
+    }
+    let Some(pms) = pms else {
+        return Ok(());
+    };
+    for (package, component) in &components {
+        mark_appwidget_provider_inherited(pms, caller_uid, package, component);
+    }
+    Ok(())
+}
+
 /// Authenticate a Binder caller for operations on `package`.
 fn caller_may_act_for_package(pms: Option<&Arc<Mutex<PmsState>>>, package: &str) -> bool {
     caller_owns_package(pms, package)
@@ -1669,6 +1759,13 @@ impl ServiceObject for AppWidgetService {
             if !empty_ids {
                 return Err(unsupported(interface, method));
             }
+            return Ok(CallResult {
+                reply: Vec::new(),
+                deliveries: Vec::new(),
+            });
+        }
+        if method.name == "notifyProviderInheritance" {
+            notify_provider_inheritance(self.pms.as_ref(), args)?;
             return Ok(CallResult {
                 reply: Vec::new(),
                 deliveries: Vec::new(),

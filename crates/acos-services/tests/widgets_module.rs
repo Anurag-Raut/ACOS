@@ -2221,3 +2221,56 @@ fn remote_views_collection_decodes_squashed_application_info_and_rejects_bad_off
         "{error}"
     );
 }
+
+#[test]
+fn notify_provider_inheritance_marks_owned_provider_and_rejects_foreign_caller() {
+    use acos_parcel::registry::{pop_calling_identity, push_calling_identity};
+    use acos_services::exception::EX_SECURITY;
+
+    let (mut host, _registry) = session();
+    install_provider(&mut host, PROVIDER_PACKAGE, PROVIDER_CLASS, 1);
+    let uid = {
+        let pms = host.pms_state().expect("pms state");
+        let mut state = pms.lock().unwrap();
+        let uid = state.packages[0].app.uid;
+        state.uid_packages.push((uid, PROVIDER_PACKAGE.to_string()));
+        uid as u32
+    };
+    let args = vec![Value::List(Some(vec![Value::TypedObject(
+        component_parcelable(PROVIDER_PACKAGE, PROVIDER_CLASS),
+    )]))];
+    fn inherited(host: &mut ServiceHost) -> Option<bool> {
+        host.pms_state()
+            .expect("pms state")
+            .lock()
+            .unwrap()
+            .packages[0]
+            .widget_providers[0]
+            .info
+            .field(23)
+            .and_then(Value::as_bool)
+    }
+
+    push_calling_identity(uid + 1, 2000);
+    let error = invoke(&mut host, "notifyProviderInheritance", &args)
+        .expect_err("foreign caller must be refused");
+    pop_calling_identity();
+    match error {
+        ServiceError::Android { code, message } => {
+            assert_eq!(code, EX_SECURITY);
+            assert_eq!(
+                message,
+                format!("Package {PROVIDER_PACKAGE} does not belong to {}", uid + 1)
+            );
+        }
+        other => panic!("expected SecurityException, got {other:?}"),
+    }
+    assert_eq!(inherited(&mut host), Some(false));
+
+    push_calling_identity(uid, 2000);
+    let reply = invoke(&mut host, "notifyProviderInheritance", &args)
+        .expect("owned package may notify inheritance");
+    pop_calling_identity();
+    assert!(reply.is_empty());
+    assert_eq!(inherited(&mut host), Some(true));
+}
