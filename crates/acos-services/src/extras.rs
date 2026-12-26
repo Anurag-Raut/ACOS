@@ -847,6 +847,48 @@ impl ServiceObject for ShortcutService {
                 // (it has no rate limiter yet).
                 vec![Value::Bool(true)]
             }
+            "pushDynamicShortcut" => {
+                let package = str_arg(args, 0).unwrap_or_default();
+                self.authorize_package(&package)?;
+                let shortcut = args.get(1).and_then(Value::as_parcelable);
+                let id = match shortcut
+                    .and_then(|s| s.field(0))
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                {
+                    Some(id) => id.to_string(),
+                    None => {
+                        return Err(ServiceError::android(
+                            crate::exception::EX_ILLEGAL_ARGUMENT,
+                            "shortcut ID must not be empty",
+                        ));
+                    }
+                };
+                let declared_package = shortcut
+                    .and_then(|s| s.field(1))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if declared_package != package {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        "shortcut package does not match packageName",
+                    ));
+                }
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st
+                    .immutable_shortcuts
+                    .iter()
+                    .any(|(pkg, immutable)| pkg == &package && immutable == &id)
+                {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        format!("Manifest shortcut ID={id} may not be manipulated via APIs"),
+                    ));
+                }
+                remove_shortcuts(&mut st, &package, std::slice::from_ref(&id));
+                st.shortcuts.push((package, id));
+                Vec::new()
+            }
             "removeDynamicShortcuts"
             | "removeAllDynamicShortcuts"
             | "removeLongLivedShortcuts"

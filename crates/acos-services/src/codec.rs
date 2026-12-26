@@ -156,6 +156,35 @@ pub fn read_args_override(
                 Value::Int(user_id),
             ]))
         }
+        ("android.content.pm.IShortcutService", 24) => {
+            let package = parcel.read_string16()?;
+            let present = parcel.read_int32()?;
+            let shortcut = if present == 0 {
+                Parcelable::Null
+            } else {
+                let _user_id = parcel.read_int32()?;
+                let id = parcel.read_string8()?;
+                let package_name = parcel.read_string8()?;
+                Parcelable::ordered(
+                    "android.content.pm.ShortcutInfo",
+                    vec![Value::Str8(id), Value::Str8(package_name)],
+                )
+            };
+            if parcel.remaining() < 4 {
+                return Err(ServiceError::BadRequest {
+                    interface: interface.to_string(),
+                    method: format!("code {code}"),
+                    detail: "pushDynamicShortcut leaves no room for the user id".into(),
+                });
+            }
+            parcel.set_data_position(parcel.data_size() - 4);
+            let user_id = parcel.read_int32()?;
+            Ok(Some(vec![
+                Value::Str(package),
+                Value::TypedObject(shortcut),
+                Value::Int(user_id),
+            ]))
+        }
         // J1a: `schedule(namespace, JobInfo)`/`enqueue(namespace, JobInfo,
         // JobWorkItem)`: argument 0 is the **namespace** (API 34), not a
         // package. The live service serves these raw (`job_scheduler.rs`, which
