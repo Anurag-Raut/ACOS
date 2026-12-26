@@ -1,15 +1,17 @@
 //! Control-only audio effects of the null audio sink.
 //!
-//! `DynamicsProcessing` exists as an effect object: an app can create it, set
-//! and read back its parameters, enable it and share it between handles, with
-//! AOSP's ownership and priority rules. No sample is ever changed by it, so
-//! every reply that carries a level or a capture names it as not processed.
+//! `DynamicsProcessing` and `Equalizer` exist as effect objects: an app can
+//! create them, set and read back their parameters, enable them and share them
+//! between handles, with AOSP's ownership and priority rules. No sample is ever
+//! changed by them, so every reply that carries a level or a capture names the
+//! effect as not processed.
 
 use super::*;
 
 const EFFECT_DESCRIPTOR: &str = "android.media.IEffect";
 const EFFECT_CLIENT_DESCRIPTOR: &str = "android.media.IEffectClient";
 pub(super) const DYNAMICS_PROCESSING: &str = "DynamicsProcessing";
+const EQUALIZER: &str = "Equalizer";
 
 const TX_EFFECT_ENABLE: u32 = 1;
 const TX_EFFECT_DISABLE: u32 = 2;
@@ -48,18 +50,69 @@ const STATUS_PERMISSION_DENIED: i32 = -1;
 const EFFECT_API_VERSION: i32 = 0x20000;
 /// Insert effect, placed last in the chain, with volume control.
 const EFFECT_FLAGS: i32 = 0x50;
+/// Insert effect, placed first in the chain, with volume control.
+const EQUALIZER_FLAGS: i32 = 0x48;
+
+const EQ_PARAM_NUM_BANDS: u32 = 0;
+const EQ_PARAM_LEVEL_RANGE: u32 = 1;
+const EQ_PARAM_BAND_LEVEL: u32 = 2;
+const EQ_PARAM_CENTER_FREQ: u32 = 3;
+const EQ_PARAM_BAND_FREQ_RANGE: u32 = 4;
+const EQ_PARAM_GET_BAND: u32 = 5;
+const EQ_PARAM_CUR_PRESET: u32 = 6;
+const EQ_PARAM_GET_NUM_OF_PRESETS: u32 = 7;
+const EQ_PARAM_GET_PRESET_NAME: u32 = 8;
+const EQ_PARAM_PROPERTIES: u32 = 9;
+const EQ_BANDS: usize = 5;
+const EQ_LEVEL_MIN: i16 = -1500;
+const EQ_LEVEL_MAX: i16 = 1500;
+const EQ_CUSTOM_PRESET: i32 = -1;
+const EQ_PRESET_COUNT: usize = 10;
+const EQ_BAND_FREQ_RANGE: [[i32; 2]; EQ_BANDS] = [
+    [30_000, 120_000],
+    [120_001, 460_000],
+    [460_001, 1_800_000],
+    [1_800_001, 7_000_000],
+    [7_000_001, 20_000_000],
+];
+const EQ_CENTER_FREQ: [i32; EQ_BANDS] = [60_000, 230_000, 910_000, 3_600_000, 14_000_000];
+const EQ_PRESET_NAMES: [&str; EQ_PRESET_COUNT] = [
+    "Normal",
+    "Classical",
+    "Dance",
+    "Flat",
+    "Folk",
+    "Heavy Metal",
+    "Hip Hop",
+    "Jazz",
+    "Pop",
+    "Rock",
+];
+const EQ_PRESET_GAINS: [[i32; EQ_BANDS]; EQ_PRESET_COUNT] = [
+    [3, 0, 0, 0, 3],
+    [5, 3, -2, 4, 4],
+    [6, 0, 2, 4, 1],
+    [0, 0, 0, 0, 0],
+    [3, 0, 0, 2, -1],
+    [4, 1, 9, 3, 0],
+    [5, 3, 0, 1, 3],
+    [4, 2, -2, 2, 5],
+    [-1, 2, 5, 1, -2],
+    [5, 3, -1, 3, 5],
+];
 
 type Uuid = (u32, u16, u16, u16, [u8; 6]);
 
 const UUID_NULL: Uuid = (0xec71_78ec, 0xe5e1, 0x4432, 0xa3f4, [0x46, 0x57, 0xe6, 0x79, 0x52, 0x10]);
 const DP_TYPE: Uuid = (0x7261_676f, 0x6d75, 0x7369, 0x6364, [0x28, 0xe2, 0xfd, 0x3a, 0xc3, 0x9e]);
 const DP_UUID: Uuid = (0xe0e6_539b, 0x1781, 0x7261, 0x676f, [0x6d, 0x75, 0x73, 0x69, 0x63, 0x40]);
+const EQ_TYPE: Uuid = (0x0bed_4300, 0xddd6, 0x11db, 0x8f34, [0x00, 0x02, 0xa5, 0xd5, 0xc5, 0x1b]);
+const EQ_UUID: Uuid = (0xce77_2f20, 0x847d, 0x11df, 0xbb17, [0x00, 0x02, 0xa5, 0xd5, 0xc5, 0x1b]);
 
 /// The AOSP effect types this Session refuses, by the first word of the type.
 const REFUSED_TYPES: &[(u32, &str)] = &[
     (0xc2e5_d5f0, "EnvironmentalReverb"),
     (0x4738_2d60, "PresetReverb"),
-    (0x0bed_4300, "Equalizer"),
     (0x0634_f220, "BassBoost"),
     (0x37cc_2c00, "Virtualizer"),
     (0x0a8a_bfe0, "AutomaticGainControl"),
@@ -70,6 +123,21 @@ const REFUSED_TYPES: &[(u32, &str)] = &[
     (0xe46b_26a0, "Visualizer"),
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EffectKind {
+    DynamicsProcessing,
+    Equalizer,
+}
+
+impl EffectKind {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::DynamicsProcessing => DYNAMICS_PROCESSING,
+            Self::Equalizer => EQUALIZER,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct EffectHandle {
     id: i32,
@@ -78,15 +146,53 @@ struct EffectHandle {
     client: Option<BinderId>,
 }
 
-/// One `DynamicsProcessing` engine of an audio session. The first handle is
-/// the one in control.
+#[derive(Debug)]
+struct EqualizerState {
+    preset: i32,
+    bands: [i32; EQ_BANDS],
+}
+
+impl Default for EqualizerState {
+    fn default() -> Self {
+        Self {
+            preset: EQ_CUSTOM_PRESET,
+            bands: EQ_PRESET_GAINS[0],
+        }
+    }
+}
+
+impl EqualizerState {
+    fn set_preset(&mut self, preset: usize) {
+        self.preset = preset as i32;
+        self.bands = EQ_PRESET_GAINS[preset];
+    }
+
+    fn set_band(&mut self, band: usize, level: i32) {
+        let rounded = if level > 0 {
+            (level + 50) / 100
+        } else {
+            (level - 50) / 100
+        };
+        self.bands[band] = rounded;
+        self.preset = EQ_CUSTOM_PRESET;
+    }
+
+    fn band_level(&self, band: usize) -> i16 {
+        (self.bands[band] * 100) as i16
+    }
+}
+
+/// One control-only effect of an audio session. The first handle is the one in
+/// control.
 #[derive(Debug)]
 struct Effect {
     id: i32,
+    kind: EffectKind,
     session_id: i32,
     enabled: bool,
     architecture: Option<[u32; 9]>,
     values: BTreeMap<[u32; 3], Vec<u32>>,
+    equalizer: EqualizerState,
     handles: Vec<EffectHandle>,
 }
 
@@ -94,7 +200,7 @@ struct Effect {
 pub(super) struct EffectTable {
     effects: Vec<Effect>,
     next_handle: i32,
-    enabled_since_reset: bool,
+    enabled_since_reset: Vec<&'static str>,
     refs: GuestRefs,
     deliveries: Vec<PendingDelivery>,
 }
@@ -214,6 +320,195 @@ impl Effect {
         0
     }
 
+    fn equalizer_set(&mut self, param: &[u8], value: &[u8]) -> i32 {
+        if param.len() < 4 {
+            return STATUS_BAD_VALUE;
+        }
+        let id = u32::from_le_bytes([param[0], param[1], param[2], param[3]]);
+        match id {
+            EQ_PARAM_CUR_PRESET => {
+                if value.len() < 2 {
+                    return STATUS_BAD_VALUE;
+                }
+                let preset = i32::from(u16::from_le_bytes([value[0], value[1]]));
+                if preset >= EQ_PRESET_COUNT as i32 {
+                    return STATUS_BAD_VALUE;
+                }
+                self.equalizer.set_preset(preset as usize);
+                0
+            }
+            EQ_PARAM_BAND_LEVEL => {
+                if param.len() < 8 || value.len() < 2 {
+                    return STATUS_BAD_VALUE;
+                }
+                let band = i32::from_le_bytes([param[4], param[5], param[6], param[7]]);
+                if !(0..EQ_BANDS as i32).contains(&band) {
+                    return STATUS_BAD_VALUE;
+                }
+                let level = i32::from(i16::from_le_bytes([value[0], value[1]]));
+                self.equalizer.set_band(band as usize, level);
+                0
+            }
+            EQ_PARAM_PROPERTIES => {
+                if value.len() < 2 {
+                    return STATUS_BAD_VALUE;
+                }
+                let preset = i32::from(i16::from_le_bytes([value[0], value[1]]));
+                if preset >= EQ_PRESET_COUNT as i32 {
+                    return STATUS_BAD_VALUE;
+                }
+                if preset >= 0 {
+                    self.equalizer.set_preset(preset as usize);
+                    return 0;
+                }
+                if value.len() < (2 + EQ_BANDS) * 2 {
+                    return STATUS_BAD_VALUE;
+                }
+                let bands = i32::from(i16::from_le_bytes([value[2], value[3]]));
+                if bands != EQ_BANDS as i32 {
+                    return STATUS_BAD_VALUE;
+                }
+                for band in 0..EQ_BANDS {
+                    let at = 4 + band * 2;
+                    let level = i32::from(i16::from_le_bytes([value[at], value[at + 1]]));
+                    self.equalizer.set_band(band, level);
+                }
+                0
+            }
+            _ => STATUS_BAD_VALUE,
+        }
+    }
+
+    fn equalizer_get(
+        &self,
+        id: u32,
+        param: &[u8],
+        requested: usize,
+    ) -> Option<Vec<u8>> {
+        match id {
+            EQ_PARAM_NUM_BANDS => {
+                (requested >= 2).then(|| (EQ_BANDS as u16).to_le_bytes().to_vec())
+            }
+            EQ_PARAM_LEVEL_RANGE => (requested >= 4).then(|| {
+                let mut value = Vec::with_capacity(4);
+                value.extend(EQ_LEVEL_MIN.to_le_bytes());
+                value.extend(EQ_LEVEL_MAX.to_le_bytes());
+                value
+            }),
+            EQ_PARAM_BAND_LEVEL => {
+                if param.len() < 8 || requested < 2 {
+                    return None;
+                }
+                let band = i32::from_le_bytes([param[4], param[5], param[6], param[7]]);
+                let band = usize::try_from(band).ok().filter(|b| *b < EQ_BANDS)?;
+                Some(self.equalizer.band_level(band).to_le_bytes().to_vec())
+            }
+            EQ_PARAM_CENTER_FREQ => {
+                if param.len() < 8 || requested < 4 {
+                    return None;
+                }
+                let band = i32::from_le_bytes([param[4], param[5], param[6], param[7]]);
+                let band = usize::try_from(band).ok().filter(|b| *b < EQ_BANDS)?;
+                Some(EQ_CENTER_FREQ[band].to_le_bytes().to_vec())
+            }
+            EQ_PARAM_BAND_FREQ_RANGE => {
+                if param.len() < 8 || requested < 8 {
+                    return None;
+                }
+                let band = i32::from_le_bytes([param[4], param[5], param[6], param[7]]);
+                let band = usize::try_from(band).ok().filter(|b| *b < EQ_BANDS)?;
+                let mut value = Vec::with_capacity(8);
+                value.extend(EQ_BAND_FREQ_RANGE[band][0].to_le_bytes());
+                value.extend(EQ_BAND_FREQ_RANGE[band][1].to_le_bytes());
+                Some(value)
+            }
+            EQ_PARAM_GET_BAND => {
+                if param.len() < 8 || requested < 2 {
+                    return None;
+                }
+                let frequency = u32::from_le_bytes([param[4], param[5], param[6], param[7]]);
+                let band = if frequency < EQ_BAND_FREQ_RANGE[0][0] as u32 {
+                    -22i32
+                } else if frequency == EQ_BAND_FREQ_RANGE[0][0] as u32 {
+                    0
+                } else {
+                    let mut band = 0usize;
+                    for (index, range) in EQ_BAND_FREQ_RANGE.iter().enumerate() {
+                        if frequency > range[0] as u32 && frequency <= range[1] as u32 {
+                            band = index;
+                        }
+                    }
+                    band as i32
+                };
+                Some((band as u16).to_le_bytes().to_vec())
+            }
+            EQ_PARAM_CUR_PRESET => (requested >= 2)
+                .then(|| (self.equalizer.preset as u16).to_le_bytes().to_vec()),
+            EQ_PARAM_GET_NUM_OF_PRESETS => {
+                (requested >= 2).then(|| (EQ_PRESET_COUNT as u16).to_le_bytes().to_vec())
+            }
+            EQ_PARAM_GET_PRESET_NAME => {
+                if param.len() < 8 || requested < 1 {
+                    return None;
+                }
+                let preset = i32::from_le_bytes([param[4], param[5], param[6], param[7]]);
+                let name = if preset == EQ_CUSTOM_PRESET {
+                    "Custom"
+                } else {
+                    *EQ_PRESET_NAMES.get(usize::try_from(preset).ok()?)?
+                };
+                let mut bytes = name.as_bytes().to_vec();
+                if bytes.len() >= requested {
+                    bytes.truncate(requested - 1);
+                }
+                bytes.push(0);
+                Some(bytes)
+            }
+            EQ_PARAM_PROPERTIES => (requested >= (2 + EQ_BANDS) * 2).then(|| {
+                let mut value = Vec::with_capacity((2 + EQ_BANDS) * 2);
+                value.extend((self.equalizer.preset as i16).to_le_bytes());
+                value.extend((EQ_BANDS as i16).to_le_bytes());
+                for band in 0..EQ_BANDS {
+                    value.extend(self.equalizer.band_level(band).to_le_bytes());
+                }
+                value
+            }),
+            _ => None,
+        }
+    }
+
+    fn equalizer_param_command(
+        &mut self,
+        set: bool,
+        param: &[u8],
+        vsize: usize,
+        value_at: usize,
+        cmd: &[u8],
+    ) -> Vec<u8> {
+        if set {
+            let status = self.equalizer_set(param, &cmd[value_at..value_at + vsize]);
+            return status.to_le_bytes().to_vec();
+        }
+        let mut reply = cmd.to_vec();
+        reply.resize(value_at + vsize, 0);
+        let value = if param.len() >= 4 {
+            let id = u32::from_le_bytes([param[0], param[1], param[2], param[3]]);
+            self.equalizer_get(id, param, vsize)
+        } else {
+            None
+        };
+        match value {
+            Some(value) => {
+                reply.truncate(value_at);
+                reply[..4].copy_from_slice(&0i32.to_le_bytes());
+                reply[8..12].copy_from_slice(&(value.len() as u32).to_le_bytes());
+                reply.extend(value);
+            }
+            None => reply[..4].copy_from_slice(&STATUS_BAD_VALUE.to_le_bytes()),
+        }
+        reply
+    }
+
     /// Run `SET_PARAM` or `GET_PARAM` on an `effect_param_t` block: status,
     /// parameter size, value size, then the parameter padded to four bytes and
     /// the value. Returns the reply, or the status when the block is not valid.
@@ -234,7 +529,11 @@ impl Effect {
         if end > limit || cmd.len() < PARAM_HEADER_BYTES + psize || (set && max_reply != 4) {
             return Err(STATUS_BAD_VALUE);
         }
-        let param = words(&cmd[PARAM_HEADER_BYTES..PARAM_HEADER_BYTES + psize]);
+        let param_bytes = &cmd[PARAM_HEADER_BYTES..PARAM_HEADER_BYTES + psize];
+        if self.kind == EffectKind::Equalizer {
+            return Ok(self.equalizer_param_command(set, param_bytes, vsize, value_at, cmd));
+        }
+        let param = words(param_bytes);
         let shape = param.first().and_then(|p| param_shape(*p));
         let mut key = [0u32; 3];
         for (slot, word) in key.iter_mut().zip(&param) {
@@ -275,6 +574,7 @@ impl EffectTable {
     fn create(
         &mut self,
         effect_id: i32,
+        kind: EffectKind,
         session_id: i32,
         priority: i32,
         client: Option<BinderId>,
@@ -289,15 +589,21 @@ impl EffectTable {
         if let Some(client) = client {
             self.refs.hold(client);
         }
-        let index = match self.effects.iter().position(|e| e.session_id == session_id) {
+        let index = match self
+            .effects
+            .iter()
+            .position(|e| e.session_id == session_id && e.kind == kind)
+        {
             Some(index) => index,
             None => {
                 self.effects.push(Effect {
                     id: effect_id,
+                    kind,
                     session_id,
                     enabled: false,
                     architecture: None,
                     values: BTreeMap::new(),
+                    equalizer: EqualizerState::default(),
                     handles: Vec::new(),
                 });
                 self.effects.len() - 1
@@ -352,12 +658,18 @@ impl EffectTable {
     pub(super) fn clear(&mut self) {
         self.remove_handles(|_| true);
         self.deliveries.clear();
-        self.enabled_since_reset = false;
+        self.enabled_since_reset.clear();
     }
 
     /// Start a new measurement: only an effect that is enabled now counts.
     pub(super) fn reset(&mut self) {
-        self.enabled_since_reset = self.effects.iter().any(|e| e.enabled);
+        self.enabled_since_reset.clear();
+        for effect in self.effects.iter().filter(|e| e.enabled) {
+            let name = effect.kind.name();
+            if !self.enabled_since_reset.contains(&name) {
+                self.enabled_since_reset.push(name);
+            }
+        }
     }
 
     pub(super) fn drain_deliveries(&mut self) -> Vec<PendingDelivery> {
@@ -373,7 +685,7 @@ impl EffectTable {
             .iter()
             .map(|e| {
                 json!({
-                    "name": DYNAMICS_PROCESSING,
+                    "name": e.kind.name(),
                     "effect_id": e.id,
                     "session_id": e.session_id,
                     "enabled": e.enabled,
@@ -384,14 +696,18 @@ impl EffectTable {
             .collect()
     }
 
+    pub(super) fn mark(&self) -> Option<String> {
+        (!self.enabled_since_reset.is_empty()).then(|| self.enabled_since_reset.join(","))
+    }
+
     /// The note that every level and capture carries when an effect was enabled
     /// while the samples were measured.
     pub(super) fn note(&self) -> Option<String> {
-        self.enabled_since_reset.then(|| {
-            format!(
-                "{DYNAMICS_PROCESSING} was enabled, processed: false: the samples are measured before the effect"
-            )
-        })
+        let mark = self.mark()?;
+        let verb = if self.enabled_since_reset.len() == 1 { "was" } else { "were" };
+        Some(format!(
+            "{mark} {verb} enabled, processed: false: the samples are measured before the effect"
+        ))
     }
 
     /// Enable or disable the effect for the handle in control and tell the
@@ -406,7 +722,12 @@ impl EffectTable {
         }
         if effect.enabled != enabled {
             effect.enabled = enabled;
-            self.enabled_since_reset |= enabled;
+            if enabled {
+                let name = effect.kind.name();
+                if !self.enabled_since_reset.contains(&name) {
+                    self.enabled_since_reset.push(name);
+                }
+            }
             for other in &effect.handles[1..] {
                 notify(&mut self.deliveries, other, TX_CLIENT_ENABLE_STATUS_CHANGED, |p| {
                     p.write_bool(enabled);
@@ -509,28 +830,54 @@ pub(super) fn read_uuid(data: &mut Parcel) -> Result<Uuid> {
     Ok(uuid)
 }
 
-/// Write the one effect descriptor of this Session.
-pub(super) fn write_effect_descriptor(parcel: &mut Parcel) -> Result<()> {
+/// Write one effect descriptor of this Session.
+pub(super) fn write_effect_descriptor(parcel: &mut Parcel, kind: EffectKind) -> Result<()> {
+    let (type_uuid, uuid, flags, cpu_load, memory_usage, name, implementor) = match kind {
+        EffectKind::DynamicsProcessing => (
+            DP_TYPE,
+            DP_UUID,
+            EFFECT_FLAGS,
+            0,
+            1,
+            "Dynamics Processing",
+            "The Android Open Source Project",
+        ),
+        EffectKind::Equalizer => (EQ_TYPE, EQ_UUID, EQUALIZER_FLAGS, 220, 25, EQUALIZER, "NXP Software Ltd."),
+    };
     parcel.write_parcelable_marker(true);
     write_parcelable_sized(parcel, |p| {
-        write_uuid(p, DP_TYPE)?;
-        write_uuid(p, DP_UUID)?;
+        write_uuid(p, type_uuid)?;
+        write_uuid(p, uuid)?;
         p.write_int32(EFFECT_API_VERSION);
-        p.write_int32(EFFECT_FLAGS);
-        p.write_int32(0);
-        p.write_int32(1);
-        p.write_string16("Dynamics Processing")?;
-        p.write_string16("The Android Open Source Project")?;
+        p.write_int32(flags);
+        p.write_int32(cpu_load);
+        p.write_int32(memory_usage);
+        p.write_string16(name)?;
+        p.write_string16(implementor)?;
         Ok(())
     })
 }
 
-pub(super) fn is_dynamics_processing(kind: Uuid, uuid: Uuid) -> bool {
-    uuid == DP_UUID || (uuid == UUID_NULL && kind == DP_TYPE)
+pub(super) fn effect_kind(type_uuid: Uuid, uuid: Uuid) -> Option<EffectKind> {
+    if uuid == DP_UUID || (uuid == UUID_NULL && type_uuid == DP_TYPE) {
+        Some(EffectKind::DynamicsProcessing)
+    } else if uuid == EQ_UUID || (uuid == UUID_NULL && type_uuid == EQ_TYPE) {
+        Some(EffectKind::Equalizer)
+    } else {
+        None
+    }
 }
 
-/// `IAudioFlingerService.createEffect`: a new handle on the session's
-/// `DynamicsProcessing`, or a refusal that names the effect type.
+pub(super) fn effect_by_index(index: i32) -> Option<EffectKind> {
+    match index {
+        0 => Some(EffectKind::DynamicsProcessing),
+        1 => Some(EffectKind::Equalizer),
+        _ => None,
+    }
+}
+
+/// `IAudioFlingerService.createEffect`: a new handle on the session's effect,
+/// or a refusal that names the effect type.
 pub(super) fn create_effect(
     state: &Arc<Mutex<MediaPlaybackState>>,
     nodes: &NodeRegistrar,
@@ -540,13 +887,13 @@ pub(super) fn create_effect(
     let refuse = |what: String| {
         Err(unsupported(AUDIO_FLINGER_DESCRIPTOR, TX_AF_CREATE_EFFECT, format!("createEffect: {what}")))
     };
-    let (mut kind, mut uuid) = (UUID_NULL, UUID_NULL);
+    let (mut type_uuid, mut uuid) = (UUID_NULL, UUID_NULL);
     let (mut client, mut priority, mut session_id, mut probe) = (None, 0, 0, false);
     if data.read_parcelable_marker()? {
         read_parcelable_bounded(data, |p, end| {
             if p.read_parcelable_marker()? {
                 read_parcelable_bounded(p, |p, _| {
-                    kind = read_uuid(p)?;
+                    type_uuid = read_uuid(p)?;
                     uuid = read_uuid(p)?;
                     Ok(())
                 })?;
@@ -560,15 +907,22 @@ pub(super) fn create_effect(
             Ok(())
         })?;
     }
-    if !is_dynamics_processing(kind, uuid) {
-        let name = REFUSED_TYPES.iter().find(|(low, _)| *low == kind.0);
+    let Some(kind) = effect_kind(type_uuid, uuid) else {
+        let name = REFUSED_TYPES.iter().find(|(low, _)| *low == type_uuid.0);
         return refuse(format!(
-            "{} is not available; the null audio sink has only a control-only {DYNAMICS_PROCESSING}",
-            name.map_or_else(|| format!("effect type {:08x}", kind.0), |(_, n)| (*n).to_string()),
+            "{} is not available; the null audio sink has only control-only {EQUALIZER} and {DYNAMICS_PROCESSING}",
+            name.map_or_else(|| format!("effect type {:08x}", type_uuid.0), |(_, n)| (*n).to_string()),
         ));
-    }
+    };
     match session_id {
-        0 => return refuse(format!("{DYNAMICS_PROCESSING} on the output mix (session 0)")),
+        0 => {
+            let uid = acos_parcel::calling_uid();
+            if !lock(state).has_permission(uid, "android.permission.MODIFY_AUDIO_SETTINGS") {
+                let message = "Request requires android.permission.MODIFY_AUDIO_SETTINGS";
+                write_service_specific(reply, message, STATUS_PERMISSION_DENIED)?;
+                return Ok(true);
+            }
+        }
         -2 => {
             write_service_specific(reply, "createEffect: session", STATUS_PERMISSION_DENIED)?;
             return Ok(true);
@@ -590,12 +944,12 @@ pub(super) fn create_effect(
     st.next_unique_id = st.next_unique_id.saturating_add(1);
     let (mut effect_id, mut enabled, mut in_control, mut binder) = (new_id, false, true, None);
     if !probe {
-        let (handle, effect) = st.effects.create(new_id, session_id, priority, client);
+        let (handle, effect) = st.effects.create(new_id, kind, session_id, priority, client);
         (effect_id, enabled) = (effect.id, effect.enabled);
         in_control = effect.handles[0].id == handle;
         st.push_event(
             "effect_create",
-            json!({ "name": DYNAMICS_PROCESSING, "session_id": session_id, "in_control": in_control, "processed": false }),
+            json!({ "name": kind.name(), "session_id": session_id, "in_control": in_control, "processed": false }),
         );
         let node = EffectNode { handle, cblk, state: Arc::clone(state) };
         binder = Some(nodes.register(EFFECT_DESCRIPTOR, Box::new(node)));
@@ -607,7 +961,7 @@ pub(super) fn create_effect(
         p.write_int32(effect_id);
         p.write_bool(enabled);
         p.write_strong_binder_opt(binder);
-        write_effect_descriptor(p)?;
+        write_effect_descriptor(p, kind)?;
         p.write_bool(!in_control);
         Ok(())
     })?;

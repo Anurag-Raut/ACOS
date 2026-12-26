@@ -102,6 +102,7 @@ const TX_AF_SET_STREAM_MUTE: u32 = 14;
 const TX_AF_STREAM_VOLUME: u32 = 15;
 const TX_AF_STREAM_MUTE: u32 = 16;
 const TX_AF_SET_MODE: u32 = 17;
+const TX_AF_SET_PARAMETERS: u32 = 21;
 const TX_AF_GET_PARAMETERS: u32 = 22;
 const TX_AF_REGISTER_CLIENT: u32 = 23;
 const TX_AF_GET_INPUT_BUFFER_SIZE: u32 = 24;
@@ -755,6 +756,7 @@ struct MediaPlaybackState {
     /// The Session's one owner of stream volume, mute and audio mode, shared
     /// with the core `audio` service and `media.session`.
     shared: SharedAudio,
+    permissions: Option<Arc<Mutex<crate::permissions::PermissionStore>>>,
     ringer_mode_external: i32,
     ringer_mode_internal: i32,
     master_volume: f32,
@@ -784,10 +786,19 @@ struct MediaPlaybackState {
 
 impl MediaPlaybackState {
     fn new(profile: Profile, shared: SharedAudio) -> Self {
+        Self::with_permissions(profile, shared, None)
+    }
+
+    fn with_permissions(
+        profile: Profile,
+        shared: SharedAudio,
+        permissions: Option<Arc<Mutex<crate::permissions::PermissionStore>>>,
+    ) -> Self {
         Self {
             profile,
             detached: false,
             shared,
+            permissions,
             ringer_mode_external: 2,
             ringer_mode_internal: 2,
             master_volume: 1.0,
@@ -986,6 +997,19 @@ impl MediaPlaybackState {
         }
     }
 
+    pub(super) fn has_permission(&self, uid: u32, permission: &str) -> bool {
+        match &self.permissions {
+            Some(store) => {
+                store
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .check_uid_permission(uid, permission)
+                    == crate::permissions::PERMISSION_GRANTED
+            }
+            None => matches!(uid % 100_000, 0 | 1000),
+        }
+    }
+
     fn any_playing(&self) -> bool {
         self.tracks.iter().any(AudioTrackRecord::is_active)
     }
@@ -994,10 +1018,10 @@ impl MediaPlaybackState {
     /// samples were measured, because no effect changes a sample here.
     fn fidelity(&self) -> String {
         let base = fidelity_label(self.profile);
-        if self.effects.note().is_none() {
+        let Some(names) = self.effects.mark() else {
             return base.to_string();
-        }
-        let mark = format!("effects-unprocessed:{}", effects::DYNAMICS_PROCESSING);
+        };
+        let mark = format!("effects-unprocessed:{names}");
         match base.strip_suffix(')') {
             Some(open) => format!("{open},{mark})"),
             None => format!("{base}({mark})"),
@@ -2361,6 +2385,9 @@ impl ServiceObject for AudioFlingerService {
                 lock_audio(&lock(&self.state).shared).set_mode_value(mode);
                 write_status_ok(reply);
             }
+            TX_AF_SET_PARAMETERS => {
+                return Err(unsupported(interface, code, "setParameters"))
+            }
             TX_AF_GET_PARAMETERS => {
                 write_status_ok(reply);
                 reply.write_string16("")?;
@@ -2399,21 +2426,20 @@ impl ServiceObject for AudioFlingerService {
                 write_status_ok(reply);
                 reply.write_int64(0);
             }
-            // The effect library of the null sink is one control-only effect.
             TX_AF_QUERY_NUMBER_EFFECTS => {
                 write_status_ok(reply);
-                reply.write_int32(1);
+                reply.write_int32(2);
             }
             TX_AF_QUERY_EFFECT | TX_AF_GET_EFFECT_DESCRIPTOR => {
-                let known = if code == TX_AF_QUERY_EFFECT {
-                    data.read_int32()? == 0
+                let kind = if code == TX_AF_QUERY_EFFECT {
+                    effects::effect_by_index(data.read_int32()?)
                 } else {
                     let uuid = effects::read_uuid(data)?;
-                    effects::is_dynamics_processing(effects::read_uuid(data)?, uuid)
+                    effects::effect_kind(effects::read_uuid(data)?, uuid)
                 };
-                if known {
+                if let Some(kind) = kind {
                     write_status_ok(reply);
-                    effects::write_effect_descriptor(reply)?;
+                    effects::write_effect_descriptor(reply, kind)?;
                 } else {
                     write_service_specific(reply, "no such audio effect", STATUS_NAME_NOT_FOUND)?;
                 }
@@ -3154,9 +3180,13 @@ impl Module for MediaPlaybackModule {
             )));
         }
         let shared = host.audio_state().unwrap_or_default();
-        let state = Arc::new(Mutex::new(MediaPlaybackState::new(profile, Arc::clone(&shared))));
-        let audio_state = Arc::clone(&state);
         let permissions = host.permission_store();
+        let state = Arc::new(Mutex::new(MediaPlaybackState::with_permissions(
+            profile,
+            Arc::clone(&shared),
+            permissions.clone(),
+        )));
+        let audio_state = Arc::clone(&state);
         host.register(AUDIO_SERVICE_NAME, AUDIO_SERVICE_DESCRIPTOR, move |_| {
             let core = crate::misc::AudioService::with_permissions(
                 Arc::clone(&shared),
