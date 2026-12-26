@@ -1376,7 +1376,9 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              is the session's React Native dev-loop control (no attach): `op: reload` broadcasts \
              `<package>.RELOAD_APP_ACTION` (zero receivers is `UNSUPPORTED_RN`), `op: dev_menu` \
              sends `KEYCODE_MENU` (the dev menu without a shake); `args: {metro_port}` also sends \
-             Metro's `POST /reload` / `devMenu`.",
+             Metro's `POST /reload` / `devMenu`. For `media.playback`: `op: set_microphone` \
+             (`args: {source?: \"silence\"|\"wav\", path?, loop?}`) selects silence or a WAV file \
+             as the microphone source; the module must be attached (`profile: real`).",
             json!({
                 "type": "object",
                 "additionalProperties": false,
