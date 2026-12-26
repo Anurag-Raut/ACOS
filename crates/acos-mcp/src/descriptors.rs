@@ -1716,6 +1716,11 @@ pub const INSTRUCTIONS: &str = concat!(
     "The core loop is inspect -> verify -> read the verdict -> fix -> rerun. ",
     "`unsupported` means the engine cannot do it: never rewrite the app to hide it, never call it a pass. ",
     "`fail` means the app ran and a check did not hold: read the assertion diff. ",
+    "An app that declares the INTERNET permission reaches real servers by default. ",
+    "Test a development build, and block its telemetry: acos_launch ",
+    "{\"services\": [{\"id\": \"network\", \"profile\": \"real\", \"config\": {\"block\": [\"telemetry\"]}}]}. ",
+    "Launch a production build, or a build whose server you do not know, with ",
+    "{\"services\": [{\"id\": \"network\", \"profile\": \"off\"}]}, unless the user asks for a real server test. ",
     "Tool results are the ACOS JSON envelope; `isError` is true whenever status != pass."
 );
 

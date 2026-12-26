@@ -2456,9 +2456,11 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   `accessibility` (`real`, `config: {introspection: true}`) when the APK
   bundles `lib/x86_64/libflutter.so` (Flutter semantics), and `network`
   (`real`) when the manifest declares `android.permission.INTERNET`. The app
-  then reaches real servers, as on a phone: for an app that must not (private
-  data, telemetry, repeatable tests), launch with
-  `services: [{"id": "network", "profile": "off"}]`. `network` stays `off` with
+  then reaches real servers, as on a phone. Test a development build. For a
+  production build, a build whose server you do not know, private data or
+  repeatable tests, launch with
+  `services: [{"id": "network", "profile": "off"}]`, unless the user asks for a
+  real server test. `network` stays `off` with
   the reason in `auto` when the Host has no `pasta`, under the persistent Host
   Zygote, and with `gms: microg`. An explicit
   `services` entry for that module (including `off`) always wins, and an
