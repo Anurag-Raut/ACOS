@@ -745,3 +745,49 @@ fn aosp_status_unknown_never_enters_low_or_sends_low() {
         false
     ));
 }
+
+#[test]
+fn note_reset_video_requires_update_device_stats() {
+    use acos_parcel::registry::{pop_calling_identity, push_calling_identity};
+    use acos_services::exception::EX_SECURITY;
+
+    let mut session = SessionModules::new();
+    session.attach(&[]).expect("attach core");
+    let (mut host, mut registry) = session.into_parts();
+    registry
+        .attach_live(
+            &mut host,
+            MODULE_ID,
+            Profile::Scripted,
+            &ModuleConfig::default(),
+        )
+        .expect("attach system.battery:scripted");
+    let binder = host
+        .check_service(BATTERY_STATS_SERVICE)
+        .expect("lookup")
+        .expect("batterystats");
+
+    let mut data = Parcel::new();
+    data.write_interface_token(BATTERY_STATS_DESCRIPTOR)
+        .expect("token");
+    data.set_data_position(0);
+    let mut reply = Parcel::new();
+    push_calling_identity(10_042, 2000);
+    let error = host
+        .transact(binder, 7, &mut data, &mut reply, 0)
+        .expect_err("ordinary app lacks UPDATE_DEVICE_STATS");
+    pop_calling_identity();
+    match error {
+        ServiceError::Android { code, .. } => assert_eq!(code, EX_SECURITY),
+        other => panic!("expected SecurityException, got {other:?}"),
+    }
+
+    data.set_data_position(0);
+    reply = Parcel::new();
+    push_calling_identity(1000, 2000);
+    host.transact(binder, 7, &mut data, &mut reply, 0)
+        .expect("system uid may reset video");
+    pop_calling_identity();
+    reply.set_data_position(0);
+    assert_eq!(reply.read_int32().expect("exception header"), 0);
+}
