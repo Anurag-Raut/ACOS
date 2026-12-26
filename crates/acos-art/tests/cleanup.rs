@@ -104,11 +104,20 @@ fn require_art() -> Option<()> {
 /// overrides when it fits (see `acos_test_support::short_scratch_root`).
 fn scratch_root() -> PathBuf {
     let candidates = vec![repo_root().join(".cache/h1-tests")];
-    acos_test_support::short_scratch_root(
+    let root = acos_test_support::short_scratch_root(
         "ACOS_CLEANUP_TEST_DIR",
         &candidates,
         "acos-cleanup-tests",
-    )
+    );
+    if deepest_socket(&root).as_os_str().as_encoded_bytes().len() <= acos_test_support::SUN_PATH_MAX {
+        return root;
+    }
+    let shm = Path::new("/dev/shm");
+    if shm.is_dir() {
+        shm.join("acos-cleanup-tests")
+    } else {
+        std::env::temp_dir().join("acos-cleanup-tests")
+    }
 }
 
 /// The deepest socket these tests make the launcher bind below the scratch
