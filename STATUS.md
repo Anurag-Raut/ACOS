@@ -1,6 +1,5 @@
 # ACOS — Status
 
-<<<<<<< release/0.12.0
 **As of 2026-12-26, HEAD `5656fb5de` (v0.12.0 development, branch `release/0.12.0`)**
 
 ## v0.12.0 keyboard and microphone (2026-12-26)
@@ -10,8 +9,6 @@
 - **Microphone:** apps record silence or a WAV file through `AudioRecord`.
   `MediaRecorder` and AAudio input do not work yet.
 - **Evidence:** `results/handoff/V012-IME-MIC/REPORT.md`.
-=======
-**As of 2026-12-26, HEAD `00c2b83a0` (v0.12 round 2 compatibility fixes, branch `v0120/round2`)**
 
 ## v0.12 round 2 compatibility fixes (2026-12-26)
 
@@ -27,7 +24,6 @@
   Matrix Rain (no live wallpaper chooser), Valencia Transit (network off by
   default, ADR-0030), Assistral (Cloudflare challenge).
 - **Evidence:** `results/handoff/V012-ROUND2/REPORT.md`.
->>>>>>> v0120/round2
 
 ## v0.12 split-APK development (2026-12-25)
 

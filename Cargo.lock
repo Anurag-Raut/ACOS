@@ -331,6 +331,7 @@ dependencies = [
  "ctr",
  "hmac",
  "image",
+ "memchr",
  "proptest",
  "rustix",
  "serde",

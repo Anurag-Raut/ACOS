@@ -64,24 +64,31 @@ pub fn webview_reason(manifest: &Manifest, has_dex_webview: bool) -> Option<Stri
 }
 
 fn dex_bytes_reference_webview(bytes: &[u8]) -> bool {
-    const DESCRIPTORS: [&[u8]; 4] = [
-        b"Landroid/webkit/WebView;",
-        b"Landroid/webkit/WebViewClient;",
-        b"Landroid/webkit/WebChromeClient;",
-        b"Landroid/webkit/WebSettings;",
-    ];
-    DESCRIPTORS.iter().any(|descriptor| {
-        bytes
-            .windows(descriptor.len())
-            .any(|window| window == *descriptor)
-    })
+    dex_name(
+        bytes,
+        "Landroid/webkit/Web",
+        &[
+            "Landroid/webkit/WebView;",
+            "Landroid/webkit/WebViewClient;",
+            "Landroid/webkit/WebChromeClient;",
+            "Landroid/webkit/WebSettings;",
+        ],
+    )
+    .is_some()
 }
 
 fn dex_settings_action(bytes: &[u8]) -> Option<&'static str> {
-    SETTINGS_ACTIONS.iter().copied().find(|action| {
-        bytes
-            .windows(action.len())
-            .any(|window| window == action.as_bytes())
+    dex_name(bytes, "android.settings.", SETTINGS_ACTIONS)
+}
+
+/// The first of `names` in the DEX, found in one pass over their common prefix.
+/// This runs at each launch and an app can have tens of megabytes of DEX.
+fn dex_name(bytes: &[u8], prefix: &str, names: &[&'static str]) -> Option<&'static str> {
+    memchr::memmem::find_iter(bytes, prefix).find_map(|at| {
+        names
+            .iter()
+            .copied()
+            .find(|name| bytes[at..].starts_with(name.as_bytes()))
     })
 }
 
