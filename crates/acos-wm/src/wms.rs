@@ -287,6 +287,7 @@ pub struct WindowManager {
     pub active_task: Option<i32>,
     pub task_activity: BTreeMap<i32, String>,
     pub focused_task: Option<i32>,
+    top_activity: Option<u64>,
     pub ui_mode: i32,
     /// Live display locale (`wm set-locale`), or `None` for the reference
     /// `en-US` configuration. Stored in normalized BCP-47 form.
@@ -314,6 +315,7 @@ impl WindowManager {
             active_task: None,
             task_activity: BTreeMap::new(),
             focused_task: None,
+            top_activity: None,
             ui_mode: 0x11,
             locale: None,
         }
@@ -493,6 +495,7 @@ impl WindowManager {
         }
         self.raise_above_base(id);
         self.keep_later_activities_above(id);
+        self.keep_top_activity_above(id);
         self.renumber_z();
         if let (Some(focused), Some(new_task)) = (self.focused_task, task.map(|t| t.task_id)) {
             if focused != new_task && self.tasks.contains_key(&focused) {
@@ -723,6 +726,7 @@ impl WindowManager {
             if visible {
                 self.raise_above_base(window);
                 self.keep_later_activities_above(window);
+                self.keep_top_activity_above(window);
             }
             self.renumber_z();
             self.raise_pinned_task_windows();
@@ -801,6 +805,73 @@ impl WindowManager {
                 self.next_window_seq += 1;
             }
         }
+    }
+
+    fn keep_top_activity_above(&mut self, added: WindowId) {
+        if self.focused_task.is_some() {
+            return;
+        }
+        let Some(top) = self.top_activity else {
+            return;
+        };
+        let Some(record) = self.windows.get(&added) else {
+            return;
+        };
+        if !record.kind.is_application()
+            || record.params.token.is_some_and(|t| t.0 == top)
+        {
+            return;
+        }
+        let mut above: Vec<(u64, WindowId)> = self
+            .windows
+            .iter()
+            .filter(|(id, win)| {
+                **id != added
+                    && win.kind.is_application()
+                    && win.params.token.is_some_and(|t| t.0 == top)
+            })
+            .map(|(id, win)| (win.seq, *id))
+            .collect();
+        above.sort_unstable();
+        for (_, id) in above {
+            if let Some(record) = self.windows.get_mut(&id) {
+                record.seq = self.next_window_seq;
+                self.next_window_seq += 1;
+            }
+        }
+    }
+
+    fn raise_top_activity_windows(&mut self) {
+        if self.focused_task.is_some() {
+            return;
+        }
+        let Some(top) = self.top_activity else {
+            return;
+        };
+        let mut members: Vec<(u64, WindowId)> = self
+            .windows
+            .iter()
+            .filter(|(_, win)| {
+                win.kind.is_application() && win.params.token.is_some_and(|t| t.0 == top)
+            })
+            .map(|(id, win)| (win.seq, *id))
+            .collect();
+        members.sort_unstable();
+        for (_, id) in members {
+            if let Some(record) = self.windows.get_mut(&id) {
+                record.seq = self.next_window_seq;
+                self.next_window_seq += 1;
+            }
+        }
+    }
+
+    /// Record the foreground task's top activity. Its windows stay above windows
+    /// of lower activities when a lower activity adds or reveals a window late.
+    pub fn set_top_activity(&mut self, token: Option<u64>) {
+        self.top_activity = token;
+        self.raise_top_activity_windows();
+        self.renumber_z();
+        self.publish_focus_transition();
     }
 
     /// Update window visibility from `relayout` / `relayoutAsync`, ignoring an
@@ -2941,6 +3012,29 @@ mod tests {
         assert_eq!(add(0x03, TYPE_APPLICATION, 0xA), Some(0x02));
         assert_eq!(add(0x04, TYPE_APPLICATION, 0xB), Some(0x04));
         assert_eq!(add(0x05, TYPE_APPLICATION, 0xA), Some(0x04));
+    }
+
+    /// A higher activity's window stays above a lower activity's window that is
+    /// added late (for example an app window drawn after a permission dialog
+    /// resumed), even when the lower activity reports a late resume.
+    #[test]
+    fn a_late_window_of_a_lower_activity_stays_below_the_top_activity() {
+        use crate::layers::TYPE_BASE_APPLICATION;
+        let mut wm = WindowManager::new(DisplaySpec::reference_1080x2400());
+        let (sess, _b) = wm.open_session(None);
+        let add = |wm: &mut WindowManager, id: u64, token: u64| {
+            let mut params = overlay_params(TYPE_BASE_APPLICATION, 0);
+            params.token = Some(BinderId(token));
+            wm.add_to_display_as_user(sess, BinderId(id), params, 0).unwrap().window
+        };
+        wm.set_top_activity(Some(0xB));
+        let dialog = add(&mut wm, 0x02, 0xB);
+        assert_eq!(wm.focus_target(), Some(dialog));
+        let app = add(&mut wm, 0x01, 0xA);
+        assert_eq!(wm.focus_target(), Some(dialog));
+        assert!(wm.layer_stack().z_of(app) < wm.layer_stack().z_of(dialog));
+        wm.set_top_activity(Some(0xA));
+        assert_eq!(wm.focus_target(), Some(app));
     }
 
     /// Stopping a covered activity hides its base window; its dialog must not

@@ -2832,7 +2832,7 @@ impl AtmsState {
                 // A repeated report (the framework sends one per resume): the
                 // record is already where it belongs.
                 self.activities[index].resumed = true;
-                if !self.activities[index].finished {
+                if !self.activities[index].finished && !self.has_live_activity_above_in_task(token) {
                     self.top_of_task(token);
                 }
                 self.enqueue_pending_finishes();
@@ -2847,7 +2847,7 @@ impl AtmsState {
         self.transition(token, Transition::Resume)?;
         // A finishing activity (one cleared while its launch was still running)
         // can report a late resume; it never takes the top from its successor.
-        if !self.activities[index].finished {
+        if !self.activities[index].finished && !self.has_live_activity_above_in_task(token) {
             self.top_of_task(token);
         }
         // A launch that a task clear overtook is only destroyable now that its
@@ -3005,6 +3005,7 @@ impl AtmsState {
         }
         self.tops.insert(tag, token);
         self.publish_top(tag);
+        self.publish_top_activity_to_wms(token);
         // MPROC5c: the foreground transition is what starts (and restarts) every
         // process's idle clock: the winner is active now, and the losers became
         // background now.
@@ -3034,6 +3035,44 @@ impl AtmsState {
                     .find(|a| a.token == token)
                     .map(|a| a.task_id)
             })
+    }
+
+    /// Whether `token` is covered by a live activity above it in its task.
+    fn has_live_activity_above_in_task(&self, token: u64) -> bool {
+        let Some(task_id) = self.token_task_id(token) else {
+            return false;
+        };
+        let Some(task) = self.ams.tasks.iter().find(|task| task.id == task_id) else {
+            return false;
+        };
+        let Some(index) = task.activities.iter().position(|other| *other == token) else {
+            return false;
+        };
+        task.activities[index + 1..].iter().any(|other| {
+            *other != token
+                && self
+                    .ams
+                    .activities
+                    .iter()
+                    .find(|activity| activity.token == *other)
+                    .is_some_and(|activity| !activity.finished)
+                && !self
+                    .activities
+                    .iter()
+                    .find(|activity| activity.token == *other)
+                    .is_some_and(|activity| {
+                        activity.finished
+                            || matches!(activity.lifecycle, ActivityLifecycle::Destroyed)
+                    })
+        })
+    }
+
+    fn publish_top_activity_to_wms(&mut self, token: u64) {
+        if let Some(wms) = &self.wms {
+            wms.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_top_activity(Some(token));
+        }
     }
 
     /// Whether the activity at `index` may auto-enter PiP when its task loses
@@ -3556,6 +3595,7 @@ impl AtmsState {
         }
         self.tops.insert(next_tag, next);
         self.publish_top(next_tag);
+        self.publish_top_activity_to_wms(next);
         // MPROC5c: the finished process just went to the background, so its idle
         // clock starts now (the resumed one is active).
         self.mark_process_active(next_tag);
@@ -3634,6 +3674,7 @@ impl AtmsState {
         self.queue_lifecycle(next_tag, next, ClientTransactionItem::ResumeActivity);
         self.tops.insert(next_tag, next);
         self.publish_top(next_tag);
+        self.publish_top_activity_to_wms(next);
         self.mark_process_active(next_tag);
     }
 
@@ -4529,6 +4570,7 @@ impl AtmsState {
         // transaction resumes it).
         self.tops.insert(tag, caller);
         self.publish_top(tag);
+        self.publish_top_activity_to_wms(caller);
         self.mark_process_active(tag);
         self.recompute_orientation_for_top();
     }
@@ -5057,6 +5099,7 @@ impl AtmsState {
                     self.queue_lifecycle(next_tag, next, ClientTransactionItem::ResumeActivity);
                     self.tops.insert(next_tag, next);
                     self.publish_top(next_tag);
+                    self.publish_top_activity_to_wms(next);
                     self.mark_process_active(next_tag);
                 }
             }
