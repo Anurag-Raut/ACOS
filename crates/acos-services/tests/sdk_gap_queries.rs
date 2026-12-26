@@ -488,6 +488,95 @@ fn get_services_reports_caller_scoped_running_services() {
 }
 
 #[test]
+fn bluetooth_first_use_attaches_stub_and_explicit_specs_win() {
+    use acos_services::module::{ModuleSpec, Profile, SessionModules};
+    use acos_services::modules::bluetooth::{
+        BLUETOOTH_DESCRIPTOR, MANAGER_DESCRIPTOR, SERVICE_NAMES,
+    };
+
+    let mut session = SessionModules::new();
+    session.attach(&[]).expect("attach");
+    assert_eq!(
+        session.registry().profile("hw.bluetooth"),
+        Some(Profile::Off)
+    );
+    for name in SERVICE_NAMES {
+        assert!(session.host().has_service_lookup_hook(name));
+    }
+    let manager = session
+        .host_mut()
+        .check_service("bluetooth_manager")
+        .expect("lookup")
+        .expect("first use attaches bluetooth");
+    assert_eq!(
+        session.host().descriptor_of(manager),
+        Some(MANAGER_DESCRIPTOR)
+    );
+    assert_eq!(
+        session.registry().profile("hw.bluetooth"),
+        Some(Profile::Stub)
+    );
+    for name in SERVICE_NAMES {
+        assert!(!session.host().has_service_lookup_hook(name));
+        let binder = session
+            .host_mut()
+            .check_service(name)
+            .expect("lookup")
+            .expect("registered");
+        let expected = if name == "bluetooth_manager" {
+            MANAGER_DESCRIPTOR
+        } else {
+            BLUETOOTH_DESCRIPTOR
+        };
+        assert_eq!(session.host().descriptor_of(binder), Some(expected));
+    }
+    let row = session
+        .registry()
+        .verdict_modules()
+        .into_iter()
+        .find(|row| row["id"].as_str() == Some("hw.bluetooth"))
+        .expect("row");
+    assert_eq!(row["profile"], "stub");
+    assert_eq!(row["auto"], "first bluetooth service lookup");
+
+    let mut explicit_off = SessionModules::new();
+    explicit_off
+        .attach(&[ModuleSpec::new("hw.bluetooth", Profile::Off)])
+        .expect("attach off");
+    assert_eq!(
+        explicit_off.registry().profile("hw.bluetooth"),
+        Some(Profile::Off)
+    );
+    for name in SERVICE_NAMES {
+        assert!(!explicit_off.host().has_service_lookup_hook(name));
+        assert!(explicit_off
+            .host_mut()
+            .check_service(name)
+            .expect("lookup")
+            .is_none());
+    }
+
+    let mut explicit_stub = SessionModules::new();
+    explicit_stub
+        .attach(&[ModuleSpec::new("hw.bluetooth", Profile::Stub)])
+        .expect("attach stub");
+    assert_eq!(
+        explicit_stub.registry().profile("hw.bluetooth"),
+        Some(Profile::Stub)
+    );
+    for name in SERVICE_NAMES {
+        assert!(!explicit_stub.host().has_service_lookup_hook(name));
+    }
+    let row = explicit_stub
+        .registry()
+        .verdict_modules()
+        .into_iter()
+        .find(|row| row["id"].as_str() == Some("hw.bluetooth"))
+        .expect("row");
+    assert!(row["auto"].is_null());
+}
+
+#[test]
 fn telephony_first_use_publishes_no_sim_and_explicit_specs_win() {
     use acos_services::module::{ModuleSpec, Profile, SessionModules};
     use acos_services::modules::telephony::{REGISTRY_DESCRIPTOR, SERVICE_NAMES};
