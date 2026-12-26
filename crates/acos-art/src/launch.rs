@@ -18092,6 +18092,43 @@ fn interactive_serve(
                     }
                     Ok(Some(capture)) => capture,
                     Ok(None) => {
+                        let crash_deadline = Instant::now() + Duration::from_millis(150);
+                        let (status, crashed) = loop {
+                            let status = child.try_wait().ok().flatten();
+                            let crashed = probe_state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .guest_launch
+                                .get(&0)
+                                .is_some_and(|record| record.instance == 0);
+                            if status.is_some() || crashed || Instant::now() >= crash_deadline {
+                                break (status, crashed);
+                            }
+                            std::thread::sleep(Duration::from_millis(2));
+                        };
+                        if status.is_some() || crashed {
+                            let reply = guest_exit_reply(
+                                cmd,
+                                format!(
+                                    "the guest ended after the gesture with no C1 buffer (status {})",
+                                    status
+                                        .map(|s| s.to_string())
+                                        .unwrap_or_else(|| "none".to_string())
+                                ),
+                                probe_state,
+                                status,
+                                serde_json::json!({
+                                    "gesture": {"seqs": injected.seqs, "token": format!("{:#x}", injected.token.0)},
+                                }),
+                            );
+                            protocol_write(&reply);
+                            evidence.push(reply);
+                            write_session_evidence(out, &evidence);
+                            return Ok(SessionEnd {
+                                status,
+                                clean: false,
+                            });
+                        }
                         let reply = serde_json::json!({
                             "ok": false, "cmd": cmd, "code": "NO_FRESH_FRAME",
                             "error": "the guest reported a new frame but C1 stored no buffer",
