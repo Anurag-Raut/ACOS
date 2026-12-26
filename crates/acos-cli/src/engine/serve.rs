@@ -8133,6 +8133,9 @@ fn node_json_full(node: &UiNode) -> Value {
         "package": node.package,
         "children": node.children.iter().map(node_json_full).collect::<Vec<_>>(),
     });
+    if !node.test_id.is_empty() {
+        value["test_id"] = json!(node.test_id);
+    }
     if node.occluded {
         value["occluded"] = json!(true);
     }

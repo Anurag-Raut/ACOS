@@ -6785,8 +6785,10 @@ public final class LaunchMain {
         boolean password = false;
         boolean fromNode = false;
         boolean passwordUnknown = false;
+        AccessibilityNodeInfo accessibilityNode = null;
         try {
             AccessibilityNodeInfo info = v.createAccessibilityNodeInfo();
+            accessibilityNode = info;
             if (info != null) {
                 CharSequence cs = info.getText();
                 text = cs == null ? "" : cs.toString();
@@ -6935,6 +6937,12 @@ public final class LaunchMain {
                 .append(",\"focused\":").append(focused)
                 .append(",\"checked\":").append(checked)
                 .append(",\"selected\":").append(selected);
+        if (textLayouts) {
+            String testId = reactTestId(v, accessibilityNode);
+            if (!testId.isEmpty()) {
+                out.append(",\"test_id\":\"").append(jesc(testId)).append('"');
+            }
+        }
         if (v instanceof android.webkit.WebView) {
             out.append(",\"webview\":true");
         }
@@ -7146,6 +7154,37 @@ public final class LaunchMain {
             out.append(",\"virtual\":true");
         }
         out.append('}');
+    }
+
+    static String reactTestId(View v, AccessibilityNodeInfo info) {
+        if (v == null) return "";
+        int reactId = 0;
+        try {
+            android.content.res.Resources res = v.getResources();
+            android.content.Context ctx = v.getContext();
+            if (res != null && ctx != null) {
+                reactId = res.getIdentifier("react_test_id", "id", ctx.getPackageName());
+            }
+        } catch (Throwable ignored) {
+        }
+        if (reactId != 0) {
+            try {
+                Object tag = v.getTag(reactId);
+                if (tag instanceof String) {
+                    String text = (String) tag;
+                    if (text != null && !text.isEmpty()) return text;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        try {
+            if (info != null) {
+                String name = info.getViewIdResourceName();
+                if (name != null && !name.isEmpty() && !name.contains(":id/")) return name;
+            }
+        } catch (Throwable ignored) {
+        }
+        return "";
     }
 
     static String jesc(String s) {

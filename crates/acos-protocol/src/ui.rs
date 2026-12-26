@@ -502,6 +502,9 @@ pub struct UiNode {
     /// Android resource id (empty when absent).
     #[serde(default)]
     pub resource_id: String,
+    /// React Native `testID` (empty when absent).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub test_id: String,
     /// Visible text (empty when absent).
     #[serde(default)]
     pub text: String,
@@ -652,6 +655,7 @@ impl UiNode {
             id: id.into(),
             class: class.into(),
             resource_id: String::new(),
+            test_id: String::new(),
             text: String::new(),
             hint: String::new(),
             content_desc: String::new(),

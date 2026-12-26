@@ -2550,6 +2550,7 @@ function formatMirrorAriaLabel(n) {
   if (labelText) parts.push('"' + labelText + '"');
   if (n.url) parts.push(n.url);
   if (n.resource_id) parts.push("(id: " + shortResourceId(n.resource_id) + ")");
+  if (n.test_id) parts.push("(testid: " + n.test_id + ")");
   if (n.bounds) parts.push("[" + n.bounds.join(",") + "]");
   if (n.activity) parts.push("@ " + n.activity);
   return parts.join(" ");
@@ -2559,6 +2560,7 @@ function formatNodeSummary(n) {
   if (!n) return "";
   const parts = [shortClassName(n.class)];
   if (n.resource_id) parts.push("#" + shortResourceId(n.resource_id));
+  if (n.test_id) parts.push("testid=" + n.test_id);
   const txt = trimSnippet(n.text, 44) || trimSnippet(n.content_desc, 44) || trimSnippet(n.name, 44);
   if (txt) parts.push('"' + txt + '"');
   if (n.url) parts.push(n.url);
@@ -2574,6 +2576,8 @@ function snapshotNode(n) {
     clickable: !!n.clickable,
   };
   if (n.resource_id) out.resource_id = n.resource_id;
+  const tid = n.test_id || n.annot_test_id || "";
+  if (tid) out.test_id = tid;
   if (n.text) out.text = trimSnippet(n.text, 200);
   if (n.content_desc) out.content_desc = trimSnippet(n.content_desc, 200);
   if (n.kind) out.kind = n.kind;
@@ -2640,7 +2644,7 @@ function flattenTreeNodes(tree, activity, pkg, disp) {
   const MAX_MIRROR_NODES = 1500;
   const keyCounts = new Map();
 
-  function walk(node, depth, parentPath, siblingIdx, windowZ) {
+  function walk(node, depth, parentPath, siblingIdx, windowZ, inheritedTestId) {
     if (!node || typeof node !== "object" || out.length >= MAX_MIRROR_NODES) return false;
     if (node.visible === false) return false;
     const nodePath = parentPath ? parentPath + "/" + siblingIdx : String(siblingIdx);
@@ -2655,14 +2659,18 @@ function flattenTreeNodes(tree, activity, pkg, disp) {
         ]
       : null;
     const valid = clamped && clamped[2] > clamped[0] && clamped[3] > clamped[1];
+    let annotTid = inheritedTestId || "";
     let rec = null;
     if (valid) {
       const cls = typeof node.class === "string" ? node.class : "";
       const rid = typeof node.resource_id === "string" ? node.resource_id : "";
+      const tid = typeof node.test_id === "string" ? node.test_id : "";
+      annotTid = tid || inheritedTestId || "";
       const win = (typeof node.window_id === "string" && node.window_id)
         ? node.window_id
         : (typeof node.window === "string" ? node.window : "");
-      const baseKey = rid ? (win + "|" + cls + "|id:" + rid) : (win + "|" + nodePath + "|" + cls);
+      const keyId = rid || tid;
+      const baseKey = keyId ? (win + "|" + cls + "|id:" + keyId) : (win + "|" + nodePath + "|" + cls);
       const occ = keyCounts.get(baseKey) || 0;
       keyCounts.set(baseKey, occ + 1);
       const isPassword = !!node.password;
@@ -2671,6 +2679,8 @@ function flattenTreeNodes(tree, activity, pkg, disp) {
         key: occ === 0 ? baseKey : (baseKey + "#" + occ),
         class: cls,
         resource_id: rid,
+        test_id: tid,
+        annot_test_id: annotTid,
         text: isPassword ? "" : (typeof node.text === "string" ? node.text.trim() : ""),
         password: isPassword,
         content_desc: typeof node.content_desc === "string" ? node.content_desc.trim() : "",
@@ -2707,6 +2717,8 @@ function flattenTreeNodes(tree, activity, pkg, disp) {
             key: rec.key + "/~" + kind + "/" + (kind === "paragraph" ? paragraphIdx : linkIdx),
             class: cls,
             resource_id: rid,
+            test_id: tid,
+            annot_test_id: annotTid,
             text: typeof box.text === "string" ? box.text.trim() : "",
             password: false,
             content_desc: "",
@@ -2732,7 +2744,7 @@ function flattenTreeNodes(tree, activity, pkg, disp) {
     let anyVisibleChild = false;
     if (Array.isArray(node.children)) {
       for (let i = 0; i < node.children.length; i++) {
-        if (walk(node.children[i], depth + 1, nodePath, i, windowZ)) anyVisibleChild = true;
+        if (walk(node.children[i], depth + 1, nodePath, i, windowZ, annotTid)) anyVisibleChild = true;
       }
     }
     if (rec && anyVisibleChild) rec.isLeaf = false;
@@ -2740,7 +2752,7 @@ function flattenTreeNodes(tree, activity, pkg, disp) {
   }
 
   for (let i = 0; i < roots.length; i++) {
-    walk(roots[i], 0, "", i, roots[i] && typeof roots[i].window_z === "number" ? roots[i].window_z : i);
+    walk(roots[i], 0, "", i, roots[i] && typeof roots[i].window_z === "number" ? roots[i].window_z : i, "");
   }
   return tidyMirrorNodes(out);
 }
@@ -2818,11 +2830,11 @@ function tidyMirrorNodes(nodes) {
   const seen = new Set();
   return shown.filter((n) => {
     const covered = buttons.some((b) => b !== n && b.root === n.root && (
-      (!n.clickable && !isButton(n) && b.name && (n.isLeaf || !(n.text || n.content_desc || n.resource_id)) && boundsInside(n.bounds, b.bounds)) ||
-      (!n.text && !n.content_desc && !n.resource_id && boundsInside(b.bounds, n.bounds) && boundsArea(b.bounds) * 2 > boundsArea(n.bounds))
+      (!n.clickable && !isButton(n) && b.name && (n.isLeaf || !(n.text || n.content_desc || n.resource_id || n.test_id)) && boundsInside(n.bounds, b.bounds)) ||
+      (!n.text && !n.content_desc && !n.resource_id && !n.test_id && boundsInside(b.bounds, n.bounds) && boundsArea(b.bounds) * 2 > boundsArea(n.bounds))
     ));
     if (covered) return false;
-    if (n.text || n.content_desc || n.resource_id || n.clickable || n.scrollable || isButton(n)) return true;
+    if (n.text || n.content_desc || n.resource_id || n.test_id || n.clickable || n.scrollable || isButton(n)) return true;
     if (shortClassName(n.class) === "View" && n.depth > 0) return false;
     const place = n.root + ":" + n.bounds.join(",");
     if (seen.has(place)) return false;
@@ -2919,7 +2931,7 @@ function renderMirrorDom() {
     setAttrIfChanged(div, "data-acos-node", "1");
     setAttrIfChanged(div, "data-android-class", n.class);
     setAttrIfChanged(div, "data-resource-id", n.resource_id);
-    setAttrIfChanged(div, "data-testid", n.resource_id);
+    setAttrIfChanged(div, "data-testid", n.test_id || n.resource_id);
     const role = n.kind === "link" ? "link" : (n.kind === "paragraph" ? "paragraph" : androidRoleForClass(n.class));
     setAttrIfChanged(div, "role", role);
     setAttrIfChanged(div, "data-kind", n.kind || "");
@@ -3136,7 +3148,7 @@ function findNodesIntersecting(rect) {
     const interArea = ix * iy;
     if (interArea <= 0) continue;
     const nodeArea = Math.max(1, (r - l) * (b - t));
-    const meaningful = !!(n.clickable || n.resource_id || n.text || n.content_desc || n.isLeaf);
+    const meaningful = !!(n.clickable || n.resource_id || n.test_id || n.text || n.content_desc || n.isLeaf);
     matches.push({
       node: n,
       nodeArea,
@@ -4880,15 +4892,45 @@ window.addEventListener("pageshow", (e) => {
     }
   }
 });
-refresh();
-if (location.hash.startsWith("#s=")) {
-  const wanted = decodeURIComponent(location.hash.slice(3));
-  const timer = setInterval(() => {
-    const found = sessions.find((s) => s.session_id === wanted);
-    if (found) { clearInterval(timer); openSession(found); }
-  }, 250);
-  setTimeout(() => clearInterval(timer), 5000);
+let addressHashPoll = null;
+let addressHashPollTimeout = null;
+function stopAddressHashPoll() {
+  if (addressHashPoll !== null) {
+    clearInterval(addressHashPoll);
+    addressHashPoll = null;
+  }
+  if (addressHashPollTimeout !== null) {
+    clearTimeout(addressHashPollTimeout);
+    addressHashPollTimeout = null;
+  }
 }
+function followAddressHash() {
+  stopAddressHashPoll();
+  if (!location.hash.startsWith("#s=")) {
+    if (current) closeSession();
+    return;
+  }
+  let wanted = "";
+  try { wanted = decodeURIComponent(location.hash.slice(3)); } catch (error) { wanted = ""; }
+  if (!wanted) {
+    if (current) closeSession();
+    return;
+  }
+  if (current && current.session_id === wanted && !detail.hidden) return;
+  const openIfListed = () => {
+    const found = sessions.find((s) => s.session_id === wanted);
+    if (!found) return false;
+    stopAddressHashPoll();
+    openSession(found);
+    return true;
+  };
+  if (openIfListed()) return;
+  addressHashPoll = setInterval(openIfListed, 250);
+  addressHashPollTimeout = setTimeout(stopAddressHashPoll, 5000);
+}
+window.addEventListener("hashchange", followAddressHash);
+refresh();
+followAddressHash();
 </script>
 </body>
 </html>
@@ -7671,6 +7713,177 @@ const hidden = h.eval(`
   ).filter((n) => n.kind || n.text).length
 `);
 assert.equal(hidden, 0);
+"#,
+        );
+    }
+
+    #[test]
+    fn hashchange_opens_the_named_session_and_closes_on_empty_hash() {
+        run_page_js_scenario(
+            r##"
+const sessA = { session_id: "sess-a", guest_gen: 1, stream: false, watch_only: false, display: { w: 1000, h: 2000 } };
+const sessB = { session_id: "sess-b", guest_gen: 1, stream: false, watch_only: false, display: { w: 1000, h: 2000 } };
+const h = createHarness({
+  fetch: async () => ({ ok: true, status: 200, json: async () => ({ sessions: [sessA, sessB] }) }),
+});
+for (let i = 0; i < 8; i++) await flushMicrotasks();
+assert.equal(h.eval(`current`), null);
+h.eval(`location.hash = "#s=sess-b"`);
+h.dispatchWindow("hashchange");
+assert.equal(h.eval(`current && current.session_id`), "sess-b");
+h.eval(`location.hash = "#s=sess-a"`);
+h.dispatchWindow("hashchange");
+assert.equal(h.eval(`current && current.session_id`), "sess-a");
+h.eval(`location.hash = ""`);
+h.dispatchWindow("hashchange");
+assert.equal(h.eval(`current`), null);
+h.eval(`location.hash = "#s=sess-b"`);
+h.dispatchWindow("hashchange");
+assert.equal(h.eval(`current && current.session_id`), "sess-b");
+"##,
+        );
+    }
+
+    #[test]
+    fn mirror_dom_exposes_react_test_id_and_annotate_reports_it() {
+        run_page_js_scenario(
+            r#"
+const h = createHarness();
+h.eval(`
+  openSession({
+    session_id: "sess-rn",
+    guest_gen: 1,
+    stream: false,
+    watch_only: false,
+    can_annotate: true,
+    package: "dev.acos.fixtures.rnhello",
+    activity: "dev.acos.fixtures.rnhello/.MainActivity",
+    display: { w: 1000, h: 2000 },
+  });
+  frame.width = 1000;
+  frame.height = 2000;
+  frameSize = { w: 1000, h: 2000 };
+  display = { w: 1000, h: 2000 };
+  mirrorMeta = {
+    activity: "dev.acos.fixtures.rnhello/.MainActivity",
+    package: "dev.acos.fixtures.rnhello",
+    display: { w: 1000, h: 2000 },
+  };
+  mirrorNodes = flattenTreeNodes(
+    {
+      nodes: [
+        {
+          class: "android.view.ViewGroup",
+          bounds: "[0,0][1000,2000]",
+          visible: true,
+          children: [
+            {
+              class: "android.widget.Button",
+              test_id: "hello-button",
+              text: "Increment",
+              bounds: "[100,200][900,400]",
+              visible: true,
+              clickable: true,
+              children: [],
+            },
+            {
+              class: "android.widget.TextView",
+              resource_id: "pkg:id/plain",
+              test_id: "count-text",
+              text: "count: 0",
+              bounds: "[100,500][900,700]",
+              visible: true,
+              children: [],
+            },
+            {
+              class: "android.widget.TextView",
+              resource_id: "pkg:id/only_id",
+              text: "id only",
+              bounds: "[100,800][900,900]",
+              visible: true,
+              children: [],
+            },
+          ],
+        },
+      ],
+    },
+    "dev.acos.fixtures.rnhello/.MainActivity",
+    "dev.acos.fixtures.rnhello",
+    { w: 1000, h: 2000 }
+  );
+  mirrorTreeValid = true;
+  renderMirrorDom();
+`);
+assert.equal(h.eval(`mirrorDom.children[1].getAttribute("data-testid")`), "hello-button");
+assert.equal(h.eval(`mirrorDom.children[2].getAttribute("data-testid")`), "count-text");
+assert.equal(h.eval(`mirrorDom.children[2].getAttribute("data-resource-id")`), "pkg:id/plain");
+assert.equal(h.eval(`mirrorDom.children[3].getAttribute("data-testid")`), "pkg:id/only_id");
+const button = JSON.parse(h.eval(`JSON.stringify(findDeepestNodeAt({ x: 200, y: 300 }))`));
+assert.equal(button.test_id, "hello-button");
+assert.match(h.eval(`formatNodeSummary(findDeepestNodeAt({ x: 200, y: 300 }))`), /testid=hello-button/);
+assert.match(h.eval(`formatMirrorAriaLabel(findDeepestNodeAt({ x: 200, y: 300 }))`), /testid: hello-button/);
+const snap = JSON.parse(h.eval(`JSON.stringify(snapshotNode(findDeepestNodeAt({ x: 200, y: 300 })))`));
+assert.equal(snap.test_id, "hello-button");
+h.eval(`
+  setAnnotMode(true);
+  handleAnnotPointerDown({ pointerId: 1, clientX: 0, clientY: 0, preventDefault() {} }, { x: 200, y: 300 });
+`);
+assert.equal(h.eval(`annotPending.nodes[0].test_id`), "hello-button");
+assert.match(h.eval(`formatNodeSummary(annotPending.nodes[0])`), /testid=hello-button/);
+"#,
+        );
+    }
+
+    #[test]
+    fn annotate_pick_inherits_nearest_test_id_from_an_ancestor() {
+        run_page_js_scenario(
+            r#"
+const h = createHarness();
+h.eval(`
+  display = { w: 1000, h: 2000 };
+  mirrorMeta = { activity: ".Main", package: "dev.acos.fixtures.rnhello", display: { w: 1000, h: 2000 } };
+  mirrorNodes = flattenTreeNodes(
+    {
+      nodes: [
+        {
+          class: "com.facebook.react.views.view.ReactViewGroup",
+          test_id: "hello-button",
+          content_desc: "TAP ME",
+          bounds: "[100,100][900,500]",
+          visible: true,
+          clickable: true,
+          children: [
+            {
+              class: "com.facebook.react.views.text.ReactTextView",
+              text: "TAP ME",
+              bounds: "[150,200][850,400]",
+              visible: true,
+              children: [],
+            },
+          ],
+        },
+      ],
+    },
+    ".Main",
+    "dev.acos.fixtures.rnhello",
+    { w: 1000, h: 2000 }
+  );
+  mirrorTreeValid = true;
+  renderMirrorDom();
+`);
+assert.equal(h.eval(`mirrorDom.children[0].getAttribute("data-testid")`), "hello-button");
+const child = JSON.parse(h.eval(`JSON.stringify(findDeepestNodeAt({ x: 500, y: 300 }))`));
+assert.equal(child.class, "com.facebook.react.views.text.ReactTextView");
+assert.equal(child.test_id, "");
+assert.equal(child.annot_test_id, "hello-button");
+const snap = JSON.parse(h.eval(`JSON.stringify(snapshotNode(findDeepestNodeAt({ x: 500, y: 300 })))`));
+assert.equal(snap.test_id, "hello-button");
+h.eval(`
+  setAnnotMode(true);
+  handleAnnotPointerDown({ pointerId: 1, clientX: 0, clientY: 0, preventDefault() {} }, { x: 500, y: 300 });
+`);
+assert.equal(h.eval(`annotPending.nodes[0].test_id`), "hello-button");
+assert.match(h.eval(`formatNodeSummary(annotPending.nodes[0])`), /testid=hello-button/);
 "#,
         );
     }

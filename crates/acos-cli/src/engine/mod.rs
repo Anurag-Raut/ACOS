@@ -2202,6 +2202,11 @@ fn ui_node_from_json(value: &serde_json::Value, depth: usize) -> UiNode {
     let mut node = UiNode::new(id, class, bounds)
         .with_resource_id(resource_id)
         .with_text(value.get("text").and_then(|v| v.as_str()).unwrap_or(""));
+    node.test_id = value
+        .get("test_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     node.hint = value
         .get("hint")
         .and_then(|v| v.as_str())
@@ -2564,6 +2569,31 @@ mod tests {
         assert_eq!(boxes[1].url, "https://example.com");
         assert_eq!(boxes[1].bounds, Bounds::new(0, 0, 100, 10));
         assert!(tree.nodes[1].text_boxes.is_empty());
+    }
+
+    #[test]
+    fn ui_tree_parses_react_test_id_only_when_present() {
+        let value = serde_json::json!({
+            "nodes": [{
+                "class": "android.widget.Button",
+                "test_id": "hello-button",
+                "text": "Increment",
+                "bounds": "[0,0][100,100]",
+                "visibility": 0
+            }, {
+                "class": "android.widget.TextView",
+                "text": "Plain",
+                "bounds": "[0,100][100,200]",
+                "visibility": 0
+            }]
+        });
+        let frame = FrameMeta::new(1, "2026-11-11T00:00:00Z", "req", 1080, 2400, 420, "h", true);
+        let tree = ui_tree_from_json("app", frame, &value).unwrap();
+        assert_eq!(tree.nodes[0].test_id, "hello-button");
+        assert!(tree.nodes[1].test_id.is_empty());
+        let wire = serde_json::to_value(&tree).unwrap();
+        assert_eq!(wire["nodes"][0]["test_id"], serde_json::json!("hello-button"));
+        assert!(wire["nodes"][1].get("test_id").is_none());
     }
 
     #[test]
