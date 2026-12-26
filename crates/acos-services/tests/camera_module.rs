@@ -14,8 +14,9 @@ use acos_services::module::{self, AospReaction, ModuleConfig, ModuleRegistry, Pr
 use acos_services::modules::camera::{
     callback_code, code, device_code, sink_code, test_pattern_yuv420_crc32, CAMERA_API_LEVEL_1,
     CAMERA_API_LEVEL_2, CAMERA_TYPE_ALL, CAMERA_TYPE_BACKWARD_COMPATIBLE, DESCRIPTOR,
-    DEVICE_CALLBACKS_DESCRIPTOR, DEVICE_USER_DESCRIPTOR, ERROR_ILLEGAL_ARGUMENT,
-    ERROR_PERMISSION_DENIED, FACING_BACK, FACING_FRONT, FRAME_DURATION_NS, FRAME_SINK_DESCRIPTOR,
+    DEVICE_CALLBACKS_DESCRIPTOR, DEVICE_USER_DESCRIPTOR, ERROR_DISCONNECTED,
+    ERROR_ILLEGAL_ARGUMENT, ERROR_PERMISSION_DENIED, FACING_BACK, FACING_FRONT, FRAME_DURATION_NS,
+    FRAME_SINK_DESCRIPTOR,
     FRAME_SINK_SERVICE, INITIAL_TIMESTAMP_NS, MODULE_ID, NO_IN_FLIGHT_REPEATING_FRAMES,
     SERVICE_NAME, STATUS_NOT_PRESENT, STATUS_PRESENT, SURFACE_PARCEL_MAGIC_BQUE,
 };
@@ -406,6 +407,42 @@ fn off_mode_returns_empty_list_and_refuses_open_with_stub_attach_hint() {
             other => panic!("expected ModuleUnavailable, got {other:?}"),
         }
     }
+}
+
+#[test]
+fn off_mode_connect_answers_like_a_camera_less_device() {
+    let mut host = ServiceHost::new();
+    let _registry = module::install_standard(&mut host);
+    let binder = host
+        .check_service(SERVICE_NAME)
+        .expect("lookup")
+        .expect("off-node binder installed");
+    let mut data = Parcel::new();
+    data.write_interface_token(DESCRIPTOR).expect("token");
+    data.write_strong_binder(BinderId::NULL);
+    data.write_int32(0);
+    data.write_string16("dev.acos.fixtures.cameraprobe")
+        .expect("package");
+    data.write_int32(10000);
+    data.write_int32(1000);
+    data.write_int32(34);
+    data.write_int32(0);
+    data.write_int32(0);
+    data.set_data_position(0);
+    let mut reply = Parcel::new();
+    host.transact(binder, code::CONNECT, &mut data, &mut reply, 0)
+        .expect("connect answers");
+    reply.set_data_position(0);
+    assert_eq!(reply.read_int32().expect("exception"), EX_SERVICE_SPECIFIC);
+    assert_eq!(
+        reply.read_string16().expect("message").as_deref(),
+        Some("No camera device with ID \"0\" available")
+    );
+    assert_eq!(reply.read_int32().expect("stack"), 0);
+    assert_eq!(
+        reply.read_int32().expect("error code"),
+        ERROR_DISCONNECTED
+    );
 }
 
 #[test]
