@@ -1,0 +1,31 @@
+name	framework	url	sha256	license
+Maid Native 1.15.0	Jetpack Compose	https://f-droid.org/repo/com.hatsyrei.maidnative_39.apk	a51abf6e5ee2ac01acabaec0a0a8d5cce508ee28bea59dfa9faa8c47fb114660	MIT
+Remote Video Camera 42.10	Jetpack Compose	https://f-droid.org/repo/org.avmedia.remotevideocam_421000.apk	db387820802a33ec5afd09498a146c3a7482cf7a1ac2797a3d9a97b7557cafd5	MIT
+SOS Ring 2.25.2	WebView	https://f-droid.org/repo/com.lorenzomarci.sosring_68.apk	f4e793fa8bb9ca4efc2df274c653dcee4f69770ac3568794c8fa77176e90389e	GPL-3.0-or-later
+Every Door 6.0.0	Flutter	https://f-droid.org/repo/info.zverev.ilya.every_door_553.apk	61cdc951ad69c3965a69a84901589d13d78860cbbd1aa6c2b608d3d4786f4317	ISC
+Simple. : Fitness Simplified. 1.7.15	React Native	https://f-droid.org/repo/tr.com.basarsubasi.simplefitnessapp_66.apk	94ddd0d5439e825afe76b48816808a81d329e0b3e3fe9f460219d88f6a3b7002	MIT
+Ciyue 2.4.0	Flutter	https://f-droid.org/repo/org.eu.mumulhl.ciyue_41103000.apk	ce5b10be0594b297af37357dae59e65e4822c2f5038bddeabee3aad48c0f9c2c	MIT
+LibreCrate 0.6.2	Jetpack Compose	https://f-droid.org/repo/com.librecrate.app_14.apk	25fca686367f7022f75c6f17cf0c43a8a33360f5de614d6176a8b78dcc74c289	AGPL-3.0-only
+TypeAssist 4.3.0	Jetpack Compose	https://f-droid.org/repo/com.typeassist.app_12.apk	67e6fb55895c6033faacfa9efd56e19372806a8b74464d2e429d6d4020a86e14	GPL-3.0-only
+TapDucky 2.0.1	Flutter	https://f-droid.org/repo/org.kaijinlab.tap_ducky_11.apk	dc59c157dc9052417ca5d077789e1f0744a6e3336e44f655bb174afb2268ecf0	GPL-3.0-only
+Agora 2.3.8	Jetpack Compose	https://f-droid.org/repo/com.newoether.agora_41.apk	dc70fce30e3cfe0cf778f7b641ab67271aa453a675cc1463908ab536f99d779e	MIT
+Wristotle Companion 1.24.1	Jetpack Compose	https://f-droid.org/repo/com.lazydevs.wristotle_12401.apk	7aaef56a079b155d35058127b533afb6432913f549efd4ca8b550ee0d09f2188	AGPL-3.0-only
+Scrib 0.40	Jetpack Compose	https://f-droid.org/repo/org.scrib.transcriber_40.apk	74ec674636076b90765cc7d6c81b8a55f6016acdcb48a8d84f6b976404e161fd	GPL-3.0-or-later
+Hoop Draw 1.0.0	Game engine	https://f-droid.org/repo/nodomain.hoopdraw_1.apk	5c40451bf807f1878e40add9dacf3dde0e5ce420c171cbaaba9f9e8d3563d074	CC0-1.0
+PaperCraft 0.13.4	Views	https://f-droid.org/repo/ink.papercraft.app_130499.apk	bc47496453bae138b1402bbe529efd02ed175948c96391cc6a9b68289a5f9962	MIT
+Open Surge: retro game engine 6.1.3.0-fdroid	Views	https://f-droid.org/repo/org.opensurge2d.surgeengine_30650.apk	c1020c5a1e594b2189816ac39f657e827b9a4d22d199d72228ed7e276d70be77	GPL-3.0-or-later
+Photo Light Meter 1.0	WebView	https://f-droid.org/repo/norayr.am.photolightmeter_1.apk	b1dafad265f6a5e4312e6e5d8f0715744835341ccd265afcaebfb992eb106cf6	GPL-3.0-only
+Featherline: HRT Tracker 1.4.2	Jetpack Compose	https://f-droid.org/repo/com.mkx.hrttracker_2379.apk	3fe60a336b62dcce5667f6154d9bcee1109da4e376b31d1dc3c60820b9dcb484	GPL-3.0-only
+Unfurlit 1.5.0	Jetpack Compose	https://f-droid.org/repo/io.github.originalrecipe1.unfurlit_19.apk	da139722277f9800439d8e0e5c2f336bf466e8f9ccd0bcfd17896324de036c38	GPL-3.0-only
+GDF HEMA Timer 1.1.23	Flutter	https://f-droid.org/repo/com.gdf.hema_timer_11233.apk	d32d5ca1a78c5aead2690f90d117307a66424988981fc58759e67ccc2d4c006a	GPL-3.0-only
+ReSearch 11.1.2	Jetpack Compose	https://f-droid.org/repo/com.example.research_17.apk	3b78ab05deea205703fc725bada17bc2190dda99a92c609972f2307b633c3c21	MIT
+MA Pipes v2.7.0	Jetpack Compose	https://f-droid.org/repo/com.vayunmathur.games.pipes_20261218.apk	ce6673363c98abab01833fbaf34be829d15c5e922a57c9d41e78434db8b03a7f	GPL-3.0-only
+Lorien 0.7.5	Game engine	https://f-droid.org/repo/studio.germaz.lorien_6.apk	a2848166170851f36f76eb31ceb9182610f5fd7008171e518d1696d6e0b4f8ac	GPL-3.0-or-later
+CHRONOS 1.2.2	Views	https://f-droid.org/repo/fr.jnda.android.system.smsscheduler_5.apk	61caa6c66ae9156e666ad5cb4892ac715054268225ede95cb4cd9602489783c6	GPL-3.0-only
+Pocket Relay 1.0.0	React Native	https://f-droid.org/repo/com.app.pockethermes_1.apk	3a5334bef4d8ae03d77ee6596da78de9efaf41a101ddbfb85af063612858aac6	GPL-3.0-only
+End of Updates Checker 1.1.2-fdroid	Flutter	https://f-droid.org/repo/com.trapplab.update_checker_10102.apk	b0f2e2eb3cc60f7a9af0652b68dcfca8109ed38a3ddb822bcbb7c9c8c18f67cc	MIT
+Tarock Palčka 1.0.7	Flutter	https://f-droid.org/repo/si.palcka.tarok_203.apk	f956d84eb4801d3779adc5f5c36775c11bc2ac7d37d4f3264412f1e978f0aa15	AGPL-3.0-or-later
+Time Tracking 1.6.0	React Native	https://f-droid.org/repo/de.killi199.timetracking_252.apk	482102929e2b200f8de626e3324f2cab64c2cf2dc39115bd4d43a3c5c2a35c29	Apache-2.0
+ntodotxt 0.21.1	Flutter	https://f-droid.org/repo/de.tnmgl.ntodotxt_473.apk	cf5145ac2d0515dcda0420b0995a05abbe2b06fb5185defecbf6c3d45e038806	MIT
+Fluffy 4.7.4	Jetpack Compose	https://f-droid.org/repo/app.fluffy_1050.apk	c90fe06187024734d5734347f8c15fba906e275caf2a58d67e3297164688b3e4	GPL-3.0-or-later
+Jigsaw 1.3.0	Game engine	https://f-droid.org/repo/io.gitlab.derjosef.jigsaw_10302.apk	157966586ee135b7615b7fb71d5d6776cc7a71e3e35966f67e7f64aade78fc33	GPL-3.0-or-later

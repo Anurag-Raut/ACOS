@@ -42,6 +42,12 @@ steps:
   - assert_text:
       selector: {class: android.widget.TextView, text: {contains: "gles init=1"}}
       text: {contains: "maps_gles=1"}
+  - assert_text:
+      selector: {class: android.widget.TextView, text: {contains: "gles init=1"}}
+      text: {contains: "proc_hwcap=0x7ff"}
+  - assert_text:
+      selector: {class: android.widget.TextView, text: {contains: "gles init=1"}}
+      text: {contains: "ext_multi_draw=0 ext_base_vertex=0 ext_bind_uniform=0"}
   - wait_for:
       selector: {class: android.widget.TextView, text: {contains: "gles3 init=1"}}
       timeout_ms: 30000

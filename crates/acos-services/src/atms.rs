@@ -805,6 +805,7 @@ pub struct ProcessRecord {
     pub uid: i32,
     /// Package name.
     pub package_name: String,
+    pub process_name: String,
     /// `IApplicationThread` binder.
     pub app_thread: Option<u64>,
     /// `attachApplication` seq.
@@ -910,6 +911,7 @@ impl std::fmt::Debug for ProcessDeathHook {
 pub struct AtmsState {
     /// Process records, one per app process tag (MPROC4 step 3b).
     pub processes: Vec<ProcessRecord>,
+    pub process_names: std::collections::BTreeMap<u32, String>,
     /// Activity records (V1: one).
     pub activities: Vec<ActivityRecord>,
     /// Saved state reported by `activityStopped`, keyed by activity token.
@@ -1070,6 +1072,7 @@ impl AtmsState {
     pub fn new() -> Self {
         Self {
             processes: Vec::new(),
+            process_names: std::collections::BTreeMap::new(),
             activities: Vec::new(),
             saved_instance_states: std::collections::BTreeMap::new(),
             events: Vec::new(),
@@ -1385,7 +1388,15 @@ impl AtmsState {
     /// pending launch of an Activity started in the running process). A name
     /// the record already carries is the record's: a second seed never
     /// contradicts it.
+    pub fn note_process_name(&mut self, tag: u32, name: &str) {
+        self.process_names.insert(tag, name.to_string());
+        if let Some(process) = self.processes.iter_mut().find(|p| p.tag == tag) {
+            process.process_name = name.to_string();
+        }
+    }
+
     pub fn process_started(&mut self, tag: u32, package: &str, uid: i32, pid: i32) {
+        let mapped_name = self.process_names.get(&tag).cloned();
         if let Some(existing) = self.process_mut(tag) {
             if pid != 0 {
                 existing.pid = pid;
@@ -1396,13 +1407,22 @@ impl AtmsState {
             if existing.package_name.is_empty() && !package.is_empty() {
                 existing.package_name = package.to_string();
             }
+            if existing.process_name.is_empty() {
+                existing.process_name = mapped_name.unwrap_or_else(|| package.to_string());
+            }
             return;
         }
+        let process_name = self
+            .process_names
+            .get(&tag)
+            .cloned()
+            .unwrap_or_else(|| package.to_string());
         self.processes.push(ProcessRecord {
             tag,
             pid,
             uid,
             package_name: package.to_string(),
+            process_name,
             app_thread: None,
             attach_seq: 0,
             attached: false,
@@ -1894,6 +1914,11 @@ impl AtmsState {
             self.emit(LifecycleState::ProcessStarted, None);
             return;
         }
+        let process_name = self
+            .process_names
+            .get(&tag)
+            .cloned()
+            .unwrap_or_else(|| package.clone());
         self.processes.push(ProcessRecord {
             tag,
             // No `ProcessRecord` for this tag existed (the branch above), so
@@ -1908,6 +1933,7 @@ impl AtmsState {
             // an unknown (`0`) uid in place.
             uid: 0,
             package_name: package,
+            process_name,
             app_thread: Some(app_thread),
             attach_seq: seq,
             attached: false,
@@ -6585,6 +6611,12 @@ impl AtmsService {
     ///
     /// The uid is the uid already recorded for that package, else `0` (never a
     /// guessed uid).
+    pub fn note_process_name(&mut self, tag: u32, name: &str) {
+        if let Ok(mut state) = self.state.lock() {
+            state.note_process_name(tag, name);
+        }
+    }
+
     pub fn note_process_started(&mut self, tag: u32, package: &str, uid: i32, pid: i32) {
         let Ok(mut state) = self.state.lock() else {
             return;

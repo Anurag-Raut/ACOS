@@ -2111,6 +2111,13 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   APK (no `lib/` at all) launches. Launch results, `session status`/`list`,
   `acos inspect` and verdicts report the ABI that ran (`abi`) and whether it was
   translated (`translated`); normal x86_64 apps do not load the translator.
+  Translated processes see only the GL extensions their proxy can call, get a
+  synthesized arm64 auxv from `cpuinfo.arm64.txt` (`HWCAP_CPUID` only when
+  `cpuid` is listed), and get versioned Vulkan features only when the selected
+  GL provider stages a Vulkan ICD. An `android:isolatedProcess` service runs in
+  its own translated process with an isolated uid and no Internet access. The
+  stock ART APEX is bound child by child with the boot image at
+  `/apex/com.android.art/bootimg`; no per-run APEX copy is created.
 * **Software GL (GL ES 3.1) is on; HARDWARE bitmaps draw in views, while
   app-owned software canvases still throw the stock error.** The guest ships
   **ANGLE on SwiftShader's CPU Vulkan ICD**, ON by default

@@ -2271,10 +2271,18 @@ impl ServiceHost {
             let Some(resolved) = state.ams.manifests.find_service(&request.intent) else {
                 return false;
             };
+            let process_name = state
+                .ams
+                .manifests
+                .service_process_name(&resolved.package, &resolved.class);
             let target = state
                 .processes
                 .iter()
-                .find(|p| p.package_name == resolved.package && p.app_thread.is_some())
+                .find(|p| {
+                    p.package_name == resolved.package
+                        && p.process_name == process_name
+                        && p.app_thread.is_some()
+                })
                 .and_then(|p| p.app_thread.map(|thread| (p.tag, thread)));
             (resolved, target)
         };
@@ -2305,11 +2313,7 @@ impl ServiceHost {
                 auto_create,
             );
             if auto_create && target.is_none() && result.is_ok() {
-                state.ams.request_process(
-                    &resolved.package,
-                    &resolved.class,
-                    "bindRemoteViewsService",
-                );
+                state.ams.request_service_process(&resolved, "bindRemoteViewsService");
             }
             let now_held = state.ams.host_services.holds_connection(connection);
             let token_used = state.ams.host_services.by_token(token.0).is_some();
@@ -2387,10 +2391,18 @@ impl ServiceHost {
                                 .collect::<Vec<_>>()
                         );
                     }
+                    let process_name = state
+                        .ams
+                        .manifests
+                        .service_process_name(&resolved.package, &resolved.class);
                     let target = state
                         .processes
                         .iter()
-                        .find(|p| p.package_name == resolved.package && p.app_thread.is_some())
+                        .find(|p| {
+                            p.package_name == resolved.package
+                                && p.process_name == process_name
+                                && p.app_thread.is_some()
+                        })
                         .and_then(|p| p.app_thread.map(|thread| (p.tag, thread)));
                     (resolved, target)
                 };
@@ -2420,9 +2432,7 @@ impl ServiceHost {
                         auto_create,
                     );
                     if auto_create && target.is_none() && result.is_ok() {
-                        state
-                            .ams
-                            .request_process(&resolved.package, &resolved.class, "bindService");
+                        state.ams.request_service_process(&resolved, "bindService");
                     }
                     let now_held =
                         connection != 0 && state.ams.host_services.holds_connection(connection);
@@ -2521,10 +2531,10 @@ impl ServiceHost {
                         .processes
                         .iter()
                         .find(|p| p.app_thread == Some(thread))
-                        .map(|p| (p.tag, p.package_name.clone()))
+                        .map(|p| (p.tag, p.package_name.clone(), p.process_name.clone()))
                 });
-                if let Some((tag, package)) = record {
-                    self.start_waiting_services(tag, thread, &package);
+                if let Some((tag, package, process_name)) = record {
+                    self.start_waiting_services(tag, thread, &package, &process_name);
                 }
             }
             _ => {}
@@ -2538,7 +2548,7 @@ impl ServiceHost {
     /// The service table and the package manager are two hosts' state, so the
     /// records are read (lock released), resolved through the package manager and
     /// then assigned (lock taken again) — never both under one lock.
-    fn start_waiting_services(&mut self, tag: u32, thread: u64, package: &str) {
+    fn start_waiting_services(&mut self, tag: u32, thread: u64, package: &str, process_name: &str) {
         let Some(state) = self.ams_state() else {
             return;
         };
@@ -2546,7 +2556,10 @@ impl ServiceHost {
             let state = state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.ams.host_services.waiting_for_process(package)
+            state
+                .ams
+                .host_services
+                .waiting_for_process(package, process_name)
         };
         for (package, class) in waiting {
             let Some((info, app)) = self.service_record(&package, &class) else {
@@ -4578,7 +4591,13 @@ impl ServiceHost {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(record) = state.lookup(Some(package)) {
-            return record.app.uid == uid_i;
+            if record.app.uid == uid_i {
+                return true;
+            }
+            if (90_000..100_000).contains(&uid_i) {
+                return true;
+            }
+            return false;
         }
         state
             .packages_for_uid(uid_i)
@@ -5523,9 +5542,11 @@ impl ServiceHost {
         requests
             .into_iter()
             .map(|(package, class)| crate::ams::ProcessSpawnRequest {
+                process_name: package.clone(),
                 component: format!("{package}/{class}"),
                 package,
                 reason: "bindService".into(),
+                isolated: false,
             })
             .collect()
     }
@@ -5553,6 +5574,7 @@ impl ServiceHost {
                     p.app_thread.map(|thread| crate::service_start::ProcessHandle {
                         tag: p.tag,
                         package: p.package_name.clone(),
+                        process_name: p.process_name.clone(),
                         thread,
                     })
                 })

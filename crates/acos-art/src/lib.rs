@@ -1724,8 +1724,7 @@ pub struct Sandbox<'a> {
     env: Vec<(String, String)>,
     shim: bool,
     image: Option<PathBuf>,
-    /// Run-local ART APEX tree that carries a trusted-location boot image.
-    art_apex: Option<PathBuf>,
+    art_boot: Option<PathBuf>,
     args: Vec<String>,
     /// Per-run writable data root (`None` = the one shared `<data>` tree).
     run_root: Option<PathBuf>,
@@ -1810,7 +1809,7 @@ impl<'a> Sandbox<'a> {
             env,
             shim: false,
             image: None,
-            art_apex: None,
+            art_boot: None,
             args: Vec::new(),
             run_root: None,
             app_data: None,
@@ -1955,11 +1954,8 @@ impl<'a> Sandbox<'a> {
         self
     }
 
-    /// Bind `dir` at `/apex/com.android.art` instead of the sysroot APEX
-    /// directory (the ARM-translated process needs the boot image under a
-    /// trusted path; the tree also carries the stock APEX contents).
-    pub fn with_art_apex(&mut self, dir: Option<PathBuf>) -> &mut Self {
-        self.art_apex = dir;
+    pub fn with_art_boot(&mut self, dir: Option<PathBuf>) -> &mut Self {
+        self.art_boot = dir;
         self
     }
 
@@ -2010,6 +2006,13 @@ impl<'a> Sandbox<'a> {
         for f in spike_net::sandbox_flags() {
             a.push(f.into());
         }
+        if self
+            .env
+            .iter()
+            .any(|(k, v)| k == "ACOSLAUNCH_TRANSLATED" && v == "1")
+        {
+            a.push("--as-pid-1".into());
+        }
         // Runs get an application uid (see `run_uid`); host-side staging
         // steps and the argv-shape tests keep the caller's uid.
         if self.active_run_root().is_some() {
@@ -2038,13 +2041,27 @@ impl<'a> Sandbox<'a> {
         a.push("/apex/apex-info-list.xml".into());
         for m in &r.modules {
             let guest = m.guest();
-            let host = if guest == "/apex/com.android.art" {
-                self.art_apex
-                    .clone()
-                    .unwrap_or_else(|| r.sysroot.join("system/apex").join(&m.name))
-            } else {
-                r.sysroot.join("system/apex").join(&m.name)
-            };
+            let host = r.sysroot.join("system/apex").join(&m.name);
+            if guest == "/apex/com.android.art" {
+                if let Some(boot) = &self.art_boot {
+                    a.push("--dir".into());
+                    a.push("/apex/com.android.art".into());
+                    let mut entries: Vec<_> = fs::read_dir(&host)?
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    entries.sort_by_key(|entry| entry.file_name());
+                    for entry in entries {
+                        let mut target = OsString::from("/apex/com.android.art/");
+                        target.push(entry.file_name());
+                        a.push("--ro-bind".into());
+                        a.push(entry.path().into());
+                        a.push(target);
+                    }
+                    a.push("--ro-bind".into());
+                    a.push(boot.clone().into());
+                    a.push("/apex/com.android.art/bootimg".into());
+                    continue;
+                }
+            }
             a.push("--ro-bind".into());
             a.push(host.into());
             a.push(guest.into());
@@ -3952,6 +3969,100 @@ mod tests {
         // 5. The exec tail (program + its args) still ends the argv.
         let sep = argv.iter().rposition(|a| a == "--").expect("--");
         assert_eq!(&argv[sep + 1..], &["/system/bin/prog", "one", "two"]);
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn art_boot_binds_stock_apex_children_and_boot_image_without_copy() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let data = scratch_dir("art-boot");
+        fs::create_dir_all(data.join("system/environ")).unwrap();
+        fs::write(
+            data.join("system/environ/classpath"),
+            "export BOOTCLASSPATH /apex/a.jar:/system/framework/framework.jar\n\
+             export DEX2OATBOOTCLASSPATH /apex/a.jar\n",
+        )
+        .unwrap();
+        let sysroot = data.join("sysroot");
+        let art_apex = sysroot.join("system/apex/com.android.art");
+        fs::create_dir_all(art_apex.join("bin")).unwrap();
+        fs::create_dir_all(art_apex.join("etc")).unwrap();
+        fs::write(art_apex.join("bin/dalvikvm64"), b"dalvik").unwrap();
+        fs::write(art_apex.join("etc/apex_manifest.pb"), b"manifest").unwrap();
+        let boot = data.join("boot-image");
+        fs::create_dir_all(&boot).unwrap();
+        fs::write(boot.join("boot.art"), b"boot").unwrap();
+        let root = ArtRoot {
+            repo_root: data.clone(),
+            sysroot,
+            data: data.clone(),
+            modules: vec![ApexModule {
+                name: "com.android.art".into(),
+                file: "com.android.art.apex".into(),
+                mount: "com.android.art".into(),
+            }],
+        };
+
+        let mut sb = root.sandbox();
+        sb.with_art_boot(Some(boot.clone()));
+        let cmd = sb.command("/system/bin/prog", &[]).expect("argv");
+        let argv: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert!(
+            !has_pair(
+                &argv,
+                "--ro-bind",
+                &art_apex.to_string_lossy(),
+                "/apex/com.android.art"
+            ),
+            "the whole apex must not be bound as one directory: {argv:?}"
+        );
+        for child in ["bin", "etc"] {
+            assert!(
+                has_pair(
+                    &argv,
+                    "--ro-bind",
+                    &art_apex.join(child).to_string_lossy(),
+                    &format!("/apex/com.android.art/{child}")
+                ),
+                "missing apex child {child}: {argv:?}"
+            );
+        }
+        assert!(
+            has_pair(
+                &argv,
+                "--ro-bind",
+                &boot.to_string_lossy(),
+                "/apex/com.android.art/bootimg"
+            ),
+            "boot image must bind at the trusted path: {argv:?}"
+        );
+        assert!(
+            !argv.iter().any(|a| a.contains("art-apex")),
+            "no per-run apex copy tree may appear in argv: {argv:?}"
+        );
+        let mut sb = root.sandbox();
+        sb.with_art_boot(None);
+        let cmd = sb.command("/system/bin/prog", &[]).expect("argv");
+        let argv: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert!(
+            has_pair(
+                &argv,
+                "--ro-bind",
+                &art_apex.to_string_lossy(),
+                "/apex/com.android.art"
+            ),
+            "without a boot image the stock apex stays a single bind: {argv:?}"
+        );
+        assert!(
+            !argv.iter().any(|a| a == "/apex/com.android.art/bootimg"),
+            "no boot image mount without one: {argv:?}"
+        );
         let _ = fs::remove_dir_all(&data);
     }
 

@@ -837,6 +837,8 @@ impl ProviderInfo {
 }
 
 /// Typed `ServiceInfo` values (the subset the framework and the fixtures read).
+pub const FLAG_ISOLATED_PROCESS: i32 = 0x0002;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServiceInfo {
     /// Fully-qualified service class name.
@@ -1487,10 +1489,13 @@ impl PackageInfo {
     }
 }
 
+const VULKAN_HARDWARE_LEVEL: i32 = 1;
+const VULKAN_HARDWARE_VERSION: i32 = 0x0040_3000;
+
 /// Typed feature answer.
 #[derive(Debug, Clone)]
 pub struct FeatureTable {
-    features: Vec<(String, bool)>,
+    features: Vec<(String, bool, i32)>,
 }
 
 impl Default for FeatureTable {
@@ -1505,19 +1510,28 @@ impl Default for FeatureTable {
         // table: it is not a device constant but follows from whether the
         // session has a WebView provider package installed (`PmsState::
         // has_system_feature`, ADR-0031).
-        for (name, enabled) in [
-            ("android.hardware.touchscreen", true),
-            ("android.hardware.touchscreen.multitouch", true),
-            ("android.hardware.touchscreen.multitouch.distinct", true),
-            ("android.hardware.faketouch", true),
-            ("android.hardware.type.watch", false),
-            ("android.hardware.vulkan.version", false),
-            ("android.software.companion_device_setup", false),
-            ("android.software.picture_in_picture", false),
-            ("android.software.app_widgets", false),
-            ("android.software.input_methods", false),
+        for (name, enabled, version) in [
+            ("android.hardware.touchscreen", true, 0),
+            ("android.hardware.touchscreen.multitouch", true, 0),
+            ("android.hardware.touchscreen.multitouch.distinct", true, 0),
+            ("android.hardware.faketouch", true, 0),
+            ("android.hardware.type.watch", false, 0),
+            (
+                "android.hardware.vulkan.level",
+                false,
+                VULKAN_HARDWARE_LEVEL,
+            ),
+            (
+                "android.hardware.vulkan.version",
+                false,
+                VULKAN_HARDWARE_VERSION,
+            ),
+            ("android.software.companion_device_setup", false, 0),
+            ("android.software.picture_in_picture", false, 0),
+            ("android.software.app_widgets", false, 0),
+            ("android.software.input_methods", false, 0),
         ] {
-            t.features.push((name.into(), enabled));
+            t.features.push((name.into(), enabled, version));
         }
         t
     }
@@ -1527,11 +1541,15 @@ impl FeatureTable {
     /// Answer `hasSystemFeature`.
     #[must_use]
     pub fn has(&self, name: &str) -> bool {
+        self.has_version(name, 0)
+    }
+
+    #[must_use]
+    pub fn has_version(&self, name: &str, version: i32) -> bool {
         self.features
             .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, v)| *v)
-            .unwrap_or(false)
+            .find(|(n, _, _)| n == name)
+            .is_some_and(|(_, enabled, feature_version)| *enabled && *feature_version >= version)
     }
 
     /// Every feature the table declares, in declaration order.
@@ -1539,26 +1557,26 @@ impl FeatureTable {
     /// `android.software.webview` is not in the table: its answer is a package
     /// fact ([`PmsState::has_system_feature`]), so it never appears here.
     #[must_use]
-    pub fn declared(&self) -> Vec<(&str, bool)> {
+    pub fn declared(&self) -> Vec<(&str, bool, i32)> {
         self.features
             .iter()
-            .map(|(name, enabled)| (name.as_str(), *enabled))
+            .map(|(name, enabled, version)| (name.as_str(), *enabled, *version))
             .collect()
     }
 
     /// Override a feature (test/scenario hook).
     pub fn set(&mut self, name: impl Into<String>, enabled: bool) {
         let name = name.into();
-        if let Some(slot) = self.features.iter_mut().find(|(n, _)| *n == name) {
+        if let Some(slot) = self.features.iter_mut().find(|(n, _, _)| *n == name) {
             slot.1 = enabled;
         } else {
-            self.features.push((name, enabled));
+            self.features.push((name, enabled, 0));
         }
     }
 
     /// All names and answers.
     #[must_use]
-    pub fn entries(&self) -> &[(String, bool)] {
+    pub fn entries(&self) -> &[(String, bool, i32)] {
         &self.features
     }
 }
@@ -2075,10 +2093,7 @@ impl InstalledPackage {
             .iter()
             .map(|c| {
                 let name = acos_apk::manifest::fq_name(&merged_manifest.package, &c.name);
-                let process = c
-                    .process
-                    .clone()
-                    .unwrap_or_else(|| merged_manifest.package.clone());
+                let process = resolve_process_name(&merged_manifest.package, c.process.as_deref());
                 ServiceInfo {
                     name,
                     package_name: merged_manifest.package.clone(),
@@ -2086,7 +2101,11 @@ impl InstalledPackage {
                     permission: c.permission.clone().unwrap_or_default(),
                     exported: c.exported.unwrap_or(false),
                     enabled: c.enabled.unwrap_or(true),
-                    flags: 0,
+                    flags: if c.isolated_process.unwrap_or(false) {
+                        FLAG_ISOLATED_PROCESS
+                    } else {
+                        0
+                    },
                     foreground_service_type: c.foreground_service_type.unwrap_or(0),
                     meta_data: c.meta_data.clone(),
                 }
@@ -2175,10 +2194,7 @@ impl InstalledPackage {
             .iter()
             .map(|c| {
                 let name = acos_apk::manifest::fq_name(&manifest.package, &c.name);
-                let process = c
-                    .process
-                    .clone()
-                    .unwrap_or_else(|| manifest.package.clone());
+                let process = resolve_process_name(&manifest.package, c.process.as_deref());
                 ServiceInfo {
                     name,
                     package_name: manifest.package.clone(),
@@ -2186,7 +2202,11 @@ impl InstalledPackage {
                     permission: c.permission.clone().unwrap_or_default(),
                     exported: c.exported.unwrap_or(false),
                     enabled: c.enabled.unwrap_or(true),
-                    flags: 0,
+                    flags: if c.isolated_process.unwrap_or(false) {
+                        FLAG_ISOLATED_PROCESS
+                    } else {
+                        0
+                    },
                     foreground_service_type: c.foreground_service_type.unwrap_or(0),
                     meta_data: c.meta_data.clone(),
                 }
@@ -2502,6 +2522,14 @@ impl PlatformPackage {
             app.data_dir = "/data/system".into();
         }
         Ok(record)
+    }
+}
+
+fn resolve_process_name(package: &str, process: Option<&str>) -> String {
+    match process {
+        Some(p) if p.starts_with(':') => format!("{package}{p}"),
+        Some(p) => p.to_string(),
+        None => package.to_string(),
     }
 }
 
@@ -3575,10 +3603,15 @@ impl PmsState {
     /// when this is false, exactly as on a phone without a provider.
     #[must_use]
     pub fn has_system_feature(&self, name: &str) -> bool {
+        self.has_system_feature_version(name, 0)
+    }
+
+    #[must_use]
+    pub fn has_system_feature_version(&self, name: &str, version: i32) -> bool {
         if name == crate::webview::WEBVIEW_FEATURE {
-            return self.has_webview_provider();
+            return version <= 0 && self.has_webview_provider();
         }
-        self.features.has(name)
+        self.features.has_version(name, version)
     }
 
     /// Is a WebView provider package installed in this session?
@@ -4636,7 +4669,8 @@ impl ServiceObject for PmsService {
             }
             "hasSystemFeature" => {
                 let name = args.first().and_then(Value::as_str).unwrap_or_default();
-                vec![Value::Bool(state.has_system_feature(name))]
+                let version = args.get(1).and_then(Value::as_int).unwrap_or(0);
+                vec![Value::Bool(state.has_system_feature_version(name, version))]
             }
             // `getSystemAvailableFeatures() : ParceledListSlice<FeatureInfo>`.
             // The answer is the declared feature table, so
@@ -4649,21 +4683,21 @@ impl ServiceObject for PmsService {
                 // when the provider package is installed (ADR-0031).
                 let webview = state
                     .has_webview_provider()
-                    .then_some((crate::webview::WEBVIEW_FEATURE, true));
+                    .then_some((crate::webview::WEBVIEW_FEATURE, true, 0));
                 let items = state
                     .features
                     .declared()
                     .into_iter()
                     .chain(webview)
-                    .filter(|(_, enabled)| *enabled)
-                    .map(|(name, _)| {
+                    .filter(|(_, enabled, _)| *enabled)
+                    .map(|(name, _, version)| {
                         Value::Parcelable(Parcelable::ordered(
                             "android.content.pm.FeatureInfo",
                             vec![
                                 Value::Str(Some(name.to_string())),
-                                Value::Int(0), // version
-                                Value::Int(0), // reqGlEsVersion
-                                Value::Int(0), // flags
+                                Value::Int(version),
+                                Value::Int(0),
+                                Value::Int(0),
                             ],
                         ))
                     })
@@ -5798,7 +5832,7 @@ mod tests {
                 .features
                 .declared()
                 .iter()
-                .any(|(n, _)| *n == crate::webview::WEBVIEW_FEATURE),
+                .any(|(n, _, _)| *n == crate::webview::WEBVIEW_FEATURE),
             "the static table must not claim the feature"
         );
 
@@ -5811,6 +5845,22 @@ mod tests {
             state.has_system_feature(crate::webview::WEBVIEW_FEATURE),
             "the installed provider package is the feature"
         );
+    }
+
+    #[test]
+    fn vulkan_features_carry_versions_when_enabled() {
+        let mut state = PmsState::hello_views();
+        assert!(!state.has_system_feature("android.hardware.vulkan.level"));
+        assert!(!state.has_system_feature_version("android.hardware.vulkan.version", 0));
+        state.features.set("android.hardware.vulkan.level", true);
+        state.features.set("android.hardware.vulkan.version", true);
+        assert!(state.has_system_feature_version("android.hardware.vulkan.level", 1));
+        assert!(!state.has_system_feature_version("android.hardware.vulkan.level", 2));
+        assert!(state.has_system_feature_version("android.hardware.vulkan.version", 0x0040_3000));
+        assert!(!state.has_system_feature_version(
+            "android.hardware.vulkan.version",
+            0x0040_3001
+        ));
     }
 
     /// AOSP `parseBaseApplication` sets `FLAG_HAS_CODE` from

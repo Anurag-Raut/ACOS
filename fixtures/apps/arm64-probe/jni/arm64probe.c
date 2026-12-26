@@ -11,7 +11,9 @@
 #include <media/NdkMediaFormat.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <unistd.h>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
@@ -22,6 +24,20 @@ static int append_text(char *dst, size_t cap, const char *line) {
     int n = snprintf(dst + len, cap - len, "%s\n", line);
     if (n < 0 || (size_t)n >= cap - len) return 0;
     return 1;
+}
+
+static int has_ext_token(const char *exts, const char *token) {
+    if (!exts) return 0;
+    size_t n = strlen(token);
+    const char *p = exts;
+    while (*p) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        const char *s = p;
+        while (*p && *p != ' ') p++;
+        if ((size_t)(p - s) == n && memcmp(s, token, n) == 0) return 1;
+    }
+    return 0;
 }
 
 static int maps_has(const char *needle) {
@@ -63,6 +79,7 @@ static void probe_gles(char *out, size_t cap, char *line, size_t lcap) {
     const char *vendor = "";
     const char *renderer = "";
     const char *version = "";
+    const char *extensions = "";
     if (mc == EGL_TRUE) {
         glViewport(0, 0, 16, 16);
         glClearColor(1.0f, 0.0f, 0.25f, 1.0f);
@@ -73,18 +90,40 @@ static void probe_gles(char *out, size_t cap, char *line, size_t lcap) {
         vendor = (const char *)glGetString(GL_VENDOR);
         renderer = (const char *)glGetString(GL_RENDERER);
         version = (const char *)glGetString(GL_VERSION);
+        extensions = (const char *)glGetString(GL_EXTENSIONS);
         if (!vendor) vendor = "";
         if (!renderer) renderer = "";
         if (!version) version = "";
+        if (!extensions) extensions = "";
+    }
+    int ext_multi_draw = has_ext_token(extensions, "GL_ANGLE_multi_draw");
+    int ext_base_vertex = has_ext_token(extensions, "GL_ANGLE_base_vertex_base_instance");
+    int ext_bind_uniform = has_ext_token(extensions, "GL_CHROMIUM_bind_uniform_location");
+    unsigned long proc_hwcap = 0;
+    unsigned long proc_hwcap2 = 0;
+    {
+        FILE *f = fopen("/proc/self/auxv", "rb");
+        if (f) {
+            unsigned long pair[2];
+            while (fread(pair, sizeof(unsigned long), 2, f) == 2) {
+                if (pair[0] == 16) proc_hwcap = pair[1];
+                if (pair[0] == 26) proc_hwcap2 = pair[1];
+                if (pair[0] == 0) break;
+            }
+            fclose(f);
+        }
     }
     snprintf(line, lcap,
-        "gles init=%d ver=%d.%d choose=%d cfg=%d surf=%d ctx=%d makecurrent=%d pixel=%u,%u,%u,%u glerr=%u vendor=%s renderer=%s version=%s maps_egl=%d maps_gles=%d",
+        "gles init=%d ver=%d.%d choose=%d cfg=%d surf=%d ctx=%d makecurrent=%d pixel=%u,%u,%u,%u glerr=%u vendor=%s renderer=%s version=%s maps_egl=%d maps_gles=%d hwcap=0x%lx hwcap2=0x%lx proc_hwcap=0x%lx proc_hwcap2=0x%lx ext_multi_draw=%d ext_base_vertex=%d ext_bind_uniform=%d",
         init ? 1 : 0, maj, min, choose ? 1 : 0, ncfg,
         surf != EGL_NO_SURFACE ? 1 : 0, ctx != EGL_NO_CONTEXT ? 1 : 0,
         mc == EGL_TRUE ? 1 : 0, px[0], px[1], px[2], px[3], (unsigned)glerr,
         vendor, renderer, version,
         maps_has("libndk_translation_proxy_libEGL.so"),
-        maps_has("libndk_translation_proxy_libGLESv2.so"));
+        maps_has("libndk_translation_proxy_libGLESv2.so"),
+        getauxval(AT_HWCAP), getauxval(AT_HWCAP2),
+        proc_hwcap, proc_hwcap2,
+        ext_multi_draw, ext_base_vertex, ext_bind_uniform);
     append_text(out, cap, line);
     if (mc == EGL_TRUE) eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     if (ctx != EGL_NO_CONTEXT) eglDestroyContext(dpy, ctx);
@@ -452,5 +491,51 @@ Java_dev_acos_fixtures_arm64probe_MainActivity_probeGles3(JNIEnv *env, jobject t
     if (ctx != EGL_NO_CONTEXT) eglDestroyContext(dpy, ctx);
     if (surf != EGL_NO_SURFACE) eglDestroySurface(dpy, surf);
     if (init == EGL_TRUE) eglTerminate(dpy);
+    return (*env)->NewStringUTF(env, out);
+}
+
+static unsigned long long self_start_ticks(void) {
+    FILE *f = fopen("/proc/self/stat", "r");
+    if (!f) return 0;
+    char buf[1024];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    char *p = strrchr(buf, ')');
+    if (!p || p[1] != ' ') return 0;
+    p += 2;
+    char *sp = strchr(p, ' ');
+    if (!sp) return 0;
+    p = sp + 1;
+    unsigned long long start = 0;
+    for (int field = 4; field <= 22; field++) {
+        char *end = NULL;
+        unsigned long long v = strtoull(p, &end, 10);
+        if (!end || end == p) return 0;
+        if (field == 22) start = v;
+        p = *end ? end + 1 : end;
+    }
+    return start;
+}
+
+JNIEXPORT jlong JNICALL
+Java_dev_acos_fixtures_arm64probe_MainActivity_selfStartTicks(JNIEnv *env, jobject thiz) {
+    (void)env;
+    (void)thiz;
+    return (jlong)self_start_ticks();
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_acos_fixtures_arm64probe_IsolatedService_isolatedInfo(JNIEnv *env, jobject thiz) {
+    (void)thiz;
+    char out[160];
+    const char *abi =
+#ifdef __aarch64__
+        "aarch64";
+#else
+        "other";
+#endif
+    snprintf(out, sizeof(out), "pid=%d uid=%u start=%llu abi=%s",
+             (int)getpid(), (unsigned)getuid(), self_start_ticks(), abi);
     return (*env)->NewStringUTF(env, out);
 }

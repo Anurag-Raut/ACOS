@@ -118,6 +118,7 @@ public final class LaunchMain {
     static int sAppFlags = -1;
     /** W31: where `sAppFlags` came from (`manifest`, `env`, or `default`). */
     static String sAppFlagsSource = "default";
+    static int sTargetSdk = 34;
     /** P12: the agent's animation choice for this session (`ACOS_ANIMATIONS`). */
     static boolean sAnimationsRequested = true;
     static String sAnimationsRequestSource = "default";
@@ -370,6 +371,13 @@ public final class LaunchMain {
         // default from the APK shape and forwards it; an explicit value from
         // the environment is clammped to a sane deadline.
         try {
+            String targetSdk = System.getenv("ACOSLAUNCH_TARGET_SDK");
+            if (targetSdk != null && targetSdk.trim().length() > 0) {
+                try {
+                    sTargetSdk = Integer.parseInt(targetSdk.trim());
+                } catch (NumberFormatException ignored) {
+                }
+            }
             String resume = System.getenv("ACOSLAUNCH_RESUME_MS");
             if (resume != null && resume.trim().length() > 0) {
                 long ms = Long.parseLong(resume.trim());
@@ -8619,7 +8627,7 @@ public final class LaunchMain {
         ai.processName = sPkg;
         ai.uid = android.os.Process.myUid();
         ai.minSdkVersion = 26;
-        ai.targetSdkVersion = 34;
+        ai.targetSdkVersion = sTargetSdk;
         // W31: the flags `PackageParser.parseBaseApplication` derives from the
         // manifest (`acos-apk::manifest::Manifest::application_flags`), plus
         // PMS's post-install `FLAG_INSTALLED`. The host supplies them; before
