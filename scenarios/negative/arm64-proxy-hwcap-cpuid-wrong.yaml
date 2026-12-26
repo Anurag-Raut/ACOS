@@ -1,0 +1,29 @@
+version: 1
+name: negative-arm64-proxy-hwcap-cpuid-wrong
+description: >-
+  Require HWCAP_CPUID in the synthesized arm64 auxv when cpuinfo omits cpuid;
+  must fail because the auxv keeps the bit clear.
+app: fixtures/build/apps/arm64-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities: [lifecycle, ui.text, ui.offscreen, jni, native-loader]
+services:
+  - id: media.playback
+    profile: real
+  - id: hw.camera
+    profile: stub
+expectation: fail
+budgets: {memory_mib: 1536, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.arm64probe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {class: android.widget.TextView, text: {contains: "gles init=1"}}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {class: android.widget.TextView, text: {contains: "gles init=1"}}
+      text: {contains: "proc_hwcap=0xfff"}

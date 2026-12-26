@@ -19637,3 +19637,7 @@ mod seccomp_bind_tests;
 #[cfg(test)]
 #[path = "arm64_auxv_tests.rs"]
 mod arm64_auxv_tests;
+
+#[cfg(test)]
+#[path = "isolated_spec_tests.rs"]
+mod isolated_spec_tests;
