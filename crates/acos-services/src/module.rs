@@ -1264,9 +1264,9 @@ pub const TOMBSTONES: &[Tombstone] = &[
         name: "device_policy",
         descriptor: "android.app.admin.IDevicePolicyManager",
         module: "system.dpm",
-        reason: "no device-policy manager (no managed device/profile)",
-        reaction: AospReaction::Tombstone,
-        evidence: "SystemServiceRegistry.java:462-466 getServiceOrThrow + DevicePolicyManager.java:246-252 stores the proxy; null already throws at getSystemService",
+        reason: "no device admin or owner (no managed device/profile)",
+        reaction: AospReaction::OffNode,
+        evidence: "SystemServiceRegistry.java:462-466 getServiceOrThrow + DevicePolicyManager.java:246-252 stores the proxy; a stock unmanaged device answers with no admin and no owner (isAdminActive/packageHasActiveAdmins/hasGrantedPolicy false, getActiveAdmins null, device/profile owner null, hasDeviceOwner false, getDeviceOwnerUserId USER_NULL, policy getters default 0/null/empty), so the system.dpm off node serves that state and keeps every mutator UNSUPPORTED_ANDROID_API",
     },
     Tombstone {
         name: "batterystats",

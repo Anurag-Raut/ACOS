@@ -19,7 +19,7 @@
 //! | `system.print` | `print` | off | the client only looks the name up when `FEATURE_PRINTING` is reported |
 //! | `system.search` | `search` | off | `SearchManager` builds nothing useful from the binder without a searchable index |
 //! | `system.usage` | `usagestats` | off | the queries return `ParceledListSlice<UsageStats>`; a fabricated slice would look like recorded usage |
-//! | `system.dpm` | `device_policy` | off | there is no managed device/profile to describe |
+//! | `system.dpm` | `device_policy` | stub | off node: no admin and no owner (`isAdminActive`/`hasDeviceOwner` → false, `getActiveAdmins` → null, password/policy getters → 0/false/null/empty); mutators unsupported |
 //! | `system.role` | `role` | stub | off node: `isRoleAvailable`/`isRoleHeld` → false, role-holder lists → empty, default/browser/sms holder → null; mutators unsupported |
 //! | `geo.country` | `country_detector` | off | a country answer would be a location claim ACOS cannot back |
 
@@ -50,6 +50,8 @@ pub enum StubAnswer {
     Wallpaper,
     /// `IRoleManager`: no role holders and no default role applications.
     Role,
+    /// `IDevicePolicyManager`: no admin and no device or profile owner.
+    Dpm,
 }
 
 /// The generic tail module.
@@ -211,13 +213,13 @@ off_module!(
     "android.app.usage.IUsageStatsManager",
     "the queries return ParceledListSlice<UsageStats>; a fabricated empty slice would be indistinguishable from 'the app really was not used'"
 );
-off_module!(
+stub_module!(
     DPM,
     "system.dpm",
-    "device policy: off (no managed device or profile)",
+    "device policy: stub (no admin or owner), default no-admin/no-owner state; mutators unsupported",
     "device_policy",
     "android.app.admin.IDevicePolicyManager",
-    "there is no managed device or work profile to describe; every answer (isDeviceManaged, owners, admins) would be invented policy state"
+    StubAnswer::Dpm
 );
 stub_module!(
     ROLE,
@@ -303,10 +305,8 @@ pub fn modules() -> Vec<Box<dyn Module>> {
         Box::new(TailStubModule {
             manifest: &DPM,
             profile: Profile::Off,
-            off_reason: Some(
-                "no managed device or profile; every device-policy answer would be invented policy state",
-            ),
-            answer: None,
+            off_reason: None,
+            answer: Some(StubAnswer::Dpm),
         }),
         Box::new(TailStubModule {
             manifest: &ROLE,
@@ -513,6 +513,171 @@ impl ServiceObject for StubService {
                 crate::codec::write_reply(reply, &method.reply, &values, interface, &method.name)?;
                 Ok(true)
             }
+            (StubAnswer::Dpm, _) => {
+                let Some(method) = acos_aidl::lookup(interface, code) else {
+                    return Ok(false);
+                };
+                let values: Vec<WireValue> = match method.name.as_str() {
+                    "isAdminActive"
+                    | "packageHasActiveAdmins"
+                    | "hasGrantedPolicy"
+                    | "isRemovingAdmin"
+                    | "hasDeviceOwner"
+                    | "isSupervisionComponent"
+                    | "isOrganizationOwnedDeviceWithManagedProfile"
+                    | "checkDeviceIdentifierAccess"
+                    | "isFactoryResetProtectionPolicySupported"
+                    | "getStorageEncryption"
+                    | "isActivePasswordSufficient"
+                    | "isActivePasswordSufficientForDeviceRequirement"
+                    | "isPasswordSufficientAfterProfileUnification"
+                    | "getCameraDisabled"
+                    | "getScreenCaptureDisabled"
+                    | "isAccessibilityServicePermittedByAdmin"
+                    | "isInputMethodPermittedByAdmin"
+                    | "getCrossProfileCallerIdDisabled"
+                    | "getCrossProfileContactsSearchDisabled"
+                    | "getCrossProfileCallerIdDisabledForUser"
+                    | "getCrossProfileContactsSearchDisabledForUser"
+                    | "getBluetoothContactSharingDisabled"
+                    | "getBluetoothContactSharingDisabledForUser"
+                    | "getAutoTimeRequired"
+                    | "getAutoTimeEnabled"
+                    | "getAutoTimeZoneEnabled"
+                    | "getForceEphemeralUsers"
+                    | "isApplicationHidden"
+                    | "isNewUserDisclaimerAcknowledged"
+                    | "isSecondaryLockscreenEnabled"
+                    | "hasLockdownAdminConfiguredNetworks"
+                    | "isLockTaskPermitted"
+                    | "isMasterVolumeMuted"
+                    | "isUninstallBlocked"
+                    | "isStatusBarDisabled"
+                    | "isManagedProfile"
+                    | "isManagedKiosk"
+                    | "isUnattendedManagedKiosk"
+                    | "isResetPasswordTokenActive"
+                    | "isCurrentInputMethodSetByOwner"
+                    | "isCallerApplicationRestrictionsManagingPackage"
+                    | "isAffiliatedUser"
+                    | "isCallingUserAffiliated"
+                    | "isSecurityLoggingEnabled"
+                    | "isBackupServiceEnabled"
+                    | "isNetworkLoggingEnabled"
+                    | "isLogoutEnabled"
+                    | "isOverrideApnEnabled"
+                    | "isKeyPairGrantedToWifiAuth"
+                    | "isCommonCriteriaModeEnabled"
+                    | "isComplianceAcknowledgementRequired"
+                    | "canProfileOwnerResetPasswordWhenLocked"
+                    | "isSafeOperation"
+                    | "canAdminGrantSensorsPermissions"
+                    | "isUsbDataSignalingEnabled"
+                    | "canUsbDataSignalingBeDisabled"
+                    | "isDpcDownloaded"
+                    | "isDeviceFinanced" => vec![WireValue::Bool(false)],
+                    "hasUserSetupCompleted" | "isDeviceProvisioned" => vec![WireValue::Bool(true)],
+                    "hasManagedProfileCallerIdAccess" | "hasManagedProfileContactsAccess" => {
+                        vec![WireValue::Bool(true)]
+                    }
+                    "getStorageEncryptionStatus"
+                    | "getPasswordQuality"
+                    | "getPasswordMinimumLength"
+                    | "getPasswordMinimumUpperCase"
+                    | "getPasswordMinimumLowerCase"
+                    | "getPasswordMinimumLetters"
+                    | "getPasswordMinimumNumeric"
+                    | "getPasswordMinimumSymbols"
+                    | "getPasswordMinimumNonLetter"
+                    | "getPasswordHistoryLength"
+                    | "getPasswordComplexity"
+                    | "getRequiredPasswordComplexity"
+                    | "getAggregatedPasswordComplexityForUser"
+                    | "getCurrentFailedPasswordAttempts"
+                    | "getMaximumFailedPasswordsForWipe"
+                    | "getNearbyNotificationStreamingPolicy"
+                    | "getNearbyAppStreamingPolicy"
+                    | "getKeyguardDisabledFeatures"
+                    | "getPermissionPolicy"
+                    | "getPermissionGrantState"
+                    | "getGlobalPrivateDnsMode"
+                    | "getMinimumRequiredWifiSecurityLevel"
+                    | "getMtePolicy"
+                    | "getPersonalAppsSuspendedReasons"
+                    | "getUserProvisioningState"
+                    | "getDeviceOwnerType" => vec![WireValue::Int(0)],
+                    "getOrganizationColor" | "getOrganizationColorForUser" => {
+                        vec![WireValue::Int(-16746133)]
+                    }
+                    "getDeviceOwnerUserId" | "getProfileWithMinimumFailedPasswordsForWipe" => {
+                        vec![WireValue::Int(-10000)]
+                    }
+                    "getLockTaskFeatures" => vec![WireValue::Int(16)],
+                    "getPasswordExpirationTimeout"
+                    | "getPasswordExpiration"
+                    | "getMaximumTimeToLock"
+                    | "getRequiredStrongAuthTimeout"
+                    | "getManagedProfileMaximumTimeOff" => vec![WireValue::Long(0)],
+                    "getActiveAdmins" => vec![WireValue::List(None)],
+                    "getBindDeviceAdminTargetUsers" | "getPolicyManagedProfiles" => {
+                        vec![WireValue::List(Some(Vec::new()))]
+                    }
+                    "getDeviceOwnerComponent"
+                    | "getGlobalProxyAdmin"
+                    | "getProfileOwnerAsUser"
+                    | "getProfileOwnerOrDeviceOwnerSupervisionComponent"
+                    | "getDeviceOwnerLockScreenInfo"
+                    | "getOrganizationName"
+                    | "getDeviceOwnerOrganizationName"
+                    | "getOrganizationNameForUser"
+                    | "getManagedProfileCallerIdAccessPolicy"
+                    | "getCredentialManagerPolicy"
+                    | "getManagedProfileContactsAccessPolicy"
+                    | "getTransferOwnershipBundle"
+                    | "getFactoryResetProtectionPolicy"
+                    | "getRestrictionsProvider"
+                    | "getWifiSsidPolicy" => {
+                        vec![WireValue::TypedObject(crate::value::Parcelable::Null)]
+                    }
+                    "getDeviceOwnerName"
+                    | "getProfileOwnerName"
+                    | "getFinancedDeviceKioskRoleHolder"
+                    | "getGlobalPrivateDnsHost"
+                    | "getApplicationRestrictionsManagingPackage" => vec![WireValue::Str(None)],
+                    "getPermittedAccessibilityServices"
+                    | "getPermittedAccessibilityServicesForUser"
+                    | "getPermittedInputMethods"
+                    | "getPermittedInputMethodsAsUser"
+                    | "getKeepUninstalledPackages"
+                    | "getDisallowedSystemApps"
+                    | "getMeteredDataDisabledPackages"
+                    | "getCrossProfileCalendarPackages"
+                    | "getCrossProfilePackages"
+                    | "getDefaultCrossProfilePackages"
+                    | "getUserControlDisabledPackages" => {
+                        vec![WireValue::StringList(None)]
+                    }
+                    "getLockTaskPackages"
+                    | "getAccountTypesWithManagementDisabled"
+                    | "getAccountTypesWithManagementDisabledAsUser" => {
+                        vec![WireValue::StringArray(Some(Vec::new()))]
+                    }
+                    "getApplicationRestrictions" | "getUserRestrictions" => {
+                        vec![WireValue::Bundle(Some(crate::value::Bundle::new()))]
+                    }
+                    name => {
+                        return Err(ServiceError::UnsupportedAndroidApi {
+                            interface: interface.to_string(),
+                            code,
+                            method: name.to_string(),
+                        })
+                    }
+                };
+                crate::codec::read_args(data, &method.args, interface, &method.name)?;
+                write_no_exception(reply);
+                crate::codec::write_reply(reply, &method.reply, &values, interface, &method.name)?;
+                Ok(true)
+            }
             // Matched by the name the image's own transaction table gives the
             // code. Colours never change, so a colours callback has nothing to
             // deliver and accepting it holds no reference. Every setter is
@@ -590,6 +755,14 @@ impl Module for TailStubModule {
                     answer: StubAnswer::Role,
                 }),
             }],
+            Some(StubAnswer::Dpm) => vec![OffNode {
+                service: service.name,
+                descriptor: service.descriptor,
+                node: Box::new(StubService {
+                    manifest: self.manifest,
+                    answer: StubAnswer::Dpm,
+                }),
+            }],
             _ => Vec::new(),
         }
     }
@@ -664,6 +837,11 @@ impl Module for TailStubModule {
                      role-holder lists empty, default/browser/sms holder null, mutators unsupported"
                         .to_string()
                 }
+                (Some(StubAnswer::Dpm), _) => {
+                    "off node: no device admin or owner; admin/owner queries false or null, \
+                     policy getters default 0/empty, mutators unsupported"
+                        .to_string()
+                }
                 (_, Some(reason)) => format!("off: {reason}"),
                 _ => format!(
                     "module is off; attach it: {}",
@@ -690,6 +868,10 @@ impl Module for TailStubModule {
                 }
                 Some(StubAnswer::Role) => {
                     "stub profile: no role service; role queries answer false, empty or null; role mutators unsupported"
+                        .to_string()
+                }
+                Some(StubAnswer::Dpm) => {
+                    "stub profile: no device admin or owner; admin/owner and policy queries answer the default no-admin state; mutators unsupported"
                         .to_string()
                 }
                 // `system.wallpaper` has no attachable profile.

@@ -45,7 +45,7 @@ At launch the session also auto-attaches `system.permissions` (`real`) when the 
 | `system.print` | `off` | `hot` | `in-process` | 1 | 1 | print: off (no print service; the client is feature-gated) | `print` | — |
 | `system.search` | `off` | `hot` | `in-process` | 1 | 1 | search: off (no search service and no searchable index) | `search` | — |
 | `system.usage` | `off` | `hot` | `in-process` | 1 | 1 | usage stats: off (nothing records app usage) | `usagestats` | — |
-| `system.dpm` | `off` | `hot` | `in-process` | 1 | 1 | device policy: off (no managed device or profile) | `device_policy` | — |
+| `system.dpm` | `off`, `stub` | `hot` | `in-process` | 1 | 2 | device policy: stub (no admin or owner), default no-admin/no-owner state; mutators unsupported | `device_policy` | — |
 | `system.role` | `off`, `stub` | `hot` | `in-process` | 1 | 2 | role manager: stub (no role service), no role holders; queries answer false, empty or null | `role` | — |
 | `geo.country` | `off` | `hot` | `in-process` | 1 | 1 | country detector: off (no location/country service) | `country_detector` | — |
 
@@ -210,7 +210,7 @@ A name a phone publishes that this build does not. Each row says what the app ob
 | `midi` | `hw.midi` | Android's no-hardware answer (off node: manager reports no hardware) | no MIDI device model |
 | `usagestats` | `system.usage` | structured `UNSUPPORTED_ANDROID_API` | no usage-stats service (nothing records app usage) |
 | `dropbox` | `system.dropbox` | structured `UNSUPPORTED_ANDROID_API` | no DropBox service |
-| `device_policy` | `system.dpm` | structured `UNSUPPORTED_ANDROID_API` | no device-policy manager (no managed device/profile) |
+| `device_policy` | `system.dpm` | Android's no-hardware answer (off node: manager reports no hardware) | no device admin or owner (no managed device/profile) |
 | `batterystats` | `system.battery` | structured `UNSUPPORTED_ANDROID_API` | no battery-stats service |
 | `batteryproperties` | `system.battery` | Android's no-hardware answer (off node: manager reports no hardware) | no battery hardware |
 | `fingerprint` | `hw.biometric` | Android's no-hardware answer (off node: manager reports no hardware) | no fingerprint/biometric HAL |
