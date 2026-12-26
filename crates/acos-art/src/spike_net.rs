@@ -235,14 +235,14 @@ pub const SESSION_ID_ENV: &str = "ACOS_ART_SESSION_ID";
 ///
 /// NET4: the engine publishes a session id for *every* session it starts (the
 /// `acos serve` id for an interactive session, its own run id for a one-shot
-/// `verify`), the launcher names the relay session `acos-<id>` from
-/// [`SESSION_ID_ENV`], and `acos_net` resolves the same `acos-<id>` from the id
+/// `verify`), the launcher names the relay session from
+/// [`SESSION_ID_ENV`], and `acos_net` resolves the same name from the id
 /// its client holds. Before this the one-shot path fell back to `art-<pid>`,
 /// which named a session no client could ever address — the network of a
 /// `verify` run was unreachable even though it existed.
 #[must_use]
 pub fn net_session_name(session_id: &str) -> String {
-    format!("acos-{session_id}")
+    acos_services::network::relay_session_name(session_id)
 }
 
 /// The `acos-netd` binary: `ACOS_NETD_BIN`, else the one built next to this

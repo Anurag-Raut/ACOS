@@ -2389,7 +2389,8 @@ impl ArtSession {
             // The relay session is named `acos-<id>` from this id (`acos_net`
             // resolves the same rule). Always set: a one-shot run publishes its
             // own id, so no session's network is unreachable by construction.
-            .env(acos_art::spike_net::SESSION_ID_ENV, &session_id);
+            .env(acos_art::spike_net::SESSION_ID_ENV, &session_id)
+            .env(acos_services::network::NET_SCOPE_ENV, std::process::id().to_string());
         for split in split_apks {
             command.arg("--split-apk").arg(split);
         }

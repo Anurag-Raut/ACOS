@@ -6919,9 +6919,16 @@ fn wait_guest_pid(child: &mut std::process::Child, path: &Path) -> Result<i32> {
         }
         match child.try_wait() {
             Ok(Some(status)) => {
+                let mut reason = String::new();
+                if let Some(stderr) = child.stderr.take() {
+                    let _ = std::io::Read::read_to_string(
+                        &mut std::io::Read::take(stderr, 2048),
+                        &mut reason,
+                    );
+                }
                 return Err(Error::Layout(format!(
-                    "relay proxy exited before publishing guest pid {}: {status}",
-                    path.display()
+                    "the network of the session did not start ({status}): {}",
+                    reason.trim()
                 )));
             }
             Ok(None) => {}

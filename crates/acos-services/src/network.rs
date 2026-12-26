@@ -144,14 +144,19 @@ pub fn session_has_network() -> bool {
     networked() || spike_override()
 }
 
-/// The relay session name for a session id: `acos-<id>`.
+/// The process that owns a session's id, published by the engine to its launcher.
+pub const NET_SCOPE_ENV: &str = "ACOS_NET_SCOPE";
+
+/// The relay session name for a session id: `acos-<id>-<engine pid>`.
 ///
 /// One rule for every path (NET4): the launcher names the relay session with it,
 /// and the module's control ops resolve the same name from the id the caller
-/// holds.
+/// holds. A session id is unique in one engine only, and all engines of a build
+/// share one relay, so the name carries the engine's pid.
 #[must_use]
 pub fn relay_session_name(session_id: &str) -> String {
-    format!("acos-{session_id}")
+    let scope = std::env::var(NET_SCOPE_ENV).unwrap_or_else(|_| std::process::id().to_string());
+    format!("acos-{session_id}-{scope}")
 }
 
 /// Publish the session's `offline` control (NET6).
@@ -240,7 +245,10 @@ mod tests {
         assert_eq!(profile(), Profile::Real);
         assert!(networked());
         assert!(session_has_network());
-        assert_eq!(relay_session_name("verify-7"), "acos-verify-7");
+        assert_eq!(
+            relay_session_name("verify-7"),
+            format!("acos-verify-7-{}", std::process::id())
+        );
 
         // A profile the module does not implement is still *not* a network: the
         // gate asks for `real`, so a stray `stub` can never fake one.

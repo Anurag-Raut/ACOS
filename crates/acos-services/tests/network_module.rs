@@ -176,6 +176,7 @@ fn the_framework_view_is_off_until_the_module_attaches() {
             "--test-threads=1",
         ])
         .env(CHILD_ENV, "1")
+        .env(network::NET_SCOPE_ENV, "7")
         // No relay supervisor here: the fail-closed checks are deterministic.
         .env("ACOS_NETD_STATE", &state)
         .env_remove(SESSION_ID_ENV)
@@ -299,7 +300,7 @@ fn child_framework_view() {
         )
         .expect("attach");
     assert!(network::session_has_network(), "the module is the gate");
-    assert_eq!(module.relay_session(), Some("acos-net5-child"));
+    assert_eq!(module.relay_session(), Some("acos-net5-child-7"));
     assert_eq!(network::blocked_names().len(), network::TELEMETRY_HOSTS.len() + 2);
     assert!(network::host_blocked("blocked.test"));
     assert!(network::host_blocked("a.wild.test"));
@@ -323,7 +324,7 @@ fn child_framework_view() {
         .reason
         .as_deref()
         .unwrap_or_default()
-        .contains("acos-net5-child"));
+        .contains("acos-net5-child-7"));
 
     let on_caps = default_capabilities_bits();
     assert_ne!(

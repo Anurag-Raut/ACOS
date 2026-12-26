@@ -5797,7 +5797,8 @@ impl PendingRn {
                 .any(|m| m.get("id").and_then(Value::as_str) == Some("network"))
                 || acos_netd::enabled();
             let opened = if has_network {
-                let relay_session = format!("acos-{}", session.session_id());
+                let relay_session =
+                    acos_services::network::relay_session_name(session.session_id());
                 // The session lock is held here: a stalled relay must not hold
                 // it. No answer means no opened port, never a guessed one.
                 acos_netd::client::Client::connect_raw()
