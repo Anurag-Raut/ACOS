@@ -7641,14 +7641,17 @@ public final class LaunchMain {
                                         System.out.flush();
                                         return result;
                                     }
-                                    // No capture code and no resolvable installed target:
-                                    // report an honest failure instead of a fake success.
+                                    // The host answered `START_SUCCESS` without a
+                                    // local target (for example a declined
+                                    // `ACTION_REQUEST_ENABLE` with a queued
+                                    // `RESULT_CANCELED`). Keep the host result so
+                                    // the app receives that result.
                                     System.out.println("ACOSLAUNCH MARK start-activity-unresolved"
                                             + " action=" + esc(String.valueOf(intent.getAction()))
                                             + " type=" + esc(String.valueOf(intent.getType()))
                                             + " data=" + esc(String.valueOf(intent.getDataString())));
                                     System.out.flush();
-                                    return m.getReturnType() == int.class ? START_CANCELED : null;
+                                    return result;
                                 }
                                 try {
                                     if (launchLocalActivity(intent, requester, requestCode)) return result;
