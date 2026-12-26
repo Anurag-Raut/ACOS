@@ -8976,7 +8976,7 @@ public final class LaunchMain {
         // does not ask for it is the software ViewRootImpl path, which is the
         // only drawing route a surface-less ACOS window can serve at all
         // (P4b.md §4).
-        set(ai, "deviceProtectedDataDir", ai.dataDir);
+        set(ai, "deviceProtectedDataDir", "/data/app-data/.device-protected/" + sPkg);
         set(ai, "credentialProtectedDataDir", ai.dataDir);
         // K3d: the `<application>` `<meta-data>` `PackageParser` stores off to
         // the side (`Package.mAppMetaData`). `ActivityThread` hands
