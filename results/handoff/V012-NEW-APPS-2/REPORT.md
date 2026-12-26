@@ -223,6 +223,15 @@ All 30 launches succeeded on the merged build. The retry run passed 0 tasks and 
 
 The first ACOS runner attempt called `acos session tap --text/--content-desc/--id` with no index. The CLI rejects multiple visible matches with `AMBIGUOUS_SELECTOR`, which failed tasks 10 NerdCalci, 15 L5RCM Companion, and 21 Tirailleur. The runner now resolves selector matches from the saved full tree like the emulator runner: visible nodes only, topmost window first, exact field matching (`text` matches text or hint; `id` matches full id or suffix after `/`), default index 0, and a center tap. After this fix, tasks 10, 15, and 21 pass.
 
+### Documented cause without a rendering redesign: `Canvas.drawRenderNode` (Poop Log, task 8)
+
+- **Cause.** ACOS runs `LaunchMain.disableWindowRenderer()`: it sets `ThreadedRenderer.sRendererEnabled = false`, so `ViewRootImpl` takes the `drawSoftware` path with a software `Canvas` (`ViewRootImpl.java:5358-5365`). AOSP's software `Canvas.drawRenderNode` always throws `IllegalArgumentException: Software rendering doesn't support drawRenderNode` (`base/graphics/java/android/graphics/Canvas.java:2389`); only accelerated windows use `RecordingCanvas.drawRenderNode`, which records the child RenderNode through native hwui (`RecordingCanvas.java:178`; `SkiaRecordingCanvas.cpp:164`). Poop Log's Compose graphics layer calls `Canvas.drawRenderNode` during the `ADD DETAILS` screen, so the main looper throws. AOSP behaves the same on a software canvas, so this is a rendering-mode limitation, not an app fault.
+- **Why ACOS disables window acceleration.** With acceleration on, `ThreadedRenderer.create` starts RenderThread, whose `ProcessInitializer` aborts because the host has no SurfaceFlinger physical display (`LaunchMain.java:554-567`).
+- **Options, not implemented here because each changes the rendering design.**
+  1. Make RenderThread initialize without a physical display and add the RenderNode/RecordingCanvas drawing path and hardware draw recording to the compositor. This needs real display/SurfaceFlinger state and Skia render-node replay in `acos-wm`.
+  2. Keep software windows and rasterize `RenderNode` display lists into the software `Canvas` through hwui's software Skia path. This needs a guest-visible display-list snapshot on `RenderNode` and a Skia rasterizer bridge; ACOS currently has no such bridge.
+  3. Ignore the RenderNode call and draw nothing for that layer. This loses the layer's content and can produce false passes, so it is not acceptable.
+
 ## Limits and notes
 
 - The 100-app emulator run and the 30 long-use emulator tasks did not use ACOS. The ACOS long-use run is recorded above. No ACOS product code or documentation changed other than the picker exclude-list option, the set 2 files, and the long-use runner.
