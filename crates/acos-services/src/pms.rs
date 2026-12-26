@@ -837,6 +837,8 @@ impl ProviderInfo {
 }
 
 /// Typed `ServiceInfo` values (the subset the framework and the fixtures read).
+pub const FLAG_ISOLATED_PROCESS: i32 = 0x0002;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServiceInfo {
     /// Fully-qualified service class name.
@@ -2091,10 +2093,7 @@ impl InstalledPackage {
             .iter()
             .map(|c| {
                 let name = acos_apk::manifest::fq_name(&merged_manifest.package, &c.name);
-                let process = c
-                    .process
-                    .clone()
-                    .unwrap_or_else(|| merged_manifest.package.clone());
+                let process = resolve_process_name(&merged_manifest.package, c.process.as_deref());
                 ServiceInfo {
                     name,
                     package_name: merged_manifest.package.clone(),
@@ -2102,7 +2101,11 @@ impl InstalledPackage {
                     permission: c.permission.clone().unwrap_or_default(),
                     exported: c.exported.unwrap_or(false),
                     enabled: c.enabled.unwrap_or(true),
-                    flags: 0,
+                    flags: if c.isolated_process.unwrap_or(false) {
+                        FLAG_ISOLATED_PROCESS
+                    } else {
+                        0
+                    },
                     foreground_service_type: c.foreground_service_type.unwrap_or(0),
                     meta_data: c.meta_data.clone(),
                 }
@@ -2191,10 +2194,7 @@ impl InstalledPackage {
             .iter()
             .map(|c| {
                 let name = acos_apk::manifest::fq_name(&manifest.package, &c.name);
-                let process = c
-                    .process
-                    .clone()
-                    .unwrap_or_else(|| manifest.package.clone());
+                let process = resolve_process_name(&manifest.package, c.process.as_deref());
                 ServiceInfo {
                     name,
                     package_name: manifest.package.clone(),
@@ -2202,7 +2202,11 @@ impl InstalledPackage {
                     permission: c.permission.clone().unwrap_or_default(),
                     exported: c.exported.unwrap_or(false),
                     enabled: c.enabled.unwrap_or(true),
-                    flags: 0,
+                    flags: if c.isolated_process.unwrap_or(false) {
+                        FLAG_ISOLATED_PROCESS
+                    } else {
+                        0
+                    },
                     foreground_service_type: c.foreground_service_type.unwrap_or(0),
                     meta_data: c.meta_data.clone(),
                 }
@@ -2518,6 +2522,14 @@ impl PlatformPackage {
             app.data_dir = "/data/system".into();
         }
         Ok(record)
+    }
+}
+
+fn resolve_process_name(package: &str, process: Option<&str>) -> String {
+    match process {
+        Some(p) if p.starts_with(':') => format!("{package}{p}"),
+        Some(p) => p.to_string(),
+        None => package.to_string(),
     }
 }
 

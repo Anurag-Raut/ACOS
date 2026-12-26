@@ -11,6 +11,7 @@
 #include <media/NdkMediaFormat.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
 #include <unistd.h>
@@ -490,5 +491,51 @@ Java_dev_acos_fixtures_arm64probe_MainActivity_probeGles3(JNIEnv *env, jobject t
     if (ctx != EGL_NO_CONTEXT) eglDestroyContext(dpy, ctx);
     if (surf != EGL_NO_SURFACE) eglDestroySurface(dpy, surf);
     if (init == EGL_TRUE) eglTerminate(dpy);
+    return (*env)->NewStringUTF(env, out);
+}
+
+static unsigned long long self_start_ticks(void) {
+    FILE *f = fopen("/proc/self/stat", "r");
+    if (!f) return 0;
+    char buf[1024];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    char *p = strrchr(buf, ')');
+    if (!p || p[1] != ' ') return 0;
+    p += 2;
+    char *sp = strchr(p, ' ');
+    if (!sp) return 0;
+    p = sp + 1;
+    unsigned long long start = 0;
+    for (int field = 4; field <= 22; field++) {
+        char *end = NULL;
+        unsigned long long v = strtoull(p, &end, 10);
+        if (!end || end == p) return 0;
+        if (field == 22) start = v;
+        p = *end ? end + 1 : end;
+    }
+    return start;
+}
+
+JNIEXPORT jlong JNICALL
+Java_dev_acos_fixtures_arm64probe_MainActivity_selfStartTicks(JNIEnv *env, jobject thiz) {
+    (void)env;
+    (void)thiz;
+    return (jlong)self_start_ticks();
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_acos_fixtures_arm64probe_IsolatedService_isolatedInfo(JNIEnv *env, jobject thiz) {
+    (void)thiz;
+    char out[160];
+    const char *abi =
+#ifdef __aarch64__
+        "aarch64";
+#else
+        "other";
+#endif
+    snprintf(out, sizeof(out), "pid=%d uid=%u start=%llu abi=%s",
+             (int)getpid(), (unsigned)getuid(), self_start_ticks(), abi);
     return (*env)->NewStringUTF(env, out);
 }

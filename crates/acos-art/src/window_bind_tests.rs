@@ -71,7 +71,7 @@ fn empty_pool(live: &acos_services::registry::LiveHandles) -> SecondaryPool {
             modules: Vec::new(),
         },
         image: None,
-        art_apex: None,
+        art_boot: None,
         substrate: none.clone(),
         art_shim: none.clone(),
         driver: none.clone(),

@@ -604,32 +604,6 @@ pub fn launch(root: &ArtRoot, opts: &LaunchOpts) -> Result<LaunchResult> {
     launch_session(root, opts, None, &shims)
 }
 
-/// Hard-link `src` into `dst` (copy fallback across filesystems), preserving
-/// directory structure and symlinks so the guest sees the same bytes at a
-/// different path.
-fn link_tree(src: &Path, dst: &Path) -> Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let from = entry.path();
-        let to = dst.join(entry.file_name());
-        let file_type = entry.file_type()?;
-        if file_type.is_dir() {
-            link_tree(&from, &to)?;
-        } else if file_type.is_symlink() {
-            let target = fs::read_link(&from)?;
-            std::os::unix::fs::symlink(target, &to)?;
-        } else if file_type.is_file() {
-            if fs::hard_link(&from, &to).is_err() {
-                fs::copy(&from, &to)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Build this run's ART APEX tree with the boot image under
-/// `/apex/com.android.art/bootimg` (a location ART trusts for `-Xzygote`).
 fn arm64_hwcaps(sysroot: &Path) -> Result<(u64, u64)> {
     let text = fs::read_to_string(sysroot.join("system/etc/cpuinfo.arm64.txt"))?;
     let mut hwcap = 0u64;
@@ -712,21 +686,6 @@ fn write_arm64_auxv(sysroot: &Path, dir: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn prepare_trusted_art_apex(root: &ArtRoot, run_path: &Path, image: Option<&Path>) -> Result<PathBuf> {
-    let dst = run_path.join("art-apex");
-    let _ = fs::remove_dir_all(&dst);
-    fs::create_dir_all(&dst)?;
-    link_tree(&root.sysroot.join("system/apex/com.android.art"), &dst)?;
-    let sysroot_bootimg = root.sysroot.join("bootimg");
-    let boot_src = image.unwrap_or(&sysroot_bootimg);
-    link_tree(&src_dir(boot_src, image.is_some()), &dst.join("bootimg"))?;
-    Ok(dst)
-}
-
-fn src_dir(image: &Path, _is_plan: bool) -> PathBuf {
-    image.to_path_buf()
-}
-
 /// MPROC1: one extra APK staged and installed into a launch session beside the
 /// launched one.
 ///
@@ -791,6 +750,8 @@ struct SecondarySpec {
     instance: u64,
     /// Package this process runs.
     package: String,
+    process_name: String,
+    isolated: bool,
     /// Host path of the staged APK (this run's private copy).
     staged: PathBuf,
     /// Guest path the APK is bound at (`/data/app/<name>`).
@@ -872,8 +833,7 @@ struct SecondaryShared {
     root: ArtRoot,
     /// Boot image directory (bound at `/data/img`), when the session has one.
     image: Option<PathBuf>,
-    /// Trusted ART APEX tree holding the boot image (ARM-translated processes).
-    art_apex: Option<PathBuf>,
+    art_boot: Option<PathBuf>,
     substrate: PathBuf,
     art_shim: PathBuf,
     driver: PathBuf,
@@ -1011,8 +971,8 @@ impl SecondaryShared {
         }
         let translated = spec.layout.abi == acos_apk::ARM64_ABI;
         if translated {
-            if let Some(art_apex) = &self.art_apex {
-                sb.with_art_apex(Some(art_apex.clone()));
+            if let Some(art_boot) = &self.art_boot {
+                sb.with_art_boot(Some(art_boot.clone()));
             }
         }
         sb.run_root(&spec.run_root);
@@ -1503,6 +1463,8 @@ fn build_secondary_spec(
         tag,
         instance: 0,
         package: extra.package.clone(),
+        process_name: extra.package.clone(),
+        isolated: false,
         staged: extra.staged.clone(),
         guest_apk: extra.guest_path.clone(),
         lib_root: extra.lib_root.clone(),
@@ -1568,6 +1530,38 @@ fn build_secondary_spec(
         out_dir,
         run_root,
     }
+}
+
+fn isolated_service_specs(
+    base: &SecondarySpec,
+    services: &[acos_services::pms::ServiceInfo],
+    next_tag: &mut u32,
+    run_root_base: &Path,
+    out_base: &Path,
+) -> Vec<SecondarySpec> {
+    let mut specs = Vec::new();
+    for service in services {
+        if service.flags & acos_services::pms::FLAG_ISOLATED_PROCESS == 0 {
+            continue;
+        }
+        let tag = *next_tag;
+        *next_tag += 1;
+        let mut spec = base.clone();
+        spec.tag = tag;
+        spec.instance = 0;
+        spec.process_name = format!("{}:{}", service.process_name, service.name);
+        spec.isolated = true;
+        spec.uid = Some(99000 + tag as i32);
+        spec.internet = false;
+        spec.kind = SpawnKind::Service;
+        spec.service = service.name.clone();
+        spec.activity = String::new();
+        spec.run_root = run_root_base.join("secondary").join(format!("tag-{tag}"));
+        spec.out_dir = out_base.join(format!("process-{tag}"));
+        let _ = fs::create_dir_all(&spec.out_dir);
+        specs.push(spec);
+    }
+    specs
 }
 
 impl SecondaryPool {
@@ -1677,10 +1671,16 @@ impl SecondaryPool {
         let changed = self
             .specs
             .iter()
-            .find(|s| s.package == package)
+            .find(|s| s.package == package && !s.isolated)
             .is_some_and(|s| s.uid != Some(uid));
         if changed {
-            if let Some(tag) = self.running_tag(package) {
+            let tags: Vec<u32> = self
+                .guests
+                .iter()
+                .filter(|(_, guest)| guest.spec.package == package)
+                .map(|(tag, _)| *tag)
+                .collect();
+            for tag in tags {
                 if let Some(mut guest) = self.guests.remove(&tag) {
                     guest.cgroup.kill();
                     let _ = guest.child.kill();
@@ -1694,7 +1694,7 @@ impl SecondaryPool {
             }
         }
         for spec in &mut self.specs {
-            if spec.package == package {
+            if spec.package == package && !spec.isolated {
                 spec.uid = Some(uid);
             }
         }
@@ -1703,7 +1703,13 @@ impl SecondaryPool {
     /// Tear down a hot-detached system package: kill any running secondary
     /// process and remove its spec from the pool.
     fn remove_package(&mut self, package: &str) {
-        if let Some(tag) = self.running_tag(package) {
+        let tags: Vec<u32> = self
+            .guests
+            .iter()
+            .filter(|(_, guest)| guest.spec.package == package)
+            .map(|(tag, _)| *tag)
+            .collect();
+        for tag in tags {
             if let Some(mut guest) = self.guests.remove(&tag) {
                 guest.cgroup.kill();
                 let _ = guest.child.kill();
@@ -1729,11 +1735,10 @@ impl SecondaryPool {
         }
     }
 
-    /// The tag a package already runs under, if any.
-    fn running_tag(&self, package: &str) -> Option<u32> {
+    fn running_tag(&self, package: &str, process_name: &str) -> Option<u32> {
         self.guests
             .iter()
-            .find(|(_, g)| g.spec.package == package)
+            .find(|(_, g)| g.spec.package == package && g.spec.process_name == process_name)
             .map(|(tag, _)| *tag)
     }
 
@@ -1806,7 +1811,11 @@ impl SecondaryPool {
         // app's own second Activity) records the launch and the peer delivers it
         // to that process (`Peer::take_host_transactions`); the launcher must not
         // try to start a package it never installed as a secondary.
-        if !self.primary_package.is_empty() && request.package == self.primary_package {
+        if !request.isolated
+            && !self.primary_package.is_empty()
+            && request.package == self.primary_package
+            && request.process_name == request.package
+        {
             self.records.push(serde_json::json!({
                 "package": request.package,
                 "component": request.component,
@@ -1817,9 +1826,10 @@ impl SecondaryPool {
             }));
             return;
         }
-        if let Some(tag) = self.running_tag(&request.package) {
+        if let Some(tag) = self.running_tag(&request.package, &request.process_name) {
             self.records.push(serde_json::json!({
                 "package": request.package,
+                "process_name": request.process_name,
                 "component": request.component,
                 "reason": request.reason,
                 "tag": tag,
@@ -1831,7 +1841,7 @@ impl SecondaryPool {
         let spec = self
             .specs
             .iter()
-            .find(|s| s.package == request.package)
+            .find(|s| s.package == request.package && s.process_name == request.process_name)
             .cloned();
         let Some(mut spec) = spec else {
             // A component of a package this session never installed cannot be
@@ -1921,6 +1931,10 @@ impl SecondaryPool {
             .unwrap_or_else(|e| e.into_inner())
             .orphan_process(spec.tag);
         let stderr = Arc::new(std::sync::Mutex::new(TailBuffer::with_cap(1 << 16)));
+        self.atms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .note_process_name(spec.tag, &spec.process_name);
         match spawn_secondary(
             &self.shared,
             &spec,
@@ -1934,6 +1948,8 @@ impl SecondaryPool {
                 let pid = guest.pid;
                 self.records.push(serde_json::json!({
                     "package": spec.package,
+                    "process_name": spec.process_name,
+                    "isolated": spec.isolated,
                     "component": request.component,
                     "reason": request.reason,
                     "tag": spec.tag,
@@ -2181,6 +2197,8 @@ impl SecondaryPool {
                 serde_json::json!({
                     "tag": tag,
                     "package": guest.spec.package,
+                    "process_name": guest.spec.process_name,
+                    "isolated": guest.spec.isolated,
                     "pid": guest.pid,
                     "uid": guest.spec.uid,
                     "kind": match guest.spec.kind {
@@ -3732,15 +3750,12 @@ pub(crate) fn launch_session(
         || extras
             .iter()
             .any(|extra| extra.layout.abi == acos_apk::ARM64_ABI);
-    let trusted_art_apex = if any_translated {
-        Some(prepare_trusted_art_apex(
-            root,
-            run.path(),
-            boot_image.as_ref().map(|image| image.dir.as_path()),
-        )?)
-    } else {
-        None
-    };
+    let trusted_art_boot = any_translated.then(|| {
+        boot_image
+            .as_ref()
+            .map(|image| image.dir.clone())
+            .unwrap_or_else(|| root.sysroot.join("bootimg"))
+    });
     let mut argv: Vec<String> = Vec::new();
     if let Some(image) = &boot_image {
         // `with_image` below ro-binds the prepared directory to /data/img.
@@ -3887,10 +3902,49 @@ pub(crate) fn launch_session(
     // are the *same* session inputs the primary got (this run's staged APK, the
     // same package manager facts), so a secondary process is a second guest of
     // this session, not a second launch.
+    let primary_extra = ExtraApk {
+        staged: apk.clone(),
+        guest_path: guest_apk.clone(),
+        package: package.clone(),
+        lib_root: native_lib_root.clone(),
+        layout: primary_layout.clone(),
+        uid: primary_uid.map(|uid| uid as i32),
+        splits: staged_splits.clone(),
+    };
+    let primary_base = build_secondary_spec(0, &primary_extra, run.path(), &out);
     let mut secondary_specs: Vec<SecondarySpec> = Vec::new();
+    let mut extra_bases: Vec<SecondarySpec> = Vec::new();
     for (index, extra) in extras.iter().enumerate() {
         let tag = (index as u32) + 1;
-        secondary_specs.push(build_secondary_spec(tag, extra, run.path(), &out));
+        let spec = build_secondary_spec(tag, extra, run.path(), &out);
+        extra_bases.push(spec.clone());
+        secondary_specs.push(spec);
+    }
+    let mut next_isolated_tag = extras.len() as u32 + 1;
+    if let Some(state) = &installed {
+        secondary_specs.extend(isolated_service_specs(
+            &primary_base,
+            &state.primary().services,
+            &mut next_isolated_tag,
+            run.path(),
+            &out,
+        ));
+    }
+    for (index, extra) in extras.iter().enumerate() {
+        let facts = match extra.uid {
+            Some(uid) => acos_services::pms::PmsState::from_apk_with_uid(&extra.staged, uid).ok(),
+            None => acos_services::pms::PmsState::from_apk(&extra.staged).ok(),
+        };
+        if let Some(state) = facts {
+            let base = &extra_bases[index];
+            secondary_specs.extend(isolated_service_specs(
+                base,
+                &state.primary().services,
+                &mut next_isolated_tag,
+                run.path(),
+                &out,
+            ));
+        }
     }
     let keystore_env = resolve_keystore_env(&module_specs, inherited_keystore.as_deref());
     let net_join_token_file = net_session_id
@@ -3899,7 +3953,7 @@ pub(crate) fn launch_session(
     let secondary_shared = SecondaryShared {
         root: root.clone(),
         image: boot_image.as_ref().map(|image| image.dir.clone()),
-        art_apex: trusted_art_apex.clone(),
+        art_boot: trusted_art_boot.clone(),
         substrate: shims.substrate.clone(),
         art_shim: shims.art_shim.clone(),
         driver: shims.driver.clone(),
@@ -3962,8 +4016,8 @@ pub(crate) fn launch_session(
     }
     sb.run_root(run.path());
     if primary_translated {
-        if let Some(art_apex) = &trusted_art_apex {
-            sb.with_art_apex(Some(art_apex.clone()));
+        if let Some(art_boot) = &trusted_art_boot {
+            sb.with_art_boot(Some(art_boot.clone()));
         }
     }
     sb.net_pid_file(Some(&crate::spike_net::guest_pid_file(run.relay_dir())));
@@ -19579,3 +19633,7 @@ mod orientation_deferred_tests;
 #[cfg(test)]
 #[path = "seccomp_bind_tests.rs"]
 mod seccomp_bind_tests;
+
+#[cfg(test)]
+#[path = "arm64_auxv_tests.rs"]
+mod arm64_auxv_tests;

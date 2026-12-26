@@ -271,6 +271,8 @@ pub struct Component {
     pub exported: Option<bool>,
     pub launch_mode: Option<String>,
     pub process: Option<String>,
+    #[serde(default)]
+    pub isolated_process: Option<bool>,
     pub permission: Option<String>,
     pub foreground_service_type: Option<i32>,
     /// `android:grantUriPermissions` (`<provider>` only); `None` when absent,
@@ -1067,6 +1069,7 @@ fn parse_component(
         exported: bool_attr_resolved(node, "exported", res),
         launch_mode: launch_mode_attr(node, res),
         process: attr_string_resolved(node, "process", res),
+        isolated_process: bool_attr_resolved(node, "isolatedProcess", res),
         permission,
         foreground_service_type: (kind == ComponentKind::Service)
             .then(|| attr_i32(node, "foregroundServiceType"))

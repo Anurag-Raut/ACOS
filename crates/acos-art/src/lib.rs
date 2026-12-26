@@ -1723,8 +1723,7 @@ pub struct Sandbox<'a> {
     env: Vec<(String, String)>,
     shim: bool,
     image: Option<PathBuf>,
-    /// Run-local ART APEX tree that carries a trusted-location boot image.
-    art_apex: Option<PathBuf>,
+    art_boot: Option<PathBuf>,
     args: Vec<String>,
     /// Per-run writable data root (`None` = the one shared `<data>` tree).
     run_root: Option<PathBuf>,
@@ -1809,7 +1808,7 @@ impl<'a> Sandbox<'a> {
             env,
             shim: false,
             image: None,
-            art_apex: None,
+            art_boot: None,
             args: Vec::new(),
             run_root: None,
             app_data: None,
@@ -1954,11 +1953,8 @@ impl<'a> Sandbox<'a> {
         self
     }
 
-    /// Bind `dir` at `/apex/com.android.art` instead of the sysroot APEX
-    /// directory (the ARM-translated process needs the boot image under a
-    /// trusted path; the tree also carries the stock APEX contents).
-    pub fn with_art_apex(&mut self, dir: Option<PathBuf>) -> &mut Self {
-        self.art_apex = dir;
+    pub fn with_art_boot(&mut self, dir: Option<PathBuf>) -> &mut Self {
+        self.art_boot = dir;
         self
     }
 
@@ -2044,13 +2040,27 @@ impl<'a> Sandbox<'a> {
         a.push("/apex/apex-info-list.xml".into());
         for m in &r.modules {
             let guest = m.guest();
-            let host = if guest == "/apex/com.android.art" {
-                self.art_apex
-                    .clone()
-                    .unwrap_or_else(|| r.sysroot.join("system/apex").join(&m.name))
-            } else {
-                r.sysroot.join("system/apex").join(&m.name)
-            };
+            let host = r.sysroot.join("system/apex").join(&m.name);
+            if guest == "/apex/com.android.art" {
+                if let Some(boot) = &self.art_boot {
+                    a.push("--dir".into());
+                    a.push("/apex/com.android.art".into());
+                    let mut entries: Vec<_> = fs::read_dir(&host)?
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    entries.sort_by_key(|entry| entry.file_name());
+                    for entry in entries {
+                        let mut target = OsString::from("/apex/com.android.art/");
+                        target.push(entry.file_name());
+                        a.push("--ro-bind".into());
+                        a.push(entry.path().into());
+                        a.push(target);
+                    }
+                    a.push("--ro-bind".into());
+                    a.push(boot.clone().into());
+                    a.push("/apex/com.android.art/bootimg".into());
+                    continue;
+                }
+            }
             a.push("--ro-bind".into());
             a.push(host.into());
             a.push(guest.into());

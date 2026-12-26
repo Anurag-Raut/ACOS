@@ -1222,6 +1222,7 @@ pub struct ManifestDb {
     pub activity_auto_remove_from_recents: std::collections::BTreeSet<(String, String)>,
     /// Packages installed from a synthetic host manifest (not an APK).
     pub synthetic_packages: std::collections::BTreeSet<String>,
+    pub service_processes: std::collections::BTreeMap<(String, String), (String, bool)>,
 }
 
 impl ManifestDb {
@@ -1280,6 +1281,7 @@ impl ManifestDb {
         if self.synthetic_packages.contains(&manifest.package) {
             return;
         }
+        self.record_service_processes(manifest);
         self.record_manifest_activity_attributes(manifest);
         let app_default = manifest.application.resizeable_activity;
         for activity in &manifest.activities {
@@ -1409,12 +1411,46 @@ impl ManifestDb {
             .retain(|(name, _)| name != package);
     }
 
+    fn record_service_processes(&mut self, manifest: &acos_apk::manifest::Manifest) {
+        for c in &manifest.services {
+            let class = acos_apk::manifest::fq_name(&manifest.package, &c.name);
+            let base = match c.process.as_deref() {
+                Some(p) if p.starts_with(':') => format!("{}{}", manifest.package, p),
+                Some(p) => p.to_string(),
+                None => manifest.package.clone(),
+            };
+            self.service_processes.insert(
+                (manifest.package.clone(), class),
+                (base, c.isolated_process.unwrap_or(false)),
+            );
+        }
+    }
+
+    #[must_use]
+    pub fn service_process_name(&self, package: &str, class: &str) -> String {
+        match self
+            .service_processes
+            .get(&(package.to_string(), class.to_string()))
+        {
+            Some((base, true)) => format!("{base}:{class}"),
+            Some((_, false)) | None => package.to_string(),
+        }
+    }
+
+    #[must_use]
+    pub fn service_isolated(&self, package: &str, class: &str) -> bool {
+        self.service_processes
+            .get(&(package.to_string(), class.to_string()))
+            .is_some_and(|(_, isolated)| *isolated)
+    }
+
     /// Add a parsed manifest.
     pub fn add_manifest(&mut self, manifest: &acos_apk::manifest::Manifest, uid: i32) {
         if self.synthetic_packages.contains(&manifest.package) {
             return;
         }
         self.clear_activity_attributes(&manifest.package);
+        self.record_service_processes(manifest);
         self.record_manifest_activity_attributes(manifest);
         let app_default = manifest.application.resizeable_activity;
         for activity in &manifest.activities {
@@ -2817,6 +2853,8 @@ pub struct ProcessSpawnRequest {
     /// Why the process is needed: `startActivity`, `startService`,
     /// `bindService`, `getContentProvider`.
     pub reason: String,
+    pub process_name: String,
+    pub isolated: bool,
 }
 
 /// The authenticated sender of one broadcast.
@@ -5842,10 +5880,14 @@ impl AmsState {
             return Ok(None);
         }
         // MPROC4 step 3b: the service's code runs in its package's process.
-        self.request_process(&component.package, &component.class, "startService");
-        self.host_services.record_start(
+        let process_name = self
+            .manifests
+            .service_process_name(&component.package, &component.class);
+        self.request_service_process(&component, "startService");
+        self.host_services.record_start_in_process(
             &component.package,
             &component.class,
+            &process_name,
             intent,
             fg_required,
             caller_tag,
@@ -5970,7 +6012,7 @@ impl AmsState {
         // (`ActiveServices.bindServiceLocked`).
         let auto_create = flags & crate::service_bind::BIND_AUTO_CREATE != 0;
         if auto_create {
-            self.request_process(&component.package, &component.class, "bindService");
+            self.request_service_process(&component, "bindService");
             let key = format!("{}/{}", component.package, component.class);
             self.services
                 .entry(key)
@@ -6018,6 +6060,33 @@ impl AmsState {
     /// guest must not turn into a spawn storm. The launcher dedups again against
     /// its live processes (it is the authority on what is already running).
     pub fn request_process(&mut self, package: &str, class: &str, reason: &str) {
+        self.request_process_for(package, class, reason, package, false);
+    }
+
+    pub fn request_service_process(&mut self, component: &DeclaredComponent, reason: &str) {
+        let process_name = self
+            .manifests
+            .service_process_name(&component.package, &component.class);
+        let isolated = self
+            .manifests
+            .service_isolated(&component.package, &component.class);
+        self.request_process_for(
+            &component.package,
+            &component.class,
+            reason,
+            &process_name,
+            isolated,
+        );
+    }
+
+    fn request_process_for(
+        &mut self,
+        package: &str,
+        class: &str,
+        reason: &str,
+        process_name: &str,
+        isolated: bool,
+    ) {
         if package.is_empty() || self.manifests.synthetic_packages.contains(package) {
             return;
         }
@@ -6037,6 +6106,8 @@ impl AmsState {
             package: package.to_string(),
             component,
             reason: reason.to_string(),
+            process_name: process_name.to_string(),
+            isolated,
         });
     }
 
