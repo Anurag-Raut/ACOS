@@ -483,6 +483,39 @@ search flow no longer has to become a scenario. In four calls:
   newline. `acos_action` with `kind: "type"` accepts the same `clear` and
   `from_file` arguments.
 
+### Recipe: see a code change in the running app (`reload`)
+
+After a build, put the new APK into the live session. Do not launch it again:
+
+```
+acos session reload --session s_cli --apk app/build/outputs/apk/debug/app-debug.apk --json
+acos_service_ctl {"module": "app", "op": "reload", "args": {"apk": "fixtures/build/apps/hot-reload-body.apk"}}
+```
+
+Read `mode` in the reply:
+
+| `mode` | What it means |
+|---|---|
+| `swapped` | The same process runs the new code and resources. Static fields, saved instance state and app data stay. The visible activity is recreated. |
+| `app_restarted` | The process could not take the change; `reason` says why. The app starts again with the new APK and the old app data. Its last activity opens again if it is exported. |
+| `no_change` | The code and the files of the two APKs are equal. |
+
+* **Swapped:** changed method bodies, added methods, fields and classes, changed
+  strings, layouts and assets. Java, Kotlin and Compose apps work the same way.
+* **Restarted:** a changed manifest or native library, and for a class that is
+  already loaded: a removed member, new modifiers, another superclass, or a
+  changed static initializer (also a new value of a constant). An app that is
+  not `debuggable` always restarts.
+* A swap does not run `Application.onCreate` or a static initializer again. State
+  that the app does not save (a plain activity field, a `remember` value) is new,
+  as after a rotation.
+* Another package (`PACKAGE_MISMATCH`) or signer (`SIGNATURE_MISMATCH`) is
+  refused with `INVALID_ARGUMENT`; `error.details.art_code` has the code and the
+  app does not change. A session with split APKs cannot reload.
+* Scenario step: `service_ctl: {module: app, op: reload, args: {apk: …},
+  expect: {mode: swapped}}` (example: `scenarios/hot-reload-body.yaml`).
+* For the JavaScript of a React Native app, use Metro and `module: react_native`.
+
 ### Recipe: seed app data (SharedPreferences, databases, files)
 
 An app that only shows state built over time (a tally, a saved list, a database
@@ -606,6 +639,7 @@ acos session files shared-put Download/report.txt --host-path /abs/report.txt --
 acos session files shared-ls Download --json
 acos session files shared-read Download/report.txt --json
 acos session files shared-rm Download/report.txt --json
+acos session reload --session s_cli --apk fixtures/build/apps/hot-reload-body.apk --json   # new build, same process
 acos session reset --json
 acos session destroy --json
 acos verify scenarios/counter.yaml --artifacts out/counter --json

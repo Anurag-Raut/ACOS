@@ -11,6 +11,7 @@ Builds the bwrap mini-Android sysroot, runs stock `dalvikvm64` with the real API
 - `src/live_view.rs`: live frame channel and encoding
 - `src/session.rs`, `src/host_zygote.rs`, `src/zygote_prod.rs`: session and zygote modes
 - `guest/java/dev/acos/art/LaunchMain.java`: guest harness
+- `src/hot_reload.rs`, `guest/java/dev/acos/art/HotReload.java`, `shim/hot_reload_agent.c`: `acos session reload` (compare, guest side, JVMTI agent)
 - `shim/artshim.c`: freestanding `LD_PRELOAD` binder/log/property shim
 - `src/boot_image.rs`, `src/props.rs`, `src/logd.rs`, `src/crash.rs`: boot image, properties, log sink, crash records
 - `src/oat_repair.rs`: repair of the x86_64 `dex2oat64` `VarHandle` defect in a new boot image
