@@ -184,9 +184,9 @@ def collect_acos_implemented(repo_root):
 def extract_manager_to_aidl_map(aosp_base, aidl_tables):
     """Parse AOSP manager Java files and keep only real AIDL calls present in tables.rs."""
     mapping = defaultdict(set)
-    call_re = re.compile(r"\.\s*([a-z][A-Za-z0-9_]*)\s*\(")
+    call_re = re.compile(r"(?:^|[^A-Za-z0-9_$])([a-z][A-Za-z0-9_]*)\s*\(")
     method_def_re = re.compile(
-        r"^\s*public\s+(?:final\s+|synchronized\s+|static\s+)*[\w<>\[\]., ?]+\s+([a-z][A-Za-z0-9_]*)\s*\("
+        r"^\s*public\s+(?:final\s+|synchronized\s+|static\s+)*[\w<>\[\].,?@ ]+\s+([a-z][A-Za-z0-9_]*)\s*\("
     )
     for mgr_cls, (iface, rels) in MANAGER_SOURCES.items():
         valid_aidl = aidl_tables.get(iface, set())
@@ -198,17 +198,34 @@ def extract_manager_to_aidl_map(aosp_base, aidl_tables):
                 continue
             current = None
             brace_depth = 0
+            pending = []
             for line in java_file.read_text(errors="replace").splitlines():
                 m = method_def_re.match(line)
+                is_def = False
                 if m and brace_depth <= 1:
-                    current = m.group(1)
-                if current:
+                    is_def = True
+                    prefix = "\n".join(pending)
+                    hidden = any(
+                        token in prefix for token in ("@hide", "@SystemApi", "@TestApi")
+                    )
+                    current = None if hidden else m.group(1)
+                    pending = []
+                if current and not is_def:
                     for callee in call_re.findall(line):
                         if callee in valid_aidl:
                             mapping[(mgr_cls, current)].add(callee)
+                previous_depth = brace_depth
                 brace_depth += line.count("{") - line.count("}")
                 if brace_depth <= 1 and "}" in line:
                     current = None
+                if previous_depth <= 1 and brace_depth <= 1 and line.rstrip().endswith(";"):
+                    pending = []
+                elif previous_depth <= 1 and brace_depth <= 1 and "}" in line:
+                    pending = []
+                else:
+                    pending.append(line)
+                    if len(pending) > 60:
+                        pending = pending[-60:]
     return mapping
 
 
