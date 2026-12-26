@@ -493,6 +493,43 @@ fn expand_notifications_panel_opens_the_shade_and_detach_clears_the_hook() {
 }
 
 #[test]
+fn status_bar_accepts_tile_listening_and_neighbour_noops() {
+    let (mut host, _registry) = installed_session();
+    let statusbar = binder_of(&mut host, "statusbar");
+    let calls: [(&str, Vec<Value>); 8] = [
+        ("showInattentiveSleepWarning", vec![]),
+        ("dismissInattentiveSleepWarning", vec![Value::Bool(true)]),
+        ("startTracing", vec![]),
+        ("stopTracing", vec![]),
+        ("suppressAmbientDisplay", vec![Value::Bool(false)]),
+        (
+            "requestTileServiceListeningState",
+            vec![
+                Value::TypedObject(Parcelable::Null),
+                Value::Int(0),
+            ],
+        ),
+        ("cancelRequestAddTile", vec![Value::Str(Some("tile".into()))]),
+        ("setNavBarMode", vec![Value::Int(0)]),
+    ];
+    for (name, args) in &calls {
+        let reply = host
+            .invoke(statusbar, STATUS_BAR, name, args)
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert!(reply.is_empty(), "{name} returns void");
+    }
+    let recorded = host
+        .statusbar_state()
+        .expect("statusbar state")
+        .lock()
+        .expect("lock")
+        .calls
+        .clone();
+    let expected: Vec<String> = calls.iter().map(|(name, _)| (*name).to_string()).collect();
+    assert_eq!(recorded, expected);
+}
+
+#[test]
 fn get_intent_sender_returns_a_sender_whose_send_starts_the_activity() {
     let apk = std::path::Path::new("../../fixtures/build/apps/hello-views.apk");
     assert!(
