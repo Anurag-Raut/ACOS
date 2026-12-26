@@ -333,6 +333,74 @@ fn a_find_by_text_request_uses_the_text_connection_code() {
 }
 
 #[test]
+fn find_focus_and_focus_search_are_relayed_with_the_interaction_codes() {
+    let mut host = ServiceHost::standard();
+    let state = a11y_state(&mut host);
+    add_window(&state, 0x1000, acos_wm::layers::TYPE_APPLICATION);
+    let window_id = add_connection(&mut host, 0x1000, java(0x51));
+    let _ = host.take_deliveries();
+
+    let mut reply = service_transact(&mut host, 6, |data| {
+        data.write_int32(window_id);
+        data.write_int64(0);
+        data.write_int32(2);
+        data.write_int32(11);
+        data.write_strong_binder(BinderId(java(0x61)));
+        data.write_int64(5);
+    });
+    reply.set_data_position(0);
+    assert_eq!(reply.read_int32().unwrap(), 0, "no exception");
+    assert_eq!(
+        reply.read_string16_array().unwrap(),
+        Some(vec![Some(PACKAGE.to_string())])
+    );
+    let deliveries = host.take_deliveries();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].code, 4, "findFocus interaction code");
+    let mut data = deliveries[0].data.clone();
+    data.set_data_position(0);
+    data.enforce_interface(INTERACTION).unwrap();
+    assert_eq!(data.read_int64().unwrap(), 0, "root node id");
+    assert_eq!(data.read_int32().unwrap(), 2, "focus type");
+    assert_eq!(data.read_int32().unwrap(), 0, "null Region bounds");
+    assert_eq!(data.read_int32().unwrap(), 11, "interactionId");
+    assert_eq!(
+        data.read_strong_binder().unwrap().map(|b| b.0),
+        Some(java(0x61))
+    );
+    assert_eq!(data.read_int32().unwrap(), 0, "flags");
+    assert_eq!(data.read_int32().unwrap(), 0, "interrogating pid");
+    assert_eq!(data.read_int64().unwrap(), 5, "interrogating tid");
+    assert_eq!(data.read_int32().unwrap(), 0, "null MagnificationSpec");
+    assert_eq!(data.read_int32().unwrap(), -1, "null matrixValues");
+
+    let mut reply = service_transact(&mut host, 7, |data| {
+        data.write_int32(window_id);
+        data.write_int64(0);
+        data.write_int32(130);
+        data.write_int32(12);
+        data.write_strong_binder(BinderId(java(0x62)));
+        data.write_int64(6);
+    });
+    reply.set_data_position(0);
+    assert_eq!(reply.read_int32().unwrap(), 0, "no exception");
+    assert_eq!(
+        reply.read_string16_array().unwrap(),
+        Some(vec![Some(PACKAGE.to_string())])
+    );
+    let deliveries = host.take_deliveries();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].code, 5, "focusSearch interaction code");
+    let mut data = deliveries[0].data.clone();
+    data.set_data_position(0);
+    data.enforce_interface(INTERACTION).unwrap();
+    assert_eq!(data.read_int64().unwrap(), 0, "root node id");
+    assert_eq!(data.read_int32().unwrap(), 130, "direction");
+    assert_eq!(data.read_int32().unwrap(), 0, "null Region bounds");
+    assert_eq!(data.read_int32().unwrap(), 12, "interactionId");
+}
+
+#[test]
 fn a_window_without_a_connection_is_not_routed() {
     let mut host = ServiceHost::standard();
     let state = a11y_state(&mut host);
