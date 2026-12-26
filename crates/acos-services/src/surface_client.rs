@@ -451,8 +451,8 @@ pub enum CompositeError {
         /// The cap that refused it.
         max: u64,
     },
-    /// A layer buffer's format is not RGBA_8888-class (the only layout a C1
-    /// capture can interpret).
+    /// A layer buffer's format is not RGBA_8888, RGB_565, YCbCr_420_888 or
+    /// YV12 (the layouts a C1 capture can interpret).
     UnsupportedFormat {
         /// The image's `HAL_PixelFormat`.
         format: i32,
@@ -500,7 +500,7 @@ impl std::fmt::Display for CompositeError {
             Self::UnsupportedFormat { format } => {
                 write!(
                     f,
-                    "layer buffer format {format:#x} is not RGBA_8888, YCbCr_420_888 or YV12"
+                    "layer buffer format {format:#x} is not RGBA_8888, RGB_565, YCbCr_420_888 or YV12"
                 )
             }
             Self::Unreadable { layer_id } => {
@@ -1509,7 +1509,8 @@ impl SurfaceState {
                 max_x = max_x.max(clipped.2);
                 max_y = max_y.max(clipped.3);
             }
-            let bytes = checked_buffer_bytes(
+            let bytes = checked_buffer_bytes_for_format(
+                p.row.buffer.expect("placed has a buffer").format,
                 p.row.buffer.expect("placed has a buffer").width,
                 p.row.buffer.expect("placed has a buffer").height,
                 p.row.buffer.expect("placed has a buffer").stride,
@@ -1731,10 +1732,11 @@ impl SurfaceState {
         buffer: &LatestBuffer,
         revision: u64,
     ) -> Result<FrameCapture, CompositeError> {
-        let (pixels, stride, format) = if is_yuv420(buffer.format) {
-            let (rgba, stride) = layer_rgba(layer.layer_id, buffer)?;
-            (rgba, stride, HAL_PIXEL_FORMAT_RGBA_8888)
-        } else {
+        let (pixels, stride, format) =
+            if is_yuv420(buffer.format) || buffer.format == HAL_PIXEL_FORMAT_RGB_565 {
+                let (rgba, stride) = layer_rgba(layer.layer_id, buffer)?;
+                (rgba, stride, HAL_PIXEL_FORMAT_RGBA_8888)
+            } else {
             let rgba = read_buffer_pixels(buffer).ok_or(CompositeError::Unreadable {
                 layer_id: layer.layer_id,
             })?;
@@ -3017,7 +3019,12 @@ fn clip_to_display(
 /// `GraphicBuffer` fd, never from a device framebuffer. A short read is not a
 /// frame (`None`), and the geometry is bounded before it becomes an allocation.
 fn read_buffer_pixels(buffer: &LatestBuffer) -> Option<Vec<u8>> {
-    let bytes = checked_buffer_bytes(buffer.width, buffer.height, buffer.stride)?;
+    let bytes = checked_buffer_bytes_for_format(
+        buffer.format,
+        buffer.width,
+        buffer.height,
+        buffer.stride,
+    )?;
     read_buffer_bytes(buffer, usize::try_from(bytes).ok()?)
 }
 
@@ -3041,6 +3048,7 @@ fn read_buffer_bytes(buffer: &LatestBuffer, size: usize) -> Option<Vec<u8>> {
 }
 
 const HAL_PIXEL_FORMAT_RGBA_8888: i32 = 1;
+const HAL_PIXEL_FORMAT_RGB_565: i32 = 4;
 const HAL_PIXEL_FORMAT_YCBCR_420_888: i32 = 0x23;
 const HAL_PIXEL_FORMAT_YV12: i32 = 0x3231_5659;
 
@@ -3173,10 +3181,64 @@ fn yuv420_to_rgba(
     Ok(out)
 }
 
+fn rgb565_to_rgba(
+    width: u32,
+    height: u32,
+    stride: u32,
+    data: &[u8],
+) -> Result<Vec<u8>, CompositeError> {
+    if width == 0 || height == 0 {
+        return Err(CompositeError::CanvasTooLarge {
+            width: i64::from(width),
+            height: i64::from(height),
+        });
+    }
+    let needed = checked_buffer_bytes_for_format(
+        HAL_PIXEL_FORMAT_RGB_565,
+        width,
+        height,
+        stride,
+    )
+    .ok_or(CompositeError::CanvasTooLarge {
+        width: i64::from(width),
+        height: i64::from(height),
+    })?;
+    if (data.len() as u64) < needed {
+        return Err(CompositeError::ShortBuffer {
+            needed,
+            got: data.len() as u64,
+        });
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let stride = stride as usize;
+    let mut out = vec![0u8; w * h * 4];
+    for (row, dst_row) in out.chunks_exact_mut(w * 4).enumerate() {
+        let src_start = row * stride * 2;
+        let src_row = &data[src_start..src_start + w * 2];
+        for (src, dst) in src_row.chunks_exact(2).zip(dst_row.chunks_exact_mut(4)) {
+            let v = u16::from_le_bytes([src[0], src[1]]);
+            let r5 = (v >> 11) & 0x1f;
+            let g6 = (v >> 5) & 0x3f;
+            let b5 = v & 0x1f;
+            dst[0] = ((r5 << 3) | (r5 >> 2)) as u8;
+            dst[1] = ((g6 << 2) | (g6 >> 4)) as u8;
+            dst[2] = ((b5 << 3) | (b5 >> 2)) as u8;
+            dst[3] = 255;
+        }
+    }
+    Ok(out)
+}
+
 fn layer_rgba(layer_id: i32, buffer: &LatestBuffer) -> Result<(Vec<u8>, u32), CompositeError> {
     if buffer.format == HAL_PIXEL_FORMAT_RGBA_8888 {
         let pixels = read_buffer_pixels(buffer).ok_or(CompositeError::Unreadable { layer_id })?;
         return Ok((pixels, buffer.stride));
+    }
+    if buffer.format == HAL_PIXEL_FORMAT_RGB_565 {
+        let raw = read_buffer_pixels(buffer).ok_or(CompositeError::Unreadable { layer_id })?;
+        let rgba = rgb565_to_rgba(buffer.width, buffer.height, buffer.stride, &raw)?;
+        return Ok((rgba, buffer.width));
     }
     if !is_yuv420(buffer.format) {
         return Err(CompositeError::UnsupportedFormat {
@@ -3307,6 +3369,16 @@ fn blend_layer(
 /// `stride * 4 * height`, checked, and `None` when the geometry is outside the
 /// S7 bounds (dimension/stride ceilings, byte ceiling, or arithmetic overflow).
 fn checked_buffer_bytes(width: u32, height: u32, stride: u32) -> Option<u64> {
+    checked_buffer_bytes_for_format(HAL_PIXEL_FORMAT_RGBA_8888, width, height, stride)
+}
+
+/// `stride * bytes_per_pixel * height`, checked against the S7 bounds.
+fn checked_buffer_bytes_for_format(
+    format: i32,
+    width: u32,
+    height: u32,
+    stride: u32,
+) -> Option<u64> {
     if width > MAX_BUFFER_DIMENSION
         || height > MAX_BUFFER_DIMENSION
         || stride > MAX_BUFFER_STRIDE
@@ -3314,7 +3386,8 @@ fn checked_buffer_bytes(width: u32, height: u32, stride: u32) -> Option<u64> {
     {
         return None;
     }
-    let row = u64::from(stride).checked_mul(4)?;
+    let bpp = if format == HAL_PIXEL_FORMAT_RGB_565 { 2 } else { 4 };
+    let row = u64::from(stride).checked_mul(bpp)?;
     let bytes = row.checked_mul(u64::from(height))?;
     (bytes <= MAX_BUFFER_BYTES).then_some(bytes)
 }
@@ -3332,8 +3405,9 @@ fn dump_latest_buffer(layer_id: i32, buf: &LatestBuffer, dir: &std::path::Path) 
     use std::io::Write;
     use std::os::unix::fs::FileExt;
 
-    let Some(size) = checked_buffer_bytes(buf.width, buf.height, buf.stride)
-        .and_then(|b| usize::try_from(b).ok())
+    let Some(size) =
+        checked_buffer_bytes_for_format(buf.format, buf.width, buf.height, buf.stride)
+            .and_then(|b| usize::try_from(b).ok())
     else {
         return;
     };
@@ -4098,7 +4172,7 @@ fn read_graphic_buffer(data: &mut Parcel) -> SResult<GraphicBufferMeta> {
     let height = header[2] as u32;
     let stride = header[3] as u32;
     let format = header[4];
-    if checked_buffer_bytes(width, height, stride).is_none() {
+    if checked_buffer_bytes_for_format(format, width, height, stride).is_none() {
         return Err(bad_transaction(format!(
             "GraphicBuffer geometry {width}x{height} stride {stride} is outside the accepted \
              {MAX_BUFFER_DIMENSION}px / {MAX_BUFFER_STRIDE}px / {MAX_BUFFER_BYTES}-byte bounds \
@@ -4748,6 +4822,81 @@ mod yuv_tests {
             assert_close(pixel(&frame.rgba, 20, 10, 11), EXPECTED[2], "video blue");
             assert_close(pixel(&frame.rgba, 20, 14, 4), EXPECTED[3], "video white");
         }
+    }
+
+    fn rgb565_bytes(width: u32, height: u32, stride: u32, colors: &[[u8; 3]]) -> Vec<u8> {
+        let mut data = vec![0u8; stride as usize * height as usize * 2];
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let c = colors[(x / 2) % colors.len()];
+                let r5 = u16::from(c[0] >> 3);
+                let g6 = u16::from(c[1] >> 2);
+                let b5 = u16::from(c[2] >> 3);
+                let v = (r5 << 11) | (g6 << 5) | b5;
+                let i = (y * stride as usize + x) * 2;
+                data[i..i + 2].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        data
+    }
+
+    #[test]
+    fn rgb565_layers_convert_to_rgba_for_capture_and_composite() {
+        let colors = [
+            [255u8, 0, 0],
+            [0, 255, 0],
+            [0, 0, 255],
+            [255, 255, 255],
+        ];
+        let data = rgb565_bytes(8, 4, 16, &colors);
+        let mut s = state();
+        post(&mut s, 0x100, 0, (8, 4, 16, HAL_PIXEL_FORMAT_RGB_565), &data);
+        let frame = s.capture_composite().expect("capture");
+        assert!(!frame.composite);
+        assert_eq!(frame.format, HAL_PIXEL_FORMAT_RGBA_8888);
+        assert_eq!((frame.width, frame.height, frame.stride), (8, 4, 8));
+        assert_eq!(frame.row_bytes, 32);
+        assert_eq!(frame.rgba.len(), 8 * 4 * 4);
+        for (i, want) in EXPECTED.iter().enumerate() {
+            assert_eq!(pixel(&frame.rgba, 8, i as u32 * 2, 1), want, "rgb565");
+        }
+
+        let mut s = state();
+        post(&mut s, 0x100, 0, (8, 4, 16, HAL_PIXEL_FORMAT_RGB_565), &data);
+        let mut overlay = vec![0u8; 8 * 4 * 4];
+        for (i, px) in overlay.chunks_exact_mut(4).enumerate() {
+            if i / 8 < 2 {
+                px.copy_from_slice(&[10, 200, 30, 255]);
+            }
+        }
+        post(
+            &mut s,
+            0x101,
+            1,
+            (8, 4, 8, HAL_PIXEL_FORMAT_RGBA_8888),
+            &overlay,
+        );
+        let frame = s.capture_composite().expect("composite");
+        assert!(frame.composite);
+        assert_eq!(frame.layers, 2);
+        assert_eq!(pixel(&frame.rgba, 8, 0, 0), &[10, 200, 30, 255]);
+        assert_eq!(pixel(&frame.rgba, 8, 0, 3), &[255, 0, 0, 255]);
+        assert_eq!(pixel(&frame.rgba, 8, 2, 3), &[0, 255, 0, 255]);
+        assert_eq!(pixel(&frame.rgba, 8, 4, 3), &[0, 0, 255, 255]);
+        assert_eq!(pixel(&frame.rgba, 8, 6, 3), &[255, 255, 255, 255]);
+
+        let mut s = state();
+        post(
+            &mut s,
+            0x100,
+            0,
+            (8, 4, 16, HAL_PIXEL_FORMAT_RGB_565),
+            &data[..data.len() - 1],
+        );
+        assert_eq!(
+            s.capture_composite().err(),
+            Some(CompositeError::Unreadable { layer_id: 0x100 })
+        );
     }
 
     #[test]

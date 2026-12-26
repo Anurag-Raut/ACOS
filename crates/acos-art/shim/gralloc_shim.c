@@ -215,12 +215,13 @@ static int bpp_for(int format) {
         case 1:    /* RGBA_8888 */
         case 2:    /* RGBX_8888 */
         case 3:    /* RGB_888 */
-        case 4:    /* RGB_565 */
         case 5:    /* BGRA_8888 */
         case 0x15: /* RGBA_1010102 */
         case 0x16: /* RGBA_F16 */
         case 0x2b: /* RGBA_1010108 */
             return 4;
+        case 4:    /* RGB_565 */
+            return 2;
         case HAL_PIXEL_FORMAT_BLOB:
         case HAL_PIXEL_FORMAT_YCBCR_420_888:
         case HAL_PIXEL_FORMAT_YV12:

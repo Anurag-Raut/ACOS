@@ -453,6 +453,28 @@ static void case_gralloc0_ycbcr(void) {
     CHECK(alloc_free(NULL, nh) == 0, "free I420");
 }
 
+static void case_rgb565_layout(void) {
+    int live = count_live_handles();
+    const nh_t *nh = NULL;
+    uint32_t stride = 0;
+    CHECK(alloc8(NULL, 20, 12, 4 /* RGB_565 */, 1, 0x3ULL, &nh, &stride, NULL) == 0,
+          "allocate RGB_565");
+    CHECK(stride == 24, "RGB_565 stride=%u expected 24", stride);
+    CHECK(handle_bytes(nh) == 24 * 12 * 2, "RGB_565 size=%zu", handle_bytes(nh));
+    struct stat st;
+    CHECK(fstat(handle_fd(nh), &st) == 0 && st.st_size == 24 * 12 * 2,
+          "RGB_565 memfd size=%lld", (long long)st.st_size);
+    void *base = NULL;
+    int32_t bpp = 0, row_bytes = 0;
+    CHECK(do_lock(nh, &base, &bpp, &row_bytes) == 0, "lock RGB_565");
+    CHECK(bpp == 2, "RGB_565 bpp=%d expected 2", bpp);
+    CHECK(row_bytes == 48, "RGB_565 row bytes=%d expected 48", row_bytes);
+    CHECK(do_unlock(nh) == 0, "unlock RGB_565");
+    CHECK(alloc_free(NULL, nh) == 0, "free RGB_565");
+    CHECK(count_live_handles() == live, "no leaked handles");
+    CHECK(count_live_maps() == 0, "no leaked maps");
+}
+
 int main(int argc, char **argv) {
     alarm(15);
     if (argc < 2) {
@@ -472,6 +494,8 @@ int main(int argc, char **argv) {
         case_gralloc0_hw_module();
     } else if (!strcmp(c, "gralloc0_ycbcr")) {
         case_gralloc0_ycbcr();
+    } else if (!strcmp(c, "rgb565_layout")) {
+        case_rgb565_layout();
     } else {
         dprintf(2, "unknown case: %s\n", c);
         return 2;
