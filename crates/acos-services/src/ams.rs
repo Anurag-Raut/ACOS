@@ -3469,8 +3469,10 @@ impl AmsState {
         }
         if !receiver_is_null && explicit_export_state == 0 && change_applies {
             if let Some(protected) = self.framework_protected_broadcasts() {
-                let only_protected = !filter.actions.is_empty()
-                    && filter.actions.iter().all(|action| protected.contains(action));
+                let only_protected = filter
+                    .actions
+                    .iter()
+                    .all(|action| protected.contains(action));
                 if !only_protected {
                     return Err(ServiceError::Android {
                         code: crate::exception::EX_SECURITY,

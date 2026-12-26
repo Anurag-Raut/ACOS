@@ -3366,7 +3366,6 @@
         assert!(!protected.contains("dev.ACTION"));
         for actions in [
             vec!["dev.ACTION"],
-            vec![],
             vec!["android.intent.action.BATTERY_CHANGED", "dev.ACTION"],
         ] {
             let err = register(
@@ -3380,6 +3379,15 @@
             .expect_err("target 34 missing export flag");
             assert_eq!(err.exception_code(), crate::exception::EX_SECURITY);
         }
+        assert!(register(
+            &mut state,
+            0x108,
+            "dev.app.target34",
+            10_200,
+            0,
+            &[],
+        )
+        .is_ok());
         assert!(register(
             &mut state,
             0x105,
