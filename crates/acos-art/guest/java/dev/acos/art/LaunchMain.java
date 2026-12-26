@@ -5199,7 +5199,8 @@ public final class LaunchMain {
         }
         java.util.List<View> activeRoots = new java.util.ArrayList<View>();
         java.util.List<String> activeLabels = new java.util.ArrayList<String>();
-        int z = 0;
+        StringBuilder[] windowRows = new StringBuilder[roots.size()];
+        int windowCount = 0;
         boolean sawMain = false;
         for (int i = 0; i < roots.size(); i++) {
             View root = roots.get(i);
@@ -5213,11 +5214,12 @@ public final class LaunchMain {
             }
             activeRoots.add(root);
             activeLabels.add(label);
-            if (windows.length() > 0) windows.append(',');
-            windows.append("{\"z\":").append(z)
+            StringBuilder row = new StringBuilder(256);
+            row.append("{\"z\":").append(windowCount)
                     .append(",\"window\":\"").append(jesc(label)).append("\"")
                     .append(windowMeta(root, roots, labels));
-            windows.append('}');
+            windowRows[windowCount] = row;
+            windowCount++;
             try {
                 if (draws.length() > 0) draws.append(',');
                 draws.append(windowDrawJson(root));
@@ -5225,11 +5227,10 @@ public final class LaunchMain {
                 drawsKnown = false;
                 probeError("window-draw", seq, label, t);
             }
-            z++;
         }
         StringBuilder[] windowNodes = new StringBuilder[activeRoots.size()];
-        java.util.List<int[]> coversAbove = new java.util.ArrayList<int[]>();
         OcclusionWalk windowWalk = probeOcclusionWalk();
+        java.util.List<int[]> noCovers = java.util.Collections.emptyList();
         for (int idx = activeRoots.size() - 1; idx >= 0; idx--) {
             View root = activeRoots.get(idx);
             String label = activeLabels.get(idx);
@@ -5239,27 +5240,37 @@ public final class LaunchMain {
             // comma/partial root made every two-window sample invalid JSON, so
             // the host silently kept the last single-window sample).
             StringBuilder one = new StringBuilder(4096);
+            java.util.List<int[]> ownCovers = noCovers;
             try {
                 int[] origin = rootOrigin(root);
                 windowWalk.reset();
                 collectLayoutSizes(root, windowWalk.layout);
                 windowWalk.prepareOccluded(windowWalk.layout.size());
-                java.util.List<int[]> ownCovers = markOcclusionTree(root, 0, origin,
-                        coversAbove, true, windowWalk);
+                ownCovers = markOcclusionTree(root, 0, origin, noCovers, true, windowWalk);
                 appendViewJson(root, one, budget, truncated, label, origin, windowWalk,
                         includeTextLayouts);
-                for (int i = 0; i < ownCovers.size(); i++) {
-                    int[] rect = ownCovers.get(i);
-                    addCover(coversAbove,
-                            new int[]{rect[0], rect[1], rect[2], rect[3]});
-                }
             } catch (Throwable t) {
                 // A probe must never disturb the app; skip one bad window, but
                 // say which window failed and why (W36).
                 probeError("window", seq, label, t);
             }
+            StringBuilder row = windowRows[idx];
+            row.append(",\"covers\":[");
+            for (int i = 0; i < ownCovers.size(); i++) {
+                int[] rect = ownCovers.get(i);
+                if (i > 0) row.append(',');
+                row.append("\"[").append(rect[0]).append(',').append(rect[1])
+                        .append("][").append(rect[2]).append(',').append(rect[3])
+                        .append("]\"");
+            }
+            row.append("]}");
             windowNodes[idx] = one;
         }
+        for (int i = 0; i < windowCount; i++) {
+            if (windows.length() > 0) windows.append(',');
+            windows.append(windowRows[i]);
+        }
+        int z = windowCount;
         for (StringBuilder one : windowNodes) {
             if (one == null) continue;
             if (one.length() > 0) {
