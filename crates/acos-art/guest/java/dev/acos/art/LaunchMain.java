@@ -2690,11 +2690,12 @@ public final class LaunchMain {
      *       process-wide configuration (the same entry point the real
      *       `ActivityThread` receives from AMS).</li>
      *   <li>the activity-level decision is `ActivityInfo.getRealConfigChanged()`
-     *       against the four configuration bits a rotation changes
-     *       (`orientation|screenLayout|screenSize|smallestScreenSize`), i.e.
-     *       `ActivityRecord.getRealConfigChanged()`. When the manifest declares
-     *       all four, `handleActivityConfigurationChanged` reports the change to
-     *       the live instance; otherwise the record is relaunched through
+     *       against the two configuration bits a rotation changes
+     *       (`orientation|screenSize`; `smallestScreenWidthDp` and `screenLayout`
+     *       stay the same), i.e. `ActivityRecord.getRealConfigChanged()`. When
+     *       the manifest declares both, `handleActivityConfigurationChanged`
+     *       reports the change to the live instance; otherwise the record is
+     *       relaunched through
      *       `scheduleRelaunchActivity` + `handleRelaunchActivity`, whose
      *       `handleRelaunchActivityInner` performs the AOSP order (pause →
      *       stop(saveState) → destroy → launch(state restored)).</li>
@@ -3579,12 +3580,10 @@ public final class LaunchMain {
         return args;
     }
 
-    /** The four rotation bits, cached for {@link #relaunchArgs}. */
+    /** The two rotation bits, cached for {@link #relaunchArgs}. */
     static int rotationBitsStatic =
             android.content.pm.ActivityInfo.CONFIG_ORIENTATION
-                    | android.content.pm.ActivityInfo.CONFIG_SCREEN_LAYOUT
-                    | android.content.pm.ActivityInfo.CONFIG_SCREEN_SIZE
-                    | android.content.pm.ActivityInfo.CONFIG_SMALLEST_SCREEN_SIZE;
+                    | android.content.pm.ActivityInfo.CONFIG_SCREEN_SIZE;
 
     static boolean hasLiveActivityRecords(Object thread) {
         if (thread == null) return false;
@@ -3649,9 +3648,7 @@ public final class LaunchMain {
         final int target = ((want % 4) + 4) % 4;
         final int rotationBits =
                 android.content.pm.ActivityInfo.CONFIG_ORIENTATION
-                        | android.content.pm.ActivityInfo.CONFIG_SCREEN_LAYOUT
-                        | android.content.pm.ActivityInfo.CONFIG_SCREEN_SIZE
-                        | android.content.pm.ActivityInfo.CONFIG_SMALLEST_SCREEN_SIZE;
+                        | android.content.pm.ActivityInfo.CONFIG_SCREEN_SIZE;
         Object thread = sThread;
         if (thread == null || !hasLiveActivityRecords(thread)) {
             queuePendingRotation(target);
