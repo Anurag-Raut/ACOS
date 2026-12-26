@@ -1468,6 +1468,40 @@ pub static SPECS: &[ParcelableSpec] = &[
         ],
         verification: Verification::Curated,
     },
+    ParcelableSpec {
+        class: "android.app.ActivityManager$RunningServiceInfo",
+        fields: &[
+            FieldOp::StaticComponentName,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Str16,
+            FieldOp::Int,
+            FieldOp::Long,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Long,
+            FieldOp::Long,
+            FieldOp::Int,
+            FieldOp::Str16,
+            FieldOp::Int,
+        ],
+        verification: Verification::Curated,
+    },
+    ParcelableSpec {
+        class: "android.app.ActivityManager$ProcessErrorStateInfo",
+        fields: &[
+            FieldOp::Int,
+            FieldOp::Str16,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Str16,
+            FieldOp::Str16,
+            FieldOp::Str16,
+            FieldOp::Str16,
+        ],
+        verification: Verification::Curated,
+    },
     // `android.app.servertransaction.ClientTransaction.writeToParcel`, from the
     // **image's** bytecode (MPROC6, `dexdump -d` of
     // `.cache/boot/android-34/dex/framework/classes.dex`):

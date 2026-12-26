@@ -25,6 +25,10 @@ pub const WIFI_FIRST_USE_AUTO: &str = "first wifi service lookup";
 /// first `launcherapps` service lookup.
 pub const LAUNCHER_APPS_FIRST_USE_AUTO: &str = "first launcher apps service lookup";
 
+/// The exact `auto` reason recorded when `net.telephony` attaches on its first
+/// telephony service lookup.
+pub const TELEPHONY_FIRST_USE_AUTO: &str = "first telephony service lookup";
+
 pub fn dangerous_permission_reason(manifest: &Manifest) -> Option<String> {
     let declared_dangerous: Vec<&str> = manifest
         .permissions

@@ -5,6 +5,7 @@ import android.app.ActivityManager;
 import android.app.AppOpsManager;
 import android.content.ComponentName;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
@@ -22,6 +23,8 @@ import android.os.Process;
 import android.os.UserManager;
 import android.os.storage.StorageManager;
 import android.os.storage.StorageVolume;
+import android.telephony.PhoneStateListener;
+import android.telephony.TelephonyManager;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.system.OsConstants;
@@ -697,6 +700,38 @@ public class MainActivity extends Activity {
                             PackageManager.CERT_INPUT_RAW_X509);
             boolean uidWrong = !pm.hasSigningCertificate(Process.myUid(), wrong,
                     PackageManager.CERT_INPUT_RAW_X509);
+            startService(new Intent(this, ProbeService.class));
+            List<ActivityManager.RunningServiceInfo> services = am.getRunningServices(50);
+            boolean ownService = false;
+            boolean scoped = services != null && !services.isEmpty();
+            if (services != null) {
+                for (ActivityManager.RunningServiceInfo serviceInfo : services) {
+                    ComponentName name = serviceInfo.service;
+                    if (name == null || !getPackageName().equals(name.getPackageName())) {
+                        scoped = false;
+                    }
+                    if (name != null
+                            && ProbeService.class.getName().equals(name.getClassName())
+                            && serviceInfo.started
+                            && (serviceInfo.flags
+                                    & ActivityManager.RunningServiceInfo.FLAG_STARTED) != 0
+                            && serviceInfo.uid == Process.myUid()) {
+                        ownService = true;
+                    }
+                }
+            }
+            stopService(new Intent(this, ProbeService.class));
+            TelephonyManager telephony =
+                    (TelephonyManager) getSystemService(Context.TELEPHONY_SERVICE);
+            int simState = telephony == null ? -1 : telephony.getSimState();
+            boolean iccPresent = telephony != null && telephony.hasIccCard();
+            boolean phoneListener = false;
+            if (telephony != null) {
+                PhoneStateListener listener = new PhoneStateListener() {};
+                telephony.listen(listener, PhoneStateListener.LISTEN_CALL_STATE);
+                telephony.listen(listener, PhoneStateListener.LISTEN_NONE);
+                phoneListener = true;
+            }
             String report = "queries ok memory_self=" + memorySelf
                     + " memory_zero=" + memoryZero
                     + " starts_empty=" + startsEmpty
@@ -704,7 +739,12 @@ public class MainActivity extends Activity {
                     + " sign_cert=" + signCert
                     + " sign_wrong=" + signWrong
                     + " uid_cert=" + uidCert
-                    + " uid_wrong=" + uidWrong;
+                    + " uid_wrong=" + uidWrong
+                    + " services_own=" + ownService
+                    + " services_scoped=" + scoped
+                    + " sim_absent=" + (simState == TelephonyManager.SIM_STATE_ABSENT)
+                    + " icc_absent=" + !iccPresent
+                    + " phone_listener=" + phoneListener;
             Log.i(TAG, report);
             out.setText(report);
         } catch (Throwable t) {
