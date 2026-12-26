@@ -8,10 +8,24 @@ impl Drop for Cleanup {
     }
 }
 
-fn restore_var(key: &str, value: Option<std::ffi::OsString>) {
-    match value {
-        Some(v) => std::env::set_var(key, v),
-        None => std::env::remove_var(key),
+/// Puts the network profile and variables back when a test ends, also after a panic.
+struct RestoreNetwork {
+    vars: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    profile: Profile,
+}
+impl Drop for RestoreNetwork {
+    fn drop(&mut self) {
+        if self.profile == Profile::Off {
+            acos_services::network::clear();
+        } else {
+            acos_services::network::set_profile(self.profile);
+        }
+        for (key, value) in &self.vars {
+            match value {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
     }
 }
 
@@ -54,16 +68,12 @@ fn assert_relay_files_outside_mounts(args: &[String], relay_files: &[&Path]) {
 #[test]
 fn secondary_command_joins_primary_network_only_when_network_is_real() {
     let _lock = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let keys = [
-        "ACOS_SPIKE_NET",
-        "ACOS_NET_ARM",
-        "ACOS_NETD_BIN",
-    ];
-    let saved: Vec<(String, Option<std::ffi::OsString>)> = keys
-        .iter()
-        .map(|k| ((*k).to_string(), std::env::var_os(k)))
-        .collect();
-    let saved_profile = acos_services::network::profile();
+    let _restore = RestoreNetwork {
+        vars: ["ACOS_SPIKE_NET", "ACOS_NET_ARM", "ACOS_NETD_BIN"]
+            .map(|key| (key, std::env::var_os(key)))
+            .to_vec(),
+        profile: acos_services::network::profile(),
+    };
     std::env::remove_var("ACOS_SPIKE_NET");
     std::env::remove_var("ACOS_NET_ARM");
     std::env::set_var("ACOS_NETD_BIN", "/bin/true");
@@ -200,7 +210,7 @@ fn secondary_command_joins_primary_network_only_when_network_is_real() {
         .collect();
     assert_eq!(program, "/bin/true");
     assert_eq!(args[0], "join");
-    assert_eq!(args[1], "acos-shared-net");
+    assert_eq!(args[1], crate::spike_net::net_session_name("shared-net"));
     assert_eq!(args[2], "--token-file");
     assert_eq!(
         args[3],
@@ -262,14 +272,6 @@ fn secondary_command_joins_primary_network_only_when_network_is_real() {
             && w[2] == "dev.acos.fixtures.permprobe.Main=305419896"
     }));
 
-    if saved_profile == Profile::Off {
-        acos_services::network::clear();
-    } else {
-        acos_services::network::set_profile(saved_profile);
-    }
-    for (key, value) in saved {
-        restore_var(&key, value);
-    }
     drop(cleanup);
 }
 
