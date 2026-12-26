@@ -1451,7 +1451,7 @@ impl SurfaceState {
         // viewport is `self.display` (the current rotated area, W58).
         let rows = self.kernel_rows();
         let inputs: Vec<LayerIn> = rows.iter().map(|row| row.input).collect();
-        let snapshots = acos_sfgeom::compute(
+        let mut snapshots = acos_sfgeom::compute(
             &inputs,
             Display {
                 width: self.display.width.max(0).unsigned_abs(),
@@ -1459,6 +1459,11 @@ impl SurfaceState {
                 rotation_flags: 0,
             },
         );
+        for (row, snapshot) in rows.iter().zip(snapshots.iter_mut()) {
+            if let (Some(placement), Some(_)) = (row.record.placement, row.record.destination_frame) {
+                apply_parent_translation(snapshot, placement.x as f32, placement.y as f32);
+            }
+        }
 
         let mut placed: Vec<Placed<'_>> = Vec::new();
         for (row, snapshot) in rows.iter().zip(snapshots) {
@@ -2982,6 +2987,23 @@ fn transform_rect(transform: &[f32; 9], rect: (f32, f32, f32, f32)) -> (f32, f32
         max_y = max_y.max(ty);
     }
     (min_x, min_y, max_x, max_y)
+}
+
+/// Prefix a layer's kernel transform with the window manager's placement
+/// translation.
+///
+/// Stock puts the window position on the window container layer above the
+/// BLAST surface; ACOS binds the window's surface directly. A layer with both
+/// a placement and BLAST's `destinationFrame` loses x/y in
+/// `RequestedLayerState.getTransform`, so the parent translation is composed
+/// onto the snapshot to keep the window at its frame.
+fn apply_parent_translation(snapshot: &mut Snapshot, x: f32, y: f32) {
+    snapshot.geom_transform[6] += x;
+    snapshot.geom_transform[7] += y;
+    snapshot.transformed_bounds[0] += x;
+    snapshot.transformed_bounds[1] += y;
+    snapshot.transformed_bounds[2] += x;
+    snapshot.transformed_bounds[3] += y;
 }
 
 /// The kernel's display-space rectangle for one layer, clipped to the layer's
@@ -4957,6 +4979,39 @@ mod yuv_tests {
         assert_eq!(pixel(&frame.rgba, 8, 0, 0), &[10, 200, 30, 255]);
         assert_eq!(pixel(&frame.rgba, 8, 1, 0), &[10, 200, 30, 255]);
         assert_eq!(pixel(&frame.rgba, 8, 0, 3), &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn placement_translates_a_blast_destination_frame_layer() {
+        let mut s = state();
+        let background = [10u8, 200, 30, 255].repeat(8 * 4);
+        post(&mut s, 0x100, 0, (8, 4, 8, HAL_PIXEL_FORMAT_RGBA_8888), &background);
+        let dialog = [255u8, 0, 0, 255].repeat(2 * 2);
+        post(&mut s, 0x101, 1, (2, 2, 2, HAL_PIXEL_FORMAT_RGBA_8888), &dialog);
+        let layer = s.layers.get_mut(&0x101).expect("dialog layer");
+        layer.destination_frame = Some(Rect {
+            left: 0,
+            top: 0,
+            right: 2,
+            bottom: 2,
+        });
+        assert!(s.set_layer_placement(
+            BinderId(0x101),
+            LayerPlacement {
+                x: 4,
+                y: 1,
+                z: 1,
+                alpha: 1.0,
+                dim_amount: 0.0,
+                secure: false,
+            },
+        ));
+        let frame = s.capture_composite().expect("composite");
+        assert_eq!((frame.width, frame.height), (8, 4));
+        assert_eq!(pixel(&frame.rgba, 8, 0, 0), &[10, 200, 30, 255]);
+        assert_eq!(pixel(&frame.rgba, 8, 4, 1), &[255, 0, 0, 255]);
+        assert_eq!(pixel(&frame.rgba, 8, 5, 2), &[255, 0, 0, 255]);
+        assert_eq!(pixel(&frame.rgba, 8, 3, 1), &[10, 200, 30, 255]);
     }
 
     #[test]
