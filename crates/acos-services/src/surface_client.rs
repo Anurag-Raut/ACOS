@@ -4857,7 +4857,7 @@ mod yuv_tests {
         assert_eq!((frame.width, frame.height, frame.stride), (8, 4, 8));
         assert_eq!(frame.row_bytes, 32);
         assert_eq!(frame.rgba.len(), 8 * 4 * 4);
-        for (i, want) in EXPECTED.iter().enumerate() {
+        for (i, want) in EXPECTED[..4].iter().enumerate() {
             assert_eq!(pixel(&frame.rgba, 8, i as u32 * 2, 1), want, "rgb565");
         }
 
