@@ -177,7 +177,7 @@ def main(argv=None):
     parser.add_argument("--index", default=str(REPO / ".cache/compat-index/index-v2.json"))
     parser.add_argument("--manifest", default=str(HERE / "apps-new-100.tsv"))
     parser.add_argument("--apk-dir", default=str(REPO / ".cache/compat-apks-new"))
-    parser.add_argument("--old-manifest", default=str(HERE / "apps.tsv"))
+    parser.add_argument("--old-manifest", action="append", default=None)
     parser.add_argument("--seed", type=int, default=SEED)
     parser.add_argument("--arm-only", action="store_true",
                         help="select only apps with arm64-v8a native code and no x86_64")
@@ -198,7 +198,10 @@ def main(argv=None):
 
     index = json.loads(index_path.read_text())
     packages = index.get("packages") or {}
-    old = old_packages(args.old_manifest)
+    old_manifests = args.old_manifest or [str(HERE / "apps.tsv")]
+    old = set()
+    for manifest in old_manifests:
+        old.update(old_packages(manifest))
     aapt2 = args.aapt2 or find_aapt2()
 
     stats = {

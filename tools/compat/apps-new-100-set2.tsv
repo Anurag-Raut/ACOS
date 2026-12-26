@@ -1,0 +1,101 @@
+name	framework	url	sha256	license
+GymLoga 1.2	Jetpack Compose	https://f-droid.org/repo/com.mbosse.gymloga_2.apk	ced307b4d06214b99180c87134eee3e63d424dcfbdbdf64018e9941b789549cb	AGPL-3.0-or-later
+ToLoShare 1.0.38	WebView	https://f-droid.org/repo/com.zoffcc.applications.toloshare_10038.apk	141d9b5f94dc35220c35face866a2c63a7b3befab03b915cf3d4630d072f698f	GPL-3.0-only
+Tirailleur 1.2.1	Flutter	https://f-droid.org/repo/com.bupkis.tirailleur_43.apk	6710b4e7865eee8821d53d67fd6ddc2165b69add6eb673bd9e974f17c26e9891	GPL-3.0-only
+﻿SubRead Anki 0.1.0	Views	https://f-droid.org/repo/space.subread.anki_1.apk	b1c5a7ab1ec10e2292c3c8e37568718a1877267507c9352801a7750c7772d4b3	AGPL-3.0-only
+Whisper Noise 3.1.0	Flutter	https://f-droid.org/repo/io.gitlab.the_phoenix_project0.whisper_noise_53.apk	e2fc5cc84547fa76ea5bd59c5abbf77b5aee4c387be4e42e180f50c469df7e99	MIT
+Cycluna 1.1	Jetpack Compose	https://f-droid.org/repo/net.quietflare.cycluna_10.apk	6885f957ea8571990691b96ae3665a02d9c60aedc45609239c874d5d9b0a23b8	MIT
+Truvark 2.1.0	Jetpack Compose	https://f-droid.org/repo/de.lukaspieper.truvark_204.apk	808ad3edda9f7b203a75154f27761648cef8cd832b70f2af53ef10862728683c	GPL-3.0-or-later
+TextTL 1.0	Jetpack Compose	https://f-droid.org/repo/io.github.karino2.texttl_1.apk	44cc0452559d3b4fa208251e8cdba5d3476a323c84209eff789c56d2e1c819cc	MIT
+SmsReply 1.4	Views	https://f-droid.org/repo/hu.kadatsoft.smsreply_5.apk	92d593e3ca8726c8f274e87a4c96bac5eccec30c818b7dd0ad9ceb387fc7c5b4	MIT
+Authnkey 1.3.0	Views	https://f-droid.org/repo/pl.lebihan.authnkey_14.apk	d958a1db598ba54f07468f11d36091cc397d23cb0950c2ad1aa3d234f6623001	MIT
+LocalCrop 1.1.0	WebView	https://f-droid.org/repo/xyz.cmcdaniel.localcrop_4.apk	af1a9b83b0620e510cbf0a9cd2ac10d9fd4fd8b9bf9b4b438ec7e8e79a50e527	AGPL-3.0-only
+Nightblast 1.0.8	Jetpack Compose	https://f-droid.org/repo/com.hazelhope.dubster.nightblast_108.apk	f2e6cb841b9e0aed6d870c22edd17d8f853077360101fa7f0796a5428e211452	GPL-3.0-or-later
+SoundTree Recorder 0.10.28	WebView	https://f-droid.org/repo/app.soundtree_10028.apk	1fd04a065c7bc5a133b01004870a2a985cafdda93b87d7624f9365dbee646b6f	GPL-3.0-only
+Pappus Travel Planner 1.19.0	Flutter	https://f-droid.org/repo/dev.calyptra.pappus_14133.apk	dbaeda4a9b1a21b4c634bf137591ac1f8781dfb52ea1533f98690e29047dceb7	GPL-3.0-or-later
+Fast Draw 2.2.1	WebView	https://f-droid.org/repo/peterfajdiga.fastdraw_19.apk	262fef4371ea216678ac6bf46f93048163b67a1b9eefe407d085dc65b5899ade	GPL-3.0-only
+Passky 10.6.0	WebView	https://f-droid.org/repo/com.rabbitcompany.passky_10006000.apk	d0edb3c722aa72bacbe95c66ea8d065515219cb2cef9c57076a0e5a565e24448	EUPL-1.2
+Yeeemp 1.009	Views	https://f-droid.org/repo/art.pegasko.yeeemp_1009.apk	612d5cd3580621bce1db3a7a2dab69f6f778dcbc630c5a48d7fbbca8c73c4547	AGPL-3.0-or-later
+AmSprung 0.1.8	WebView	https://f-droid.org/repo/at.h4x.amsprung_108.apk	cbdd50676bc0270666deb0a78a36e3a25e8e504af091c09ff151ad9714dfed24	GPL-3.0-or-later
+JelloDog Chat 1.2.5	WebView	https://f-droid.org/repo/com.jellodog.chat_16.apk	6c738434cf70b922fb5d22890de57fd547c067913e57d7e18cae0c719143dea9	AGPL-3.0-or-later
+Rtl-sdr driver 3.2	WebView	https://f-droid.org/repo/marto.rtl_tcp_andro_34.apk	281f119501c74728b3457e26a8b04bfcaa63786e36c1616a1b6bd21243bdd41d	GPL-2.0-or-later
+SauceNAO 1.26	Jetpack Compose	https://f-droid.org/repo/com.luk.saucenao_28.apk	5bbb1bc959e768b8a9d6d05d948fe746be45991c6a1d61f3f9dba07640764d54	Apache-2.0
+VolumeLockr 1.10.0	WebView	https://f-droid.org/repo/com.klee.volumelockr_23.apk	c68e97bcd65eac463c82598f0e036dead9d8d9d55fca0d969eaf5ca3b40e9fb9	GPL-3.0-only
+Simple Audio Converter 1.0.5	Flutter	https://f-droid.org/repo/com.technicjelle.simple_audio_converter_63.apk	7b761fbf8b37bbc6b3d92d7394aaa841f135733bc88d0ce4d9e2044e16ca562d	MPL-2.0
+Com-Phone Story Maker 1.8.2	Views	https://f-droid.org/repo/ac.robinson.mediaphone_65.apk	497e019dc8a1c8596dd0e2554a4f75d372531011b233dea4a2d192e694ed7552	LGPL-3.0-only
+OpenCalc 3.2.0	Views	https://f-droid.org/repo/com.darkempire78.opencalculator_53.apk	2642613868a8a80f0ce963a4863bc153e7281b97b3bbdf36ca92a99dded7134a	GPL-3.0-only
+Since Us 3.10.2	Jetpack Compose	https://f-droid.org/repo/app.sinceus_67.apk	4f36f2516cdaf294fa15380a08d7437f5e507af278bf0a33f2f43b73c1d37d93	GPL-3.0-or-later
+Komelia 0.20.0	Jetpack Compose	https://f-droid.org/repo/io.github.snd_r.komelia_25.apk	1d64ee18e5a9984e7d93040ab656c97b7075c0af6a32203e3cbe0bcdedd53fe6	Apache-2.0
+SmsLoc 1.4.0	WebView	https://f-droid.org/repo/io.github.wandomium.smsloc_140.apk	9bdbcadd0b0060181a4199078c88ffc35def5c737716806102116dfb91ca4549	GPL-3.0-or-later
+Payanam 1.2.0	Jetpack Compose	https://f-droid.org/repo/io.payanam_1002000.apk	4db686324e30db4a25ba276dd11d26a86caf67b4d9f7e243d9ccab940f775bd6	AGPL-3.0-or-later
+Kinetic Kids 0.4.7	Flutter	https://f-droid.org/repo/net.moonbaseone.kinetic.kids_173.apk	6ebcb28770365253d88d6cba4af0511bc3dd78835ca2f6a016d33e10be686617	AGPL-3.0-or-later
+Jargon 1.2.0	Jetpack Compose	https://f-droid.org/repo/com.hackerapps.jargon_5.apk	1e201d741e9a6a80e2f0989be0a0f9904bec6600243cfce72770cfb89630516d	GPL-3.0-only
+hEARtest 2.3	Views	https://f-droid.org/repo/org.woheller69.audiometry_230.apk	59e93ecd996d65b251df124bb52ca48a8ce09fac5e3f32fdb2b80510c2a209c3	GPL-3.0-only
+ssrDroid 5.3.7-nightly	WebView	https://f-droid.org/repo/com.ssrlive.ssrdroid_537.apk	e39407230334d45a4c9a5ab5a2e1d792e82c545a4b202e8533d6ff73d5ceba7c	GPL-3.0-only
+BabakPlayer 15	Jetpack Compose	https://f-droid.org/repo/com.cocode.babakplayer_15.apk	5ec747e981f9b6348aaef16962a88cd785e5a16fdfe7422b2fea80056c6930b5	Apache-2.0
+Unchained 1.8.1	Views	https://f-droid.org/repo/com.github.livingwithhippos.unchained_62.apk	acff85449ca6c5d101a81128e5b19c22ee16215692a999f400aae47dd25729af	GPL-3.0-or-later
+Dahdidahdit — The Morse Trainer 1.19.0	Views	https://f-droid.org/repo/com.paddlesandbugs.dahdidahdit_1190001.apk	1ba200f9b11e19a65a3f6aa14f2e136f4c21291049ebc4299e1287b7d315873a	GPL-3.0-only
+L5RCM Companion 0.3.0	Jetpack Compose	https://f-droid.org/repo/com.l5rcm.companion_10.apk	c109fc938985677a963756dcfa87e2704a9fd1f646e88711b183b0d4e064c91e	GPL-3.0-only
+gttrpg 1.3.0	Jetpack Compose	https://f-droid.org/repo/com.feko.generictabletoprpg_8.apk	7db1c44a44cb7c47f416c17e952dfa0ccf552904156548c5d970944ed97db7f9	GPL-3.0-only
+NerdCalci 4.9.8	Jetpack Compose	https://f-droid.org/repo/com.vishaltelangre.nerdcalci_498.apk	ac2f569045bc818bc9af6c906d94d58dc2b5063587dbc66f59bc296d5e0807a1	GPL-3.0-or-later
+WhatsOpen 1.2.0	Views	https://f-droid.org/repo/com.harshalbhatia.whatsopen_6.apk	371e75984f11e6471f3d819ccd668fe1d42172b518490c7c669e7131e39f6d8d	Apache-2.0
+DOI to SciHub 1.3.0	Flutter	https://f-droid.org/repo/com.sigmarelax.doitoscihub_4.apk	8422547407aca6e0b94eaff8e0fe913d971520cb6db4621cc19cb1f8ebeb60da	GPL-3.0-only
+personalDNSfilter 1.50.61.5	Views	https://f-droid.org/repo/dnsfilter.android_1506105.apk	73489010f4d28800cc7ea8fa10b2c8b340c3f19ce81ba56760b4dc4054869039	GPL-2.0-only
+Mobapp Game v0.9.8	Views	https://f-droid.org/repo/io.github.vipaol.mobapp.game_24.apk	6dd68fa993a43787d42198248057dbeb26e2bcaf1c8ff65a885535a7ae02ecec	GPL-3.0-or-later
+Chess Clock 1.2.2	Views	https://f-droid.org/repo/com.chess.clock_28.apk	3508b81c88c1c5bc0b814eaac2fefa400dfb3f440f2f06a8686d2056ba4e9edd	MPL-2.0
+Better Internet Tiles 3.1.2-fdroid	Jetpack Compose	https://f-droid.org/repo/be.casperverswijvelt.unifiedinternetqs_3010200.apk	fe44614e43c660cdaef2d5d8fd7f3fd99a0026a0e12e6770bd0aa338467f65d6	GPL-3.0-only
+Competition Radio Trainer HFLÜ 3.0.3	Flutter	https://f-droid.org/repo/de.questmaster.wettkampf_funk_trainer_533.apk	a4905b5281155850665a33298c3a9c4812a70035f496cdb984cf90096318afd8	MIT
+Osmosis 1.6.0	WebView	https://f-droid.org/repo/dev.konraditurbe.osmosis_45.apk	86d0ed731fb346d4fe36c01d21fbca6dff5fa4433a7679aad6359714214c9a45	MIT
+SSHBorg 1.23.0	Jetpack Compose	https://f-droid.org/repo/com.sshborg_41.apk	d5d95f46679d9c9fc1730ad313cfb9e25377ab3a239fdc120632db59dbf3341f	GPL-3.0-only
+YacGuide 0.9.7	Views	https://f-droid.org/repo/com.yacgroup.yacguide_9007.apk	cb0bd9e2a3dcf3bcc9d90c8102f23e7bd4f7772378faaef614669e8207c49ad5	GPL-3.0-only
+Outfield 5	WebView	https://f-droid.org/repo/com.matt.outfield_5.apk	9fd3cc51956a4e3cdd8c2fb91acf2b93c3804748728a48b8131dcd3800a75b43	MIT
+OSM Dashboard for OpenTracks 6.11.0	Jetpack Compose	https://f-droid.org/repo/de.storchp.opentracks.osmplugin_72.apk	2e4b591a24ee08d52b595e355cdb77e4b3bfad4b87f345147585a2ef55480d0d	Apache-2.0
+Poop Log 1.2.0	Jetpack Compose	https://f-droid.org/repo/dk.tomatpasser.pooplog_9.apk	677592056a482a293fee3426551bb28b950c3d900b6837c7809969fee45d59d2	GPL-3.0-or-later
+Belarusian for AnySoftKeyboard 5.1.6158	Views	https://f-droid.org/repo/com.anysoftkeyboard.languagepack.belarusian_6158.apk	2d6ca51fb4043c79d2a2cca252cf91e5b382714c3687aa315b85d821232708ad	Apache-2.0
+Gurgle 1.36	WebView	https://f-droid.org/repo/org.billthefarmer.gurgle_136.apk	2b0d402c23280b886dceace51e713ed577e1ec544ca7c2cafd72ac648158a253	GPL-3.0-only
+Transistor - Simple Radio App 4.3.11	Views	https://f-droid.org/repo/org.y20k.transistor_118.apk	569b2b701722485b88ac798e05ea9c27512f439a29ca96a98f273280567e92c6	MIT
+Quits 0.16.0	Jetpack Compose	https://f-droid.org/repo/nz.eloque.quits_21.apk	766b0a9e5d368e4a7255db7ce4178d98d2952022d6970235bd20235997d89530	AGPL-3.0-only
+OssWallet 1.0.5	Jetpack Compose	https://f-droid.org/repo/com.osscabinet.ossWallet_6.apk	fbe54a510cc01c4a6480162ea681a46f95ea0b3d2d049bf59b2364ddfe4da280	AGPL-3.0-only
+Counter 36	Views	https://f-droid.org/repo/me.tsukanov.counter_36.apk	50f28e97d046a5567a2f42fd2e46d387217ddc7f99c91ff21fbb5413cc23e779	Apache-2.0
+Closet-Archive 1.2.0	React Native	https://f-droid.org/repo/com.myclosetx_10.apk	e6e10c3ea7ae26bd31f0be001e4db0c1d7b7751e38eae9fd40f88462366df7af	MIT
+PebbleNTN 0.0.94	Jetpack Compose	https://f-droid.org/repo/com.pebblentn.app_94.apk	ac04c05b3b1043ab6f3118469e88d54d220f5c708af288112b7b1a8f139738e8	MIT
+Zabb 0.6.11	Flutter	https://f-droid.org/repo/com.vitexsoftware.zabb_113.apk	201e5238b1a8663ae40f7023f1dcbc364d906b6dd5cda33d494b7ae5eda07900	MIT
+Screen Off Timer 1.3.9	Jetpack Compose	https://f-droid.org/repo/com.inod.screenofftimer_14.apk	ed1cb7123e565d6e1e29fccf251be77f2bb9b6f14a3ed7dd13c80dd62a323dc6	Apache-2.0
+Headphone indicator 1.1.1	Views	https://f-droid.org/repo/de.cweiske.headphoneindicator_3.apk	816e49cacfe137c91929a3983a0418fccd8c15c9e94fdb8a58b245f3bc262fb5	GPL-3.0-or-later
+Oubliettes 0.10	Jetpack Compose	https://f-droid.org/repo/io.github.all3f0r1.oubliettes_16.apk	8fb3c8b7b11c85803a807d5c730d8b05abbc2925c1cade5922c96d9fc438a93d	GPL-3.0-or-later
+Openreads 2.13.0	Flutter	https://f-droid.org/repo/software.mdev.bookstracker_61.apk	b988606f92337ed85009ea6e21087620b3ac91e7eacaa78cdac42f9f8f344ab8	GPL-2.0-only
+Track Work Time 1.1.27	WebView	https://f-droid.org/repo/org.zephyrsoft.trackworktime_72.apk	e70ae4a5dff464df9276e22bcad2bce7ab7fa238530c1ba76964ed4954379b1f	GPL-3.0-only
+aFreeRDP 3.34.1	WebView	https://f-droid.org/repo/com.freerdp.afreerdp_3340109.apk	e9ea4b12df18d9ab2c0b33c2fb9b091e398ec4d0f7ee83bbe2ff34e8c9eea869	Apache-2.0
+Messages 1.0.10	WebView	https://f-droid.org/repo/org.prauga.messages_12.apk	73c6a968e8b59260019b799b229e604aafa9a47ad6c0bfaf2c3aace878ccf6fc	GPL-3.0-only
+ChromaDoze 4.4	Views	https://f-droid.org/repo/net.pmarks.chromadoze_30.apk	79823921cfeb823a750af156d902a067fa013eb404dde7ba44058ac76e8f0e1f	GPL-3.0-only
+XScreenSaver 6.09	WebView	https://f-droid.org/repo/org.jwz.xscreensaver_60900.apk	de51b637dfe1916fd27c54639d111b2d2aaf3da74f809f7b1eddd85d235cfaf3	X11
+Quest Log 0.3.0	Jetpack Compose	https://f-droid.org/repo/de.huppke.questlog_7.apk	5c7f052c97dff56261f463eb0d10c802f8e8a86c68c63eb62f67912356271b42	GPL-3.0-or-later
+Fokus Launcher 1.9.9	Jetpack Compose	https://f-droid.org/repo/io.github.luantak.fokuslauncher_55.apk	0672fdaa4454f881ada4c42a9e5c8cf6eaada5fef140e9758a8a14739b62e30b	GPL-3.0-only
+InstaDownload 3.1.2	Jetpack Compose	https://f-droid.org/repo/com.vakarux.instadownload_24.apk	5d1a9fbeb58ca57d232bdd2e7b0d52c9d6b7361db1d13fa70d043dea44d738de	GPL-3.0-only
+Het Saldo 1.3.1	Flutter	https://f-droid.org/repo/dev.maartje.hetsaldo_6.apk	5e5c49cfbdd1fc0c8e900da3621f738dca3351892b2212ccf8648e42f8f89de2	EUPL-1.2
+Komi Store 1.9.2	Jetpack Compose	https://f-droid.org/repo/zed.rainxch.githubstore_21.apk	ed23380dc11a5e97a666e2cdfaed455b529f69d65569d228655899e661c409aa	Apache-2.0
+Grove 0.8.4	Flutter	https://f-droid.org/repo/com.resurrect.grove_163.apk	f5a3110366eeed7d926586fa1f84336ceffbd693d3ebfce22c1f170fa9173b5e	GPL-3.0-only
+zSMTH 25.11.22	WebView	https://f-droid.org/repo/com.zfdang.zsmth_android_1031.apk	ac2ce22c373c0d7455b8235685a252e9d32a623aec58d6ae96dd4e0847dd0b76	Apache-2.0
+gc 1.1.1	Views	https://f-droid.org/repo/dev.scarf.gc_7.apk	206e665639ffaa7c358f9defd3a1114a211196d3cca7de33be92d456f12e3ad2	AGPL-3.0-only
+DriveSoberly 1.2.5	Views	https://f-droid.org/repo/com.johanpy.drivesoberly_38.apk	f66a05cf1bba4fe5bb73d8fc9d5bd2f82a5f1a456edf2f3e9e46ea3e13be30db	Apache-2.0
+L-Shell Orbit 0.2.0-beta.3	Jetpack Compose	https://f-droid.org/repo/io.github.strongsand.lshell_7.apk	a8f7ffee9fe525ef708205c84e872d2d8360bc957f07b13af592b82539cd4a32	GPL-3.0-or-later
+GPN 2026 Schedule 1.76.0-GPN-Edition	Jetpack Compose	https://f-droid.org/repo/info.metadude.android.gpn.schedule_119.apk	bec59a5961807358fbe9b640f6f3dd11858b0a2d62c1907ee67be5140d9bea68	Apache-2.0
+Freies Radio 1.0.4	Flutter	https://f-droid.org/repo/de.radiozeit.freiesradio.fdroid_233.apk	2c7e940e1ec8b25964e476617791de847cb7506e5baf0d91c1adab16fdacff0d	GPL-3.0-only
+Eve Game Tracker 0.1.1	Jetpack Compose	https://f-droid.org/repo/eve.game.tracker_2.apk	38a6f7aa3874bdacd4e0f2a167386c338c34bf1fcc4d57eb70c222c2272f5250	GPL-3.0-only
+HyleX (Entropy / Hyle 7) 1.2.1	Flutter	https://f-droid.org/repo/de.jepfa.hyle_x_1020013.apk	bb7b97b399946aa5fc30ec01cfa5aa51db25ad37b7c7ad9d63c7f176fb44d293	GPL-3.0-or-later
+Colorgram 1.0.5	Flutter	https://f-droid.org/repo/com.sidhant.colorgram_63.apk	41f24c022edb4ef6461cf71bc95e9cabc39cea6b3601a1f945cfe76c17f25415	GPL-3.0-only
+KabelWacht 236	Jetpack Compose	https://f-droid.org/repo/com.github.muelli.kabelwacht_236.apk	64a3724643d697f77afde3579dced1faf3c4b46b975d890b62357ed2cd52f4f7	AGPL-3.0-or-later
+LiveTempo 1.1.4	WebView	https://f-droid.org/repo/it.livetempo.app_13.apk	4a285ebb2c8607c5fbeccf2edf532c66d961996d6183cbdf573924012ad291b9	MIT
+Transportr - Public Transit 2.2.7	WebView	https://f-droid.org/repo/de.grobox.liberario_131.apk	00ebcff767b548c1a836e2ca270a80cc04f7cab22ca5ae76a349b42856fb06f6	GPL-3.0-or-later
+Urn 1.7.1	Jetpack Compose	https://f-droid.org/repo/com.illiouchine.jm_26.apk	c8c8d7cf16c959630bd9d84553b05d146c5cdcd0a54eeddfae71d280ebe3858b	GPL-3.0-or-later
+Rune 0.5.8	Flutter	https://f-droid.org/repo/co.rorystandley.rune_163.apk	08a57328e07ea0ec483994168ed6ae9de4900762a1c34a1e316a7c3afe2b6f83	GPL-3.0-or-later
+Cache Cleaner 2.3.0	Jetpack Compose	https://f-droid.org/repo/com.github.bmx666.appcachecleaner_109.apk	d4913cd8243bf9ec8930c5227836db7eb48f5e79bb69d626426a3c52b06a839a	AGPL-3.0-only
+QuickSE 5.1.3	Jetpack Compose	https://f-droid.org/repo/com.maazm7d.quickse_6.apk	74ccee0d6b258392ea556fd031c94a7b4c04e41d7e358f6abbd6fcfa4f4eb166	GPL-3.0-only
+TEA Kids 1.1.17	React Native	https://f-droid.org/repo/com.teakids.app_174.apk	5cf0f4b4da4dde576069b57306de3d5f109012cddab7aba12aad386bc5c7044b	MIT
+2048 Open Fun Game 1.16.4	Views	https://f-droid.org/repo/org.andstatus.game2048_49.apk	c9dbd0595154e369f72fa9ef0d5022e57b704d18753788c30c95b283d8bf5646	Apache-2.0
+Bote 3.0	WebView	https://f-droid.org/repo/com.bote.app_23.apk	af3d0b37ab5799d6f13d8e0049fa1e64dc1188e400d4714c1a2dc133ba8acb85	GPL-3.0-only
+Fcitx5 0.1.3-0-g048f581c	Views	https://f-droid.org/repo/org.fcitx.fcitx5.android_114.apk	aaeb569fc3e9e8ec532b0ea33be39ce77b143c8add824d172f17356ddc3b9ed2	LGPL-2.1-only
+Mirror 26.12.07	Views	https://f-droid.org/repo/fr.hellpc.mirror_25.apk	67e5c612ef3c2806db549509eb747bb9a5dcfa5b5629a8f7185d9972920452de	AGPL-3.0-or-later
+OpenMensa 2.2.0	Jetpack Compose	https://f-droid.org/repo/de.uni_potsdam.hpi.openmensa_35.apk	a0162bd46b61595e56993883ae10018dab647a435cdc2dd8d2f0405753af6098	Apache-2.0
+Flutter McSweepy 1.1.0	Flutter	https://f-droid.org/repo/de.justquitstudios.fluttermcsweepy_4.apk	c701af040deb2d3ae73c0cdc01a2dacbe637056e68f37e40dd1570c115258fde	GPL-3.0-or-later
+Sopa de Letras 1.0.5	Jetpack Compose	https://f-droid.org/repo/app.sopadeletras_24.apk	f6d08daf6d030372d10b2fa6d2ace4c1f9ede337edc2b395282d1cfd90c2e0e4	MIT
