@@ -2662,12 +2662,8 @@ static void* __attribute__((noinline)) crash_install(void) {
     return NULL;
 }
 
-#ifndef ACOS_DRIVER_HOST_TEST
-// Attach a native thread to the VM and turn it into a binder looper:
-// IPCThreadState::self()->joinThreadPool(true).  This is the thread that
-// receives peer-initiated BR_TRANSACTIONs (reverse calls into a Java Binder).
 struct looper_arg {
-    JavaVM* vm;
+    void* vm;
     pthread_mutex_t lock;
     pthread_cond_t cond;
     int state;
@@ -2687,10 +2683,27 @@ static void looper_finish(struct looper_arg* a, int state) {
     pthread_mutex_unlock(&a->lock);
 }
 
+static int looper_wait(struct looper_arg* a) {
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += 30;
+    while (a->state == 0) {
+        if (pthread_cond_timedwait(&a->cond, &a->lock, &deadline) == ETIMEDOUT) break;
+    }
+    int state = a->state;
+    pthread_mutex_unlock(&a->lock);
+    return state;
+}
+
+#ifndef ACOS_DRIVER_HOST_TEST
+// Attach a native thread to the VM and turn it into a binder looper:
+// IPCThreadState::self()->joinThreadPool(true).  This is the thread that
+// receives peer-initiated BR_TRANSACTIONs (reverse calls into a Java Binder).
 static void* looper_main(void* p) {
     struct looper_arg* a = p;
+    JavaVM* vm = (JavaVM*)a->vm;
     JNIEnv* env = NULL;
-    jint rc = (*a->vm)->AttachCurrentThread(a->vm, &env, NULL);
+    jint rc = (*vm)->AttachCurrentThread(vm, &env, NULL);
     if (rc != JNI_OK) {
         WARN("AttachCurrentThread failed: %d", (int)rc);
         looper_finish(a, -1);
@@ -2821,14 +2834,7 @@ JNIEXPORT jint JNICALL Java_dev_acos_e3g_Nat_startBinderLooper(JNIEnv* env, jcla
         return -2;
     }
     pthread_detach(t);
-    struct timespec deadline;
-    clock_gettime(CLOCK_REALTIME, &deadline);
-    deadline.tv_sec += 30;
-    while (arg->state == 0) {
-        if (pthread_cond_timedwait(&arg->cond, &arg->lock, &deadline) == ETIMEDOUT) break;
-    }
-    int state = arg->state;
-    pthread_mutex_unlock(&arg->lock);
+    int state = looper_wait(arg);
     DBG("looper started=%d", state);
     return state == 1 ? 1 : 0;
 }
