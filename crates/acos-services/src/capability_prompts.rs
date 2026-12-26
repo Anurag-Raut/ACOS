@@ -256,6 +256,7 @@ pub const SETTINGS_ACTIONS: &[&str] = &[
     "android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION",
     "android.settings.MANAGE_ALL_FILES_ACCESS_PERMISSION",
     "android.settings.MANAGE_DEFAULT_APPS_SETTINGS",
+    "android.settings.INPUT_METHOD_SETTINGS",
 ];
 
 /// Whether `com.android.settings` (`system.settings:real`) handles `action`.
@@ -276,6 +277,7 @@ pub fn settings_action_title(action: &str) -> &'static str {
         "android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION" => "All Files Access",
         "android.settings.MANAGE_ALL_FILES_ACCESS_PERMISSION" => "All Files Access",
         "android.settings.MANAGE_DEFAULT_APPS_SETTINGS" => "Default Apps Settings",
+        "android.settings.INPUT_METHOD_SETTINGS" => "Input Method Settings",
         _ => "System Settings",
     }
 }
@@ -1269,5 +1271,16 @@ mod tests {
         assert!(!settings_action_supported(
             "android.settings.LOCATION_SOURCE_SETTINGS"
         ));
+    }
+
+    #[test]
+    fn input_method_settings_action_is_supported() {
+        assert!(settings_action_supported(
+            "android.settings.INPUT_METHOD_SETTINGS"
+        ));
+        assert_eq!(
+            settings_action_title("android.settings.INPUT_METHOD_SETTINGS"),
+            "Input Method Settings"
+        );
     }
 }
