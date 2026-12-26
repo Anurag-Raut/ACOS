@@ -1,6 +1,6 @@
 # ACOS — Status
 
-**As of 2026-12-26, HEAD `d33f17353` (v0.12.0 development, branch `release/0.12.0`)**
+**As of 2026-12-26, HEAD `4b98b14c2` (v0.12.0 development, branch `release/0.12.0`)**
 
 ## v0.12.0 hot reload and ARM round 2 (2026-12-26)
 
@@ -8,6 +8,9 @@
   resources into the running app (median 214 ms). A change that ART cannot take
   starts the app again and says why. Split APK Sessions are refused.
   Evidence: `results/handoff/V012-HOT-RELOAD/REPORT.md`.
+- **Live view:** one box for each paragraph and link of a long `TextView`.
+  Compose texts have no such boxes yet. Evidence:
+  `results/handoff/V012-TEXT-BOXES/REPORT.md`.
 - **ARM-only apps:** two sets of 30 apps. ACOS works on 43 of 60. Of the 39 apps
   that work on the emulator, 35 work on ACOS (90 %). Isolated services run in
   their own process. Evidence: `results/handoff/V012-ARM/REPORT.md`.
