@@ -435,7 +435,7 @@ pub struct TapArgs {
     pub y: Option<i32>,
 
     /// Tap the node whose text equals this label (requires a UI tree).
-    #[arg(long = "text")]
+    #[arg(long = "text", allow_hyphen_values = true)]
     pub label: Option<String>,
 
     /// Tap the node whose `resource_id` equals this value (or its bare local
@@ -446,7 +446,7 @@ pub struct TapArgs {
     /// label a React Native pressable carries its whole name in (for example
     /// `--content-desc "Search the dictionary"`). Exactly one visible
     /// match; several are `AMBIGUOUS_SELECTOR` with the candidates listed.
-    #[arg(long = "content-desc")]
+    #[arg(long = "content-desc", allow_hyphen_values = true)]
     pub content_desc: Option<String>,
     /// Tap the React Native node with this `testID` (resolves to the nearest
     /// clickable ancestor; requires an RN session).
@@ -1059,14 +1059,14 @@ pub struct SessionTapArgs {
     /// Y coordinate.
     pub y: Option<i32>,
     /// Tap the node whose text equals this label.
-    #[arg(long = "text")]
+    #[arg(long = "text", allow_hyphen_values = true)]
     pub label: Option<String>,
     /// Tap the node whose `resource_id` equals this value.
     #[arg(long = "id")]
     pub id: Option<String>,
     /// Tap the node whose `content_desc` equals this value (the accessibility
     /// label RN pressables carry their name in); exactly one visible match.
-    #[arg(long = "content-desc")]
+    #[arg(long = "content-desc", allow_hyphen_values = true)]
     pub content_desc: Option<String>,
     /// Tap the React Native node with this `testID`.
     #[arg(long = "testID")]
@@ -1099,13 +1099,13 @@ pub struct SessionLongPressArgs {
     /// Y coordinate.
     pub y: Option<i32>,
     /// Long-press the node whose text equals this label.
-    #[arg(long = "text")]
+    #[arg(long = "text", allow_hyphen_values = true)]
     pub label: Option<String>,
     /// Long-press the node whose `resource_id` equals this value.
     #[arg(long = "id")]
     pub id: Option<String>,
     /// Long-press the node whose `content_desc` equals this value.
-    #[arg(long = "content-desc")]
+    #[arg(long = "content-desc", allow_hyphen_values = true)]
     pub content_desc: Option<String>,
     /// Hold duration in milliseconds (default 600).
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..=30000))]
@@ -1242,7 +1242,7 @@ pub struct SessionTextArgs {
     /// Text to type into the focused editor (positional form).
     pub text: Option<String>,
     /// Text to type into the focused editor (flag form, matching `acos tap --text`).
-    #[arg(long = "text", value_name = "TEXT")]
+    #[arg(long = "text", value_name = "TEXT", allow_hyphen_values = true)]
     pub text_flag: Option<String>,
     /// Clear the focused field (select all, then delete) before typing.
     #[arg(long)]

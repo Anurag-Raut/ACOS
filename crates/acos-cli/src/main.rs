@@ -1340,6 +1340,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hyphen_leading_text_and_content_desc_parse_as_values() {
+        let cli = Cli::try_parse_from([
+            "acos",
+            "session",
+            "tap",
+            "--text",
+            "-a 0.0.0.0 -p 14423",
+            "--content-desc",
+            "-d label",
+        ])
+        .expect("hyphen-leading selector values parse");
+        let Command::Session {
+            command: session::SessionCommand::Tap(args),
+        } = cli.command
+        else {
+            panic!("expected session tap");
+        };
+        assert_eq!(args.label.as_deref(), Some("-a 0.0.0.0 -p 14423"));
+        assert_eq!(args.content_desc.as_deref(), Some("-d label"));
+
+        let cli = Cli::try_parse_from(["acos", "tap", "--text", "-a 0.0.0.0"]).unwrap();
+        let Command::Tap(args) = cli.command else {
+            panic!("expected tap");
+        };
+        assert_eq!(args.label.as_deref(), Some("-a 0.0.0.0"));
+
+        let cli = Cli::try_parse_from(["acos", "session", "text", "--text", "-a 0.0.0.0"])
+            .expect("hyphen-leading text flag parses");
+        let Command::Session {
+            command: session::SessionCommand::Text(args),
+        } = cli.command
+        else {
+            panic!("expected session text");
+        };
+        assert_eq!(args.text_flag.as_deref(), Some("-a 0.0.0.0"));
+    }
+
+    #[test]
     fn reply_artifacts_dir_stays_in_the_session_directory_not_the_caller_cwd() {
         let with_artifacts = json!({
             "result": {
