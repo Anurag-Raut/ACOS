@@ -451,8 +451,8 @@ pub enum CompositeError {
         /// The cap that refused it.
         max: u64,
     },
-    /// A layer buffer's format is not RGBA_8888, RGB_565, YCbCr_420_888 or
-    /// YV12 (the layouts a C1 capture can interpret).
+    /// A layer buffer's format is not RGBA_8888, RGBX_8888, RGB_565,
+    /// YCbCr_420_888 or YV12 (the layouts a C1 capture can interpret).
     UnsupportedFormat {
         /// The image's `HAL_PixelFormat`.
         format: i32,
@@ -500,7 +500,7 @@ impl std::fmt::Display for CompositeError {
             Self::UnsupportedFormat { format } => {
                 write!(
                     f,
-                    "layer buffer format {format:#x} is not RGBA_8888, RGB_565, YCbCr_420_888 or YV12"
+                    "layer buffer format {format:#x} is not RGBA_8888, RGBX_8888, RGB_565, YCbCr_420_888 or YV12"
                 )
             }
             Self::Unreadable { layer_id } => {
@@ -1747,8 +1747,10 @@ impl SurfaceState {
         buffer: &LatestBuffer,
         revision: u64,
     ) -> Result<FrameCapture, CompositeError> {
-        let (pixels, stride, format) =
-            if is_yuv420(buffer.format) || buffer.format == HAL_PIXEL_FORMAT_RGB_565 {
+        let (pixels, stride, format) = if is_yuv420(buffer.format)
+            || buffer.format == HAL_PIXEL_FORMAT_RGB_565
+            || buffer.format == HAL_PIXEL_FORMAT_RGBX_8888
+        {
                 let (rgba, stride) = layer_rgba(layer.layer_id, buffer)?;
                 (rgba, stride, HAL_PIXEL_FORMAT_RGBA_8888)
             } else {
@@ -3063,6 +3065,7 @@ fn read_buffer_bytes(buffer: &LatestBuffer, size: usize) -> Option<Vec<u8>> {
 }
 
 const HAL_PIXEL_FORMAT_RGBA_8888: i32 = 1;
+const HAL_PIXEL_FORMAT_RGBX_8888: i32 = 2;
 const HAL_PIXEL_FORMAT_RGB_565: i32 = 4;
 const HAL_PIXEL_FORMAT_YCBCR_420_888: i32 = 0x23;
 const HAL_PIXEL_FORMAT_YV12: i32 = 0x3231_5659;
@@ -3248,6 +3251,14 @@ fn rgb565_to_rgba(
 fn layer_rgba(layer_id: i32, buffer: &LatestBuffer) -> Result<(Vec<u8>, u32), CompositeError> {
     if buffer.format == HAL_PIXEL_FORMAT_RGBA_8888 {
         let pixels = read_buffer_pixels(buffer).ok_or(CompositeError::Unreadable { layer_id })?;
+        return Ok((pixels, buffer.stride));
+    }
+    if buffer.format == HAL_PIXEL_FORMAT_RGBX_8888 {
+        let mut pixels =
+            read_buffer_pixels(buffer).ok_or(CompositeError::Unreadable { layer_id })?;
+        for px in pixels.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
         return Ok((pixels, buffer.stride));
     }
     if buffer.format == HAL_PIXEL_FORMAT_RGB_565 {
@@ -4912,6 +4923,40 @@ mod yuv_tests {
             s.capture_composite().err(),
             Some(CompositeError::Unreadable { layer_id: 0x100 })
         );
+    }
+
+    #[test]
+    fn rgbx8888_layers_are_opaque_rgba_for_capture_and_composite() {
+        let mut data = vec![0u8; 8 * 4 * 4];
+        for (i, px) in data.chunks_exact_mut(4).enumerate() {
+            px.copy_from_slice(&[10, 200, 30, 0]);
+            if i % 8 == 0 && i / 8 == 3 {
+                px.copy_from_slice(&[255, 0, 0, 0]);
+            }
+        }
+        let mut s = state();
+        post(&mut s, 0x100, 0, (8, 4, 8, HAL_PIXEL_FORMAT_RGBX_8888), &data);
+        let frame = s.capture_composite().expect("capture");
+        assert!(!frame.composite);
+        assert_eq!(frame.format, HAL_PIXEL_FORMAT_RGBA_8888);
+        assert_eq!(pixel(&frame.rgba, 8, 0, 0), &[10, 200, 30, 255]);
+        assert_eq!(pixel(&frame.rgba, 8, 0, 3), &[255, 0, 0, 255]);
+
+        let mut s = state();
+        post(&mut s, 0x100, 0, (8, 4, 8, HAL_PIXEL_FORMAT_RGBX_8888), &data);
+        post(
+            &mut s,
+            0x101,
+            1,
+            (8, 4, 8, HAL_PIXEL_FORMAT_RGBA_8888),
+            &[0u8; 8 * 4 * 4],
+        );
+        let frame = s.capture_composite().expect("composite");
+        assert!(frame.composite);
+        assert_eq!(frame.format, HAL_PIXEL_FORMAT_RGBA_8888);
+        assert_eq!(pixel(&frame.rgba, 8, 0, 0), &[10, 200, 30, 255]);
+        assert_eq!(pixel(&frame.rgba, 8, 1, 0), &[10, 200, 30, 255]);
+        assert_eq!(pixel(&frame.rgba, 8, 0, 3), &[255, 0, 0, 255]);
     }
 
     #[test]
