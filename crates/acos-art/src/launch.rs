@@ -11447,10 +11447,6 @@ fn select_orientation_target(
     Some(effective)
 }
 
-/// U3: drain app-originated orientation requests and apply the effective
-/// (highest-generation) one to every active process. Requests for a secondary
-/// process that has not spawned yet are deferred up to 10 s and reported when
-/// they expire. Returns whether a target was applied.
 fn drain_app_night_mode(
     live: &acos_services::registry::LiveHandles,
     guest_stdin: &mut Option<GuestProbeChannel>,
@@ -11484,6 +11480,10 @@ fn drain_app_night_mode(
     }
 }
 
+/// U3: drain app-originated orientation requests and apply the effective
+/// (highest-generation) one to every active process. Requests for a secondary
+/// process that has not spawned yet are deferred up to 10 s and reported when
+/// they expire. Returns whether a target was applied.
 fn drain_orientation_requests(
     live: &acos_services::registry::LiveHandles,
     probe_state: &Arc<std::sync::Mutex<ProbeState>>,
