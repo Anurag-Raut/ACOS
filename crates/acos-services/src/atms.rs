@@ -8080,6 +8080,53 @@ impl AtmsService {
                     None => Value::TypedObject(Parcelable::Null),
                 }]
             }
+            (AtmsInterface::ActivityManager, "getMimeTypeFilterAsync") => {
+                let uri = args
+                    .first()
+                    .and_then(Value::as_parcelable)
+                    .and_then(crate::cursor::uri_string)
+                    .ok_or_else(|| ServiceError::BadRequest {
+                        interface: interface.to_string(),
+                        method: method.name.clone(),
+                        detail: "arg 0: expected android.net.Uri".into(),
+                    })?;
+                let callback = args
+                    .get(2)
+                    .and_then(Value::as_parcelable)
+                    .and_then(|callback| callback.field(0))
+                    .and_then(Value::as_binder)
+                    .ok_or_else(|| ServiceError::BadRequest {
+                        interface: interface.to_string(),
+                        method: method.name.clone(),
+                        detail: "arg 2: expected android.os.RemoteCallback".into(),
+                    })?;
+                let authority = uri
+                    .strip_prefix("content://")
+                    .and_then(|rest| rest.split('/').next())
+                    .unwrap_or("");
+                if state.provider_registry.get(authority).is_some() {
+                    return Err(ServiceError::UnsupportedAndroidApi {
+                        interface: interface.to_string(),
+                        code: method.code,
+                        method: format!(
+                            "getMimeTypeFilterAsync for content provider authority {authority}"
+                        ),
+                    });
+                }
+                let mut data = acos_parcel::Parcel::new();
+                data.write_interface_token(crate::a11y_bind::REMOTE_CALLBACK)
+                    .map_err(ServiceError::Parcel)?;
+                data.write_int32(1);
+                parcelable::write_bundle(&mut data, Some(&crate::value::Bundle::new()))?;
+                deliveries.push(PendingDelivery {
+                    target: callback,
+                    interface: crate::a11y_bind::REMOTE_CALLBACK.to_string(),
+                    code: 1,
+                    method: "sendResult".to_string(),
+                    data,
+                });
+                Vec::new()
+            }
             (AtmsInterface::ActivityManager, "removeContentProvider") => {
                 // One-way: `removeContentProvider(IBinder connection, boolean
                 // stable)`. The connection is the token this host handed out in
@@ -9064,5 +9111,60 @@ impl TaskStack {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.activities.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod get_mime_type_filter_tests {
+    use super::*;
+    use crate::value::Parcelable;
+
+    #[test]
+    fn missing_provider_answers_with_an_empty_bundle() {
+        let state = Arc::new(Mutex::new(AtmsState::new()));
+        let mut service = AtmsService::new(
+            AtmsInterface::ActivityManager,
+            state,
+            Wiring::default(),
+        );
+        let method = acos_aidl::lookup_by_name(
+            "android.app.IActivityManager",
+            "getMimeTypeFilterAsync",
+        )
+        .expect("method");
+        let uri = Value::TypedObject(Parcelable::ordered(
+            "android.net.Uri",
+            vec![
+                Value::Int(1),
+                Value::Str8(Some("content://com.android.contacts/contacts".into())),
+            ],
+        ));
+        let callback = Value::TypedObject(Parcelable::ordered(
+            "android.os.RemoteCallback",
+            vec![Value::Binder(Some(acos_parcel::BinderId(0x77)))],
+        ));
+        let result = service
+            .call(
+                "android.app.IActivityManager",
+                method,
+                &[uri, Value::Int(0), callback],
+            )
+            .expect("call");
+        assert!(result.reply.is_empty());
+        assert_eq!(result.deliveries.len(), 1);
+        let mut delivery = result.deliveries.into_iter().next().unwrap();
+        assert_eq!(delivery.target, acos_parcel::BinderId(0x77));
+        assert_eq!(delivery.interface, crate::a11y_bind::REMOTE_CALLBACK);
+        assert_eq!(delivery.code, 1);
+        delivery.data.set_data_position(0);
+        delivery
+            .data
+            .enforce_interface(crate::a11y_bind::REMOTE_CALLBACK)
+            .unwrap();
+        assert_eq!(delivery.data.read_int32().unwrap(), 1);
+        let bundle = crate::parcelable::read_bundle(&mut delivery.data)
+            .unwrap()
+            .expect("empty bundle");
+        assert!(bundle.entries.is_empty());
     }
 }
