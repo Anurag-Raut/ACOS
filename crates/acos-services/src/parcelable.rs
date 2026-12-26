@@ -3093,6 +3093,9 @@ const AUDIO_ATTR_NULL_BUNDLE: i32 = -1977;
 /// `AudioAttributes.ATTR_PARCEL_IS_VALID_BUNDLE` (`:1342`).
 const AUDIO_ATTR_VALID_BUNDLE: i32 = 1980;
 
+/// `android.media.AudioPlaybackConfiguration` (`AudioPlaybackConfiguration.java:777-795`).
+pub const AUDIO_PLAYBACK_CONFIGURATION_CLASS: &str = "android.media.AudioPlaybackConfiguration";
+
 /// `AudioAttributes.writeToParcel` (`AudioAttributes.java:1349-1368`).
 ///
 /// The MODNOTIF3 transcription assumed a fixed `StringArray` + `String` + bundle
@@ -3191,6 +3194,40 @@ fn write_audio_attributes(parcel: &mut Parcel, value: &Parcelable) -> Result<()>
         }
         _ => Err(bad("AudioAttributes bundle field is not Cond")),
     }
+}
+
+fn read_audio_playback_configuration(parcel: &mut Parcel) -> Result<Parcelable> {
+    let mut values = Vec::with_capacity(13);
+    for _ in 0..7 {
+        values.push(Value::Int(parcel.read_int32()?));
+    }
+    values.push(Value::Parcelable(read_audio_attributes(parcel)?));
+    values.push(Value::Binder(parcel.read_strong_binder()?));
+    values.push(Value::Int(parcel.read_int32()?));
+    values.push(Value::Bool(parcel.read_bool()?));
+    values.push(Value::Int(parcel.read_int32()?));
+    values.push(Value::Int(parcel.read_int32()?));
+    Ok(Parcelable::ordered(AUDIO_PLAYBACK_CONFIGURATION_CLASS, values))
+}
+
+fn write_audio_playback_configuration(parcel: &mut Parcel, values: &[Value]) -> Result<()> {
+    if values.len() != 13 {
+        return Err(bad(format!(
+            "expected {AUDIO_PLAYBACK_CONFIGURATION_CLASS} with 13 fields, got {}",
+            values.len()
+        )));
+    }
+    for value in &values[..7] {
+        parcel.write_int32(expect_int(value)?);
+    }
+    let attributes = expect_parcelable(&values[7])?;
+    write_audio_attributes(parcel, attributes)?;
+    parcel.write_strong_binder_opt(values[8].as_binder());
+    parcel.write_int32(expect_int(&values[9])?);
+    parcel.write_bool(expect_bool(&values[10])?);
+    parcel.write_int32(expect_int(&values[11])?);
+    parcel.write_int32(expect_int(&values[12])?);
+    Ok(())
 }
 
 fn unsupported(class: &str) -> ServiceError {
@@ -3302,6 +3339,9 @@ fn read_known_payload(class: &str, parcel: &mut Parcel) -> Result<Option<Parcela
     }
     if class == AUDIO_ATTRIBUTES_CLASS {
         return read_audio_attributes(parcel).map(Some);
+    }
+    if class == AUDIO_PLAYBACK_CONFIGURATION_CLASS {
+        return read_audio_playback_configuration(parcel).map(Some);
     }
     if class == SYNC_NOTED_APP_OP_CLASS {
         return read_sync_noted_app_op(parcel).map(Some);
@@ -3520,6 +3560,9 @@ pub fn write_payload(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
     }
     if class == AUDIO_ATTRIBUTES_CLASS {
         return write_audio_attributes(parcel, value);
+    }
+    if class == AUDIO_PLAYBACK_CONFIGURATION_CLASS {
+        return write_audio_playback_configuration(parcel, values);
     }
     if class == SYNC_NOTED_APP_OP_CLASS {
         return write_sync_noted_app_op(parcel, value);
