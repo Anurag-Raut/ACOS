@@ -184,9 +184,8 @@ pub fn gralloc_shim(root: &ArtRoot) -> Result<PathBuf> {
         }
         Ok(())
     })?;
-    let installed =
-        crate::build_cache::install(&built, &["libacoshw.so"], &root.data.join("shim"))?;
-    Ok(installed[0].clone())
+    crate::build_cache::install(&built, &["libacoshw.so"], &root.data.join("shim"))?;
+    Ok(built.path("libacoshw.so"))
 }
 
 /// The NDK clang that can build the bionic-linked gralloc shim, if one is
@@ -3157,7 +3156,8 @@ pub fn build_shim(dest_dir: &Path) -> Result<PathBuf> {
         Ok(())
     })?;
     let installed = crate::build_cache::install(&built, &["libartshim.so"], dest_dir)?;
-    Ok(installed[0].clone())
+    let _ = installed;
+    Ok(built.path("libartshim.so"))
 }
 
 pub(crate) fn simple_hash(s: &str) -> u64 {

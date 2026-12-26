@@ -419,6 +419,14 @@ public final class LaunchMain {
         }
         try {
             maybeForkForTranslated();
+            if ("1".equals(System.getenv("ACOSLAUNCH_TRANSLATED"))) {
+                int installed = RenderNat.installGuestFreeFunction();
+                if (installed != 1) {
+                    throw new IllegalStateException("installGuestFreeFunction -> " + installed);
+                }
+                System.out.println("ACOSLAUNCH MARK guest-free-function installed");
+                System.out.flush();
+            }
         } catch (Throwable t) {
             Throwable u = unwrap(t);
             System.out.println("ACOSLAUNCH WARN arm-zygote failed: " + u);

@@ -124,6 +124,7 @@ fn secondary_command_joins_primary_network_only_when_network_is_real() {
         substrate: data.join("substrate.so"),
         art_shim: data.join("artshim.so"),
         driver: data.join("driver.so"),
+        guest_dex: data.join("classes.dex"),
         gralloc: data.join("gralloc.so"),
         sockets: root_dir.join("sockets"),
         listeners: acos_binder_peer::AuthorizedListeners::new().expect("listeners"),

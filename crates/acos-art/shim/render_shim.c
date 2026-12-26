@@ -36,6 +36,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -506,6 +507,170 @@ JNIEXPORT jint JNICALL Java_dev_acos_art_RenderNat_waitForChild(
     if (rc < 0) return 1;
     if (WIFEXITED(status)) return WEXITSTATUS(status);
     if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return 1;
+}
+
+typedef void (*acos_guest_call_add_arg64_fn)(void*, uint64_t);
+typedef void (*acos_guest_call_run_void_fn)(void*, uint64_t);
+
+static pthread_once_t g_guest_call_once = PTHREAD_ONCE_INIT;
+static int g_guest_call_resolved = 0;
+static acos_guest_call_add_arg64_fn g_guest_call_add_arg64 = NULL;
+static acos_guest_call_run_void_fn g_guest_call_run_void = NULL;
+
+struct acos_android_dlextinfo {
+    uint64_t flags;
+    void* reserved_addr;
+    size_t reserved_size;
+    int relro_fd;
+    int library_fd;
+    int64_t library_fd_offset;
+    void* library_namespace;
+};
+
+#define ACOS_DLEXT_USE_NAMESPACE 0x200ULL
+
+static void* acos_ndk_translation_handle(void) {
+    static const char* paths[] = {
+            "/system/lib64/libndk_translation.so",
+            "libndk_translation.so",
+    };
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        void* h = dlopen(paths[i], RTLD_NOW | RTLD_NOLOAD);
+        if (h != NULL) return h;
+    }
+    typedef void* (*acos_get_namespace_fn)(const char*);
+    typedef void* (*acos_android_dlopen_ext_fn)(const char*, int, const void*);
+    void* dl_android = dlopen("libdl_android.so", RTLD_NOW);
+    if (dl_android == NULL) {
+        dl_android = dlopen("/apex/com.android.runtime/lib64/bionic/libdl_android.so", RTLD_NOW);
+    }
+    if (dl_android == NULL) {
+        dl_android = dlopen("/system/apex/com.android.runtime/lib64/bionic/libdl_android.so",
+                            RTLD_NOW);
+    }
+    acos_get_namespace_fn get_namespace =
+            (acos_get_namespace_fn)dlsym(RTLD_DEFAULT, "android_get_exported_namespace");
+    if (get_namespace == NULL && dl_android != NULL) {
+        get_namespace =
+                (acos_get_namespace_fn)dlsym(dl_android, "android_get_exported_namespace");
+    }
+    acos_android_dlopen_ext_fn dlopen_ext =
+            (acos_android_dlopen_ext_fn)dlsym(RTLD_DEFAULT, "android_dlopen_ext");
+    if (dlopen_ext == NULL && dl_android != NULL) {
+        dlopen_ext = (acos_android_dlopen_ext_fn)dlsym(dl_android, "android_dlopen_ext");
+    }
+    if (dlopen_ext == NULL) {
+        void* dl = dlopen("libdl.so", RTLD_NOW);
+        if (dl == NULL) {
+            dl = dlopen("/apex/com.android.runtime/lib64/bionic/libdl.so", RTLD_NOW);
+        }
+        if (dl != NULL) {
+            dlopen_ext = (acos_android_dlopen_ext_fn)dlsym(dl, "android_dlopen_ext");
+        }
+    }
+    if (get_namespace == NULL || dlopen_ext == NULL) {
+        LOG("guest free-function: linker namespace lookup unavailable (get_ns=%p dlopen_ext=%p)",
+            (void*)get_namespace, (void*)dlopen_ext);
+        return NULL;
+    }
+    static const char* namespaces[] = {"system", "default", "com_android_art", "runtime"};
+    for (size_t n = 0; n < sizeof(namespaces) / sizeof(namespaces[0]); n++) {
+        void* ns = get_namespace(namespaces[n]);
+        if (ns == NULL) continue;
+        struct acos_android_dlextinfo info;
+        memset(&info, 0, sizeof(info));
+        info.flags = ACOS_DLEXT_USE_NAMESPACE;
+        info.library_namespace = ns;
+        for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+            void* h = dlopen_ext(paths[i], RTLD_NOW | RTLD_NOLOAD, &info);
+            if (h != NULL) return h;
+        }
+    }
+    LOG("guest free-function: libndk_translation.so not found");
+    return NULL;
+}
+
+static void acos_resolve_guest_call_symbols(void) {
+    if (g_guest_call_resolved) return;
+    g_guest_call_add_arg64 = (acos_guest_call_add_arg64_fn)dlsym(
+            RTLD_DEFAULT, "_ZN15ndk_translation9GuestCall11AddArgInt64Em");
+    g_guest_call_run_void = (acos_guest_call_run_void_fn)dlsym(
+            RTLD_DEFAULT, "_ZN15ndk_translation9GuestCall7RunVoidEm");
+    if (g_guest_call_add_arg64 == NULL || g_guest_call_run_void == NULL) {
+        void* h = acos_ndk_translation_handle();
+        if (h != NULL) {
+            if (g_guest_call_add_arg64 == NULL) {
+                g_guest_call_add_arg64 = (acos_guest_call_add_arg64_fn)dlsym(
+                        h, "_ZN15ndk_translation9GuestCall11AddArgInt64Em");
+            }
+            if (g_guest_call_run_void == NULL) {
+                g_guest_call_run_void = (acos_guest_call_run_void_fn)dlsym(
+                        h, "_ZN15ndk_translation9GuestCall7RunVoidEm");
+            }
+        }
+    }
+    g_guest_call_resolved = 1;
+    if (g_guest_call_add_arg64 == NULL || g_guest_call_run_void == NULL) {
+        LOG("guest free-function: GuestCall symbols unavailable (add=%p run=%p)",
+            (void*)g_guest_call_add_arg64, (void*)g_guest_call_run_void);
+    }
+}
+
+static int acos_pointer_mapping_is_executable(uintptr_t addr) {
+    FILE* maps = fopen("/proc/self/maps", "r");
+    if (maps == NULL) return 0;
+    char line[512];
+    int executable = 0;
+    while (fgets(line, sizeof(line), maps) != NULL) {
+        unsigned long start = 0;
+        unsigned long end = 0;
+        char perms[8];
+        if (sscanf(line, "%lx-%lx %7s", &start, &end, perms) != 3) continue;
+        if (addr < (uintptr_t)start || addr >= (uintptr_t)end) continue;
+        executable = strchr(perms, 'x') != NULL;
+        break;
+    }
+    fclose(maps);
+    return executable;
+}
+
+static void JNICALL acos_apply_free_function(
+        JNIEnv* env, jclass klass, jlong free_function, jlong native_ptr) {
+    (void)env;
+    (void)klass;
+    if (free_function == 0) return;
+    void* fn = (void*)(uintptr_t)free_function;
+    if (acos_pointer_mapping_is_executable((uintptr_t)free_function)) {
+        ((void (*)(void*))fn)((void*)(uintptr_t)native_ptr);
+        return;
+    }
+    pthread_once(&g_guest_call_once, acos_resolve_guest_call_symbols);
+    if (g_guest_call_add_arg64 == NULL || g_guest_call_run_void == NULL) {
+        LOG("guest free-function: cannot dispatch guest callback %p", fn);
+        return;
+    }
+    struct {
+        unsigned char bytes[0xf0];
+    } __attribute__((aligned(16))) call;
+    memset(&call, 0, sizeof(call));
+    g_guest_call_add_arg64(&call, (uint64_t)(uintptr_t)native_ptr);
+    g_guest_call_run_void(&call, (uint64_t)(uintptr_t)free_function);
+}
+
+JNIEXPORT jint JNICALL Java_dev_acos_art_RenderNat_installGuestFreeFunction(
+        JNIEnv* env, jclass klass) {
+    (void)klass;
+    jclass registry = (*env)->FindClass(env, "libcore/util/NativeAllocationRegistry");
+    if (registry == NULL) {
+        LOG("installGuestFreeFunction: NativeAllocationRegistry not found");
+        return 0;
+    }
+    JNINativeMethod method = {"applyFreeFunction", "(JJ)V", (void*)acos_apply_free_function};
+    if ((*env)->RegisterNatives(env, registry, &method, 1) != JNI_OK) {
+        LOG("installGuestFreeFunction: RegisterNatives failed");
+        return 0;
+    }
     return 1;
 }
 

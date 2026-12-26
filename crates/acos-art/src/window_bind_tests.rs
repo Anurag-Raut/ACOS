@@ -75,6 +75,7 @@ fn empty_pool(live: &acos_services::registry::LiveHandles) -> SecondaryPool {
         substrate: none.clone(),
         art_shim: none.clone(),
         driver: none.clone(),
+        guest_dex: none.clone(),
         gralloc: none.clone(),
         sockets: none.clone(),
         listeners: acos_binder_peer::AuthorizedListeners::new().expect("listeners"),

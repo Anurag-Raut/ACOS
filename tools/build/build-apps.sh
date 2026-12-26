@@ -497,6 +497,16 @@ build_arm64_probe() {
     build_apk arm64-probe "$work:lib"
 }
 
+build_guest_free_probe() {
+    local work="$BUILD_DIR/guest-free-probe-jni"
+    rm -rf "$work"
+    mkdir -p "$work/arm64-v8a"
+    echo "build-apps: [guest-free-probe] compiling native libs"
+    "$NDK_BIN/aarch64-linux-android26-clang" -shared -fPIC -O2 \
+        -o "$work/arm64-v8a/libguestfree.so" "$APPS_DIR/guest-free-probe/jni/guestfree.c"
+    build_apk guest-free-probe "$work:lib"
+}
+
 build_proc_b() {
     local jni_x86="$BUILD_DIR/proc-b-jni"
     local jni_arm="$BUILD_DIR/proc-b-arm64-jni"
@@ -535,6 +545,8 @@ if [ -n "${ACOS_APP_ONLY:-}" ]; then
             build_hello_jni
         elif [ "$app" = "arm64-probe" ]; then
             build_arm64_probe
+        elif [ "$app" = "guest-free-probe" ]; then
+            build_guest_free_probe
         elif [ "$app" = "proc-b" ] || [ "$app" = "proc-b-arm64" ]; then
             build_proc_b
         else
@@ -574,6 +586,9 @@ build_apk native-hello "$NATIVE_JNI_WORK:lib" "$APPS_DIR/native-hello/assets:ass
 
 # --- arm64-probe -------------------------------------------------------------
 build_arm64_probe
+
+# --- guest-free-probe --------------------------------------------------------
+build_guest_free_probe
 
 # --- native-hostile ----------------------------------------------------------
 # Bundled library that attempts denied syscalls; used to assert the ADR-0022

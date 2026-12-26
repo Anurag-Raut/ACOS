@@ -443,6 +443,7 @@ pub struct SessionShims {
     pub substrate: PathBuf,
     pub art_shim: PathBuf,
     pub driver: PathBuf,
+    pub guest_dex: PathBuf,
     /// The software gralloc interposer this binary was built with
     /// ([`crate::gralloc_shim`]): the sysroot's copy when it matches the
     /// embedded source, else a cached build of it.
@@ -579,7 +580,7 @@ pub fn launch(root: &ArtRoot, opts: &LaunchOpts) -> Result<LaunchResult> {
     crate::stage("classpath");
     // Guest dex (contains AppMain and LaunchMain), the
     // substrate JNI shim and the mini-root shim.
-    let _guest = build_launch_guest(root)?;
+    let guest_dex = build_launch_guest(root)?;
     crate::stage("guest-dex");
     let substrate = crate::app::build_render_shim(root)?;
     crate::stage("render-shim");
@@ -593,6 +594,7 @@ pub fn launch(root: &ArtRoot, opts: &LaunchOpts) -> Result<LaunchResult> {
         substrate,
         art_shim,
         driver,
+        guest_dex,
         gralloc,
     };
     // ZM2 prototype C (research seam, off by default): with a plan, this
@@ -837,6 +839,7 @@ struct SecondaryShared {
     substrate: PathBuf,
     art_shim: PathBuf,
     driver: PathBuf,
+    guest_dex: PathBuf,
     /// The software gralloc interposer (see [`SessionShims::gralloc`]).
     gralloc: PathBuf,
     /// Session socket directory (bound at `/dev/socket`; both guests share it,
@@ -1001,6 +1004,7 @@ impl SecondaryShared {
         sb.with_shim(false);
         sb.ro_bind(&self.art_shim, "/data/shim/libartshim.so");
         sb.ro_bind(&self.substrate, "/data/app/libacosart.so");
+        sb.ro_bind(&self.guest_dex, "/data/app/launch-guest/classes.dex");
         if translated {
             sb.ro_bind(
                 &self.root.sysroot.join("system/etc/cpuinfo.arm64.txt"),
@@ -3969,6 +3973,7 @@ pub(crate) fn launch_session(
         substrate: shims.substrate.clone(),
         art_shim: shims.art_shim.clone(),
         driver: shims.driver.clone(),
+        guest_dex: shims.guest_dex.clone(),
         gralloc: shims.gralloc.clone(),
         sockets: sockets.0.clone(),
         listeners: authorized_listeners.clone(),
@@ -4099,6 +4104,7 @@ pub(crate) fn launch_session(
         sb.ro_bind(&auxv, "/data/arm64.auxv");
     }
     sb.ro_bind(&shims.substrate, "/data/app/libacosart.so");
+    sb.ro_bind(&shims.guest_dex, "/data/app/launch-guest/classes.dex");
     // H17: this session's own APK shadows the shared `/data/app` entry.
     sb.ro_bind(&apk, &format!("/data/app/{apk_name}"));
     for (staged_split, guest_split) in &staged_splits {
@@ -19535,22 +19541,10 @@ fn build_driver(root: &ArtRoot) -> Result<PathBuf> {
         hash = hash.wrapping_mul(0x100_0000_01b3);
     }
     let stamp = dir.join("binder_driver.hash");
-    if out.is_file()
-        && heap_src.is_file()
-        && heap_hdr.is_file()
-        && fs::read_to_string(&stamp)
-            .map(|s| s.trim() == hash.to_string())
-            .unwrap_or(false)
-    {
-        return Ok(out);
-    }
     fs::write(&src, SOURCE)?;
     fs::write(&heap_src, HEAP_SOURCE)?;
     fs::write(&heap_hdr, HEAP_HEADER)?;
     let clang = ndk_clang()?;
-    // W37 (flagged call-site edit in the W36-owned launch.rs): compile once into
-    // the shared content-addressed cache; a cold cohort serialises on the build
-    // lock and every later launch only installs the verified `.so`.
     let cache_key = crate::build_cache::digest(&[
         b"acos-art/binder-driver/v3",
         SOURCE.as_bytes(),
@@ -19558,39 +19552,46 @@ fn build_driver(root: &ArtRoot) -> Result<PathBuf> {
         HEAP_HEADER.as_bytes(),
         crate::build_cache::file_id(&clang).as_bytes(),
     ]);
-    let _build_lock = crate::build_cache::lock(&cache_key)?;
-    if let Some(hit) =
-        crate::build_cache::reuse_to(&cache_key, &["libacos_binder_driver.so"], &dir)?
-    {
-        fs::write(&stamp, format!("{hash}\n"))?;
-        return Ok(hit[0].clone());
-    }
-    let st = Command::new(&clang)
-        .args([
-            "-O2",
-            "-fPIC",
-            "-shared",
-            "-Wall",
-            "-Wno-unused-parameter",
-            "-Wno-unused-function",
-            "-o",
-        ])
-        .arg(&out)
-        .arg(&src)
-        .arg(&heap_src)
-        .arg("-I")
-        .arg(&dir)
-        .args(["-llog", "-ldl"])
-        .status()?;
-    if !st.success() {
-        return Err(Error::Tool(format!(
-            "{} failed to build the binder driver",
-            clang.display()
-        )));
-    }
+    let built = crate::build_cache::ensure(&cache_key, &["libacos_binder_driver.so"], |stage| {
+        let stage_src = stage.join("binder_driver.c");
+        let stage_heap = stage.join("txn_heap.c");
+        let stage_hdr = stage.join("txn_heap.h");
+        fs::write(&stage_src, SOURCE)?;
+        fs::write(&stage_heap, HEAP_SOURCE)?;
+        fs::write(&stage_hdr, HEAP_HEADER)?;
+        let st = Command::new(&clang)
+            .args([
+                "-O2",
+                "-fPIC",
+                "-shared",
+                "-Wall",
+                "-Wno-unused-parameter",
+                "-Wno-unused-function",
+                "-o",
+            ])
+            .arg(stage.join("libacos_binder_driver.so"))
+            .arg(&stage_src)
+            .arg(&stage_heap)
+            .arg("-I")
+            .arg(stage)
+            .args(["-llog", "-ldl"])
+            .status()
+            .map_err(|e| Error::Tool(format!("running {}: {e}", clang.display())))?;
+        if !st.success() {
+            return Err(Error::Tool(format!(
+                "{} failed to build the binder driver",
+                clang.display()
+            )));
+        }
+        fs::remove_file(&stage_src)?;
+        fs::remove_file(&stage_heap)?;
+        fs::remove_file(&stage_hdr)?;
+        Ok(())
+    })?;
+    crate::build_cache::install(&built, &["libacos_binder_driver.so"], &dir)?;
     fs::write(&stamp, format!("{hash}\n"))?;
-    crate::build_cache::publish_locked(&cache_key, &dir, &["libacos_binder_driver.so"])?;
-    Ok(out)
+    let _ = out;
+    Ok(built.path("libacos_binder_driver.so"))
 }
 
 /// Compile only the launch guest (`LaunchMain` + `RenderNat`) so unrelated
@@ -19622,13 +19623,6 @@ fn build_launch_guest(root: &ArtRoot) -> Result<PathBuf> {
     }
     let stamp = out_dir.join(".hash");
     let dex = out_dir.join("classes.dex");
-    if dex.is_file()
-        && fs::read_to_string(&stamp)
-            .map(|s| s.trim() == hash.to_string())
-            .unwrap_or(false)
-    {
-        return Ok(dex);
-    }
     let sdk = android_sdk()?;
     let android_jar = sdk.join("platforms/android-34/android.jar");
     let d8 = find_tool(&sdk, "d8")?;
@@ -19657,53 +19651,59 @@ fn build_launch_guest(root: &ArtRoot) -> Result<PathBuf> {
         parts.push(b"--min-api 34".to_vec());
         crate::build_cache::digest_owned(&parts)
     };
-    let _build_lock = crate::build_cache::lock(&cache_key)?;
-    if let Some(hit) = crate::build_cache::reuse_to(&cache_key, &["classes.dex"], &out_dir)? {
-        fs::write(&stamp, format!("{hash}\n"))?;
-        return Ok(hit[0].clone());
-    }
-    let classes = out_dir.join("classes");
-    let _ = fs::remove_dir_all(&classes);
-    fs::create_dir_all(&classes)?;
-    let out = Command::new(&javac)
-        // JVM dumps go to ACOS scratch, never the caller's cwd (`crate::jvm`).
-        .args(crate::jvm::dump_args())
-        .args(["-nowarn", "-source", "11", "-target", "11", "-encoding", "UTF-8"])
-        .arg("-cp")
-        .arg(&android_jar)
-        .arg("-d")
-        .arg(&classes)
-        .args(&sources)
-        .output()?;
-    if !out.status.success() {
-        return Err(Error::Tool(format!(
-            "javac failed for the launch guest:\n{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        )));
-    }
-    let mut class_files = Vec::new();
-    walk_classes(&classes, &mut class_files)?;
-    class_files.sort();
-    let out = Command::new(&d8)
-        .args(crate::jvm::d8_dump_args())
-        .arg("--lib")
-        .arg(&android_jar)
-        .args(["--min-api", "34", "--output"])
-        .arg(&out_dir)
-        .args(&class_files)
-        .output()?;
-    if !out.status.success() || !dex.is_file() {
-        return Err(Error::Tool(format!(
-            "d8 failed for the launch guest:\n{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        )));
-    }
+    let built = crate::build_cache::ensure(&cache_key, &["classes.dex"], |stage| {
+        let classes = stage.join("classes");
+        let _ = fs::remove_dir_all(&classes);
+        fs::create_dir_all(&classes)?;
+        let out = Command::new(&javac)
+            .args(crate::jvm::dump_args())
+            .args([
+                "-nowarn",
+                "-source",
+                "11",
+                "-target",
+                "11",
+                "-encoding",
+                "UTF-8",
+            ])
+            .arg("-cp")
+            .arg(&android_jar)
+            .arg("-d")
+            .arg(&classes)
+            .args(&sources)
+            .output()?;
+        if !out.status.success() {
+            return Err(Error::Tool(format!(
+                "javac failed for the launch guest:\n{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+        let mut class_files = Vec::new();
+        walk_classes(&classes, &mut class_files)?;
+        class_files.sort();
+        let out = Command::new(&d8)
+            .args(crate::jvm::d8_dump_args())
+            .arg("--lib")
+            .arg(&android_jar)
+            .args(["--min-api", "34", "--output"])
+            .arg(stage)
+            .args(&class_files)
+            .output()?;
+        if !out.status.success() || !stage.join("classes.dex").is_file() {
+            return Err(Error::Tool(format!(
+                "d8 failed for the launch guest:\n{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+        let _ = fs::remove_dir_all(&classes);
+        Ok(())
+    })?;
+    crate::build_cache::install(&built, &["classes.dex"], &out_dir)?;
     fs::write(&stamp, format!("{hash}\n"))?;
-    crate::build_cache::publish_locked(&cache_key, &out_dir, &["classes.dex"])?;
-    let _ = fs::remove_dir_all(&classes);
-    Ok(dex)
+    let _ = dex;
+    Ok(built.path("classes.dex"))
 }
 
 fn walk_classes(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
