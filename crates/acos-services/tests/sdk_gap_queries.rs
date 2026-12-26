@@ -303,6 +303,7 @@ fn get_services_reports_caller_scoped_running_services() {
             pid: 4101,
             uid: 10_123,
             package_name: "com.example.own".into(),
+            process_name: "com.example.own".into(),
             app_thread: None,
             attach_seq: 0,
             attached: true,
@@ -314,6 +315,7 @@ fn get_services_reports_caller_scoped_running_services() {
             pid: 4202,
             uid: 10_456,
             package_name: "com.example.other".into(),
+            process_name: "com.example.other".into(),
             app_thread: None,
             attach_seq: 0,
             attached: true,
@@ -341,6 +343,7 @@ fn get_services_reports_caller_scoped_running_services() {
         state.ams.host_services.enabled = true;
         state.ams.host_services.services.push(BoundService {
             package: "com.example.other".into(),
+            process_name: "com.example.other".into(),
             class: "com.example.other.BoundService".into(),
             token: 900,
             connections: vec![

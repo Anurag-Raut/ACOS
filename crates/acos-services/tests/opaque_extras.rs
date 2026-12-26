@@ -633,6 +633,7 @@ fn start(services: &mut HostServices, intent: &IntentFacts) -> Vec<PendingDelive
         &[ProcessHandle {
             tag: 1,
             package: PACKAGE.into(),
+            process_name: PACKAGE.into(),
             thread: THREAD,
         }],
         &[(key.clone(), service_infos())].into(),
