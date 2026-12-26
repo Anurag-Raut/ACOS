@@ -200,7 +200,10 @@ fn secondary_command_joins_primary_network_only_when_network_is_real() {
         .collect();
     assert_eq!(program, "/bin/true");
     assert_eq!(args[0], "join");
-    assert_eq!(args[1], "acos-shared-net");
+    assert_eq!(
+        args[1],
+        acos_services::network::relay_session_name("shared-net")
+    );
     assert_eq!(args[2], "--token-file");
     assert_eq!(
         args[3],
