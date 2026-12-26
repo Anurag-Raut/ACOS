@@ -219,6 +219,76 @@ pub mod codes {
     pub const GET_GNSS_HARDWARE_MODEL_NAME: u32 = 17;
     /// `void requestListenerFlush(String, ILocationListener, int)`.
     pub const REQUEST_LISTENER_FLUSH: u32 = 8;
+    /// `void requestPendingIntentFlush(String, PendingIntent, int)`.
+    pub const REQUEST_PENDING_INTENT_FLUSH: u32 = 9;
+    /// `void requestGeofence(Geofence, PendingIntent, String, String)`.
+    pub const REQUEST_GEOFENCE: u32 = 10;
+    /// `void removeGeofence(PendingIntent)`.
+    pub const REMOVE_GEOFENCE: u32 = 11;
+    /// `GnssCapabilities getGnssCapabilities()`.
+    pub const GET_GNSS_CAPABILITIES: u32 = 15;
+    /// `void registerGnssStatusCallback(...)`.
+    pub const REGISTER_GNSS_STATUS_CALLBACK: u32 = 19;
+    /// `void unregisterGnssStatusCallback(...)`.
+    pub const UNREGISTER_GNSS_STATUS_CALLBACK: u32 = 20;
+    /// `void registerGnssNmeaCallback(...)`.
+    pub const REGISTER_GNSS_NMEA_CALLBACK: u32 = 21;
+    /// `void unregisterGnssNmeaCallback(...)`.
+    pub const UNREGISTER_GNSS_NMEA_CALLBACK: u32 = 22;
+    /// `void addGnssMeasurementsListener(...)`.
+    pub const ADD_GNSS_MEASUREMENTS_LISTENER: u32 = 23;
+    /// `void removeGnssMeasurementsListener(...)`.
+    pub const REMOVE_GNSS_MEASUREMENTS_LISTENER: u32 = 24;
+    /// `void addGnssNavigationMessageListener(...)`.
+    pub const ADD_GNSS_NAVIGATION_MESSAGE_LISTENER: u32 = 26;
+    /// `void removeGnssNavigationMessageListener(...)`.
+    pub const REMOVE_GNSS_NAVIGATION_MESSAGE_LISTENER: u32 = 27;
+    /// `void addGnssAntennaInfoListener(...)`.
+    pub const ADD_GNSS_ANTENNA_INFO_LISTENER: u32 = 28;
+    /// `void removeGnssAntennaInfoListener(...)`.
+    pub const REMOVE_GNSS_ANTENNA_INFO_LISTENER: u32 = 29;
+    /// `void addProviderRequestListener(...)`.
+    pub const ADD_PROVIDER_REQUEST_LISTENER: u32 = 30;
+    /// `void removeProviderRequestListener(...)`.
+    pub const REMOVE_PROVIDER_REQUEST_LISTENER: u32 = 31;
+    /// `int getGnssBatchSize()`.
+    pub const GET_GNSS_BATCH_SIZE: u32 = 32;
+    /// `void startGnssBatch(...)`.
+    pub const START_GNSS_BATCH: u32 = 33;
+    /// `void flushGnssBatch()`.
+    pub const FLUSH_GNSS_BATCH: u32 = 34;
+    /// `void stopGnssBatch()`.
+    pub const STOP_GNSS_BATCH: u32 = 35;
+    /// `boolean isProviderPackage(String, String, String)`.
+    pub const IS_PROVIDER_PACKAGE: u32 = 41;
+    /// `List<String> getProviderPackages(String)`.
+    pub const GET_PROVIDER_PACKAGES: u32 = 42;
+    /// `void setExtraLocationControllerPackage(String)`.
+    pub const SET_EXTRA_LOCATION_CONTROLLER_PACKAGE: u32 = 43;
+    /// `String getExtraLocationControllerPackage()`.
+    pub const GET_EXTRA_LOCATION_CONTROLLER_PACKAGE: u32 = 44;
+    /// `void setExtraLocationControllerPackageEnabled(boolean)`.
+    pub const SET_EXTRA_LOCATION_CONTROLLER_PACKAGE_ENABLED: u32 = 45;
+    /// `boolean isExtraLocationControllerPackageEnabled()`.
+    pub const IS_EXTRA_LOCATION_CONTROLLER_PACKAGE_ENABLED: u32 = 46;
+    /// `boolean isAdasGnssLocationEnabledForUser(int)`.
+    pub const IS_ADAS_GNSS_LOCATION_ENABLED_FOR_USER: u32 = 50;
+    /// `void setAdasGnssLocationEnabledForUser(boolean, int)`.
+    pub const SET_ADAS_GNSS_LOCATION_ENABLED_FOR_USER: u32 = 51;
+    /// `boolean isAutomotiveGnssSuspended()`.
+    pub const IS_AUTOMOTIVE_GNSS_SUSPENDED: u32 = 52;
+    /// `void setAutomotiveGnssSuspended(boolean)`.
+    pub const SET_AUTOMOTIVE_GNSS_SUSPENDED: u32 = 53;
+    /// `LocationTime getGnssTimeMillis()`.
+    pub const GET_GNSS_TIME_MILLIS: u32 = 58;
+    /// `void sendExtraCommand(String, String, inout Bundle)`.
+    pub const SEND_EXTRA_COMMAND: u32 = 59;
+    /// `String[] getBackgroundThrottlingWhitelist()`.
+    pub const GET_BACKGROUND_THROTTLING_WHITELIST: u32 = 60;
+    /// `PackageTagsList getIgnoreSettingsAllowlist()`.
+    pub const GET_IGNORE_SETTINGS_ALLOWLIST: u32 = 61;
+    /// `PackageTagsList getAdasAllowlist()`.
+    pub const GET_ADAS_ALLOWLIST: u32 = 62;
 }
 
 /// `ILocationListener` transaction codes.
@@ -1603,6 +1673,34 @@ fn current_delivery(target: BinderId, fix: &Fix) -> PendingDelivery {
     }
 }
 
+/// `ILocationCallback.onLocation(null)` — the disabled-provider answer.
+fn current_null_delivery(target: BinderId) -> PendingDelivery {
+    let mut data = Parcel::new();
+    let _ = data.write_interface_token(CALLBACK_DESCRIPTOR);
+    let _ = write_location_opt(&mut data, None);
+    PendingDelivery {
+        target,
+        interface: CALLBACK_DESCRIPTOR.to_string(),
+        code: callback_codes::ON_LOCATION,
+        method: "onLocation".into(),
+        data,
+    }
+}
+
+/// `ILocationListener.onFlushComplete(int)`.
+fn flush_delivery(target: BinderId, request_code: i32) -> PendingDelivery {
+    let mut data = Parcel::new();
+    let _ = data.write_interface_token(LISTENER_DESCRIPTOR);
+    let _ = data.write_int32(request_code);
+    PendingDelivery {
+        target,
+        interface: LISTENER_DESCRIPTOR.to_string(),
+        code: listener_codes::ON_FLUSH_COMPLETE,
+        method: "onFlushComplete".into(),
+        data,
+    }
+}
+
 /// `ILocationListener.onProviderEnabledChanged(String, boolean)`.
 fn provider_delivery(target: BinderId, provider: &str, enabled: bool) -> PendingDelivery {
     let mut data = Parcel::new();
@@ -1799,14 +1897,153 @@ impl LocationService {
     /// The off node's answer: the framework's disabled-device truth. A phone
     /// with location off still answers the enabled-status queries false, the
     /// static provider metadata (`getProviderProperties`, `hasProvider`,
-    /// `getAllProviders`) and the empty provider selection queries; every
-    /// provider data call stays `UNSUPPORTED_ANDROID_API`.
-    fn off_transact(code: u32, data: &mut Parcel, reply: &mut Parcel) -> Result<bool> {
+    /// `getAllProviders`), the empty provider selection queries, null last and
+    /// current locations, accepted listener/GNSS/geofence registrations and
+    /// no-op extra commands. Only system/test-provider calls stay
+    /// `UNSUPPORTED_ANDROID_API`.
+    fn off_transact(&mut self, code: u32, data: &mut Parcel, reply: &mut Parcel) -> Result<bool> {
         match code {
+            codes::GET_LAST_LOCATION => {
+                let _ = self.read_last_location_args(data)?;
+                write_no_exception(reply);
+                write_location_opt(reply, None)?;
+                Ok(true)
+            }
+            codes::GET_CURRENT_LOCATION => {
+                let _provider = data.read_string16()?;
+                let _ = Self::read_location_request(data)?;
+                let Some(callback) = data.read_strong_binder()? else {
+                    return Err(
+                        self.illegal_argument("getCurrentLocation: null ILocationCallback".into())
+                    );
+                };
+                let _package = data.read_string16()?;
+                let _attribution = data.read_string16()?;
+                let _listener_id = data.read_string16()?;
+                {
+                    let mut state = self.lock();
+                    state.refs.hold(callback);
+                    state.one_shot.push(callback);
+                    state.pending.push(current_null_delivery(callback));
+                }
+                write_no_exception(reply);
+                reply.write_int32(0);
+                Ok(true)
+            }
+            codes::REGISTER_LOCATION_LISTENER => {
+                let provider = data.read_string16()?.unwrap_or_default();
+                let _ = Self::read_location_request(data)?;
+                let listener = data.read_strong_binder()?;
+                let _package = data.read_string16()?;
+                let _attribution = data.read_string16()?;
+                let _listener_id = data.read_string16()?;
+                if let Some(listener) = listener {
+                    let mut state = self.lock();
+                    state.refs.hold(listener);
+                    state.one_shot.push(listener);
+                    state
+                        .pending
+                        .push(provider_delivery(listener, &provider, false));
+                }
+                write_no_exception(reply);
+                Ok(true)
+            }
+            codes::UNREGISTER_LOCATION_LISTENER
+            | codes::REGISTER_LOCATION_PENDING_INTENT
+            | codes::UNREGISTER_LOCATION_PENDING_INTENT
+            | codes::REQUEST_PENDING_INTENT_FLUSH
+            | codes::REQUEST_GEOFENCE
+            | codes::REMOVE_GEOFENCE
+            | codes::REGISTER_GNSS_STATUS_CALLBACK
+            | codes::UNREGISTER_GNSS_STATUS_CALLBACK
+            | codes::REGISTER_GNSS_NMEA_CALLBACK
+            | codes::UNREGISTER_GNSS_NMEA_CALLBACK
+            | codes::ADD_GNSS_MEASUREMENTS_LISTENER
+            | codes::REMOVE_GNSS_MEASUREMENTS_LISTENER
+            | codes::ADD_GNSS_NAVIGATION_MESSAGE_LISTENER
+            | codes::REMOVE_GNSS_NAVIGATION_MESSAGE_LISTENER
+            | codes::ADD_GNSS_ANTENNA_INFO_LISTENER
+            | codes::REMOVE_GNSS_ANTENNA_INFO_LISTENER
+            | codes::ADD_PROVIDER_REQUEST_LISTENER
+            | codes::REMOVE_PROVIDER_REQUEST_LISTENER
+            | codes::START_GNSS_BATCH
+            | codes::FLUSH_GNSS_BATCH
+            | codes::STOP_GNSS_BATCH
+            | codes::SET_EXTRA_LOCATION_CONTROLLER_PACKAGE
+            | codes::SET_EXTRA_LOCATION_CONTROLLER_PACKAGE_ENABLED
+            | codes::SET_ADAS_GNSS_LOCATION_ENABLED_FOR_USER
+            | codes::SET_AUTOMOTIVE_GNSS_SUSPENDED => {
+                write_no_exception(reply);
+                Ok(true)
+            }
+            codes::REQUEST_LISTENER_FLUSH => {
+                let _provider = data.read_string16()?;
+                let listener = data.read_strong_binder()?;
+                let request_code = data.read_int32()?;
+                if let Some(listener) = listener {
+                    let mut state = self.lock();
+                    state.refs.hold(listener);
+                    state.one_shot.push(listener);
+                    state.pending.push(flush_delivery(listener, request_code));
+                }
+                write_no_exception(reply);
+                Ok(true)
+            }
             codes::IS_GEOCODE_AVAILABLE => {
                 // `Geocoder.isPresent()` asks this ahead of every geocode call; a
                 // device with no geocoder provider answers false.
                 write_no_exception(reply);
+                reply.write_int32(0);
+                Ok(true)
+            }
+            codes::REVERSE_GEOCODE => {
+                let _latitude = data.read_double()?;
+                let _longitude = data.read_double()?;
+                let _max_results = data.read_int32()?;
+                let _params = read_geocoder_params(data)?;
+                let Some(callback) = data.read_strong_binder()? else {
+                    return Err(
+                        self.illegal_argument("getFromLocation: null IGeocodeListener".into())
+                    );
+                };
+                {
+                    let mut state = self.lock();
+                    state.refs.hold(callback);
+                    state.one_shot.push(callback);
+                    state.pending.push(geocode_delivery(callback, Err(None)));
+                }
+                write_no_exception(reply);
+                Ok(true)
+            }
+            codes::FORWARD_GEOCODE => {
+                let _name = data.read_string16()?;
+                let _lower_left_lat = data.read_double()?;
+                let _lower_left_lng = data.read_double()?;
+                let _upper_right_lat = data.read_double()?;
+                let _upper_right_lng = data.read_double()?;
+                let _max_results = data.read_int32()?;
+                let _params = read_geocoder_params(data)?;
+                let Some(callback) = data.read_strong_binder()? else {
+                    return Err(
+                        self.illegal_argument("getFromLocationName: null IGeocodeListener".into())
+                    );
+                };
+                {
+                    let mut state = self.lock();
+                    state.refs.hold(callback);
+                    state.one_shot.push(callback);
+                    state.pending.push(geocode_delivery(callback, Err(None)));
+                }
+                write_no_exception(reply);
+                Ok(true)
+            }
+            codes::GET_GNSS_CAPABILITIES => {
+                write_no_exception(reply);
+                reply.write_int32(1);
+                reply.write_int32(0);
+                reply.write_int32(0);
+                reply.write_int32(0);
+                reply.write_int32(0);
                 reply.write_int32(0);
                 Ok(true)
             }
@@ -1823,6 +2060,24 @@ impl LocationService {
             codes::GET_GNSS_ANTENNA_INFOS => {
                 write_no_exception(reply);
                 reply.write_int32(-1);
+                Ok(true)
+            }
+            codes::GET_GNSS_BATCH_SIZE => {
+                write_no_exception(reply);
+                reply.write_int32(0);
+                Ok(true)
+            }
+            codes::GET_GNSS_TIME_MILLIS => {
+                write_no_exception(reply);
+                reply.write_int32(0);
+                Ok(true)
+            }
+            codes::SEND_EXTRA_COMMAND => {
+                let _provider = data.read_string16()?;
+                let _command = data.read_string16()?;
+                let _extras_present = data.read_int32()?;
+                write_no_exception(reply);
+                reply.write_int32(0);
                 Ok(true)
             }
             codes::HAS_PROVIDER => {
@@ -1865,6 +2120,12 @@ impl LocationService {
                 reply.write_int32(0);
                 Ok(true)
             }
+            codes::SET_LOCATION_ENABLED_FOR_USER => Err(ServiceError::android(
+                EX_SECURITY,
+                "setLocationEnabledForUser requires WRITE_SECURE_SETTINGS; drive it with \
+                 acos_service_ctl {module: \"location\", op: \"set_location_enabled\"}"
+                    .to_string(),
+            )),
             codes::GET_PROVIDER_PROPERTIES => {
                 let provider = data.read_string16()?.unwrap_or_else(|| "null".to_string());
                 let Some(properties) = provider_properties(&provider) else {
@@ -1875,6 +2136,34 @@ impl LocationService {
                 };
                 write_no_exception(reply);
                 write_provider_properties(reply, &properties);
+                Ok(true)
+            }
+            codes::IS_PROVIDER_PACKAGE
+            | codes::IS_EXTRA_LOCATION_CONTROLLER_PACKAGE_ENABLED
+            | codes::IS_ADAS_GNSS_LOCATION_ENABLED_FOR_USER
+            | codes::IS_AUTOMOTIVE_GNSS_SUSPENDED => {
+                write_no_exception(reply);
+                reply.write_int32(0);
+                Ok(true)
+            }
+            codes::GET_PROVIDER_PACKAGES => {
+                write_no_exception(reply);
+                reply.write_string16_array(Some(&[]))?;
+                Ok(true)
+            }
+            codes::GET_EXTRA_LOCATION_CONTROLLER_PACKAGE => {
+                write_no_exception(reply);
+                reply.write_string16_opt(None)?;
+                Ok(true)
+            }
+            codes::GET_BACKGROUND_THROTTLING_WHITELIST => {
+                write_no_exception(reply);
+                reply.write_string16_array(Some(&[]))?;
+                Ok(true)
+            }
+            codes::GET_IGNORE_SETTINGS_ALLOWLIST | codes::GET_ADAS_ALLOWLIST => {
+                write_no_exception(reply);
+                reply.write_int32(0);
                 Ok(true)
             }
             _ => Err(ServiceError::UnsupportedAndroidApi {
@@ -2094,7 +2383,7 @@ impl ServiceObject for LocationService {
             // A detached (or never attached) node answers the disabled device
             // state on the very same binder: a guest that cached the proxy gets
             // the honest answer, never a stale success and never a dead handle.
-            return Self::off_transact(code, data, reply);
+            return self.off_transact(code, data, reply);
         }
         match code {
             // @nullable Location getLastLocation(String, LastLocationRequest,
@@ -2540,6 +2829,15 @@ impl ServiceObject for LocationService {
             codes::GET_GNSS_HARDWARE_MODEL_NAME => {
                 write_no_exception(reply);
                 reply.write_string16("")?;
+            }
+            // void sendExtraCommand(String, String, inout Bundle): no provider
+            // has an extra command to run, and the Bundle is left unchanged.
+            codes::SEND_EXTRA_COMMAND => {
+                let _provider = data.read_string16()?;
+                let _command = data.read_string16()?;
+                let _extras_present = data.read_int32()?;
+                write_no_exception(reply);
+                reply.write_int32(0);
             }
             // void requestListenerFlush(String, ILocationListener, int): the
             // scripted feed has no batch to flush, and the framework's flush

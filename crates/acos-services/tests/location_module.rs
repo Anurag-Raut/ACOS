@@ -589,15 +589,16 @@ fn a_provider_toggle_notifies_its_listeners_and_a_detached_module_is_honest() {
         .expect("core attaches");
     registry.install_tombstones(&mut host);
     // Off: the name keeps the framework's disabled device answer (a phone with
-    // location off still publishes `ILocationManager`): a structured error for
-    // every provider call, and `isGeocodeAvailable` = false.
+    // location off still publishes `ILocationManager`): no last fix, and
+    // `isGeocodeAvailable` = false.
     let off_binder = host
         .check_service("location")
         .expect("lookup")
         .expect("the off node is registered");
-    let error = transact(&mut host, off_binder, 1, write_last_location_request)
-        .expect_err("an off module must not pretend a fix");
-    assert_eq!(error.code(), "UNSUPPORTED_ANDROID_API");
+    let mut reply = transact(&mut host, off_binder, 1, write_last_location_request)
+        .expect("an off module answers getLastLocation");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    assert_eq!(reply.read_int32().expect("null Location"), 0);
     let mut reply =
         transact(&mut host, off_binder, 12, |_| {}).expect("geocoder presence is a fixed truth");
     assert_eq!(reply.read_int32().expect("header"), 0);
@@ -664,21 +665,10 @@ fn a_provider_toggle_notifies_its_listeners_and_a_detached_module_is_honest() {
         emptied, binder,
         "a detach must empty the node in place, not free the binder"
     );
-    let stale = transact(&mut host, binder, 1, write_last_location_request)
-        .expect_err("the emptied node must not answer a fix");
-    assert_eq!(stale.code(), "UNSUPPORTED_ANDROID_API");
-    match &stale {
-        ServiceError::UnsupportedAndroidApi {
-            interface, method, ..
-        } => {
-            assert_eq!(interface, "android.location.ILocationManager");
-            assert!(
-                method.contains("not attached") && method.contains("id\": \"location"),
-                "the disabled answer must name the module and the attach call: {method}"
-            );
-        }
-        other => panic!("expected the disabled-device answer, got {other:?}"),
-    }
+    let mut stale = transact(&mut host, binder, 1, write_last_location_request)
+        .expect("the emptied node answers getLastLocation");
+    assert_eq!(stale.read_int32().expect("header"), 0);
+    assert_eq!(stale.read_int32().expect("null Location"), 0);
     // The geocoder truth is still answered on the same binder (a phone with
     // location off has no geocoder provider either).
     let mut reply = transact(&mut host, binder, 12, |_| {}).expect("geocoder presence");
@@ -697,7 +687,7 @@ fn a_provider_toggle_notifies_its_listeners_and_a_detached_module_is_honest() {
 }
 
 #[test]
-fn off_transact_answers_disabled_location_status_and_keeps_data_apis_unsupported() {
+fn off_transact_answers_disabled_location_status_and_data_apis() {
     let mut host = ServiceHost::new();
     let mut registry = ModuleRegistry::standard();
     registry
@@ -727,9 +717,85 @@ fn off_transact_answers_disabled_location_status_and_keeps_data_apis_unsupported
     assert_eq!(reply.read_int32().expect("header"), 0);
     assert_eq!(reply.read_int32().expect("enabled"), 0);
 
-    let err = transact(&mut host, off_binder, 1, write_last_location_request)
-        .expect_err("getLastLocation must stay unsupported");
-    assert_eq!(err.code(), "UNSUPPORTED_ANDROID_API");
+    // `getLastLocation` (1): a phone with location off has no last fix.
+    let mut reply = transact(&mut host, off_binder, 1, write_last_location_request)
+        .expect("getLastLocation answers on the off node");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    assert_eq!(reply.read_int32().expect("null Location"), 0);
+
+    // `getCurrentLocation` (2): deliver null to the callback and return no
+    // cancellation signal.
+    let callback = BinderId(0x1000_0006);
+    let mut reply = transact(&mut host, off_binder, 2, |data| {
+        data.write_string16("gps").expect("provider");
+        write_location_request(data, "gps");
+        data.write_strong_binder(callback);
+        data.write_string16("dev.acos.fixtures.locationprobe")
+            .expect("package");
+        data.write_string16_opt(None).expect("tag");
+        data.write_string16("id").expect("listener id");
+    })
+    .expect("getCurrentLocation answers on the off node");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    assert_eq!(reply.read_int32().expect("null cancellation"), 0);
+    let deliveries = host.take_deliveries();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].target, callback);
+    assert_eq!(deliveries[0].code, 1, "ILocationCallback.onLocation");
+
+    // `registerLocationListener` (3): accept the request and report the
+    // provider disabled, like a phone with location off.
+    let listener = BinderId(0x1000_0007);
+    let mut reply = transact(&mut host, off_binder, 3, |data| {
+        data.write_string16("gps").expect("provider");
+        write_location_request(data, "gps");
+        data.write_strong_binder(listener);
+        data.write_string16("dev.acos.fixtures.locationprobe")
+            .expect("package");
+        data.write_string16_opt(None).expect("tag");
+        data.write_string16("id").expect("listener id");
+    })
+    .expect("registerLocationListener answers on the off node");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    let deliveries = host.take_deliveries();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].target, listener);
+    assert_eq!(deliveries[0].code, 2, "onProviderEnabledChanged");
+
+    // `sendExtraCommand` (59): accept the command and leave the Bundle alone.
+    let mut reply = transact(&mut host, off_binder, 59, |data| {
+        data.write_string16("gps").expect("provider");
+        data.write_string16("force_xtra_injection").expect("command");
+        data.write_int32(0); // null Bundle
+    })
+    .expect("sendExtraCommand answers on the off node");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    assert_eq!(reply.read_int32().expect("null Bundle"), 0);
+
+    // `getGnssCapabilities` (15): an empty capabilities parcelable.
+    let mut reply = transact(&mut host, off_binder, 15, |_| {})
+        .expect("getGnssCapabilities answers on the off node");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    assert_eq!(reply.read_int32().expect("present"), 1);
+    for _ in 0..5 {
+        assert_eq!(reply.read_int32().expect("capability field"), 0);
+    }
+
+    // `getGnssTimeMillis` (58): no GNSS fix, so null.
+    let mut reply = transact(&mut host, off_binder, 58, |_| {})
+        .expect("getGnssTimeMillis answers on the off node");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    assert_eq!(reply.read_int32().expect("null LocationTime"), 0);
+
+    // `getBackgroundThrottlingWhitelist` (60): empty array.
+    let mut reply = transact(&mut host, off_binder, 60, |_| {})
+        .expect("getBackgroundThrottlingWhitelist answers on the off node");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    let names = reply
+        .read_string16_array()
+        .expect("array")
+        .expect("non-null array");
+    assert!(names.is_empty());
 
     let mut reply = transact(&mut host, off_binder, 12, |_| {})
         .expect("isGeocodeAvailable answers on the off node");
@@ -804,6 +870,10 @@ fn off_transact_answers_disabled_location_status_and_keeps_data_apis_unsupported
         .expect("getGnssAntennaInfos answers on the off node");
     assert_eq!(reply.read_int32().expect("header"), 0);
     assert_eq!(reply.read_int32().expect("antenna infos"), -1);
+
+    let err = transact(&mut host, off_binder, 54, |_| {})
+        .expect_err("addTestProvider must stay unsupported");
+    assert_eq!(err.code(), "UNSUPPORTED_ANDROID_API");
 }
 
 /// PIFILLIN: `requestLocationUpdates(PendingIntent)` (transaction 5) keeps the
