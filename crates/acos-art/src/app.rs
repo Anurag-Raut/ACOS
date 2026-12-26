@@ -1496,8 +1496,8 @@ pub fn build_render_shim(root: &ArtRoot) -> Result<PathBuf> {
         fs::remove_file(&src)?;
         Ok(())
     })?;
-    let installed = crate::build_cache::install(&built, &["libacosart.so"], &dir)?;
-    Ok(installed[0].clone())
+    crate::build_cache::install(&built, &["libacosart.so"], &dir)?;
+    Ok(built.path("libacosart.so"))
 }
 
 /// Compile the JVMTI agent of `acos session reload` once into the shared build

@@ -443,6 +443,7 @@ pub struct SessionShims {
     pub substrate: PathBuf,
     pub art_shim: PathBuf,
     pub driver: PathBuf,
+    pub guest_dex: PathBuf,
     /// The software gralloc interposer this binary was built with
     /// ([`crate::gralloc_shim`]): the sysroot's copy when it matches the
     /// embedded source, else a cached build of it.
@@ -632,7 +633,7 @@ pub fn launch(root: &ArtRoot, opts: &LaunchOpts) -> Result<LaunchResult> {
     crate::stage("classpath");
     // Guest dex (contains AppMain and LaunchMain), the
     // substrate JNI shim and the mini-root shim.
-    let _guest = build_launch_guest(root)?;
+    let guest_dex = build_launch_guest(root)?;
     crate::stage("guest-dex");
     let substrate = crate::app::build_render_shim(root)?;
     crate::stage("render-shim");
@@ -646,6 +647,7 @@ pub fn launch(root: &ArtRoot, opts: &LaunchOpts) -> Result<LaunchResult> {
         substrate,
         art_shim,
         driver,
+        guest_dex,
         gralloc,
     };
     // ZM2 prototype C (research seam, off by default): with a plan, this
@@ -890,6 +892,7 @@ struct SecondaryShared {
     substrate: PathBuf,
     art_shim: PathBuf,
     driver: PathBuf,
+    guest_dex: PathBuf,
     /// The software gralloc interposer (see [`SessionShims::gralloc`]).
     gralloc: PathBuf,
     /// Session socket directory (bound at `/dev/socket`; both guests share it,
@@ -1054,6 +1057,7 @@ impl SecondaryShared {
         sb.with_shim(false);
         sb.ro_bind(&self.art_shim, "/data/shim/libartshim.so");
         sb.ro_bind(&self.substrate, "/data/app/libacosart.so");
+        sb.ro_bind(&self.guest_dex, "/data/app/launch-guest/classes.dex");
         if translated {
             sb.ro_bind(
                 &self.root.sysroot.join("system/etc/cpuinfo.arm64.txt"),
@@ -3354,6 +3358,18 @@ pub(crate) fn launch_session(
                 .map_err(Error::Io)?;
         }
     }
+    if app_data_from_env.is_some() {
+        live.picker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .attach_state_file(app_data.join(".acos-picker-trees.json"))
+            .map_err(Error::Io)?;
+        live.uri_grants
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .attach_state_file(app_data.join(".acos-uri-grants.json"))
+            .map_err(Error::Io)?;
+    }
     let shared_mounts = match (crate::shared_mount::helper(), permission_store.as_ref()) {
         (Some(helper), Some(permissions)) => Some((
             helper,
@@ -4015,6 +4031,7 @@ pub(crate) fn launch_session(
         substrate: shims.substrate.clone(),
         art_shim: shims.art_shim.clone(),
         driver: shims.driver.clone(),
+        guest_dex: shims.guest_dex.clone(),
         gralloc: shims.gralloc.clone(),
         sockets: sockets.0.clone(),
         listeners: authorized_listeners.clone(),
@@ -4145,6 +4162,7 @@ pub(crate) fn launch_session(
         sb.ro_bind(&auxv, "/data/arm64.auxv");
     }
     sb.ro_bind(&shims.substrate, "/data/app/libacosart.so");
+    sb.ro_bind(&shims.guest_dex, "/data/app/launch-guest/classes.dex");
     // H17: this session's own APK shadows the shared `/data/app` entry.
     sb.ro_bind(&apk, &format!("/data/app/{apk_name}"));
     for (staged_split, guest_split) in &staged_splits {
@@ -8947,7 +8965,7 @@ fn session_ctl(
         };
     }
 
-    if matches!(op, "result" | "pick_file") {
+    if matches!(op, "result" | "pick_file" | "pick_tree") {
         // Forget exited processes first. The activity manager is locked before
         // the capture table (a `startActivity` captures under it), never after.
         let exited = secondary.reap(probe_state);
@@ -9079,6 +9097,13 @@ fn session_ctl(
                     })
                 }
             };
+            if target.is_tree_document() {
+                return serde_json::json!({
+                    "ok": false, "cmd": "ctl", "module": module, "op": op,
+                    "code": "BAD_REQUEST",
+                    "error": format!("capture {} is a directory tree request; use `pick_tree`", target.seq),
+                });
+            }
             record_late_ack(&mut state, Some(target.seq), staging, &live.picker, |tag| {
                 secondary.result_staging(tag)
             });
@@ -9228,11 +9253,208 @@ fn session_ctl(
                 "error": write_error,
             })
         }
+        "pick_tree" => {
+            let capture_seq = match parse_capture_seq(args.get("capture_seq")) {
+                Ok(seq) => seq,
+                Err(error) => {
+                    return serde_json::json!({
+                        "ok": false, "cmd": "ctl", "module": module, "op": op,
+                        "code": "BAD_REQUEST", "error": error,
+                    });
+                }
+            };
+            let cancel = args
+                .get("cancel")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let target = match state.picker_target(capture_seq) {
+                Ok(target) => target.clone(),
+                Err(error) => {
+                    return serde_json::json!({
+                        "ok": false, "cmd": "ctl", "module": module, "op": op,
+                        "code": "BAD_REQUEST", "error": error,
+                    })
+                }
+            };
+            if !target.is_tree_document() {
+                return serde_json::json!({
+                    "ok": false, "cmd": "ctl", "module": module, "op": op,
+                    "code": "BAD_REQUEST",
+                    "error": format!(
+                        "capture {} is {}; pick_tree answers only ACTION_OPEN_DOCUMENT_TREE",
+                        target.seq,
+                        target.effective_action()
+                    ),
+                });
+            }
+            record_late_ack(&mut state, Some(target.seq), staging, &live.picker, |tag| {
+                secondary.result_staging(tag)
+            });
+            let destination = match result_destination(&state, Some(target.seq), staging, |tag| {
+                secondary.result_staging(tag)
+            }) {
+                Ok(destination) => destination,
+                Err((code, error)) => {
+                    return serde_json::json!({
+                        "ok": false, "cmd": "ctl", "module": module, "op": op,
+                        "code": code, "error": error,
+                    })
+                }
+            };
+            if cancel {
+                let scripted = match state.script_result_with_flags(
+                    Some(target.seq),
+                    Some(0),
+                    None,
+                    None,
+                    None,
+                    0,
+                    std::collections::BTreeMap::new(),
+                ) {
+                    Ok(scripted) => scripted,
+                    Err(error) => {
+                        return serde_json::json!({
+                            "ok": false, "cmd": "ctl", "module": module, "op": op,
+                            "code": "BAD_REQUEST", "error": error.to_string(),
+                        })
+                    }
+                };
+                let (result, delivered, path, write_error) =
+                    match deliver_scripted_result(
+                        &mut state,
+                        scripted,
+                        &destination,
+                        &live.picker,
+                    ) {
+                        Ok(sent) => sent,
+                        Err((code, error)) => {
+                            return serde_json::json!({
+                                "ok": false, "cmd": "ctl", "module": module, "op": op,
+                                "code": code, "error": error,
+                            })
+                        }
+                    };
+                return serde_json::json!({
+                    "ok": true, "cmd": "ctl", "module": module, "op": op,
+                    "canceled": true,
+                    "capture_seq": target.seq,
+                    "result": result,
+                    "delivered": delivered,
+                    "control_file": path.display().to_string(),
+                    "error": write_error,
+                });
+            }
+            let relative = match tree_pick_relative(args.get("path")) {
+                Ok(relative) => relative,
+                Err(error) => {
+                    return serde_json::json!({
+                        "ok": false, "cmd": "ctl", "module": module, "op": op,
+                        "code": "BAD_REQUEST", "error": error,
+                    })
+                }
+            };
+            {
+                let caller = acos_services::shared_storage::StorageCaller::shell();
+                let mut shared = live.shared.lock().unwrap_or_else(|e| e.into_inner());
+                match shared.stat(&caller, &relative) {
+                    Ok(stat) if stat.is_dir => {}
+                    Ok(_) => {
+                        return serde_json::json!({
+                            "ok": false, "cmd": "ctl", "module": module, "op": op,
+                            "code": "BAD_REQUEST",
+                            "error": format!("shared-storage path {relative:?} is not a directory"),
+                        })
+                    }
+                    Err(code) => {
+                        return serde_json::json!({
+                            "ok": false, "cmd": "ctl", "module": module, "op": op,
+                            "code": "BAD_REQUEST",
+                            "error": format!(
+                                "shared-storage directory {relative:?} is not available: {}",
+                                std::io::Error::from_raw_os_error(code)
+                            ),
+                        })
+                    }
+                }
+            }
+            let entry = {
+                let mut picker = live.picker.lock().unwrap_or_else(|e| e.into_inner());
+                match picker.register_tree(&relative) {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        return serde_json::json!({
+                            "ok": false, "cmd": "ctl", "module": module, "op": op,
+                            "code": "BAD_REQUEST", "error": error.to_string(),
+                        })
+                    }
+                }
+            };
+            let flags = acos_services::intents::FLAG_GRANT_READ_URI_PERMISSION
+                | acos_services::intents::FLAG_GRANT_WRITE_URI_PERMISSION
+                | acos_services::intents::FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                | acos_services::intents::FLAG_GRANT_PREFIX_URI_PERMISSION;
+            let scripted = match state.script_result_with_flags(
+                Some(target.seq),
+                Some(-1),
+                Some(entry.uri.clone()),
+                None,
+                None,
+                flags,
+                std::collections::BTreeMap::new(),
+            ) {
+                Ok(scripted) => scripted,
+                Err(error) => {
+                    return serde_json::json!({
+                        "ok": false, "cmd": "ctl", "module": module, "op": op,
+                        "code": "BAD_REQUEST", "error": error.to_string(),
+                    })
+                }
+            };
+            let granted_package = capture_requester_package(live, &target.origin);
+            if let Some(package) = granted_package.as_deref() {
+                live.uri_grants
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .grant(
+                        entry.uri.clone(),
+                        package.to_string(),
+                        acos_services::external_storage::EXTERNAL_STORAGE_PACKAGE.to_string(),
+                        0,
+                        acos_services::intents::FLAG_GRANT_READ_URI_PERMISSION
+                            | acos_services::intents::FLAG_GRANT_WRITE_URI_PERMISSION
+                            | acos_services::intents::FLAG_GRANT_PERSISTABLE_URI_PERMISSION,
+                    );
+            }
+            let (result, delivered, path, write_error) =
+                match deliver_scripted_result(&mut state, scripted, &destination, &live.picker) {
+                    Ok(sent) => sent,
+                    Err((code, error)) => {
+                        return serde_json::json!({
+                            "ok": false, "cmd": "ctl", "module": module, "op": op,
+                            "code": code, "error": error,
+                        });
+                    }
+                };
+            serde_json::json!({
+                "ok": true, "cmd": "ctl", "module": module, "op": op,
+                "canceled": false,
+                "capture_seq": target.seq,
+                "uri": entry.uri,
+                "document_id": entry.doc_id,
+                "path": entry.relative,
+                "package": granted_package,
+                "flags": flags,
+                "result": result,
+                "delivered": delivered,
+                "control_file": path.display().to_string(),
+                "error": write_error,
+            })
+        }
         other => serde_json::json!({
             "ok": false, "cmd": "ctl", "module": module, "op": other,
             "code": "BAD_REQUEST",
             "error": format!(
-                "intents control op {other:?} does not exist (ops: last, list, clear, result, open_url, pick_file)"
+                "intents control op {other:?} does not exist (ops: last, list, clear, result, open_url, pick_file, pick_tree)"
             ),
         }),
     }
@@ -9252,6 +9474,51 @@ fn pick_file_host_path(args: &serde_json::Value) -> Option<&str> {
     args.get("path")
         .and_then(serde_json::Value::as_str)
         .filter(|p| !p.trim().is_empty())
+}
+
+fn tree_pick_relative(
+    value: Option<&serde_json::Value>,
+) -> std::result::Result<String, String> {
+    let Some(value) = value else {
+        return Ok(String::new());
+    };
+    let Some(raw) = value.as_str() else {
+        return Err("intents.pick_tree `path` must be a string".into());
+    };
+    if raw.trim().is_empty() {
+        return Ok(String::new());
+    }
+    if raw.starts_with('/') {
+        return acos_services::shared_storage::relative(raw)
+            .ok_or_else(|| format!("path {raw:?} is outside /storage/emulated/0"));
+    }
+    let mut parts = Vec::new();
+    for part in raw.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                return Err(format!("path {raw:?} contains `..`"));
+            }
+            other if other.contains('\\') || other.contains('\0') => {
+                return Err(format!("path {raw:?} contains forbidden characters"));
+            }
+            other => parts.push(other),
+        }
+    }
+    Ok(parts.join("/"))
+}
+
+fn capture_requester_package(
+    live: &acos_services::registry::LiveHandles,
+    origin: &acos_services::intents::CaptureOrigin,
+) -> Option<String> {
+    let atms = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+    atms.processes
+        .iter()
+        .find(|process| process.tag == origin.process_tag)
+        .map(|process| process.package_name.clone())
+        .filter(|package| !package.is_empty())
+        .or_else(|| atms.primary_package.clone().filter(|package| !package.is_empty()))
 }
 
 /// Add the pinned PiP snapshot to a tree or screenshot reply. No key is added
@@ -12912,20 +13179,25 @@ fn wait_for_fast_tree(
 }
 
 /// S3PERF: how long the startup loop waits for a live C1 frame after the guest's
-/// `activity-resumed` marker reported a **skipped first traversal**.
+/// `activity-resumed` marker reported a first traversal skipped its draw for a
+/// visibility reason (`view_not_visible`).
 ///
-/// A skipped first traversal is the *normal* path: ACOS does not set
-/// `ADD_FLAG_APP_VISIBLE`, so `ViewRootImpl`'s first traversal sees
-/// `mAppVisible=false` and skips the draw; the host's oneway
-/// `dispatchAppVisibility(true)` arrives afterwards and the app draws on the
-/// next frame (F+1). The guest therefore publishes readiness exactly as main
-/// does (no draw wait, no forced traversal) and reports the skip as evidence
-/// (`draw_skip=`, `first_traversal=`) in its marker. Only a skip that never
-/// produces a frame is the S3a failure, and it is bounded here instead of by
-/// the 60 s no-frame budget: two 60 Hz frames plus slack, and never longer
-/// than the guest's own `sResumeReadyMs` (2000 ms). A launch still requires
-/// `c1_generation > 0`, so a skipped draw is never certified ready.
+/// The add reply now carries `ADD_FLAG_APP_VISIBLE`, so a visible window draws
+/// on its first traversal and `view_not_visible` is no longer the normal path.
+/// If it still appears (a window that is not visible to the host), fail fast
+/// instead of waiting out the no-frame budget: two 60 Hz frames plus slack, and
+/// never longer than the guest's own `sResumeReadyMs` (2000 ms). App-postponed
+/// draws (`traversal:predraw_*`, `traversal:cancel_*`) are startup work such as
+/// a splash screen; they wait for the normal no-frame startup deadline. A
+/// launch still requires `c1_generation > 0`, so a skipped draw is never
+/// certified ready.
 const SKIPPED_TRAVERSAL_NO_FRAME_BUDGET: Duration = Duration::from_millis(2000);
+
+/// Whether a skipped-draw reason is a visibility failure the short budget
+/// bounds, not app startup work that must be allowed to finish.
+fn skipped_traversal_fails_fast(skip: &str) -> bool {
+    matches!(skip, "traversal:view_not_visible" | "traversal:not_visible")
+}
 
 /// S3PERF: the bounded no-frame budget for a marker that reported a skipped
 /// first traversal. Factored out of the startup loop so the decision is
@@ -12945,11 +13217,12 @@ impl SkippedTraversalFrameBudget {
     }
 
     /// Has the budget expired? A live C1 frame (`generation > 0`) always wins:
-    /// the marker's skip is then just the normal pre-visibility traversal and
-    /// the launch is ready. Without a frame, the clock starts at the first
-    /// observation of the skip and expires `budget` later.
+    /// the launch is ready. A skip that is app startup work (a pre-draw listener
+    /// postponing the draw) never starts the short clock. Otherwise the clock
+    /// starts at the first observation of the visibility skip and expires
+    /// `budget` later.
     fn expired(&mut self, at: Instant, skip: Option<&str>, generation: u64) -> bool {
-        if skip.is_none() || generation > 0 {
+        if generation > 0 || !skip.is_some_and(skipped_traversal_fails_fast) {
             self.since = None;
             return false;
         }
@@ -14515,9 +14788,9 @@ fn interactive_serve(
             break;
         }
         // S3a/S3PERF: the guest reported a skipped first traversal and no live
-        // frame has arrived. Two frames is generous for the host's oneway
-        // `dispatchAppVisibility(true)`; past it, fail fast and loudly with the
-        // guest's own reason instead of waiting out the 60 s no-frame budget.
+        // frame has arrived. A visibility skip gets the short budget and fails
+        // fast with the guest's own reason; an app-postponed pre-draw (splash
+        // screen, async startup) waits for the normal startup deadline instead.
         let skip = marker_text
             .as_deref()
             .and_then(|text| resumed_marker_draw_skip(text));
@@ -14553,9 +14826,10 @@ fn interactive_serve(
             // S3a evidence: the old line named only `c1_generation=0`. A
             // timeout now carries the C1 layer/transaction state and the
             // newest probe age, so the next occurrence says which side never
-            // produced a frame. A *reported skipped draw* never reaches this
-            // 60 s budget: it fails earlier with `POST_RESUME_NOT_READY` and
-            // `draw_skip=` (SKIPPED_TRAVERSAL_NO_FRAME_BUDGET).
+            // produced a frame. A visibility skip fails earlier with
+            // `POST_RESUME_NOT_READY` and `draw_skip=`
+            // (SKIPPED_TRAVERSAL_NO_FRAME_BUDGET); an app-postponed pre-draw
+            // reaches this deadline with its skip in the marker.
             let c1 = c1_state_summary(live);
             let probe_facts = match probe.as_ref() {
                 Some(p) => format!(
@@ -19324,7 +19598,6 @@ fn build_driver(root: &ArtRoot) -> Result<PathBuf> {
     ));
     let dir = root.data.join("lib");
     fs::create_dir_all(&dir)?;
-    let out = dir.join("libacos_binder_driver.so");
     let src = dir.join("binder_driver.c");
     let heap_src = dir.join("txn_heap.c");
     let heap_hdr = dir.join("txn_heap.h");
@@ -19339,22 +19612,10 @@ fn build_driver(root: &ArtRoot) -> Result<PathBuf> {
         hash = hash.wrapping_mul(0x100_0000_01b3);
     }
     let stamp = dir.join("binder_driver.hash");
-    if out.is_file()
-        && heap_src.is_file()
-        && heap_hdr.is_file()
-        && fs::read_to_string(&stamp)
-            .map(|s| s.trim() == hash.to_string())
-            .unwrap_or(false)
-    {
-        return Ok(out);
-    }
     fs::write(&src, SOURCE)?;
     fs::write(&heap_src, HEAP_SOURCE)?;
     fs::write(&heap_hdr, HEAP_HEADER)?;
     let clang = ndk_clang()?;
-    // W37 (flagged call-site edit in the W36-owned launch.rs): compile once into
-    // the shared content-addressed cache; a cold cohort serialises on the build
-    // lock and every later launch only installs the verified `.so`.
     let cache_key = crate::build_cache::digest(&[
         b"acos-art/binder-driver/v3",
         SOURCE.as_bytes(),
@@ -19362,39 +19623,45 @@ fn build_driver(root: &ArtRoot) -> Result<PathBuf> {
         HEAP_HEADER.as_bytes(),
         crate::build_cache::file_id(&clang).as_bytes(),
     ]);
-    let _build_lock = crate::build_cache::lock(&cache_key)?;
-    if let Some(hit) =
-        crate::build_cache::reuse_to(&cache_key, &["libacos_binder_driver.so"], &dir)?
-    {
-        fs::write(&stamp, format!("{hash}\n"))?;
-        return Ok(hit[0].clone());
-    }
-    let st = Command::new(&clang)
-        .args([
-            "-O2",
-            "-fPIC",
-            "-shared",
-            "-Wall",
-            "-Wno-unused-parameter",
-            "-Wno-unused-function",
-            "-o",
-        ])
-        .arg(&out)
-        .arg(&src)
-        .arg(&heap_src)
-        .arg("-I")
-        .arg(&dir)
-        .args(["-llog", "-ldl"])
-        .status()?;
-    if !st.success() {
-        return Err(Error::Tool(format!(
-            "{} failed to build the binder driver",
-            clang.display()
-        )));
-    }
+    let built = crate::build_cache::ensure(&cache_key, &["libacos_binder_driver.so"], |stage| {
+        let stage_src = stage.join("binder_driver.c");
+        let stage_heap = stage.join("txn_heap.c");
+        let stage_hdr = stage.join("txn_heap.h");
+        fs::write(&stage_src, SOURCE)?;
+        fs::write(&stage_heap, HEAP_SOURCE)?;
+        fs::write(&stage_hdr, HEAP_HEADER)?;
+        let st = Command::new(&clang)
+            .args([
+                "-O2",
+                "-fPIC",
+                "-shared",
+                "-Wall",
+                "-Wno-unused-parameter",
+                "-Wno-unused-function",
+                "-o",
+            ])
+            .arg(stage.join("libacos_binder_driver.so"))
+            .arg(&stage_src)
+            .arg(&stage_heap)
+            .arg("-I")
+            .arg(stage)
+            .args(["-llog", "-ldl"])
+            .status()
+            .map_err(|e| Error::Tool(format!("running {}: {e}", clang.display())))?;
+        if !st.success() {
+            return Err(Error::Tool(format!(
+                "{} failed to build the binder driver",
+                clang.display()
+            )));
+        }
+        fs::remove_file(&stage_src)?;
+        fs::remove_file(&stage_heap)?;
+        fs::remove_file(&stage_hdr)?;
+        Ok(())
+    })?;
+    crate::build_cache::install(&built, &["libacos_binder_driver.so"], &dir)?;
     fs::write(&stamp, format!("{hash}\n"))?;
-    crate::build_cache::publish_locked(&cache_key, &dir, &["libacos_binder_driver.so"])?;
-    Ok(out)
+    Ok(built.path("libacos_binder_driver.so"))
 }
 
 /// Compile only the launch guest (`LaunchMain` + `RenderNat`) so unrelated
@@ -19425,14 +19692,6 @@ fn build_launch_guest(root: &ArtRoot) -> Result<PathBuf> {
         }
     }
     let stamp = out_dir.join(".hash");
-    let dex = out_dir.join("classes.dex");
-    if dex.is_file()
-        && fs::read_to_string(&stamp)
-            .map(|s| s.trim() == hash.to_string())
-            .unwrap_or(false)
-    {
-        return Ok(dex);
-    }
     let sdk = android_sdk()?;
     let android_jar = sdk.join("platforms/android-34/android.jar");
     let d8 = find_tool(&sdk, "d8")?;
@@ -19461,53 +19720,58 @@ fn build_launch_guest(root: &ArtRoot) -> Result<PathBuf> {
         parts.push(b"--min-api 34".to_vec());
         crate::build_cache::digest_owned(&parts)
     };
-    let _build_lock = crate::build_cache::lock(&cache_key)?;
-    if let Some(hit) = crate::build_cache::reuse_to(&cache_key, &["classes.dex"], &out_dir)? {
-        fs::write(&stamp, format!("{hash}\n"))?;
-        return Ok(hit[0].clone());
-    }
-    let classes = out_dir.join("classes");
-    let _ = fs::remove_dir_all(&classes);
-    fs::create_dir_all(&classes)?;
-    let out = Command::new(&javac)
-        // JVM dumps go to ACOS scratch, never the caller's cwd (`crate::jvm`).
-        .args(crate::jvm::dump_args())
-        .args(["-nowarn", "-source", "11", "-target", "11", "-encoding", "UTF-8"])
-        .arg("-cp")
-        .arg(&android_jar)
-        .arg("-d")
-        .arg(&classes)
-        .args(&sources)
-        .output()?;
-    if !out.status.success() {
-        return Err(Error::Tool(format!(
-            "javac failed for the launch guest:\n{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        )));
-    }
-    let mut class_files = Vec::new();
-    walk_classes(&classes, &mut class_files)?;
-    class_files.sort();
-    let out = Command::new(&d8)
-        .args(crate::jvm::d8_dump_args())
-        .arg("--lib")
-        .arg(&android_jar)
-        .args(["--min-api", "34", "--output"])
-        .arg(&out_dir)
-        .args(&class_files)
-        .output()?;
-    if !out.status.success() || !dex.is_file() {
-        return Err(Error::Tool(format!(
-            "d8 failed for the launch guest:\n{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        )));
-    }
+    let built = crate::build_cache::ensure(&cache_key, &["classes.dex"], |stage| {
+        let classes = stage.join("classes");
+        let _ = fs::remove_dir_all(&classes);
+        fs::create_dir_all(&classes)?;
+        let out = Command::new(&javac)
+            .args(crate::jvm::dump_args())
+            .args([
+                "-nowarn",
+                "-source",
+                "11",
+                "-target",
+                "11",
+                "-encoding",
+                "UTF-8",
+            ])
+            .arg("-cp")
+            .arg(&android_jar)
+            .arg("-d")
+            .arg(&classes)
+            .args(&sources)
+            .output()?;
+        if !out.status.success() {
+            return Err(Error::Tool(format!(
+                "javac failed for the launch guest:\n{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+        let mut class_files = Vec::new();
+        walk_classes(&classes, &mut class_files)?;
+        class_files.sort();
+        let out = Command::new(&d8)
+            .args(crate::jvm::d8_dump_args())
+            .arg("--lib")
+            .arg(&android_jar)
+            .args(["--min-api", "34", "--output"])
+            .arg(stage)
+            .args(&class_files)
+            .output()?;
+        if !out.status.success() || !stage.join("classes.dex").is_file() {
+            return Err(Error::Tool(format!(
+                "d8 failed for the launch guest:\n{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+        let _ = fs::remove_dir_all(&classes);
+        Ok(())
+    })?;
+    crate::build_cache::install(&built, &["classes.dex"], &out_dir)?;
     fs::write(&stamp, format!("{hash}\n"))?;
-    crate::build_cache::publish_locked(&cache_key, &out_dir, &["classes.dex"])?;
-    let _ = fs::remove_dir_all(&classes);
-    Ok(dex)
+    Ok(built.path("classes.dex"))
 }
 
 fn walk_classes(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
@@ -19798,10 +20062,11 @@ mod probe_channel_tests;
 
 /// S3PERF (E2.17): the skipped-draw evidence is never a readiness gate.
 ///
-/// The guest publishes readiness exactly as main does; a skipped first
-/// traversal is the normal pre-visibility traversal. Only a skip that never
-/// produces a live C1 frame is a failure, and it is bounded (not the 60 s
-/// no-frame budget) and named (`POST_RESUME_NOT_READY` + `draw_skip=`).
+/// The guest publishes readiness exactly as main does, and reports a skipped
+/// first traversal only as evidence. A visibility skip that never produces a
+/// live C1 frame fails early on the short budget (`POST_RESUME_NOT_READY` +
+/// `draw_skip=`); an app-postponed pre-draw waits for the normal startup
+/// deadline.
 #[cfg(test)]
 #[path = "skipped_traversal_tests.rs"]
 mod skipped_traversal_tests;

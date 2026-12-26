@@ -173,6 +173,7 @@ public class SettingsActivity extends Activity {
                 }
             }
             Switch toggle = new Switch(this);
+            toggle.setId(R.id.settings_a11y_switch);
             toggle.setText(label);
             toggle.setTextSize(16f);
             toggle.setPadding(0, 16, 0, 16);

@@ -31,7 +31,11 @@
 #   fixtures/build/apps/hot-reload-*.apk (one app in several builds for `acos session reload`)
 #   fixtures/build/apps/jobs-probe.apk (JOBS: JobScheduler/AlarmManager state, framework-only)
 #   fixtures/build/apps/storage-probe.apk / storage-second.apk (W-STORAGE: MediaStore, shared storage, all-files)
-#   fixtures/build/apps/picker-probe.apk (W-STORAGE: PICK_IMAGES capture, tree picker refusal)
+#   fixtures/build/apps/picker-probe.apk (W-STORAGE: PICK_IMAGES capture, tree picker select)
+#   fixtures/build/apps/device-id-probe.apk (V012-LAST-GAPS item 6: Build.getSerial unprivileged)
+#   fixtures/build/apps/traversal-probe.apk (V012-LAST-GAPS items 3/4: first traversal visibility, surface replacement)
+#   fixtures/build/apps/delayed-draw-probe.apk (V012-LAST-GAPS item 3: app-postponed pre-draw)
+#   fixtures/build/apps/guest-free-probe.apk (V012-LAST-GAPS item 2: translated guest free callback)
 #
 #
 # `tools/verify/run-matrix.sh` calls this script with ACOS_APP_ONLY for any scenario
@@ -493,6 +497,16 @@ build_arm64_probe() {
     build_apk arm64-probe "$work:lib"
 }
 
+build_guest_free_probe() {
+    local work="$BUILD_DIR/guest-free-probe-jni"
+    rm -rf "$work"
+    mkdir -p "$work/arm64-v8a"
+    echo "build-apps: [guest-free-probe] compiling native libs"
+    "$NDK_BIN/aarch64-linux-android26-clang" -shared -fPIC -O2 \
+        -o "$work/arm64-v8a/libguestfree.so" "$APPS_DIR/guest-free-probe/jni/guestfree.c"
+    build_apk guest-free-probe "$work:lib"
+}
+
 build_proc_b() {
     local jni_x86="$BUILD_DIR/proc-b-jni"
     local jni_arm="$BUILD_DIR/proc-b-arm64-jni"
@@ -531,6 +545,8 @@ if [ -n "${ACOS_APP_ONLY:-}" ]; then
             build_hello_jni
         elif [ "$app" = "arm64-probe" ]; then
             build_arm64_probe
+        elif [ "$app" = "guest-free-probe" ]; then
+            build_guest_free_probe
         elif [ "$app" = "proc-b" ] || [ "$app" = "proc-b-arm64" ]; then
             build_proc_b
         else
@@ -570,6 +586,9 @@ build_apk native-hello "$NATIVE_JNI_WORK:lib" "$APPS_DIR/native-hello/assets:ass
 
 # --- arm64-probe -------------------------------------------------------------
 build_arm64_probe
+
+# --- guest-free-probe --------------------------------------------------------
+build_guest_free_probe
 
 # --- native-hostile ----------------------------------------------------------
 # Bundled library that attempts denied syscalls; used to assert the ADR-0022
@@ -619,7 +638,7 @@ for app in counter tree-cap widget-gallery todo-list multi-activity two-activity
            notif-perm-probe permissioncontroller perm-probe systemui \
            launcher settings settings-probe launch-extras-probe opaque-extras-probe jobs-probe crash-button \
            theme-probe theme-config-probe emu-config-probe prefs-seed storage-probe storage-second \
-           storage-bench picker-probe; do
+           storage-bench picker-probe device-id-probe traversal-probe delayed-draw-probe; do
     build_apk "$app"
 done
 

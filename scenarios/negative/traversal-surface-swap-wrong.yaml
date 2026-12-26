@@ -1,0 +1,39 @@
+version: 1
+name: negative-traversal-surface-swap-wrong
+description: >-
+  NEGATIVE: the surface swap keeps the shown drawn frame; asserting a blank
+  status after the swap must fail with ASSERTION_FAILED.
+app: fixtures/build/apps/traversal-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - input
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 1024
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.traversalprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: swap_surface}
+      timeout_ms: 15000
+  - tap:
+      selector: {id: swap_surface}
+      settle: content
+      settle_timeout_ms: 8000
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "blank"}

@@ -711,12 +711,14 @@ impl Interaction {
             return Ok(data);
         }
         // findAccessibilityNodeInfoByAccessibilityId(long, Region, int,
-        // callback, int, int pid, long tid, MagnificationSpec, float[], Bundle)
-        // and the text/view-id twins (long, String, Region, int, callback, int,
-        // int, long, spec, float[]).
+        // callback, int, int pid, long tid, MagnificationSpec, float[], Bundle),
+        // the text/view-id twins (long, String, Region, int, callback, int,
+        // int, long, spec, float[]) and findFocus/focusSearch (long, int,
+        // Region, int, callback, int, int, long, spec, float[]).
         match self.code {
             1 => {}
             2 | 3 => data.write_string16(self.needle.as_deref().unwrap_or(""))?,
+            4 | 5 => data.write_int32(self.action),
             other => {
                 return Err(ServiceError::UnsupportedAndroidApi {
                     interface: INTERACTION_CONNECTION.into(),
@@ -806,6 +808,10 @@ impl A11yConnectionNode {
         //   IBinder callback, int flags, long threadId[, Bundle arguments]
         let requested = data.read_int32()?;
         let node_id = data.read_int64()?;
+        let focus_or_direction = match code {
+            6 | 7 => Some(data.read_int32()?),
+            _ => None,
+        };
         let needle = match code {
             4 | 5 => Some(data.read_string16()?.unwrap_or_default()),
             _ => None,
@@ -854,13 +860,15 @@ impl A11yConnectionNode {
             3 => 1,
             4 => 3,
             5 => 2,
+            6 => 4,
+            7 => 5,
             _ => unreachable!(),
         };
         let interaction = Interaction {
             code: interaction_code,
             node_id,
             needle,
-            action: 0,
+            action: focus_or_direction.unwrap_or(0),
             interaction_id,
             callback,
             flags,
@@ -1450,7 +1458,9 @@ impl ServiceObject for A11yConnectionNode {
             }
             "findAccessibilityNodeInfoByAccessibilityId"
             | "findAccessibilityNodeInfosByText"
-            | "findAccessibilityNodeInfosByViewId" => {
+            | "findAccessibilityNodeInfosByViewId"
+            | "findFocus"
+            | "focusSearch" => {
                 // `canGetAccessibilityNodeInfoLocked` =
                 // `canRetrieveWindowContentLocked && isRetrievalAllowingWindowLocked`;
                 // ACOS reports every window in the LAYER1 stack, so the second
@@ -1656,12 +1666,14 @@ pub fn gesture_result_delivery(
 
 /// `IAccessibilityServiceConnection` transaction codes (AIDL declaration
 /// order), for the methods this node answers.
-const CONNECTION_METHODS: [(u32, &str); 14] = [
+const CONNECTION_METHODS: [(u32, &str); 16] = [
     (1, "setServiceInfo"),
     (2, "setAttributionTag"),
     (3, "findAccessibilityNodeInfoByAccessibilityId"),
     (4, "findAccessibilityNodeInfosByText"),
     (5, "findAccessibilityNodeInfosByViewId"),
+    (6, "findFocus"),
+    (7, "focusSearch"),
     (8, "performAccessibilityAction"),
     (9, "getWindow"),
     (10, "getWindows"),

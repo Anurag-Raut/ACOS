@@ -25,7 +25,7 @@ pub use index::{
     media_type_of, mime_of_name, Collection, MatchTrashed, QueryOptions, Row, StorageError, StorageResult,
     Values, COLUMNS, MIME_UNKNOWN, TYPE_AUDIO, TYPE_IMAGE, TYPE_PLAYLIST, TYPE_VIDEO,
 };
-pub(crate) use index::CONSTRAINT;
+pub(crate) use index::{split_file_name, CONSTRAINT};
 pub use mounts::SharedMounts;
 pub use paths::{relative, OpenedFile, PathStat};
 

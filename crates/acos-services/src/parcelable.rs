@@ -1593,6 +1593,21 @@ pub static SPECS: &[ParcelableSpec] = &[
         verification: Verification::Curated,
     },
     ParcelableSpec {
+        class: "android.net.Uri$StringUri",
+        fields: &[FieldOp::Int, FieldOp::Str8],
+        verification: Verification::Curated,
+    },
+    ParcelableSpec {
+        class: "android.net.Uri$OpaqueUri",
+        fields: &[FieldOp::Int, FieldOp::Str8],
+        verification: Verification::Curated,
+    },
+    ParcelableSpec {
+        class: "android.net.Uri$HierarchicalUri",
+        fields: &[FieldOp::Int, FieldOp::Str8],
+        verification: Verification::Curated,
+    },
+    ParcelableSpec {
         class: "android.content.UriPermission",
         fields: &[
             FieldOp::Named("android.net.Uri"),

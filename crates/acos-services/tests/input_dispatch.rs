@@ -21,6 +21,7 @@ use acos_services::input_channel::{
 use acos_services::window_session::input_dispatch::{InputDispatch, InputEvent};
 use acos_services::ServiceHost;
 use acos_wm::codec::{LayoutParams, ParcelCodec};
+use acos_wm::wms::{ADD_FLAG_APP_VISIBLE, ADD_FLAG_IN_TOUCH_MODE, ADD_OKAY};
 
 const IWINDOW_MANAGER: &str = "android.view.IWindowManager";
 const IWINDOW_SESSION: &str = "android.view.IWindowSession";
@@ -260,7 +261,11 @@ fn add_to_display_writes_the_producer_registry_fd_which_carries_focus() {
 
     let mut reply = transact(&mut host, session, ADD_TO_DISPLAY_AS_USER, &mut add);
     assert_eq!(reply.read_int32().expect("exception"), NO_EXCEPTION);
-    assert_eq!(reply.read_int32().expect("result"), 1, "ADD_OKAY in touch mode");
+    assert_eq!(
+        reply.read_int32().expect("result"),
+        ADD_OKAY | ADD_FLAG_APP_VISIBLE | ADD_FLAG_IN_TOUCH_MODE,
+        "ADD_OKAY with visibility and touch mode"
+    );
     assert_eq!(reply.read_int32().expect("channel presence"), 1);
     assert_eq!(reply.read_int32().expect("isInitialized"), 1);
     let token = reply

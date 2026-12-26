@@ -1,0 +1,50 @@
+version: 1
+name: storage-tree-picker-wrong
+description: >-
+  NEGATIVE: a document URI outside the selected tree is refused with
+  SecurityException; asserting that it was allowed must fail with
+  ASSERTION_FAILED.
+app: fixtures/build/apps/picker-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 1024
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.pickerprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: btn_tree}
+      timeout_ms: 20000
+  - tap:
+      selector: {id: btn_tree}
+  - wait_for:
+      selector: {id: status, text: {exact: "tree-started"}}
+      timeout_ms: 20000
+  - service_ctl:
+      module: intents
+      op: pick_tree
+      args: {path: Download}
+      expect:
+        ok: true
+  - wait_for:
+      selector: {id: status, text: {exact: "tree-ok"}}
+      timeout_ms: 30000
+  - assert_log:
+      tag: AcosPickerProbe
+      since_previous_step: false
+      patterns:
+        - '^ACOSPROBE tree-outside-denied=none rows=1$'

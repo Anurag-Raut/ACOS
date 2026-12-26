@@ -56,7 +56,7 @@ pub const CAPTURE_CLASS: &str = "com.acos.capture.Capture";
 pub const ACTION_OPEN_DOCUMENT: &str = "android.intent.action.OPEN_DOCUMENT";
 /// Storage Access Framework document create action.
 pub const ACTION_CREATE_DOCUMENT: &str = "android.intent.action.CREATE_DOCUMENT";
-/// Storage Access Framework directory tree action (not served by the file picker).
+/// Storage Access Framework directory tree action.
 pub const ACTION_OPEN_DOCUMENT_TREE: &str = "android.intent.action.OPEN_DOCUMENT_TREE";
 /// Android 13+ photo picker action (`MediaStore.ACTION_PICK_IMAGES`).
 pub const ACTION_PICK_IMAGES: &str = "android.provider.action.PICK_IMAGES";
@@ -89,16 +89,11 @@ pub fn is_picker_action(action: &str) -> bool {
         action,
         ACTION_OPEN_DOCUMENT
             | ACTION_CREATE_DOCUMENT
+            | ACTION_OPEN_DOCUMENT_TREE
             | ACTION_GET_CONTENT
             | ACTION_PICK
             | ACTION_PICK_IMAGES
     )
-}
-
-/// True when `action` is a picker action whose result ACOS cannot serve.
-#[must_use]
-pub fn is_unsupported_picker_action(action: &str) -> bool {
-    action == ACTION_OPEN_DOCUMENT_TREE
 }
 
 /// Unwrap the target `Intent` from an `Intent.ACTION_CHOOSER` wrapper, if
@@ -260,6 +255,12 @@ impl CapturedIntent {
         self.effective_action() == ACTION_CREATE_DOCUMENT
     }
 
+    /// True when this captured intent is `ACTION_OPEN_DOCUMENT_TREE`.
+    #[must_use]
+    pub fn is_tree_document(&self) -> bool {
+        self.effective_action() == ACTION_OPEN_DOCUMENT_TREE
+    }
+
     /// Suggested filename from `EXTRA_TITLE` (e.g. `ACTION_CREATE_DOCUMENT`).
     #[must_use]
     pub fn suggested_filename(&self) -> Option<&str> {
@@ -389,7 +390,10 @@ pub fn capture_eligible(facts: &IntentFacts) -> bool {
             Some(uri) => uri.starts_with("http://") || uri.starts_with("https://"),
             None => false,
         },
-        ACTION_OPEN_DOCUMENT | ACTION_CREATE_DOCUMENT | ACTION_PICK_IMAGES => true,
+        ACTION_OPEN_DOCUMENT
+        | ACTION_CREATE_DOCUMENT
+        | ACTION_OPEN_DOCUMENT_TREE
+        | ACTION_PICK_IMAGES => true,
         ACTION_PICK | ACTION_GET_CONTENT => {
             !mime.is_empty()
                 || facts.data.is_some()
@@ -895,7 +899,7 @@ mod tests {
     }
 
     #[test]
-    fn photo_picker_is_captured_and_tree_picker_is_refused() {
+    fn photo_picker_and_tree_picker_are_captured() {
         let mut state = IntentState::new();
         let pick_images = IntentFacts {
             action: Some(ACTION_PICK_IMAGES.into()),
@@ -911,9 +915,11 @@ mod tests {
             action: Some(ACTION_OPEN_DOCUMENT_TREE.into()),
             ..IntentFacts::default()
         };
-        assert!(state.capture(&tree, 0, 6, true, 21).is_none());
-        assert!(is_unsupported_picker_action(ACTION_OPEN_DOCUMENT_TREE));
-        assert!(!is_unsupported_picker_action(ACTION_PICK_IMAGES));
+        let captured = state
+            .capture(&tree, 0, 6, true, 21)
+            .expect("OPEN_DOCUMENT_TREE is capture-eligible");
+        assert!(captured.is_picker());
+        assert!(captured.is_tree_document());
     }
 
     #[test]

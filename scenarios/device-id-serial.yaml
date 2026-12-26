@@ -1,0 +1,43 @@
+version: 1
+name: device-id-serial
+description: >-
+  An unprivileged app calls Build.getSerial(): the device_identifiers service
+  resolves and answers "unknown" like stock Android instead of a null binder.
+app: fixtures/build/apps/device-id-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.deviceidprobe/.MainActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: serial_status, text: {exact: "serial=unknown"}}
+      timeout_ms: 20000
+
+  - assert_text:
+      selector: {id: serial_status}
+      text: {exact: "serial=unknown"}
+
+  - assert_log:
+      tag: AcosDeviceIdProbe
+      since_previous_step: false
+      patterns:
+        - '^ACOSPROBE serial=unknown$'
+      timeout_ms: 10000
+
+  - assert_no_crash: {}

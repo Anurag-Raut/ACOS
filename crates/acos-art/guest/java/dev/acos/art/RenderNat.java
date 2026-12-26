@@ -29,6 +29,9 @@ public final class RenderNat {
     /** Native-bridge pre-initialization for a translated arm64 child process. */
     public static native int armPreInitializeBridge(String appDataDir);
 
+    /** Route translated guest native free callbacks through libndk_translation. */
+    public static native int installGuestFreeFunction();
+
     /** Fork this process; returns child pid (>0), 0 in the child, or <0 on error. */
     public static native int forkProcess();
 

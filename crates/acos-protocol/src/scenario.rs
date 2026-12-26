@@ -3297,6 +3297,7 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
                 // own dev-loop controls (METRO5), not an attachable module.
                 let session_control = (ctl.module == "react_native"
                     && matches!(ctl.op.as_str(), "reload" | "dev_menu"))
+                    || ctl.module == "intents"
                     || (ctl.module == "app" && ctl.op == "reload")
                     || (ctl.module == "ui"
                         && matches!(
