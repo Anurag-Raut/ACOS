@@ -159,3 +159,88 @@ fn system_routes_report_the_builtin_speaker_route() {
         assert_eq!(values[18], Value::StringArray(Some(Vec::new())));
     }
 }
+
+#[test]
+fn the_system_routing_session_selects_the_builtin_speaker() {
+    use acos_services::value::Parcelable;
+
+    for (method, args) in [
+        ("getSystemSessionInfo", Vec::new()),
+        ("getSystemSessionInfoForPackage", vec![CLIENT, string(PACKAGE)]),
+    ] {
+        let mut session = session(Profile::Off);
+        let host = session.host_mut();
+        let mut reply = call(host, method, &args).unwrap_or_else(|e| panic!("{method}: {e}"));
+        assert_eq!(reply.read_int32().expect("present"), 1, "{method}");
+        let payload = acos_services::parcelable::read_payload(
+            "android.media.RoutingSessionInfo",
+            &mut reply,
+        )
+        .unwrap_or_else(|e| panic!("{method}: {e}"));
+        assert_eq!(reply.data_position(), reply.data_size(), "{method}: no trailing bytes");
+        let Parcelable::Ordered { class, values } = payload else {
+            panic!("{method}: expected ordered session");
+        };
+        assert_eq!(class, "android.media.RoutingSessionInfo");
+        assert_eq!(values[0], string("SYSTEM_SESSION"));
+        assert_eq!(values[1], string("Phone"));
+        assert_eq!(values[2], Value::Str(None));
+        assert_eq!(
+            values[3],
+            string(if method == "getSystemSessionInfo" { "" } else { PACKAGE })
+        );
+        assert_eq!(values[4], Value::Str(None));
+        assert_eq!(values[5], Value::StringList(Some(vec![Some("DEFAULT_ROUTE".into())])));
+        assert_eq!(values[6], Value::StringList(Some(vec![Some("DEFAULT_ROUTE".into())])));
+        assert_eq!(values[7], Value::StringList(Some(Vec::new())));
+        assert_eq!(values[8], Value::StringList(Some(Vec::new())));
+        assert_eq!(values[9], Value::Int(1));
+        assert_eq!(values[10], Value::Int(15));
+        assert_eq!(values[11], Value::Int(10));
+        assert_eq!(values[12], Value::Bundle(None));
+        assert_eq!(values[13], Value::Bool(true));
+        assert_eq!(values[14], Value::Int(0));
+        assert_eq!(values[15], Value::Int(-1));
+        assert_eq!(values[16], Value::Str(None));
+    }
+}
+
+#[test]
+fn a_router_registers_and_reads_no_remote_sessions() {
+    use acos_services::value::Parcelable;
+
+    let mut session = session(Profile::Off);
+    let host = session.host_mut();
+    let preference = Value::TypedObject(Parcelable::ordered(
+        "android.media.RouteDiscoveryPreference",
+        vec![
+            Value::StringList(Some(vec![Some("android.media.route.feature.LIVE_AUDIO".into())])),
+            Value::StringList(Some(Vec::new())),
+            Value::StringList(Some(Vec::new())),
+            Value::Bool(false),
+            Value::Bundle(None),
+        ],
+    ));
+    for (name, args) in [
+        ("verifyPackageExists", vec![string(PACKAGE)]),
+        ("registerRouter2", vec![CLIENT, string(PACKAGE)]),
+        ("setDiscoveryRequestWithRouter2", vec![CLIENT, preference]),
+        ("unregisterRouter2", vec![CLIENT]),
+    ] {
+        let reply = call(host, name, &args).unwrap_or_else(|e| panic!("{name}: {e}"));
+        if name == "verifyPackageExists" {
+            let mut reply = reply;
+            assert!(reply.read_bool().expect("exists"), "{name}");
+            assert_eq!(reply.data_position(), reply.data_size(), "{name}");
+        } else {
+            assert_eq!(reply.data_position(), reply.data_size(), "{name} answers void");
+        }
+    }
+    let mut reply = call(host, "getRemoteSessions", &[CLIENT]).expect("getRemoteSessions");
+    assert_eq!(reply.read_int32().expect("count"), 0, "no remote provider exists");
+    assert_eq!(reply.data_position(), reply.data_size());
+
+    let error = call(host, "registerRouter2", &[CLIENT, string("dev.acos.fixtures.other")])
+        .expect_err("another package");
+    assert!(matches!(error, ServiceError::Android { code: -1, .. }), "{error:?}");
+}

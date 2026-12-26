@@ -2886,6 +2886,40 @@ pub static SPECS: &[ParcelableSpec] = &[
         ],
         verification: Verification::Full,
     },
+    ParcelableSpec {
+        class: "android.media.RouteDiscoveryPreference",
+        fields: &[
+            FieldOp::StringList,
+            FieldOp::StringList,
+            FieldOp::StringList,
+            FieldOp::Bool,
+            FieldOp::Bundle,
+        ],
+        verification: Verification::Full,
+    },
+    ParcelableSpec {
+        class: "android.media.RoutingSessionInfo",
+        fields: &[
+            FieldOp::Str16,
+            FieldOp::CharSequence,
+            FieldOp::Str16,
+            FieldOp::Str16,
+            FieldOp::Str16,
+            FieldOp::StringList,
+            FieldOp::StringList,
+            FieldOp::StringList,
+            FieldOp::StringList,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Bundle,
+            FieldOp::Bool,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Str16,
+        ],
+        verification: Verification::Full,
+    },
 ];
 
 /// Look up a spec by dotted class name.
