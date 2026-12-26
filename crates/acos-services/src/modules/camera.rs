@@ -12,8 +12,10 @@
 //!
 //! * `off` (Owner Default "Z") — [`CameraModule::off_nodes`] serves `media.camera`
 //!   so `CameraManager.getCameraIdList()` returns `[]` like a camera-less device,
-//!   while `openCamera` / `connectDevice` / `getCameraCharacteristics` answer
-//!   structured `UNSUPPORTED_ANDROID_API` naming `hw.camera` (`profile: "stub"`).
+//!   API-1 `connect` answers `ServiceSpecificException(ERROR_DISCONNECTED)` like
+//!   a camera-less device, while `openCamera` / `connectDevice` /
+//!   `getCameraCharacteristics` answer structured `UNSUPPORTED_ANDROID_API`
+//!   naming `hw.camera` (`profile: "stub"`).
 //!   `PackageManager.hasSystemFeature(FEATURE_CAMERA*)` answers `false`.
 //! * `stub` (Slice 2, ADR Camera Frames Option A) — one fixed back camera, real
 //!   validated `CameraCharacteristics`, `ICameraService.connectDevice` -> live
@@ -106,6 +108,8 @@ pub const STATUS_PRESENT: i32 = 1;
 pub const ERROR_PERMISSION_DENIED: i32 = 1;
 /// `ICameraService.ERROR_ILLEGAL_ARGUMENT` (verified from `framework/classes.dex`).
 pub const ERROR_ILLEGAL_ARGUMENT: i32 = 3;
+/// `ICameraService.ERROR_DISCONNECTED` (verified from `framework/classes.dex`).
+pub const ERROR_DISCONNECTED: i32 = 4;
 /// `ICameraService.ERROR_INVALID_OPERATION` (verified from `framework/classes.dex`).
 pub const ERROR_INVALID_OPERATION: i32 = 10;
 
@@ -1169,6 +1173,23 @@ impl ServiceObject for CameraOffService {
             code::REPORT_EXTENSION_SESSION_STATS => {
                 write_no_exception(reply);
                 reply.write_string16_opt(None)?;
+                Ok(true)
+            }
+            code::CONNECT => {
+                let _client = data.read_strong_binder().ok();
+                let camera_id = data.read_int32().unwrap_or(-1);
+                let _package = data.read_string16_lenient();
+                let _uid = data.read_int32().ok();
+                let _pid = data.read_int32().ok();
+                let _target_sdk = data.read_int32().ok();
+                let _override_to_portrait = data.read_int32().ok();
+                let _force_slow_jpeg = data.read_int32().ok();
+                reply.write_int32(EX_SERVICE_SPECIFIC);
+                reply.write_string16(&format!(
+                    "No camera device with ID \"{camera_id}\" available"
+                ))?;
+                reply.write_int32(0);
+                reply.write_int32(ERROR_DISCONNECTED);
                 Ok(true)
             }
             // Opening, querying characteristics/info, or torch control while

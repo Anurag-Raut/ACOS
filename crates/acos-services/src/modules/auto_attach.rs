@@ -30,6 +30,10 @@ pub const LAUNCHER_APPS_FIRST_USE_AUTO: &str = "first launcher apps service look
 /// telephony service lookup.
 pub const TELEPHONY_FIRST_USE_AUTO: &str = "first telephony service lookup";
 
+/// The exact `auto` reason recorded when `hw.bluetooth` attaches on its first
+/// Bluetooth service lookup.
+pub const BLUETOOTH_FIRST_USE_AUTO: &str = "first bluetooth service lookup";
+
 pub fn dangerous_permission_reason(manifest: &Manifest) -> Option<String> {
     let declared_dangerous: Vec<&str> = manifest
         .permissions

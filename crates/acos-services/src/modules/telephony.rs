@@ -11,7 +11,7 @@
 //!
 //! | name | descriptor | what answers |
 //! |---|---|---|
-//! | `phone` | `com.android.internal.telephony.ITelephony` | `getSimStateForSlotIndex`, `getActivePhoneTypeForSlot`, `getNetworkTypeForSubscriber`, `hasIccCardUsingSlotIndex`, `getLine1NumberForDisplay`, `getCallStateForSubscription` |
+//! | `phone` | `com.android.internal.telephony.ITelephony` | `getNetworkCountryIsoForPhone`, `getSimStateForSlotIndex`, `getActivePhoneType[ForSlot]`, `getNetworkTypeForSubscriber`, `getDataNetworkType[ForSubscriber]`, `getVoiceNetworkTypeForSubscriber`, `getDataActivity[ForSubId]`, `getDataState[ForSubId]`, `hasIccCard[UsingSlotIndex]`, `getLine1NumberForDisplay`, `getCallState[ForSubscription]` |
 //! | `iphonesubinfo` | `com.android.internal.telephony.IPhoneSubInfo` | `getLine1Number[ForSubscriber]` (the fallback `getLine1Number()` takes when `phone` answers null) |
 //! | `telephony.registry` | `com.android.internal.telephony.ITelephonyRegistry` | `listenWithEventList` + `removeOnSubscriptionsChangedListener`; the module delivers `IPhoneStateListener.onLegacyCallStateChanged` (PhoneStateListener) and `onCallStateChanged` (TelephonyCallback) |
 //! | `isms` | `com.android.internal.telephony.ISms` | `sendTextForSubscriber` (recorded), `isSmsSimPickActivityNeeded` |
@@ -100,14 +100,34 @@ pub const CALL_STATE_OFFHOOK: i32 = 2;
 // `IPhoneStateListener$Stub` (classes3.dex). A method missing here is answered
 // with the structured `UNSUPPORTED_ANDROID_API`, never a guess.
 
+/// `ITelephony.getNetworkCountryIsoForPhone(int)`.
+const TELEPHONY_GET_NETWORK_COUNTRY_ISO_FOR_PHONE: u32 = 32;
 /// `ITelephony.getCallState()`.
 const TELEPHONY_GET_CALL_STATE: u32 = 34;
 /// `ITelephony.getCallStateForSubscription(int, String, String)`.
 const TELEPHONY_GET_CALL_STATE_FOR_SUBSCRIPTION: u32 = 35;
+/// `ITelephony.getDataActivity()`.
+const TELEPHONY_GET_DATA_ACTIVITY: u32 = 36;
+/// `ITelephony.getDataActivityForSubId(int)`.
+const TELEPHONY_GET_DATA_ACTIVITY_FOR_SUB_ID: u32 = 37;
+/// `ITelephony.getDataState()`.
+const TELEPHONY_GET_DATA_STATE: u32 = 38;
+/// `ITelephony.getDataStateForSubId(int)`.
+const TELEPHONY_GET_DATA_STATE_FOR_SUB_ID: u32 = 39;
+/// `ITelephony.getActivePhoneType()`.
+const TELEPHONY_GET_ACTIVE_PHONE_TYPE: u32 = 40;
 /// `ITelephony.getActivePhoneTypeForSlot(int)`.
 const TELEPHONY_GET_ACTIVE_PHONE_TYPE_FOR_SLOT: u32 = 41;
 /// `ITelephony.getNetworkTypeForSubscriber(int, String, String)`.
 const TELEPHONY_GET_NETWORK_TYPE_FOR_SUBSCRIBER: u32 = 64;
+/// `ITelephony.getDataNetworkType(String, String)`.
+const TELEPHONY_GET_DATA_NETWORK_TYPE: u32 = 65;
+/// `ITelephony.getDataNetworkTypeForSubscriber(int, String, String)`.
+const TELEPHONY_GET_DATA_NETWORK_TYPE_FOR_SUBSCRIBER: u32 = 66;
+/// `ITelephony.getVoiceNetworkTypeForSubscriber(int, String, String)`.
+const TELEPHONY_GET_VOICE_NETWORK_TYPE_FOR_SUBSCRIBER: u32 = 67;
+/// `ITelephony.hasIccCard()`.
+const TELEPHONY_HAS_ICC_CARD: u32 = 68;
 /// `ITelephony.hasIccCardUsingSlotIndex(int)`.
 const TELEPHONY_HAS_ICC_CARD_USING_SLOT_INDEX: u32 = 69;
 /// `ITelephony.getLine1NumberForDisplay(int, String, String)`.
@@ -481,6 +501,96 @@ impl ServiceObject for TelephonyService {
             return Ok(false);
         }
         match code {
+            TELEPHONY_GET_NETWORK_COUNTRY_ISO_FOR_PHONE => {
+                let _phone = data
+                    .read_int32()
+                    .map_err(|e| self.bad("getNetworkCountryIsoForPhone", e.to_string()))?;
+                write_no_exception(reply);
+                reply
+                    .write_string16("")
+                    .map_err(|e| self.bad("getNetworkCountryIsoForPhone", e.to_string()))?;
+                Ok(true)
+            }
+            TELEPHONY_GET_DATA_ACTIVITY => {
+                write_no_exception(reply);
+                reply.write_int32(0);
+                Ok(true)
+            }
+            TELEPHONY_GET_DATA_ACTIVITY_FOR_SUB_ID => {
+                let _sub = data
+                    .read_int32()
+                    .map_err(|e| self.bad("getDataActivityForSubId", e.to_string()))?;
+                write_no_exception(reply);
+                reply.write_int32(0);
+                Ok(true)
+            }
+            TELEPHONY_GET_DATA_STATE => {
+                write_no_exception(reply);
+                reply.write_int32(0);
+                Ok(true)
+            }
+            TELEPHONY_GET_DATA_STATE_FOR_SUB_ID => {
+                let _sub = data
+                    .read_int32()
+                    .map_err(|e| self.bad("getDataStateForSubId", e.to_string()))?;
+                write_no_exception(reply);
+                reply.write_int32(0);
+                Ok(true)
+            }
+            TELEPHONY_GET_ACTIVE_PHONE_TYPE => {
+                let phone_type = state_of(&self.state).phone_type;
+                write_no_exception(reply);
+                reply.write_int32(phone_type);
+                Ok(true)
+            }
+            TELEPHONY_GET_DATA_NETWORK_TYPE => {
+                let _pkg = data
+                    .read_string16()
+                    .map_err(|e| self.bad("getDataNetworkType", e.to_string()))?;
+                let _feature = data
+                    .read_string16()
+                    .map_err(|e| self.bad("getDataNetworkType", e.to_string()))?;
+                let network_type = state_of(&self.state).network_type;
+                write_no_exception(reply);
+                reply.write_int32(network_type);
+                Ok(true)
+            }
+            TELEPHONY_GET_DATA_NETWORK_TYPE_FOR_SUBSCRIBER => {
+                let _sub = data
+                    .read_int32()
+                    .map_err(|e| self.bad("getDataNetworkTypeForSubscriber", e.to_string()))?;
+                let _pkg = data
+                    .read_string16()
+                    .map_err(|e| self.bad("getDataNetworkTypeForSubscriber", e.to_string()))?;
+                let _feature = data
+                    .read_string16()
+                    .map_err(|e| self.bad("getDataNetworkTypeForSubscriber", e.to_string()))?;
+                let network_type = state_of(&self.state).network_type;
+                write_no_exception(reply);
+                reply.write_int32(network_type);
+                Ok(true)
+            }
+            TELEPHONY_GET_VOICE_NETWORK_TYPE_FOR_SUBSCRIBER => {
+                let _sub = data
+                    .read_int32()
+                    .map_err(|e| self.bad("getVoiceNetworkTypeForSubscriber", e.to_string()))?;
+                let _pkg = data
+                    .read_string16()
+                    .map_err(|e| self.bad("getVoiceNetworkTypeForSubscriber", e.to_string()))?;
+                let _feature = data
+                    .read_string16()
+                    .map_err(|e| self.bad("getVoiceNetworkTypeForSubscriber", e.to_string()))?;
+                let network_type = state_of(&self.state).network_type;
+                write_no_exception(reply);
+                reply.write_int32(network_type);
+                Ok(true)
+            }
+            TELEPHONY_HAS_ICC_CARD => {
+                let present = state_of(&self.state).icc_present;
+                write_no_exception(reply);
+                reply.write_int32(i32::from(present));
+                Ok(true)
+            }
             TELEPHONY_GET_SIM_STATE_FOR_SLOT_INDEX => {
                 let _slot = data
                     .read_int32()

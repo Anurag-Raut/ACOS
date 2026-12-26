@@ -3469,8 +3469,10 @@ impl AmsState {
         }
         if !receiver_is_null && explicit_export_state == 0 && change_applies {
             if let Some(protected) = self.framework_protected_broadcasts() {
-                let only_protected = !filter.actions.is_empty()
-                    && filter.actions.iter().all(|action| protected.contains(action));
+                let only_protected = filter
+                    .actions
+                    .iter()
+                    .all(|action| protected.contains(action));
                 if !only_protected {
                     return Err(ServiceError::Android {
                         code: crate::exception::EX_SECURITY,
@@ -4141,6 +4143,21 @@ impl AmsState {
             Ok(Some(component)) => component,
             Ok(None) => return Ok(START_NOT_FOUND),
             Err(ServiceError::IllegalState { .. }) => {
+                let action = intent.action.as_deref().unwrap_or("");
+                if action == crate::modules::bluetooth::ACTION_REQUEST_ENABLE
+                    && intent.component.is_none()
+                {
+                    if result_to != 0 && request_code >= 0 {
+                        self.pending_activity_results.push(PendingActivityResult {
+                            target: result_to,
+                            who: result_who.clone(),
+                            request_code,
+                            result_code: 0,
+                            data: None,
+                        });
+                    }
+                    return Ok(START_SUCCESS);
+                }
                 // MPROC1: nothing installed handles this intent. On a phone the
                 // share sheet / browser / picker would; the session's capture
                 // target stands in for it (no process, no fabricated app) and
@@ -4182,7 +4199,6 @@ impl AmsState {
                         })
                     }
                     None => {
-                        let action = intent.action.as_deref().unwrap_or("");
                         // S3: a launch aimed at Google Play services / the Play
                         // Store that nothing handles is a probe answered absent.
                         self.note_gms_probe_intent(intent);

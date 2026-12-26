@@ -123,6 +123,72 @@ fn the_scripted_answers_are_the_ones_the_framework_asks_for() {
 }
 
 #[test]
+fn the_network_country_and_data_group_answers_without_a_radio() {
+    let (mut host, _registry) = start();
+
+    // 32 getNetworkCountryIsoForPhone(int)
+    let (code, mut data, _) = open(&mut host, "phone", 32);
+    data.write_int32(0);
+    let mut reply = call(&mut host, "phone", code, data);
+    assert_eq!(reply.read_string16().unwrap().as_deref(), Some(""));
+
+    // 36 getDataActivity()
+    let (code, data, _) = open(&mut host, "phone", 36);
+    let mut reply = call(&mut host, "phone", code, data);
+    assert_eq!(reply.read_int32().unwrap(), 0, "DATA_ACTIVITY_NONE");
+
+    // 37 getDataActivityForSubId(int)
+    let (code, mut data, _) = open(&mut host, "phone", 37);
+    data.write_int32(-1);
+    let mut reply = call(&mut host, "phone", code, data);
+    assert_eq!(reply.read_int32().unwrap(), 0, "DATA_ACTIVITY_NONE");
+
+    // 38 getDataState()
+    let (code, data, _) = open(&mut host, "phone", 38);
+    let mut reply = call(&mut host, "phone", code, data);
+    assert_eq!(reply.read_int32().unwrap(), 0, "DATA_DISCONNECTED");
+
+    // 39 getDataStateForSubId(int)
+    let (code, mut data, _) = open(&mut host, "phone", 39);
+    data.write_int32(-1);
+    let mut reply = call(&mut host, "phone", code, data);
+    assert_eq!(reply.read_int32().unwrap(), 0, "DATA_DISCONNECTED");
+
+    // 40 getActivePhoneType()
+    let (code, data, _) = open(&mut host, "phone", 40);
+    let mut reply = call(&mut host, "phone", code, data);
+    assert_eq!(reply.read_int32().unwrap(), 1, "PHONE_TYPE_GSM");
+
+    // 65 getDataNetworkType(String, String)
+    let (code, mut data, _) = open(&mut host, "phone", 65);
+    data.write_string16("dev.acos.fixtures.tailprobe").unwrap();
+    data.write_string16_opt(None).unwrap();
+    let mut reply = call(&mut host, "phone", code, data);
+    assert_eq!(reply.read_int32().unwrap(), 13, "NETWORK_TYPE_LTE");
+
+    // 66 getDataNetworkTypeForSubscriber(int, String, String)
+    let (code, mut data, _) = open(&mut host, "phone", 66);
+    data.write_int32(-1);
+    data.write_string16("dev.acos.fixtures.tailprobe").unwrap();
+    data.write_string16_opt(None).unwrap();
+    let mut reply = call(&mut host, "phone", code, data);
+    assert_eq!(reply.read_int32().unwrap(), 13, "NETWORK_TYPE_LTE");
+
+    // 67 getVoiceNetworkTypeForSubscriber(int, String, String)
+    let (code, mut data, _) = open(&mut host, "phone", 67);
+    data.write_int32(-1);
+    data.write_string16("dev.acos.fixtures.tailprobe").unwrap();
+    data.write_string16_opt(None).unwrap();
+    let mut reply = call(&mut host, "phone", code, data);
+    assert_eq!(reply.read_int32().unwrap(), 13, "NETWORK_TYPE_LTE");
+
+    // 68 hasIccCard()
+    let (code, data, _) = open(&mut host, "phone", 68);
+    let mut reply = call(&mut host, "phone", code, data);
+    assert_eq!(reply.read_int32().unwrap(), 1, "an ICC is present");
+}
+
+#[test]
 fn an_unsupported_telephony_method_is_a_structured_error_naming_the_module() {
     let (mut host, _registry) = start();
     // 500 is not a method this image's ITelephony has.

@@ -451,8 +451,8 @@ pub enum CompositeError {
         /// The cap that refused it.
         max: u64,
     },
-    /// A layer buffer's format is not RGBA_8888, RGB_565, YCbCr_420_888 or
-    /// YV12 (the layouts a C1 capture can interpret).
+    /// A layer buffer's format is not RGBA_8888, RGBX_8888, RGB_565,
+    /// YCbCr_420_888 or YV12 (the layouts a C1 capture can interpret).
     UnsupportedFormat {
         /// The image's `HAL_PixelFormat`.
         format: i32,
@@ -500,7 +500,7 @@ impl std::fmt::Display for CompositeError {
             Self::UnsupportedFormat { format } => {
                 write!(
                     f,
-                    "layer buffer format {format:#x} is not RGBA_8888, RGB_565, YCbCr_420_888 or YV12"
+                    "layer buffer format {format:#x} is not RGBA_8888, RGBX_8888, RGB_565, YCbCr_420_888 or YV12"
                 )
             }
             Self::Unreadable { layer_id } => {
@@ -1451,7 +1451,7 @@ impl SurfaceState {
         // viewport is `self.display` (the current rotated area, W58).
         let rows = self.kernel_rows();
         let inputs: Vec<LayerIn> = rows.iter().map(|row| row.input).collect();
-        let snapshots = acos_sfgeom::compute(
+        let mut snapshots = acos_sfgeom::compute(
             &inputs,
             Display {
                 width: self.display.width.max(0).unsigned_abs(),
@@ -1459,6 +1459,11 @@ impl SurfaceState {
                 rotation_flags: 0,
             },
         );
+        for (row, snapshot) in rows.iter().zip(snapshots.iter_mut()) {
+            if let (Some(placement), Some(_)) = (row.record.placement, row.record.destination_frame) {
+                apply_parent_translation(snapshot, placement.x as f32, placement.y as f32);
+            }
+        }
 
         let mut placed: Vec<Placed<'_>> = Vec::new();
         for (row, snapshot) in rows.iter().zip(snapshots) {
@@ -1747,8 +1752,10 @@ impl SurfaceState {
         buffer: &LatestBuffer,
         revision: u64,
     ) -> Result<FrameCapture, CompositeError> {
-        let (pixels, stride, format) =
-            if is_yuv420(buffer.format) || buffer.format == HAL_PIXEL_FORMAT_RGB_565 {
+        let (pixels, stride, format) = if is_yuv420(buffer.format)
+            || buffer.format == HAL_PIXEL_FORMAT_RGB_565
+            || buffer.format == HAL_PIXEL_FORMAT_RGBX_8888
+        {
                 let (rgba, stride) = layer_rgba(layer.layer_id, buffer)?;
                 (rgba, stride, HAL_PIXEL_FORMAT_RGBA_8888)
             } else {
@@ -2982,6 +2989,23 @@ fn transform_rect(transform: &[f32; 9], rect: (f32, f32, f32, f32)) -> (f32, f32
     (min_x, min_y, max_x, max_y)
 }
 
+/// Prefix a layer's kernel transform with the window manager's placement
+/// translation.
+///
+/// Stock puts the window position on the window container layer above the
+/// BLAST surface; ACOS binds the window's surface directly. A layer with both
+/// a placement and BLAST's `destinationFrame` loses x/y in
+/// `RequestedLayerState.getTransform`, so the parent translation is composed
+/// onto the snapshot to keep the window at its frame.
+fn apply_parent_translation(snapshot: &mut Snapshot, x: f32, y: f32) {
+    snapshot.geom_transform[6] += x;
+    snapshot.geom_transform[7] += y;
+    snapshot.transformed_bounds[0] += x;
+    snapshot.transformed_bounds[1] += y;
+    snapshot.transformed_bounds[2] += x;
+    snapshot.transformed_bounds[3] += y;
+}
+
 /// The kernel's display-space rectangle for one layer, clipped to the layer's
 /// `transformedBounds` but **not** to the display: the blit clips per pixel, so
 /// `x0` may be negative (a surface-inset window overhangs the display, W54).
@@ -3063,6 +3087,7 @@ fn read_buffer_bytes(buffer: &LatestBuffer, size: usize) -> Option<Vec<u8>> {
 }
 
 const HAL_PIXEL_FORMAT_RGBA_8888: i32 = 1;
+const HAL_PIXEL_FORMAT_RGBX_8888: i32 = 2;
 const HAL_PIXEL_FORMAT_RGB_565: i32 = 4;
 const HAL_PIXEL_FORMAT_YCBCR_420_888: i32 = 0x23;
 const HAL_PIXEL_FORMAT_YV12: i32 = 0x3231_5659;
@@ -3248,6 +3273,14 @@ fn rgb565_to_rgba(
 fn layer_rgba(layer_id: i32, buffer: &LatestBuffer) -> Result<(Vec<u8>, u32), CompositeError> {
     if buffer.format == HAL_PIXEL_FORMAT_RGBA_8888 {
         let pixels = read_buffer_pixels(buffer).ok_or(CompositeError::Unreadable { layer_id })?;
+        return Ok((pixels, buffer.stride));
+    }
+    if buffer.format == HAL_PIXEL_FORMAT_RGBX_8888 {
+        let mut pixels =
+            read_buffer_pixels(buffer).ok_or(CompositeError::Unreadable { layer_id })?;
+        for px in pixels.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
         return Ok((pixels, buffer.stride));
     }
     if buffer.format == HAL_PIXEL_FORMAT_RGB_565 {
@@ -4912,6 +4945,73 @@ mod yuv_tests {
             s.capture_composite().err(),
             Some(CompositeError::Unreadable { layer_id: 0x100 })
         );
+    }
+
+    #[test]
+    fn rgbx8888_layers_are_opaque_rgba_for_capture_and_composite() {
+        let mut data = vec![0u8; 8 * 4 * 4];
+        for (i, px) in data.chunks_exact_mut(4).enumerate() {
+            px.copy_from_slice(&[10, 200, 30, 0]);
+            if i % 8 == 0 && i / 8 == 3 {
+                px.copy_from_slice(&[255, 0, 0, 0]);
+            }
+        }
+        let mut s = state();
+        post(&mut s, 0x100, 0, (8, 4, 8, HAL_PIXEL_FORMAT_RGBX_8888), &data);
+        let frame = s.capture_composite().expect("capture");
+        assert!(!frame.composite);
+        assert_eq!(frame.format, HAL_PIXEL_FORMAT_RGBA_8888);
+        assert_eq!(pixel(&frame.rgba, 8, 0, 0), &[10, 200, 30, 255]);
+        assert_eq!(pixel(&frame.rgba, 8, 0, 3), &[255, 0, 0, 255]);
+
+        let mut s = state();
+        post(&mut s, 0x100, 0, (8, 4, 8, HAL_PIXEL_FORMAT_RGBX_8888), &data);
+        post(
+            &mut s,
+            0x101,
+            1,
+            (8, 4, 8, HAL_PIXEL_FORMAT_RGBA_8888),
+            &[0u8; 8 * 4 * 4],
+        );
+        let frame = s.capture_composite().expect("composite");
+        assert!(frame.composite);
+        assert_eq!(frame.format, HAL_PIXEL_FORMAT_RGBA_8888);
+        assert_eq!(pixel(&frame.rgba, 8, 0, 0), &[10, 200, 30, 255]);
+        assert_eq!(pixel(&frame.rgba, 8, 1, 0), &[10, 200, 30, 255]);
+        assert_eq!(pixel(&frame.rgba, 8, 0, 3), &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn placement_translates_a_blast_destination_frame_layer() {
+        let mut s = state();
+        let background = [10u8, 200, 30, 255].repeat(8 * 4);
+        post(&mut s, 0x100, 0, (8, 4, 8, HAL_PIXEL_FORMAT_RGBA_8888), &background);
+        let dialog = [255u8, 0, 0, 255].repeat(2 * 2);
+        post(&mut s, 0x101, 1, (2, 2, 2, HAL_PIXEL_FORMAT_RGBA_8888), &dialog);
+        let layer = s.layers.get_mut(&0x101).expect("dialog layer");
+        layer.destination_frame = Some(Rect {
+            left: 0,
+            top: 0,
+            right: 2,
+            bottom: 2,
+        });
+        assert!(s.set_layer_placement(
+            BinderId(0x101),
+            LayerPlacement {
+                x: 4,
+                y: 1,
+                z: 1,
+                alpha: 1.0,
+                dim_amount: 0.0,
+                secure: false,
+            },
+        ));
+        let frame = s.capture_composite().expect("composite");
+        assert_eq!((frame.width, frame.height), (8, 4));
+        assert_eq!(pixel(&frame.rgba, 8, 0, 0), &[10, 200, 30, 255]);
+        assert_eq!(pixel(&frame.rgba, 8, 4, 1), &[255, 0, 0, 255]);
+        assert_eq!(pixel(&frame.rgba, 8, 5, 2), &[255, 0, 0, 255]);
+        assert_eq!(pixel(&frame.rgba, 8, 3, 1), &[10, 200, 30, 255]);
     }
 
     #[test]

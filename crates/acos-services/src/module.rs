@@ -2397,6 +2397,9 @@ impl RegistryState {
         for name in crate::modules::telephony::SERVICE_NAMES {
             host.clear_service_lookup_hook(name);
         }
+        for name in crate::modules::bluetooth::SERVICE_NAMES {
+            host.clear_service_lookup_hook(name);
+        }
     }
 
     /// Reconcile both module first-use hooks and the keystore lightweight node.
@@ -2407,6 +2410,7 @@ impl RegistryState {
         self.sync_playback_first_use_hooks(host);
         self.sync_launcherapps_first_use_hook(host);
         self.sync_telephony_first_use_hook(host);
+        self.sync_bluetooth_first_use_hook(host);
     }
 
     fn clear_playback_first_use_hooks(&mut self, host: &mut ServiceHost) {
@@ -2686,6 +2690,72 @@ impl RegistryState {
             }),
         )?;
         self.attach_inner(host, index, Profile::Stub, &config, Some(reason))
+    }
+
+    fn sync_bluetooth_first_use_hook(&mut self, host: &mut ServiceHost) {
+        use crate::modules::bluetooth::{MODULE_ID, SERVICE_NAMES};
+        let eligible = self
+            .entries
+            .iter()
+            .find(|entry| entry.module.manifest().id == MODULE_ID)
+            .is_some_and(|entry| {
+                let manifest = entry.module.manifest();
+                !entry.profile.is_attached()
+                    && manifest.supports(Profile::Stub)
+                    && !self.explicit.contains(MODULE_ID)
+                    && !self.first_use_attempted.contains(MODULE_ID)
+            });
+        if !eligible {
+            for name in SERVICE_NAMES {
+                host.clear_service_lookup_hook(name);
+            }
+            return;
+        }
+        for name in SERVICE_NAMES {
+            if host.has_service_lookup_hook(name) {
+                continue;
+            }
+            let state = self.self_weak.clone();
+            host.set_service_lookup_hook(name, move |host| {
+                let Some(state) = state.upgrade() else {
+                    return Ok(());
+                };
+                let mut state = lock_state(&state);
+                state.handle_bluetooth_first_use(host)
+            });
+        }
+    }
+
+    fn handle_bluetooth_first_use(&mut self, host: &mut ServiceHost) -> Result<()> {
+        use crate::modules::bluetooth::{MODULE_ID, SERVICE_NAMES};
+        for name in SERVICE_NAMES {
+            host.clear_service_lookup_hook(name);
+        }
+        let Some(index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.module.manifest().id == MODULE_ID)
+        else {
+            return Ok(());
+        };
+        let manifest = self.entries[index].module.manifest();
+        if self.entries[index].profile.is_attached()
+            || !manifest.supports(Profile::Stub)
+            || self.explicit.contains(MODULE_ID)
+            || self.first_use_attempted.contains(MODULE_ID)
+        {
+            return Ok(());
+        }
+        self.first_use_attempted.insert(MODULE_ID);
+        let reason = crate::modules::auto_attach::BLUETOOTH_FIRST_USE_AUTO.to_string();
+        self.entries[index].auto = Some(reason.clone());
+        self.attach_inner(
+            host,
+            index,
+            Profile::Stub,
+            &ModuleConfig::default(),
+            Some(reason),
+        )
     }
 
     /// Keep the media.session first-use hook installed exactly when the module

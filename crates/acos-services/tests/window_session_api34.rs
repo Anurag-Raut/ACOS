@@ -44,7 +44,7 @@ use acos_wm::codec::{
     ParcelCodec, SurfaceControlInfo,
 };
 use acos_wm::geom::RectI;
-use acos_wm::wms::{ADD_FLAG_APP_VISIBLE, ADD_FLAG_IN_TOUCH_MODE, ADD_OKAY};
+use acos_wm::wms::{ADD_FLAG_APP_VISIBLE, ADD_FLAG_IN_TOUCH_MODE, ADD_FLAG_USE_BLAST, ADD_OKAY};
 
 const IWINDOW_MANAGER: &str = "android.view.IWindowManager";
 const IWINDOW_SESSION: &str = "android.view.IWindowSession";
@@ -372,7 +372,7 @@ fn add_to_display_as_user_reply_is_api_34_exact() {
     );
     assert_eq!(
         add.result,
-        ADD_OKAY | ADD_FLAG_APP_VISIBLE | ADD_FLAG_IN_TOUCH_MODE
+        ADD_OKAY | ADD_FLAG_APP_VISIBLE | ADD_FLAG_IN_TOUCH_MODE | ADD_FLAG_USE_BLAST
     );
     let channel_name = add.channel_name.clone().expect("channel name");
     assert!(

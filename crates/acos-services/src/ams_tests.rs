@@ -1158,6 +1158,32 @@
     }
 
     #[test]
+    fn bluetooth_request_enable_declines_without_an_activity() {
+        let mut ams = AmsState::new();
+        let intent = IntentFacts::action(crate::modules::bluetooth::ACTION_REQUEST_ENABLE);
+        assert_eq!(
+            ams.start_activity(&intent, 0, 0x2001, 7)
+                .expect("request enable is answered"),
+            START_SUCCESS
+        );
+        assert_eq!(ams.pending_activity_results.len(), 1);
+        let pending = &ams.pending_activity_results[0];
+        assert_eq!(
+            (pending.target, pending.request_code, pending.result_code),
+            (0x2001, 7, 0)
+        );
+        assert!(pending.data.is_none());
+        assert!(ams.pending_launches.is_empty());
+
+        let mut explicit = IntentFacts::explicit("com.example.app", ".Enable");
+        explicit.action = Some(crate::modules::bluetooth::ACTION_REQUEST_ENABLE.into());
+        assert!(matches!(
+            ams.start_activity(&explicit, 0, 0x2002, 8),
+            Err(ServiceError::IllegalState { .. })
+        ));
+    }
+
+    #[test]
     fn start_not_found_is_negative_intent_not_resolved_and_home_resumes_tasks() {
         assert_eq!(START_NOT_FOUND, -91, "ActivityManager.START_INTENT_NOT_RESOLVED");
 
@@ -3340,7 +3366,6 @@
         assert!(!protected.contains("dev.ACTION"));
         for actions in [
             vec!["dev.ACTION"],
-            vec![],
             vec!["android.intent.action.BATTERY_CHANGED", "dev.ACTION"],
         ] {
             let err = register(
@@ -3354,6 +3379,15 @@
             .expect_err("target 34 missing export flag");
             assert_eq!(err.exception_code(), crate::exception::EX_SECURITY);
         }
+        assert!(register(
+            &mut state,
+            0x108,
+            "dev.app.target34",
+            10_200,
+            0,
+            &[],
+        )
+        .is_ok());
         assert!(register(
             &mut state,
             0x105,

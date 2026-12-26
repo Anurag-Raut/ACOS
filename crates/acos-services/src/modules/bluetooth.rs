@@ -51,6 +51,10 @@ use crate::value::{DynamicValue, Parcelable};
 
 /// The module id (`TOMBSTONES` already names it for `bluetooth`).
 pub const MODULE_ID: &str = "hw.bluetooth";
+/// The `ServiceManager` names this module serves.
+pub const SERVICE_NAMES: [&str; 2] = ["bluetooth_manager", "bluetooth"];
+/// `BluetoothAdapter.ACTION_REQUEST_ENABLE`.
+pub const ACTION_REQUEST_ENABLE: &str = "android.bluetooth.adapter.action.REQUEST_ENABLE";
 /// `IBluetoothManager` descriptor.
 pub const MANAGER_DESCRIPTOR: &str = "android.bluetooth.IBluetoothManager";
 /// `IBluetooth` descriptor.

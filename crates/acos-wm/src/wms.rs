@@ -40,6 +40,9 @@ pub const ADD_OKAY: i32 = 0;
 pub const ADD_FLAG_IN_TOUCH_MODE: i32 = 0x1;
 /// Added to `ADD_OKAY` when the new window is visible to the user.
 pub const ADD_FLAG_APP_VISIBLE: i32 = 0x2;
+/// Added to `ADD_OKAY` when the window manager uses the BLAST adapter
+/// (`WindowManagerGlobal.ADD_FLAG_USE_BLAST`).
+pub const ADD_FLAG_USE_BLAST: i32 = 0x8;
 pub const ADD_BAD_APP_TOKEN: i32 = -1;
 pub const ADD_BAD_SUBWINDOW_TOKEN: i32 = -2;
 pub const ADD_NOT_APP_TOKEN: i32 = -3;

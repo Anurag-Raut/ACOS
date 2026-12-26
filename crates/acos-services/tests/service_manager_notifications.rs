@@ -74,9 +74,9 @@ fn a_registered_module_name_resolves_without_a_notification() {
 fn a_declared_module_name_is_declared_but_not_resolved() {
     let mut modules = session();
     let host = modules.host_mut();
-    // `hw.bluetooth` is off, so the name is not registered ...
+    // `hw.nfc` is off, so the name is not registered ...
     let mut reply = service_manager(host, 2, |data| {
-        data.write_string16("bluetooth_manager").expect("name");
+        data.write_string16("nfc").expect("name");
     })
     .expect("checkService");
     assert!(
@@ -85,7 +85,7 @@ fn a_declared_module_name_is_declared_but_not_resolved() {
     );
     // ... but it is declared: a shipped module provides it.
     let mut reply = service_manager(host, 7, |data| {
-        data.write_string16("bluetooth_manager").expect("name");
+        data.write_string16("nfc").expect("name");
     })
     .expect("isDeclared");
     assert_eq!(reply.read_int32().expect("bool"), 1);
@@ -136,7 +136,7 @@ fn a_declared_name_fires_the_callback_when_the_module_attaches() {
     {
         let host = modules.host_mut();
         service_manager(host, 5, |data| {
-            data.write_string16("bluetooth_manager").expect("name");
+            data.write_string16("vibrator_manager").expect("name");
             data.write_strong_binder(BinderId(callback));
         })
         .expect("registerForNotifications for a declared name");
@@ -146,7 +146,7 @@ fn a_declared_name_fires_the_callback_when_the_module_attaches() {
 
     // The live attach is the event the client is waiting for.
     modules
-        .attach(&[ModuleSpec::new("hw.bluetooth", Profile::Scripted)])
+        .attach(&[ModuleSpec::new("feedback.vibrator", Profile::Scripted)])
         .expect("live attach");
     let host = modules.host_mut();
     let deliveries = host.take_deliveries();
@@ -185,14 +185,14 @@ fn unregistering_a_pending_callback_answers_ok_and_an_unknown_one_is_an_error() 
     let callback = java_binder(64);
     let host = modules.host_mut();
     service_manager(host, 5, |data| {
-        data.write_string16("bluetooth_manager").expect("name");
+        data.write_string16("vibrator_manager").expect("name");
         data.write_strong_binder(BinderId(callback));
     })
     .expect("register");
     assert_eq!(host.pending_notifications(), 1);
 
     service_manager(host, 6, |data| {
-        data.write_string16("bluetooth_manager").expect("name");
+        data.write_string16("vibrator_manager").expect("name");
         data.write_strong_binder(BinderId(callback));
     })
     .expect("unregister");
@@ -200,7 +200,7 @@ fn unregistering_a_pending_callback_answers_ok_and_an_unknown_one_is_an_error() 
 
     // AOSP: EX_ILLEGAL_STATE, "Nothing to unregister."
     let error = service_manager(host, 6, |data| {
-        data.write_string16("bluetooth_manager").expect("name");
+        data.write_string16("vibrator_manager").expect("name");
         data.write_strong_binder(BinderId(callback));
     })
     .expect_err("nothing left to unregister");
