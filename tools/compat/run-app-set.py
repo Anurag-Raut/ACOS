@@ -1256,9 +1256,6 @@ def _endless_animation_node(nodes, index, width, height):
     clipped = _clip_rect(rect, width, height)
     if clipped is None:
         return None
-    area = (clipped[2] - clipped[0]) * (clipped[3] - clipped[1])
-    if area * 2 >= width * height:
-        return None
     if _node_text(node):
         return None
     descendants = _descendants(nodes, index)
@@ -1306,6 +1303,17 @@ def changed_pixel_bbox(images):
     return min_x, min_y, max_x + 1, max_y + 1
 
 
+def _has_visible_content(nodes):
+    for node in nodes:
+        if not isinstance(node, dict) or not _node_visible(node):
+            continue
+        if _node_text(node) or node.get("content_desc"):
+            return True
+        if node.get("clickable") is True:
+            return True
+    return False
+
+
 def prove_endless_animation(samples):
     if len(samples) != ENDLESS_ANIMATION_FRAME_COUNT:
         return None
@@ -1323,15 +1331,20 @@ def prove_endless_animation(samples):
         return None
     width, height = images[0][0], images[0][1]
     nodes = samples[-1][0]
+    has_content = _has_visible_content(nodes)
     candidates = []
     for index, _node in enumerate(nodes):
         eligible = _endless_animation_node(nodes, index, width, height)
         if eligible is None:
             continue
         clipped, rect, node = eligible
-        if _contains(clipped, bbox):
-            area = (clipped[2] - clipped[0]) * (clipped[3] - clipped[1])
-            candidates.append((area, index, node, rect))
+        if not _contains(clipped, bbox):
+            continue
+        area = (clipped[2] - clipped[0]) * (clipped[3] - clipped[1])
+        if area * 2 >= width * height:
+            if clipped != (0, 0, width, height) or not has_content:
+                continue
+        candidates.append((area, index, node, rect))
     if not candidates:
         return None
     candidates.sort(key=lambda item: (item[0], item[1]))
@@ -1344,6 +1357,33 @@ def prove_endless_animation(samples):
         "bounds": bounds,
         "frames": len(samples),
     }
+
+
+def prove_periodic_queue(samples):
+    if len(samples) != ENDLESS_ANIMATION_FRAME_COUNT:
+        return None
+    trees = [normalized_tree_nodes(nodes) for nodes, _path, _env in samples]
+    if any(tree != trees[0] for tree in trees[1:]):
+        return None
+    if not _has_visible_content(samples[-1][0]):
+        return None
+    for _nodes, _path, sample_env in samples:
+        result = (sample_env or {}).get("result")
+        if not isinstance(result, dict):
+            result = sample_env
+        settle = result.get("settle") if isinstance(result, dict) else None
+        if (not isinstance(settle, dict) or settle.get("settled") is not False
+                or settle.get("reason") != "queue"):
+            return None
+    try:
+        images = [_png_rows(path) for _nodes, path, _env in samples]
+    except (OSError, ValueError, zlib.error, struct.error):
+        return None
+    first = images[0]
+    if any(image[0] != first[0] or image[1] != first[1] or image[2] != first[2]
+           or image[3] != first[3] for image in images[1:]):
+        return None
+    return {"frames": len(samples), "reason": "queue"}
 
 
 def sample_endless_animation_frames(acos, env, entry, timeout):
@@ -2356,17 +2396,29 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
         if bad is not None:
             final_result = bad[0]
             return bad
+        periodic = None
         if unsettled_only:
             samples = sample_endless_animation_frames(acos, env, entry, timeout)
             animation = prove_endless_animation(samples) if samples else None
-            if animation is None or endless_animation_last_problem(samples[-1]) is not None:
+            if animation is None and samples:
+                periodic = prove_periodic_queue(samples)
+            if (animation is None and periodic is None) or samples is None \
+                    or endless_animation_last_problem(samples[-1]) is not None:
                 final_result = "degraded"
                 return "degraded", "OBSERVATION_UNSETTLED", observation_problem
-            evidence["endless_animation"] = animation
+            if animation is not None:
+                evidence["endless_animation"] = animation
+            else:
+                evidence["periodic_queue"] = periodic
         outcome = final_outcome(len(shot_nodes), placeholder, taps)
         if unsettled_only:
-            outcome = outcome[0], outcome[1], "%s; endless animation: %s %s (%d frames)" % (
-                outcome[2], animation["node"], animation["bounds"], animation["frames"])
+            if animation is not None:
+                outcome = outcome[0], outcome[1], "%s; endless animation: %s %s (%d frames)" % (
+                    outcome[2], animation["node"], animation["bounds"], animation["frames"])
+            else:
+                outcome = outcome[0], outcome[1], (
+                    "%s; static UI with periodic app queue (%d frames)" % (
+                        outcome[2], periodic["frames"]))
         final_result = outcome[0]
         return outcome
     finally:

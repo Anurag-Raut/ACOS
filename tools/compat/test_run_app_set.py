@@ -363,6 +363,66 @@ class EndlessAnimationProofTest(unittest.TestCase):
                  "visible": True}
         self.assertIsNone(self._proof([large], self._moving_marks()))
 
+    def test_full_screen_animated_background_with_content_is_accepted(self):
+        background = {"class": "android.widget.ImageView", "bounds": "[0,0][200,300]",
+                      "visible": True}
+        title = {"class": "android.widget.TextView", "bounds": "[20,30][180,60]",
+                 "text": "Oracle", "visible": True}
+        frames = (
+            ((0, 0, 200, 10, (0, 0, 0, 255)),),
+            ((0, 0, 200, 20, (0, 0, 0, 255)),),
+            ((0, 0, 200, 30, (0, 0, 0, 255)),),
+        )
+        result = self._proof([background, title], frames)
+        self.assertEqual(result, {
+            "node": "android.widget.ImageView",
+            "bounds": "[0,0][200,300]",
+            "frames": 3,
+        })
+
+    def test_full_screen_animated_background_without_content_is_rejected(self):
+        background = {"class": "android.widget.ImageView", "bounds": "[0,0][200,300]",
+                      "visible": True}
+        frames = (
+            ((0, 0, 200, 10, (0, 0, 0, 255)),),
+            ((0, 0, 200, 20, (0, 0, 0, 255)),),
+            ((0, 0, 200, 30, (0, 0, 0, 255)),),
+        )
+        self.assertIsNone(self._proof([background], frames))
+
+    def _queue_proof(self, nodes, frames, reason="queue"):
+        with tempfile.TemporaryDirectory() as tmp:
+            samples = []
+            for i, marks in enumerate(frames):
+                env = {"result": {"settle": {"settled": False, "reason": reason,
+                                             "bound": "timeout"}}}
+                samples.append(([dict(node) for node in nodes],
+                                self._frame(tmp, "f%d.png" % i, marks), env))
+            return mod.prove_periodic_queue(samples)
+
+    def test_identical_frames_with_periodic_app_queue_are_proven(self):
+        button = {"class": "android.widget.Button", "bounds": "[50,100][130,180]",
+                  "text": "Next", "clickable": True, "visible": True}
+        static = (((60, 120, 70, 140, (0, 0, 0, 255)),),) * 3
+        self.assertEqual(self._queue_proof([button], static),
+                         {"frames": 3, "reason": "queue"})
+
+    def test_static_frames_with_other_unsettled_reason_are_rejected(self):
+        button = {"class": "android.widget.Button", "bounds": "[50,100][130,180]",
+                  "text": "Next", "clickable": True, "visible": True}
+        static = (((60, 120, 70, 140, (0, 0, 0, 255)),),) * 3
+        for reason in ("newer-store", "deadline", "animating"):
+            self.assertIsNone(self._queue_proof([button], static, reason))
+
+    def test_changing_frames_do_not_prove_a_periodic_queue(self):
+        button = {"class": "android.widget.Button", "bounds": "[50,100][130,180]",
+                  "text": "Next", "clickable": True, "visible": True}
+        self.assertIsNone(self._queue_proof([button], self._moving_marks()))
+
+    def test_static_queue_without_visible_content_is_rejected(self):
+        static = (((60, 120, 70, 140, (0, 0, 0, 255)),),) * 3
+        self.assertIsNone(self._queue_proof([self.NODE], static))
+
 
 class WebViewPixelHonestyTest(unittest.TestCase):
     def test_parse_bounds(self):
@@ -3030,6 +3090,26 @@ class MainFlowTest(unittest.TestCase):
         self.assertIn("endless animation: android.widget.ImageView [100,100][160,160] (3 frames)",
                       app["cause"])
         self.assertIn("endless animation: android.widget.ImageView", out)
+
+    def test_static_page_with_periodic_app_queue_works(self):
+        shottmp = tempfile.NamedTemporaryFile(suffix=".png")
+        self.addCleanup(shottmp.close)
+        def pixel(x, y):
+            if x < 40 and y < 40 and x % 6 < 3:
+                return (0, 0, 0, 255) if x % 6 else (120, 0, 0, 255)
+            return (255, 255, 255, 255)
+        write_pixels_png(shottmp.name, 200, 300, pixel)
+        shot = Path(shottmp.name).read_bytes()
+        reply = {"tree": {"nodes": [self.BUTTON]},
+                 "settle": {"settled": False, "reason": "queue",
+                            "animating": False, "bound": "timeout"}}
+        with mock.patch.object(mod, "ENDLESS_ANIMATION_MIN_SPAN_SECS", 0.0):
+            doc, _launches, _envs, out = self._main(reply, shot_pngs=[shot] * 4)
+        app = doc["apps"][0]
+        self.assertEqual((app["result"], app["code"]), ("works", "-"))
+        self.assertEqual(app["periodic_queue"], {"frames": 3, "reason": "queue"})
+        self.assertIn("static UI with periodic app queue (3 frames)", app["cause"])
+        self.assertIn("static UI with periodic app queue", out)
 
     LOW = "[100,200][160,230]"
 
