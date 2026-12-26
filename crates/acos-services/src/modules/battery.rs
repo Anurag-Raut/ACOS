@@ -741,6 +741,7 @@ impl ServiceObject for BatteryPropertiesOffService {
 
 struct BatteryStatsService {
     state: Arc<Mutex<BatteryState>>,
+    permissions: Option<Arc<Mutex<crate::permissions::PermissionStore>>>,
 }
 
 impl ServiceObject for BatteryStatsService {
@@ -761,6 +762,24 @@ impl ServiceObject for BatteryStatsService {
         let reply = match method.name.as_str() {
             "isCharging" => vec![WireValue::Bool(state.charging)],
             "computeChargeTimeRemaining" => vec![WireValue::Long(-1)],
+            "noteResetVideo" => {
+                let uid = acos_parcel::calling_uid();
+                let granted = match &self.permissions {
+                    Some(store) => store
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .check_uid_permission(uid, "android.permission.UPDATE_DEVICE_STATS")
+                        == crate::permissions::PERMISSION_GRANTED,
+                    None => matches!(uid % 100_000, 0 | 1000),
+                };
+                if !granted {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_SECURITY,
+                        "enforcing android.permission.UPDATE_DEVICE_STATS",
+                    ));
+                }
+                Vec::new()
+            }
             _ => {
                 return Err(ServiceError::UnsupportedAndroidApi {
                     interface: interface.to_string(),
@@ -839,12 +858,14 @@ impl Module for BatteryModule {
             }),
         );
         let stats_state = Arc::clone(&state);
+        let stats_permissions = host.permission_store();
         host.register(
             BATTERY_STATS_SERVICE,
             BATTERY_STATS_DESCRIPTOR,
             move |_w| {
                 Box::new(BatteryStatsService {
                     state: Arc::clone(&stats_state),
+                    permissions: stats_permissions.clone(),
                 }) as Box<dyn ServiceObject>
             },
         );
