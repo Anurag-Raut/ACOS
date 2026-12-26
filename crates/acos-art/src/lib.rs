@@ -1793,6 +1793,10 @@ impl<'a> Sandbox<'a> {
             ("ANDROID_DATA".into(), "/data".into()),
             ("ANDROID_STORAGE".into(), "/storage".into()),
             ("EXTERNAL_STORAGE".into(), "/sdcard".into()),
+            (
+                "PATH".into(),
+                "/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin:/vendor/xbin".into(),
+            ),
             ("ANDROID_TMP".into(), "/data/tmp".into()),
             (
                 "ANDROID_ART_PROPERTIES".into(),
@@ -3940,6 +3944,8 @@ mod tests {
             "ANDROID_TZDATA_ROOT",
             "ANDROID_DATA",
             "ANDROID_STORAGE",
+            "EXTERNAL_STORAGE",
+            "PATH",
             "ANDROID_TMP",
             "ANDROID_ART_PROPERTIES",
             "BOOTCLASSPATH",
