@@ -1005,11 +1005,12 @@ async function refresh() {
       if (!updated) {
         markSessionEnded(current.session_id);
       } else if (
-        currentGuestGen !== null &&
-        typeof updated.guest_gen === "number" &&
-        updated.guest_gen !== currentGuestGen
+        sessionEnded ||
+        (currentGuestGen !== null &&
+          typeof updated.guest_gen === "number" &&
+          updated.guest_gen !== currentGuestGen)
       ) {
-        markSessionEnded(current.session_id);
+        openSession(updated);
       } else {
         if (currentGuestGen === null && typeof updated.guest_gen === "number" && updated.guest_gen > 0) {
           currentGuestGen = updated.guest_gen;
@@ -5531,6 +5532,35 @@ setImmediate(() => {
   assert.deepEqual(JSON.parse(pkCalls[0].init.body), { cancel: true, capture_seq: 9 });
   assert.equal(rec.statusEl.textContent, "Picker cancelled.");
 });
+"#,
+        );
+    }
+
+    #[test]
+    fn the_page_follows_a_session_that_ends_and_starts_again() {
+        run_page_js_scenario(
+            r#"
+const h = createHarness();
+let live = [];
+h.ctx.fetch = () => Promise.resolve({ ok: true, status: 200, json: async () => ({ sessions: live }) });
+const session = (gen) => ({ session_id: "sess-a", guest_gen: gen, stream: false, watch_only: false });
+(async () => {
+  await h.eval(`refresh()`);
+  live = [session(1)];
+  h.eval(`openSession({ session_id: "sess-a", guest_gen: 1, stream: false, watch_only: false })`);
+  live = [];
+  await h.eval(`refresh()`);
+  assert.equal(h.eval(`sessionEnded`), true);
+  live = [session(2)];
+  await h.eval(`refresh()`);
+  assert.equal(h.eval(`sessionEnded`), false);
+  assert.equal(h.eval(`currentGuestGen`), 2);
+  live = [session(3)];
+  await h.eval(`refresh()`);
+  assert.equal(h.eval(`sessionEnded`), false);
+  assert.equal(h.eval(`currentGuestGen`), 3);
+  console.log("followed");
+})().catch((error) => { console.error(error); process.exit(1); });
 "#,
         );
     }

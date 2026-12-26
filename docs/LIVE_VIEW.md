@@ -486,7 +486,7 @@ acos view: http://127.0.0.1:54321/?t=<token>
     socket closes.
 * **Guest identity.** A replacement launch and `acos_reset` give the session id
   a new registry `launch_token`, so the hub bumps `guest_gen`: a page watching
-  the old guest shows `session ended` (reopen the session to watch the new one),
+  the old guest shows `session ended` and the page opens the new one by itself at the next session poll, within about 2 s,
   and a control or picker request bound to the old guest is refused with
   `SESSION_REPLACED`.
 * **Picker uploads.** `/api/picker` stages the uploaded file under the session's
