@@ -79,7 +79,8 @@ pub fn map_art_code(code: &str) -> ErrorCode {
         "RESOURCE_LIMIT" => ErrorCode::ResourceLimit,
         // Bad request shape (caller bug), or a URL/intent no installed
         // activity handles.
-        "BAD_REQUEST" | "START_NOT_FOUND" => ErrorCode::InvalidArgument,
+        "BAD_REQUEST" | "START_NOT_FOUND" | "INVALID_APK" | "PACKAGE_MISMATCH"
+        | "SIGNATURE_MISMATCH" => ErrorCode::InvalidArgument,
         // A captured request whose result can no longer reach its requester, or
         // that already has an acknowledged one.
         "PICKER_REQUESTER_GONE" | "PICKER_ALREADY_ANSWERED" => ErrorCode::InvalidArgument,

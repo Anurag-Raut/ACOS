@@ -1367,6 +1367,9 @@ public final class LaunchMain {
 
     static final ConfigCmd sLocaleCmd = new ConfigCmd();
     static final ConfigCmd sDensityCmd = new ConfigCmd();
+    /** Null until the first `RELOAD`, so that other sessions report nothing about it. */
+    static volatile ConfigCmd sReloadCmd;
+    static volatile String sReloadResult = "null";
     static final ConfigCmd sThemeCmd = new ConfigCmd();
 
     static void timeCmdFinished(boolean failed, String error) {
@@ -3237,6 +3240,24 @@ public final class LaunchMain {
         sDensityCmd.finish("density", "density_dpi=" + dpi, null);
     }
 
+    /** `RELOAD`: swap a new build in, then acknowledge after the activities were recreated. */
+    static void applyReload(final java.io.File dir) {
+        if (sReloadCmd == null) sReloadCmd = new ConfigCmd();
+        try {
+            final HotReload.Result result = HotReload.apply(sThread, dir);
+            new android.os.Handler(Looper.getMainLooper()).post(new Runnable() {
+                @Override
+                public void run() {
+                    sReloadResult = result.json();
+                    sReloadCmd.finish("reload", sReloadResult, null);
+                }
+            });
+        } catch (Throwable t) {
+            t.printStackTrace(System.out);
+            sReloadCmd.finish("reload", "dir=" + dir, String.valueOf(unwrap(t)));
+        }
+    }
+
     static void applyLocale(String want) {
         final String tag = want == null ? "" : want.trim();
         if (tag.isEmpty()) {
@@ -4568,6 +4589,14 @@ public final class LaunchMain {
                                     applyTheme(want);
                                 }
                             });
+                        } else if (word.startsWith("RELOAD ")) {
+                            final java.io.File dir = new java.io.File(word.substring(7));
+                            main.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    applyReload(dir);
+                                }
+                            });
                         } else if (word.toUpperCase().startsWith("LOCALE")) {
                             final String want = word.length() > 6 ? word.substring(6).trim() : "";
                             main.post(new Runnable() {
@@ -5100,6 +5129,8 @@ public final class LaunchMain {
         final int rotationAtSample = sRotation;
         final String localeCmd = sLocaleCmd.json();
         final String densityCmd = sDensityCmd.json();
+        final String reloadCmd = sReloadCmd == null ? ""
+                : ",\"reload_cmd\":" + sReloadCmd.json() + ",\"reload\":" + sReloadResult;
         final String themeCmd = sThemeCmd.json();
         Object window = activity.getClass().getMethod("getWindow").invoke(activity);
         Object decor = window.getClass().getMethod("getDecorView").invoke(window);
@@ -5253,6 +5284,7 @@ public final class LaunchMain {
                 .append(",\"error\":\"").append(jesc(timeCmdError)).append("\"}")
                 .append(",\"locale_cmd\":").append(localeCmd)
                 .append(",\"density_cmd\":").append(densityCmd)
+                .append(reloadCmd)
                 .append(",\"theme_cmd\":").append(themeCmd)
                 .append(",\"rotation\":").append(rotationAtSample)
                 .append(",\"rotation_cmd\":{\"done\":").append(rotationCmdDone)

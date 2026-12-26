@@ -3297,6 +3297,7 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
                 // own dev-loop controls (METRO5), not an attachable module.
                 let session_control = (ctl.module == "react_native"
                     && matches!(ctl.op.as_str(), "reload" | "dev_menu"))
+                    || (ctl.module == "app" && ctl.op == "reload")
                     || (ctl.module == "ui"
                         && matches!(
                             ctl.op.as_str(),
@@ -4040,14 +4041,15 @@ steps:
         assert!(KNOWN_NEEDS_ENV.contains(&"metro"));
     }
 
-    /// METRO5: the React Native dev-loop controls need no attached module;
-    /// anything else on `react_native` still does.
+    /// METRO5: the React Native dev-loop controls and the app reload need no
+    /// attached module; anything else on `react_native` and `app` still does.
     #[test]
     fn metro5_react_native_controls_need_no_attached_module() {
         let head = "version: 1\nname: rn-ctl\napp: a.apk\nisolation: process\ndisplay: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}\nexpectation: pass\nsteps:\n  - launch: {activity: a.b/.Main}\n";
         for step in [
             "{module: react_native, op: reload}",
             "{module: react_native, op: dev_menu, args: {metro_port: 8081}}",
+            "{module: app, op: reload, args: {apk: b.apk}, expect: {mode: swapped}}",
         ] {
             let yaml = format!("{head}  - service_ctl: {step}\n");
             Scenario::from_yaml_str(&yaml).unwrap_or_else(|error| panic!("{step}: {error:?}"));
@@ -4055,6 +4057,7 @@ steps:
         for step in [
             "{module: react_native, op: status}",
             "{module: react_native, op: detach}",
+            "{module: app, op: status}",
             "{module: sensors, op: reload}",
         ] {
             let yaml = format!("{head}  - service_ctl: {step}\n");

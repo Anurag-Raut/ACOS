@@ -2144,24 +2144,10 @@ fn execute_step(
             backend.set_settle_timeout(reset_step.settle_timeout_ms);
             match backend.reset(reset_step.scope) {
                 Ok(()) => {
-                    // A reset leaves the app in its initial state, i.e. a new
-                    // completed frame. Bind that frame as this step's
-                    // observation, so a following pure assertion describes the
-                    // post-reset state instead of the pre-reset frame (and a
-                    // frame-advancing ledger entry). If the backend cannot
-                    // observe after the reset (an untrusted run refuses the
-                    // guest-asserted tree), the reset itself still passed; only
-                    // the ledger stays where it was, so a later tree assertion
-                    // fails closed as usual.
                     let mut exec = StepExec::pass();
-                    if let Ok(observation) = backend.observe() {
-                        if let Some(failure) = observation_binding_error(backend.id(), &observation)
-                        {
-                            return failure;
-                        }
-                        if meaningful_error(&observation).is_none() {
-                            exec.observation = Some(observation);
-                        }
+                    match observe_new_state(backend) {
+                        Ok(observation) => exec.observation = observation,
+                        Err(failure) => return failure,
                     }
                     exec
                 }
@@ -2204,7 +2190,16 @@ fn execute_step(
             Capability::Environment,
             "call_activity_method requires an injected debug hook that this build does not provide",
         ),
-        StepRef::ServiceCtl(ctl) => service_ctl_step(backend, ctl),
+        StepRef::ServiceCtl(ctl) => {
+            let mut exec = service_ctl_step(backend, ctl);
+            if exec.status == Status::Pass && reloads_app(ctl) {
+                match observe_new_state(backend) {
+                    Ok(observation) => exec.observation = observation,
+                    Err(failure) => return failure,
+                }
+            }
+            exec
+        }
         StepRef::Record(record) => record_step(backend, record),
         StepRef::DevServer(dev) => dev_server_step(backend, dev_host, dev),
         StepRef::AssertJsError(assertion) => {
@@ -3121,6 +3116,28 @@ fn record_step(backend: &mut dyn Backend, record: &RecordStep) -> StepExec {
     }
 }
 
+/// Observe the app after a step that replaced its state (`reset`, a reload), so
+/// that a following pure assertion describes the new state and not the frame
+/// before the step. If the backend cannot observe (an untrusted run refuses the
+/// guest-asserted tree), the step itself still passed. The frame ledger then
+/// stays where it was, and a later tree assertion fails closed as usual.
+fn observe_new_state(
+    backend: &mut dyn Backend,
+) -> Result<Option<SessionObservation>, StepExec> {
+    let Ok(observation) = backend.observe() else {
+        return Ok(None);
+    };
+    match observation_binding_error(backend.id(), &observation) {
+        Some(failure) => Err(failure),
+        None => Ok(meaningful_error(&observation).is_none().then_some(observation)),
+    }
+}
+
+/// `service_ctl: {module: app, op: reload}`: the app shows a new build.
+fn reloads_app(ctl: &ServiceCtlStep) -> bool {
+    ctl.module == "app" && ctl.op == "reload"
+}
+
 /// ADR-0029 item 4: one `service_ctl` step (attach/detach/control).
 ///
 /// A backend without the capability answers `unsupported` (never a pass); a
@@ -3947,6 +3964,9 @@ fn settled_observation_error(
 /// Steps that establish (or deliberately wait for) a new completed frame. A pure
 /// assertion step must describe the frame one of these left behind.
 fn frame_advancing_step(step: &Step) -> bool {
+    if let Some(StepRef::ServiceCtl(ctl)) = step.as_step() {
+        return reloads_app(ctl);
+    }
     matches!(
         step.as_step(),
         Some(

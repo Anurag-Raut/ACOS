@@ -686,6 +686,8 @@
             time_cmd: None,
             locale_cmd: None,
             density_cmd: None,
+            reload_cmd: None,
+            reload: serde_json::Value::Null,
             theme_cmd: None,
             rotation: None,
             rotation_cmd: None,

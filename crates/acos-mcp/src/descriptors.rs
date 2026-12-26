@@ -1380,7 +1380,10 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              is the session's React Native dev-loop control (no attach): `op: reload` broadcasts \
              `<package>.RELOAD_APP_ACTION` (zero receivers is `UNSUPPORTED_RN`), `op: dev_menu` \
              sends `KEYCODE_MENU` (the dev menu without a shake); `args: {metro_port}` also sends \
-             Metro's `POST /reload` / `devMenu`. For `media.playback`: `op: set_microphone` \
+             Metro's `POST /reload` / `devMenu`. `module: app`, `op: reload` \
+             (`args: {apk}`, no attach) runs a new build of the session's app: `mode` is \
+             `swapped` (same process, state kept), `app_restarted` (data kept, `reason` says \
+             why) or `no_change`. For `media.playback`: `op: set_microphone` \
              (`args: {source?: \"silence\"|\"wav\", path?, loop?}`) selects silence or a WAV file \
              as the microphone source; the module must be attached (`profile: real`).",
             json!({
@@ -1388,8 +1391,8 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                 "additionalProperties": false,
                 "required": ["module", "op"],
                 "properties": {
-                    "module": {"type": "string", "minLength": 1, "description": "Module id (`intents`, `net.telephony`, `hw.biometric`, `hw.bluetooth`, `feedback.vibrator`)."},
-                    "op": {"type": "string", "minLength": 1, "description": "The module's control operation name (`open_url`, `pick_file`, `last`, `calls`, `sms`, `auth`, `scan`, ...)."},
+                    "module": {"type": "string", "minLength": 1, "description": "Module id (`app`, `intents`, `net.telephony`, `hw.biometric`, `hw.bluetooth`, `feedback.vibrator`)."},
+                    "op": {"type": "string", "minLength": 1, "description": "The module's control operation name (`reload`, `open_url`, `pick_file`, `last`, `calls`, `sms`, `auth`, `scan`, ...)."},
                     "args": {"type": "object", "description": "Op arguments (op-specific; see `acos_capabilities` modules[].controls)."},
                     "base": base.clone()
                 }

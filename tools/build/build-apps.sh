@@ -28,6 +28,7 @@
 #   fixtures/build/apps/launcher.apk   (LAUNCHER2: minimal HOME launcher system app)
 #   fixtures/build/apps/settings.apk   (LAUNCHER2: minimal Settings stub system app)
 #   fixtures/build/apps/settings-probe.apk (LAUNCHER2: Settings intent probe)
+#   fixtures/build/apps/hot-reload-*.apk (one app in several builds for `acos session reload`)
 #   fixtures/build/apps/jobs-probe.apk (JOBS: JobScheduler/AlarmManager state, framework-only)
 #   fixtures/build/apps/storage-probe.apk / storage-second.apk (W-STORAGE: MediaStore, shared storage, all-files)
 #   fixtures/build/apps/picker-probe.apk (W-STORAGE: PICK_IMAGES capture, tree picker refusal)
@@ -213,6 +214,36 @@ build_time_probe() {
     "$NDK_BIN/aarch64-linux-android26-clang" -shared -fPIC -O2 \
         -o "$jni_work/arm64-v8a/libtimeprobe.so" "$APPS_DIR/time-probe/jni/timeprobe.c"
     build_apk time-probe "$jni_work:lib"
+}
+
+# hot-reload: one app in several builds for `acos session reload`. `base` is
+# what a session starts with; each other build is `base` with some files
+# replaced, `all` is `members` and `resources` together.
+build_hot_reload() {
+    local apps="$APPS_DIR" sources="$BUILD_DIR/hot-reload-src" build
+    rm -rf "$sources"
+    for build in base body members resources all manifest; do
+        mkdir -p "$sources/hot-reload-$build"
+        cp -r "$apps/hot-reload/base/." "$sources/hot-reload-$build/"
+        case "$build" in
+            base) ;;
+            all)
+                cp -r "$apps/hot-reload/members/." "$apps/hot-reload/resources/." \
+                    "$sources/hot-reload-$build/"
+                ;;
+            *) cp -r "$apps/hot-reload/$build/." "$sources/hot-reload-$build/" ;;
+        esac
+        APPS_DIR="$sources" build_apk "hot-reload-$build"
+    done
+    if [ -n "${ACOS_BUILD_ONLY:-}" ]; then return 0; fi
+    local other="$BUILD_DIR/hot-reload-other.p12"
+    [ -f "$other" ] || keytool -genkeypair -keystore "$other" -storetype PKCS12 \
+        -alias "$KEY_ALIAS" -storepass "$KEY_PASS" -keyalg RSA -keysize 2048 \
+        -validity 3650 -dname "CN=Other Debug" || die "failed to create $other"
+    "$APKSIGNER" sign \
+        --ks "$other" \
+        --ks-pass "pass:$KEY_PASS" --ks-key-alias "$KEY_ALIAS" \
+        --out "$BUILD_DIR/hot-reload-other-signer.apk" "$BUILD_DIR/hot-reload-body.apk"
 }
 
 build_split_lab() {
@@ -494,6 +525,8 @@ if [ -n "${ACOS_APP_ONLY:-}" ]; then
             build_time_probe
         elif [ "$app" = "split-lab" ]; then
             build_split_lab
+        elif [[ "$app" == hot-reload* ]]; then
+            build_hot_reload
         elif [ "$app" = "hello-jni" ] || [ "$app" = "hello-jni-arm64" ] || [ "$app" = "hello-jni-arm32" ]; then
             build_hello_jni
         elif [ "$app" = "arm64-probe" ]; then
@@ -755,6 +788,8 @@ build_apk widget-probe
 APP_TARGET_SDK=35 build_apk insets-probe
 
 build_split_lab
+
+build_hot_reload
 
 # --- optional device smoke test ---------------------------------------------
 # Opt-in only (2026-11-12): a physical phone may be attached (the owner's own

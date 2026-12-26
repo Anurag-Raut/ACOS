@@ -777,6 +777,7 @@
             .arg(src_dir.join("dev/acos/art/SoftwareKeyStore.java"))
             .arg(src_dir.join("dev/acos/art/RenderNat.java"))
             .arg(src_dir.join("dev/acos/art/ViewChildren.java"))
+            .arg(src_dir.join("dev/acos/art/HotReload.java"))
             .arg(src_dir.join("dev/acos/art/Nat.java"))
             .arg(&driver)
             .output()

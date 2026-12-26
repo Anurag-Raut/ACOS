@@ -4660,6 +4660,12 @@ pub(crate) fn launch_session(
             Duration::from_secs(opts.idle_kill_secs),
             &primary_layout.abi,
             primary_translated,
+            &mut crate::hot_reload::Reloader::new(
+                root.clone(),
+                apk.clone(),
+                package_dir.clone(),
+                package.clone(),
+            ),
         );
         // The session is over however it ended: nothing serves the viewer's
         // staged uploads any more.
@@ -5427,6 +5433,9 @@ struct ProbeSample {
     /// The guest's finished/failed LOCALE, DENSITY and THEME command counters.
     locale_cmd: Option<GuestCmdCounters>,
     density_cmd: Option<GuestCmdCounters>,
+    /// The RELOAD command counters and what the last one did.
+    reload_cmd: Option<GuestCmdCounters>,
+    reload: serde_json::Value,
     theme_cmd: Option<GuestCmdCounters>,
     /// U3: the rotation the guest had applied when it walked this sample.
     rotation: Option<u8>,
@@ -5584,6 +5593,94 @@ fn config_refusal(cmd: &str, code: &str, error: &str) -> serde_json::Value {
         "ok": false, "cmd": cmd, "code": code, "error": error,
         "rollback": {"session_controller": "restored", "guest": "unknown"},
     })
+}
+
+/// `reload`: put the APK `apk` into the running guest. A reply with
+/// `mode: "restart"` changed nothing that a new process would keep: the caller
+/// must start the app again with the new APK, for the given `reason`.
+#[allow(clippy::too_many_arguments)]
+fn reload_guest(
+    request: &serde_json::Value,
+    reloader: &mut crate::hot_reload::Reloader,
+    writer: Option<&mut GuestProbeChannel>,
+    sent: &mut u64,
+    probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+    live: &acos_services::registry::LiveHandles,
+    exited: impl FnMut() -> Option<std::process::ExitStatus>,
+    wait: Duration,
+) -> serde_json::Value {
+    let refuse = |code: &str, error: String| {
+        serde_json::json!({"ok": false, "cmd": "reload", "code": code, "error": error})
+    };
+    let Some(apk) = request.get("apk").and_then(|v| v.as_str()).map(Path::new) else {
+        return refuse("BAD_REQUEST", "reload needs the path of the new `apk`".into());
+    };
+    let started = Instant::now();
+    let changes = match reloader.compare(apk) {
+        Ok(changes) => changes,
+        Err((code, error)) => return refuse(code, error),
+    };
+    let compare_ms = started.elapsed().as_millis() as u64;
+    let mut reply = serde_json::json!({
+        "ok": true, "cmd": "reload", "mode": "no_change",
+        "classes_changed": changes.classes.len(),
+        "classes_added": changes.classes_added,
+        "resources_changed": changes.resources_changed,
+        "activity_recreated": false,
+        "timing_ms": {"compare": compare_ms},
+    });
+    if changes.is_empty() {
+        return reply;
+    }
+    let restart = |mut reply: serde_json::Value, reason: String| {
+        reply["mode"] = "restart".into();
+        reply["reason"] = reason.into();
+        reply
+    };
+    if let Some(reason) = &changes.restart {
+        return restart(reply, reason.clone());
+    }
+    if live.top_process.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+        return restart(reply, "another process of the session is in the foreground".into());
+    }
+    let Some(writer) = writer else {
+        return restart(reply, "the guest has no control pipe".into());
+    };
+    let staging = Instant::now();
+    let dir = match reloader.stage(apk, &changes) {
+        Ok(dir) => dir,
+        Err(error) => return restart(reply, format!("staging the new APK failed: {error}")),
+    };
+    reply["timing_ms"]["stage"] = (staging.elapsed().as_millis() as u64).into();
+    let swapping = Instant::now();
+    let outcome = send_config_command(
+        writer,
+        &format!("RELOAD {dir}"),
+        sent,
+        probe_state,
+        |sample| sample.reload_cmd.as_ref(),
+        exited,
+        wait,
+    );
+    reply["timing_ms"]["swap"] = (swapping.elapsed().as_millis() as u64).into();
+    let sample = match outcome {
+        Ok(sample) => sample,
+        Err((_, error)) => {
+            let reason = error.rsplit_once("java.lang.IllegalStateException: ").map(|(_, why)| why);
+            return restart(reply, reason.unwrap_or(&error).to_string());
+        }
+    };
+    if let Err(error) = reloader.commit(&changes) {
+        eprintln!("acos-art: launch: reload: removing the previous files failed: {error}");
+    }
+    reply["mode"] = "swapped".into();
+    reply["classes_redefined"] = sample.reload["classes_redefined"].clone();
+    reply["activity_recreated"] = (sample.reload["activities"].as_u64() > Some(0)).into();
+    reply["probe_seq"] = sample.seq.into();
+    reply["frame_seq"] = latest_generation(live).into();
+    attach_probe_activity(&mut reply, sample.activity.as_deref());
+    reply["tree"] = sample.tree;
+    reply
 }
 
 /// Carry the sampled process's resumed Activity on a reply so the CLI session
@@ -7519,6 +7616,8 @@ fn drain_tee_lines<R: std::io::Read>(
                     let time_cmd = value.get("time_cmd").and_then(GuestCmdCounters::parse);
                     let locale_cmd = value.get("locale_cmd").and_then(GuestCmdCounters::parse);
                     let density_cmd = value.get("density_cmd").and_then(GuestCmdCounters::parse);
+                    let reload_cmd = value.get("reload_cmd").and_then(GuestCmdCounters::parse);
+                    let reload = value.get("reload").cloned().unwrap_or_default();
                     let theme_cmd = value.get("theme_cmd").and_then(GuestCmdCounters::parse);
                     let rotation = value
                         .get("rotation")
@@ -7617,6 +7716,8 @@ fn drain_tee_lines<R: std::io::Read>(
                             time_cmd,
                             locale_cmd,
                             density_cmd,
+                            reload_cmd,
+                            reload,
                             theme_cmd,
                             rotation,
                             rotation_cmd,
@@ -14042,6 +14143,7 @@ fn interactive_serve(
     idle_kill: Duration,
     run_abi: &str,
     translated: bool,
+    reloader: &mut crate::hot_reload::Reloader,
 ) -> std::io::Result<SessionEnd> {
     let mut evidence: Vec<serde_json::Value> = Vec::new();
     let mut captures = 0u64;
@@ -14064,6 +14166,7 @@ fn interactive_serve(
     let mut time_failed_seen: u64 = 0;
     let mut locale_cmds_sent: u64 = 0;
     let mut density_cmds_sent: u64 = 0;
+    let mut reload_cmds_sent: u64 = 0;
     let mut theme_cmds_sent: u64 = 0;
     let mut pending_split_focus: Option<(String, String)> = None;
     let startup_deadline = started + startup_budget;
@@ -15734,6 +15837,20 @@ fn interactive_serve(
                         evidence.push(reply);
                     }
                 }
+            }
+            "reload" => {
+                let reply = reload_guest(
+                    &request,
+                    reloader,
+                    guest_stdin.as_mut(),
+                    &mut reload_cmds_sent,
+                    probe_state,
+                    live,
+                    || child.try_wait().ok().flatten(),
+                    frame_wait,
+                );
+                protocol_write(&reply);
+                evidence.push(reply);
             }
             "set_density" => {
                 let Some(dpi) = request
@@ -19023,6 +19140,7 @@ fn build_launch_guest(root: &ArtRoot) -> Result<PathBuf> {
     fs::create_dir_all(&out_dir)?;
     let sources = [
         src_dir.join("dev/acos/art/LaunchMain.java"),
+        src_dir.join("dev/acos/art/HotReload.java"),
         // The software AndroidKeyStore provider (installed by LaunchMain.main,
         // the way the zygote installs the real one before app code).
         src_dir.join("dev/acos/art/SoftwareKeyStore.java"),
