@@ -5,6 +5,8 @@ const DP_TYPE: (i32, i32, i32, i32, [u8; 6]) =
     (0x7261_676f, 0x6d75, 0x7369, 0x6364, [0x28, 0xe2, 0xfd, 0x3a, 0xc3, 0x9e]);
 const EQUALIZER_TYPE: (i32, i32, i32, i32, [u8; 6]) =
     (0x0bed_4300, 0xddd6, 0x11db, 0x8f34, [0x00, 0x02, 0xa5, 0xd5, 0xc5, 0x1b]);
+const BASS_BOOST_TYPE: (i32, i32, i32, i32, [u8; 6]) =
+    (0x0634_f220, 0xddd4, 0x11db, 0xa0fc, [0x00, 0x02, 0xa5, 0xd5, 0xc5, 0x1b]);
 const NULL_TYPE: (i32, i32, i32, i32, [u8; 6]) =
     (0xec71_78ec_u32 as i32, 0xe5e1, 0x4432, 0xa3f4, [0x46, 0x57, 0xe6, 0x79, 0x52, 0x10]);
 
@@ -315,13 +317,17 @@ fn only_dynamics_processing_exists_and_a_refusal_names_the_effect() {
         p
     };
     let (_, mut rep) = ask(TX_AF_QUERY_NUMBER_EFFECTS, &mut token()).unwrap();
-    assert_eq!(rep.read_int32().unwrap(), 1);
-    for (index, exception) in [(0, 0), (1, EX_SERVICE_SPECIFIC)] {
+    assert_eq!(rep.read_int32().unwrap(), 2);
+    for (index, exception) in [(0, 0), (1, 0), (2, EX_SERVICE_SPECIFIC)] {
         let mut req = token();
         req.write_int32(index);
         assert_eq!(ask(TX_AF_QUERY_EFFECT, &mut req).unwrap().0, exception);
     }
-    for (kind, exception) in [(DP_TYPE, 0), (EQUALIZER_TYPE, EX_SERVICE_SPECIFIC)] {
+    for (kind, exception) in [
+        (DP_TYPE, 0),
+        (EQUALIZER_TYPE, 0),
+        (BASS_BOOST_TYPE, EX_SERVICE_SPECIFIC),
+    ] {
         let mut req = token();
         write_uuid(&mut req, NULL_TYPE);
         write_uuid(&mut req, kind);
@@ -334,10 +340,78 @@ fn only_dynamics_processing_exists_and_a_refusal_names_the_effect() {
         };
         assert!(method.contains(name), "{method}");
     };
-    let mut req = effect_request(EQUALIZER_TYPE, 1, 0, None, false);
-    refused(ask(TX_AF_CREATE_EFFECT, &mut req).err().unwrap(), "Equalizer");
+    let mut req = effect_request(BASS_BOOST_TYPE, 1, 0, None, false);
+    refused(ask(TX_AF_CREATE_EFFECT, &mut req).err().unwrap(), "BassBoost");
+    acos_parcel::push_calling_identity(10_042, 4242);
     let mut req = effect_request(DP_TYPE, 0, 0, None, false);
-    refused(ask(TX_AF_CREATE_EFFECT, &mut req).err().unwrap(), "session 0");
+    let session0 = ask(TX_AF_CREATE_EFFECT, &mut req).unwrap().0;
+    acos_parcel::clear_calling_identity();
+    assert_eq!(session0, EX_SERVICE_SPECIFIC);
     let mut req = effect_request(DP_TYPE, -1, 0, None, false);
     assert_eq!(ask(TX_AF_CREATE_EFFECT, &mut req).unwrap().0, EX_SERVICE_SPECIFIC);
+}
+
+#[test]
+fn equalizer_round_trips_presets_and_band_levels_without_processing() {
+    let (mut reg, mut host) = attached(Profile::Real);
+    let af = host.check_service(AUDIO_FLINGER_NAME).unwrap().unwrap();
+    let mut req = effect_request(EQUALIZER_TYPE, 7, 0, None, false);
+    let mut rep = Parcel::new();
+    host.transact(af, TX_AF_CREATE_EFFECT, &mut req, &mut rep, 0).unwrap();
+    rep.set_data_position(0);
+    assert_eq!(rep.read_int32().unwrap(), 0);
+    assert!(rep.read_parcelable_marker().unwrap());
+    let _len = rep.read_int32().unwrap();
+    let _id = rep.read_int32().unwrap();
+    assert!(!rep.read_bool().unwrap());
+    let binder = rep.read_strong_binder().unwrap().unwrap();
+
+    let eq_cmd = |param: &[u32], val_bytes: &[u8], vsize: u32| -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend(0u32.to_le_bytes());
+        buf.extend((param.len() as u32 * 4).to_le_bytes());
+        buf.extend(vsize.to_le_bytes());
+        for w in param {
+            buf.extend(w.to_le_bytes());
+        }
+        buf.extend(val_bytes);
+        buf
+    };
+
+    let (status, out) = command(&mut host, binder, 8, &eq_cmd(&[0], &[], 2), 64);
+    assert_eq!(status, 0);
+    assert_eq!(u16::from_le_bytes([out[16], out[17]]), 5);
+
+    let (status, out) = command(
+        &mut host,
+        binder,
+        5,
+        &eq_cmd(&[6], &3u16.to_le_bytes(), 2),
+        4,
+    );
+    assert_eq!(status, 0);
+    assert_eq!(i32::from_le_bytes(out[..4].try_into().unwrap()), 0);
+
+    let (status, out) = command(&mut host, binder, 8, &eq_cmd(&[6], &[], 2), 64);
+    assert_eq!(status, 0);
+    assert_eq!(u16::from_le_bytes([out[16], out[17]]), 3);
+
+    let (status, out) = command(
+        &mut host,
+        binder,
+        5,
+        &eq_cmd(&[2, 1], &400i16.to_le_bytes(), 2),
+        4,
+    );
+    assert_eq!(status, 0);
+    assert_eq!(i32::from_le_bytes(out[..4].try_into().unwrap()), 0);
+
+    let (status, out) = command(&mut host, binder, 8, &eq_cmd(&[2, 1], &[], 2), 64);
+    assert_eq!(status, 0);
+    assert_eq!(i16::from_le_bytes([out[20], out[21]]), 400);
+
+    assert_eq!(effect_tx(&mut host, binder, 1), 0);
+    let status = reg.control(&mut host, MODULE_ID, "status", &json!({})).unwrap();
+    let fidelity = status["fidelity"].as_str().unwrap();
+    assert!(fidelity.contains("effects-unprocessed:Equalizer"), "{fidelity}");
 }
