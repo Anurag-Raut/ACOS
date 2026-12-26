@@ -1,6 +1,6 @@
 # ACOS — Status
 
-**As of 2026-12-26, HEAD `4b98b14c2` (v0.12.0 development, branch `release/0.12.0`)**
+**As of 2026-12-26, HEAD `6ef174394` (v0.12.0 development, branch `release/0.12.0`)**
 
 ## v0.12.0 hot reload and ARM round 2 (2026-12-26)
 
@@ -11,6 +11,9 @@
 - **Live view:** one box for each paragraph and link of a long `TextView`.
   Compose texts have no such boxes yet. Evidence:
   `results/handoff/V012-TEXT-BOXES/REPORT.md`.
+- **Web pages in apps:** a CSS or JS change from a dev server shows in the picture
+  in about 0.3 s without a page reload. The live view shows the React Native
+  `testID`. Evidence: `results/handoff/V012-LIVE-WEB/REPORT.md`.
 - **ARM-only apps:** two sets of 30 apps. ACOS works on 43 of 60. Of the 39 apps
   that work on the emulator, 35 work on ACOS (90 %). Isolated services run in
   their own process. Evidence: `results/handoff/V012-ARM/REPORT.md`.
