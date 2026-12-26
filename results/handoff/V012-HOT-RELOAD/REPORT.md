@@ -103,3 +103,7 @@ now sets ART's own JDWP permission before it attaches.
 
 ## Tests
 
+Crate tests on the feature branch: `acos-protocol` 186, `acos-verify` 292,
+`acos-mcp` 204, `acos-cli` 631 and `acos-art` 460 passed. The failures were missing
+prerequisites of that checkout (testlab APKs, corpus APK, `net-echo-server.apk`,
+live hostile run) and one `shared_mount` test that passed in the next run.
