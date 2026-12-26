@@ -98,8 +98,10 @@ def suggested_version(entry):
     )
 
 
-def is_arm_only(version):
+def is_arm_only(version, require_arm64=False):
     native = (version.get("manifest") or {}).get("nativecode") or []
+    if require_arm64:
+        return "arm64-v8a" in native and "x86_64" not in native
     return bool(native) and "x86_64" not in native
 
 
@@ -177,6 +179,8 @@ def main(argv=None):
     parser.add_argument("--apk-dir", default=str(REPO / ".cache/compat-apks-new"))
     parser.add_argument("--old-manifest", default=str(HERE / "apps.tsv"))
     parser.add_argument("--seed", type=int, default=SEED)
+    parser.add_argument("--arm-only", action="store_true",
+                        help="select only apps with arm64-v8a native code and no x86_64")
     parser.add_argument("--count", type=int, default=100)
     parser.add_argument("--timeout", type=int, default=180)
     parser.add_argument("--stats-out")
@@ -237,11 +241,18 @@ def main(argv=None):
             continue
         after_base[pkg] = (entry, version)
 
-    arm_only = [pkg for pkg, (_entry, version) in after_base.items() if is_arm_only(version)]
-    eligible = {
-        pkg: item for pkg, item in after_base.items()
-        if not is_arm_only(item[1])
-    }
+    arm_only = [
+        pkg for pkg, (_entry, version) in after_base.items()
+        if is_arm_only(version, args.arm_only)
+    ]
+    if args.arm_only:
+        eligible = {pkg: item for pkg, item in after_base.items()
+                    if is_arm_only(item[1], True)}
+    else:
+        eligible = {
+            pkg: item for pkg, item in after_base.items()
+            if not is_arm_only(item[1])
+        }
     stats["counts"] = {
         "after_base_filters": len(after_base),
         "arm_only_dropped": len(arm_only),

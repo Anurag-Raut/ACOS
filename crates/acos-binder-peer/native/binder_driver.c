@@ -200,10 +200,6 @@ static void* __attribute__((noinline)) crash_install(void);
 // (see E2D §1: Build.VERSION.<clinit> indexes SUPPORTED_ABIS[0]; a failure is
 // sticky and poisons Resources/ActivityThread/anything touching Build).
 static const struct { const char* key; const char* value; } kProps[] = {
-        {"ro.product.cpu.abilist", "x86_64,x86"},
-        {"ro.product.cpu.abilist64", "x86_64"},
-        {"ro.product.cpu.abilist32", "x86"},
-        {"ro.product.cpu.abi", "x86_64"},
         {"ro.build.version.sdk", "34"},
         {"ro.build.version.release", "14"},
         {"ro.build.version.release_or_codename", "14"},
@@ -223,7 +219,6 @@ static const struct { const char* key; const char* value; } kProps[] = {
         {"ro.product.manufacturer", "acos"},
         {"ro.zygote", "zygote64"},
         {"ro.hardware", "ranchu"},
-        {"ro.opengles.version", "196610"},
         {"debug.trace.atrace", "0"},
         {"persist.sys.locale", "en-US"},
         {"ro.kernel.qemu", "0"},
@@ -2934,8 +2929,8 @@ static int acos_parse_hex(const char** p, unsigned long* out) {
     return 1;
 }
 
-static int acos_maps_parse(const char* line, unsigned long* start, unsigned long* end,
-                           char perms[5], const char** path) {
+static int acos_maps_parse_off(const char* line, unsigned long* start, unsigned long* end,
+                               char perms[5], unsigned long* file_off, const char** path) {
     const char* p = line;
     if (!acos_parse_hex(&p, start) || *p != '-') return 0;
     p++;
@@ -2949,13 +2944,22 @@ static int acos_maps_parse(const char* line, unsigned long* start, unsigned long
     perms[i] = 0;
     if (i == 0) return 0;
     p += i;
-    for (int f = 0; f < 3; f++) {
+    while (*p == ' ') p++;
+    unsigned long off = 0;
+    if (!acos_parse_hex(&p, &off)) return 0;
+    if (file_off) *file_off = off;
+    for (int f = 0; f < 2; f++) {
         while (*p == ' ') p++;
         while (*p != ' ' && *p != '\0') p++;
     }
     while (*p == ' ') p++;
     *path = p;
     return 1;
+}
+
+static int acos_maps_parse(const char* line, unsigned long* start, unsigned long* end,
+                           char perms[5], const char** path) {
+    return acos_maps_parse_off(line, start, end, perms, NULL, path);
 }
 
 static int acos_range_mapped(unsigned long start, unsigned long len, int need_write) {
@@ -3087,6 +3091,112 @@ ssize_t process_vm_readv(pid_t pid, const struct iovec* local_iov, unsigned long
     return (ssize_t)copied;
 }
 
+static int acos_fault_lib_rank(const char* path) {
+    if (path == NULL || path[0] != '/') return 0;
+    if (strstr(path, ".so") == NULL && strstr(path, ".apk") == NULL) return 0;
+    if (strstr(path, "libartshim.so") != NULL || strstr(path, "librender_shim.so") != NULL ||
+        strstr(path, "libndk_translation.so") != NULL || strstr(path, "libsigchain.so") != NULL ||
+        strstr(path, "libart.so") != NULL) {
+        return 0;
+    }
+    if (strncmp(path, "/data/", 6) == 0) return 3;
+    if (strstr(path, "/arm64/") != NULL) return 2;
+    return 1;
+}
+
+static int acos_find_fault_lib(void* context, char* lib_out, size_t lib_cap,
+                               unsigned long* pc_out, unsigned long* off_out) {
+    if (lib_out == NULL || lib_cap == 0) return 0;
+    lib_out[0] = 0;
+    if (pc_out) *pc_out = 0;
+    if (off_out) *off_out = 0;
+#if defined(__x86_64__)
+    if (context == NULL) return 0;
+    ucontext_t* uc = (ucontext_t*)context;
+    unsigned long rip = (unsigned long)uc->uc_mcontext.gregs[REG_RIP];
+    unsigned long cands[96];
+    size_t ncands = 0;
+    const int reg_ids[] = {
+        REG_RCX, REG_RBX, REG_RDI, REG_RSI, REG_RAX, REG_RDX,
+        REG_R8, REG_R9, REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15
+    };
+    for (size_t i = 0; i < sizeof(reg_ids) / sizeof(reg_ids[0]) && ncands < 96; i++) {
+        unsigned long v = (unsigned long)uc->uc_mcontext.gregs[reg_ids[i]];
+        if (v >= 0x10000UL) cands[ncands++] = v;
+    }
+    unsigned long rbp = (unsigned long)uc->uc_mcontext.gregs[REG_RBP];
+    if (rbp >= 0x10000UL && acos_range_mapped(rbp, 512, 0)) {
+        for (size_t off = 0; off < 512 && ncands < 96; off += 8) {
+            unsigned long v = 0;
+            memcpy(&v, (const void*)(uintptr_t)(rbp + off), sizeof(v));
+            if (v >= 0x10000UL && (v & 3UL) == 0) cands[ncands++] = v;
+        }
+    }
+    int fd = acos_maps_open();
+    if (fd < 0) return 0;
+    char rbuf[1024];
+    char line[512];
+    size_t pos = 0, got = 0;
+    int best_rank = 0;
+    int rip_found = 0;
+    unsigned long rip_off = 0;
+    char rip_lib[256] = {0};
+    unsigned long best_pc = 0, best_off = 0;
+    char best_lib[256] = {0};
+    while (acos_maps_next_line(fd, line, sizeof(line), rbuf, sizeof(rbuf), &pos, &got)) {
+        unsigned long ms, me, moff;
+        char perms[5];
+        const char* path;
+        if (!acos_maps_parse_off(line, &ms, &me, perms, &moff, &path)) continue;
+        if (perms[0] != 'r' || path[0] != '/') continue;
+        int rank = acos_fault_lib_rank(path);
+        if (rank == 0) continue;
+        if (!rip_found && rip >= ms && rip < me) {
+            rip_found = 1;
+            rip_off = moff + (rip - ms);
+            snprintf(rip_lib, sizeof(rip_lib), "%s", path);
+        }
+        if (rank > best_rank) {
+            for (size_t i = 0; i < ncands; i++) {
+                if (cands[i] >= ms && cands[i] < me) {
+                    best_rank = rank;
+                    best_pc = cands[i];
+                    best_off = moff + (cands[i] - ms);
+                    snprintf(best_lib, sizeof(best_lib), "%s", path);
+                    break;
+                }
+            }
+        }
+    }
+    syscall(__NR_close, fd);
+    const char* chosen = NULL;
+    unsigned long chosen_pc = 0, chosen_off = 0;
+    if (rip_found) {
+        chosen = rip_lib;
+        chosen_pc = rip;
+        chosen_off = rip_off;
+    } else if (best_rank > 0) {
+        chosen = best_lib;
+        chosen_pc = best_pc;
+        chosen_off = best_off;
+    }
+    if (chosen == NULL) return 0;
+    size_t n = 0;
+    while (chosen[n] != '\0' && n + 1 < lib_cap) {
+        char c = chosen[n];
+        if (c == '"' || c == '\\' || (unsigned char)c < 0x20 || (unsigned char)c >= 0x7f) c = '?';
+        lib_out[n++] = c;
+    }
+    lib_out[n] = 0;
+    if (pc_out) *pc_out = chosen_pc;
+    if (off_out) *off_out = chosen_off;
+    return n > 0 ? 1 : 0;
+#else
+    (void)context;
+    return 0;
+#endif
+}
+
 // The handler ART/sigchain calls for a fault ART did not claim. Returns 0
 // ("not handled") so the chain continues: the process must still die of its own
 // signal, and the launcher's taxonomy must not change.
@@ -3117,12 +3227,26 @@ static int acos_crash_handler(int sig, siginfo_t* info, void* context) {
                          sig == SIGFPE || sig == SIGTRAP)) {
         addr = (unsigned long)info->si_addr;
     }
-    char line[320];
-    int n = snprintf(line, sizeof(line),
+    char fault_lib[256] = {0};
+    unsigned long fault_pc = 0, fault_off = 0;
+    int has_lib = acos_find_fault_lib(context, fault_lib, sizeof(fault_lib), &fault_pc, &fault_off);
+    char line[768];
+    int n;
+    if (has_lib) {
+        n = snprintf(line, sizeof(line),
+                     "ACOSCRASH {\"source\":\"acos-shim\",\"signal\":%d,\"code\":%ld,"
+                     "\"fault_addr\":\"0x%lx\",\"fault_pc\":\"0x%lx\","
+                     "\"fault_lib\":\"%s\",\"fault_offset\":\"0x%lx\","
+                     "\"pid\":%ld,\"tid\":%ld,\"thread\":\"%s\"}\n",
+                     sig, code, addr, fault_pc, fault_lib, fault_off,
+                     (long)getpid(), (long)gettid(), thread_name);
+    } else {
+        n = snprintf(line, sizeof(line),
                      "ACOSCRASH {\"source\":\"acos-shim\",\"signal\":%d,\"code\":%ld,"
                      "\"fault_addr\":\"0x%lx\",\"pid\":%ld,\"tid\":%ld,"
                      "\"thread\":\"%s\"}\n",
                      sig, code, addr, (long)getpid(), (long)gettid(), thread_name);
+    }
     if (n > 0) {
         acos_crash_write(line, (size_t)(n < (int)sizeof(line) ? n : (int)sizeof(line) - 1));
     }

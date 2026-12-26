@@ -706,11 +706,8 @@ pub fn run(args: VerifyArgs) -> ExitCode {
             .iter()
             .find_map(|s| s.set_locale.as_ref().map(|l| l.locale.clone()))
             .unwrap_or_else(|| "en".to_string());
-        let selector = acos_apk::SplitSelector {
-            abi: acos_apk::HOST_ABI.to_string(),
-            density_dpi,
-            locale,
-        };
+        let abi_policy = crate::root::abi_policy();
+        let selector = acos_apk::SplitSelector::from_policy(&abi_policy, density_dpi, locale);
         match acos_apk::resolve_package_inputs(
             &inputs,
             &selector,

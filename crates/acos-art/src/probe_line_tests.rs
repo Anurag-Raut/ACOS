@@ -31,6 +31,8 @@
                 guest_launch: self.guest_launch.clone(),
                 process_instances: self.process_instances.clone(),
                 stdout_eof: Arc::clone(&self.stdout_eof),
+                stderr_eof: Arc::clone(&self.stderr_eof),
+                native_crash_lines: self.native_crash_lines.clone(),
                 oversized_lines: self.oversized_lines,
                 bad_probe_lines: self.bad_probe_lines,
                 trace: None,

@@ -547,6 +547,17 @@ pub static SPECS: &[ParcelableSpec] = &[
     // (ACOS sends the null set, `-1`) and the past-certificate `Signature[]`
     // (the proof-of-rotation lineage, which `acos-apk` does not parse: null).
     ParcelableSpec {
+        class: "android.content.pm.ConfigurationInfo",
+        fields: &[
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
+        ],
+        verification: Verification::Full,
+    },
+    ParcelableSpec {
         class: "android.content.pm.SigningDetails",
         fields: &[
             FieldOp::Bool,      // isUnknown

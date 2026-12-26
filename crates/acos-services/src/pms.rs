@@ -195,6 +195,12 @@ pub struct AppInfo {
     pub credential_protected_data_dir: String,
     /// `nativeLibraryDir`.
     pub native_library_dir: String,
+    /// `ApplicationInfo.secondaryNativeLibraryDir`.
+    pub secondary_native_library_dir: Option<String>,
+    /// `ApplicationInfo.nativeLibraryRootDir`.
+    pub native_library_root_dir: Option<String>,
+    /// `ApplicationInfo.nativeLibraryRootRequiresIsa`.
+    pub native_library_root_requires_isa: bool,
     /// uid.
     pub uid: i32,
     /// flags.
@@ -230,6 +236,8 @@ pub struct AppInfo {
     pub split_class_loader_names: Option<Vec<Option<String>>>,
     /// `ApplicationInfo.primaryCpuAbi`.
     pub primary_cpu_abi: Option<String>,
+    /// `ApplicationInfo.secondaryCpuAbi`.
+    pub secondary_cpu_abi: Option<String>,
     /// `ApplicationInfo.sharedLibraryFiles`.
     pub shared_library_files: Vec<String>,
     /// `targetSandboxVersion`.
@@ -295,6 +303,9 @@ impl AppInfo {
             device_protected_data_dir: format!("/data/user_de/{FIXTURE_USER}/{package}"),
             credential_protected_data_dir: format!("/data/user/{FIXTURE_USER}/{package}"),
             native_library_dir,
+            secondary_native_library_dir: None,
+            native_library_root_dir: None,
+            native_library_root_requires_isa: false,
             uid,
             flags,
             private_flags: {
@@ -321,6 +332,7 @@ impl AppInfo {
             split_dependencies: None,
             split_class_loader_names: None,
             primary_cpu_abi: None,
+            secondary_cpu_abi: None,
             shared_library_files: Vec::new(),
             target_sandbox_version: 2,
             meta_data: manifest.application.meta_data.clone(),
@@ -341,6 +353,9 @@ impl AppInfo {
             device_protected_data_dir: "/data/user_de/0/dev.acos.fixtures.helloviews".into(),
             credential_protected_data_dir: "/data/user/0/dev.acos.fixtures.helloviews".into(),
             native_library_dir: "/data/app/lib/x86_64".into(),
+            secondary_native_library_dir: None,
+            native_library_root_dir: None,
+            native_library_root_requires_isa: false,
             uid: FIXTURE_UID,
             flags: 0,
             private_flags: 0,
@@ -358,6 +373,7 @@ impl AppInfo {
             split_dependencies: None,
             split_class_loader_names: None,
             primary_cpu_abi: None,
+            secondary_cpu_abi: None,
             shared_library_files: Vec::new(),
             target_sandbox_version: 2,
             meta_data: Vec::new(),
@@ -418,11 +434,11 @@ impl AppInfo {
                     None => Value::Skipped,
                 },
                 Value::Str8(Some(self.native_library_dir.clone())),
-                Value::Str8(None), // secondaryNativeLibraryDir
-                Value::Str8(None), // nativeLibraryRootDir
-                Value::Int(0),     // nativeLibraryRootRequiresIsa
+                Value::Str8(self.secondary_native_library_dir.clone()),
+                Value::Str8(self.native_library_root_dir.clone()),
+                Value::Int(i32::from(self.native_library_root_requires_isa)),
                 Value::Str8(self.primary_cpu_abi.clone()),
-                Value::Str8(None), // secondaryCpuAbi
+                Value::Str8(self.secondary_cpu_abi.clone()),
                 Value::StringArray(strings(&self.resource_dirs)),
                 Value::StringArray(None), // overlayPaths
                 Value::Str8(None),        // seInfo
@@ -505,7 +521,14 @@ impl AppInfo {
                 _ => None,
             },
             native_library_dir: f.get(30)?.as_str()?.to_string(),
+            secondary_native_library_dir: f
+                .get(31)
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            native_library_root_dir: f.get(32).and_then(Value::as_str).map(str::to_string),
+            native_library_root_requires_isa: f.get(33)?.as_int()? != 0,
             primary_cpu_abi: f.get(34).and_then(Value::as_str).map(str::to_string),
+            secondary_cpu_abi: f.get(35).and_then(Value::as_str).map(str::to_string),
             resource_dirs: string_array(f.get(36)),
             shared_library_files: string_array(f.get(40)),
             data_dir: f.get(42)?.as_str()?.to_string(),
@@ -1781,6 +1804,23 @@ impl InstalledPackage {
         splits: &[(PathBuf, &acos_apk::Apk, Option<String>)],
         uid: i32,
     ) -> Result<Self> {
+        Self::from_opened_with_splits_policy(
+            path,
+            apk,
+            splits,
+            uid,
+            &acos_apk::AbiPolicy::x86_64_only(),
+        )
+    }
+
+    /// [`Self::from_opened_with_splits`] under the session's resolved ABI policy.
+    pub fn from_opened_with_splits_policy(
+        path: impl AsRef<Path>,
+        apk: &acos_apk::Apk,
+        splits: &[(PathBuf, &acos_apk::Apk, Option<String>)],
+        uid: i32,
+        policy: &acos_apk::AbiPolicy,
+    ) -> Result<Self> {
         let path = path.as_ref();
         let manifest = apk
             .manifest()
@@ -1788,10 +1828,12 @@ impl InstalledPackage {
         let file_sha256 = crate::modules::gms::is_microg_package(&manifest.package)
             .then(|| Sha256::digest(apk.raw_bytes()).into());
         let mut app = AppInfo::from_manifest(&manifest, path, uid);
-        let mut has_host_native = apk
+        let mut package_abis: std::collections::BTreeSet<String> = apk
             .native_libs
-            .get(acos_apk::HOST_ABI)
-            .is_some_and(|libs| !libs.is_empty());
+            .iter()
+            .filter(|(_, libs)| !libs.is_empty())
+            .map(|(abi, _)| abi.clone())
+            .collect();
 
         let mut split_entries: Vec<(PathBuf, &acos_apk::Apk, Option<String>, acos_apk::Manifest)> =
             Vec::with_capacity(splits.len());
@@ -1799,13 +1841,13 @@ impl InstalledPackage {
             let split_manifest = split_apk
                 .manifest()
                 .map_err(|e| ServiceError::Internal(format!("split manifest {}: {e}", split_path.display())))?;
-            if split_apk
-                .native_libs
-                .get(acos_apk::HOST_ABI)
-                .is_some_and(|libs| !libs.is_empty())
-            {
-                has_host_native = true;
-            }
+            package_abis.extend(
+                split_apk
+                    .native_libs
+                    .iter()
+                    .filter(|(_, libs)| !libs.is_empty())
+                    .map(|(abi, _)| abi.clone()),
+            );
             split_entries.push((
                 split_path.clone(),
                 *split_apk,
@@ -1819,8 +1861,9 @@ impl InstalledPackage {
             an.encode_utf16().cmp(bn.encode_utf16())
         });
 
-        if has_host_native {
-            app.primary_cpu_abi = Some(acos_apk::HOST_ABI.to_string());
+        let package_abi_list: Vec<String> = package_abis.into_iter().collect();
+        if let Some(selected_abi) = policy.select(&package_abi_list) {
+            app.primary_cpu_abi = Some(selected_abi);
         }
 
         let mut split_names = Vec::with_capacity(split_entries.len());
@@ -2203,7 +2246,7 @@ impl InstalledPackage {
             app.public_source_dir = guest.to_string();
         }
         for provider in &mut self.widget_providers {
-            rewrite_widget_provider_app_paths(&mut provider.info, Some(guest), None);
+            rewrite_widget_provider_app_paths(&mut provider.info, Some(guest), None, None);
         }
     }
 
@@ -2219,7 +2262,21 @@ impl InstalledPackage {
             app.native_library_dir = guest.to_string();
         }
         for provider in &mut self.widget_providers {
-            rewrite_widget_provider_app_paths(&mut provider.info, None, Some(guest));
+            rewrite_widget_provider_app_paths(&mut provider.info, None, Some(guest), None);
+        }
+    }
+
+    pub fn set_guest_native_layout(&mut self, layout: &crate::native_libs::NativeLibLayout) {
+        for app in [&mut self.app, &mut self.package.application] {
+            app.primary_cpu_abi = layout.primary_cpu_abi.clone();
+            app.secondary_cpu_abi = None;
+            app.native_library_dir = layout.native_dir.clone();
+            app.secondary_native_library_dir = None;
+            app.native_library_root_dir = Some(layout.root_dir.clone());
+            app.native_library_root_requires_isa = layout.requires_isa();
+        }
+        for provider in &mut self.widget_providers {
+            rewrite_widget_provider_app_paths(&mut provider.info, None, None, Some(layout));
         }
     }
 
@@ -2236,6 +2293,7 @@ fn rewrite_widget_provider_app_paths(
     info: &mut Parcelable,
     guest_source: Option<&str>,
     guest_native: Option<&str>,
+    layout: Option<&crate::native_libs::NativeLibLayout>,
 ) {
     let Parcelable::Ordered { values, .. } = info else {
         return;
@@ -2273,6 +2331,26 @@ fn rewrite_widget_provider_app_paths(
     if let Some(native) = guest_native {
         if let Some(Value::Str8(slot)) = app_values.get_mut(30) {
             *slot = Some(native.to_string());
+        }
+    }
+    if let Some(layout) = layout {
+        if let Some(slot) = app_values.get_mut(30) {
+            *slot = Value::Str8(Some(layout.native_dir.clone()));
+        }
+        if let Some(slot) = app_values.get_mut(31) {
+            *slot = Value::Str8(None);
+        }
+        if let Some(slot) = app_values.get_mut(32) {
+            *slot = Value::Str8(Some(layout.root_dir.clone()));
+        }
+        if let Some(slot) = app_values.get_mut(33) {
+            *slot = Value::Int(i32::from(layout.requires_isa()));
+        }
+        if let Some(slot) = app_values.get_mut(34) {
+            *slot = Value::Str8(layout.primary_cpu_abi.clone());
+        }
+        if let Some(slot) = app_values.get_mut(35) {
+            *slot = Value::Str8(None);
         }
     }
 }
@@ -2609,11 +2687,20 @@ impl PmsState {
         base: impl AsRef<Path>,
         splits: &[(PathBuf, String)],
     ) -> Result<Self> {
+        Self::from_apks_with_policy(base, splits, &acos_apk::AbiPolicy::x86_64_only())
+    }
+
+    /// [`Self::from_apks`] under the session's resolved ABI policy.
+    pub fn from_apks_with_policy(
+        base: impl AsRef<Path>,
+        splits: &[(PathBuf, String)],
+        policy: &acos_apk::AbiPolicy,
+    ) -> Result<Self> {
         let base_path = base.as_ref();
         let base_apk = crate::apk_facts::open_shared(base_path)
             .map_err(|e| ServiceError::Internal(format!("open {}: {e}", base_path.display())))?;
         if splits.is_empty() {
-            return Self::from_opened(base_path, &base_apk);
+            return Self::from_opened_with_uid_policy(base_path, &base_apk, FIXTURE_UID, policy);
         }
         let mut opened = Vec::with_capacity(splits.len());
         for (p, guest) in splits {
@@ -2625,11 +2712,12 @@ impl PmsState {
             .iter()
             .map(|(p, a, g)| (p.clone(), a.as_ref(), g.clone()))
             .collect();
-        let record = InstalledPackage::from_opened_with_splits(
+        let record = InstalledPackage::from_opened_with_splits_policy(
             base_path,
             &base_apk,
             &split_refs,
             FIXTURE_UID,
+            policy,
         )?;
         let uid_packages = vec![(record.app.uid, record.app.package_name.clone())];
         Ok(Self {
@@ -2665,7 +2753,19 @@ impl PmsState {
     /// [`PmsState::from_opened`] for an APK that is already open and a package
     /// uid the caller owns (see [`PmsState::from_apk_with_uid`]).
     pub fn from_opened_with_uid(path: impl AsRef<Path>, apk: &acos_apk::Apk, uid: i32) -> Result<Self> {
-        let record = InstalledPackage::from_opened(path, apk, uid)?;
+        Self::from_opened_with_uid_policy(path, apk, uid, &acos_apk::AbiPolicy::x86_64_only())
+    }
+
+    /// [`Self::from_opened_with_uid`] under `policy`.
+    pub fn from_opened_with_uid_policy(
+        path: impl AsRef<Path>,
+        apk: &acos_apk::Apk,
+        uid: i32,
+        policy: &acos_apk::AbiPolicy,
+    ) -> Result<Self> {
+        let record = InstalledPackage::from_opened_with_splits_policy(
+            path, apk, &[], uid, policy,
+        )?;
         let uid_packages = vec![(record.app.uid, record.app.package_name.clone())];
         Ok(Self {
             packages: vec![record],
@@ -3019,6 +3119,26 @@ impl PmsState {
         guest_native_lib_dir: Option<&str>,
         splits: &[(PathBuf, String)],
     ) -> Result<i32> {
+        self.install_extra_with_splits_layout(
+            path,
+            guest_source_dir,
+            guest_native_lib_dir,
+            splits,
+            &acos_apk::AbiPolicy::x86_64_only(),
+            None,
+        )
+    }
+
+    /// [`Self::install_extra_with_splits`] under the session ABI policy and layout.
+    pub fn install_extra_with_splits_layout(
+        &mut self,
+        path: impl AsRef<Path>,
+        guest_source_dir: Option<&str>,
+        guest_native_lib_dir: Option<&str>,
+        splits: &[(PathBuf, String)],
+        policy: &acos_apk::AbiPolicy,
+        layout: Option<&crate::native_libs::NativeLibLayout>,
+    ) -> Result<i32> {
         let path = path.as_ref();
         let apk = crate::apk_facts::open_shared(path)
             .map_err(|e| ServiceError::Internal(format!("open {}: {e}", path.display())))?;
@@ -3033,12 +3153,16 @@ impl PmsState {
             .iter()
             .map(|(p, a, g)| (p.clone(), a.as_ref(), g.clone()))
             .collect();
-        let mut record = InstalledPackage::from_opened_with_splits(path, &apk, &split_refs, uid)?;
+        let mut record =
+            InstalledPackage::from_opened_with_splits_policy(path, &apk, &split_refs, uid, policy)?;
         if let Some(guest) = guest_source_dir {
             record.set_guest_apk_path(guest);
         }
         if let Some(guest) = guest_native_lib_dir {
             record.set_guest_native_lib_dir(guest);
+        }
+        if let Some(layout) = layout {
+            record.set_guest_native_layout(layout);
         }
         let package = record.package.package_name.clone();
         if self
@@ -3968,9 +4092,32 @@ impl PmsService {
         guest_source_dir: Option<&str>,
         splits: &[(PathBuf, String)],
     ) -> Result<()> {
-        let mut state = PmsState::from_apks(apk_path, splits)?;
+        self.set_package_from_apks_as_with_layout(
+            apk_path,
+            guest_source_dir,
+            splits,
+            &acos_apk::AbiPolicy::x86_64_only(),
+            None,
+        )
+    }
+
+    /// Replace the primary installed package with the session's ABI policy and native layout.
+    pub fn set_package_from_apks_as_with_layout(
+        &mut self,
+        apk_path: &Path,
+        guest_source_dir: Option<&str>,
+        splits: &[(PathBuf, String)],
+        policy: &acos_apk::AbiPolicy,
+        layout: Option<&crate::native_libs::NativeLibLayout>,
+    ) -> Result<()> {
+        let mut state = PmsState::from_apks_with_policy(apk_path, splits, policy)?;
         if let Some(guest) = guest_source_dir {
             state.set_guest_apk_path(guest);
+        }
+        if let Some(layout) = layout {
+            if let Some(record) = state.packages.get_mut(0) {
+                record.set_guest_native_layout(layout);
+            }
         }
         let mut guard = self.state.lock().unwrap();
         let old_primary = guard.primary;
@@ -4129,11 +4276,33 @@ impl PmsService {
         guest_native_lib_dir: Option<&str>,
         splits: &[(PathBuf, String)],
     ) -> Result<i32> {
-        self.state.lock().unwrap().install_extra_with_splits(
+        self.install_extra_package_from_apks_as_with_layout(
             apk_path,
             guest_source_dir,
             guest_native_lib_dir,
             splits,
+            &acos_apk::AbiPolicy::x86_64_only(),
+            None,
+        )
+    }
+
+    /// Install an extra package with the session ABI policy and native layout.
+    pub fn install_extra_package_from_apks_as_with_layout(
+        &mut self,
+        apk_path: &Path,
+        guest_source_dir: Option<&str>,
+        guest_native_lib_dir: Option<&str>,
+        splits: &[(PathBuf, String)],
+        policy: &acos_apk::AbiPolicy,
+        layout: Option<&crate::native_libs::NativeLibLayout>,
+    ) -> Result<i32> {
+        self.state.lock().unwrap().install_extra_with_splits_layout(
+            apk_path,
+            guest_source_dir,
+            guest_native_lib_dir,
+            splits,
+            policy,
+            layout,
         )
     }
 

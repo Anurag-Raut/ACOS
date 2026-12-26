@@ -580,6 +580,8 @@ impl ServeEngine {
                     session.frame_info().map(|f| f.0).unwrap_or(0)
                 },
                 "engine": ENGINE_ART,
+                "abi": session.abi(),
+                "translated": session.translated(),
                 "boot_image": session.boot_image().cloned().unwrap_or(Value::Null),
                 "mode": if exit.is_some() {
                     "dead"
@@ -1355,13 +1357,14 @@ impl ServeEngine {
             } else {
                 None
             };
-            let selector = acos_apk::SplitSelector {
-                abi: "x86_64".to_string(),
-                density_dpi: display_override
+            let abi_policy = crate::root::abi_policy();
+            let selector = acos_apk::SplitSelector::from_policy(
+                &abi_policy,
+                display_override
                     .map(|d| d.density_dpi as u32)
                     .unwrap_or(420),
-                locale: "en".to_string(),
-            };
+                "en",
+            );
             let resolved = match acos_apk::resolve_package_inputs(
                 &inputs,
                 &selector,
@@ -1849,7 +1852,9 @@ impl ServeEngine {
         ) {
             Ok(mut session) => {
                 let parked_args = parked.map(|parked| {
-                    session.set_app_data(parked.data);
+                    if session.app_data_dir() == Some(parked.data.path()) {
+                        session.set_app_data(parked.data);
+                    }
                     parked.args
                 });
                 let default_settle = if settle == "content" {
@@ -3481,6 +3486,8 @@ fn launch_reply(
     result["animations"] = json!(session.animations());
     result["theme"] = json!(session.theme());
     result["insets"] = json!(session.insets());
+    result["abi"] = json!(session.abi());
+    result["translated"] = json!(session.translated());
     if session.webview_attached() && session.theme() == "dark" {
         result["webview_css_color_scheme"] = json!("unchanged");
         result["fidelity_note"] = json!(
@@ -6468,6 +6475,8 @@ fn status_value(session: &ArtSession) -> Value {
         "animations": session.animations(),
         "theme": session.theme(),
         "insets": session.insets(),
+        "abi": session.abi(),
+        "translated": session.translated(),
         "extra_apks": extra_apks_json(session.extra_apks()),
         "capabilities": {
             "tree": true, "screenshot": true, "tap": true, "tap_text": true,

@@ -26,6 +26,15 @@ public final class RenderNat {
     /** Resolve an exported symbol, for diagnostics. */
     public static native long sym(String plainName);
 
+    /** Native-bridge pre-initialization for a translated arm64 child process. */
+    public static native int armPreInitializeBridge(String appDataDir);
+
+    /** Fork this process; returns child pid (>0), 0 in the child, or <0 on error. */
+    public static native int forkProcess();
+
+    /** Wait for a forked child and return its exit status (128 + signal on a signal). */
+    public static native int waitForChild(int pid);
+
     /**
      * CAMERA3 Option A: attach to the app's local {@code Surface} ({@code ANativeWindow})
      * for {@code streamId} so frames can be dequeued, filled, and queued in-process.

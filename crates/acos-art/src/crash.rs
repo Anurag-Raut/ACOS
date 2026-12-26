@@ -426,6 +426,42 @@ pub fn analyze(stdout: &str, stderr: &str, logs: &[LogEntry]) -> Option<NativeCr
     if crash.signal_name.is_none() {
         crash.signal_name = crash.signal.and_then(signal_name).map(str::to_string);
     }
+    if let Some(shim) = &crash.shim {
+        if let Some(lib) = shim
+            .get("fault_lib")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let has_mapped_frame = crash.frames.iter().any(|f| f.map.is_some());
+            if !has_mapped_frame {
+                let pc = shim
+                    .get("fault_pc")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim_start_matches("0x").to_string())
+                    .unwrap_or_default();
+                let offset = shim
+                    .get("fault_offset")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                if !pc.is_empty() {
+                    crash.fault_pc = Some(pc.clone());
+                }
+                for frame in &mut crash.frames {
+                    frame.index += 1;
+                }
+                crash.frames.insert(
+                    0,
+                    Frame {
+                        index: 0,
+                        pc,
+                        map: Some(lib.to_string()),
+                        offset,
+                        symbol: None,
+                    },
+                );
+            }
+        }
+    }
     if crash.shim.is_none() && crash.raw.is_empty() {
         return None;
     }
@@ -543,5 +579,28 @@ Backtrace:
         assert_eq!(c.signal_name.as_deref(), Some("SIGABRT"));
         assert_eq!(c.frames.len(), 1);
         assert_eq!(c.unmapped_frames, 1);
+    }
+
+    #[test]
+    fn translated_arm_crash_uses_shim_fault_lib_when_frames_are_anonymous() {
+        let stderr = "\
+ACOSCRASH {\"source\":\"acos-shim\",\"signal\":11,\"code\":1,\"fault_addr\":\"0x1234\",\"fault_pc\":\"0x7ff21f9ba63c\",\"fault_lib\":\"/data/app-lib/lib/arm64/libhellojni.so\",\"fault_offset\":\"0x63c\",\"pid\":2,\"tid\":2,\"thread\":\"xtures.hellojni\"}
+*** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***
+Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR) fault addr 0x1234
+Thread: 2 \"<unknown>\"
+Backtrace:
+      #00 pc 001d92ac  <anonymous:7ff1f4a00000> (???)
+";
+        let c = analyze("", stderr, &[]).expect("translated crash parses");
+        assert_eq!(c.signal, Some(11));
+        assert_eq!(c.signal_name.as_deref(), Some("SIGSEGV"));
+        assert_eq!(
+            c.frames[0].map.as_deref(),
+            Some("/data/app-lib/lib/arm64/libhellojni.so")
+        );
+        assert_eq!(c.frames[0].offset.as_deref(), Some("0x63c"));
+        let summary = c.summary();
+        assert!(summary.contains("SIGSEGV (11)"), "{summary}");
+        assert!(summary.contains("libhellojni.so"), "{summary}");
     }
 }

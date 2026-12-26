@@ -354,11 +354,8 @@ fn load_and_build(paths: &[PathBuf], density_dpi: u32, locale: &str) -> Result<V
         } else {
             None
         };
-        let selector = acos_apk::SplitSelector {
-            abi: acos_apk::HOST_ABI.to_string(),
-            density_dpi,
-            locale: locale.to_string(),
-        };
+        let abi_policy = crate::root::abi_policy();
+        let selector = acos_apk::SplitSelector::from_policy(&abi_policy, density_dpi, locale);
         let resolved = acos_apk::resolve_package_inputs(
             paths,
             &selector,
@@ -382,6 +379,7 @@ fn load_and_build(paths: &[PathBuf], density_dpi: u32, locale: &str) -> Result<V
         let split_manifest = split_apk.manifest()?;
         opened_splits.push((split_path.clone(), split_apk, split_manifest));
     }
+    let abi_policy = crate::root::abi_policy();
     if !opened_splits.is_empty()
         || manifest.is_split_required
         || !manifest.required_split_types.is_empty()
@@ -391,7 +389,7 @@ fn load_and_build(paths: &[PathBuf], density_dpi: u32, locale: &str) -> Result<V
         for (path, split_apk, split_manifest) in &opened_splits {
             all_opened.push((path.clone(), split_apk, split_manifest.clone()));
         }
-        acos_apk::splits::validate_opened_apks(&all_opened)?;
+        acos_apk::splits::validate_opened_apks_with_policy(&all_opened, &abi_policy)?;
     }
 
     let resources = apk.resources()?;
@@ -538,15 +536,33 @@ fn load_and_build(paths: &[PathBuf], density_dpi: u32, locale: &str) -> Result<V
     };
 
     let merged_abis: Vec<String> = native_abis_set.into_iter().collect();
-    let host_abi = string_abis_first(merged_abis.clone(), acos_apk::HOST_ABI);
-    let (native_lib_abi, native_lib_warnings) = match host_abi {
+    let selected_abi = abi_policy
+        .select(&merged_abis)
+        .or_else(|| string_abis_first(merged_abis.clone(), acos_apk::HOST_ABI));
+    let mut provided_selected_libs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    if let Some(ref abi) = selected_abi {
+        if let Some(libs) = apk.native_libs.get(abi) {
+            for l in libs {
+                provided_selected_libs.insert(l.name.rsplit('/').next().unwrap_or(&l.name).to_string());
+            }
+        }
+        for (_, split_apk, _) in &opened_splits {
+            if let Some(libs) = split_apk.native_libs.get(abi) {
+                for l in libs {
+                    provided_selected_libs.insert(l.name.rsplit('/').next().unwrap_or(&l.name).to_string());
+                }
+            }
+        }
+    }
+    let _ = provided_host_libs;
+    let (native_lib_abi, native_lib_warnings) = match selected_abi.clone() {
         Some(abi) => {
             let mut warnings = acos_apk::missing_native_libs(&apk, &abi);
             for (_, split_apk, _) in &opened_splits {
                 warnings.extend(acos_apk::missing_native_libs(split_apk, &abi));
             }
-            if abi == acos_apk::HOST_ABI && !opened_splits.is_empty() {
-                warnings.retain(|w| !provided_host_libs.contains(&w.lib));
+            if !opened_splits.is_empty() {
+                warnings.retain(|w| !provided_selected_libs.contains(&w.lib));
             }
             let json: Vec<Value> = warnings
                 .iter()
@@ -564,9 +580,16 @@ fn load_and_build(paths: &[PathBuf], density_dpi: u32, locale: &str) -> Result<V
         }
         None => (None, Vec::new()),
     };
+    let run_abi = selected_abi
+        .clone()
+        .unwrap_or_else(|| acos_apk::HOST_ABI.to_string());
+    let run_translated = run_abi == acos_apk::ARM64_ABI;
 
     let mut result = json!({
         "apk_path": apk.source,
+        "abi": run_abi,
+        "translated": run_translated,
+        "supported_abis": abi_policy.supported_abis(),
         "flutter": flutter_json,
         "native_lib_check": {
             "abi": native_lib_abi,

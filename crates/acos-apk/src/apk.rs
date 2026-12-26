@@ -12,25 +12,140 @@ use crate::error::{
 use crate::manifest::Manifest;
 use crate::signing::{self, SigningInfo};
 
-/// The host ABI ACOS can execute (the only ABI `acos-native-loader` maps).
-///
-/// This is deliberately a single value: the confining sandbox and the bionic
-/// compatibility table are x86_64-only. An APK that ships only other ABIs is a
-/// structured [`UNSUPPORTED_ABI`] error, never a silent fallback.
+/// The x86_64 ABI this host executes natively.
 pub const HOST_ABI: &str = "x86_64";
 
-/// The device ABI list in preference order — this host's `Build.SUPPORTED_ABIS`.
+/// The arm64 ABI executed through the stock ARM translation bridge when the
+/// sysroot carries it.
+pub const ARM64_ABI: &str = "arm64-v8a";
+
+/// The stock API-34 `libndk_translation_proxy_*.so` set.
+pub const NDK_TRANSLATION_PROXIES: [&str; 20] = [
+    "libndk_translation_proxy_libaaudio.so",
+    "libndk_translation_proxy_libamidi.so",
+    "libndk_translation_proxy_libandroid_runtime.so",
+    "libndk_translation_proxy_libandroid.so",
+    "libndk_translation_proxy_libbinder_ndk.so",
+    "libndk_translation_proxy_libcamera2ndk.so",
+    "libndk_translation_proxy_libc.so",
+    "libndk_translation_proxy_libEGL.so",
+    "libndk_translation_proxy_libGLESv1_CM.so",
+    "libndk_translation_proxy_libGLESv2.so",
+    "libndk_translation_proxy_libGLESv3.so",
+    "libndk_translation_proxy_libjnigraphics.so",
+    "libndk_translation_proxy_libmediandk.so",
+    "libndk_translation_proxy_libnativehelper.so",
+    "libndk_translation_proxy_libnativewindow.so",
+    "libndk_translation_proxy_libneuralnetworks.so",
+    "libndk_translation_proxy_libOpenMAXAL.so",
+    "libndk_translation_proxy_libOpenSLES.so",
+    "libndk_translation_proxy_libvulkan.so",
+    "libndk_translation_proxy_libwebviewchromium_plat_support.so",
+];
+
+/// Device ABI capability in PackageManager preference order.
 ///
-/// AOSP's `PackageManager` is the authority here, not a guess of ours:
-/// `NativeLibraryHelper.findSupportedAbi` walks the APK's `lib/<abi>/` entries
-/// and keeps the ABI whose index in this list is **lowest** ("The entry that
-/// comes in first (i.e. with a lower index) has the higher priority."), returns
-/// `NO_NATIVE_LIBRARIES` when the APK has no `lib/` at all, and
-/// `INSTALL_FAILED_NO_MATCHING_ABIS` when it has `lib/` but no match
-/// (`frameworks/base/core/jni/com_android_internal_content_NativeLibraryHelper.cpp`).
-/// The decision is **per package**, and
-/// `iterateOverNativeFiles` then extracts only the chosen ABI's directory.
-pub const SUPPORTED_ABIS: [&str; 1] = [HOST_ABI];
+/// The order is the device's `Build.SUPPORTED_ABIS`: `x86_64` first and
+/// `arm64-v8a` only when the sysroot carries the stock ARM translation bridge
+/// (`libndk_translation.so`, its proxies, `system/lib64/arm64` and
+/// `system/etc/cpuinfo.arm64.txt`). `Apk` selection mirrors
+/// `NativeLibraryHelper.findSupportedAbi`: the lowest-index supported ABI
+/// whose `lib/<abi>/` directory exists wins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AbiPolicy {
+    supported: Vec<String>,
+    arm64_missing: Option<String>,
+}
+
+impl AbiPolicy {
+    /// x86_64-only device (no ARM translation capability).
+    #[must_use]
+    pub fn x86_64_only() -> Self {
+        Self {
+            supported: vec![HOST_ABI.to_string()],
+            arm64_missing: None,
+        }
+    }
+
+    /// Device supporting x86_64 natively and arm64-v8a through translation.
+    #[must_use]
+    pub fn with_arm64() -> Self {
+        Self {
+            supported: vec![HOST_ABI.to_string(), ARM64_ABI.to_string()],
+            arm64_missing: None,
+        }
+    }
+
+    /// Build from an explicit ordered ABI list and missing-capability reason.
+    #[must_use]
+    pub fn from_parts(supported: Vec<String>, arm64_missing: Option<String>) -> Self {
+        Self {
+            supported,
+            arm64_missing,
+        }
+    }
+
+    /// Probe the runtime sysroot for the stock ARM translation bridge.
+    #[must_use]
+    pub fn detect(sysroot: &Path) -> Self {
+        let missing = missing_arm64_component(sysroot);
+        match missing {
+            None => Self::with_arm64(),
+            Some(component) => Self {
+                supported: vec![HOST_ABI.to_string()],
+                arm64_missing: Some(component),
+            },
+        }
+    }
+
+    /// Ordered supported ABIs (`Build.SUPPORTED_ABIS`).
+    #[must_use]
+    pub fn supported_abis(&self) -> &[String] {
+        &self.supported
+    }
+
+    /// Whether `abi` is supported by this device.
+    #[must_use]
+    pub fn supports(&self, abi: &str) -> bool {
+        self.supported.iter().any(|supported| supported == abi)
+    }
+
+    /// The missing sysroot component that disabled arm64-v8a, if any.
+    #[must_use]
+    pub fn arm64_missing_component(&self) -> Option<&str> {
+        self.arm64_missing.as_deref()
+    }
+
+    /// The AOSP per-package ABI choice over `abis`, in supported order.
+    #[must_use]
+    pub fn select(&self, abis: &[String]) -> Option<String> {
+        self.supported
+            .iter()
+            .find(|supported| abis.iter().any(|abi| abi == *supported))
+            .cloned()
+    }
+}
+
+/// First required ARM translation component absent from `sysroot`.
+#[must_use]
+pub fn missing_arm64_component(sysroot: &Path) -> Option<String> {
+    let lib64 = sysroot.join("system/lib64");
+    if !lib64.join("libndk_translation.so").is_file() {
+        return Some("system/lib64/libndk_translation.so".to_string());
+    }
+    for proxy in NDK_TRANSLATION_PROXIES {
+        if !lib64.join(proxy).is_file() {
+            return Some(format!("system/lib64/{proxy}"));
+        }
+    }
+    if !lib64.join("arm64").is_dir() {
+        return Some("system/lib64/arm64".to_string());
+    }
+    if !sysroot.join("system/etc/cpuinfo.arm64.txt").is_file() {
+        return Some("system/etc/cpuinfo.arm64.txt".to_string());
+    }
+    None
+}
 
 /// The package-level ABI verdict for one APK, as an AOSP install would decide it.
 ///
@@ -396,18 +511,24 @@ impl Apk {
     }
 
     /// The package-level ABI decision, exactly as AOSP's `PackageManager` makes
-    /// it (see [`SUPPORTED_ABIS`]).
+    /// it (see [`AbiPolicy`]).
     ///
     /// The decision is **per package, never per library**: the first ABI in
-    /// [`SUPPORTED_ABIS`] that has a `lib/<abi>/` directory wins and *that*
-    /// directory is the one an install would extract. An APK that carries
-    /// `lib/x86_64/liba.so` and `lib/arm64-v8a/libb.so` therefore installs as an
-    /// x86_64 package — `liba.so` works and the first `dlopen("libb.so")` fails
-    /// with the app's own `UnsatisfiedLinkError`, which is what the platform
-    /// does and what ACOS reproduces. Only an APK with **no** directory for a
-    /// host ABI is [`AbiGate::Unsupported`].
+    /// the policy's ordered list that has a `lib/<abi>/` directory wins and
+    /// *that* directory is the one an install would extract. An APK that
+    /// carries `lib/x86_64/liba.so` and `lib/arm64-v8a/libb.so` therefore
+    /// installs as an x86_64 package — `liba.so` works and the first
+    /// `dlopen("libb.so")` fails with the app's own `UnsatisfiedLinkError`,
+    /// which is what the platform does and what ACOS reproduces. Only an APK
+    /// with **no** directory for a supported ABI is [`AbiGate::Unsupported`].
     #[must_use]
     pub fn abi_gate(&self) -> AbiGate {
+        self.abi_gate_with(&AbiPolicy::x86_64_only())
+    }
+
+    /// [`Self::abi_gate`] under the device's resolved [`AbiPolicy`].
+    #[must_use]
+    pub fn abi_gate_with(&self, policy: &AbiPolicy) -> AbiGate {
         let abis: Vec<String> = self
             .native_libs
             .iter()
@@ -417,12 +538,8 @@ impl Apk {
         if abis.is_empty() {
             return AbiGate::NoNative;
         }
-        for host in SUPPORTED_ABIS {
-            if abis.iter().any(|a| a == host) {
-                return AbiGate::Supported {
-                    abi: host.to_string(),
-                };
-            }
+        if let Some(abi) = policy.select(&abis) {
+            return AbiGate::Supported { abi };
         }
         AbiGate::Unsupported {
             apk_abis: abis,

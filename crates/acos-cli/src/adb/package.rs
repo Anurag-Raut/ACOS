@@ -48,6 +48,7 @@ pub(super) struct Package {
     /// The APK belongs to this device's store, not to the agent that launched it.
     stored: bool,
     pub(super) manifest: Manifest,
+    pub(super) primary_cpu_abi: Option<String>,
     signers: Vec<Vec<u8>>,
     /// Runtime permissions the next launch starts with.
     pub(super) granted: BTreeSet<String>,
@@ -131,12 +132,22 @@ impl Device {
                 path: split_path.clone(),
             });
         }
+        let policy = crate::root::abi_policy();
+        let mut abis: BTreeSet<String> = opened.native_abis().into_iter().collect();
+        for split_path in split_paths {
+            if let Ok(split_opened) = acos_services::apk_facts::open_shared(split_path) {
+                abis.extend(split_opened.native_abis());
+            }
+        }
+        let abi_list: Vec<String> = abis.into_iter().collect();
+        let primary_cpu_abi = policy.select(&abi_list);
         let package = Package {
             name: manifest.package.clone(),
             apk: apk.to_path_buf(),
             splits,
             stored: false,
             manifest,
+            primary_cpu_abi,
             signers: opened.signing_certificates.clone(),
             granted: BTreeSet::new(),
             revoked: BTreeSet::new(),
@@ -361,8 +372,9 @@ fn install(shell: &mut Shell<'_>, args: &[&str]) -> Output {
         Ok(options) => options,
         Err(error) => return Output::fail(error),
     };
+    let abi_policy = crate::root::abi_policy();
     if let Some(abi) = options.abi.as_deref() {
-        if abi != "x86_64" {
+        if !abi_policy.supports(abi) {
             return Output::fail_stdout(format!(
                 "Failure [INSTALL_FAILED_NO_MATCHING_ABIS: Unsupported ABI {abi}]"
             ));
@@ -397,8 +409,9 @@ fn install_create(shell: &mut Shell<'_>, args: &[&str]) -> Output {
         Ok(options) => options,
         Err(error) => return Output::fail(error),
     };
+    let abi_policy = crate::root::abi_policy();
     if let Some(abi) = options.abi.as_deref() {
-        if abi != "x86_64" {
+        if !abi_policy.supports(abi) {
             return Output::fail_stdout(format!(
                 "Failure [INSTALL_FAILED_NO_MATCHING_ABIS: Unsupported ABI {abi}]"
             ));
@@ -595,8 +608,9 @@ fn install_multiple(shell: &mut Shell<'_>, args: &[&str]) -> Output {
     if options.paths.is_empty() {
         return Output::fail("Error: must specify at least one APK file");
     }
+    let abi_policy = crate::root::abi_policy();
     if let Some(abi) = options.abi.as_deref() {
-        if abi != "x86_64" {
+        if !abi_policy.supports(abi) {
             return Output::fail_stdout(format!(
                 "Failure [INSTALL_FAILED_NO_MATCHING_ABIS: Unsupported ABI {abi}]"
             ));
@@ -736,7 +750,8 @@ fn commit_install_set(
         .iter()
         .map(|(p, a, m)| (p.clone(), a, m.clone()))
         .collect();
-    let validated = acos_apk::splits::validate_opened_apks(&refs)
+    let abi_policy = crate::root::abi_policy();
+    let validated = acos_apk::splits::validate_opened_apks_with_policy(&refs, &abi_policy)
         .map_err(|e| map_split_error_to_install_failure(&e))?;
 
     let base_idx = opened
@@ -783,17 +798,26 @@ fn commit_install_set(
              {MIN_TARGET_SDK}, but found {target}"
         ));
     }
-    let has_native = opened
-        .iter()
-        .any(|(_, apk, _)| apk.native_libs.values().any(|libs| !libs.is_empty()));
-    let has_host_abi = opened
-        .iter()
-        .any(|(_, apk, _)| apk.native_libs.get("x86_64").is_some_and(|l| !l.is_empty()));
-    if has_native && !has_host_abi {
-        return Err("INSTALL_FAILED_NO_MATCHING_ABIS: Failed to extract native libraries, \
-                    res=-113"
-            .into());
+    let mut all_abis: BTreeSet<String> = BTreeSet::new();
+    for (_, apk, _) in &opened {
+        all_abis.extend(apk.native_abis());
     }
+    let abi_list: Vec<String> = all_abis.into_iter().collect();
+    let primary_cpu_abi = if abi_list.is_empty() {
+        None
+    } else if let Some(chosen) = abi_policy.select(&abi_list) {
+        Some(chosen)
+    } else {
+        let mut msg = format!(
+            "INSTALL_FAILED_NO_MATCHING_ABIS: Failed to extract native libraries, res=-113 (available: [{}], supported: [{}])",
+            abi_list.join(", "),
+            abi_policy.supported_abis().join(", ")
+        );
+        if let Some(missing) = abi_policy.arm64_missing_component() {
+            msg.push_str(&format!("; arm64 translation unavailable: missing {missing}"));
+        }
+        return Err(msg);
+    };
 
     for (idx, (_, _, split_manifest)) in opened.iter().enumerate() {
         if idx != base_idx {
@@ -881,6 +905,7 @@ fn commit_install_set(
         stored: true,
         signers: base_apk.signing_certificates.clone(),
         manifest,
+        primary_cpu_abi,
         granted,
         revoked: BTreeSet::new(),
     };
@@ -1026,9 +1051,10 @@ pub(super) fn dump(shell: &mut Shell<'_>, name: &str) -> Output {
         return Output::ok(format!("Unable to find package: {name}\n"));
     };
     let manifest = &package.manifest;
+    let primary_abi = package.primary_cpu_abi.as_deref().unwrap_or("null");
     let mut out = format!(
         "Packages:\n  Package [{name}] (0):\n    pkg=Package{{0 {name}}}\n    codePath={}\n    \
-         primaryCpuAbi=x86_64\n    versionCode={} minSdk={} targetSdk={}\n    versionName={}\n    \
+         primaryCpuAbi={primary_abi}\n    versionCode={} minSdk={} targetSdk={}\n    versionName={}\n    \
          flags=[ {}HAS_CODE ]\n",
         package.guest_path(),
         manifest.version_code.unwrap_or(0),

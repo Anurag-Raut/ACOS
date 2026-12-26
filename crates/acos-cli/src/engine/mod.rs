@@ -1168,6 +1168,16 @@ impl Backend for EngineBackend {
         }
     }
 
+    fn abi_policy(&self) -> acos_apk::AbiPolicy {
+        match self {
+            EngineBackend::Native(_) => crate::root::abi_policy(),
+            EngineBackend::Session { session, .. } => match session.engine() {
+                Engine::Art => crate::root::abi_policy(),
+                Engine::RustVm => acos_apk::AbiPolicy::x86_64_only(),
+            },
+        }
+    }
+
     fn last_input_delivery(&self) -> Option<acos_verify::backend::InputDelivery> {
         match self {
             EngineBackend::Native(backend) => backend.last_input_delivery(),
@@ -1184,13 +1194,18 @@ impl Backend for EngineBackend {
         apk: &Path,
         splits: &[std::path::PathBuf],
     ) -> Result<ManifestInfo, BackendError> {
+        let policy = self.abi_policy();
         match self {
             EngineBackend::Native(backend) => backend.manifest_with_splits(apk, splits),
             EngineBackend::Session {
                 manifest, package, ..
             } => {
                 if manifest.is_none() {
-                    let info = acos_verify::manifest::load_manifest_with_splits(apk, splits)?;
+                    let info = acos_verify::manifest::load_manifest_with_splits_and_policy(
+                        apk,
+                        splits,
+                        &policy,
+                    )?;
                     *package = Some(info.package.clone());
                     *manifest = Some(info);
                 }

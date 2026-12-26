@@ -331,6 +331,27 @@ impl SessionData {
         Ok(data)
     }
 
+    pub fn migrate_to(old: &Path, new: PathBuf, tag: &str) -> io::Result<Self> {
+        validate_owned_private_root(old)?;
+        let old_storage = storage_root_for(old);
+        let new_storage = storage_root_for(&new);
+        let old_vault = keystore_vault_root_for(old);
+        let new_vault = keystore_vault_root_for(&new);
+        remove_tree(&new)?;
+        remove_tree(&new_storage)?;
+        remove_tree(&new_vault)?;
+        fs::rename(old, &new)?;
+        if old_storage.exists() {
+            fs::rename(&old_storage, &new_storage)?;
+        }
+        if old_vault.exists() {
+            fs::rename(&old_vault, &new_vault)?;
+        }
+        let _ = remove_file_if_exists(&owner_path(old));
+        let _ = remove_file_if_exists(&owner_path(&new));
+        Self::attach(new, tag)
+    }
+
     pub fn attach(path: PathBuf, tag: &str) -> io::Result<Self> {
         validate_owned_private_root(&path)?;
         let parent = path.parent().ok_or_else(|| {

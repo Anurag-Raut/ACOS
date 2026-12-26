@@ -26,6 +26,8 @@ public class MainActivity extends Activity {
 
     private native String stringFromJNI();
 
+    private native String archFromJNI();
+
     private native int add(int a, int b);
 
     private native int sumArray(int[] values);
@@ -53,6 +55,9 @@ public class MainActivity extends Activity {
         Log.i(TAG, "onCreate");
         StringBuilder sb = new StringBuilder();
         sb.append("stringFromJNI=").append(stringFromJNI()).append('\n');
+        String arch = archFromJNI();
+        Log.i(TAG, "archFromJNI=" + arch);
+        sb.append("archFromJNI=").append(arch).append('\n');
         sb.append("add(20,22)=").append(add(20, 22)).append('\n');
         sb.append("sumArray([1,2,3,4,5])=").append(sumArray(new int[]{1, 2, 3, 4, 5})).append('\n');
         callBack();

@@ -626,6 +626,9 @@ fn provider_application_info(vm: &mut Vm, package: &str, process_name: &str) -> 
         device_protected_data_dir: format!("/data/user_de/0/{package}"),
         credential_protected_data_dir: format!("/data/user/0/{package}"),
         native_library_dir: String::new(),
+        secondary_native_library_dir: None,
+        native_library_root_dir: None,
+        native_library_root_requires_isa: false,
         uid: 1000,
         flags: 0,
         private_flags: 0,
@@ -643,6 +646,7 @@ fn provider_application_info(vm: &mut Vm, package: &str, process_name: &str) -> 
         split_class_loader_names: None,
         split_dependencies: None,
         primary_cpu_abi: None,
+        secondary_cpu_abi: None,
         shared_library_files: Vec::new(),
         target_sandbox_version: 2,
         // The provider's application info carries no `<meta-data>`: the

@@ -6,7 +6,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component as PathComponent, Path, PathBuf};
 
-use crate::apk::{Apk, HOST_ABI};
+use crate::apk::{AbiPolicy, Apk, HOST_ABI};
 use crate::error::{
     ApkError, Result, APK_ARCHIVE_LIMIT, APK_ARCHIVE_UNSAFE, APK_IO, APK_NOT_ZIP,
     APK_SPLIT_AMBIGUOUS, APK_SPLIT_INVALID, APK_SPLIT_MISMATCH, APK_SPLIT_SIGNER_MISMATCH,
@@ -24,17 +24,47 @@ pub const MAX_ARCHIVE_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
 /// Target device configuration used to select config splits from an archive or folder.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SplitSelector {
-    pub abi: String,
+    /// Device ABI preference order (`Build.SUPPORTED_ABIS`).
+    #[serde(default = "default_supported_abis")]
+    pub supported_abis: Vec<String>,
     pub density_dpi: u32,
     pub locale: String,
+    /// Why arm64-v8a is unavailable in this sysroot, when it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing_abi_capability: Option<String>,
+}
+
+fn default_supported_abis() -> Vec<String> {
+    vec![HOST_ABI.to_string()]
+}
+
+impl SplitSelector {
+    /// Build the selector from the session's one resolved [`AbiPolicy`].
+    #[must_use]
+    pub fn from_policy(policy: &AbiPolicy, density_dpi: u32, locale: impl Into<String>) -> Self {
+        Self {
+            supported_abis: policy.supported_abis().to_vec(),
+            density_dpi,
+            locale: locale.into(),
+            missing_abi_capability: policy.arm64_missing_component().map(str::to_string),
+        }
+    }
+
+    fn policy(&self) -> AbiPolicy {
+        AbiPolicy::from_parts(
+            self.supported_abis.clone(),
+            self.missing_abi_capability.clone(),
+        )
+    }
 }
 
 impl Default for SplitSelector {
     fn default() -> Self {
         Self {
-            abi: HOST_ABI.to_string(),
+            supported_abis: default_supported_abis(),
             density_dpi: 420,
             locale: "en-US".to_string(),
+            missing_abi_capability: None,
         }
     }
 }
@@ -157,7 +187,7 @@ pub fn resolve_package_inputs(
             let found = collect_dir_apks(single)?;
             return select_and_validate(&found, selector, None);
         }
-        return validate_package_apks(inputs);
+        return validate_package_apks_with_policy(inputs, &selector.policy());
     }
 
     for input in inputs {
@@ -171,12 +201,20 @@ pub fn resolve_package_inputs(
             ));
         }
     }
-    validate_package_apks(inputs)
+    validate_package_apks_with_policy(inputs, &selector.policy())
 }
 
 /// Validate an explicit list of APK paths according to AOSP
 /// `ApkLiteParseUtils` and `PackageInstallerSession` rules.
 pub fn validate_package_apks(paths: &[PathBuf]) -> Result<ResolvedPackageApks> {
+    validate_package_apks_with_policy(paths, &AbiPolicy::x86_64_only())
+}
+
+/// [`validate_package_apks`] under the device's resolved [`AbiPolicy`].
+pub fn validate_package_apks_with_policy(
+    paths: &[PathBuf],
+    policy: &AbiPolicy,
+) -> Result<ResolvedPackageApks> {
     if paths.is_empty() {
         return Err(ApkError::new(
             APK_SPLIT_INVALID,
@@ -189,12 +227,20 @@ pub fn validate_package_apks(paths: &[PathBuf]) -> Result<ResolvedPackageApks> {
         let manifest = apk.manifest()?;
         opened.push((path.clone(), apk, manifest));
     }
-    validate_opened(opened, Vec::new(), Vec::new(), None)
+    validate_opened(opened, Vec::new(), Vec::new(), None, policy)
 }
 
 /// Validate an already-opened base + split set (used by services and installers).
 pub fn validate_opened_apks(
     apks: &[(PathBuf, &Apk, Manifest)],
+) -> Result<ResolvedPackageApks> {
+    validate_opened_apks_with_policy(apks, &AbiPolicy::x86_64_only())
+}
+
+/// [`validate_opened_apks`] under the device's resolved [`AbiPolicy`].
+pub fn validate_opened_apks_with_policy(
+    apks: &[(PathBuf, &Apk, Manifest)],
+    policy: &AbiPolicy,
 ) -> Result<ResolvedPackageApks> {
     if apks.is_empty() {
         return Err(ApkError::new(
@@ -206,7 +252,7 @@ pub fn validate_opened_apks(
         .iter()
         .map(|(p, a, m)| (p.clone(), *a, m))
         .collect();
-    validate_refs(&refs, Vec::new(), Vec::new(), None)
+    validate_refs(&refs, Vec::new(), Vec::new(), None, policy)
 }
 
 /// Build the AOSP `ApplicationInfo.splitDependencies` (`SparseArray<int[]>`)
@@ -296,12 +342,13 @@ fn validate_opened(
     selected: Vec<SplitChoice>,
     skipped: Vec<SplitChoice>,
     extracted_dir: Option<PathBuf>,
+    policy: &AbiPolicy,
 ) -> Result<ResolvedPackageApks> {
     let refs: Vec<(PathBuf, &Apk, &Manifest)> = items
         .iter()
         .map(|(p, a, m)| (p.clone(), a, m))
         .collect();
-    validate_refs(&refs, selected, skipped, extracted_dir)
+    validate_refs(&refs, selected, skipped, extracted_dir, policy)
 }
 
 fn validate_refs(
@@ -309,6 +356,7 @@ fn validate_refs(
     selected: Vec<SplitChoice>,
     skipped: Vec<SplitChoice>,
     extracted_dir: Option<PathBuf>,
+    policy: &AbiPolicy,
 ) -> Result<ResolvedPackageApks> {
     let mut base_item: Option<&(PathBuf, &Apk, &Manifest)> = None;
     let mut split_items: Vec<&(PathBuf, &Apk, &Manifest)> = Vec::new();
@@ -492,7 +540,7 @@ fn validate_refs(
         None
     };
 
-    check_package_abi(base, &split_items)?;
+    check_package_abi(base, &split_items, policy)?;
 
     let split_paths: Vec<PathBuf> = split_infos.iter().map(|s| s.path.clone()).collect();
     let final_selected = if selected.is_empty() && !split_infos.is_empty() {
@@ -537,6 +585,7 @@ fn validate_refs(
 fn check_package_abi(
     base: &(PathBuf, &Apk, &Manifest),
     splits: &[&(PathBuf, &Apk, &Manifest)],
+    policy: &AbiPolicy,
 ) -> Result<()> {
     let mut all_abis: BTreeSet<String> = BTreeSet::new();
     let mut sample: Vec<String> = Vec::new();
@@ -552,17 +601,23 @@ fn check_package_abi(
             }
         }
     }
-    if !all_abis.is_empty() && !all_abis.contains(HOST_ABI) {
-        let available: Vec<String> = all_abis.into_iter().collect();
-        return Err(ApkError::new(
-            UNSUPPORTED_ABI,
-            format!(
-                "package has native libraries for [{}] but none for host ABI '{HOST_ABI}' (sample: {})",
-                available.join(", "),
-                sample.join(", ")
-            ),
-        ));
+    if all_abis.is_empty() {
+        return Ok(());
     }
+    let available: Vec<String> = all_abis.into_iter().collect();
+    let Some(chosen) = policy.select(&available) else {
+        let supported = policy.supported_abis().join(", ");
+        let mut message = format!(
+            "package has native libraries for [{}] but none for supported ABI list [{}] (sample: {})",
+            available.join(", "),
+            supported,
+            sample.join(", ")
+        );
+        if let Some(missing) = policy.arm64_missing_component() {
+            message.push_str(&format!("; arm64 translation unavailable: missing {missing}"));
+        }
+        return Err(ApkError::new(UNSUPPORTED_ABI, message));
+    };
     for split in splits {
         let split_abis: Vec<&String> = split
             .1
@@ -571,12 +626,12 @@ fn check_package_abi(
             .filter(|(_, libs)| !libs.is_empty())
             .map(|(abi, _)| abi)
             .collect();
-        if !split_abis.is_empty() && !split.1.native_libs.contains_key(HOST_ABI) {
+        if !split_abis.is_empty() && !split.1.native_libs.contains_key(&chosen) {
             let names: Vec<&str> = split_abis.iter().map(|s| s.as_str()).collect();
             return Err(ApkError::new(
                 UNSUPPORTED_ABI,
                 format!(
-                    "split '{}' ships native libraries only for [{}], not host ABI '{HOST_ABI}'",
+                    "split '{}' ships native libraries only for [{}], not selected ABI '{chosen}'",
                     split.2.split.as_deref().unwrap_or(""),
                     names.join(", ")
                 ),
@@ -1088,8 +1143,16 @@ fn select_and_validate(
     }
 
     for (_target, group) in abi_groups {
-        let chosen = group.iter().find(|(_, abi)| abi == &selector.abi).map(|(idx, _)| *idx);
-        if let Some(chosen_idx) = chosen {
+        let chosen = selector
+            .supported_abis
+            .iter()
+            .find_map(|wanted| {
+                group
+                    .iter()
+                    .find(|(_, abi)| abi == wanted)
+                    .map(|(idx, _)| (*idx, wanted.clone()))
+            });
+        if let Some((chosen_idx, chosen_abi)) = chosen {
             keep_indices.insert(chosen_idx);
             for (idx, abi) in group {
                 let (path, _, manifest) = &opened[idx];
@@ -1100,7 +1163,7 @@ fn select_and_validate(
                     reason: if idx == chosen_idx {
                         format!("matched session ABI {abi}")
                     } else {
-                        format!("skipped ABI {abi} (session ABI is {})", selector.abi)
+                        format!("skipped ABI {abi} (session ABI is {chosen_abi})")
                     },
                 };
                 if idx == chosen_idx {
@@ -1113,14 +1176,16 @@ fn select_and_validate(
             let mut available: Vec<String> = group.iter().map(|(_, abi)| abi.clone()).collect();
             available.sort();
             available.dedup();
-            return Err(ApkError::new(
-                UNSUPPORTED_ABI,
-                format!(
-                    "archive/folder has ABI splits [{}] but none for host ABI '{}'",
-                    available.join(", "),
-                    selector.abi
-                ),
-            ));
+            let supported = selector.supported_abis.join(", ");
+            let mut message = format!(
+                "archive/folder has ABI splits [{}] but none for supported ABI list [{}]",
+                available.join(", "),
+                supported
+            );
+            if let Some(missing) = &selector.missing_abi_capability {
+                message.push_str(&format!("; arm64 translation unavailable: missing {missing}"));
+            }
+            return Err(ApkError::new(UNSUPPORTED_ABI, message));
         }
     }
 
@@ -1180,7 +1245,7 @@ fn select_and_validate(
         .map(|(_, item)| item)
         .collect();
 
-    validate_opened(kept, selected, skipped, extracted_dir)
+    validate_opened(kept, selected, skipped, extracted_dir, &selector.policy())
 }
 
 fn split_config_target(manifest: &Manifest) -> Option<String> {
@@ -1808,9 +1873,10 @@ mod tests {
         let resolved = resolve_package_inputs(
             &[apks_path],
             &SplitSelector {
-                abi: "x86_64".to_string(),
+                supported_abis: vec!["x86_64".to_string()],
                 density_dpi: 420,
                 locale: "de-DE".to_string(),
+                missing_abi_capability: None,
             },
             Some(&extract_to),
         )

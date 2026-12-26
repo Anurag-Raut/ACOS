@@ -1,0 +1,20 @@
+version: 1
+name: negative-arm64-missing-translator
+description: >-
+  An arm64-v8a-only APK launched from a sysroot without
+  libndk_translation.so must fail with UNSUPPORTED_ABI and name the missing
+  translator component. Run with ACOS_ART_SYSROOT pointing at such a sysroot.
+app: fixtures/build/apps/hello-jni-arm64.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: non_pass
+expectation_reason: Missing libndk_translation.so must refuse the arm64-only APK before any guest starts.
+expect_error: {code: UNSUPPORTED_ABI}
+budgets: {memory_mib: 1536, wall_ms: 60000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.hellojni/.MainActivity
+      clear_state: true

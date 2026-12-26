@@ -932,6 +932,23 @@ pub fn art_error_with_reply(
             "No HOME activity is installed in this session. Attach the guest launcher with `services: [{\"id\":\"system.launcher\",\"profile\":\"real\"}]` (CLI `--service system.launcher:real`), or do not press HOME: without it the app stays foreground and there is no home screen to switch to.",
         );
     }
+    if mapped == ErrorCode::UnsupportedAbi {
+        let missing = reply
+            .and_then(|reply| reply.get("arm64_missing"))
+            .and_then(Value::as_str)
+            .or_else(|| {
+                session_exit_doc
+                    .as_ref()
+                    .and_then(|doc| doc.get("abi"))
+                    .and_then(|abi| abi.get("arm64_missing"))
+                    .and_then(Value::as_str)
+            });
+        if let Some(missing) = missing {
+            error = error.with_hint(format!(
+                "arm64-v8a translation is unavailable: the runtime sysroot is missing {missing}. Use an SDK image whose sysroot contains the stock ARM translation bridge, or use an APK that ships x86_64 native libraries."
+            ));
+        }
+    }
     if mapped == ErrorCode::UnsupportedAndroidApi && message.contains("no explicit component") {
         error = error.with_hint(
             "The app started an activity through an IMPLICIT intent (action/category/data, no              component), and no other apps exist in this guest: there is no Settings, browser,              share sheet, file picker or dialer to resolve it against. Such screens are              untestable here, and that is a capability gap, not an app bug. Do not stub the              Activity: assert up to the intent instead — prove the app issued it (`assert_log` on              the app's own log line, or `assert_state` on the control that triggered it) and              report the screen beyond it as unsupported.",
@@ -1692,6 +1709,22 @@ mod tests {
         let details = error.details.as_ref().expect("details");
         assert!(details.get("session_exit").is_some());
         assert!(details["session_exit"].is_null());
+    }
+
+    #[test]
+    fn unsupported_abi_hint_names_the_missing_translator_component() {
+        let dir = std::env::temp_dir().join(format!("acos-error-arm64-{}", std::process::id()));
+        let reply = json!({
+            "ok": false,
+            "code": "UNSUPPORTED_ABI",
+            "outcome": "unsupported",
+            "arm64_missing": "system/lib64/libndk_translation.so"
+        });
+        let error = art_error_with_reply("UNSUPPORTED_ABI", "no arm64", &dir, Some(&reply));
+        assert_eq!(error.code, ErrorCode::UnsupportedAbi);
+        let hint = &error.hint;
+        assert!(hint.contains("system/lib64/libndk_translation.so"), "{hint}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

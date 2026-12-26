@@ -102,7 +102,7 @@ build_apk() {
     # ROT8b: ACOS_BUILD_ONLY=<app> rebuilds a single fixture (other APKs keep
     # their bytes).
     if [ -n "${ACOS_BUILD_ONLY:-}" ] && [ "$name" != "$ACOS_BUILD_ONLY" ]; then return 0; fi
-    local app_dir="$APPS_DIR/$name"
+    local app_dir="$APPS_DIR/${APP_SRC_NAME:-$name}"
     local work="$BUILD_DIR/$name"
     local out="$BUILD_DIR/$name.apk"
     # W7: a fixture may need a different SDK. `insets-probe` is targetSdk 35
@@ -323,11 +323,14 @@ build_split_lab() {
         sign_split_apk "$work/$subdir.unsigned.apk" "$out_dir/$apk_name"
     done
 
-    echo "build-apps: [split-lab] building native splits (x86_64 + arm64-v8a)"
+    echo "build-apps: [split-lab] building native splits (x86_64 + arm64-v8a + armeabi-v7a)"
+    mkdir -p "$work/jni_arm32/armeabi-v7a"
     "$NDK_BIN/x86_64-linux-android26-clang" -shared -fPIC -O2 \
         -o "$work/jni_x86_64/x86_64/libsplitjni.so" "$app_dir/jni/splitjni.c"
     "$NDK_BIN/aarch64-linux-android26-clang" -shared -fPIC -O2 \
         -o "$work/jni_arm64/arm64-v8a/libsplitjni.so" "$app_dir/jni/splitjni.c"
+    "$NDK_BIN/armv7a-linux-androideabi26-clang" -shared -fPIC -O2 \
+        -o "$work/jni_arm32/armeabi-v7a/libsplitjni.so" "$app_dir/jni/splitjni.c"
 
     "$AAPT2" link \
         -o "$work/abi_x86_64.unsigned.apk" \
@@ -346,6 +349,17 @@ build_split_lab() {
         --target-sdk-version 34
     python3 "$APPEND_PY" "$work/abi_arm64.unsigned.apk" "$work/jni_arm64:lib"
     sign_split_apk "$work/abi_arm64.unsigned.apk" "$out_dir/split_config.arm64_v8a.apk"
+
+    sed 's/config.arm64_v8a/config.armeabi_v7a/g' \
+        "$app_dir/split_abi_arm64/AndroidManifest.xml" > "$work/abi_arm32.AndroidManifest.xml"
+    "$AAPT2" link \
+        -o "$work/abi_arm32.unsigned.apk" \
+        -I "$ANDROID_JAR" \
+        --manifest "$work/abi_arm32.AndroidManifest.xml" \
+        --min-sdk-version 26 \
+        --target-sdk-version 34
+    python3 "$APPEND_PY" "$work/abi_arm32.unsigned.apk" "$work/jni_arm32:lib"
+    sign_split_apk "$work/abi_arm32.unsigned.apk" "$out_dir/split_config.armeabi_v7a.apk"
 
     echo "build-apps: [split-lab] building feature split with Activity + DEX"
     "$AAPT2" compile --dir "$app_dir/split_feature/res" -o "$work/feature/res.zip"
@@ -418,6 +432,50 @@ PY
     echo "build-apps: [split-lab] -> $out_dir"
 }
 
+build_hello_jni() {
+    local jni_work="$BUILD_DIR/hello-jni-jni"
+    local jni_arm64="$BUILD_DIR/hello-jni-arm64-jni"
+    local jni_arm32="$BUILD_DIR/hello-jni-arm32-jni"
+    rm -rf "$jni_work" "$jni_arm64" "$jni_arm32"
+    mkdir -p "$jni_work/x86_64" "$jni_work/arm64-v8a" "$jni_arm64/arm64-v8a" "$jni_arm32/armeabi-v7a"
+    echo "build-apps: [hello-jni] compiling native libs"
+    "$NDK_BIN/x86_64-linux-android26-clang" -shared -fPIC -O2 \
+        -o "$jni_work/x86_64/libhellojni.so" "$APPS_DIR/hello-jni/jni/hello-jni.c"
+    "$NDK_BIN/aarch64-linux-android26-clang" -shared -fPIC -O2 \
+        -o "$jni_work/arm64-v8a/libhellojni.so" "$APPS_DIR/hello-jni/jni/hello-jni.c"
+    cp "$jni_work/arm64-v8a/libhellojni.so" "$jni_arm64/arm64-v8a/libhellojni.so"
+    "$NDK_BIN/armv7a-linux-androideabi26-clang" -shared -fPIC -O2 \
+        -o "$jni_arm32/armeabi-v7a/libhellojni.so" "$APPS_DIR/hello-jni/jni/hello-jni.c"
+    build_apk hello-jni "$jni_work:lib"
+    APP_SRC_NAME=hello-jni build_apk hello-jni-arm64 "$jni_arm64:lib"
+    APP_SRC_NAME=hello-jni build_apk hello-jni-arm32 "$jni_arm32:lib"
+}
+
+build_arm64_probe() {
+    local work="$BUILD_DIR/arm64-probe-jni"
+    rm -rf "$work"
+    mkdir -p "$work/arm64-v8a"
+    echo "build-apps: [arm64-probe] compiling native libs"
+    "$NDK_BIN/aarch64-linux-android26-clang" -shared -fPIC -O2 \
+        -lEGL -lGLESv2 -lOpenSLES -laaudio -lcamera2ndk -lmediandk -llog -landroid -lnativewindow -lm \
+        -o "$work/arm64-v8a/libarm64probe.so" "$APPS_DIR/arm64-probe/jni/arm64probe.c"
+    build_apk arm64-probe "$work:lib"
+}
+
+build_proc_b() {
+    local jni_x86="$BUILD_DIR/proc-b-jni"
+    local jni_arm="$BUILD_DIR/proc-b-arm64-jni"
+    rm -rf "$jni_x86" "$jni_arm"
+    mkdir -p "$jni_x86/x86_64" "$jni_arm/arm64-v8a"
+    echo "build-apps: [proc-b] compiling native libs"
+    "$NDK_BIN/x86_64-linux-android26-clang" -shared -fPIC -O2 \
+        -o "$jni_x86/x86_64/libprocb.so" "$APPS_DIR/proc-b/jni/procb.c"
+    "$NDK_BIN/aarch64-linux-android26-clang" -shared -fPIC -O2 \
+        -o "$jni_arm/arm64-v8a/libprocb.so" "$APPS_DIR/proc-b/jni/procb.c"
+    build_apk proc-b "$jni_x86:lib"
+    APP_SRC_NAME=proc-b build_apk proc-b-arm64 "$jni_arm:lib"
+}
+
 # K5b: `ACOS_APP_ONLY="a b"` builds just the named fixtures, so one app can be
 # iterated without rebuilding the whole corpus.
 if [ -n "${ACOS_APP_ONLY:-}" ]; then
@@ -436,6 +494,12 @@ if [ -n "${ACOS_APP_ONLY:-}" ]; then
             build_time_probe
         elif [ "$app" = "split-lab" ]; then
             build_split_lab
+        elif [ "$app" = "hello-jni" ] || [ "$app" = "hello-jni-arm64" ] || [ "$app" = "hello-jni-arm32" ]; then
+            build_hello_jni
+        elif [ "$app" = "arm64-probe" ]; then
+            build_arm64_probe
+        elif [ "$app" = "proc-b" ] || [ "$app" = "proc-b-arm64" ]; then
+            build_proc_b
         else
             build_apk "$app"
         fi
@@ -451,15 +515,7 @@ build_provider_apk webview-provider
 build_apk hello-views
 
 # --- hello-jni ---------------------------------------------------------------
-JNI_WORK="$BUILD_DIR/hello-jni-jni"
-rm -rf "$JNI_WORK"
-mkdir -p "$JNI_WORK/x86_64" "$JNI_WORK/arm64-v8a"
-echo "build-apps: [hello-jni] compiling native libs"
-"$NDK_BIN/x86_64-linux-android26-clang" -shared -fPIC -O2 \
-    -o "$JNI_WORK/x86_64/libhellojni.so" "$APPS_DIR/hello-jni/jni/hello-jni.c"
-"$NDK_BIN/aarch64-linux-android26-clang" -shared -fPIC -O2 \
-    -o "$JNI_WORK/arm64-v8a/libhellojni.so" "$APPS_DIR/hello-jni/jni/hello-jni.c"
-build_apk hello-jni "$JNI_WORK:lib"
+build_hello_jni
 
 # --- time-probe --------------------------------------------------------------
 build_time_probe
@@ -478,6 +534,9 @@ echo "build-apps: [native-hello] compiling native libs"
 "$NDK_BIN/aarch64-linux-android26-clang" -shared -fPIC -O2 $NATIVE_PUBLIC_LIBS \
     -o "$NATIVE_JNI_WORK/arm64-v8a/libnativehello.so" "$APPS_DIR/native-hello/jni/nativehello.c"
 build_apk native-hello "$NATIVE_JNI_WORK:lib" "$APPS_DIR/native-hello/assets:assets"
+
+# --- arm64-probe -------------------------------------------------------------
+build_arm64_probe
 
 # --- native-hostile ----------------------------------------------------------
 # Bundled library that attempts denied syscalls; used to assert the ADR-0022
@@ -615,7 +674,7 @@ elif [ -z "${ACOS_BUILD_ONLY:-}" ]; then
 fi
 # MPROC4: the two-process pair (proc-a starts/binds components of proc-b).
 build_apk proc-a
-build_apk proc-b
+build_proc_b
 # scroll-list is the REL3S swipe/scroll fixture: a ListView of 100 rows
 # ("Row 0".."Row 99"). A real swipe on it moves the list, so a test can prove
 # row 0 left the viewport and a later row arrived, and `until` can search for

@@ -80,7 +80,7 @@ fn the_fixture_passing_run_reports_each_junit_and_espresso_case() {
     let json = envelope(&out);
     assert_eq!(json["ok"], true, "{json}");
     assert_eq!(json["result"]["outcome"], "finished");
-    assert_eq!(json["result"]["counts"]["passed"], 2);
+    assert_eq!(json["result"]["counts"]["passed"], 3);
     assert_eq!(json["result"]["counts"]["ignored"], 1);
     assert_eq!(json["result"]["counts"]["assumption_failed"], 1);
     let raw = json["result"]["raw"].as_str().expect("raw text");

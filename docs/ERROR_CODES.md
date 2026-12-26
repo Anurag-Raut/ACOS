@@ -15,9 +15,14 @@ additive: never renamed or reused for a different meaning. Every code means
   errors. MCP has no process exit: the JSON-RPC result carries `ok:false` and
   the protocol status (`unsupported`, `blocked`, `fail`, `timeout`, `error`).
 
-**ABI rule (ADR-0018 W59-A / E1).** An APK that ships native code but no
-`lib/<host-abi>/` is `UNSUPPORTED_ABI` on every route (CLI gate, daemon RN
-backend, Flutter session). `WRONG_ABI` is only the loader-level condition for a
+**ABI rule (ADR-0018 W59-A / E1, amended by ADR-0034).** The device ABI list is
+`x86_64,arm64-v8a` when the runtime sysroot has the stock ARM translation
+bridge (`libndk_translation.so`, its proxies, `system/lib64/arm64`,
+`system/etc/cpuinfo.arm64.txt`), otherwise `x86_64`. An APK that ships native
+code but no directory for that list is `UNSUPPORTED_ABI` on every route (CLI
+gate, daemon RN backend, Flutter session). When an arm64-only APK is refused
+because a translator component is missing, `details.arm64_missing` and the hint
+name the missing path. `WRONG_ABI` is only the loader-level condition for a
 single ELF whose `e_machine` the in-process loader cannot map.
 
 **The ART path gates it before the guest (ABIGATE).** `acos-art` decides the
@@ -26,9 +31,13 @@ guest process exists, so the envelope is `UNSUPPORTED_ABI` with
 `status: unsupported` — never `GUEST_EXITED` and never `INTERNAL`. The same gate
 covers `acos launch/verify --engine art`, `acos serve` sessions and
 `acos_launch`/`acos_verify` over MCP. `error.details` carries
-`apk_abis: ["arm64-v8a", ...]`, `host_abi: "x86_64"` and `libs_sample:
+`apk_abis: ["arm64-v8a", ...]`, `host_abi: "x86_64"`,
+`supported_abis: ["x86_64", "arm64-v8a"]`, `libs_sample:
 ["lib/arm64-v8a/libfoo.so", ...]` (a bounded, sorted sample of what the APK does
-ship), so a caller can act without re-reading the APK.
+ship) and, when a translator component is missing, `arm64_missing:
+"system/lib64/libndk_translation.so"` (or the first missing proxy/arm64/cpuinfo
+path). The translator is stock content of the user's SDK image and never part of
+ACOS.
 
 The rule is AOSP's, not ours: `PackageManager` decides **per package**.
 `NativeLibraryHelper.findSupportedAbi` keeps the ABI directory whose index in the
@@ -57,7 +66,7 @@ Consequences ACOS reproduces deliberately:
 | `NEEDS_REAL_DEVICE` | The behaviour needs a real device, OEM service or hardware target. | engine / CLI | 1 |
 | `REQUIRES_GMS` | The app requires licensed Google Mobile Services. | engine / CLI | 1 |
 | `WRONG_ABI` | One ELF's `e_machine`/class is not what the loader can map (per-library; not an APK ABI inventory miss). | acos-native-loader | 70 / 1 |
-| `UNSUPPORTED_ABI` | The APK ships native code, but none for the host ABI. Names the available ABIs; on the ART path it is decided **before** any guest starts and `details` carries `apk_abis`, `host_abi`, `libs_sample`. | acos-apk / acos-services / acos-art / acos-cli / acos-runtime / acos-jni / acos-mcp | 1 |
+| `UNSUPPORTED_ABI` | The APK ships native code, but none for the device ABI list (`x86_64` or, when the sysroot has the stock translator, `arm64-v8a`), or an arm64-only APK was refused because a translator component is missing. Names the available ABIs and missing translator component; on the ART path it is decided **before** any guest starts and `details` carries `apk_abis`, `host_abi`, `supported_abis`, `libs_sample` and optional `arm64_missing`. | acos-apk / acos-services / acos-art / acos-cli / acos-runtime / acos-jni / acos-mcp | 1 |
 | `SYSTEM_APK_MISSING` | A `real` service module's declared system app APK (e.g. `com.android.permissioncontroller` or `com.android.webview`) is not staged on the host. Refused before any guest starts; message and `details` name the module, package, missing file and staging command (`ACOS_PERMISSION_CONTROLLER_APK`, `ACOS_WEBVIEW_PROVIDER_APK`, or module `config`). | acos-services / acos-art / acos-cli / acos-mcp | 1 |
 | `WEBVIEW_ENGINE_UNAVAILABLE` | The pinned WebView engine (`chrome-headless-shell`) could not be downloaded or verified before a `webview: real` session started. Refused before any guest starts; retryable host condition (class `host_guard`, status `blocked`). The message names the download URL and the reason; `acos doctor --fetch-webview` downloads and verifies it early, and a first launch downloads it with progress before the guest starts. | acos-webview / acos-art / acos-cli / acos-mcp | 1 |
 | `UNSUPPORTED_CONFIGURATION` | The requested session configuration cannot run on this host: `network: real` under the opt-in persistent Host Zygote (`ACOS_ART_ZYGOTE=on`), whose keeper has no session network. Refused before any guest starts; run without the zygote. | acos-art / acos-cli / acos-mcp | 1 |

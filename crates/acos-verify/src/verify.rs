@@ -213,11 +213,8 @@ fn verify_impl(
                 .iter()
                 .find_map(|s| s.set_locale.as_ref().map(|l| l.locale.clone()))
                 .unwrap_or_else(|| "en".to_string());
-            let selector = SplitSelector {
-                abi: "x86_64".to_string(),
-                density_dpi,
-                locale,
-            };
+            let policy = backend.abi_policy();
+            let selector = SplitSelector::from_policy(&policy, density_dpi, locale);
             let resolved =
                 match resolve_package_inputs(&inputs, &selector, Some(extract_guard.path())) {
                     Ok(r) => r,

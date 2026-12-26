@@ -322,7 +322,8 @@ pub fn render_app(root: &ArtRoot, opts: &AppOpts) -> Result<AppResult> {
 
     // Property table (the art shim serves it) — Build.<clinit> needs the ABI
     // list, ResourcesImpl.updateConfiguration needs ro.build.version.sdk.
-    crate::Props::for_launch()?.write(&root.data.join(crate::props::PROPS_FILE))?;
+    let abi_policy = acos_apk::AbiPolicy::detect(&root.sysroot);
+    crate::Props::for_launch_with_policy(&abi_policy)?.write(&root.data.join(crate::props::PROPS_FILE))?;
 
     let logd = Logd::start(&run.dir("socket")).map_err(Error::Io)?;
     crate::seccomp::enable(root)?;

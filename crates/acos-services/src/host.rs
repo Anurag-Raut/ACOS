@@ -4159,6 +4159,25 @@ impl ServiceHost {
         service.set_package_from_apks_as(apk_path, guest_source_dir, splits)
     }
 
+    /// Install the primary package with the session ABI policy and native layout.
+    pub fn install_package_from_apks_as_with_layout(
+        &mut self,
+        apk_path: &std::path::Path,
+        guest_source_dir: Option<&str>,
+        splits: &[(std::path::PathBuf, String)],
+        policy: &acos_apk::AbiPolicy,
+        layout: Option<&crate::native_libs::NativeLibLayout>,
+    ) -> Result<()> {
+        let service = self.pms_mut()?;
+        service.set_package_from_apks_as_with_layout(
+            apk_path,
+            guest_source_dir,
+            splits,
+            policy,
+            layout,
+        )
+    }
+
     /// MPROC1: install an **additional** package into this session's package
     /// manager (the launched APK stays installed) and return its uid.
     pub fn install_extra_package_from_apk_as(
@@ -4185,6 +4204,27 @@ impl ServiceHost {
             guest_source_dir,
             guest_native_lib_dir,
             splits,
+        )
+    }
+
+    /// Install an extra package with the session ABI policy and native layout.
+    pub fn install_extra_package_from_apks_as_with_layout(
+        &mut self,
+        apk_path: &std::path::Path,
+        guest_source_dir: Option<&str>,
+        guest_native_lib_dir: Option<&str>,
+        splits: &[(std::path::PathBuf, String)],
+        policy: &acos_apk::AbiPolicy,
+        layout: Option<&crate::native_libs::NativeLibLayout>,
+    ) -> Result<i32> {
+        let service = self.pms_mut()?;
+        service.install_extra_package_from_apks_as_with_layout(
+            apk_path,
+            guest_source_dir,
+            guest_native_lib_dir,
+            splits,
+            policy,
+            layout,
         )
     }
 

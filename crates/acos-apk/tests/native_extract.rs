@@ -8,7 +8,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use acos_apk::error::{NATIVE_LIB_NOT_FOUND, UNSUPPORTED_ABI, ZIP_SLIP};
-use acos_apk::{AbiGate, Apk, HOST_ABI};
+use acos_apk::{
+    missing_arm64_component, AbiGate, AbiPolicy, Apk, ARM64_ABI, HOST_ABI, NDK_TRANSLATION_PROXIES,
+};
 use acos_test_support::require_prereq;
 
 fn repo_root() -> PathBuf {
@@ -236,4 +238,84 @@ fn abi_gate_passes_a_mixed_apk_per_package_like_aosp() {
     // And the install step extracts only x86_64, so libb stays missing.
     assert_eq!(apk.native_abis(), vec!["arm64-v8a", "x86_64"]);
     assert!(apk.find_native_lib(HOST_ABI, "libb.so").is_none());
+}
+
+fn synthetic_sysroot(name: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "acos-abi-policy-{name}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let lib64 = root.join("system/lib64");
+    std::fs::create_dir_all(lib64.join("arm64")).expect("lib64");
+    std::fs::create_dir_all(root.join("system/etc")).expect("etc");
+    std::fs::write(lib64.join("libndk_translation.so"), b"translator").expect("translator");
+    for proxy in NDK_TRANSLATION_PROXIES {
+        std::fs::write(lib64.join(proxy), b"proxy").expect("proxy");
+    }
+    std::fs::write(root.join("system/etc/cpuinfo.arm64.txt"), b"processor").expect("cpuinfo");
+    root
+}
+
+#[test]
+fn abi_policy_detects_complete_sysroot_and_selects_in_preference_order() {
+    let root = synthetic_sysroot("complete");
+    let policy = AbiPolicy::detect(&root);
+    assert_eq!(
+        policy.supported_abis(),
+        &[HOST_ABI.to_string(), ARM64_ABI.to_string()]
+    );
+    assert_eq!(policy.arm64_missing_component(), None);
+    assert_eq!(
+        policy.select(&["arm64-v8a".into(), "x86_64".into()]),
+        Some(HOST_ABI.to_string()),
+        "x86_64 has the lower index and wins"
+    );
+    assert_eq!(
+        policy.select(&["arm64-v8a".into()]),
+        Some(ARM64_ABI.to_string())
+    );
+    let arm_only = apk_with_libs(&[("lib/arm64-v8a/libfoo.so", b"\x7fELF arm64")]);
+    assert_eq!(
+        arm_only.abi_gate_with(&policy),
+        AbiGate::Supported {
+            abi: ARM64_ABI.to_string()
+        }
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn arm64_capability_requires_every_translator_component() {
+    for missing in [
+        "system/lib64/libndk_translation.so",
+        "system/lib64/libndk_translation_proxy_libGLESv3.so",
+        "system/lib64/arm64",
+        "system/etc/cpuinfo.arm64.txt",
+    ] {
+        let root = synthetic_sysroot(&missing.replace('/', "-"));
+        let path = root.join(missing);
+        if path.is_dir() {
+            std::fs::remove_dir_all(&path).expect("remove dir");
+        } else {
+            std::fs::remove_file(&path).expect("remove file");
+        }
+        assert_eq!(missing_arm64_component(&root).as_deref(), Some(missing));
+        let policy = AbiPolicy::detect(&root);
+        assert_eq!(policy.supported_abis(), &[HOST_ABI.to_string()]);
+        assert_eq!(policy.arm64_missing_component(), Some(missing));
+        let arm_only = apk_with_libs(&[("lib/arm64-v8a/libfoo.so", b"\x7fELF arm64")]);
+        assert!(arm_only.abi_gate_with(&policy).is_unsupported());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[test]
+fn thirty_two_bit_only_apk_is_unsupported_even_with_arm64_translation() {
+    let policy = AbiPolicy::with_arm64();
+    let apk = apk_with_libs(&[("lib/armeabi-v7a/libfoo.so", b"\x7fELF arm32")]);
+    match apk.abi_gate_with(&policy) {
+        AbiGate::Unsupported { apk_abis, .. } => assert_eq!(apk_abis, vec!["armeabi-v7a"]),
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
 }

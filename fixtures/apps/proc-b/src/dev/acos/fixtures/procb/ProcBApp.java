@@ -17,9 +17,16 @@ import android.util.Log;
 public class ProcBApp extends Application {
     private static final String TAG = "AcosProcB";
 
+    static {
+        System.loadLibrary("procb");
+    }
+
+    private native String nativeArch();
+
     @Override
     public void onCreate() {
         super.onCreate();
+        Log.i(TAG, "ACOSPROBE b arch=" + nativeArch());
         Log.i(TAG, "ACOSPROBE b process-start pid=" + Process.myPid()
                 + " pkg=" + getPackageName());
         // BINDERPID: B's own uid is its package's (a second uid in one session),

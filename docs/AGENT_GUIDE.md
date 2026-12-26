@@ -1952,7 +1952,7 @@ Rules and lifecycle guarantees:
 | `APP_CRASHED`, `APP_NOT_RESPONDING`, `JAVA_EXCEPTION` | the app crashed or hung | read `error.message` (exception class and message), one copy of the stack in `details.crash` (`exception`, `message`, `stack`, `root_cause`), `details.session_exit_path` for the full exit record, and `acos_logs` (`live: false` with the persisted logcat and `crash` after death); fix the app. A crash during `wait_for` fails fast as `APP_CRASHED`, never as a timeout |
 | `APK_*`, `AXML_MALFORMED`, `ARSC_MALFORMED`, `DEX_*`, `ELF_MALFORMED`, `NATIVE_*` | the build artifact is broken (includes `APK_SPLIT_INVALID`, `APK_SPLIT_MISMATCH`, `APK_SPLIT_SIGNER_MISMATCH`, `APK_SPLIT_AMBIGUOUS`, `APK_ARCHIVE_UNSAFE`, `APK_ARCHIVE_LIMIT`) | rebuild/re-sign/repackage or fix the split set, then `acos inspect` again. Not an app verdict |
 | `INSTALL_FAILED_MISSING_SPLIT` | the base APK requires splits (`isSplitRequired` or `requiredSplitTypes`) that were not supplied | pass all required config/feature splits (or the `.apks`/`.xapk`/`.apkm` archive / APK directory containing them) |
-| `UNSUPPORTED_ABI` | the APK or its native splits ship native code but no `lib/x86_64/` | rebuild with the x86_64 ABI, include the `x86_64` ABI split, or run the pure-Java path |
+| `UNSUPPORTED_ABI` | the APK or its native splits ship native code but no `lib/x86_64/` or `lib/arm64-v8a/` entry in the device ABI list, or the sysroot lacks the stock ARM translator | rebuild with `x86_64` or `arm64-v8a`, include that ABI split, or use an SDK image whose sysroot has the stock ARM translation bridge; read `details.arm64_missing` when arm64 translation is unavailable |
 | `SYSTEM_APK_MISSING` | a `real` service module's declared system app APK (`com.android.permissioncontroller`, `com.android.webview`) is not staged | read `details.module`/`package`/`missing_apk`/`staging`, stage that APK or point the module config/env at a built APK, then relaunch. Refused before any guest starts, never a fake success |
 | `UNSUPPORTED_CONFIGURATION` | `network: real` was requested under the persistent Host Zygote (`ACOS_ART_ZYGOTE=on`) | run without the zygote (unset `ACOS_ART_ZYGOTE` and relaunch): the keeper has no session network profile, so the launch is refused before any guest starts, never run silently offline |
 | `SESSION_NOT_FOUND`, `SESSION_BUSY`, `STALE_REF` | session misuse — or the session **expired**: `details.reason=idle_ttl_expired` means the server destroyed it after `details.idle_ttl_s` seconds of idleness. On the CLI, `details.reason=daemon_not_running` means no `acos serve` is listening at `details.socket` | create/relaunch the session (`acos_launch`, or `acos serve --detach` once and then `acos launch --keep`), serialise mutations on one session, re-observe before using a node; pass a longer `idle_ttl_s` if you intend to park it |
@@ -2009,17 +2009,28 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   in the session's artifacts directory (never `./out/sessions` under the
   caller's cwd).
 
-* **API 34, x86_64.** The runtime is Google's ART from the API-34 ART APEX on
-  an x86_64 host image. An APK whose native code has no `lib/x86_64/` entry is
-  `UNSUPPORTED_ABI` on every route (that is a gate, not a silent fallback). On
-  the ART path it is decided **before any guest starts**, so you get
-  `UNSUPPORTED_ABI` (never `GUEST_EXITED`, never `INTERNAL`) with
-  `status: "unsupported"` and `details.apk_abis` / `details.host_abi` /
-  `details.libs_sample` naming exactly what the APK does ship. The decision is
-  AOSP's, per **package**: one `lib/x86_64/` directory is enough to launch, only
-  that directory is installed, and a library that exists solely under another
-  ABI fails later at its own `dlopen` (`UnsatisfiedLinkError`) — an app
-  packaging bug, not an ABI gate. A pure-Java APK (no `lib/` at all) launches.
+* **API 34, x86_64 + arm64-v8a translation.** The runtime is Google's ART from
+  the API-34 ART APEX on an x86_64 host image. The device ABI list is
+  `x86_64,arm64-v8a` when the runtime sysroot contains the stock ARM
+  translation bridge (`system/lib64/libndk_translation.so`, its
+  `libndk_translation_proxy_*.so` libraries, `system/lib64/arm64` and
+  `system/etc/cpuinfo.arm64.txt`). That translator comes from the user's own SDK
+  image and is never part of ACOS. `x86_64` always wins when the package has
+  `lib/x86_64/`; a package with only `lib/arm64-v8a/` runs translated
+  (`abi: "arm64-v8a", translated: true`). 32-bit-only packages and arm64-only
+  packages on a sysroot without the translator are `UNSUPPORTED_ABI` on every
+  route (that is a gate, not a silent fallback); when a translator component is
+  missing, `details.arm64_missing` and the hint name it. On the ART path the
+  decision is made **before any guest starts**, so you get `UNSUPPORTED_ABI`
+  (never `GUEST_EXITED`, never `INTERNAL`) with `status: "unsupported"` and
+  `details.apk_abis` / `details.host_abi` / `details.libs_sample` naming exactly
+  what the APK does ship. The decision is AOSP's, per **package**: one matching
+  ABI directory is enough to launch, only that directory is installed, and a
+  library that exists solely under another ABI fails later at its own `dlopen`
+  (`UnsatisfiedLinkError`) — an app packaging bug, not an ABI gate. A pure-Java
+  APK (no `lib/` at all) launches. Launch results, `session status`/`list`,
+  `acos inspect` and verdicts report the ABI that ran (`abi`) and whether it was
+  translated (`translated`); normal x86_64 apps do not load the translator.
 * **Software GL (GL ES 3.1) is on; HARDWARE bitmaps draw in views, while
   app-owned software canvases still throw the stock error.** The guest ships
   **ANGLE on SwiftShader's CPU Vulkan ICD**, ON by default

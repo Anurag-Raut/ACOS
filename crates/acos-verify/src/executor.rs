@@ -143,6 +143,8 @@ struct StepExec {
     observation: Option<SessionObservation>,
     produced_frame: Option<acos_protocol::FrameMeta>,
     session: Option<String>,
+    launch_abi: Option<String>,
+    launch_translated: Option<bool>,
     /// SE2: the settle record the step bound its frame with, when the backend
     /// reported one (a `launch` carries it in its detail).
     settle: Option<serde_json::Value>,
@@ -171,6 +173,8 @@ impl StepExec {
             observation: None,
             produced_frame: None,
             session: None,
+            launch_abi: None,
+            launch_translated: None,
             settle: None,
             delivery: None,
             until: None,
@@ -197,6 +201,8 @@ impl StepExec {
             observation: None,
             produced_frame: None,
             session: None,
+            launch_abi: None,
+            launch_translated: None,
             settle: None,
             delivery: None,
             until: None,
@@ -220,6 +226,8 @@ impl StepExec {
             observation: None,
             produced_frame: None,
             session: None,
+            launch_abi: None,
+            launch_translated: None,
             settle: None,
             delivery: None,
             until: None,
@@ -254,6 +262,8 @@ impl StepExec {
             observation: None,
             produced_frame: None,
             session: None,
+            launch_abi: None,
+            launch_translated: None,
             settle: None,
             delivery: None,
             until: None,
@@ -273,6 +283,8 @@ impl StepExec {
             observation: None,
             produced_frame: None,
             session: None,
+            launch_abi: None,
+            launch_translated: None,
             settle: None,
             delivery: None,
             until: None,
@@ -289,6 +301,8 @@ impl StepExec {
             observation: None,
             produced_frame: None,
             session: None,
+            launch_abi: None,
+            launch_translated: None,
             settle: None,
             delivery: None,
             until: None,
@@ -358,6 +372,8 @@ pub fn run_scenario(
     capabilities_used.insert(Capability::StaticManifest.as_str().to_string());
 
     let mut session_id: Option<String> = None;
+    let mut launch_abi: Option<String> = None;
+    let mut launch_translated: Option<bool> = None;
     let mut crashed: Option<CrashRecord> = None;
     let mut status = Status::Pass;
     let mut failure: Option<FailureClassification> = None;
@@ -554,6 +570,8 @@ pub fn run_scenario(
                 observation: None,
                 produced_frame: None,
                 session: None,
+            launch_abi: None,
+            launch_translated: None,
                 settle: None,
                 until: None,
                 launch_called: false,
@@ -653,6 +671,12 @@ pub fn run_scenario(
                 .session
                 .clone()
                 .or_else(|| exec.observation.as_ref().map(|o| o.session_id.clone()));
+        }
+        if exec.launch_abi.is_some() {
+            launch_abi = exec.launch_abi.clone();
+        }
+        if exec.launch_translated.is_some() {
+            launch_translated = exec.launch_translated;
         }
         if let Some(observation) = &exec.observation {
             if let Some(record) = &observation.crashed {
@@ -1039,8 +1063,16 @@ pub fn run_scenario(
     verdict.steps = steps.clone();
     verdict.captures = captures;
     verdict.failure = failure;
+    if launch_translated == Some(true) {
+        let abi_label = launch_abi.as_deref().unwrap_or("arm64-v8a");
+        notes.push(format!(
+            "abi: ran {abi_label} via arm64 native-bridge translation (translated: true)"
+        ));
+    }
     verdict.notes = notes;
     verdict.rn = (!rn_state.is_empty()).then_some(rn_state);
+    verdict.abi = launch_abi;
+    verdict.translated = launch_translated;
 
     // PROVENANCE: which inputs produced this verdict. The block is built here,
     // not in the CLI, so every front door (CLI, `acos serve`, MCP) and every
@@ -1411,6 +1443,15 @@ fn execute_step(
                     let mut exec = StepExec::pass();
                     exec.produced_frame = outcome.frame.clone();
                     exec.session = Some(outcome.session_id.clone());
+                    exec.launch_abi = outcome
+                        .detail
+                        .get("abi")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string);
+                    exec.launch_translated = outcome
+                        .detail
+                        .get("translated")
+                        .and_then(serde_json::Value::as_bool);
                     // SE2: the launch's settle record travels with the frame
                     // binding so a pixel assertion on a content-launched frame
                     // fails closed.
@@ -3952,6 +3993,8 @@ fn observation_binding_error(backend: &str, observation: &SessionObservation) ->
         observation: None,
         produced_frame: None,
         session: None,
+        launch_abi: None,
+        launch_translated: None,
         settle: None,
         delivery: None,
         until: None,
@@ -3998,6 +4041,8 @@ fn meaningful_error(observation: &SessionObservation) -> Option<StepExec> {
         observation: None,
         produced_frame: None,
         session: None,
+        launch_abi: None,
+        launch_translated: None,
         settle: None,
         delivery: None,
         until: None,
@@ -5142,6 +5187,8 @@ fn no_fresh_frame_failure(
         observation: Some(observation.clone()),
         produced_frame: None,
         session: None,
+        launch_abi: None,
+        launch_translated: None,
         settle: None,
         delivery: None,
         until: None,
@@ -5592,6 +5639,8 @@ fn static_launch_assertion(
                 observation: None,
                 produced_frame: None,
                 session: None,
+            launch_abi: None,
+            launch_translated: None,
                 settle: None,
                 delivery: None,
                 until: None,
@@ -5616,6 +5665,8 @@ fn static_launch_assertion(
             observation: None,
             produced_frame: None,
             session: None,
+            launch_abi: None,
+            launch_translated: None,
             settle: None,
             delivery: None,
             until: None,
