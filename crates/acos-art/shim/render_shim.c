@@ -60,9 +60,183 @@
         dprintf(2, "\n");             \
     } while (0)
 
+static int acos_translated_process(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* v = getenv("ACOSLAUNCH_TRANSLATED");
+        cached = v != NULL && v[0] == '1' && v[1] == '\0';
+    }
+    return cached;
+}
+
+extern void* __loader_dlsym(void*, const char*, const void*);
+
+static void* acos_handle(const char* soname, const char* path) {
+    void* h = dlopen(soname, RTLD_LAZY | RTLD_NOLOAD);
+    if (h == NULL) h = dlopen(path, RTLD_LAZY | RTLD_GLOBAL);
+    return h;
+}
+
+static int acos_extension_blocked(const char* token, size_t len) {
+    static const char* blocked[] = {
+        "GL_ANGLE_base_vertex_base_instance",
+        "GL_ANGLE_multi_draw",
+        "GL_CHROMIUM_bind_uniform_location",
+    };
+    for (size_t i = 0; i < sizeof(blocked) / sizeof(blocked[0]); i++) {
+        if (strlen(blocked[i]) == len && memcmp(blocked[i], token, len) == 0) return 1;
+    }
+    return 0;
+}
+
+static const char* acos_filter_extensions(const char* ext) {
+    if (ext == NULL || !acos_translated_process()) return ext;
+    static __thread char out[16384];
+    size_t o = 0;
+    const char* p = ext;
+    while (*p != '\0') {
+        while (*p == ' ') p++;
+        if (*p == '\0') break;
+        const char* start = p;
+        while (*p != '\0' && *p != ' ') p++;
+        size_t len = (size_t)(p - start);
+        if (acos_extension_blocked(start, len)) continue;
+        if (o != 0 && o + 1 < sizeof(out)) out[o++] = ' ';
+        if (o + len >= sizeof(out)) break;
+        memcpy(out + o, start, len);
+        o += len;
+    }
+    out[o] = '\0';
+    return out;
+}
+
+typedef const unsigned char* (*acos_gl_get_string_fn)(unsigned int);
+typedef const unsigned char* (*acos_gl_get_string_i_fn)(unsigned int, unsigned int);
+typedef void (*acos_gl_get_integerv_fn)(unsigned int, int*);
+typedef void (*acos_egl_get_proc_fn)(const char*);
+typedef void* (*acos_egl_get_proc_symbol_fn)(const char*);
+
+static void* g_gles_handle;
+static void* g_egl_handle;
+static volatile int g_arm_bridge_ready;
+
+static const char* acos_redirect_path(const char* path) {
+    if (g_arm_bridge_ready && path != NULL && strcmp(path, "/proc/self/auxv") == 0) {
+        return "/data/arm64.auxv";
+    }
+    return path;
+}
+
+static void acos_load_gl_libraries(void) {
+    if (!acos_translated_process()) return;
+    g_gles_handle = acos_handle("libGLESv2.so", "/system/lib64/libGLESv2.so");
+    g_egl_handle = acos_handle("libEGL.so", "/system/lib64/libEGL.so");
+}
+
+static acos_gl_get_string_fn acos_real_gl_get_string(void) {
+    static acos_gl_get_string_fn fn;
+    if (fn == NULL && g_gles_handle != NULL) {
+        fn = (acos_gl_get_string_fn)__loader_dlsym(g_gles_handle, "glGetString", __builtin_return_address(0));
+    }
+    return fn;
+}
+
+static acos_gl_get_string_i_fn acos_real_gl_get_string_i(void) {
+    static acos_gl_get_string_i_fn fn;
+    if (fn == NULL && g_gles_handle != NULL) {
+        fn = (acos_gl_get_string_i_fn)__loader_dlsym(g_gles_handle, "glGetStringi", __builtin_return_address(0));
+    }
+    return fn;
+}
+
+static acos_gl_get_integerv_fn acos_real_gl_get_integerv(void) {
+    static acos_gl_get_integerv_fn fn;
+    if (fn == NULL && g_gles_handle != NULL) {
+        fn = (acos_gl_get_integerv_fn)__loader_dlsym(g_gles_handle, "glGetIntegerv", __builtin_return_address(0));
+    }
+    return fn;
+}
+
+static const unsigned char* acos_gl_get_string(unsigned int name) {
+    acos_gl_get_string_fn fn = acos_real_gl_get_string();
+    if (fn == NULL) return NULL;
+    const unsigned char* value = fn(name);
+    if (name == 0x1F03 && acos_translated_process()) {
+        return (const unsigned char*)acos_filter_extensions((const char*)value);
+    }
+    return value;
+}
+
+static const unsigned char* acos_gl_get_string_i(unsigned int name, unsigned int index) {
+    acos_gl_get_string_i_fn fn = acos_real_gl_get_string_i();
+    if (fn == NULL) return NULL;
+    if (name != 0x1F03 || !acos_translated_process()) return fn(name, index);
+    unsigned int real_index = 0;
+    unsigned int kept = 0;
+    for (;;) {
+        const unsigned char* value = fn(0x1F03, real_index);
+        if (value == NULL) return NULL;
+        if (!acos_extension_blocked((const char*)value, strlen((const char*)value))) {
+            if (kept == index) return value;
+            kept++;
+        }
+        real_index++;
+        if (real_index > 4096u) return NULL;
+    }
+}
+
+static void acos_gl_get_integerv(unsigned int name, int* data) {
+    acos_gl_get_integerv_fn fn = acos_real_gl_get_integerv();
+    if (fn == NULL) return;
+    fn(name, data);
+    if (name != 0x821D || data == NULL || !acos_translated_process()) return;
+    acos_gl_get_string_i_fn fn_i = acos_real_gl_get_string_i();
+    if (fn_i == NULL) return;
+    int blocked = 0;
+    for (unsigned int i = 0; i < (unsigned int)*data; i++) {
+        const unsigned char* value = fn_i(0x1F03, i);
+        if (value == NULL) break;
+        if (acos_extension_blocked((const char*)value, strlen((const char*)value))) blocked++;
+    }
+    *data -= blocked;
+}
+
+static acos_egl_get_proc_symbol_fn acos_real_egl_get_proc(void) {
+    static acos_egl_get_proc_symbol_fn fn;
+    if (fn == NULL && g_egl_handle != NULL) {
+        fn = (acos_egl_get_proc_symbol_fn)__loader_dlsym(g_egl_handle, "eglGetProcAddress", __builtin_return_address(0));
+    }
+    return fn;
+}
+
+static void* acos_egl_get_proc(const char* name) {
+    if (name != NULL && acos_translated_process()) {
+        if (strcmp(name, "glGetString") == 0) return (void*)acos_gl_get_string;
+        if (strcmp(name, "glGetStringi") == 0) return (void*)acos_gl_get_string_i;
+        if (strcmp(name, "glGetIntegerv") == 0) return (void*)acos_gl_get_integerv;
+    }
+    acos_egl_get_proc_symbol_fn fn = acos_real_egl_get_proc();
+    if (fn == NULL) return NULL;
+    return fn(name);
+}
+
+void* dlsym(void* handle, const char* symbol) {
+    if (symbol != NULL && acos_translated_process()) {
+        if (handle == g_gles_handle) {
+            if (strcmp(symbol, "glGetString") == 0) return (void*)acos_gl_get_string;
+            if (strcmp(symbol, "glGetStringi") == 0) return (void*)acos_gl_get_string_i;
+            if (strcmp(symbol, "glGetIntegerv") == 0) return (void*)acos_gl_get_integerv;
+        } else if (handle == g_egl_handle) {
+            if (strcmp(symbol, "eglGetProcAddress") == 0) return (void*)acos_egl_get_proc;
+        }
+    }
+    return __loader_dlsym(handle, symbol, __builtin_return_address(0));
+}
+
 // ------------------------------------------------------------------ (1) load
 
 __attribute__((constructor)) static void acosart_load_framework(void) {
+    acos_load_gl_libraries();
     const char* list = getenv("ACOSART_LOAD");
     if (list == NULL || *list == '\0') list = "libandroid_runtime.so:libhwui.so";
     char buf[4096];
@@ -135,7 +309,7 @@ int open(const char* path, int flags, ...) {
     va_start(ap, flags);
     mode_t mode = (mode_t)va_arg(ap, int);
     va_end(ap);
-    return real(path, flags, mode);
+    return real(acos_redirect_path(path), flags, mode);
 }
 
 int open64(const char* path, int flags, ...) {
@@ -149,7 +323,27 @@ int open64(const char* path, int flags, ...) {
     va_start(ap, flags);
     mode_t mode = (mode_t)va_arg(ap, int);
     va_end(ap);
-    return real(path, flags, mode);
+    return real(acos_redirect_path(path), flags, mode);
+}
+
+int openat(int dirfd, const char* path, int flags, ...) {
+    static openat_fn real;
+    if (!real) real = (openat_fn)dlsym(RTLD_NEXT, "openat");
+    va_list ap;
+    va_start(ap, flags);
+    mode_t mode = (mode_t)va_arg(ap, int);
+    va_end(ap);
+    return real(dirfd, acos_redirect_path(path), flags, mode);
+}
+
+int openat64(int dirfd, const char* path, int flags, ...) {
+    static openat_fn real;
+    if (!real) real = (openat_fn)dlsym(RTLD_NEXT, "openat64");
+    va_list ap;
+    va_start(ap, flags);
+    mode_t mode = (mode_t)va_arg(ap, int);
+    va_end(ap);
+    return real(dirfd, acos_redirect_path(path), flags, mode);
 }
 
 int __open_2(const char* path, int flags) {
@@ -288,6 +482,7 @@ JNIEXPORT jint JNICALL Java_dev_acos_art_RenderNat_armPreInitializeBridge(
     const char* dir = app_data_dir ? (*env)->GetStringUTFChars(env, app_data_dir, NULL) : NULL;
     bool ok = fn(dir, "arm64");
     if (dir) (*env)->ReleaseStringUTFChars(env, app_data_dir, dir);
+    if (ok) g_arm_bridge_ready = 1;
     return ok ? 1 : 0;
 }
 

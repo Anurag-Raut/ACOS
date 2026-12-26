@@ -630,6 +630,88 @@ fn link_tree(src: &Path, dst: &Path) -> Result<()> {
 
 /// Build this run's ART APEX tree with the boot image under
 /// `/apex/com.android.art/bootimg` (a location ART trusts for `-Xzygote`).
+fn arm64_hwcaps(sysroot: &Path) -> Result<(u64, u64)> {
+    let text = fs::read_to_string(sysroot.join("system/etc/cpuinfo.arm64.txt"))?;
+    let mut hwcap = 0u64;
+    let mut hwcap2 = 0u64;
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        if key.trim() != "Features" {
+            continue;
+        }
+        for feature in value.split_whitespace() {
+            match feature {
+                "fp" => hwcap |= 1 << 0,
+                "asimd" => hwcap |= 1 << 1,
+                "evtstrm" => hwcap |= 1 << 2,
+                "aes" => hwcap |= 1 << 3,
+                "pmull" => hwcap |= 1 << 4,
+                "sha1" => hwcap |= 1 << 5,
+                "sha2" => hwcap |= 1 << 6,
+                "crc32" => hwcap |= 1 << 7,
+                "atomics" => hwcap |= 1 << 8,
+                "fphp" => hwcap |= 1 << 9,
+                "asimdhp" => hwcap |= 1 << 10,
+                "cpuid" => hwcap |= 1 << 11,
+                "asimdrdm" => hwcap |= 1 << 12,
+                "jscvt" => hwcap |= 1 << 13,
+                "fcma" => hwcap |= 1 << 14,
+                "lrcpc" => hwcap |= 1 << 15,
+                "dcpop" => hwcap |= 1 << 16,
+                "sha3" => hwcap |= 1 << 17,
+                "sm3" => hwcap |= 1 << 18,
+                "sm4" => hwcap |= 1 << 19,
+                "asimddp" => hwcap |= 1 << 20,
+                "sha512" => hwcap |= 1 << 21,
+                "sve" => hwcap |= 1 << 22,
+                "asimdfhm" => hwcap |= 1 << 23,
+                "dit" => hwcap |= 1 << 24,
+                "uscat" => hwcap |= 1 << 25,
+                "ilrcpc" => hwcap |= 1 << 26,
+                "flagm" => hwcap |= 1 << 27,
+                "ssbs" => hwcap |= 1 << 28,
+                "sb" => hwcap |= 1 << 29,
+                "paca" => hwcap |= 1 << 30,
+                "pacg" => hwcap |= 1 << 31,
+                "dcpd" => hwcap2 |= 1 << 0,
+                "sve2" => hwcap2 |= 1 << 1,
+                "sveaes" => hwcap2 |= 1 << 2,
+                "svepmull" => hwcap2 |= 1 << 3,
+                "svebitperm" => hwcap2 |= 1 << 4,
+                "svesha3" => hwcap2 |= 1 << 5,
+                "svesm4" => hwcap2 |= 1 << 6,
+                "flagm2" => hwcap2 |= 1 << 7,
+                "frint" => hwcap2 |= 1 << 8,
+                "svei8mm" => hwcap2 |= 1 << 9,
+                "svef32mm" => hwcap2 |= 1 << 10,
+                "svef64mm" => hwcap2 |= 1 << 11,
+                "svebf16" => hwcap2 |= 1 << 12,
+                "i8mm" => hwcap2 |= 1 << 13,
+                "bf16" => hwcap2 |= 1 << 14,
+                _ => {}
+            }
+        }
+    }
+    Ok((hwcap, hwcap2))
+}
+
+fn write_arm64_auxv(sysroot: &Path, dir: &Path) -> Result<PathBuf> {
+    let (hwcap, hwcap2) = arm64_hwcaps(sysroot)?;
+    fs::create_dir_all(dir)?;
+    let path = dir.join("arm64.auxv");
+    let mut data = Vec::with_capacity(5 * 16);
+    for (kind, value) in [(6u64, 4096u64), (16, hwcap), (17, 100), (26, hwcap2), (0, 0)] {
+        data.extend_from_slice(&kind.to_ne_bytes());
+        data.extend_from_slice(&value.to_ne_bytes());
+    }
+    let tmp = dir.join(format!(".arm64.auxv-{}", std::process::id()));
+    fs::write(&tmp, &data)?;
+    fs::rename(&tmp, &path)?;
+    Ok(path)
+}
+
 fn prepare_trusted_art_apex(root: &ArtRoot, run_path: &Path, image: Option<&Path>) -> Result<PathBuf> {
     let dst = run_path.join("art-apex");
     let _ = fs::remove_dir_all(&dst);
@@ -733,6 +815,7 @@ struct SecondarySpec {
     app_class: String,
     /// Declared `<application android:theme>`.
     theme: i32,
+    target_sdk: i32,
     /// Manifest-derived `ApplicationInfo.flags` (`-1` = none).
     app_flags: i64,
     /// The `<activity android:configChanges>` bitmask.
@@ -967,6 +1050,9 @@ impl SecondaryShared {
                 &self.root.sysroot.join("system/etc/cpuinfo.arm64.txt"),
                 "/data/cpuinfo.arm64",
             );
+            let auxv = write_arm64_auxv(&self.root.sysroot, &spec.run_root)?;
+            sb.ro_bind(&auxv, "/proc/self/auxv");
+            sb.ro_bind(&auxv, "/data/arm64.auxv");
         }
         sb.ro_bind(&spec.staged, &spec.guest_apk);
         for (host_apk, guest_apk) in &self.session_apks {
@@ -1053,6 +1139,7 @@ impl SecondaryShared {
         sb.env("ACOSLAUNCH_ACTIVITY_THEMES", &spec.activity_themes);
         sb.env("ACOS_ANIMATIONS", self.animations);
         sb.env("ACOSLAUNCH_THEME", self.theme);
+        sb.env("ACOSLAUNCH_TARGET_SDK", &spec.target_sdk.to_string());
         if !app_meta.is_empty() {
             sb.env("ACOSLAUNCH_APP_META", app_meta);
         }
@@ -1437,6 +1524,7 @@ fn build_secondary_spec(
             .filter(|name| !name.is_empty())
             .unwrap_or_default(),
         theme: facts.as_ref().map_or(0, |state| state.app().theme),
+        target_sdk: facts.as_ref().map_or(34, |state| state.app().target_sdk),
         app_flags: facts
             .as_ref()
             .map(|state| ((state.app().flags & !(1 << 29)) | (1 << 23)) as i64)
@@ -2725,6 +2813,9 @@ pub(crate) fn launch_session(
         .map(|state| state.app().class_name.clone())
         .filter(|name| !name.is_empty());
     let application_theme = installed.as_ref().map_or(0, |state| state.app().theme);
+    let target_sdk = installed
+        .as_ref()
+        .map_or(34, |state| state.app().target_sdk);
 
     // W24: the image's **static RROs** for `framework-res`, applied through the
     // same stock path `render-app`/the session already use (P2c/W18 #2). The
@@ -3925,6 +4016,9 @@ pub(crate) fn launch_session(
             &root.sysroot.join("system/etc/cpuinfo.arm64.txt"),
             "/data/cpuinfo.arm64",
         );
+        let auxv = write_arm64_auxv(&root.sysroot, run.path())?;
+        sb.ro_bind(&auxv, "/proc/self/auxv");
+        sb.ro_bind(&auxv, "/data/arm64.auxv");
     }
     sb.ro_bind(&shims.substrate, "/data/app/libacosart.so");
     // H17: this session's own APK shadows the shared `/data/app` entry.
@@ -4360,6 +4454,7 @@ pub(crate) fn launch_session(
         sb.env("ACOSLAUNCH_INSTRUMENTATION_ARGS", &args.join(";"));
     }
     sb.env("ACOSLAUNCH_THEME", theme);
+    sb.env("ACOSLAUNCH_TARGET_SDK", &target_sdk.to_string());
     // K5 / K4 / ADR-0029 `security.keystore`: `real` enables the software
     // AndroidKeyStore JCA provider eagerly (`ACOS_ART_KEYSTORE=on`); explicit
     // `off` forwards `off` (diagnostic-off provider) and suppresses inherited

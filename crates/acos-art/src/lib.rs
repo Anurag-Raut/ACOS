@@ -2009,6 +2009,13 @@ impl<'a> Sandbox<'a> {
         for f in spike_net::sandbox_flags() {
             a.push(f.into());
         }
+        if self
+            .env
+            .iter()
+            .any(|(k, v)| k == "ACOSLAUNCH_TRANSLATED" && v == "1")
+        {
+            a.push("--as-pid-1".into());
+        }
         // Runs get an application uid (see `run_uid`); host-side staging
         // steps and the argv-shape tests keep the caller's uid.
         if self.active_run_root().is_some() {
