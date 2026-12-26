@@ -580,10 +580,14 @@ fn real_main() -> Result<ExitCode> {
         "props" => {
             let what = program_args.first().map(String::as_str).unwrap_or("print");
             match what {
-                "print" => print!("{}", Props::for_launch()?.to_string()),
+                "print" => {
+                    let policy = acos_apk::AbiPolicy::detect(&root.sysroot);
+                    print!("{}", Props::for_launch_with_policy(&policy)?.to_string())
+                }
                 "write" => {
                     let p = root.data.join(acos_art::props::PROPS_FILE);
-                    Props::for_launch()?.write(&p)?;
+                    let policy = acos_apk::AbiPolicy::detect(&root.sysroot);
+                    Props::for_launch_with_policy(&policy)?.write(&p)?;
                     println!("{}", p.display());
                 }
                 "get" => {

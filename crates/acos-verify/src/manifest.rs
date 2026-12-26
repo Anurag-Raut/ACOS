@@ -42,6 +42,14 @@ pub fn sha256_file(path: &Path) -> Result<String, BackendError> {
 
 /// Resolve the static manifest facts of an APK.
 pub fn load_manifest(apk_path: &Path) -> Result<ManifestInfo, BackendError> {
+    load_manifest_with_policy(apk_path, &acos_apk::AbiPolicy::x86_64_only())
+}
+
+/// Resolve the static manifest facts of an APK under `policy`.
+pub fn load_manifest_with_policy(
+    apk_path: &Path,
+    policy: &acos_apk::AbiPolicy,
+) -> Result<ManifestInfo, BackendError> {
     let apk = Apk::open(apk_path).map_err(|e| BackendError::Error {
         code: ErrorCode::from_str_opt(e.code()).unwrap_or(ErrorCode::Internal),
         detail: e.message().to_string(),
@@ -51,11 +59,14 @@ pub fn load_manifest(apk_path: &Path) -> Result<ManifestInfo, BackendError> {
         detail: e.message().to_string(),
     })?;
     if manifest.is_split_required || !manifest.required_split_types.is_empty() {
-        acos_apk::splits::validate_opened_apks(&[(apk_path.to_path_buf(), &apk, manifest.clone())])
-            .map_err(|e| BackendError::Error {
-                code: ErrorCode::from_str_opt(e.code()).unwrap_or(ErrorCode::Internal),
-                detail: e.message().to_string(),
-            })?;
+        acos_apk::splits::validate_opened_apks_with_policy(
+            &[(apk_path.to_path_buf(), &apk, manifest.clone())],
+            policy,
+        )
+        .map_err(|e| BackendError::Error {
+            code: ErrorCode::from_str_opt(e.code()).unwrap_or(ErrorCode::Internal),
+            detail: e.message().to_string(),
+        })?;
     }
     let resources = apk.resources().ok().flatten();
     let label = manifest.app_label(resources.as_ref());
@@ -88,8 +99,18 @@ pub fn load_manifest_with_splits(
     base_path: &Path,
     split_paths: &[PathBuf],
 ) -> Result<ManifestInfo, BackendError> {
+    load_manifest_with_splits_and_policy(base_path, split_paths, &acos_apk::AbiPolicy::x86_64_only())
+}
+
+/// Resolve the merged static manifest facts of a base APK and its split APKs
+/// under `policy`.
+pub fn load_manifest_with_splits_and_policy(
+    base_path: &Path,
+    split_paths: &[PathBuf],
+    policy: &acos_apk::AbiPolicy,
+) -> Result<ManifestInfo, BackendError> {
     if split_paths.is_empty() {
-        return load_manifest(base_path);
+        return load_manifest_with_policy(base_path, policy);
     }
     let map_err = |e: acos_apk::ApkError| BackendError::Error {
         code: ErrorCode::from_str_opt(e.code()).unwrap_or(ErrorCode::Internal),
@@ -110,7 +131,7 @@ pub fn load_manifest_with_splits(
     for ((path, split), split_manifest) in splits.iter().zip(split_manifests.iter()) {
         all_opened.push((path.clone(), split, split_manifest.clone()));
     }
-    acos_apk::splits::validate_opened_apks(&all_opened).map_err(map_err)?;
+    acos_apk::splits::validate_opened_apks_with_policy(&all_opened, policy).map_err(map_err)?;
     let resources = base.resources().ok().flatten();
     let label = manifest.app_label(resources.as_ref());
     let mut launcher_activity = manifest.launcher_activity().map(|c| c.name.clone());

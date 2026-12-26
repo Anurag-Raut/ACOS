@@ -432,7 +432,9 @@ fn date(_: &mut Shell<'_>, args: &[&str]) -> Output {
 }
 
 fn properties(shell: &Shell<'_>) -> BTreeMap<String, String> {
-    let props = acos_art::props::Props::android34();
+    let policy = crate::root::abi_policy();
+    let props = acos_art::props::Props::for_launch_with_policy(&policy)
+        .unwrap_or_else(|_| acos_art::props::Props::android34());
     let mut table: BTreeMap<String, String> =
         props.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect();
     let serial = &shell.device.slot.serial;

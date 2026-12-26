@@ -1060,8 +1060,8 @@ pub struct AtmsState {
     /// (`mSupportsPictureInPicture`); the `multiwindow` module toggles it at
     /// attach/detach.
     pub supports_picture_in_picture: bool,
-    /// Picture-in-picture params, pinned task and queued window commands.
     pub pip: PipState,
+    pub gl_es_version: i32,
 }
 
 impl AtmsState {
@@ -1117,6 +1117,7 @@ impl AtmsState {
             wms: None,
             supports_picture_in_picture: false,
             pip: PipState::default(),
+            gl_es_version: 0x0003_0000,
         }
     }
 
@@ -6708,6 +6709,10 @@ impl AtmsService {
     }
 
     /// Seed the component table from a base APK and its split APKs.
+    pub fn set_gl_es_version(&self, version: i32) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).gl_es_version = version;
+    }
+
     pub fn seed_manifest_from_apks(
         &mut self,
         base: &std::path::Path,
@@ -7669,6 +7674,18 @@ impl AtmsService {
                 )))]
             }
             (AtmsInterface::ActivityTaskManager, "reportAssistContextExtras") => Vec::new(),
+            (AtmsInterface::ActivityTaskManager, "getDeviceConfigurationInfo") => {
+                vec![Value::TypedObject(Parcelable::Ordered {
+                    class: "android.content.pm.ConfigurationInfo".to_string(),
+                    values: vec![
+                        Value::Int(3),
+                        Value::Int(1),
+                        Value::Int(1),
+                        Value::Int(0),
+                        Value::Int(state.gl_es_version),
+                    ],
+                })]
+            }
             (AtmsInterface::ClientController, "getDisplayId") => {
                 let token = binder_u64(args.first());
                 if token != 0 && !state.activities.iter().any(|a| a.token == token) {

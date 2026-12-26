@@ -99,8 +99,12 @@ pub fn choose_auto_specs(
 }
 
 pub fn flutter_engine_reason(apk: &Apk) -> Option<String> {
-    apk.find_native_lib("x86_64", "libflutter.so")
-        .map(|_| "APK bundles lib/x86_64/libflutter.so".to_string())
+    for abi in [acos_apk::HOST_ABI, acos_apk::ARM64_ABI] {
+        if apk.find_native_lib(abi, "libflutter.so").is_some() {
+            return Some(format!("APK bundles lib/{abi}/libflutter.so"));
+        }
+    }
+    None
 }
 
 fn choose_flutter_introspection_spec(

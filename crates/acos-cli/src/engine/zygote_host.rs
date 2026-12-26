@@ -676,6 +676,7 @@ mod tests {
             animations: "on".into(),
             theme: "light".into(),
             extra_apks: Vec::new(),
+            abi: acos_apk::HOST_ABI.into(),
         }
     }
 

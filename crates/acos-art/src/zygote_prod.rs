@@ -87,6 +87,7 @@ pub struct ZygoteKey {
     pub extra_apks: Vec<String>,
     /// Split APKs for the primary package, in AOSP sorted order.
     pub split_apks: Vec<String>,
+    pub abi: String,
 }
 
 impl ZygoteKey {
@@ -104,6 +105,7 @@ impl ZygoteKey {
             self.insets.as_str(),
             self.animations.as_str(),
             self.theme.as_str(),
+            self.abi.as_str(),
         ];
         parts.extend(self.extra_apks.iter().map(String::as_str));
         parts.extend(self.split_apks.iter().map(String::as_str));
@@ -141,6 +143,7 @@ impl ZygoteKey {
             "theme": self.theme,
             "extra_apks": self.extra_apks,
             "split_apks": self.split_apks,
+            "abi": self.abi,
         })
     }
 }
@@ -648,6 +651,11 @@ impl PersistentZygote {
 
         let data_name = crate::session_data::zygote_data_name(&self.key.dir_name(), tag);
         let view_in_keeper = format!("/session-data/{data_name}.storage/{package}");
+        let app_lib_guest = if self.key.abi == acos_apk::ARM64_ABI {
+            "/data/app-lib/lib"
+        } else {
+            "/data/app-lib"
+        };
         let rows = [
             (
                 format!("/sessions/{tag}/run/dalvik-cache"),
@@ -661,7 +669,7 @@ impl PersistentZygote {
                 format!("/session-data/{data_name}"),
                 "/data/app-data",
             ),
-            (format!("/sessions/{tag}/run/app-lib"), "/data/app-lib"),
+            (format!("/sessions/{tag}/run/app-lib"), app_lib_guest),
             (format!("/sessions/{tag}/sock"), "/dev/socket"),
             (
                 format!("/sessions/{tag}/peer/peer.sock"),
@@ -1255,6 +1263,7 @@ mod tests {
             theme: "light".into(),
             extra_apks: Vec::new(),
             split_apks: Vec::new(),
+            abi: acos_apk::HOST_ABI.into(),
         }
     }
 
@@ -1268,6 +1277,9 @@ mod tests {
         assert_ne!(a, other.dir_name(), "insets is part of the key");
         let mut third = key();
         third.width = 720;
+        let mut arm = key();
+        arm.abi = acos_apk::ARM64_ABI.into();
+        assert_ne!(a, arm.dir_name(), "abi is part of the key");
         assert_ne!(a, third.dir_name(), "geometry is part of the key");
         let mut status = key();
         status.status_inset = 128;

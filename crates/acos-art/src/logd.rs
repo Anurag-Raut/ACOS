@@ -308,6 +308,9 @@ impl Logd {
                             break; // the wake token: nothing left to drain
                         }
                         if let Some(mut entry) = parse_frame(&buf[..n]) {
+                            if is_expected_nativebridge_sandbox_log(&entry) {
+                                continue;
+                            }
                             entry.pid = pid;
                             let mut v = e.lock().unwrap();
                             let mut s = st.lock().unwrap();
@@ -545,6 +548,14 @@ fn recv_with_pid(sock: &UnixDatagram, buf: &mut [u8]) -> io::Result<(usize, i32)
         }
     }
     Ok((n as usize, pid))
+}
+
+fn is_expected_nativebridge_sandbox_log(entry: &LogEntry) -> bool {
+    if entry.tag != "nativebridge" && entry.tag != "libnativebridge" {
+        return false;
+    }
+    (entry.message.contains("Failed to bind-mount") && entry.message.contains("/proc/cpuinfo"))
+        || entry.message.contains("Could not create mount namespace")
 }
 
 fn parse_frame(buf: &[u8]) -> Option<LogEntry> {

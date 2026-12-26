@@ -67,7 +67,8 @@ link() {
 # package <name> <output>: add the dex files, align and sign.
 package() {
     local name="$1" out="$2"
-    python3 "$ROOT/tools/build/apk_append.py" "$WORK/$name/base.apk" "$WORK/$name/dex:."
+    shift 2
+    python3 "$ROOT/tools/build/apk_append.py" "$WORK/$name/base.apk" "$WORK/$name/dex:." "$@"
     "$BT/zipalign" -f 4 "$WORK/$name/base.apk" "$WORK/$name/aligned.apk"
     "$BT/apksigner" sign --ks "$KEYSTORE" --ks-pass pass:android --key-pass pass:android \
         --ks-key-alias androiddebugkey --out "$out" "$WORK/$name/aligned.apk"
@@ -80,7 +81,17 @@ find "$SRC/app/src" "$WORK/app/gen" -name '*.java' > "$WORK/app/sources"
 javac --release 11 -encoding UTF-8 -cp "$ANDROID_JAR" -d "$WORK/app/classes" "@$WORK/app/sources"
 (cd "$WORK/app/classes" && jar cf "$WORK/app/classes.jar" .)
 "$BT/d8" --lib "$ANDROID_JAR" --min-api 26 --output "$WORK/app/dex" "$WORK/app/classes.jar"
-package app "$BUILD_DIR/testlab.apk"
+NDK="${ANDROID_NDK_HOME:-$(ls -d "$SDK"/ndk/* 2>/dev/null | sort | tail -1)}"
+NDK_BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+mkdir -p "$WORK/app/x86_64/x86_64" "$WORK/app/arm64/arm64-v8a"
+"$NDK_BIN/x86_64-linux-android26-clang" -shared -fPIC -O2 \
+    -o "$WORK/app/x86_64/x86_64/libtestlab.so" "$SRC/app/jni/testlab.c"
+"$NDK_BIN/aarch64-linux-android26-clang" -shared -fPIC -O2 \
+    -o "$WORK/app/arm64/arm64-v8a/libtestlab.so" "$SRC/app/jni/testlab.c"
+cp "$WORK/app/base.apk" "$WORK/app/base-nolib.apk"
+package app "$BUILD_DIR/testlab.apk" "$WORK/app/x86_64:lib"
+cp "$WORK/app/base-nolib.apk" "$WORK/app/base.apk"
+package app "$BUILD_DIR/testlab-arm64.apk" "$WORK/app/arm64:lib"
 
 LINK_RES=()
 for zip in "$WORK"/res/*.zip; do LINK_RES+=(-R "$zip"); done

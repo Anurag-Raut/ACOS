@@ -1202,6 +1202,11 @@ pub trait Backend {
     /// What this backend can do right now.
     fn capabilities(&self) -> Capabilities;
 
+    #[allow(missing_docs)]
+    fn abi_policy(&self) -> acos_apk::AbiPolicy {
+        acos_apk::AbiPolicy::x86_64_only()
+    }
+
     /// Static APK identity. Required by every backend.
     fn manifest(&mut self, apk: &Path) -> Result<ManifestInfo, BackendError>;
 
@@ -1214,7 +1219,11 @@ pub trait Backend {
         if splits.is_empty() {
             self.manifest(apk)
         } else {
-            crate::manifest::load_manifest_with_splits(apk, splits)
+            crate::manifest::load_manifest_with_splits_and_policy(
+                apk,
+                splits,
+                &self.abi_policy(),
+            )
         }
     }
 

@@ -1,157 +1,259 @@
-//! Install an APK's x86_64 native libraries into the per-run app lib dir.
-//!
-//! Stock Android extracts an APK's `lib/<abi>/*.so` into
-//! `ApplicationInfo.nativeLibraryDir` at install time (`installd`), and
-//! `LoadedApk` adds that directory to the class loader's native library search
-//! path. ACOS stages the APK read-only under `/data/app` and never ran that
-//! install step, so `dlopen` could only report
-//! `library "libhellojni.so" not found` (W15 blocker 2).
-//!
-//! This module is the host-side install step: it uses `acos-apk`'s
-//! already-hardened extractor (single path components, zip-slip re-check,
-//! declared-size verification, 256 MiB per-entry cap) and adds the aggregate
-//! cap and the ABI decision. The caller binds the returned host directory at
-//! [`GUEST_NATIVE_LIB_ROOT`] and sets `nativeLibraryDir` to
-//! `<root>/x86_64`, exactly the shape `LoadedApk`/`SoLoader` expect.
-//!
-//! An APK that carries native code only for another ABI is reported as
-//! [`NativeLibInstall::UnsupportedAbi`] with the available ABIs; it is never
-//! silently installed or guessed.
+//! Install an APK's native libraries into the per-run app lib dir.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use acos_apk::{AbiGate, Apk};
+use acos_apk::{AbiGate, AbiPolicy, Apk};
 
 use crate::error::{Result, ServiceError};
 
-/// The ABI this host can execute, re-exported from [`acos_apk::HOST_ABI`] so a
-/// caller (the launcher) can name it in a refusal's `details` without taking a
-/// direct `acos-apk` dependency.
+/// The x86_64 ABI this host executes natively.
 pub const HOST_ABI: &str = acos_apk::HOST_ABI;
-
-/// Guest directory the per-run app lib tree is bound at.
+/// Guest directory the x86_64 per-run app lib tree is bound at.
 pub const GUEST_NATIVE_LIB_ROOT: &str = "/data/app-lib";
-
-/// Guest `ApplicationInfo.nativeLibraryDir` for the per-run tree.
+/// Guest x86_64 `ApplicationInfo.nativeLibraryDir`.
 pub const GUEST_NATIVE_LIB_DIR: &str = "/data/app-lib/x86_64";
-
-/// Aggregate ceiling for one APK's x86_64 libraries (zip-bomb backstop; the
-/// per-entry ceiling is 256 MiB inside `acos-apk`).
+/// Aggregate ceiling for one APK's libraries.
 pub const MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Outcome of installing one APK's native libraries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeLibInstall {
-    /// The APK has no native code: nothing to install (an empty directory is
-    /// still mounted so the framework's `nativeLibraryDir` exists).
+    /// The APK has no native code.
     None,
-    /// Libraries were extracted into `dir` (a host path ending in `x86_64`).
+    /// Libraries were extracted into `dir` (a host path ending in `abi`).
     Installed {
+        /// Selected package ABI (`x86_64` or `arm64-v8a`).
+        abi: String,
+        /// Guest instruction-set directory name (`x86_64` or `arm64`).
+        isa: String,
         /// Host directory holding the extracted `.so` files.
         dir: PathBuf,
         /// File names, in the APK's deterministic order.
         libs: Vec<String>,
     },
-    /// The APK has native code, but none for [`HOST_ABI`] (the AOSP
-    /// `INSTALL_FAILED_NO_MATCHING_ABIS` case: the package cannot be installed).
+    /// The APK has native code, but none for a supported ABI.
     UnsupportedAbi {
         /// ABIs the APK does carry, sorted.
         available: Vec<String>,
         /// A bounded `lib/<abi>/<name>` sample of what the APK does ship.
         sample: Vec<String>,
-        /// The `acos-apk` structured message (`UNSUPPORTED_ABI: ...`).
+        /// The structured message including the missing capability when relevant.
         message: String,
     },
 }
 
-impl NativeLibInstall {
-    /// The guest `nativeLibraryDir` this install corresponds to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeLibLayout {
+    pub abi: String,
+    pub primary_cpu_abi: Option<String>,
+    pub isa: String,
+    pub root_dir: String,
+    pub native_dir: String,
+}
+
+impl NativeLibLayout {
     #[must_use]
-    pub fn guest_dir(&self) -> &'static str {
-        GUEST_NATIVE_LIB_DIR
+    pub fn primary_x86_64() -> Self {
+        Self {
+            abi: HOST_ABI.to_string(),
+            primary_cpu_abi: None,
+            isa: instruction_set(HOST_ABI).to_string(),
+            root_dir: GUEST_NATIVE_LIB_ROOT.to_string(),
+            native_dir: GUEST_NATIVE_LIB_DIR.to_string(),
+        }
+    }
+
+    #[must_use]
+    pub fn primary(abi: &str) -> Self {
+        if abi == acos_apk::ARM64_ABI {
+            let isa = instruction_set(abi).to_string();
+            Self {
+                abi: abi.to_string(),
+                primary_cpu_abi: Some(abi.to_string()),
+                root_dir: "/data/app-lib/lib".to_string(),
+                native_dir: format!("/data/app-lib/lib/{isa}"),
+                isa,
+            }
+        } else {
+            let isa = instruction_set(abi).to_string();
+            Self {
+                abi: abi.to_string(),
+                primary_cpu_abi: Some(abi.to_string()),
+                root_dir: GUEST_NATIVE_LIB_ROOT.to_string(),
+                native_dir: format!("{GUEST_NATIVE_LIB_ROOT}/{isa}"),
+                isa,
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn extra(package: &str, abi: &str) -> Self {
+        Self::extra_with_primary(package, abi, Some(abi.to_string()))
+    }
+
+    #[must_use]
+    pub fn extra_no_native(package: &str) -> Self {
+        Self::extra_with_primary(package, HOST_ABI, None)
+    }
+
+    fn extra_with_primary(package: &str, abi: &str, primary_cpu_abi: Option<String>) -> Self {
+        let isa = instruction_set(abi).to_string();
+        if abi == acos_apk::ARM64_ABI {
+            let root_dir = format!("/data/app-lib-extra/{package}/lib");
+            Self {
+                abi: abi.to_string(),
+                primary_cpu_abi,
+                isa: isa.clone(),
+                native_dir: format!("{root_dir}/{isa}"),
+                root_dir,
+            }
+        } else {
+            let root_dir = format!("/data/app-lib-extra/{package}");
+            Self {
+                abi: abi.to_string(),
+                primary_cpu_abi,
+                isa: isa.clone(),
+                native_dir: format!("{root_dir}/{isa}"),
+                root_dir,
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn requires_isa(&self) -> bool {
+        true
     }
 }
 
-/// Extract the APK's x86_64 libraries under `dest_root/x86_64`.
-///
-/// Opens the APK itself. A launch that already holds an open of it calls
-/// [`install_from`] instead, so the APK is read once.
-///
-/// `dest_root` must be a per-run directory the caller owns; it is created when
-/// needed and never reused across runs by this function.
+/// Guest ISA directory name from an ABI (`VMRuntime.getInstructionSet`).
+#[must_use]
+pub fn instruction_set(abi: &str) -> &str {
+    match abi {
+        "arm64-v8a" => "arm64",
+        "armeabi-v7a" | "armeabi" => "arm",
+        "x86_64" => "x86_64",
+        "x86" => "x86",
+        "riscv64" => "riscv64",
+        other => other,
+    }
+}
+
+fn unsupported_message(
+    scope: &str,
+    policy: &AbiPolicy,
+    available: &[String],
+    sample: &[String],
+) -> String {
+    let supported = policy.supported_abis().join(", ");
+    let mut message = format!(
+        "{scope} has no native libraries for supported ABI list [{supported}]; available: [{}]",
+        available.join(", ")
+    );
+    if let Some(missing) = policy.arm64_missing_component() {
+        message.push_str(&format!("; arm64 translation unavailable: missing {missing}"));
+    }
+    if !sample.is_empty() {
+        message.push_str(&format!("; sample: [{}]", sample.join(", ")));
+    }
+    message
+}
+
+/// Extract libraries under `dest_root/<abi>` with the x86_64-only policy.
 pub fn install(apk_path: &Path, dest_root: &Path) -> Result<NativeLibInstall> {
+    install_with_policy(apk_path, dest_root, &AbiPolicy::x86_64_only())
+}
+
+/// Extract libraries under `dest_root/<abi>` using `policy`'s ABI choice.
+pub fn install_with_policy(
+    apk_path: &Path,
+    dest_root: &Path,
+    policy: &AbiPolicy,
+) -> Result<NativeLibInstall> {
     let apk = Apk::open(apk_path).map_err(|e| {
         ServiceError::Internal(format!("native libs: open {}: {e}", apk_path.display()))
     })?;
-    install_from(&apk, apk_path, dest_root)
+    install_from_with_policy(&apk, apk_path, dest_root, policy)
 }
 
-/// [`install`] for an APK that is already open (`apk` is the open of `apk_path`).
-/// PERF-REL3c: a launch opens its APK once and reuses that open here.
+/// [`install`] for an already-open APK, x86_64-only policy.
 pub fn install_from(apk: &Apk, apk_path: &Path, dest_root: &Path) -> Result<NativeLibInstall> {
-    // AOSP's per-package ABI choice (`Apk::abi_gate`): one host ABI directory is
-    // enough for the package to install, and only *that* directory is extracted
-    // — a library that exists solely under another ABI stays missing at
-    // `dlopen`, exactly as on the platform.
-    match apk.abi_gate() {
+    install_from_with_policy(apk, apk_path, dest_root, &AbiPolicy::x86_64_only())
+}
+
+/// [`install_with_policy`] for an already-open APK.
+pub fn install_from_with_policy(
+    apk: &Apk,
+    apk_path: &Path,
+    dest_root: &Path,
+    policy: &AbiPolicy,
+) -> Result<NativeLibInstall> {
+    let abi = match apk.abi_gate_with(policy) {
         AbiGate::NoNative => return Ok(NativeLibInstall::None),
-        AbiGate::Supported { .. } => {}
+        AbiGate::Supported { abi } => abi,
         AbiGate::Unsupported {
             apk_abis,
             libs_sample,
         } => {
-            // Deliberately not an error: the decision belongs to the launcher,
-            // which refuses the launch before any guest exists (ABIGATE). This
-            // step must not spawn, guess or silently install another ABI.
-            //
-            // The message names the host ABI and the APK's own inventory; the
-            // code is the variant, so it is not repeated in the prose (the CLI
-            // prefixes its own `acos-art: UNSUPPORTED_ABI: …`).
-            let message = format!(
-                "APK has no native libraries for ABI {HOST_ABI:?}; available: [{}]",
-                apk_abis.join(", ")
-            );
+            let message = unsupported_message("APK", policy, &apk_abis, &libs_sample);
             return Ok(NativeLibInstall::UnsupportedAbi {
                 available: apk_abis,
                 sample: libs_sample,
                 message,
             });
         }
-    }
+    };
     let total: u64 = apk
         .native_libs
-        .get(HOST_ABI)
+        .get(&abi)
         .map(|libs| libs.iter().map(|l| l.size).sum())
         .unwrap_or(0);
     if total > MAX_TOTAL_BYTES {
         return Err(ServiceError::Internal(format!(
-            "native libs: APK declares {total} bytes for {HOST_ABI}, over the {MAX_TOTAL_BYTES} byte cap"
+            "native libs: APK declares {total} bytes for {abi}, over the {MAX_TOTAL_BYTES} byte cap"
         )));
     }
-    let dir = dest_root.join(HOST_ABI);
-    let extracted = apk.extract_native_libs(HOST_ABI, &dir).map_err(|e| {
+    let dir = dest_root.join(instruction_set(&abi));
+    let extracted = apk.extract_native_libs(&abi, &dir).map_err(|e| {
         ServiceError::Internal(format!("native libs: extract {}: {e}", apk_path.display()))
     })?;
     Ok(NativeLibInstall::Installed {
+        abi: abi.clone(),
+        isa: instruction_set(&abi).to_string(),
         dir,
         libs: extracted.into_iter().map(|(name, _)| name).collect(),
     })
 }
 
-/// Extract x86_64 native libraries from a base APK and its split APKs into
-/// `dest_root/x86_64`, enforcing the package-wide ABI gate and total size cap.
+/// Extract package libraries under `dest_root/<abi>` with the x86_64-only policy.
 pub fn install_package(
     base_apk: &Apk,
     base_path: &Path,
     splits: &[(PathBuf, &Apk)],
     dest_root: &Path,
 ) -> Result<NativeLibInstall> {
+    install_package_with_policy(
+        base_apk,
+        base_path,
+        splits,
+        dest_root,
+        &AbiPolicy::x86_64_only(),
+    )
+}
+
+/// Extract package libraries under `dest_root/<abi>` using `policy`.
+pub fn install_package_with_policy(
+    base_apk: &Apk,
+    base_path: &Path,
+    splits: &[(PathBuf, &Apk)],
+    dest_root: &Path,
+    policy: &AbiPolicy,
+) -> Result<NativeLibInstall> {
     if splits.is_empty() {
-        return install_from(base_apk, base_path, dest_root);
+        return install_from_with_policy(base_apk, base_path, dest_root, policy);
     }
-    let mut all_abis: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut all_abis: BTreeSet<String> = BTreeSet::new();
     let mut sample: Vec<String> = Vec::new();
-    let mut total: u64 = 0;
 
     for (_, apk) in std::iter::once((base_path, base_apk))
         .chain(splits.iter().map(|(p, a)| (p.as_path(), *a)))
@@ -166,79 +268,79 @@ pub fn install_package(
                 }
             }
         }
-        if let Some(libs) = apk.native_libs.get(HOST_ABI) {
-            for lib in libs {
-                total = total.saturating_add(lib.size);
-            }
-        }
     }
 
     if all_abis.is_empty() {
         return Ok(NativeLibInstall::None);
     }
-    if !all_abis.contains(HOST_ABI) {
-        let available: Vec<String> = all_abis.into_iter().collect();
-        let message = format!(
-            "package has no native libraries for ABI {HOST_ABI:?}; available: [{}]",
-            available.join(", ")
-        );
+    let available: Vec<String> = all_abis.into_iter().collect();
+    let Some(abi) = policy.select(&available) else {
+        let message = unsupported_message("package", policy, &available, &sample);
         return Ok(NativeLibInstall::UnsupportedAbi {
             available,
             sample,
             message,
         });
-    }
+    };
     for (split_path, split_apk) in splits {
         let has_any = split_apk.native_libs.values().any(|libs| !libs.is_empty());
-        if has_any && !split_apk.native_libs.contains_key(HOST_ABI) {
-            let available: Vec<String> = split_apk
+        if has_any && !split_apk.native_libs.contains_key(&abi) {
+            let split_available: Vec<String> = split_apk
                 .native_libs
                 .iter()
                 .filter(|(_, libs)| !libs.is_empty())
-                .map(|(abi, _)| abi.clone())
+                .map(|(a, _)| a.clone())
                 .collect();
             let split_sample: Vec<String> = split_apk
                 .native_libs
                 .iter()
-                .flat_map(|(abi, libs)| libs.iter().take(4).map(move |l| format!("lib/{abi}/{}", l.name)))
+                .flat_map(|(a, libs)| libs.iter().take(4).map(move |l| format!("lib/{a}/{}", l.name)))
                 .take(8)
                 .collect();
-            let message = format!(
-                "split {} has no native libraries for ABI {HOST_ABI:?}; available: [{}]",
-                split_path.display(),
-                available.join(", ")
+            let message = unsupported_message(
+                &format!("split {}", split_path.display()),
+                &AbiPolicy::from_parts(vec![abi.clone()], policy.arm64_missing_component().map(str::to_string)),
+                &split_available,
+                &split_sample,
             );
             return Ok(NativeLibInstall::UnsupportedAbi {
-                available,
+                available: split_available,
                 sample: split_sample,
                 message,
             });
         }
     }
+    let total: u64 = std::iter::once((base_path, base_apk))
+        .chain(splits.iter().map(|(p, a)| (p.as_path(), *a)))
+        .filter_map(|(_, apk)| apk.native_libs.get(&abi))
+        .flat_map(|libs| libs.iter())
+        .map(|lib| lib.size)
+        .sum();
     if total > MAX_TOTAL_BYTES {
         return Err(ServiceError::Internal(format!(
-            "native libs: package declares {total} bytes for {HOST_ABI}, over the {MAX_TOTAL_BYTES} byte cap"
+            "native libs: package declares {total} bytes for {abi}, over the {MAX_TOTAL_BYTES} byte cap"
         )));
     }
 
-    let dir = dest_root.join(HOST_ABI);
+    let dir = dest_root.join(instruction_set(&abi));
     let mut libs = Vec::new();
     for (path, apk) in std::iter::once((base_path, base_apk))
         .chain(splits.iter().map(|(p, a)| (p.as_path(), *a)))
     {
-        if apk
-            .native_libs
-            .get(HOST_ABI)
-            .is_none_or(Vec::is_empty)
-        {
+        if apk.native_libs.get(&abi).is_none_or(Vec::is_empty) {
             continue;
         }
-        let extracted = apk.extract_native_libs(HOST_ABI, &dir).map_err(|e| {
+        let extracted = apk.extract_native_libs(&abi, &dir).map_err(|e| {
             ServiceError::Internal(format!("native libs: extract {}: {e}", path.display()))
         })?;
         libs.extend(extracted.into_iter().map(|(name, _)| name));
     }
-    Ok(NativeLibInstall::Installed { dir, libs })
+    Ok(NativeLibInstall::Installed {
+        abi: abi.clone(),
+        isa: instruction_set(&abi).to_string(),
+        dir,
+        libs,
+    })
 }
 
 /// [`install_package`] taking paths on disk via the shared open cache.
@@ -247,8 +349,23 @@ pub fn install_package_paths(
     split_paths: &[PathBuf],
     dest_root: &Path,
 ) -> Result<NativeLibInstall> {
+    install_package_paths_with_policy(
+        base_path,
+        split_paths,
+        dest_root,
+        &AbiPolicy::x86_64_only(),
+    )
+}
+
+/// [`install_package_with_policy`] taking paths on disk via the shared open cache.
+pub fn install_package_paths_with_policy(
+    base_path: &Path,
+    split_paths: &[PathBuf],
+    dest_root: &Path,
+    policy: &AbiPolicy,
+) -> Result<NativeLibInstall> {
     if split_paths.is_empty() {
-        return install(base_path, dest_root);
+        return install_with_policy(base_path, dest_root, policy);
     }
     let base_apk = crate::apk_facts::open_shared(base_path).map_err(|e| {
         ServiceError::Internal(format!("native libs: open {}: {e}", base_path.display()))
@@ -264,5 +381,5 @@ pub fn install_package_paths(
         .iter()
         .map(|(p, a)| (p.clone(), a.as_ref()))
         .collect();
-    install_package(&base_apk, base_path, &split_refs, dest_root)
+    install_package_with_policy(&base_apk, base_path, &split_refs, dest_root, policy)
 }

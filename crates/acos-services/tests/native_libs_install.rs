@@ -119,7 +119,14 @@ fn x86_64_libraries_are_installed_into_the_per_run_tree() {
     let dest = dir.join("app-lib");
     let got = native_libs::install(&apk, &dest).expect("install");
     match got {
-        NativeLibInstall::Installed { dir: libdir, libs } => {
+        NativeLibInstall::Installed {
+            dir: libdir,
+            libs,
+            abi,
+            isa,
+        } => {
+            assert_eq!(abi, "x86_64");
+            assert_eq!(isa, "x86_64");
             assert_eq!(libdir, dest.join("x86_64"));
             assert_eq!(libs, vec!["libbar.so", "libfoo.so"]);
             assert_eq!(

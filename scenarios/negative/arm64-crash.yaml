@@ -1,0 +1,23 @@
+version: 1
+name: negative-arm64-crash
+description: >-
+  Crash an arm64-v8a translated process with a null write and verify the
+  structured APP_CRASHED error carries the signal and the faulting library.
+app: fixtures/build/apps/arm64-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities: [lifecycle, ui.text, jni, native-loader]
+expectation: non_pass
+expectation_reason: >-
+  The fixture deliberately dereferences null from translated arm64 code; the
+  scenario pins APP_CRASHED with the faulting signal and library.
+expect_error: {code: APP_CRASHED}
+budgets: {memory_mib: 1536, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.arm64probe/.MainActivity
+      extras: {crash: true}
+      clear_state: true

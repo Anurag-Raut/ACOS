@@ -33,6 +33,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,6 +42,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #ifndef __NR_memfd_create
@@ -259,6 +261,56 @@ JNIEXPORT jint JNICALL Java_dev_acos_art_RenderNat_setTimeOffset(
         return 0;
     }
     fn((long long)offsetMs);
+    return 1;
+}
+
+static void* acos_nativebridge_handle(void) {
+    void* h = dlopen("libnativebridge.so", RTLD_NOW | RTLD_NOLOAD);
+    if (h == NULL) {
+        h = dlopen("/apex/com.android.art/lib64/libnativebridge.so", RTLD_NOW | RTLD_NOLOAD);
+    }
+    if (h == NULL) {
+        h = dlopen("libnativebridge.so", RTLD_NOW | RTLD_GLOBAL);
+    }
+    return h;
+}
+
+JNIEXPORT jint JNICALL Java_dev_acos_art_RenderNat_armPreInitializeBridge(
+        JNIEnv* env, jclass klass, jstring app_data_dir) {
+    (void)klass;
+    typedef bool (*fn_t)(const char*, const char*);
+    void* h = acos_nativebridge_handle();
+    fn_t fn = h ? (fn_t)dlsym(h, "PreInitializeNativeBridge") : NULL;
+    if (!fn) {
+        LOG("arm bridge: PreInitializeNativeBridge symbol missing");
+        return 0;
+    }
+    const char* dir = app_data_dir ? (*env)->GetStringUTFChars(env, app_data_dir, NULL) : NULL;
+    bool ok = fn(dir, "arm64");
+    if (dir) (*env)->ReleaseStringUTFChars(env, app_data_dir, dir);
+    return ok ? 1 : 0;
+}
+
+JNIEXPORT jint JNICALL Java_dev_acos_art_RenderNat_forkProcess(JNIEnv* env, jclass klass) {
+    (void)env;
+    (void)klass;
+    pid_t pid = fork();
+    if (pid < 0) return -(jint)errno;
+    return (jint)pid;
+}
+
+JNIEXPORT jint JNICALL Java_dev_acos_art_RenderNat_waitForChild(
+        JNIEnv* env, jclass klass, jint pid) {
+    (void)env;
+    (void)klass;
+    int status = 0;
+    int rc;
+    do {
+        rc = waitpid((pid_t)pid, &status, 0);
+    } while (rc < 0 && errno == EINTR);
+    if (rc < 0) return 1;
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
     return 1;
 }
 

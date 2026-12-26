@@ -606,7 +606,7 @@ fn parse_instrument(args: &[&str]) -> Result<InstrumentCommand, String> {
             },
             "--abi" => {
                 let abi = next()?;
-                if abi != "x86_64" {
+                if !crate::root::abi_policy().supports(abi) {
                     return Err(format!(
                         "INSTRUMENTATION_FAILED: Unsupported instruction set {abi}"
                     ));
@@ -1024,7 +1024,7 @@ mod tests {
             refused(&["-w", "--user", "all", "p.test"]),
             "Error: Can't start instrumentation with user 'all'"
         );
-        assert!(refused(&["-w", "--abi", "arm64-v8a", "p.test"]).contains("Unsupported instruction set"));
+        assert!(refused(&["-w", "--abi", "armeabi-v7a", "p.test"]).contains("Unsupported instruction set"));
         assert_eq!(refused(&["-w", "-e", "k"]), "Error: Argument expected after \"-e\"");
         assert!(refused(&["-w"]).contains("Argument expected"));
     }

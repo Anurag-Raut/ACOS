@@ -61,6 +61,8 @@ public final class LaunchMain {
     static String sPkg;
     static String sOut;
     static String sUntil = "application-created";
+    static boolean sSystemPropertiesRegistered;
+    static boolean sZygoteChild;
 
     /** `package/class` of the runner of an `am instrument` run, else null. */
     static String sInstrumentation;
@@ -247,6 +249,61 @@ public final class LaunchMain {
         }
     }
 
+    static void invokeZygoteHook(String name, Class<?>[] types, Object... args) throws Exception {
+        Class<?> hooks = Class.forName("dalvik.system.ZygoteHooks");
+        hooks.getMethod(name, types).invoke(null, args);
+    }
+
+    static void startArtDaemons() {
+        try {
+            Class<?> d = Class.forName("java.lang.Daemons");
+            java.lang.reflect.Method m = d.getDeclaredMethod("start");
+            m.setAccessible(true);
+            m.invoke(null);
+        } catch (Throwable t) {
+            System.out.println("ACOSLAUNCH WARN startArtDaemons: " + t);
+            System.out.flush();
+        }
+    }
+
+    static void maybeForkForTranslated() throws Exception {
+        if (sZygoteChild || !"1".equals(System.getenv("ACOSLAUNCH_TRANSLATED"))) return;
+        RenderNat.load();
+        invokeZygoteHook("preFork", new Class<?>[0]);
+        int pid = RenderNat.forkProcess();
+        if (pid < 0) {
+            throw new IllegalStateException("forkProcess -> " + pid);
+        }
+        if (pid > 0) {
+            try {
+                invokeZygoteHook("postForkCommon", new Class<?>[0]);
+            } catch (Throwable t) {
+                System.out.println("ACOSLAUNCH WARN parent postForkCommon: " + t);
+                System.out.flush();
+            }
+            int status = RenderNat.waitForChild(pid);
+            Runtime.getRuntime().halt(status);
+        }
+        int sysProps = RenderNat.register("register_android_os_SystemProperties");
+        if (sysProps != 1) {
+            throw new IllegalStateException("register_android_os_SystemProperties -> " + sysProps);
+        }
+        sSystemPropertiesRegistered = true;
+        int pre = RenderNat.armPreInitializeBridge("/data/app-data/" + sPkg);
+        if (pre != 1) {
+            throw new IllegalStateException("PreInitializeNativeBridge -> " + pre);
+        }
+        String isa = System.getenv("ACOSLAUNCH_INSTRUCTION_SET");
+        if (isa == null || isa.isEmpty()) isa = "arm64";
+        invokeZygoteHook("postForkChild",
+                new Class<?>[] {int.class, boolean.class, boolean.class, String.class},
+                0, Boolean.FALSE, Boolean.FALSE, isa);
+        invokeZygoteHook("postForkCommon", new Class<?>[0]);
+        startArtDaemons();
+        System.out.println("ACOSLAUNCH MARK arm-zygote-child isa=" + isa);
+        System.out.flush();
+    }
+
     public static void main(String[] args) {
         long t0 = System.currentTimeMillis();
         // Before any app code or app library, and after a Host Zygote fork: the
@@ -345,6 +402,15 @@ public final class LaunchMain {
                 }
             }
         } catch (Throwable ignored) {
+        }
+        try {
+            maybeForkForTranslated();
+        } catch (Throwable t) {
+            Throwable u = unwrap(t);
+            System.out.println("ACOSLAUNCH WARN arm-zygote failed: " + u);
+            u.printStackTrace(System.out);
+            System.out.flush();
+            Runtime.getRuntime().halt(1);
         }
         System.out.println("ACOSLAUNCH MARK resume-budget ms=" + sResumeMs
                 + " ready_ms=" + sResumeReadyMs);
@@ -8328,6 +8394,10 @@ public final class LaunchMain {
                 "register_android_view_TextureView"};
         StringBuilder missing = new StringBuilder();
         for (String n : names) {
+            if (sSystemPropertiesRegistered
+                    && n.equals("register_android_os_SystemProperties")) {
+                continue;
+            }
             int rc;
             try {
                 rc = RenderNat.register(n);
@@ -8482,7 +8552,24 @@ public final class LaunchMain {
         // `nativeLibraryDir`); `LoadedApk` adds it to the class loader's
         // native search path. An empty directory is bound too, so the path
         // always exists for apps without native code.
-        ai.nativeLibraryDir = "/data/app-lib/x86_64";
+        String nativeLibraryDir = System.getenv("ACOSLAUNCH_NATIVE_LIB_DIR");
+        if (nativeLibraryDir == null || nativeLibraryDir.isEmpty()) {
+            nativeLibraryDir = "/data/app-lib/x86_64";
+        }
+        String nativeLibraryRootDir = System.getenv("ACOSLAUNCH_NATIVE_LIB_ROOT_DIR");
+        if (nativeLibraryRootDir == null || nativeLibraryRootDir.isEmpty()) {
+            nativeLibraryRootDir = "/data/app-lib";
+        }
+        String requiresIsa = System.getenv("ACOSLAUNCH_NATIVE_LIB_REQUIRES_ISA");
+        String primaryAbi = System.getenv("ACOSLAUNCH_PRIMARY_ABI");
+        if (primaryAbi != null && primaryAbi.isEmpty()) {
+            primaryAbi = null;
+        }
+        ai.nativeLibraryDir = nativeLibraryDir;
+        set(ai, "nativeLibraryRootDir", nativeLibraryRootDir);
+        set(ai, "nativeLibraryRootRequiresIsa", Boolean.valueOf(!"0".equals(requiresIsa)));
+        set(ai, "primaryCpuAbi", primaryAbi);
+        set(ai, "secondaryCpuAbi", null);
         // W17: the APK's own Application class. Empty here means the base
         // `android.app.Application` (the platform default), which is what the
         // guest ran for every APK before this line existed.
@@ -8545,10 +8632,6 @@ public final class LaunchMain {
     }
 
     static void applySplitAppInfo(ApplicationInfo ai) throws Throwable {
-        String primaryAbi = System.getenv("ACOSLAUNCH_PRIMARY_ABI");
-        if (primaryAbi != null && primaryAbi.length() > 0) {
-            set(ai, "primaryCpuAbi", primaryAbi);
-        }
         String rawNames = System.getenv("ACOSLAUNCH_SPLIT_NAMES");
         String rawDirs = System.getenv("ACOSLAUNCH_SPLIT_DIRS");
         if (rawNames == null || rawNames.length() == 0 || rawDirs == null || rawDirs.length() == 0) {

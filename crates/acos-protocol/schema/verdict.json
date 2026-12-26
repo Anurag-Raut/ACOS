@@ -1946,6 +1946,12 @@
   },
   "description": "The full `verdict.json` document.",
   "properties": {
+    "abi": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "app": {
       "allOf": [
         {
@@ -2100,6 +2106,12 @@
         "$ref": "#/definitions/StepResult"
       },
       "type": "array"
+    },
+    "translated": {
+      "type": [
+        "boolean",
+        "null"
+      ]
     },
     "verdict": {
       "allOf": [

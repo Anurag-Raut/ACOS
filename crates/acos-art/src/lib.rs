@@ -609,7 +609,8 @@ impl ArtRoot {
         self.write_apex_info_list()?;
         // W48: the heap seam lives here, so an invalid ACOS_ART_HEAP* value is
         // a structured INVALID_HEAP_CONFIG before any guest exists.
-        Props::for_launch()?.write(&self.data.join(props::PROPS_FILE))?;
+        let policy = acos_apk::AbiPolicy::detect(&self.sysroot);
+        Props::for_launch_with_policy(&policy)?.write(&self.data.join(props::PROPS_FILE))?;
         // A launcher that was SIGKILLed cannot remove its own run dir; every
         // later invocation reaps the stale ones (S4).
         if let Ok(n) = self.sweep_stale_runs() {
@@ -847,7 +848,8 @@ impl ArtRoot {
         // table without the Treble-mode keys so it emits the unisolated config
         // the runtime is built for (see `props::LINKERCONFIG_MODE_KEYS`).
         let lc_props = self.data.join(props::LINKERCONFIG_PROPS_FILE);
-        Props::for_linkerconfig()?.write(&lc_props)?;
+        let policy = acos_apk::AbiPolicy::detect(&self.sysroot);
+        Props::for_linkerconfig_with_policy(&policy)?.write(&lc_props)?;
         let mut sb = self.sandbox();
         sb.staging(true); // host build step: /linkerconfig is regenerated here
         sb.with_shim(true);
@@ -1721,6 +1723,8 @@ pub struct Sandbox<'a> {
     env: Vec<(String, String)>,
     shim: bool,
     image: Option<PathBuf>,
+    /// Run-local ART APEX tree that carries a trusted-location boot image.
+    art_apex: Option<PathBuf>,
     args: Vec<String>,
     /// Per-run writable data root (`None` = the one shared `<data>` tree).
     run_root: Option<PathBuf>,
@@ -1805,6 +1809,7 @@ impl<'a> Sandbox<'a> {
             env,
             shim: false,
             image: None,
+            art_apex: None,
             args: Vec::new(),
             run_root: None,
             app_data: None,
@@ -1949,6 +1954,14 @@ impl<'a> Sandbox<'a> {
         self
     }
 
+    /// Bind `dir` at `/apex/com.android.art` instead of the sysroot APEX
+    /// directory (the ARM-translated process needs the boot image under a
+    /// trusted path; the tree also carries the stock APEX contents).
+    pub fn with_art_apex(&mut self, dir: Option<PathBuf>) -> &mut Self {
+        self.art_apex = dir;
+        self
+    }
+
     /// Extra dalvikvm options / program arguments.
     pub fn args(&mut self, args: Vec<String>) -> &mut Self {
         self.args = args;
@@ -2024,8 +2037,15 @@ impl<'a> Sandbox<'a> {
         a.push("/apex/apex-info-list.xml".into());
         for m in &r.modules {
             let guest = m.guest();
+            let host = if guest == "/apex/com.android.art" {
+                self.art_apex
+                    .clone()
+                    .unwrap_or_else(|| r.sysroot.join("system/apex").join(&m.name))
+            } else {
+                r.sysroot.join("system/apex").join(&m.name)
+            };
             a.push("--ro-bind".into());
-            a.push(r.sysroot.join("system/apex").join(&m.name).into());
+            a.push(host.into());
             a.push(guest.into());
         }
         let run_root = self.active_run_root();

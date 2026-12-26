@@ -231,6 +231,8 @@ pub struct ArtSession {
     /// `{mode, cache: hit|built|fallback|external|none, reason}` — so a serve's
     /// launch reply and session list can say whether the shared-image cache hit.
     boot_image: Option<serde_json::Value>,
+    abi: String,
+    translated: bool,
     /// VIEW1a: the live-view stream socket the ready line reported
     /// (`docs/LIVE_VIEW.md`); `None` when the launcher could not bind one.
     stream_socket: Option<PathBuf>,
@@ -2497,22 +2499,25 @@ impl ArtSession {
             None => None,
         };
         let (app_data, session_data) = if let Some(path) = reuse_data {
-            if let Some((expected, _)) = expected_zygote.as_ref() {
+            if let Some((expected, tag)) = expected_zygote.as_ref() {
                 if expected != path {
-                    return Err(BackendError::Error {
-                        code: ErrorCode::Internal,
-                        detail: format!(
-                            "session app-data {} does not match zygote data {}",
-                            path.display(),
-                            expected.display()
-                        ),
-                    });
+                    let data = SessionData::migrate_to(path, expected.clone(), tag)
+                        .map_err(|error| {
+                            session_data_error(error, "migrate session app-data", Some(path))
+                        })?;
+                    (data.path().to_path_buf(), Some(data))
+                } else {
+                    acos_art::session_data::validate_owned_private_root(path).map_err(|error| {
+                        session_data_error(error, "validate session app-data", Some(path))
+                    })?;
+                    (path.to_path_buf(), None)
                 }
+            } else {
+                acos_art::session_data::validate_owned_private_root(path).map_err(|error| {
+                    session_data_error(error, "validate session app-data", Some(path))
+                })?;
+                (path.to_path_buf(), None)
             }
-            acos_art::session_data::validate_owned_private_root(path).map_err(|error| {
-                session_data_error(error, "validate session app-data", Some(path))
-            })?;
-            (path.to_path_buf(), None)
         } else if let Some((path, tag)) = expected_zygote {
             let data = SessionData::create_at(path, &tag, true).map_err(|error| {
                 session_data_error(error, "create zygote app-data", None)
@@ -2856,6 +2861,8 @@ impl ArtSession {
             modules: Vec::new(),
             module_rows: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             boot_image: None,
+            abi: acos_apk::HOST_ABI.to_string(),
+            translated: false,
             stream_socket: None,
             recorder: Default::default(),
             has_home: None,
@@ -3030,6 +3037,12 @@ impl ArtSession {
         if let Some(boot) = ready.get("boot_image") {
             session.boot_image = Some(boot.clone());
         }
+        if let Some(abi) = ready.get("abi").and_then(|v| v.as_str()) {
+            session.abi = abi.to_string();
+        }
+        if let Some(translated) = ready.get("translated").and_then(|v| v.as_bool()) {
+            session.translated = translated;
+        }
         if let Some(modules) = ready.get("modules").and_then(|v| v.as_array()) {
             session.modules = modules.clone();
         }
@@ -3115,6 +3128,16 @@ impl ArtSession {
     #[must_use]
     pub fn boot_image(&self) -> Option<&serde_json::Value> {
         self.boot_image.as_ref()
+    }
+
+    #[must_use]
+    pub fn abi(&self) -> &str {
+        &self.abi
+    }
+
+    #[must_use]
+    pub fn translated(&self) -> bool {
+        self.translated
     }
 
     /// ADR-0029 item 4: the modules the guest's ready line reported attached.
@@ -7256,6 +7279,8 @@ impl SessionBackend for ArtSession {
             detail: serde_json::json!({
                 "engine": "art",
                 "mode": "live",
+                "abi": self.abi,
+                "translated": self.translated,
                 "activity": self.activity,
                 "apk": self.apk.display().to_string(),
                 "first_frame": report.to_json(),
@@ -8978,6 +9003,8 @@ fn zygote_key_of(
     let nav_inset = display_override
         .map(|d| d.nav_bar_bottom.max(0) as u32)
         .unwrap_or_else(|| num("ACOS_ART_NAV_INSET", 63));
+    let policy = crate::root::abi_policy();
+    let abi = selected_package_abi(apk, split_apks, &policy);
     acos_art::zygote_prod::ZygoteKey {
         apk: apk.display().to_string(),
         split_apks: split_apks
@@ -8993,14 +9020,29 @@ fn zygote_key_of(
         insets: insets.trim().to_ascii_lowercase(),
         animations: animations.trim().to_ascii_lowercase(),
         theme: theme.trim().to_ascii_lowercase(),
-        // MPROC1: the installed package set is part of the key. A keeper
-        // child forked for one set must never serve a session that asks for a
-        // different one.
         extra_apks: extra_apks
             .iter()
             .map(|path| path.display().to_string())
             .collect(),
+        abi,
     }
+}
+
+pub(crate) fn selected_package_abi(
+    apk: &Path,
+    split_apks: &[PathBuf],
+    policy: &acos_apk::AbiPolicy,
+) -> String {
+    let mut abis: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for path in std::iter::once(apk).chain(split_apks.iter().map(PathBuf::as_path)) {
+        if let Ok(opened) = acos_services::apk_facts::open_shared(path) {
+            abis.extend(opened.native_abis());
+        }
+    }
+    let list: Vec<String> = abis.into_iter().collect();
+    policy
+        .select(&list)
+        .unwrap_or_else(|| acos_apk::HOST_ABI.to_string())
 }
 
 fn read_png(path: &Path) -> Result<Vec<u8>, BackendError> {

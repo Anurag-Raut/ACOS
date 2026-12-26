@@ -463,6 +463,12 @@ pub struct Verdict {
     /// Absent for a run whose app never reported on a React Native tag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rn: Option<crate::rn::RnDevState>,
+    #[allow(missing_docs)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abi: Option<String>,
+    #[allow(missing_docs)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translated: Option<bool>,
 }
 
 /// One module row in `verdict.json`.
@@ -522,6 +528,8 @@ impl Verdict {
             notes: Vec::new(),
             modules: Vec::new(),
             rn: None,
+            abi: None,
+            translated: None,
         }
     }
 
