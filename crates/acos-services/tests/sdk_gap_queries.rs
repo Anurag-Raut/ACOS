@@ -73,7 +73,7 @@ fn sdk_gap_queries_return_truthful_device_state() {
             "getProcessesInErrorState",
             &[],
         ),
-        vec![Value::List(Some(Vec::new()))]
+        vec![Value::List(None)]
     );
     assert_eq!(
         call(
@@ -272,4 +272,286 @@ fn signing_certificate_queries_compare_the_stored_certificate() {
     multi.primary_mut().package.signatures = vec![cert.clone(), vec![5, 6]];
     let mut pms = PmsService::new(Arc::new(Mutex::new(multi)), Wiring::default());
     assert!(!check(&mut pms, "hasSigningCertificate", Value::Str(Some(package.into())), &cert, 0));
+}
+
+#[test]
+fn get_services_reports_caller_scoped_running_services() {
+    use std::time::Instant;
+
+    use acos_services::ams::{IntentFacts, PackageRecord, ServiceRecord};
+    use acos_services::atms::ProcessRecord;
+    use acos_services::service_bind::{BoundService, ServiceConnection};
+    use acos_services::service_start::StartTable;
+
+    let mut host = ServiceHost::new();
+    let _handles = install(&mut host);
+    let atms = host.atms().expect("atms state");
+    {
+        let mut state = atms.lock().unwrap();
+        state.ams.manifests.packages.push(PackageRecord {
+            package: "com.example.own".into(),
+            uid: 10_123,
+            ..PackageRecord::default()
+        });
+        state.ams.manifests.packages.push(PackageRecord {
+            package: "com.example.other".into(),
+            uid: 10_456,
+            ..PackageRecord::default()
+        });
+        state.processes.push(ProcessRecord {
+            tag: 0,
+            pid: 4101,
+            uid: 10_123,
+            package_name: "com.example.own".into(),
+            app_thread: None,
+            attach_seq: 0,
+            attached: true,
+            render_thread_tid: None,
+            last_active: Instant::now(),
+        });
+        state.processes.push(ProcessRecord {
+            tag: 7,
+            pid: 4202,
+            uid: 10_456,
+            package_name: "com.example.other".into(),
+            app_thread: None,
+            attach_seq: 0,
+            attached: true,
+            render_thread_tid: None,
+            last_active: Instant::now(),
+        });
+        state.ams.services.insert(
+            "com.example.own/com.example.own.OwnService".into(),
+            ServiceRecord {
+                package: "com.example.own".into(),
+                class: "com.example.own.OwnService".into(),
+                started: true,
+                bind_count: 2,
+            },
+        );
+        state.ams.services.insert(
+            "com.example.other/com.example.other.HiddenService".into(),
+            ServiceRecord {
+                package: "com.example.other".into(),
+                class: "com.example.other.HiddenService".into(),
+                started: true,
+                bind_count: 1,
+            },
+        );
+        state.ams.host_services.enabled = true;
+        state.ams.host_services.services.push(BoundService {
+            package: "com.example.other".into(),
+            class: "com.example.other.BoundService".into(),
+            token: 900,
+            connections: vec![
+                ServiceConnection {
+                    binder: 501,
+                    auto_create: true,
+                    binding: 0,
+                },
+                ServiceConnection {
+                    binder: 502,
+                    auto_create: true,
+                    binding: 0,
+                },
+                ServiceConnection {
+                    binder: 503,
+                    auto_create: false,
+                    binding: 0,
+                },
+            ],
+            created: true,
+            bindings: Vec::new(),
+            owner_tag: Some(7),
+            app_thread: 0,
+            host_owned: false,
+        });
+        state.ams.host_services.starts = StartTable::default();
+        state.ams.host_services.record_start(
+            "com.example.other",
+            "com.example.other.BoundService",
+            &IntentFacts::default(),
+            false,
+            Some(7),
+        );
+        state
+            .ams
+            .host_services
+            .set_service_foreground(
+                900,
+                1,
+                Some(Parcelable::ordered("android.app.Notification", vec![])),
+                0,
+                -1,
+            )
+            .expect("foreground");
+    }
+
+    let query = |host: &mut ServiceHost, uid: u32, max: i32| -> Vec<(String, String, Vec<Value>)> {
+        acos_parcel::push_calling_identity(uid, 3000);
+        let reply = call(
+            host,
+            "activity",
+            "android.app.IActivityManager",
+            "getServices",
+            &[Value::Int(max), Value::Int(0)],
+        );
+        acos_parcel::registry::pop_calling_identity();
+        let Value::List(Some(items)) = &reply[0] else {
+            panic!("expected list, got {:?}", reply[0]);
+        };
+        items
+            .iter()
+            .map(|item| {
+                let Some(Parcelable::Ordered { class, values }) = item.as_parcelable() else {
+                    panic!("expected RunningServiceInfo");
+                };
+                assert_eq!(class, "android.app.ActivityManager$RunningServiceInfo");
+                assert_eq!(values.len(), 14);
+                let Some(Parcelable::Ordered {
+                    class: component_class,
+                    values: component,
+                }) = values[0].as_parcelable()
+                else {
+                    panic!("expected ComponentName");
+                };
+                assert_eq!(component_class, "android.content.ComponentName");
+                (
+                    component[0].as_str().unwrap_or_default().to_string(),
+                    component[1].as_str().unwrap_or_default().to_string(),
+                    values.clone(),
+                )
+            })
+            .collect()
+    };
+
+    let own_only = query(&mut host, 10_123, 50);
+    assert_eq!(own_only.len(), 1);
+    assert_eq!(own_only[0].0, "com.example.own");
+    assert_eq!(own_only[0].1, "com.example.own.OwnService");
+    assert_eq!(own_only[0].2[1].as_int(), Some(4101));
+    assert_eq!(own_only[0].2[2].as_int(), Some(10_123));
+    assert_eq!(own_only[0].2[3].as_str(), Some("com.example.own"));
+    assert_eq!(own_only[0].2[4].as_int(), Some(0));
+    assert_eq!(own_only[0].2[6].as_int(), Some(1));
+    assert_eq!(own_only[0].2[7].as_int(), Some(2));
+    assert_eq!(own_only[0].2[11].as_int(), Some(1));
+
+    let all = query(&mut host, 0, 50);
+    assert_eq!(all.len(), 3);
+    let bound = all
+        .iter()
+        .find(|entry| entry.1 == "com.example.other.BoundService")
+        .expect("bound service visible to privileged caller");
+    assert_eq!(bound.2[1].as_int(), Some(4202));
+    assert_eq!(bound.2[2].as_int(), Some(10_456));
+    assert_eq!(bound.2[3].as_str(), Some("com.example.other"));
+    assert_eq!(bound.2[4].as_int(), Some(1));
+    assert_eq!(bound.2[6].as_int(), Some(1));
+    assert_eq!(bound.2[7].as_int(), Some(3));
+    assert_eq!(bound.2[11].as_int(), Some(3));
+    assert!(all
+        .iter()
+        .any(|entry| entry.1 == "com.example.other.HiddenService"));
+
+    assert_eq!(query(&mut host, 0, 1).len(), 1);
+    assert!(query(&mut host, 0, 0).is_empty());
+
+    {
+        let mut state = atms.lock().unwrap();
+        state
+            .granted_permissions
+            .push("android.permission.REAL_GET_TASKS".into());
+    }
+    assert_eq!(query(&mut host, 10_123, 50).len(), 3);
+    {
+        let mut state = atms.lock().unwrap();
+        state
+            .granted_permissions
+            .retain(|permission| permission != "android.permission.REAL_GET_TASKS");
+        state
+            .granted_permissions
+            .push("android.permission.GET_TASKS".into());
+    }
+    assert_eq!(query(&mut host, 10_123, 50).len(), 1);
+    assert_eq!(query(&mut host, 1000, 50).len(), 3);
+    {
+        let mut state = atms.lock().unwrap();
+        state
+            .granted_permissions
+            .push("android.permission.INTERACT_ACROSS_USERS_FULL".into());
+    }
+    assert_eq!(query(&mut host, 10_123, 50).len(), 3);
+}
+
+#[test]
+fn telephony_first_use_publishes_no_sim_and_explicit_specs_win() {
+    use acos_services::module::{ModuleSpec, Profile, SessionModules};
+    use acos_services::modules::telephony::{REGISTRY_DESCRIPTOR, SERVICE_NAMES};
+
+    let mut session = SessionModules::new();
+    session.attach(&[]).expect("attach");
+    assert_eq!(session.registry().profile("net.telephony"), Some(Profile::Off));
+    for name in SERVICE_NAMES {
+        assert!(session.host().has_service_lookup_hook(name));
+    }
+    let registry = session
+        .host_mut()
+        .check_service("telephony.registry")
+        .expect("lookup")
+        .expect("first use attaches telephony");
+    assert_eq!(session.host().descriptor_of(registry), Some(REGISTRY_DESCRIPTOR));
+    assert_eq!(session.registry().profile("net.telephony"), Some(Profile::Stub));
+    for name in SERVICE_NAMES {
+        assert!(!session.host().has_service_lookup_hook(name));
+        assert!(session
+            .host_mut()
+            .check_service(name)
+            .expect("lookup")
+            .is_some());
+    }
+    let state = session
+        .control("net.telephony", "state", &serde_json::Value::Null)
+        .expect("state");
+    assert_eq!(state["sim_state"], 1);
+    assert_eq!(state["icc_present"], false);
+    assert!(state["line1"].is_null());
+    assert_eq!(state["network_type"], 0);
+    let rows = session.registry().verdict_modules();
+    let row = rows
+        .iter()
+        .find(|row| row["id"].as_str() == Some("net.telephony"))
+        .expect("row");
+    assert_eq!(row["profile"], "stub");
+    assert_eq!(row["auto"], "first telephony service lookup");
+
+    let mut explicit_off = SessionModules::new();
+    explicit_off
+        .attach(&[ModuleSpec::new("net.telephony", Profile::Off)])
+        .expect("attach off");
+    assert_eq!(explicit_off.registry().profile("net.telephony"), Some(Profile::Off));
+    for name in SERVICE_NAMES {
+        assert!(!explicit_off.host().has_service_lookup_hook(name));
+        assert!(explicit_off
+            .host_mut()
+            .check_service(name)
+            .expect("lookup")
+            .is_none());
+    }
+
+    let mut explicit_stub = SessionModules::new();
+    explicit_stub
+        .attach(&[ModuleSpec::new("net.telephony", Profile::Stub)])
+        .expect("attach stub");
+    assert_eq!(explicit_stub.registry().profile("net.telephony"), Some(Profile::Stub));
+    for name in SERVICE_NAMES {
+        assert!(!explicit_stub.host().has_service_lookup_hook(name));
+    }
+    let row = explicit_stub
+        .registry()
+        .verdict_modules()
+        .into_iter()
+        .find(|row| row["id"].as_str() == Some("net.telephony"))
+        .expect("row");
+    assert!(row["auto"].is_null());
 }

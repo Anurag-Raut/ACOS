@@ -270,6 +270,11 @@ impl StartTable {
         self.find(package, class)
     }
 
+    #[must_use]
+    pub fn records(&self) -> &[StartRecord] {
+        &self.records
+    }
+
     pub fn forget(&mut self, package: &str, class: &str) {
         let Some(index) = self
             .records

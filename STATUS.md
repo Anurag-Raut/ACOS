@@ -1,5 +1,6 @@
 # ACOS — Status
 
+<<<<<<< release/0.12.0
 **As of 2026-12-26, HEAD `5656fb5de` (v0.12.0 development, branch `release/0.12.0`)**
 
 ## v0.12.0 keyboard and microphone (2026-12-26)
@@ -9,6 +10,24 @@
 - **Microphone:** apps record silence or a WAV file through `AudioRecord`.
   `MediaRecorder` and AAudio input do not work yet.
 - **Evidence:** `results/handoff/V012-IME-MIC/REPORT.md`.
+=======
+**As of 2026-12-26, HEAD `00c2b83a0` (v0.12 round 2 compatibility fixes, branch `v0120/round2`)**
+
+## v0.12 round 2 compatibility fixes (2026-12-26)
+
+- **Fixes:** the activity manager reports the caller's own running services and
+  real process error state; `telephony.registry` publishes an honest no-SIM
+  state on first lookup; default-apps settings renders and `system.settings`
+  auto-attaches on handled `android.settings.*` actions; MediaRouter2 system
+  session and the API 34 14-field `RoutingSessionInfo` parcel; `android.os.Debug`
+  natives; the compatibility checker proves endless animation windows and
+  covered text strips by painted state and records ignored uniform labels.
+- **Compatibility:** new 100 both / emulator **81 / 84** (ACOS 90 / 100); old 50
+  **49 / 49** (ACOS 50 / 50); all 150 **130 / 133** (was 126 / 133). Open:
+  Matrix Rain (no live wallpaper chooser), Valencia Transit (network off by
+  default, ADR-0030), Assistral (Cloudflare challenge).
+- **Evidence:** `results/handoff/V012-ROUND2/REPORT.md`.
+>>>>>>> v0120/round2
 
 ## v0.12 split-APK development (2026-12-25)
 

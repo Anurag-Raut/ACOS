@@ -919,3 +919,12 @@ fn probe_activity_is_parsed_and_empty_is_none() {
     let empty = drain("ACOSPROBE {\"seq\":2,\"activity\":\"\",\"tree\":{\"nodes\":[]}}\n");
     assert_eq!(empty.latest.expect("sample").activity, None);
 }
+
+#[test]
+fn launch_main_registers_android_os_debug_natives() {
+    let src = include_str!("../guest/java/dev/acos/art/LaunchMain.java");
+    assert!(
+        src.contains("\"register_android_os_Debug\","),
+        "LaunchMain must register libandroid_runtime's android.os.Debug natives"
+    );
+}

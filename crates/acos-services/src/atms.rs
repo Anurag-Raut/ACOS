@@ -1645,6 +1645,143 @@ impl AtmsState {
         )
     }
 
+    /// AOSP `ActiveServices.getRunningServiceInfoLocked`: the caller's own
+    /// running services unless it holds `REAL_GET_TASKS` (or `GET_TASKS` on a
+    /// privileged uid) or `INTERACT_ACROSS_USERS_FULL`.
+    pub fn running_services(&self, max_num: i32, calling_uid: u32) -> Vec<Value> {
+        if max_num <= 0 {
+            return Vec::new();
+        }
+        let uid_i32 = i32::try_from(calling_uid).unwrap_or(-1);
+        let privileged = matches!(
+            calling_uid % 100_000,
+            0 | crate::permissions::SYSTEM_UID
+        );
+        let granted = |permission: &str| {
+            privileged || self.check_permission_for_uid(permission, uid_i32) == 0
+        };
+        let can_interact_across_users =
+            granted("android.permission.INTERACT_ACROSS_USERS_FULL");
+        let allowed = granted("android.permission.REAL_GET_TASKS")
+            || (granted("android.permission.GET_TASKS") && privileged);
+
+        #[derive(Default)]
+        struct Entry {
+            package: String,
+            class: String,
+            started: bool,
+            foreground: bool,
+            client_count: u32,
+            owner_tag: Option<u32>,
+        }
+
+        let mut entries: std::collections::BTreeMap<(String, String), Entry> =
+            std::collections::BTreeMap::new();
+        let entry = |package: &str, class: &str| Entry {
+            package: package.to_string(),
+            class: class.to_string(),
+            ..Entry::default()
+        };
+        for service in self.ams.services.values() {
+            if !service.started && service.bind_count == 0 {
+                continue;
+            }
+            let item = entries
+                .entry((service.package.clone(), service.class.clone()))
+                .or_insert_with(|| entry(&service.package, &service.class));
+            item.started |= service.started;
+            item.client_count = item.client_count.max(service.bind_count);
+        }
+        for record in self.ams.host_services.starts.records() {
+            if !record.start_requested && !record.foreground.active {
+                continue;
+            }
+            let item = entries
+                .entry((record.package.clone(), record.class.clone()))
+                .or_insert_with(|| entry(&record.package, &record.class));
+            item.started |= record.start_requested;
+            item.foreground |= record.foreground.active;
+            item.owner_tag = item.owner_tag.or(record.owner_tag);
+        }
+        for bound in &self.ams.host_services.services {
+            let item = entries
+                .entry((bound.package.clone(), bound.class.clone()))
+                .or_insert_with(|| entry(&bound.package, &bound.class));
+            let clients: std::collections::BTreeSet<u64> = bound
+                .connections
+                .iter()
+                .map(|connection| connection.binder)
+                .collect();
+            item.client_count = item
+                .client_count
+                .max(u32::try_from(clients.len()).unwrap_or(u32::MAX));
+            item.owner_tag = item.owner_tag.or(bound.owner_tag);
+        }
+
+        let mut out = Vec::new();
+        for item in entries.into_values() {
+            if out.len() >= max_num as usize {
+                break;
+            }
+            let owner_uid = self
+                .ams
+                .manifests
+                .package(&item.package)
+                .map(|record| record.uid)
+                .or_else(|| {
+                    self.processes
+                        .iter()
+                        .find(|process| process.package_name == item.package)
+                        .map(|process| process.uid)
+                })
+                .unwrap_or(-1);
+            if !(can_interact_across_users
+                || allowed
+                || (uid_i32 >= 0 && owner_uid == uid_i32))
+            {
+                continue;
+            }
+            let process = item
+                .owner_tag
+                .and_then(|tag| self.processes.iter().find(|process| process.tag == tag))
+                .or_else(|| {
+                    self.processes
+                        .iter()
+                        .find(|process| process.package_name == item.package)
+                });
+            let pid = process.map_or(0, |process| process.pid);
+            let now = crate::misc::A11yState::uptime_ms();
+            let flags = i32::from(item.started) | (i32::from(item.foreground) << 1);
+            let component = Parcelable::ordered(
+                "android.content.ComponentName",
+                vec![
+                    Value::Str(Some(item.package.clone())),
+                    Value::Str(Some(item.class.clone())),
+                ],
+            );
+            out.push(Value::Parcelable(Parcelable::ordered(
+                "android.app.ActivityManager$RunningServiceInfo",
+                vec![
+                    Value::Parcelable(component),
+                    Value::Int(pid),
+                    Value::Int(owner_uid.max(0)),
+                    Value::Str(Some(item.package)),
+                    Value::Int(i32::from(item.foreground)),
+                    Value::Long(now),
+                    Value::Int(i32::from(item.started)),
+                    Value::Int(i32::try_from(item.client_count).unwrap_or(i32::MAX)),
+                    Value::Int(0),
+                    Value::Long(now),
+                    Value::Long(0),
+                    Value::Int(flags),
+                    Value::Str(None),
+                    Value::Int(0),
+                ],
+            )));
+        }
+        out
+    }
+
     /// MPROC5c: mark `tag` as having just held the foreground.
     pub fn mark_process_active(&mut self, tag: u32) {
         if let Some(record) = self.processes.iter_mut().find(|p| p.tag == tag) {
@@ -7817,10 +7954,12 @@ impl AtmsService {
                 vec![Value::Bool(false)]
             }
             (AtmsInterface::ActivityManager, "getServices") => {
-                vec![Value::List(Some(Vec::new()))]
+                let max_num = args.first().and_then(Value::as_int).unwrap_or(0);
+                let calling_uid = acos_parcel::calling_uid();
+                vec![Value::List(Some(state.running_services(max_num, calling_uid)))]
             }
             (AtmsInterface::ActivityManager, "getProcessesInErrorState") => {
-                vec![Value::List(Some(Vec::new()))]
+                vec![Value::List(None)]
             }
             (AtmsInterface::ActivityManager, "getMyMemoryState") => {
                 let pid = acos_parcel::calling_pid();

@@ -329,6 +329,40 @@ class EndlessAnimationProofTest(unittest.TestCase):
                                 self._frame(tmp, "f%d.png" % i, marks), {}))
             self.assertIsNone(mod.prove_endless_animation(samples))
 
+    def test_changed_bounds_of_animated_leaf_are_accepted(self):
+        bounds = ("[50,100][130,180]", "[54,104][134,184]", "[40,90][120,170]")
+        with tempfile.TemporaryDirectory() as tmp:
+            samples = []
+            for i, marks in enumerate(self._moving_marks()):
+                node = dict(self.NODE, bounds=bounds[i])
+                samples.append(([node], self._frame(tmp, "f%d.png" % i, marks), {}))
+            result = mod.prove_endless_animation(samples)
+            self.assertEqual(result, {
+                "node": "android.widget.ImageView",
+                "bounds": "[40,90][120,170]",
+                "frames": 3,
+            })
+
+    def test_changed_bounds_of_labelled_node_are_rejected(self):
+        bounds = ("[50,100][130,180]", "[54,104][134,184]", "[40,90][120,170]")
+        with tempfile.TemporaryDirectory() as tmp:
+            samples = []
+            for i, marks in enumerate(self._moving_marks()):
+                node = {"class": "android.widget.TextView", "text": "Title",
+                        "bounds": bounds[i], "visible": True}
+                samples.append(([node], self._frame(tmp, "f%d.png" % i, marks), {}))
+            self.assertIsNone(mod.prove_endless_animation(samples))
+
+    def test_blank_page_with_changed_leaf_bounds_is_rejected(self):
+        bounds = ("[50,100][130,180]", "[54,104][134,184]", "[40,90][120,170]")
+        with tempfile.TemporaryDirectory() as tmp:
+            samples = []
+            for i, value in enumerate(bounds):
+                path = Path(tmp) / ("blank%d.png" % i)
+                write_pixels_png(path, 200, 300, lambda _x, _y: (255, 255, 255, 255))
+                samples.append(([dict(self.NODE, bounds=value)], path, {}))
+            self.assertIsNone(mod.prove_endless_animation(samples))
+
     def test_sample_spacing_counts_from_the_first_observation(self):
         clock = [0.0]
         calls = []
@@ -2338,6 +2372,26 @@ class CoveredTextStripTest(unittest.TestCase):
         self._assert_unverified(result)
         self.assertEqual(unchecked, ["text 'No history' rect " + self.STRIP])
 
+    def test_unitto_covered_strip_under_painted_later_view_is_ignored(self):
+        def cli(acos, args, env, timeout):
+            if "--screenshot" in args:
+                path = Path(args[args.index("--screenshot") + 1])
+                write_pixels_png(path, 300, 400, lambda x, y: (
+                    (20, 40, 60, 255) if 10 <= x < 60 and 70 <= y < 90
+                    else (30, 30, 30, 255) if 30 <= x < 60 and 210 <= y < 240
+                    else (255, 255, 255, 255)))
+            result = (settled({"tree": {"nodes": self._tree()}}, 300, 400)
+                      if "observe" in args else {})
+            return 0, {"ok": True, "status": "pass", "result": result}, "", False
+
+        evidence = {}
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(mod, "run_cli", side_effect=cli):
+            outcome = mod.run_app("acos", {"name": "x"}, Path("x.apk"),
+                                  {"ACOS_RUNTIME_DIR": tmp}, 30, set(), evidence)
+        self.assertEqual(outcome[0], "works")
+        self.assertNotIn("native_text_unchecked", evidence)
+
     def test_strip_cut_from_above_is_unchecked(self):
         later = [{"class": "View", "bounds": "[0,0][300,61]", "visible": True, "window_id": "w1"},
                  {"class": "View", "bounds": "[0,10][300,50]", "visible": True, "window_id": "w1"}]
@@ -2981,7 +3035,10 @@ class MainFlowTest(unittest.TestCase):
         ]
         painted_rects = [(15, 55 + i * 30, 175, 70 + i * 30) for i in range(6)]
         hidden_label = self._node("TextView", "[10,250][180,280]", text="Hidden label")
-        self.assertEqual(self._judge([*painted_nodes, hidden_label], painted_rects)[0], ("works", "-"))
+        verdict, app = self._judge([*painted_nodes, hidden_label], painted_rects)
+        self.assertEqual(verdict, ("works", "-"))
+        self.assertEqual(app["native_uniform_ignored"],
+                         ["text 'Hidden label' rect [10,250][180,280]"])
         blank_web = self._node("android.webkit.WebView", "[0,240][200,300]", webview=True, text="")
         self.assertEqual(
             self._judge([*painted_nodes, blank_web], painted_rects)[0],

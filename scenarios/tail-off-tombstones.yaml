@@ -17,6 +17,8 @@ capabilities:
   - ui.text
   - input
 services:
+  - id: net.telephony
+    profile: off
   - id: system.permissions
     profile: off
   - id: hw.usb

@@ -63,6 +63,8 @@ use crate::module::{
 
 /// The module id (the id `TOMBSTONES` already names for `phone`).
 pub const MODULE_ID: &str = "net.telephony";
+/// `ServiceManager` names the module provides.
+pub const SERVICE_NAMES: [&str; 4] = ["phone", "iphonesubinfo", "telephony.registry", "isms"];
 /// `ITelephony` descriptor.
 pub const TELEPHONY_DESCRIPTOR: &str = "com.android.internal.telephony.ITelephony";
 /// `IPhoneSubInfo` descriptor.

@@ -3967,6 +3967,41 @@ impl ServiceObject for MediaRouterService {
                 Vec::new()
             }
             "unregisterClient" | "setDiscoveryRequest" | "setSelectedRoute" => Vec::new(),
+            "verifyPackageExists" => {
+                let package = args.first().and_then(Value::as_str).unwrap_or_default();
+                let pms = self
+                    .pms
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let exists = pms
+                    .packages
+                    .iter()
+                    .any(|installed| installed.app.package_name == package)
+                    || pms.uid_packages.iter().any(|(_, name)| name == package);
+                vec![Value::Bool(exists)]
+            }
+            "registerRouter2" => {
+                if args.first().and_then(Value::as_binder).is_none() {
+                    return Err(ServiceError::BadRequest {
+                        interface: interface.to_string(),
+                        method: method.name.clone(),
+                        detail: "router must not be null".into(),
+                    });
+                }
+                let package = args.get(1).and_then(Value::as_str).unwrap_or_default();
+                if !crate::extras::caller_owns_package(Some(&self.pms), package) {
+                    return Err(ServiceError::Android {
+                        code: crate::exception::EX_SECURITY,
+                        message: "packageName must match the calling uid".into(),
+                    });
+                }
+                Vec::new()
+            }
+            "unregisterRouter2"
+            | "setDiscoveryRequestWithRouter2"
+            | "setRouteListingPreference"
+            | "updateScanningStateWithRouter2" => Vec::new(),
+            "getRemoteSessions" => vec![Value::List(Some(Vec::new()))],
             "getState" => vec![Value::TypedObject(Parcelable::Null)],
             "isPlaybackActive" => vec![Value::Bool(
                 self.audio
@@ -3986,6 +4021,31 @@ impl ServiceObject for MediaRouterService {
                     default_speaker_route(volume_max, volume),
                 )]))]
             }
+            "getSystemSessionInfo" | "getSystemSessionInfoForPackage" => {
+                let package = if method.name == "getSystemSessionInfoForPackage" {
+                    args.last().and_then(Value::as_str)
+                } else {
+                    Some("")
+                };
+                let Some(package) = package else {
+                    return Err(ServiceError::BadRequest {
+                        interface: interface.to_string(),
+                        method: method.name.clone(),
+                        detail: "packageName must not be null".into(),
+                    });
+                };
+                let audio = self
+                    .audio
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let volume_max = audio.stream_max_volume(STREAM_MUSIC).unwrap_or(0);
+                let volume = audio.stream_volume(STREAM_MUSIC).unwrap_or(0);
+                vec![Value::TypedObject(system_routing_session(
+                    package,
+                    volume_max,
+                    volume,
+                ))]
+            }
             _ => {
                 return Err(ServiceError::UnsupportedAndroidApi {
                     interface: interface.to_string(),
@@ -3999,6 +4059,28 @@ impl ServiceObject for MediaRouterService {
             deliveries: Vec::new(),
         })
     }
+}
+
+fn system_routing_session(package: &str, volume_max: i32, volume: i32) -> Parcelable {
+    Parcelable::ordered(
+        "android.media.RoutingSessionInfo",
+        vec![
+            Value::Str(Some("SYSTEM_SESSION".into())),
+            Value::Str(Some("Phone".into())),
+            Value::Str(None),
+            Value::Str(Some(package.into())),
+            Value::Str(None),
+            Value::StringList(Some(vec![Some("DEFAULT_ROUTE".into())])),
+            Value::StringList(Some(vec![Some("DEFAULT_ROUTE".into())])),
+            Value::StringList(Some(Vec::new())),
+            Value::StringList(Some(Vec::new())),
+            Value::Int(1),
+            Value::Int(volume_max),
+            Value::Int(volume),
+            Value::Bundle(None),
+            Value::Bool(true),
+        ],
+    )
 }
 
 fn default_speaker_route(volume_max: i32, volume: i32) -> Parcelable {

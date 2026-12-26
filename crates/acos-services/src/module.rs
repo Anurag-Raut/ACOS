@@ -2394,6 +2394,9 @@ impl RegistryState {
         host.clear_service_lookup_hook(crate::modules::wifi::SERVICE_NAME);
         host.clear_service_lookup_hook(crate::modules::wifi::NSD_SERVICE_NAME);
         host.clear_service_lookup_hook(crate::modules::launcher_apps::SERVICE_NAME);
+        for name in crate::modules::telephony::SERVICE_NAMES {
+            host.clear_service_lookup_hook(name);
+        }
     }
 
     /// Reconcile both module first-use hooks and the keystore lightweight node.
@@ -2403,6 +2406,7 @@ impl RegistryState {
         self.sync_wifi_first_use_hook(host);
         self.sync_playback_first_use_hooks(host);
         self.sync_launcherapps_first_use_hook(host);
+        self.sync_telephony_first_use_hook(host);
     }
 
     fn clear_playback_first_use_hooks(&mut self, host: &mut ServiceHost) {
@@ -2611,6 +2615,77 @@ impl RegistryState {
             &ModuleConfig::default(),
             Some(reason),
         )
+    }
+
+    fn sync_telephony_first_use_hook(&mut self, host: &mut ServiceHost) {
+        use crate::modules::telephony::{MODULE_ID, SERVICE_NAMES};
+        let eligible = self
+            .entries
+            .iter()
+            .find(|entry| entry.module.manifest().id == MODULE_ID)
+            .is_some_and(|entry| {
+                let manifest = entry.module.manifest();
+                !entry.profile.is_attached()
+                    && manifest.supports(Profile::Stub)
+                    && !self.explicit.contains(MODULE_ID)
+                    && !self.first_use_attempted.contains(MODULE_ID)
+            });
+        if !eligible {
+            for name in SERVICE_NAMES {
+                host.clear_service_lookup_hook(name);
+            }
+            return;
+        }
+        for name in SERVICE_NAMES {
+            if host.has_service_lookup_hook(name) {
+                continue;
+            }
+            let state = self.self_weak.clone();
+            host.set_service_lookup_hook(name, move |host| {
+                let Some(state) = state.upgrade() else {
+                    return Ok(());
+                };
+                let mut state = lock_state(&state);
+                state.handle_telephony_first_use(host)
+            });
+        }
+    }
+
+    fn handle_telephony_first_use(&mut self, host: &mut ServiceHost) -> Result<()> {
+        use crate::modules::telephony::{MODULE_ID, SERVICE_NAMES};
+        for name in SERVICE_NAMES {
+            host.clear_service_lookup_hook(name);
+        }
+        let Some(index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.module.manifest().id == MODULE_ID)
+        else {
+            return Ok(());
+        };
+        let manifest = self.entries[index].module.manifest();
+        if self.entries[index].profile.is_attached()
+            || !manifest.supports(Profile::Stub)
+            || self.explicit.contains(MODULE_ID)
+            || self.first_use_attempted.contains(MODULE_ID)
+        {
+            return Ok(());
+        }
+        self.first_use_attempted.insert(MODULE_ID);
+        let reason = crate::modules::auto_attach::TELEPHONY_FIRST_USE_AUTO.to_string();
+        self.entries[index].auto = Some(reason.clone());
+        let config = ModuleConfig::from_json(
+            MODULE_ID,
+            &serde_json::json!({
+                "state": {
+                    "sim_state": "absent",
+                    "icc_present": false,
+                    "line1": null,
+                    "network_type": "unknown"
+                }
+            }),
+        )?;
+        self.attach_inner(host, index, Profile::Stub, &config, Some(reason))
     }
 
     /// Keep the media.session first-use hook installed exactly when the module
@@ -2995,6 +3070,7 @@ impl RegistryState {
                 "net.wifi": "auto-attached as scripted on the first wifi or servicediscovery service lookup when the module is off and no explicit services spec or manual attach/detach names it; the attach publishes android.hardware.wifi before the binder is returned and reports auto: first wifi service lookup with fidelity_label net.wifi:simulated(first-use); an explicit off always wins",
                 "security.keystore": "omitted default keeps the module off with a lightweight acos.keystore first-use hook and zero vault/files/crypto/owner work; the first authenticated acos.keystore transaction atomically attaches real with auto: first security.keystore transaction and reports SECURITY_LEVEL_SOFTWARE (never a Host vault path); malformed/unauthenticated calls leave it off; explicit real or inherited enabling attaches real eagerly; explicit off or inherited disabling installs no host node and keeps the honest AndroidKeyStore not found diagnostic",
                 "system.launcherapps": "auto-attached as real on the first launcherapps service lookup when the module is off and no explicit services spec or manual attach/detach names it; the attach reports auto: first launcher apps service lookup; an explicit off always wins",
+                "net.telephony": "auto-attached as stub with no-SIM state on the first phone, iphonesubinfo, telephony.registry or isms service lookup when the module is off and no explicit services spec or manual attach/detach names it; the attach reports auto: first telephony service lookup; an explicit off always wins",
             },
         })
     }
@@ -3062,7 +3138,12 @@ impl RegistryState {
              `servicediscovery` auto-attaches a default detached `net.wifi` once as \
              `scripted` with `auto: first wifi service lookup` and \
              `fidelity_label: net.wifi:simulated(first-use)`; an explicit `services` \
-             spec (including `off`) always wins.\n\n",
+             spec (including `off`) always wins. The first lookup of `phone`, \
+             `iphonesubinfo`, `telephony.registry` or `isms` auto-attaches a default \
+             detached `net.telephony` once as `stub` with no-SIM state \
+             (`sim_state: absent`, `icc_present: false`, `line1: null`, \
+             `network_type: unknown`) and `auto: first telephony service lookup`; \
+             an explicit `services` spec (including `off`) always wins.\n\n",
         );
         out.push_str("## Modules\n\n");
         out.push_str(

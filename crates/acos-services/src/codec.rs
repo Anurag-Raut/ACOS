@@ -606,8 +606,11 @@ pub fn read_op(parcel: &mut Parcel, op: &WireOp) -> Result<Value> {
             // knows (`android.net.Uri`).
             let element = element_class(class);
             let n = parcel.read_int32()?;
+            if n < 0 {
+                return Ok(Value::List(None));
+            }
             let mut out = Vec::new();
-            for _ in 0..n.max(0) {
+            for _ in 0..n {
                 // AIDL writes each element with `writeTypedObject`, i.e. an
                 // explicit presence marker before the payload.
                 let present = parcel.read_int32()?;
