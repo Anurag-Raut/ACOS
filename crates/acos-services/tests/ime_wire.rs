@@ -460,6 +460,57 @@ fn the_image_ime_tracker_token_is_binder_then_string8_not_int_then_string16() {
 }
 
 #[test]
+fn subtype_setter_void_calls_consume_input_method_subtypes_and_reply_no_exception() {
+    let _guard = state_lock();
+    let (mut host, binder) = host_with_input_method();
+    let ime_id = "org.fcitx.fcitx5.android/.FcitxInputMethodService";
+    let mut data = Parcel::new();
+    data.write_interface_token(IME_DESCRIPTOR).expect("token");
+    data.write_string16_opt(Some(ime_id)).expect("imeId");
+    data.write_int32(1);
+    data.write_int32(1);
+    data.write_int32(0);
+    data.write_int32(1);
+    data.write_string8_opt(None).expect("nameOverride null");
+    data.write_string8_opt(None).expect("pkLanguageTag");
+    data.write_string8_opt(Some("keyboard")).expect("pkLayoutType");
+    data.write_int32(0);
+    data.write_string16_opt(Some("en-US")).expect("locale");
+    data.write_string16_opt(Some("en-US")).expect("languageTag");
+    data.write_string16_opt(Some("keyboard")).expect("mode");
+    data.write_string16_opt(Some("")).expect("extraValue");
+    data.write_int32(0);
+    data.write_int32(0);
+    data.write_int32(-1);
+    data.write_int32(-1);
+    data.write_int32(0);
+    data.write_int32(0);
+    data.set_data_position(0);
+    let mut reply = Parcel::new();
+    host.transact(binder, 14, &mut data, &mut reply, 0)
+        .expect("setAdditionalInputMethodSubtypes decoded");
+    assert_eq!(data.remaining(), 0);
+    reply.set_data_position(0);
+    assert_eq!(reply.read_int32().expect("exception"), NO_EXCEPTION);
+    assert_eq!(reply.remaining(), 0);
+
+    let mut data = Parcel::new();
+    data.write_interface_token(IME_DESCRIPTOR).expect("token");
+    data.write_string16_opt(Some(ime_id)).expect("imeId");
+    data.write_int32(1);
+    data.write_int32(12345);
+    data.write_int32(0);
+    data.set_data_position(0);
+    let mut reply = Parcel::new();
+    host.transact(binder, 15, &mut data, &mut reply, 0)
+        .expect("setExplicitlyEnabledInputMethodSubtypes decoded");
+    assert_eq!(data.remaining(), 0);
+    reply.set_data_position(0);
+    assert_eq!(reply.read_int32().expect("exception"), NO_EXCEPTION);
+    assert_eq!(reply.remaining(), 0);
+}
+
+#[test]
 fn show_soft_input_with_the_image_token_and_result_receiver_is_answered_false() {
     let _guard = state_lock();
     // No `startInput` bound this client, so the IME must not claim it is shown.

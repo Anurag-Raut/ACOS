@@ -2948,6 +2948,26 @@ pub static SPECS: &[ParcelableSpec] = &[
         ],
         verification: Verification::Full,
     },
+    ParcelableSpec {
+        class: "android.view.inputmethod.InputMethodSubtype",
+        fields: &[
+            FieldOp::Int,
+            FieldOp::CharSequence,
+            FieldOp::Str8,
+            FieldOp::Str8,
+            FieldOp::Int,
+            FieldOp::Str16,
+            FieldOp::Str16,
+            FieldOp::Str16,
+            FieldOp::Str16,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
+        ],
+        verification: Verification::Full,
+    },
 ];
 
 /// Look up a spec by dotted class name.
