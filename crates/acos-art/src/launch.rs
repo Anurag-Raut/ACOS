@@ -3224,6 +3224,11 @@ pub(crate) fn launch_session(
                 extra.package, extra.guest_path, extra.layout.native_dir
             );
         }
+        let gles = crate::gles::selected(root).ok().flatten();
+        let gles_active = gles.is_some();
+        let vulkan_active = gles
+            .as_ref()
+            .is_some_and(|provider| provider.vulkan_tag().is_some());
         if let Ok(object) = host.ensure("android.app.IActivityTaskManager") {
             if let Some(atms) = object
                 .as_any_mut()
@@ -3234,8 +3239,15 @@ pub(crate) fn launch_session(
                 if let Err(e) = atms.seed_manifest_from_apks(&apk_for_peer, &staged_split_paths) {
                     eprintln!("acos-art: launch: seed_manifest_from_apks failed: {e}");
                 }
-                let gles_active = crate::gles::selected(root).ok().flatten().is_some();
                 atms.set_gl_es_version(if gles_active { 0x0003_0000 } else { 0 });
+            }
+        }
+        for feature in [
+            "android.hardware.vulkan.level",
+            "android.hardware.vulkan.version",
+        ] {
+            if let Err(e) = host.set_system_feature(feature, vulkan_active) {
+                eprintln!("acos-art: launch: publish {feature} failed: {e}");
             }
         }
         drop(opened_splits);
