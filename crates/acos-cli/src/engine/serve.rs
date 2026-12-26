@@ -1896,7 +1896,10 @@ impl ServeEngine {
         ) {
             Ok(mut session) => {
                 let parked_args = parked.map(|parked| {
-                    if session.app_data_dir() == Some(parked.data.path()) {
+                    if session
+                        .app_data_dir()
+                        .is_none_or(|path| path == parked.data.path())
+                    {
                         session.set_app_data(parked.data);
                     }
                     parked.args
