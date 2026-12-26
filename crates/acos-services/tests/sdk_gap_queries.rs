@@ -108,4 +108,14 @@ fn sdk_gap_queries_return_truthful_device_state() {
         ),
         vec![Value::List(Some(Vec::new()))]
     );
+    assert_eq!(
+        call(
+            &mut host,
+            "notification",
+            "android.app.INotificationManager",
+            "isNotificationPolicyAccessGranted",
+            &[Value::Str(Some("com.example.app".into()))],
+        ),
+        vec![Value::Bool(false)]
+    );
 }

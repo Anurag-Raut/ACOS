@@ -1067,7 +1067,9 @@ impl ServiceObject for NotificationsService {
             "canShowBadge" => vec![WireValue::Bool(self.store().notifications_enabled())],
             "getZenMode" => vec![WireValue::Int(0)],
             "getHintsFromListenerNoToken" => vec![WireValue::Int(0)],
-            "isNotificationListenerAccessGranted" => vec![WireValue::Bool(false)],
+            "isNotificationListenerAccessGranted" | "isNotificationPolicyAccessGranted" => {
+                vec![WireValue::Bool(false)]
+            }
             "getEnabledNotificationListeners" => vec![WireValue::List(Some(Vec::new()))],
             // Android 14 `INotificationManager`:
             // `String getNotificationDelegate(String callingPkg)` (arg 0) and

@@ -2153,7 +2153,9 @@ impl ServiceObject for NotificationService {
             }
             "getHintsFromListenerNoToken" => vec![Value::Int(0)],
             "getZenMode" => vec![Value::Int(0)],
-            "isNotificationListenerAccessGranted" => vec![Value::Bool(false)],
+            "isNotificationListenerAccessGranted" | "isNotificationPolicyAccessGranted" => {
+                vec![Value::Bool(false)]
+            }
             "getEnabledNotificationListeners" => vec![Value::List(Some(Vec::new()))],
             // Android would post/clear/alter notification state. ACOS has no
             // status bar, so this is recorded and reported as unsupported.
