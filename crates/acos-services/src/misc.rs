@@ -3973,6 +3973,17 @@ impl ServiceObject for MediaRouterService {
                     .players
                     .uid_is_playing(acos_parcel::calling_uid()),
             )],
+            "getSystemRoutes" => {
+                let audio = self
+                    .audio
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let volume_max = audio.stream_max_volume(STREAM_MUSIC).unwrap_or(0);
+                let volume = audio.stream_volume(STREAM_MUSIC).unwrap_or(0);
+                vec![Value::List(Some(vec![Value::Parcelable(
+                    default_speaker_route(volume_max, volume),
+                )]))]
+            }
             _ => {
                 return Err(ServiceError::UnsupportedAndroidApi {
                     interface: interface.to_string(),
@@ -3986,6 +3997,39 @@ impl ServiceObject for MediaRouterService {
             deliveries: Vec::new(),
         })
     }
+}
+
+fn default_speaker_route(volume_max: i32, volume: i32) -> Parcelable {
+    Parcelable::ordered(
+        "android.media.MediaRoute2Info",
+        vec![
+            Value::Str(Some("DEFAULT_ROUTE".into())),
+            Value::Str(Some("Phone".into())),
+            Value::StringList(Some(vec![
+                Some("android.media.route.feature.LIVE_AUDIO".into()),
+                Some("android.media.route.feature.LIVE_VIDEO".into()),
+                Some("android.media.route.feature.LOCAL_PLAYBACK".into()),
+            ])),
+            Value::Int(2),
+            Value::Bool(true),
+            Value::NamedParcelable(Parcelable::Null),
+            Value::Str(None),
+            Value::Int(2),
+            Value::Str(None),
+            Value::Str(None),
+            Value::Int(1),
+            Value::Int(volume_max),
+            Value::Int(volume),
+            Value::Str(None),
+            Value::StringArray(Some(Vec::new())),
+            Value::Bundle(None),
+            Value::Str(Some(
+                "com.android.server.media/.SystemMediaRoute2Provider".into(),
+            )),
+            Value::Bool(false),
+            Value::StringArray(Some(Vec::new())),
+        ],
+    )
 }
 
 /// `IContentCaptureManager` state.
