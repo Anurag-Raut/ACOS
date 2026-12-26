@@ -48,7 +48,9 @@ use serde_json::{json, Value};
 
 use crate::trust::Trust;
 
-use super::art::{m5_now_us, m5_trace, p3_enabled, p3_trace, ArtSession, GuestExit};
+use super::art::{
+    m5_now_us, m5_trace, p3_enabled, p3_trace, ArtSession, GuestExit, APP_CTL,
+};
 use super::zygote_host::ZygoteHost;
 use super::{Engine, SessionBackend};
 
@@ -78,7 +80,8 @@ impl Drop for OwnedSplitDir {
 
 /// A socket session held by this daemon.
 struct HeldArtSession {
-    apk: PathBuf,
+    /// The APK that the app runs now: the launched one, or the last reloaded one.
+    apk: Mutex<PathBuf>,
     splits: Vec<PathBuf>,
     split_report: Option<Value>,
     _split_extract_dir: Option<OwnedSplitDir>,
@@ -134,6 +137,10 @@ enum PublishedGuestToken {
 }
 
 impl HeldArtSession {
+    fn apk(&self) -> PathBuf {
+        self.apk.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     /// Record a (re)launch: its agent label and its start time. A launch on a
     /// live session is a new launch, so age restarts (the same rule
     /// `acos_status` uses for its owned sessions).
@@ -488,15 +495,52 @@ impl ServeEngine {
             self.republish_reset_guest(id, held, fresh);
         });
         if !republished {
-            if let Some(published) = held.published_guest_token() {
-                match self.live.remove_if_token(id, Some(&published)) {
-                    Ok(_) => held.set_published_guest_token(PublishedGuestToken::Gone),
-                    Err(error) => {
-                        eprintln!("acos serve: live view: cannot remove session {id}: {error}");
-                    }
-                }
+            self.unpublish_guest(id, held);
+        }
+        outcome
+    }
+
+    /// Remove the live-view registry entry of a session that lost its guest.
+    fn unpublish_guest(&self, id: &str, held: &HeldArtSession) {
+        let Some(published) = held.published_guest_token() else {
+            return;
+        };
+        match self.live.remove_if_token(id, Some(&published)) {
+            Ok(_) => held.set_published_guest_token(PublishedGuestToken::Gone),
+            Err(error) => {
+                eprintln!("acos serve: live view: cannot remove session {id}: {error}");
             }
         }
+    }
+
+    /// `acos_service_ctl {module: app, op: reload}`. A reload that starts the
+    /// app again replaces the guest, so it gets a new identity as in
+    /// [`Self::reset_guest`]; a swap keeps the process and its identity.
+    fn reload_app(
+        &self,
+        id: &str,
+        held: &HeldArtSession,
+        session: &mut ArtSession,
+        args: &Value,
+        allowed_roots: &[PathBuf],
+    ) -> Result<Value, BackendError> {
+        let mut args = args.clone();
+        if let Some(raw) = args.pointer("/args/apk").and_then(Value::as_str) {
+            let apk = acos_mcp::safety::validate_path(raw, allowed_roots)
+                .map_err(|reason| files_unsafe_path(reason, "apk", allowed_roots))?;
+            args["args"]["apk"] = json!(apk);
+        }
+        let before = session.guest_pid();
+        let outcome = core_service_ctl(session, &args);
+        if session.guest_pid() != before {
+            let _ = held.rotate_guest_token();
+            if session.guest_pid().is_some() {
+                self.republish_reset_guest(id, held, session);
+            } else {
+                self.unpublish_guest(id, held);
+            }
+        }
+        *held.apk.lock().unwrap_or_else(|e| e.into_inner()) = session.apk_path().to_path_buf();
         outcome
     }
 
@@ -572,7 +616,7 @@ impl ServeEngine {
                 "label": held.label(),
                 "age_s": held.age_s(),
                 "guest_rss_kb": session.guest_pid().and_then(guest_rss_kb),
-                "apk": held.apk.display().to_string(),
+                "apk": held.apk().display().to_string(),
                 "stage_reached": "first_frame",
                 "frame_seq": if exit.is_some() {
                     0
@@ -1426,12 +1470,12 @@ impl ServeEngine {
                             "served": false,
                         })),
                     });
-                    if held.apk != apk || held.splits != splits {
-                        details["previous_apk"] = json!(held.apk.display().to_string());
+                    if held.apk() != apk || held.splits != splits {
+                        details["previous_apk"] = json!(held.apk().display().to_string());
                         details["replaced_by_apk"] = json!(apk.display().to_string());
                     }
                     Some(details)
-                } else if held.apk != apk || held.splits != splits {
+                } else if held.apk() != apk || held.splits != splits {
                     let same_package = replace
                         && acos_apk::Apk::open(&apk)
                             .and_then(|opened| opened.manifest())
@@ -1449,11 +1493,11 @@ impl ServeEngine {
                                 format!(
                                     "session `{id}` already runs {} and a live guest cannot switch to {}; \
                                      run `acos session destroy {id}` before launching another APK",
-                                    held.apk.display(),
+                                    held.apk().display(),
                                     apk.display()
                                 ),
                                 json!({
-                                    "held_apk": held.apk.display().to_string(),
+                                    "held_apk": held.apk().display().to_string(),
                                     "requested_apk": apk.display().to_string(),
                                 }),
                             ),
@@ -1758,7 +1802,7 @@ impl ServeEngine {
                 Some(details) => {
                     // Dead: drop the held session (dropping closes and reaps the
                     // process group) and start a fresh guest for the APK.
-                    let different_apk = held.apk != apk;
+                    let different_apk = held.apk() != apk;
                     self.art
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -1922,7 +1966,7 @@ impl ServeEngine {
                     }
                 };
                 let held = Arc::new(HeldArtSession {
-                    apk: apk.clone(),
+                    apk: Mutex::new(apk.clone()),
                     splits: splits.clone(),
                     split_report: split_report.clone(),
                     _split_extract_dir: split_extract_dir,
@@ -2328,6 +2372,11 @@ impl ServeEngine {
             "acos_services" => service_control(&mut session, args),
             // MPROC1: session control ops (`acos_service_ctl`). The module and
             // op are the session's own vocabulary; nothing is translated here.
+            "acos_service_ctl"
+                if args.get("module").and_then(Value::as_str) == Some(APP_CTL) =>
+            {
+                self.reload_app(id, held, &mut session, args, allowed_roots)
+            }
             "acos_service_ctl" => service_ctl(&mut session, args),
             "acos_reset" => self.reset_guest(id, held, &mut session, args),
             "acos_files" => files_verb(&session, args, allowed_roots),
@@ -3433,7 +3482,7 @@ fn launch_reply(
         "data_preserved": restarted_on_live_session,
         "replaced_guest": replaced_guest,
         "activity": session.activity(),
-        "apk": held.apk.display().to_string(),
+        "apk": held.apk().display().to_string(),
         "artifacts_dir": std::fs::canonicalize(&held.artifacts)
             .unwrap_or_else(|_| held.artifacts.clone())
             .display()
@@ -3469,7 +3518,7 @@ fn launch_reply(
     // the fidelity. The digest is what makes "the launch passed" checkable
     // against the build under test (feedback 2026-11-14: a stale APK passed).
     result["provenance"] =
-        acos_protocol::provenance::block(&held.apk, None, ENGINE_ART, Fidelity::ArtReference);
+        acos_protocol::provenance::block(&held.apk(), None, ENGINE_ART, Fidelity::ArtReference);
     if let Some(name) = held.device_name() {
         result["device_name"] = json!(name);
     }

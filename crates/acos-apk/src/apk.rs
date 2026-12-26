@@ -183,6 +183,7 @@ pub struct ApkEntry {
     pub size: u64,
     pub compressed_size: u64,
     pub method: String,
+    pub crc32: u32,
     pub is_dir: bool,
 }
 
@@ -270,12 +271,14 @@ impl Apk {
             let compressed_size = file.compressed_size();
             let method = method_name(file.compression());
             let is_dir = file.is_dir();
+            let crc32 = file.crc32();
 
             entries.push(ApkEntry {
                 name: name.clone(),
                 size,
                 compressed_size,
                 method: method.clone(),
+                crc32,
                 is_dir,
             });
 
@@ -327,6 +330,7 @@ impl Apk {
                     size,
                     compressed_size,
                     method,
+                    crc32,
                     is_dir: false,
                 });
             }

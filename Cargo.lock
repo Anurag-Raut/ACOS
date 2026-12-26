@@ -42,6 +42,7 @@ version = "0.11.1"
 dependencies = [
  "acos-apk",
  "acos-binder-peer",
+ "acos-dex",
  "acos-gles-provider",
  "acos-netd",
  "acos-parcel",

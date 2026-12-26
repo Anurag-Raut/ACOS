@@ -53,6 +53,7 @@ impl From<acos_gles_provider::Error> for Error {
 #[cfg(test)]
 pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub mod host_zygote;
+pub mod hot_reload;
 pub mod instrument;
 pub mod jvm;
 pub mod landlock;

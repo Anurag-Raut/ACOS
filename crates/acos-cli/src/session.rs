@@ -938,6 +938,22 @@ fn session_logs_text(envelope: &Envelope) -> String {
 // session status|reset|close
 // ---------------------------------------------------------------------------
 
+/// Arguments of `acos session reload`.
+#[derive(Debug, clap::Args)]
+pub struct SessionReloadArgs {
+    /// Session id or label.
+    #[arg(long, default_value = "s_cli")]
+    pub session: String,
+
+    /// The new build. It must have the package and the signer of the running app.
+    #[arg(long)]
+    pub apk: PathBuf,
+
+    /// Emit the standard ACOS JSON response envelope.
+    #[arg(long)]
+    pub json: bool,
+}
+
 /// Arguments common to the `acos session` subcommands.
 #[derive(Debug, clap::Args)]
 pub struct SessionCmdArgs {
@@ -1299,6 +1315,9 @@ pub enum SessionCommand {
     Record(SessionRecordArgs),
     #[command(about = "Reset session state; default scope `task` restarts the guest and keeps app data.")]
     Reset(SessionCmdArgs),
+    /// Run a new build of the app: swap it into the running process, or start
+    /// the app again with its data when the change does not allow a swap.
+    Reload(SessionReloadArgs),
     /// Destroy the session (idempotent).
     Destroy(SessionCmdArgs),
     /// Alias of `destroy`.
@@ -1325,6 +1344,7 @@ pub fn session(command: SessionCommand) -> ExitCode {
         SessionCommand::PickFile(args) => session_pick_file(args),
         SessionCommand::Record(args) => session_record(args),
         SessionCommand::Reset(args) => session_reset(args),
+        SessionCommand::Reload(args) => session_reload(args),
         SessionCommand::Destroy(args) => session_destroy(args),
         SessionCommand::Close(args) => session_destroy(args),
     }
@@ -2192,6 +2212,26 @@ fn session_ctl(args: SessionCtlArgs) -> ExitCode {
         &new_request_id(),
         ErrorCode::UnsupportedBackend,
         "`acos session ctl` requires the session daemon; unset ACOS_NO_DAEMON to enable it",
+        json!({"tool": "acos_service_ctl"}),
+    );
+    emit(&envelope, args.json)
+}
+
+fn session_reload(args: SessionReloadArgs) -> ExitCode {
+    let apk = std::path::absolute(&args.apk).unwrap_or_else(|_| args.apk.clone());
+    let daemon_args = json!({
+        "base": daemon_base(&args.session),
+        "module": "app",
+        "op": "reload",
+        "args": {"apk": apk},
+    });
+    if let Some(code) = call_ensure_daemon("acos_service_ctl", &daemon_args, args.json) {
+        return code;
+    }
+    let envelope = fail(
+        &new_request_id(),
+        ErrorCode::UnsupportedBackend,
+        "`acos session reload` requires the session daemon; unset ACOS_NO_DAEMON to enable it",
         json!({"tool": "acos_service_ctl"}),
     );
     emit(&envelope, args.json)

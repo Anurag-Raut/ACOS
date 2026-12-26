@@ -106,6 +106,7 @@ pub fn guest_source_dir() -> PathBuf {
 /// The substrate shim source (`dev.acos.art.RenderNat`'s JNI side).
 pub const RENDER_SHIM_SOURCE: &str = include_str!("../shim/render_shim.c");
 pub const MEDIA_SHIM_SOURCE: &str = include_str!("../shim/acos_media_shim.cpp");
+const HOT_RELOAD_AGENT_SOURCE: &str = include_str!("../shim/hot_reload_agent.c");
 
 /// Guest class that does the inflate/layout/draw.
 pub const GUEST_CLASS: &str = "dev.acos.art.AppMain";
@@ -1496,6 +1497,39 @@ pub fn build_render_shim(root: &ArtRoot) -> Result<PathBuf> {
         Ok(())
     })?;
     let installed = crate::build_cache::install(&built, &["libacosart.so"], &dir)?;
+    Ok(installed[0].clone())
+}
+
+/// Compile the JVMTI agent of `acos session reload` once into the shared build
+/// cache and put it into `dir`.
+pub fn build_hot_reload_agent(dir: &Path) -> Result<PathBuf> {
+    const FILE: &str = "libacos_hot_reload.so";
+    let clang = ndk_clang()?;
+    let key = crate::build_cache::digest(&[
+        b"acos-art/hot-reload-agent/v1",
+        HOT_RELOAD_AGENT_SOURCE.as_bytes(),
+        crate::build_cache::file_id(&clang).as_bytes(),
+    ]);
+    let built = crate::build_cache::ensure(&key, &[FILE], |stage| {
+        let source = stage.join("hot_reload_agent.c");
+        fs::write(&source, HOT_RELOAD_AGENT_SOURCE)?;
+        let status = Command::new(&clang)
+            .args(["-O2", "-fPIC", "-shared", "-Wall", "-o"])
+            .arg(stage.join(FILE))
+            .arg(&source)
+            .arg("-ldl")
+            .status()
+            .map_err(|e| Error::Tool(format!("running {}: {e}", clang.display())))?;
+        if !status.success() {
+            return Err(Error::Tool(format!(
+                "{} failed to build the hot reload agent",
+                clang.display()
+            )));
+        }
+        fs::remove_file(&source)?;
+        Ok(())
+    })?;
+    let installed = crate::build_cache::install(&built, &[FILE], dir)?;
     Ok(installed[0].clone())
 }
 

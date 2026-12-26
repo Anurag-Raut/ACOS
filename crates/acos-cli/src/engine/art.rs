@@ -101,6 +101,9 @@ const DEFAULT_CONTENT_SETTLE_TIMEOUT_MS: u64 = 10_000;
 /// METRO5: the session control id of the React Native dev-loop ops.
 pub const REACT_NATIVE_CTL: &str = "react_native";
 
+/// The session control id of `reload`, `acos session reload` on MCP and in scenarios.
+pub const APP_CTL: &str = "app";
+
 /// METRO5: the `dev_menu` reply. It succeeds only when a route confirms
 /// delivery: the focused window consumed `KEYCODE_MENU` (`handled`), or Metro
 /// identified a React Native app to broadcast `devMenu` to (an incomplete probe
@@ -3163,7 +3166,7 @@ impl ArtSession {
         // own dev-loop control, not a service module.
         if request.get("op").and_then(serde_json::Value::as_str) == Some("ctl") {
             let id = request.get("id").and_then(serde_json::Value::as_str);
-            if id == Some(REACT_NATIVE_CTL) || id == Some("ui") {
+            if matches!(id, Some(REACT_NATIVE_CTL | APP_CTL | "ui")) {
                 let op = request
                     .get("ctl_op")
                     .and_then(serde_json::Value::as_str)
@@ -3173,11 +3176,7 @@ impl ArtSession {
                     .get("args")
                     .cloned()
                     .unwrap_or(serde_json::Value::Null);
-                return if id == Some(REACT_NATIVE_CTL) {
-                    self.react_native_ctl(&op, &args)
-                } else {
-                    self.ui_ctl(&op, &args)
-                };
+                return self.ctl(id.unwrap_or_default(), &op, args);
             }
         }
         let mut request = request;
@@ -3514,6 +3513,9 @@ impl ArtSession {
         if module == "ui" {
             return self.ui_ctl(op, &args);
         }
+        if module == APP_CTL {
+            return self.app_ctl(op, &args);
+        }
         let request = serde_json::json!({
             "cmd": "ctl",
             "module": module,
@@ -3523,6 +3525,58 @@ impl ArtSession {
         // A refusal (`ok != true`) is already an error here, classified by
         // `failure::map_art_code`.
         self.command(request)
+    }
+
+    /// `app` `reload`: run the new build `args.apk` of the session's app.
+    ///
+    /// The running process takes the change over when it can
+    /// (`mode: "swapped"`). Else the app starts again with the new APK and its
+    /// data (`mode: "app_restarted"`), and `reason` says why. A new APK of
+    /// another package or signer is an error, and the running app stays.
+    fn app_ctl(
+        &mut self,
+        op: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, BackendError> {
+        let invalid = |detail: String| BackendError::Failed {
+            code: acos_protocol::ErrorCode::InvalidArgument,
+            detail,
+        };
+        if op != "reload" {
+            return Err(invalid(format!("app control op {op:?} does not exist (ops: reload)")));
+        }
+        let apk = args
+            .get("apk")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| invalid("app.reload needs `args: {\"apk\": \"<new.apk>\"}`".into()))?;
+        if !self.split_apks.is_empty() {
+            return Err(invalid(
+                "app.reload cannot reload a session with split APKs; launch the new APK set".into(),
+            ));
+        }
+        let apk = std::path::absolute(apk).map_err(|e| invalid(format!("{apk}: {e}")))?;
+        let started = Instant::now();
+        let mut reply = self.command(serde_json::json!({"cmd": "reload", "apk": apk}))?;
+        for field in ["ok", "cmd", "tree"] {
+            reply.as_object_mut().map(|o| o.remove(field));
+        }
+        self.apk = apk;
+        match reply["mode"].as_str() {
+            Some("no_change") => {}
+            Some("swapped") => {
+                self.request_tree_with("strict", true)?;
+            }
+            _ => {
+                reply["mode"] = "app_restarted".into();
+                reply["activity_recreated"] = false.into();
+                self.reset(ResetScope::Task)?;
+            }
+        }
+        reply["module"] = APP_CTL.into();
+        reply["op"] = op.into();
+        reply["activity"] = self.activity.clone().into();
+        reply["timing_ms"]["total"] = (started.elapsed().as_millis() as u64).into();
+        Ok(reply)
     }
 
     /// METRO5: the React Native dev-loop control (`acos_service_ctl {module:
