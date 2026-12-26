@@ -176,6 +176,9 @@ pub const EXTRA_GRANTED: &str = "acos.permission.GRANTED";
 /// `FLAG_PERMISSION_USER_FIXED` ("don't ask again"), which the controller does
 /// not ask about again.
 pub const EXTRA_FIXED: &str = "acos.permission.FIXED";
+/// ACOS system-app launch contract: permissions with `FLAG_PERMISSION_USER_SET`
+/// (the dialog selects "Don't allow & don't ask again" only for these groups).
+pub const EXTRA_USER_SET: &str = "acos.permission.USER_SET";
 /// ACOS system-app launch contract: the requesting package (the controller's
 /// `getCallingPackage()` equivalent; the system app cannot read the caller).
 pub const EXTRA_CALLING_PACKAGE: &str = "acos.permission.CALLING_PACKAGE";
@@ -1009,7 +1012,8 @@ impl PermissionStore {
     /// `never_ask_again` is the ACOS system-app extra for "Don't ask again".
     /// Each permission takes the same path `IPermissionManager` takes:
     /// granted → `grant` (USER_SET), denied → `deny` (USER_SET, + USER_FIXED
-    /// when the user ticked "Don't ask again").
+    /// when the user chose "Don't allow & don't ask again" or the permission was
+    /// already fixed, which a short-circuited request preserves).
     pub fn apply_dialog_result(
         &mut self,
         names: &[String],
@@ -1019,7 +1023,10 @@ impl PermissionStore {
         for (index, permission) in names.iter().enumerate() {
             match results.get(index).copied() {
                 Some(PERMISSION_GRANTED) => self.grant(permission),
-                Some(_) => self.deny(permission, never_ask_again),
+                Some(_) => {
+                    let keep_fixed = !never_ask_again && self.never_ask_again(permission);
+                    self.deny(permission, never_ask_again || keep_fixed)
+                }
                 None => continue,
             }
         }

@@ -31,6 +31,11 @@ steps:
   - tap:
       selector: {id: allow_button}
   - wait_for:
+      selector: {id: title, text: {exact: "Allow Permission probe to access this device’s location?"}}
+      timeout_ms: 10000
+  - tap:
+      selector: {id: allow_button}
+  - wait_for:
       selector: {text: {contains: "result request=7 n=2 m=2 CAMERA=0 LOCATION=0"}}
       timeout_ms: 30000
   - assert_text:

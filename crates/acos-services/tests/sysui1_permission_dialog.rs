@@ -18,7 +18,7 @@ use acos_services::atms::AtmsState;
 use acos_services::error::ServiceError;
 use acos_services::permissions::{
     PermissionStore, ACTION_REQUEST_PERMISSIONS, EXTRA_REQUEST_PERMISSIONS_NAMES,
-    EXTRA_REQUEST_PERMISSIONS_NEVER_ASK_AGAIN, EXTRA_REQUEST_PERMISSIONS_RESULTS,
+    EXTRA_REQUEST_PERMISSIONS_NEVER_ASK_AGAIN, EXTRA_REQUEST_PERMISSIONS_RESULTS, EXTRA_USER_SET,
     PERMISSION_CONTROLLER_PACKAGE, PERMISSION_DENIED, PERMISSION_GRANTED,
 };
 use std::sync::{Arc, Mutex};
@@ -107,6 +107,10 @@ fn the_request_launches_a_real_dialog_recording_the_resolved_component_and_resul
         Some(&Extra::Strings(Vec::new()))
     );
     assert_eq!(
+        launch.extras.get(EXTRA_USER_SET),
+        Some(&Extra::Strings(Vec::new()))
+    );
+    assert_eq!(
         launch.extras.get(acos_services::permissions::EXTRA_CALLING_PACKAGE),
         Some(&Extra::String("dev.acos.fixtures.permprobe".to_string()))
     );
@@ -143,6 +147,24 @@ fn the_request_launches_a_real_dialog_recording_the_resolved_component_and_resul
         .unwrap()
         .entry(CAMERA)
         .is_some_and(|entry| entry.requested));
+}
+
+#[test]
+fn the_dialog_launch_reports_user_set_but_not_fixed_permissions() {
+    let store = store(true);
+    store.lock().unwrap().deny(CAMERA, false);
+    let mut state = state_with_controller(Arc::clone(&store));
+    let intent = request_intent(&[CAMERA, LOCATION]);
+    let request = acos_services::permissions::permission_request(&intent).expect("request");
+    let launch = state.permission_dialog_intent(&request, &intent);
+    assert_eq!(
+        launch.extras.get(EXTRA_USER_SET),
+        Some(&Extra::Strings(vec![CAMERA.to_string()]))
+    );
+    assert_eq!(
+        launch.extras.get(acos_services::permissions::EXTRA_FIXED),
+        Some(&Extra::Strings(Vec::new()))
+    );
 }
 
 #[test]

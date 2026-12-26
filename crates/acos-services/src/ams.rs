@@ -4781,7 +4781,9 @@ impl AmsState {
     ///   grant + finish without drawing);
     /// * `acos.permission.FIXED` — denied with `FLAG_PERMISSION_USER_FIXED`
     ///   ("don't ask again"), which `GrantPermissionsActivity` also skips and
-    ///   answers denied.
+    ///   answers denied;
+    /// * `acos.permission.USER_SET` — `FLAG_PERMISSION_USER_SET` permissions,
+    ///   for the group's "Don't allow & don't ask again" deny button.
     ///
     /// A real controller calls `IPermissionManager.getPermissionFlags` for these;
     /// ACOS passes them in the launch instead because the guest app cannot reach
@@ -4809,6 +4811,14 @@ impl AmsState {
                 .filter(|permission| store.never_ask_again(permission))
                 .cloned()
                 .collect();
+            let user_set: Vec<String> = request
+                .permissions
+                .iter()
+                .filter(|permission| {
+                    store.entry(permission).is_some_and(|entry| entry.user_set)
+                })
+                .cloned()
+                .collect();
             intent.extras.insert(
                 crate::permissions::EXTRA_GRANTED.to_string(),
                 Extra::Strings(granted),
@@ -4816,6 +4826,10 @@ impl AmsState {
             intent.extras.insert(
                 crate::permissions::EXTRA_FIXED.to_string(),
                 Extra::Strings(fixed),
+            );
+            intent.extras.insert(
+                crate::permissions::EXTRA_USER_SET.to_string(),
+                Extra::Strings(user_set),
             );
             intent.extras.insert(
                 crate::permissions::EXTRA_CALLING_PACKAGE.to_string(),
