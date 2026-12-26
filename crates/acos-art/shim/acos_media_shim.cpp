@@ -95,6 +95,7 @@ struct IComponentStore {
 namespace {
 
 typedef void (*inc_strong_fn_t)(const void*, const void*);
+typedef void (*dec_strong_fn_t)(const void*, const void*);
 typedef void (*register_codec_services_fn_t)();
 typedef std::shared_ptr<void> (*get_platform_store_fn_t)();
 typedef void (*set_preferred_store_fn_t)(std::shared_ptr<void>);
@@ -135,11 +136,16 @@ void* g_mps = nullptr;
 void* g_stagefright = nullptr;
 
 inc_strong_fn_t g_inc_strong = nullptr;
+dec_strong_fn_t g_dec_strong = nullptr;
 
 bool g_dl_helpers_ready = false;
 
 inc_strong_fn_t inc_strong_fn() {
     return __atomic_load_n(&g_inc_strong, __ATOMIC_ACQUIRE);
+}
+
+dec_strong_fn_t dec_strong_fn() {
+    return __atomic_load_n(&g_dec_strong, __ATOMIC_ACQUIRE);
 }
 
 void init_dl_helpers() {
@@ -153,7 +159,14 @@ void init_dl_helpers() {
                     dlsym(RTLD_DEFAULT, "_ZNK7android7RefBase9incStrongEPKv")),
                 __ATOMIC_RELEASE);
         }
-        if (inc_strong_fn()) {
+        if (!dec_strong_fn()) {
+            __atomic_store_n(
+                &g_dec_strong,
+                reinterpret_cast<dec_strong_fn_t>(
+                    dlsym(RTLD_DEFAULT, "_ZNK7android7RefBase9decStrongEPKv")),
+                __ATOMIC_RELEASE);
+        }
+        if (inc_strong_fn() && dec_strong_fn()) {
             __atomic_store_n(&g_dl_helpers_ready, true, __ATOMIC_RELEASE);
         }
     }
@@ -167,6 +180,82 @@ void inc_strong_obj(void* obj, const void* id) {
     int64_t vbase_off = *reinterpret_cast<const int64_t*>(
         reinterpret_cast<const char*>(vtable) - 0x18);
     inc(reinterpret_cast<char*>(obj) + vbase_off, id);
+}
+
+void dec_strong_obj(void* obj, const void* id) {
+    dec_strong_fn_t dec = dec_strong_fn();
+    if (!obj || !dec) return;
+    void* vtable = *reinterpret_cast<void**>(obj);
+    int64_t vbase_off = *reinterpret_cast<const int64_t*>(
+        reinterpret_cast<const char*>(vtable) - 0x18);
+    dec(reinterpret_cast<char*>(obj) + vbase_off, id);
+}
+
+typedef void (*client_notify_fn_t)(void*, int, int, int, const void*);
+
+client_notify_fn_t real_client_notify() {
+    static client_notify_fn_t fn = reinterpret_cast<client_notify_fn_t>(
+        dlsym(RTLD_NEXT, "_ZN7android18MediaPlayerService6Client6notifyEiiiPKNS_6ParcelE"));
+    return fn;
+}
+
+struct PendingClientNotify {
+    void* self;
+    int msg;
+    int ext1;
+    int ext2;
+    PendingClientNotify* next;
+};
+
+pthread_mutex_t g_notify_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t g_notify_cond = PTHREAD_COND_INITIALIZER;
+pthread_once_t g_notify_once = PTHREAD_ONCE_INIT;
+PendingClientNotify* g_notify_head = nullptr;
+PendingClientNotify* g_notify_tail = nullptr;
+
+void* client_notify_worker(void*) {
+    for (;;) {
+        pthread_mutex_lock(&g_notify_lock);
+        while (!g_notify_head) {
+            pthread_cond_wait(&g_notify_cond, &g_notify_lock);
+        }
+        PendingClientNotify* item = g_notify_head;
+        g_notify_head = item->next;
+        if (!g_notify_head) g_notify_tail = nullptr;
+        pthread_mutex_unlock(&g_notify_lock);
+        client_notify_fn_t fn = real_client_notify();
+        if (fn) fn(item->self, item->msg, item->ext1, item->ext2, nullptr);
+        dec_strong_obj(item->self, item);
+        delete item;
+    }
+    return nullptr;
+}
+
+void start_client_notify_worker() {
+    pthread_t thread;
+    if (pthread_create(&thread, nullptr, client_notify_worker, nullptr) == 0) {
+        pthread_detach(thread);
+    }
+}
+
+void queue_client_notify(void* self, int msg, int ext1, int ext2) {
+    pthread_once(&g_notify_once, start_client_notify_worker);
+    PendingClientNotify* item = new PendingClientNotify();
+    item->self = self;
+    item->msg = msg;
+    item->ext1 = ext1;
+    item->ext2 = ext2;
+    item->next = nullptr;
+    inc_strong_obj(self, item);
+    pthread_mutex_lock(&g_notify_lock);
+    if (g_notify_tail) {
+        g_notify_tail->next = item;
+    } else {
+        g_notify_head = item;
+    }
+    g_notify_tail = item;
+    pthread_cond_signal(&g_notify_cond);
+    pthread_mutex_unlock(&g_notify_lock);
 }
 
 void* stagefright_handle() {
@@ -474,6 +563,22 @@ extern "C" int acos_player_invoke(void* self, const void* request, void* reply) 
         return -1;
     }
     return fn(self, request, reply);
+}
+
+extern "C" void acos_player_notify(void* self, int msg, int ext1, int ext2, const void* obj)
+    __asm__("_ZN7android18MediaPlayerService6Client6notifyEiiiPKNS_6ParcelE");
+extern "C" void acos_player_notify(void* self, int msg, int ext1, int ext2, const void* obj) {
+    typedef size_t (*parcel_data_size_fn_t)(const void*);
+    static parcel_data_size_fn_t parcel_data_size = reinterpret_cast<parcel_data_size_fn_t>(
+        dlsym(RTLD_DEFAULT, "_ZNK7android6Parcel8dataSizeEv"));
+    size_t size = (obj && parcel_data_size) ? parcel_data_size(obj) : 0;
+    if (obj && size > 0) {
+        client_notify_fn_t fn = real_client_notify();
+        if (fn) fn(self, msg, ext1, ext2, obj);
+        return;
+    }
+    init_dl_helpers();
+    queue_client_notify(self, msg, ext1, ext2);
 }
 
 namespace android {

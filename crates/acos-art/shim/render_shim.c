@@ -1507,7 +1507,8 @@ enum { ACOS_MEDIA_QUIET = 0, ACOS_MEDIA_USE = 1 };
     X(14, ACOS_MEDIA_USE, "libcodec2_client.so", ACOS_CODEC2("21CreateInterfaceByNameEPKcPNSt3__110shared_ptrIS0_EEm")) \
     X(15, ACOS_MEDIA_USE, "libcodec2_client.so", ACOS_CODEC2("18CreateInputSurfaceEPKc")) \
     X(16, ACOS_MEDIA_QUIET, "libcodec2_client.so", "_ZNK7android12Codec2Client14getServiceNameEv") \
-    X(17, ACOS_MEDIA_QUIET, "libandroid_runtime.so", "_ZN7android14AndroidRuntime9getJNIEnvEv")
+    X(17, ACOS_MEDIA_QUIET, "libandroid_runtime.so", "_ZN7android14AndroidRuntime9getJNIEnvEv") \
+    X(18, ACOS_MEDIA_QUIET, "libmediaplayerservice.so", "_ZN7android18MediaPlayerService6Client6notifyEiiiPKNS_6ParcelE")
 
 struct acos_media_stub {
     const char* symbol;
