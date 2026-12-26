@@ -7893,6 +7893,26 @@ pub fn dispatch_with_caller(
                 Vec::new(),
             ))]
         }
+        "getHistoricalProcessStartReasons" => {
+            vec![Value::TypedObject(crate::parcelable::parceled_list_of(
+                Vec::new(),
+            ))]
+        }
+        "getProcessMemoryInfo" => {
+            let pids = match args.first() {
+                Some(Value::IntArray(Some(items))) => items.clone(),
+                _ => Vec::new(),
+            };
+            let infos = pids
+                .into_iter()
+                .map(|pid| {
+                    Value::Parcelable(process_memory_info_parcelable(
+                        resolve_process_pid(pid),
+                    ))
+                })
+                .collect();
+            vec![Value::List(Some(infos))]
+        }
         // MODNOTIF4: `PendingIntent` senders. The argument layout is the
         // decoded table's (`tables.rs:2068` for code 62, `:2091` for 63):
         // `(type, [featureId,] packageName, activity, who, requestCode,
@@ -8092,6 +8112,90 @@ fn memory_info_parcelable() -> crate::value::Parcelable {
             Value::Long(i64::try_from(total / 3).unwrap_or(0)),
         ],
     )
+}
+
+/// Resolve a pid sent by the guest to the host pid the memory reader can open.
+fn resolve_process_pid(pid: i32) -> Option<i32> {
+    if pid <= 0 {
+        return None;
+    }
+    let calling_pid = acos_parcel::calling_pid();
+    let calling_uid = acos_parcel::calling_uid();
+    if pid == calling_pid {
+        return Some(pid);
+    }
+    if calling_pid > 0 {
+        if let Ok(status) = std::fs::read_to_string(format!("/proc/{calling_pid}/status")) {
+            if crate::declared::proc_status_has_nspid(&status, calling_pid, pid) {
+                return Some(calling_pid);
+            }
+        }
+    }
+    if matches!(calling_uid, 0 | 1000) && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+        return Some(pid);
+    }
+    None
+}
+
+/// Build `Debug.MemoryInfo` from the target process's real `/proc` counters.
+fn process_memory_info_parcelable(host_pid: Option<i32>) -> crate::value::Parcelable {
+    let mut pss = 0i64;
+    let mut pss_file = 0i64;
+    let mut rss = 0i64;
+    let mut private_dirty = 0i64;
+    let mut shared_dirty = 0i64;
+    let mut private_clean = 0i64;
+    let mut shared_clean = 0i64;
+    let mut swap = 0i64;
+    let mut swap_pss = 0i64;
+    let mut has_swap_pss = false;
+    if let Some(pid) = host_pid {
+        if let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) {
+            for line in text.lines() {
+                let Some((key, rest)) = line.split_once(':') else {
+                    continue;
+                };
+                let Some(kb) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse::<i64>().ok())
+                else {
+                    continue;
+                };
+                match key {
+                    "Pss" => pss = kb,
+                    "Pss_File" => pss_file = kb,
+                    "Rss" => rss = kb,
+                    "Private_Dirty" => private_dirty = kb,
+                    "Shared_Dirty" => shared_dirty = kb,
+                    "Private_Clean" => private_clean = kb,
+                    "Shared_Clean" => shared_clean = kb,
+                    "Swap" => swap = kb,
+                    "SwapPss" => {
+                        swap_pss = kb;
+                        has_swap_pss = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let int = |value: i64| Value::Int(i32::try_from(value).unwrap_or(i32::MAX));
+    let mut fields = vec![Value::Int(0); 18];
+    fields.extend([
+        int(pss),
+        int(pss_file),
+        int(rss),
+        int(private_dirty),
+        int(shared_dirty),
+        int(private_clean),
+        int(shared_clean),
+        int(swap),
+        Value::Int(i32::from(has_swap_pss)),
+        int(swap_pss),
+        Value::IntArray(Some(vec![0; 288])),
+    ]);
+    crate::value::Parcelable::ordered("android.os.Debug$MemoryInfo", fields)
 }
 
 fn intent_from_bundle(bundle: &Bundle) -> IntentFacts {

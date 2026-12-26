@@ -165,6 +165,69 @@ fn get_package_info_versioned_matches_the_installed_package() {
 }
 
 #[test]
+fn process_memory_and_start_history_queries_return_device_state() {
+    let mut host = ServiceHost::new();
+    let _handles = install(&mut host);
+    let reply = call(
+        &mut host,
+        "activity",
+        "android.app.IActivityManager",
+        "getHistoricalProcessStartReasons",
+        &[Value::Str(None), Value::Int(0), Value::Int(0)],
+    );
+    match &reply[0] {
+        Value::TypedObject(Parcelable::Ordered { class, .. }) => {
+            assert_eq!(class, "android.content.pm.ParceledListSlice");
+        }
+        other => panic!("expected ParceledListSlice, got {other:?}"),
+    }
+    let reply = call(
+        &mut host,
+        "activity",
+        "android.app.IActivityManager",
+        "getProcessMemoryInfo",
+        &[Value::IntArray(Some(vec![0]))],
+    );
+    let Value::List(Some(infos)) = &reply[0] else {
+        panic!("expected list");
+    };
+    assert_eq!(infos.len(), 1);
+    let Some(Parcelable::Ordered { class, values }) = infos[0].as_parcelable() else {
+        panic!("expected MemoryInfo");
+    };
+    assert_eq!(class, "android.os.Debug$MemoryInfo");
+    assert_eq!(values.len(), 29);
+    assert!(values[..28].iter().all(|value| value.as_int() == Some(0)));
+    let pid = std::process::id() as i32;
+    acos_parcel::push_calling_identity(1000, pid);
+    let reply = call(
+        &mut host,
+        "activity",
+        "android.app.IActivityManager",
+        "getProcessMemoryInfo",
+        &[Value::IntArray(Some(vec![pid]))],
+    );
+    acos_parcel::registry::pop_calling_identity();
+    let Value::List(Some(infos)) = &reply[0] else {
+        panic!("expected list");
+    };
+    let Some(Parcelable::Ordered { values, .. }) = infos[0].as_parcelable() else {
+        panic!("expected MemoryInfo");
+    };
+    assert!(values[20].as_int().unwrap_or(0) > 0);
+    assert_eq!(
+        call(
+            &mut host,
+            "input_method",
+            "com.android.internal.view.IInputMethodManager",
+            "isStylusHandwritingAvailableAsUser",
+            &[Value::Int(0)],
+        ),
+        vec![Value::Bool(false)]
+    );
+}
+
+#[test]
 fn signing_certificate_queries_compare_the_stored_certificate() {
     use std::sync::{Arc, Mutex};
 

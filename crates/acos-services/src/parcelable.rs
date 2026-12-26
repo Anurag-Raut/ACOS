@@ -2073,6 +2073,17 @@ pub static SPECS: &[ParcelableSpec] = &[
         verification: Verification::Full,
     },
     ParcelableSpec {
+        class: "android.os.Debug$MemoryInfo",
+        fields: &[
+            FieldOp::Int, FieldOp::Int, FieldOp::Int, FieldOp::Int, FieldOp::Int, FieldOp::Int,
+            FieldOp::Int, FieldOp::Int, FieldOp::Int, FieldOp::Int, FieldOp::Int, FieldOp::Int,
+            FieldOp::Int, FieldOp::Int, FieldOp::Int, FieldOp::Int, FieldOp::Int, FieldOp::Int,
+            FieldOp::Int, FieldOp::Int, FieldOp::Int, FieldOp::Int, FieldOp::Int, FieldOp::Int,
+            FieldOp::Int, FieldOp::Int, FieldOp::Int, FieldOp::Int, FieldOp::IntArray,
+        ],
+        verification: Verification::Full,
+    },
+    ParcelableSpec {
         class: "android.content.pm.InstallSourceInfo",
         fields: &[
             FieldOp::Str16, // initiatingPackageName
