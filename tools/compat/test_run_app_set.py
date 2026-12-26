@@ -2906,6 +2906,28 @@ class MainFlowTest(unittest.TestCase):
         web = self._node("android.webkit.WebView", "[0,60][100,200]", webview=True, text="")
         self.assertEqual(self._judge([web])[0], ("degraded", "BLANK_WEBVIEW"))
 
+    def test_minority_uniform_label_on_painted_screen_does_not_false_alarm(self):
+        painted_nodes = [
+            self._node("TextView", "[10,%d][180,%d]" % (50 + i * 30, 75 + i * 30), text="Row %d" % i)
+            for i in range(6)
+        ]
+        painted_rects = [(15, 55 + i * 30, 175, 70 + i * 30) for i in range(6)]
+        hidden_label = self._node("TextView", "[10,250][180,280]", text="Hidden label")
+        self.assertEqual(self._judge([*painted_nodes, hidden_label], painted_rects)[0], ("works", "-"))
+        blank_web = self._node("android.webkit.WebView", "[0,240][200,300]", webview=True, text="")
+        self.assertEqual(
+            self._judge([*painted_nodes, blank_web], painted_rects)[0],
+            ("degraded", "BLANK_WEBVIEW"),
+        )
+        many_uniform = [
+            self._node("TextView", "[10,%d][180,%d]" % (235 + i * 20, 250 + i * 20), text="Blank %d" % i)
+            for i in range(3)
+        ]
+        self.assertEqual(
+            self._judge([*painted_nodes, *many_uniform], painted_rects)[0],
+            ("degraded", "BLANK_WEBVIEW"),
+        )
+
     def test_incomplete_tree_is_unverified(self):
         self.assertEqual(self._judge([], tree_path="/missing.json")[0],
                          ("degraded", "TEXT_UNVERIFIED"))
