@@ -1,0 +1,80 @@
+version: 1
+name: audio-record-silence
+description: >-
+  The audio-record-probe fixture measures AudioRecord from the default silence
+  microphone: the minimum buffer matches the API 34 emulator, a 16 kHz mono and
+  44.1 kHz stereo recording read exact frame counts with zero level, the audio
+  service reports the true idled active-recording list, and media.playback
+  attaches on first use with honest microphone status.
+app: fixtures/build/apps/audio-record-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+services:
+  - id: system.permissions
+    profile: real
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.audiorecordprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: status, text: {exact: "READY audiorecordprobe"}}
+      timeout_ms: 20000
+  - tap: {selector: {text: {exact: "MinBuf"}}}
+  - wait_for:
+      selector: {id: status, text: {contains: "MINBUF size=1024"}}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "MINBUF size=1024 stereo44=5632 mono48=3072 stereo48=6144"}
+  - service_ctl:
+      module: system.permissions
+      op: grant
+      args: {permission: "android.permission.RECORD_AUDIO"}
+      expect:
+        ok: true
+  - tap: {selector: {text: {exact: "Record16"}}}
+  - wait_for:
+      selector: {id: status, text: {contains: "RECORD16"}}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "RECORD16 state=1 frames=8000 rms=0 peak=0 freq=0 errors=0 saved=8000"}
+  - tap: {selector: {text: {exact: "Record44"}}}
+  - wait_for:
+      selector: {id: status, text: {contains: "RECORD44"}}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "RECORD44 state=1 frames=22050 rms=0 peak=0 freq=0 errors=0 saved=44100"}
+  - tap: {selector: {text: {exact: "Active"}}}
+  - wait_for:
+      selector: {id: status, text: {contains: "ACTIVE_IDLE_AFTER count=0"}}
+      timeout_ms: 20000
+  - assert_log:
+      tag: Audiorecordprobe
+      since_previous_step: false
+      ordered: true
+      patterns:
+        - "^ACTIVE_IDLE count=0$"
+        - "^ACTIVE read=1600 count=1 source=1 session=true rate=16000 ch=1 encoding=2 silenced=false$"
+        - "^ACTIVE_IDLE_AFTER count=0$"
+  - service_ctl:
+      module: media.playback
+      op: status
+      args: {}
+      expect:
+        ok: true
+        value:
+          profile: real
+          microphone:
+            source: silence
+            loop: false
+            recording: false
+            active_records: 0
+            frames_read: 31650
+  - assert_no_crash: {}

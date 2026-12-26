@@ -132,7 +132,7 @@ fn first_audio_flinger_call_attaches_real_and_keeps_every_cached_binder() {
 }
 
 #[test]
-fn a_session_has_one_effect_and_no_microphone_and_says_so() {
+fn a_session_has_one_effect_and_rejects_bad_record_requests() {
     let (mut session, _) = session(&[], Ok(()));
     let flinger = binder(&mut session, AUDIO_FLINGER_NAME);
     let effects = call(&mut session, flinger, AUDIO_FLINGER_DESCRIPTOR, 38, |_| {})
@@ -145,16 +145,29 @@ fn a_session_has_one_effect_and_no_microphone_and_says_so() {
         .read_int64()
         .expect("bytes");
     assert_eq!(bytes, 0);
-    for (code, name) in [(2, "createRecord"), (41, "createEffect")] {
-        let error = call(&mut session, flinger, AUDIO_FLINGER_DESCRIPTOR, code, |p| {
-            p.write_parcelable_marker(false);
-        })
-        .expect_err(name);
-        assert!(
-            matches!(&error, ServiceError::UnsupportedAndroidApi { method, .. } if method.starts_with(name)),
-            "{error:?}"
-        );
-    }
+    let error = call(&mut session, flinger, AUDIO_FLINGER_DESCRIPTOR, 41, |p| {
+        p.write_parcelable_marker(false);
+    })
+    .expect_err("createEffect");
+    assert!(
+        matches!(&error, ServiceError::UnsupportedAndroidApi { method, .. } if method.starts_with("createEffect")),
+        "{error:?}"
+    );
+    let mut data = Parcel::new();
+    data.write_interface_token(AUDIO_FLINGER_DESCRIPTOR).expect("token");
+    data.write_parcelable_marker(false);
+    data.set_data_position(0);
+    let mut reply = Parcel::new();
+    session
+        .host_mut()
+        .transact(flinger, 2, &mut data, &mut reply, 0)
+        .expect("createRecord answers with a status");
+    reply.set_data_position(0);
+    assert_eq!(reply.read_int32().expect("status"), -8);
+    let message = reply.read_string16().expect("message").unwrap_or_default();
+    assert!(message.contains("createRecord"), "{message}");
+    assert_eq!(reply.read_int32().expect("empty"), 0);
+    assert_eq!(reply.read_int32().expect("error"), -22);
     let policy = binder(&mut session, AUDIO_POLICY_NAME);
     let mut patches = call(&mut session, policy, AUDIO_POLICY_DESCRIPTOR, 48, |p| {
         p.write_int32(0);

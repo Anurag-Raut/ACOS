@@ -3029,6 +3029,10 @@ fn write_sync_noted_app_op(parcel: &mut Parcel, value: &Parcelable) -> Result<()
 /// `android.media.AudioAttributes` — `writeToParcel` switches on the parcel
 /// flags (`FLATTEN_TAGS`), so it is a curated codec like [`read_icon`].
 pub const AUDIO_ATTRIBUTES_CLASS: &str = "android.media.AudioAttributes";
+/// `android.media.AudioRecordingConfiguration` — `writeToParcel` in
+/// `base/media/java/android/media/AudioRecordingConfiguration.java:351`.
+pub const AUDIO_RECORDING_CONFIGURATION_CLASS: &str =
+    "android.media.AudioRecordingConfiguration";
 /// `AudioAttributes.FLATTEN_TAGS` (`base/media/java/android/media/AudioAttributes.java:1339`).
 const AUDIO_ATTR_FLATTEN_TAGS: i32 = 0x1;
 /// `AudioAttributes.ATTR_PARCEL_IS_NULL_BUNDLE` (`:1341`) — no bundle body follows.
@@ -3083,6 +3087,90 @@ fn read_audio_attributes(parcel: &mut Parcel) -> Result<Parcelable> {
         }
     }
     Ok(Parcelable::ordered(AUDIO_ATTRIBUTES_CLASS, values))
+}
+
+/// The writer for [`AUDIO_RECORDING_CONFIGURATION_CLASS`]'s 12-field value
+/// shape. The two `AudioFormat` fields are 5-int arrays and the two effect
+/// lists are empty (this Session has no audio effects on an input).
+fn write_audio_recording_configuration(parcel: &mut Parcel, values: &[Value]) -> Result<()> {
+    if values.len() != 12 {
+        return Err(ServiceError::BadReply {
+            interface: "parcelable".into(),
+            method: AUDIO_RECORDING_CONFIGURATION_CLASS.into(),
+            detail: format!("expected 12 fields, got {}", values.len()),
+        });
+    }
+    parcel.write_int32(expect_int(&values[0])?);
+    parcel.write_int32(expect_int(&values[1])?);
+    for value in &values[2..4] {
+        let format = expect_int_array(value)?
+            .ok_or_else(|| bad("AudioRecordingConfiguration format is null"))?;
+        if format.len() != 5 {
+            return Err(bad(format!(
+                "AudioRecordingConfiguration format has {} fields, expected 5",
+                format.len()
+            )));
+        }
+        for field in format {
+            parcel.write_int32(*field);
+        }
+    }
+    parcel.write_int32(expect_int(&values[4])?);
+    parcel.write_string16_opt(expect_str(&values[5])?)?;
+    parcel.write_int32(expect_int(&values[6])?);
+    parcel.write_int32(expect_int(&values[7])?);
+    parcel.write_bool(expect_bool(&values[8])?);
+    parcel.write_int32(expect_int(&values[9])?);
+    let client_effects = expect_int(&values[10])?;
+    let device_effects = expect_int(&values[11])?;
+    if client_effects != 0 || device_effects != 0 {
+        return Err(unsupported("android.media.audiofx.AudioEffect.Descriptor"));
+    }
+    parcel.write_int32(0);
+    parcel.write_int32(0);
+    Ok(())
+}
+
+fn read_audio_recording_configuration(parcel: &mut Parcel) -> Result<Parcelable> {
+    let session_id = parcel.read_int32()?;
+    let source = parcel.read_int32()?;
+    let mut format = || -> Result<Value> {
+        let mut fields = Vec::with_capacity(5);
+        for _ in 0..5 {
+            fields.push(parcel.read_int32()?);
+        }
+        Ok(Value::IntArray(Some(fields)))
+    };
+    let client_format = format()?;
+    let device_format = format()?;
+    let client_session = parcel.read_int32()?;
+    let package = parcel.read_string16()?;
+    let client_uid = parcel.read_int32()?;
+    let port_id = parcel.read_int32()?;
+    let silenced = parcel.read_bool()?;
+    let client_source = parcel.read_int32()?;
+    let client_effects = parcel.read_int32()?;
+    let device_effects = parcel.read_int32()?;
+    if client_effects != 0 || device_effects != 0 {
+        return Err(unsupported("android.media.audiofx.AudioEffect.Descriptor"));
+    }
+    Ok(Parcelable::ordered(
+        AUDIO_RECORDING_CONFIGURATION_CLASS,
+        vec![
+            Value::Int(session_id),
+            Value::Int(source),
+            client_format,
+            device_format,
+            Value::Int(client_session),
+            Value::Str(package),
+            Value::Int(client_uid),
+            Value::Int(port_id),
+            Value::Bool(silenced),
+            Value::Int(client_source),
+            Value::Int(0),
+            Value::Int(0),
+        ],
+    ))
 }
 
 /// The writer for [`read_audio_attributes`]'s value shape.
@@ -3245,6 +3333,9 @@ fn read_known_payload(class: &str, parcel: &mut Parcel) -> Result<Option<Parcela
     }
     if class == AUDIO_ATTRIBUTES_CLASS {
         return read_audio_attributes(parcel).map(Some);
+    }
+    if class == AUDIO_RECORDING_CONFIGURATION_CLASS {
+        return read_audio_recording_configuration(parcel).map(Some);
     }
     if class == SYNC_NOTED_APP_OP_CLASS {
         return read_sync_noted_app_op(parcel).map(Some);
@@ -3463,6 +3554,9 @@ pub fn write_payload(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
     }
     if class == AUDIO_ATTRIBUTES_CLASS {
         return write_audio_attributes(parcel, value);
+    }
+    if class == AUDIO_RECORDING_CONFIGURATION_CLASS {
+        return write_audio_recording_configuration(parcel, values);
     }
     if class == SYNC_NOTED_APP_OP_CLASS {
         return write_sync_noted_app_op(parcel, value);
