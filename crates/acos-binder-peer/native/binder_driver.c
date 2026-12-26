@@ -2668,8 +2668,24 @@ static void* __attribute__((noinline)) crash_install(void) {
 // receives peer-initiated BR_TRANSACTIONs (reverse calls into a Java Binder).
 struct looper_arg {
     JavaVM* vm;
-    volatile int running;
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    int state;
 };
+
+static struct looper_arg looper_state = {
+    .vm = NULL,
+    .lock = PTHREAD_MUTEX_INITIALIZER,
+    .cond = PTHREAD_COND_INITIALIZER,
+    .state = 0,
+};
+
+static void looper_finish(struct looper_arg* a, int state) {
+    pthread_mutex_lock(&a->lock);
+    a->state = state;
+    pthread_cond_broadcast(&a->cond);
+    pthread_mutex_unlock(&a->lock);
+}
 
 static void* looper_main(void* p) {
     struct looper_arg* a = p;
@@ -2677,6 +2693,7 @@ static void* looper_main(void* p) {
     jint rc = (*a->vm)->AttachCurrentThread(a->vm, &env, NULL);
     if (rc != JNI_OK) {
         WARN("AttachCurrentThread failed: %d", (int)rc);
+        looper_finish(a, -1);
         return NULL;
     }
     DBG("looper thread attached (env=%p)", env);
@@ -2686,11 +2703,12 @@ static void* looper_main(void* p) {
     join_fn join = (join_fn)dlsym(RTLD_DEFAULT, "_ZN7android14IPCThreadState14joinThreadPoolEb");
     if (!self || !join) {
         WARN("IPCThreadState symbols not found (self=%p join=%p)", (void*)self, (void*)join);
+        looper_finish(a, -1);
         return NULL;
     }
     void* st = self();
     DBG("IPCThreadState=%p -> joinThreadPool(true)", st);
-    a->running = 1;
+    looper_finish(a, 1);
     join(st, 1);
     WARN("joinThreadPool returned");
     return NULL;
@@ -2787,22 +2805,32 @@ JNIEXPORT jint JNICALL Java_dev_acos_art_LaunchMain_initAndroidRuntime(
 
 JNIEXPORT jint JNICALL Java_dev_acos_e3g_Nat_startBinderLooper(JNIEnv* env, jclass klass) {
     (void)klass;
-    static struct looper_arg arg;
+    struct looper_arg* arg = &looper_state;
     JavaVM* vm = NULL;
     if ((*env)->GetJavaVM(env, &vm) != 0 || vm == NULL) {
         WARN("GetJavaVM failed");
         return -1;
     }
-    arg.vm = vm;
+    pthread_mutex_lock(&arg->lock);
+    arg->vm = vm;
+    arg->state = 0;
     pthread_t t;
-    if (pthread_create(&t, NULL, looper_main, &arg) != 0) {
+    if (pthread_create(&t, NULL, looper_main, arg) != 0) {
+        pthread_mutex_unlock(&arg->lock);
         WARN("pthread_create(looper) failed");
         return -2;
     }
     pthread_detach(t);
-    for (int i = 0; i < 500 && !arg.running; i++) usleep(1000);
-    DBG("looper started=%d", arg.running);
-    return arg.running ? 1 : 0;
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += 30;
+    while (arg->state == 0) {
+        if (pthread_cond_timedwait(&arg->cond, &arg->lock, &deadline) == ETIMEDOUT) break;
+    }
+    int state = arg->state;
+    pthread_mutex_unlock(&arg->lock);
+    DBG("looper started=%d", state);
+    return state == 1 ? 1 : 0;
 }
 
 // Peer diagnostics: number of nodes/handles and whether the socket is live.
