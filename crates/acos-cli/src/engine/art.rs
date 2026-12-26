@@ -3569,14 +3569,35 @@ impl ArtSession {
             _ => {
                 reply["mode"] = "app_restarted".into();
                 reply["activity_recreated"] = false.into();
+                let last = self.activity.clone();
                 self.reset(ResetScope::Task)?;
+                self.reopen_activity(last)?;
             }
         }
         reply["module"] = APP_CTL.into();
         reply["op"] = op.into();
         reply["activity"] = self.activity.clone().into();
+        reply["guest_pid"] = self.guest_pid().into();
+        reply["settle"] = self.last_tree_settle.clone().into();
         reply["timing_ms"]["total"] = (started.elapsed().as_millis() as u64).into();
         Ok(reply)
+    }
+
+    /// Open `last` again after a restart. An activity that is not exported can
+    /// need extras that only the app knows, so the app then stays on its first
+    /// screen.
+    fn reopen_activity(&mut self, last: Option<String>) -> Result<(), BackendError> {
+        let Some(last) = last.filter(|last| Some(last) != self.activity.as_ref()) else {
+            return Ok(());
+        };
+        let intent = serde_json::json!({"component": format!("{}/{last}", self.package)});
+        match self.ctl("intents", "start_activity", serde_json::json!({"intent": intent})) {
+            Ok(_) => self.request_tree_with("strict", true).map(|_| ()),
+            Err(error) => {
+                eprintln!("acos: reload: {last} cannot be opened again: {error}");
+                Ok(())
+            }
+        }
     }
 
     /// METRO5: the React Native dev-loop control (`acos_service_ctl {module:

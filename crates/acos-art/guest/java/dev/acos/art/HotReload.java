@@ -1,7 +1,10 @@
 package dev.acos.art;
 
+import android.app.Activity;
+import android.app.Application;
+import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
-import android.os.IBinder;
+import android.os.Bundle;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileReader;
@@ -13,8 +16,11 @@ import java.nio.MappedByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.WeakHashMap;
 
 /**
  * The guest side of `acos session reload`: put a new build of the running
@@ -27,6 +33,8 @@ final class HotReload {
     private static boolean sAgentReady;
     /** Class path entries of the installed APK, or of the last reload. */
     private static Object[] sBaseElements;
+    /** Stopped activities that still show the build before the last reload. */
+    private static Set<Activity> sStopped;
 
     /** What one reload did; `activities` counts the recreated activities. */
     static final class Result {
@@ -68,8 +76,7 @@ final class HotReload {
             }
         }
         Result result = new Result();
-        android.app.Application app = (android.app.Application)
-                call(thread, "getApplication", new Class<?>[0]);
+        Application app = (Application) call(thread, "getApplication", new Class<?>[0]);
         ClassLoader loader = app.getClassLoader();
         for (String[] entry : changed) {
             if (entry[3].equals("body") || entry[3].equals("structural")) continue;
@@ -80,7 +87,7 @@ final class HotReload {
         useClassPath(loader, app.getApplicationInfo().sourceDir, apk);
         result.redefined = redefineLoaded(loader, dir, changed);
         useApplicationInfo(thread, app.getPackageName(), apk);
-        result.activities = recreateActivities(thread);
+        result.activities = recreateActivities(thread, app);
         return result;
     }
 
@@ -190,8 +197,8 @@ final class HotReload {
             after.publicSourceDir = apk;
             for (Object record : ((Map<?, ?>) field(thread, "mActivities")).values()) {
                 Object info = field(record, "activityInfo");
-                if (packageName.equals(((android.content.pm.ActivityInfo) info).packageName)) {
-                    ((android.content.pm.ActivityInfo) info).applicationInfo = after;
+                if (packageName.equals(((ActivityInfo) info).packageName)) {
+                    ((ActivityInfo) info).applicationInfo = after;
                 }
             }
             String[] oldResources = {(String) call(loaded, "getResDir", new Class<?>[0])};
@@ -207,15 +214,59 @@ final class HotReload {
         }
     }
 
-    /** Queue `Activity.recreate()` for each activity of the process; returns their count. */
-    private static int recreateActivities(Object thread) throws Throwable {
+    /**
+     * Recreate the visible activities; returns their count. A stopped activity
+     * is recreated when it comes back, as Android does after a configuration
+     * change.
+     */
+    private static int recreateActivities(Object thread, Application app) throws Exception {
+        if (sStopped == null) {
+            sStopped = Collections.newSetFromMap(new WeakHashMap<Activity, Boolean>());
+            app.registerActivityLifecycleCallbacks(new RecreateOnResume());
+        }
         int count = 0;
-        for (Object token : new ArrayList<Object>(
-                ((Map<?, ?>) field(thread, "mActivities")).keySet())) {
-            call(thread, "scheduleRelaunchActivity", new Class<?>[] {IBinder.class}, token);
-            count++;
+        for (Object record : ((Map<?, ?>) field(thread, "mActivities")).values()) {
+            Activity activity = (Activity) field(record, "activity");
+            if (activity == null || activity.isFinishing()) continue;
+            if (Boolean.TRUE.equals(field(activity, "mStopped"))) {
+                sStopped.add(activity);
+            } else {
+                activity.recreate();
+                count++;
+            }
         }
         return count;
+    }
+
+    private static final class RecreateOnResume implements Application.ActivityLifecycleCallbacks {
+        @Override
+        public void onActivityResumed(Activity activity) {
+            if (sStopped.remove(activity)) activity.recreate();
+        }
+
+        @Override
+        public void onActivityCreated(Activity activity, Bundle state) {
+        }
+
+        @Override
+        public void onActivityStarted(Activity activity) {
+        }
+
+        @Override
+        public void onActivityPaused(Activity activity) {
+        }
+
+        @Override
+        public void onActivityStopped(Activity activity) {
+        }
+
+        @Override
+        public void onActivitySaveInstanceState(Activity activity, Bundle state) {
+        }
+
+        @Override
+        public void onActivityDestroyed(Activity activity) {
+        }
     }
 
     private static Field find(Object target, String name) throws NoSuchFieldException {

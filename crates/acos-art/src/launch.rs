@@ -5665,7 +5665,10 @@ fn reload_guest(
     reply["timing_ms"]["swap"] = (swapping.elapsed().as_millis() as u64).into();
     let sample = match outcome {
         Ok(sample) => sample,
-        Err((_, error)) => return restart(reply, error),
+        Err((_, error)) => {
+            let reason = error.rsplit_once("java.lang.IllegalStateException: ").map(|(_, why)| why);
+            return restart(reply, reason.unwrap_or(&error).to_string());
+        }
     };
     if let Err(error) = reloader.commit(&changes) {
         eprintln!("acos-art: launch: reload: removing the previous files failed: {error}");
