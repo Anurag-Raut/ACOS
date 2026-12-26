@@ -30,7 +30,7 @@ use acos_wm::geom::PointI;
 const SAMPLES: usize = 101;
 const W: u32 = 1080;
 const H: u32 = 2400;
-const IME_H: u32 = 126;
+const IME_H: u32 = 883;
 
 fn percentile(sorted: &[f64], pct: usize) -> f64 {
     if sorted.is_empty() {
@@ -97,7 +97,7 @@ fn new_compositor() -> Compositor {
     Compositor::new(display()).unwrap()
 }
 
-/// Two-layer stack: opaque full-screen app + translucent 1080×126 IME.
+/// Two-layer stack: opaque full-screen app + translucent 1080×883 IME.
 fn two_layer_scene() -> Compositor {
     let mut c = new_compositor();
     let app = c.create_layer(None, "app", 0);

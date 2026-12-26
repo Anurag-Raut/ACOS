@@ -15303,6 +15303,38 @@ fn interactive_serve(
                     }
                 }
             }
+            "set_ime_mode" => {
+                let Some(mode) = request.get("mode").and_then(|v| v.as_str()) else {
+                    let reply = serde_json::json!({
+                        "ok": false, "cmd": cmd, "code": "BAD_REQUEST",
+                        "error": "set_ime_mode needs `mode` full or toolbar",
+                    });
+                    protocol_write(&reply);
+                    evidence.push(reply);
+                    continue;
+                };
+                let result = live
+                    .wms
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .set_ime_mode(mode);
+                match result {
+                    Ok(display) => {
+                        let reply = serde_json::json!({
+                            "ok": true, "cmd": cmd,
+                            "mode": mode,
+                            "ime_height": display.bars.ime_visible.height(),
+                        });
+                        protocol_write(&reply);
+                        evidence.push(reply);
+                    }
+                    Err(error) => {
+                        let reply = config_refusal(cmd, "BAD_REQUEST", &error);
+                        protocol_write(&reply);
+                        evidence.push(reply);
+                    }
+                }
+            }
             "rotate" | "panel_rotate" => {
                 // ROT3/U3: one shared display-rotation operation for the CLI op
                 // and app-originated orientation requests. The helper refuses a

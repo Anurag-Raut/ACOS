@@ -9,7 +9,7 @@
 //! The window frame is not guessed: for the reference device it is the measured
 //! `mAppBounds=Rect(0, 128 - 1080, 2337)` and the inset sources are the exact
 //! ten `InsetsSource` rows from `display.txt` (status bar 128 px, nav bar
-//! 63 px, IME `[0,2274][1080,2400]`, cutout 128 px).
+//! 63 px, IME `[0,1517][1080,2400]`, cutout 128 px).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -1907,7 +1907,7 @@ pub fn reference_insets_state(display: &DisplaySpec, ime_visible: bool) -> Inset
             id: 3,
             type_: inset_type::IME,
             frame: ime_frame,
-            visible_frame: Some(b.ime_visible),
+            visible_frame: ime_visible.then_some(b.ime_visible),
             visible: ime_visible,
             flags: 0,
             insets_rounded_corner_frame: false,
@@ -2048,14 +2048,18 @@ pub fn reference_insets_controls(
         client: None,
         layer_binder: None,
     };
+    let config = display.config_insets();
     InsetsSourceControlArray(vec![
         InsetsSourceControl {
             id: 3,
             type_: inset_type::IME,
             leash: Some(leash(3, "InputMethod")),
             initially_visible: false,
-            surface_position: Some(PointI { x: 0, y: 128 }),
-            insets_hint: Some(InsetsI::new(0, 0, 0, 883)),
+            surface_position: Some(PointI {
+                x: config.left,
+                y: config.top,
+            }),
+            insets_hint: Some(InsetsI::new(0, 0, 0, display.bars.ime_visible.height())),
             skip_animation_once: false,
         },
         InsetsSourceControl {
@@ -2064,7 +2068,7 @@ pub fn reference_insets_controls(
             leash: Some(leash(0, "StatusBar")),
             initially_visible: true,
             surface_position: Some(PointI { x: 0, y: 0 }),
-            insets_hint: Some(InsetsI::new(0, 128, 0, 0)),
+            insets_hint: Some(InsetsI::new(0, config.top, 0, 0)),
             skip_animation_once: false,
         },
         InsetsSourceControl {
@@ -2072,8 +2076,11 @@ pub fn reference_insets_controls(
             type_: inset_type::NAVIGATION_BAR,
             leash: Some(leash(1, "NavigationBar0")),
             initially_visible: true,
-            surface_position: Some(PointI { x: 0, y: 2274 }),
-            insets_hint: Some(InsetsI::new(0, 0, 0, 63)),
+            surface_position: Some(PointI {
+                x: display.bars.nav_bar.left,
+                y: display.bars.nav_bar.top,
+            }),
+            insets_hint: Some(InsetsI::new(0, 0, 0, display.bars.nav_bar.height())),
             skip_animation_once: false,
         },
     ])
@@ -2729,6 +2736,46 @@ mod tests {
         assert!(matches!(c.callback, WmCallback::ShowInsets { .. }));
         let state = &wm.windows.get(&1).unwrap().insets_state;
         assert!(state.sources.iter().any(|s| s.id == 3 && s.visible));
+    }
+
+    #[test]
+    fn insets_ime_source_and_controls_follow_the_display_geometry() {
+        use crate::codec::inset_type;
+        let portrait = DisplaySpec::reference_1080x2400();
+        let hidden = reference_insets_state(&portrait, false);
+        let hidden_ime = hidden.sources.iter().find(|s| s.id == 3).unwrap();
+        assert!(!hidden_ime.visible);
+        assert_eq!(hidden_ime.frame, RectI::default());
+        assert_eq!(hidden_ime.visible_frame, None);
+        let shown = reference_insets_state(&portrait, true);
+        let shown_ime = shown.sources.iter().find(|s| s.id == 3).unwrap();
+        assert!(shown_ime.visible);
+        assert_eq!(shown_ime.frame, RectI::new(0, 1517, 1080, 2400));
+        assert_eq!(shown_ime.visible_frame, Some(RectI::new(0, 1517, 1080, 2400)));
+        assert_eq!(shown.visible_insets_for(inset_type::IME).bottom, 883);
+        let controls = reference_insets_controls(&portrait, 0x100);
+        let ime = controls.0.iter().find(|c| c.type_ == inset_type::IME).unwrap();
+        assert_eq!(ime.surface_position, Some(PointI::new(0, 128)));
+        assert_eq!(ime.insets_hint, Some(InsetsI::new(0, 0, 0, 883)));
+        let land = portrait.rotated(1);
+        let land_controls = reference_insets_controls(&land, 0x100);
+        let land_ime = land_controls
+            .0
+            .iter()
+            .find(|c| c.type_ == inset_type::IME)
+            .unwrap();
+        assert_eq!(land_ime.surface_position, Some(PointI::new(128, 63)));
+        assert_eq!(land_ime.insets_hint, Some(InsetsI::new(0, 0, 0, 686)));
+        let toolbar = portrait.with_ime_toolbar(true);
+        let toolbar_state = reference_insets_state(&toolbar, true);
+        assert_eq!(toolbar_state.visible_insets_for(inset_type::IME).bottom, 126);
+        let toolbar_controls = reference_insets_controls(&toolbar, 0x100);
+        let toolbar_ime = toolbar_controls
+            .0
+            .iter()
+            .find(|c| c.type_ == inset_type::IME)
+            .unwrap();
+        assert_eq!(toolbar_ime.insets_hint, Some(InsetsI::new(0, 0, 0, 126)));
     }
 
     /// The rotated app's `InsetsState` carries the config strip as a status-bars
@@ -3632,7 +3679,7 @@ mod tests {
                 req_w: 800,
                 req_h: 400,
                 ime_visible: true,
-                expected: RectI::new(140, 1874, 940, 2274),
+                expected: RectI::new(140, 1117, 940, 1517),
             },
             Case {
                 name: "fit_ime_visible_centered_dialog_shifts_up",
@@ -3645,7 +3692,7 @@ mod tests {
                 req_w: 800,
                 req_h: 400,
                 ime_visible: true,
-                expected: RectI::new(140, 1001, 940, 1401),
+                expected: RectI::new(140, 622, 940, 1022),
             },
             Case {
                 name: "fit_ime_visible_tall_dialog_clamped_to_ime_top",
@@ -3658,7 +3705,7 @@ mod tests {
                 req_w: 1080,
                 req_h: 2200,
                 ime_visible: true,
-                expected: RectI::new(0, 128, 1080, 2274),
+                expected: RectI::new(0, 128, 1080, 1517),
             },
             Case {
                 name: "fit_ime_without_bottom_side_ignores_ime",
@@ -3710,7 +3757,7 @@ mod tests {
                 req_w: 800,
                 req_h: 400,
                 ime_visible: true,
-                expected: RectI::new(140, 1874, 940, 2274),
+                expected: RectI::new(140, 1117, 940, 1517),
             },
             Case {
                 name: "private_flag_ime_visible_tall_dialog_keeps_display_frame_clamp",
@@ -3736,7 +3783,7 @@ mod tests {
                 req_w: 800,
                 req_h: 400,
                 ime_visible: true,
-                expected: RectI::new(140, 1874, 940, 2274),
+                expected: RectI::new(140, 1117, 940, 1517),
             },
         ];
 
@@ -3777,11 +3824,11 @@ mod tests {
         wm.callbacks.clear();
 
         wm.set_ime_visible(win, true).unwrap();
-        assert_eq!(wm.windows[&win].frame, RectI::new(140, 1874, 940, 2274));
+        assert_eq!(wm.windows[&win].frame, RectI::new(140, 1117, 940, 1517));
         let mut saw_resized = false;
         while let Some(pc) = wm.callbacks.pop() {
             if let WmCallback::Resized { frames, ime: true, .. } = pc.callback {
-                assert_eq!(frames.frame, RectI::new(140, 1874, 940, 2274));
+                assert_eq!(frames.frame, RectI::new(140, 1117, 940, 1517));
                 saw_resized = true;
             }
         }
