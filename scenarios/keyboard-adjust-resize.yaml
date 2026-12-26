@@ -1,0 +1,62 @@
+version: 1
+name: keyboard-adjust-resize
+description: >-
+  With adjustResize, the bottom text field and button move above the portrait
+  IME, the keyboard area is drawn, a visible button works, and a tap on the
+  keyboard area does not reach the app.
+app: fixtures/build/apps/text-input.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 180000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.textinput/.MainActivity
+      intent_action: dev.acos.fixtures.textinput.ACTION_KEYBOARD_RESIZE
+      clear_state: true
+  - tap:
+      selector: {id: kb_field}
+  - wait_for:
+      selector:
+        id: kb_status
+        text:
+          exact: "mode=resize ime=true ime_bottom=883 field_y=1231 field_moved=true button_y=1349 button_moved=true decor_y=0 decor_resized=false pan_moved=false visible_bottom=1517 ime_top=1517 covered=false clicks=0"
+      timeout_ms: 10000
+  - assert_visible:
+      selector: {id: kb_field}
+      bounds: [42, 1231, 1038, 1349]
+  - assert_visible:
+      selector: {id: kb_button}
+      bounds: [42, 1349, 1038, 1475]
+  - assert_region:
+      x: 0
+      y: 1517
+      w: 1080
+      h: 883
+      min_distinct_colors: 4
+      max_distinct_colors: 4
+  - tap:
+      selector: {id: kb_button}
+  - wait_for:
+      selector: {id: kb_status, text: {contains: "covered=false clicks=1"}}
+      timeout_ms: 10000
+  - tap:
+      x: 540
+      y: 1800
+      settle: content
+      settle_timeout_ms: 8000
+      expect_change: false
+  - assert_text:
+      selector: {id: kb_status}
+      text: {contains: "clicks=1"}
+  - assert_log:
+      tag: AcosKeyboard
+      since_previous_step: false
+      ordered: true
+      patterns:
+        - "mode=resize ime=true ime_bottom=883"
+        - "button_click mode=resize clicks=1"
+  - assert_no_crash: {}

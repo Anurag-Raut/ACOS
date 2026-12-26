@@ -39,6 +39,21 @@ public class MainActivity extends Activity {
             finish();
             return;
         }
+        if (launch != null && KeyboardModeActivity.ACTION_RESIZE.equals(launch.getAction())) {
+            startActivity(new Intent(this, KeyboardResizeActivity.class));
+            finish();
+            return;
+        }
+        if (launch != null && KeyboardModeActivity.ACTION_PAN.equals(launch.getAction())) {
+            startActivity(new Intent(this, KeyboardPanActivity.class));
+            finish();
+            return;
+        }
+        if (launch != null && KeyboardModeActivity.ACTION_NOTHING.equals(launch.getAction())) {
+            startActivity(new Intent(this, KeyboardNothingActivity.class));
+            finish();
+            return;
+        }
         if (launch != null && SoftInputActivity.ACTION_PROBE.equals(launch.getAction())) {
             int pmMode = -1;
             try {
