@@ -168,7 +168,7 @@ public class MainActivity extends Activity {
                 Log.i(TAG, "ACOSPROBE tree-outside-denied=" + t.getClass().getName());
             }
             prefs.edit().putString("tree_uri", treeUri.toString())
-                    .putString("doc_uri", created.toString()).apply();
+                    .putString("doc_uri", created.toString()).commit();
             Log.i(TAG, "ACOSPROBE tree-ok");
             status.setText("tree-ok");
         } catch (Throwable t) {
