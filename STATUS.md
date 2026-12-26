@@ -1,6 +1,6 @@
 # ACOS — Status
 
-**As of 2026-12-26, HEAD `27dee311d` (v0.12 round 2 compatibility fixes, branch `v0120/round2`)**
+**As of 2026-12-26, HEAD `00c2b83a0` (v0.12 round 2 compatibility fixes, branch `v0120/round2`)**
 
 ## v0.12 round 2 compatibility fixes (2026-12-26)
 

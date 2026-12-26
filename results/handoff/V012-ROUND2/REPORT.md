@@ -171,9 +171,11 @@ Emulator-only failures are not counted on the emulator side: 9 new-100 apps (6 `
 | `cargo test -p acos-services --test modules_doc` | 2 passed. |
 | `scenarios/sdk-gap-queries.yaml` | Positive scenario passed: own running service visible, foreign service absent, no-SIM telephony listener works. |
 | `scenarios/negative/sdk-gap-queries-wrong.yaml` | Negative scenario failed with expected `ASSERTION_FAILED`. |
-| Workability tier 0 release | Pending run after this commit. |
-| Workability tier 1 release | Pending run after this commit. |
-| `tools/verify/check-layout.sh` | Pending run after this commit. |
+| Workability tier 0 release | **PASS 8 / 8**, 0 failed. |
+| Workability tier 1 release | **PASS**, 29 PASS, 18 expected `FAIL(pinned)` negative scenarios, 0 failed (47 / 47 items). |
+| `tools/verify/check-layout.sh` | **check-private: ok; check-layout: ok**. |
+
+The first tier-1 run found two old scenarios (`tail-off-tombstones`, `negative/net-telephony-off-wrong`) that assumed `net.telephony` stays off by default. The new first-use attach policy makes the default path no-SIM stub; the off-tombstone check now requests `net.telephony: off` explicitly (commit `00c2b83a0`). The default first-use no-SIM path is checked by `scenarios/sdk-gap-queries.yaml` and the crate test. `mcp:full` first failed only because the local ignored `fixtures/build/dexprogs` and `testlab` APKs were missing; after copying those build prerequisites it passed with no code change.
 
 ### After counter fixture
 
@@ -198,4 +200,6 @@ a463a941a fix: report running services and no-SIM telephony at first lookup
 8c3ca22f5 fix: answer MediaRouter2 system session and register android.os.Debug natives
 3dfb537fe fix: answer default apps settings and auto-attach settings on handled actions
 27dee311d fix: match RoutingSessionInfo parcel to the API 34 framework dex
+f6dea4749 docs: record V012 round 2 fixes and after measurement
+00c2b83a0 test: request net.telephony off explicitly in tombstone scenarios
 ```
