@@ -154,3 +154,85 @@ fn installed_provider_answers_from_installed_packages_and_honors_filters() {
         read_providers(transact(&mut host, 18, &mut disabled).expect("disabled provider"));
     assert!(empty.is_empty());
 }
+
+#[test]
+fn notify_provider_inheritance_checks_package_ownership_and_marks_provider() {
+    use acos_parcel::registry::{pop_calling_identity, push_calling_identity};
+    use acos_services::exception::EX_SECURITY;
+
+    let mut host = ServiceHost::standard();
+    let uid = {
+        let pms = host.pms_state().expect("pms state");
+        let mut state = pms.lock().unwrap();
+        assert_eq!(state.packages[0].app.package_name, PACKAGE);
+        let uid = state.packages[0].app.uid as u32;
+        state.packages[0].widget_providers.push(WidgetProvider {
+            package: PACKAGE.to_string(),
+            component: RECEIVER.to_string(),
+            category: 1,
+            info: provider_info(PACKAGE, RECEIVER, 1),
+        });
+        uid
+    };
+    let binder = appwidget_binder(&mut host);
+    let component = Value::Parcelable(Parcelable::ordered(
+        "android.content.ComponentName",
+        vec![
+            Value::Str(Some(PACKAGE.to_string())),
+            Value::Str(Some(RECEIVER.to_string())),
+        ],
+    ));
+    let owned = vec![Value::List(Some(vec![component.clone()]))];
+    fn inherited(host: &mut ServiceHost) -> Option<bool> {
+        host.pms_state()
+            .expect("pms state")
+            .lock()
+            .unwrap()
+            .packages[0]
+            .widget_providers[0]
+            .info
+            .field(23)
+            .and_then(Value::as_bool)
+    }
+
+    push_calling_identity(uid + 1, 2000);
+    let error = host
+        .invoke(binder, APPWIDGET, "notifyProviderInheritance", &owned)
+        .expect_err("foreign caller must be refused");
+    pop_calling_identity();
+    match error {
+        ServiceError::Android { code, message } => {
+            assert_eq!(code, EX_SECURITY);
+            assert_eq!(message, format!("Package {PACKAGE} does not belong to {}", uid + 1));
+        }
+        other => panic!("expected SecurityException, got {other:?}"),
+    }
+    assert_eq!(inherited(&mut host), Some(false));
+
+    push_calling_identity(uid + 1, 2000);
+    let null_element = vec![Value::List(Some(vec![Value::Parcelable(Parcelable::Null)]))];
+    let reply = host
+        .invoke(binder, APPWIDGET, "notifyProviderInheritance", &null_element)
+        .expect("null component returns early");
+    let null_array = vec![Value::List(None)];
+    let reply2 = host
+        .invoke(binder, APPWIDGET, "notifyProviderInheritance", &null_array)
+        .expect("null array returns early");
+    pop_calling_identity();
+    assert!(reply.is_empty());
+    assert!(reply2.is_empty());
+    assert_eq!(inherited(&mut host), Some(false));
+
+    push_calling_identity(uid, 2000);
+    let reply = host
+        .invoke(binder, APPWIDGET, "notifyProviderInheritance", &owned)
+        .expect("owned package may notify inheritance");
+    pop_calling_identity();
+    assert!(reply.is_empty());
+    assert_eq!(inherited(&mut host), Some(true));
+
+    let mut data = providers_request(1, 0, None);
+    let reply = transact(&mut host, 18, &mut data).expect("providers query");
+    let items = read_providers(reply);
+    assert_eq!(items[0].field(23).and_then(Value::as_bool), Some(true));
+}

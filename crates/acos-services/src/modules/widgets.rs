@@ -1925,7 +1925,10 @@ impl ServiceObject for WidgetService {
                 }
                 vec![WireValue::Bool(valid)]
             }
-            "notifyProviderInheritance" => Vec::new(),
+            "notifyProviderInheritance" => {
+                crate::extras::notify_provider_inheritance(self.pms.as_ref(), args)?;
+                Vec::new()
+            }
             "getAppWidgetIds" => {
                 let component = args.first().and_then(component_from_value);
                 let state = self
