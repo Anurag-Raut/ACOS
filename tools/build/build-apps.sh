@@ -31,7 +31,11 @@
 #   fixtures/build/apps/hot-reload-*.apk (one app in several builds for `acos session reload`)
 #   fixtures/build/apps/jobs-probe.apk (JOBS: JobScheduler/AlarmManager state, framework-only)
 #   fixtures/build/apps/storage-probe.apk / storage-second.apk (W-STORAGE: MediaStore, shared storage, all-files)
-#   fixtures/build/apps/picker-probe.apk (W-STORAGE: PICK_IMAGES capture, tree picker refusal)
+#   fixtures/build/apps/picker-probe.apk (W-STORAGE: PICK_IMAGES capture, tree picker select)
+#   fixtures/build/apps/device-id-probe.apk (V012-LAST-GAPS item 6: Build.getSerial unprivileged)
+#   fixtures/build/apps/traversal-probe.apk (V012-LAST-GAPS items 3/4: first traversal visibility, surface replacement)
+#   fixtures/build/apps/delayed-draw-probe.apk (V012-LAST-GAPS item 3: app-postponed pre-draw)
+#   fixtures/build/apps/guest-free-probe.apk (V012-LAST-GAPS item 2: translated guest free callback)
 #
 #
 # `tools/verify/run-matrix.sh` calls this script with ACOS_APP_ONLY for any scenario

@@ -61,6 +61,7 @@ pub mod display;
 pub mod display_events;
 pub mod error;
 pub mod exception;
+pub mod external_storage;
 pub mod extras;
 pub mod fill_in; // PIFILLIN: `Intent.fillIn`, the one implementation (AOSP rules)
 pub mod frame_hash;

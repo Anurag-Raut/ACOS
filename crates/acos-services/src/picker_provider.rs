@@ -57,6 +57,8 @@ use crate::value::Value;
 
 /// ContentProvider authority served by the host-side picker.
 pub const PICKER_AUTHORITY: &str = "com.acos.picker";
+/// Stock ExternalStorageProvider authority.
+pub const EXTERNAL_STORAGE_AUTHORITY: &str = "com.android.externalstorage.documents";
 
 /// `IContentProvider` AIDL descriptor.
 pub const CONTENT_PROVIDER_DESCRIPTOR: &str = "android.content.IContentProvider";
@@ -146,6 +148,20 @@ impl PickerEntry {
     }
 }
 
+/// One directory tree selected through `ACTION_OPEN_DOCUMENT_TREE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeEntry {
+    /// Tree document id (`primary:` or `primary:Documents/...`).
+    pub doc_id: String,
+    /// Normalized path relative to the shared storage root.
+    pub relative: String,
+    /// Tree URI handed to the app.
+    pub uri: String,
+}
+
+/// Maximum directory trees retained per session.
+pub const MAX_TREE_ENTRIES: usize = 64;
+
 /// Bounded per-session registry mapping `content://com.acos.picker/...` URIs to
 /// explicitly approved host files.
 #[derive(Debug, Default)]
@@ -155,6 +171,8 @@ pub struct PickerRegistry {
     /// Staged files this registry owns and must delete. Ownership is per file,
     /// not per entry, so it survives evicting one of several entries serving it.
     owned: BTreeSet<PathBuf>,
+    trees: Vec<TreeEntry>,
+    trees_path: Option<PathBuf>,
 }
 
 impl PickerRegistry {
@@ -162,6 +180,155 @@ impl PickerRegistry {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Load persisted selected trees and write later selections back to `path`.
+    pub fn attach_state_file(&mut self, path: PathBuf) -> std::io::Result<()> {
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let doc: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("picker tree state {} is not JSON: {error}", path.display()),
+                    )
+                })?;
+                if let Some(items) = doc.as_array() {
+                    for item in items {
+                        let Some(relative) = item.as_str() else {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!(
+                                    "picker tree state {} has a non-string entry",
+                                    path.display()
+                                ),
+                            ));
+                        };
+                        self.register_tree(relative).map_err(|error| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!(
+                                    "picker tree state {} has an invalid path: {error}",
+                                    path.display()
+                                ),
+                            )
+                        })?;
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        self.trees_path = Some(path);
+        Ok(())
+    }
+
+    fn persist_trees(&self) {
+        let Some(path) = self.trees_path.as_deref() else {
+            return;
+        };
+        let items: Vec<&str> = self
+            .trees
+            .iter()
+            .map(|tree| tree.relative.as_str())
+            .collect();
+        if let Ok(bytes) = serde_json::to_vec(&items) {
+            if let Err(error) = std::fs::write(path, bytes) {
+                eprintln!(
+                    "acos: write picker tree state {}: {error}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    /// Register a selected shared-storage directory tree.
+    pub fn register_tree(&mut self, relative: &str) -> Result<TreeEntry> {
+        let mut parts: Vec<&str> = Vec::new();
+        for part in relative.split('/') {
+            match part {
+                "" | "." => {}
+                ".." | "\\" => {
+                    return Err(ServiceError::BadRequest {
+                        interface: CONTENT_PROVIDER_DESCRIPTOR.into(),
+                        method: "pick_tree".into(),
+                        detail: format!("invalid tree path {relative:?}"),
+                    })
+                }
+                other if other.contains('\0') => {
+                    return Err(ServiceError::BadRequest {
+                        interface: CONTENT_PROVIDER_DESCRIPTOR.into(),
+                        method: "pick_tree".into(),
+                        detail: format!("invalid tree path {relative:?}"),
+                    })
+                }
+                other => parts.push(other),
+            }
+        }
+        let normalized = parts.join("/");
+        let doc_id = if normalized.is_empty() {
+            "primary:".to_string()
+        } else {
+            format!("primary:{normalized}")
+        };
+        let uri = format!(
+            "content://{EXTERNAL_STORAGE_AUTHORITY}/tree/{}",
+            percent_encode_segment(&doc_id)
+        );
+        let entry = TreeEntry {
+            doc_id,
+            relative: normalized,
+            uri,
+        };
+        self.trees.retain(|tree| tree.doc_id != entry.doc_id);
+        if self.trees.len() >= MAX_TREE_ENTRIES {
+            self.trees.remove(0);
+        }
+        self.trees.push(entry.clone());
+        self.persist_trees();
+        Ok(entry)
+    }
+
+    /// Whether `tree_id` is a selected tree root.
+    #[must_use]
+    pub fn has_tree(&self, tree_id: &str) -> bool {
+        self.trees.iter().any(|tree| tree.doc_id == tree_id)
+    }
+
+    /// Whether `doc_id` lies inside the selected tree `tree_id`.
+    #[must_use]
+    pub fn tree_contains(&self, tree_id: &str, doc_id: &str) -> bool {
+        self.trees.iter().any(|tree| {
+            tree.doc_id == tree_id
+                && (if tree.relative.is_empty() {
+                    doc_id.starts_with("primary:")
+                } else {
+                    doc_id == tree.doc_id
+                        || doc_id
+                            .strip_prefix(&tree.doc_id)
+                            .is_some_and(|rest| rest.starts_with('/'))
+                })
+        })
+    }
+
+    /// Whether `doc_id` is inside any selected tree.
+    #[must_use]
+    pub fn any_tree_contains(&self, doc_id: &str) -> bool {
+        self.trees.iter().any(|tree| {
+            if tree.relative.is_empty() {
+                doc_id.starts_with("primary:")
+            } else {
+                doc_id == tree.doc_id
+                    || doc_id
+                        .strip_prefix(&tree.doc_id)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            }
+        })
+    }
+
+    /// Selected trees, oldest first.
+    #[must_use]
+    pub fn trees(&self) -> &[TreeEntry] {
+        &self.trees
     }
 
     /// Register a host file and mint a scoped `content://com.acos.picker/...` URI.
@@ -834,7 +1001,7 @@ pub fn sanitize_display_name(raw: &str) -> String {
     }
 }
 
-fn percent_encode_segment(input: &str) -> String {
+pub(crate) fn percent_encode_segment(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for byte in input.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
@@ -1145,6 +1312,27 @@ mod tests {
             reg.resolve_uri(&first.uri).is_err(),
             "oldest entry must be evicted once MAX_PICKER_ENTRIES is exceeded"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn selected_trees_reload_from_state_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "acos-picker-trees-test-{}-{}",
+            std::process::id(),
+            crate::intents::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("trees.json");
+        let mut reg = PickerRegistry::new();
+        reg.attach_state_file(path.clone()).expect("attach");
+        reg.register_tree("Music").expect("music tree");
+        reg.register_tree("Documents/Voice").expect("voice tree");
+        let mut reloaded = PickerRegistry::new();
+        reloaded.attach_state_file(path).expect("reload");
+        assert!(reloaded.has_tree("primary:Music"));
+        assert!(reloaded.any_tree_contains("primary:Documents/Voice/take.m4a"));
+        assert!(!reloaded.any_tree_contains("primary:MusicOther/take.m4a"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

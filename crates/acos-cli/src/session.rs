@@ -1304,6 +1304,7 @@ pub enum SessionCommand {
     /// `--module intents` is the capture and deep-link target: `--op open_url`
     /// delivers an `ACTION_VIEW` deep link, `--op pick_file` fulfills or
     /// cancels a captured file/photo picker via `content://com.acos.picker/…`,
+    /// `--op pick_tree` fulfills or cancels a captured directory tree picker,
     /// `--op last`/`list` read what the app shared or picked, `--op result`
     /// scripts a raw activity result, and `--op clear` empties the record.
     Ctl(SessionCtlArgs),
@@ -2168,7 +2169,7 @@ pub struct SessionCtlArgs {
     #[arg(long, default_value = "intents")]
     pub module: String,
 
-    /// The service's operation (`last`, `list`, `clear`, `result`, `open_url`, `pick_file`).
+    /// The service's operation (`last`, `list`, `clear`, `result`, `open_url`, `pick_file`, `pick_tree`).
     #[arg(long)]
     pub op: String,
 

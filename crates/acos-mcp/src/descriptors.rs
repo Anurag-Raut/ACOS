@@ -1338,7 +1338,7 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
             "ADR-0029 item 4: drive a scripted module's state or the `intents` router on a live \
              session (`acos_service_ctl`). `module` is the id (`intents`, `net.telephony`, \
              `hw.biometric`, ...), `op` is the module's own control operation (`open_url`, \
-             `pick_file`, `last`, `list`, `result`, `clear`, `calls`, `reset`, `sms`, \
+             `pick_file`, `pick_tree`, `last`, `list`, `result`, `clear`, `calls`, `reset`, `sms`, \
              `call_state`, `scan`, `auth`, ...) and `args` is that op's object. The built-in \
              `module: ui` controls the live display: `op: set_theme` (`args: {\"theme\": \
              \"dark\"|\"light\"}`) for a live Android `uiMode` change; when the `webview` \
@@ -1360,7 +1360,12 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              app's task); \
              `pick_file` (`{path?, cancel?, display_name?, mime_type?, writable?, capture_seq?}`) \
              fulfills a captured file/photo picker via `content://com.acos.picker/...` or cancels \
-             it with `RESULT_CANCELED`; it answers only picker captures. `pick_file` and \
+             it with `RESULT_CANCELED`; it answers only picker captures. \
+             `pick_tree` (`{path?, cancel?, capture_seq?}`) fulfills a captured \
+             `ACTION_OPEN_DOCUMENT_TREE` with a folder under `/storage/emulated/0` (an empty \
+             path selects the storage root) and answers the delivered tree URI with \
+             read/write/persistable flags; `cancel: true` answers `RESULT_CANCELED`. It answers \
+             only tree captures. `pick_file`, `pick_tree` and \
              `result` answer the activity that made the captured request, in whichever app \
              process (when a reply cannot reach it or the capture already has an acknowledged \
              answer — even if that acknowledgement came after an earlier reply said \
@@ -1392,7 +1397,7 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                 "required": ["module", "op"],
                 "properties": {
                     "module": {"type": "string", "minLength": 1, "description": "Module id (`app`, `intents`, `net.telephony`, `hw.biometric`, `hw.bluetooth`, `feedback.vibrator`)."},
-                    "op": {"type": "string", "minLength": 1, "description": "The module's control operation name (`reload`, `open_url`, `pick_file`, `last`, `calls`, `sms`, `auth`, `scan`, ...)."},
+                    "op": {"type": "string", "minLength": 1, "description": "The module's control operation name (`reload`, `open_url`, `pick_file`, `pick_tree`, `last`, `calls`, `sms`, `auth`, `scan`, ...)."},
                     "args": {"type": "object", "description": "Op arguments (op-specific; see `acos_capabilities` modules[].controls)."},
                     "base": base.clone()
                 }

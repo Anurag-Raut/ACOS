@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use acos_aidl::MethodInfo;
@@ -36,11 +37,148 @@ struct UriGrant {
     persisted_time: Option<i64>,
 }
 
+/// Session URI permission grant table shared by `IUriGrantsManager` and the
+/// session control ops.
+#[derive(Debug, Default)]
+pub struct UriGrantStore {
+    grants: Vec<UriGrant>,
+    persist_path: Option<PathBuf>,
+}
+
+impl UriGrantStore {
+    /// Create an empty grant table.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Load persisted grants and write later mutations back to `path`.
+    pub fn attach_state_file(&mut self, path: PathBuf) -> std::io::Result<()> {
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let doc: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("URI grant state {} is not JSON: {error}", path.display()),
+                    )
+                })?;
+                let mut grants = Vec::new();
+                if let Some(items) = doc.as_array() {
+                    for item in items {
+                        let Some(uri) = item.get("uri").and_then(serde_json::Value::as_str) else {
+                            continue;
+                        };
+                        let Some(target_package) = item
+                            .get("target_package")
+                            .and_then(serde_json::Value::as_str)
+                        else {
+                            continue;
+                        };
+                        grants.push(UriGrant {
+                            uri: uri.to_string(),
+                            target_package: target_package.to_string(),
+                            from_package: item
+                                .get("from_package")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                            target_user_id: item
+                                .get("target_user_id")
+                                .and_then(serde_json::Value::as_i64)
+                                .and_then(|value| i32::try_from(value).ok())
+                                .unwrap_or(0),
+                            mode_flags: item
+                                .get("mode_flags")
+                                .and_then(serde_json::Value::as_i64)
+                                .and_then(|value| i32::try_from(value).ok())
+                                .unwrap_or(0),
+                            persistable: item
+                                .get("persistable")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(false),
+                            persisted_time: item
+                                .get("persisted_time")
+                                .and_then(serde_json::Value::as_i64),
+                        });
+                    }
+                }
+                self.grants = grants;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        self.persist_path = Some(path);
+        Ok(())
+    }
+
+    fn persist_state(&self) {
+        let Some(path) = self.persist_path.as_deref() else {
+            return;
+        };
+        let items: Vec<serde_json::Value> = self
+            .grants
+            .iter()
+            .map(|grant| {
+                serde_json::json!({
+                    "uri": grant.uri,
+                    "target_package": grant.target_package,
+                    "from_package": grant.from_package,
+                    "target_user_id": grant.target_user_id,
+                    "mode_flags": grant.mode_flags,
+                    "persistable": grant.persistable,
+                    "persisted_time": grant.persisted_time,
+                })
+            })
+            .collect();
+        if let Ok(bytes) = serde_json::to_vec(&items) {
+            if let Err(error) = std::fs::write(path, bytes) {
+                eprintln!(
+                    "acos: write URI grant state {}: {error}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    /// Record a grant from `from_package` to `target_package`.
+    pub fn grant(
+        &mut self,
+        uri: String,
+        target_package: String,
+        from_package: String,
+        target_user_id: i32,
+        mode: i32,
+    ) {
+        let mode_flags = mode & (MODE_READ | MODE_WRITE);
+        let persistable = mode & MODE_PERSISTABLE != 0;
+        if let Some(existing) = self.grants.iter_mut().find(|grant| {
+            grant.uri == uri
+                && grant.target_package == target_package
+                && grant.target_user_id == target_user_id
+        }) {
+            existing.mode_flags |= mode_flags;
+            existing.persistable |= persistable;
+            existing.from_package = from_package;
+        } else if mode_flags != 0 || persistable {
+            self.grants.push(UriGrant {
+                uri,
+                target_package,
+                from_package,
+                target_user_id,
+                mode_flags,
+                persistable,
+                persisted_time: None,
+            });
+        }
+        self.persist_state();
+    }
+}
+
 /// `android.app.IUriGrantsManager`: URI permission grants held in memory for
 /// the session.
 pub struct UriGrantsService {
     pms: Arc<Mutex<PmsState>>,
-    grants: Vec<UriGrant>,
+    store: Arc<Mutex<UriGrantStore>>,
 }
 
 impl UriGrantsService {
@@ -49,8 +187,20 @@ impl UriGrantsService {
     pub fn new(pms: Arc<Mutex<PmsState>>) -> Self {
         Self {
             pms,
-            grants: Vec::new(),
+            store: Arc::new(Mutex::new(UriGrantStore::new())),
         }
+    }
+
+    /// Create the service over an existing grant table.
+    #[must_use]
+    pub fn with_store(pms: Arc<Mutex<PmsState>>, store: Arc<Mutex<UriGrantStore>>) -> Self {
+        Self { pms, store }
+    }
+
+    /// The session grant table.
+    #[must_use]
+    pub fn store(&self) -> Arc<Mutex<UriGrantStore>> {
+        Arc::clone(&self.store)
     }
 
     fn package_for_uid(&self, uid: i32) -> Option<String> {
@@ -77,7 +227,7 @@ impl UriGrantsService {
         })
     }
 
-    fn write_uri_permission_item(&self, grant: &UriGrant) -> Value {
+    fn write_uri_permission_item(grant: &UriGrant) -> Value {
         let uri = Parcelable::ordered(
             "android.net.Uri",
             vec![Value::Int(1), Value::Str8(Some(grant.uri.clone()))],
@@ -92,7 +242,7 @@ impl UriGrantsService {
         ))
     }
 
-    fn write_granted_item(&self, grant: &UriGrant) -> Value {
+    fn write_granted_item(grant: &UriGrant) -> Value {
         let uri = Parcelable::ordered(
             "android.net.Uri",
             vec![Value::Int(1), Value::Str8(Some(grant.uri.clone()))],
@@ -133,7 +283,11 @@ impl UriGrantsService {
             }
         };
         let requested = mode_flags & (MODE_READ | MODE_WRITE);
-        let matching = self.grants.iter_mut().find(|grant| {
+        let mut store = self
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matching = store.grants.iter_mut().find(|grant| {
             grant.uri == uri
                 && grant.target_package == target
                 && grant.target_user_id == user_id
@@ -156,6 +310,7 @@ impl UriGrantsService {
                 .unwrap_or(0);
             grant.persisted_time = Some(now);
         }
+        store.persist_state();
         write_no_exception(reply);
         Ok(())
     }
@@ -180,7 +335,11 @@ impl UriGrantsService {
             }
         };
         let requested = mode_flags & (MODE_READ | MODE_WRITE);
-        let Some(index) = self.grants.iter().position(|grant| {
+        let mut store = self
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(index) = store.grants.iter().position(|grant| {
             grant.uri == uri
                 && grant.target_package == target
                 && grant.target_user_id == user_id
@@ -195,8 +354,9 @@ impl UriGrantsService {
             )?;
             return Ok(());
         };
-        self.grants[index].persisted_time = None;
-        self.grants[index].persistable = false;
+        store.grants[index].persisted_time = None;
+        store.grants[index].persistable = false;
+        store.persist_state();
         write_no_exception(reply);
         Ok(())
     }
@@ -268,27 +428,16 @@ impl ServiceObject for UriGrantsService {
                 let target_user_id = data.read_int32()?;
                 if let Some(uri) = uri {
                     let from_package = self.package_for_uid(from_uid).unwrap_or_default();
-                    let mode_flags = mode & (MODE_READ | MODE_WRITE);
-                    let persistable = mode & MODE_PERSISTABLE != 0;
-                    if let Some(existing) = self.grants.iter_mut().find(|grant| {
-                        grant.uri == uri
-                            && grant.target_package == target_pkg
-                            && grant.target_user_id == target_user_id
-                    }) {
-                        existing.mode_flags |= mode_flags;
-                        existing.persistable |= persistable;
-                        existing.from_package = from_package;
-                    } else if mode_flags != 0 || persistable {
-                        self.grants.push(UriGrant {
+                    self.store
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .grant(
                             uri,
-                            target_package: target_pkg,
+                            target_pkg,
                             from_package,
                             target_user_id,
-                            mode_flags,
-                            persistable,
-                            persisted_time: None,
-                        });
-                    }
+                            mode,
+                        );
                 }
                 write_no_exception(reply);
                 Ok(true)
@@ -297,6 +446,9 @@ impl ServiceObject for UriGrantsService {
                 let package = read_string(data)?;
                 let user_id = data.read_int32()?;
                 let items = self
+                    .store
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .grants
                     .iter()
                     .filter(|grant| grant.target_user_id == user_id)
@@ -305,7 +457,7 @@ impl ServiceObject for UriGrantsService {
                             .as_deref()
                             .is_none_or(|name| grant.target_package == name)
                     })
-                    .map(|grant| self.write_granted_item(grant))
+                    .map(UriGrantsService::write_granted_item)
                     .collect();
                 self.write_slice(reply, items)?;
                 Ok(true)
@@ -313,12 +465,17 @@ impl ServiceObject for UriGrantsService {
             TX_CLEAR_GRANTED => {
                 let package = read_string(data)?;
                 let user_id = data.read_int32()?;
-                self.grants.retain(|grant| {
+                let mut store = self
+                    .store
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                store.grants.retain(|grant| {
                     grant.target_user_id != user_id
                         || package
                             .as_deref()
                             .is_some_and(|name| grant.target_package != name)
                 });
+                store.persist_state();
                 write_no_exception(reply);
                 Ok(true)
             }
@@ -327,6 +484,9 @@ impl ServiceObject for UriGrantsService {
                 let incoming = data.read_int32()? != 0;
                 let persisted_only = data.read_int32()? != 0;
                 let items = self
+                    .store
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .grants
                     .iter()
                     .filter(|grant| {
@@ -337,12 +497,48 @@ impl ServiceObject for UriGrantsService {
                         }
                     })
                     .filter(|grant| !persisted_only || grant.persisted_time.is_some())
-                    .map(|grant| self.write_uri_permission_item(grant))
+                    .map(UriGrantsService::write_uri_permission_item)
                     .collect();
                 self.write_slice(reply, items)?;
                 Ok(true)
             }
             _ => Ok(false),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persisted_grants_reload_from_state_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "acos-uri-grants-test-{}-{}",
+            std::process::id(),
+            crate::intents::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("grants.json");
+        let mut store = UriGrantStore::new();
+        store.attach_state_file(path.clone()).expect("attach");
+        store.grant(
+            "content://com.android.externalstorage.documents/tree/primary%3AMusic".into(),
+            "org.example.app".into(),
+            "com.android.externalstorage".into(),
+            0,
+            MODE_READ | MODE_WRITE | MODE_PERSISTABLE,
+        );
+        let mut reloaded = UriGrantStore::new();
+        reloaded.attach_state_file(path).expect("reload");
+        assert_eq!(reloaded.grants.len(), 1);
+        assert_eq!(
+            reloaded.grants[0].uri,
+            "content://com.android.externalstorage.documents/tree/primary%3AMusic"
+        );
+        assert_eq!(reloaded.grants[0].target_package, "org.example.app");
+        assert_eq!(reloaded.grants[0].mode_flags, MODE_READ | MODE_WRITE);
+        assert!(reloaded.grants[0].persistable);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

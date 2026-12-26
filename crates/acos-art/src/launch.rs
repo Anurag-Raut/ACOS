@@ -3296,6 +3296,18 @@ pub(crate) fn launch_session(
                 .map_err(Error::Io)?;
         }
     }
+    if app_data_from_env.is_some() {
+        live.picker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .attach_state_file(app_data.join(".acos-picker-trees.json"))
+            .map_err(Error::Io)?;
+        live.uri_grants
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .attach_state_file(app_data.join(".acos-uri-grants.json"))
+            .map_err(Error::Io)?;
+    }
     let shared_mounts = match (crate::shared_mount::helper(), permission_store.as_ref()) {
         (Some(helper), Some(permissions)) => Some((
             helper,
@@ -8882,7 +8894,7 @@ fn session_ctl(
         };
     }
 
-    if matches!(op, "result" | "pick_file") {
+    if matches!(op, "result" | "pick_file" | "pick_tree") {
         // Forget exited processes first. The activity manager is locked before
         // the capture table (a `startActivity` captures under it), never after.
         let exited = secondary.reap(probe_state);
@@ -9014,6 +9026,13 @@ fn session_ctl(
                     })
                 }
             };
+            if target.is_tree_document() {
+                return serde_json::json!({
+                    "ok": false, "cmd": "ctl", "module": module, "op": op,
+                    "code": "BAD_REQUEST",
+                    "error": format!("capture {} is a directory tree request; use `pick_tree`", target.seq),
+                });
+            }
             record_late_ack(&mut state, Some(target.seq), staging, &live.picker, |tag| {
                 secondary.result_staging(tag)
             });
@@ -9163,11 +9182,208 @@ fn session_ctl(
                 "error": write_error,
             })
         }
+        "pick_tree" => {
+            let capture_seq = match parse_capture_seq(args.get("capture_seq")) {
+                Ok(seq) => seq,
+                Err(error) => {
+                    return serde_json::json!({
+                        "ok": false, "cmd": "ctl", "module": module, "op": op,
+                        "code": "BAD_REQUEST", "error": error,
+                    });
+                }
+            };
+            let cancel = args
+                .get("cancel")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let target = match state.picker_target(capture_seq) {
+                Ok(target) => target.clone(),
+                Err(error) => {
+                    return serde_json::json!({
+                        "ok": false, "cmd": "ctl", "module": module, "op": op,
+                        "code": "BAD_REQUEST", "error": error,
+                    })
+                }
+            };
+            if !target.is_tree_document() {
+                return serde_json::json!({
+                    "ok": false, "cmd": "ctl", "module": module, "op": op,
+                    "code": "BAD_REQUEST",
+                    "error": format!(
+                        "capture {} is {}; pick_tree answers only ACTION_OPEN_DOCUMENT_TREE",
+                        target.seq,
+                        target.effective_action()
+                    ),
+                });
+            }
+            record_late_ack(&mut state, Some(target.seq), staging, &live.picker, |tag| {
+                secondary.result_staging(tag)
+            });
+            let destination = match result_destination(&state, Some(target.seq), staging, |tag| {
+                secondary.result_staging(tag)
+            }) {
+                Ok(destination) => destination,
+                Err((code, error)) => {
+                    return serde_json::json!({
+                        "ok": false, "cmd": "ctl", "module": module, "op": op,
+                        "code": code, "error": error,
+                    })
+                }
+            };
+            if cancel {
+                let scripted = match state.script_result_with_flags(
+                    Some(target.seq),
+                    Some(0),
+                    None,
+                    None,
+                    None,
+                    0,
+                    std::collections::BTreeMap::new(),
+                ) {
+                    Ok(scripted) => scripted,
+                    Err(error) => {
+                        return serde_json::json!({
+                            "ok": false, "cmd": "ctl", "module": module, "op": op,
+                            "code": "BAD_REQUEST", "error": error.to_string(),
+                        })
+                    }
+                };
+                let (result, delivered, path, write_error) =
+                    match deliver_scripted_result(
+                        &mut state,
+                        scripted,
+                        &destination,
+                        &live.picker,
+                    ) {
+                        Ok(sent) => sent,
+                        Err((code, error)) => {
+                            return serde_json::json!({
+                                "ok": false, "cmd": "ctl", "module": module, "op": op,
+                                "code": code, "error": error,
+                            })
+                        }
+                    };
+                return serde_json::json!({
+                    "ok": true, "cmd": "ctl", "module": module, "op": op,
+                    "canceled": true,
+                    "capture_seq": target.seq,
+                    "result": result,
+                    "delivered": delivered,
+                    "control_file": path.display().to_string(),
+                    "error": write_error,
+                });
+            }
+            let relative = match tree_pick_relative(args.get("path")) {
+                Ok(relative) => relative,
+                Err(error) => {
+                    return serde_json::json!({
+                        "ok": false, "cmd": "ctl", "module": module, "op": op,
+                        "code": "BAD_REQUEST", "error": error,
+                    })
+                }
+            };
+            {
+                let caller = acos_services::shared_storage::StorageCaller::shell();
+                let mut shared = live.shared.lock().unwrap_or_else(|e| e.into_inner());
+                match shared.stat(&caller, &relative) {
+                    Ok(stat) if stat.is_dir => {}
+                    Ok(_) => {
+                        return serde_json::json!({
+                            "ok": false, "cmd": "ctl", "module": module, "op": op,
+                            "code": "BAD_REQUEST",
+                            "error": format!("shared-storage path {relative:?} is not a directory"),
+                        })
+                    }
+                    Err(code) => {
+                        return serde_json::json!({
+                            "ok": false, "cmd": "ctl", "module": module, "op": op,
+                            "code": "BAD_REQUEST",
+                            "error": format!(
+                                "shared-storage directory {relative:?} is not available: {}",
+                                std::io::Error::from_raw_os_error(code)
+                            ),
+                        })
+                    }
+                }
+            }
+            let entry = {
+                let mut picker = live.picker.lock().unwrap_or_else(|e| e.into_inner());
+                match picker.register_tree(&relative) {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        return serde_json::json!({
+                            "ok": false, "cmd": "ctl", "module": module, "op": op,
+                            "code": "BAD_REQUEST", "error": error.to_string(),
+                        })
+                    }
+                }
+            };
+            let flags = acos_services::intents::FLAG_GRANT_READ_URI_PERMISSION
+                | acos_services::intents::FLAG_GRANT_WRITE_URI_PERMISSION
+                | acos_services::intents::FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                | acos_services::intents::FLAG_GRANT_PREFIX_URI_PERMISSION;
+            let scripted = match state.script_result_with_flags(
+                Some(target.seq),
+                Some(-1),
+                Some(entry.uri.clone()),
+                None,
+                None,
+                flags,
+                std::collections::BTreeMap::new(),
+            ) {
+                Ok(scripted) => scripted,
+                Err(error) => {
+                    return serde_json::json!({
+                        "ok": false, "cmd": "ctl", "module": module, "op": op,
+                        "code": "BAD_REQUEST", "error": error.to_string(),
+                    })
+                }
+            };
+            let granted_package = capture_requester_package(live, &target.origin);
+            if let Some(package) = granted_package.as_deref() {
+                live.uri_grants
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .grant(
+                        entry.uri.clone(),
+                        package.to_string(),
+                        acos_services::external_storage::EXTERNAL_STORAGE_PACKAGE.to_string(),
+                        0,
+                        acos_services::intents::FLAG_GRANT_READ_URI_PERMISSION
+                            | acos_services::intents::FLAG_GRANT_WRITE_URI_PERMISSION
+                            | acos_services::intents::FLAG_GRANT_PERSISTABLE_URI_PERMISSION,
+                    );
+            }
+            let (result, delivered, path, write_error) =
+                match deliver_scripted_result(&mut state, scripted, &destination, &live.picker) {
+                    Ok(sent) => sent,
+                    Err((code, error)) => {
+                        return serde_json::json!({
+                            "ok": false, "cmd": "ctl", "module": module, "op": op,
+                            "code": code, "error": error,
+                        });
+                    }
+                };
+            serde_json::json!({
+                "ok": true, "cmd": "ctl", "module": module, "op": op,
+                "canceled": false,
+                "capture_seq": target.seq,
+                "uri": entry.uri,
+                "document_id": entry.doc_id,
+                "path": entry.relative,
+                "package": granted_package,
+                "flags": flags,
+                "result": result,
+                "delivered": delivered,
+                "control_file": path.display().to_string(),
+                "error": write_error,
+            })
+        }
         other => serde_json::json!({
             "ok": false, "cmd": "ctl", "module": module, "op": other,
             "code": "BAD_REQUEST",
             "error": format!(
-                "intents control op {other:?} does not exist (ops: last, list, clear, result, open_url, pick_file)"
+                "intents control op {other:?} does not exist (ops: last, list, clear, result, open_url, pick_file, pick_tree)"
             ),
         }),
     }
@@ -9187,6 +9403,51 @@ fn pick_file_host_path(args: &serde_json::Value) -> Option<&str> {
     args.get("path")
         .and_then(serde_json::Value::as_str)
         .filter(|p| !p.trim().is_empty())
+}
+
+fn tree_pick_relative(
+    value: Option<&serde_json::Value>,
+) -> std::result::Result<String, String> {
+    let Some(value) = value else {
+        return Ok(String::new());
+    };
+    let Some(raw) = value.as_str() else {
+        return Err("intents.pick_tree `path` must be a string".into());
+    };
+    if raw.trim().is_empty() {
+        return Ok(String::new());
+    }
+    if raw.starts_with('/') {
+        return acos_services::shared_storage::relative(raw)
+            .ok_or_else(|| format!("path {raw:?} is outside /storage/emulated/0"));
+    }
+    let mut parts = Vec::new();
+    for part in raw.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                return Err(format!("path {raw:?} contains `..`"));
+            }
+            other if other.contains('\\') || other.contains('\0') => {
+                return Err(format!("path {raw:?} contains forbidden characters"));
+            }
+            other => parts.push(other),
+        }
+    }
+    Ok(parts.join("/"))
+}
+
+fn capture_requester_package(
+    live: &acos_services::registry::LiveHandles,
+    origin: &acos_services::intents::CaptureOrigin,
+) -> Option<String> {
+    let atms = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+    atms.processes
+        .iter()
+        .find(|process| process.tag == origin.process_tag)
+        .map(|process| process.package_name.clone())
+        .filter(|package| !package.is_empty())
+        .or_else(|| atms.primary_package.clone().filter(|package| !package.is_empty()))
 }
 
 /// Add the pinned PiP snapshot to a tree or screenshot reply. No key is added

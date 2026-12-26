@@ -3166,7 +3166,7 @@ impl ArtSession {
         // own dev-loop control, not a service module.
         if request.get("op").and_then(serde_json::Value::as_str) == Some("ctl") {
             let id = request.get("id").and_then(serde_json::Value::as_str);
-            if matches!(id, Some(REACT_NATIVE_CTL | APP_CTL | "ui")) {
+            if matches!(id, Some(REACT_NATIVE_CTL | APP_CTL | "ui" | "intents")) {
                 let op = request
                     .get("ctl_op")
                     .and_then(serde_json::Value::as_str)

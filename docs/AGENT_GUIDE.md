@@ -2330,7 +2330,12 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   can see no audio, and `UNSUPPORTED_ANDROID_API` after that. `FileObserver` sees
   only the changes of its own process. Two processes that map one file with
   `MAP_SHARED` do not see each other's writes. A file that the agent adds sends no
-  observer message to the app. The directory tree picker is not available.
+  observer message to the app. The directory tree picker is available: fulfill an
+  `ACTION_OPEN_DOCUMENT_TREE` capture with `intents` `pick_tree`
+  (`{path?, cancel?, capture_seq?}`) for a folder under `/storage/emulated/0`.
+  `com.android.externalstorage.documents` serves queries, opens, creates,
+  renames and deletes only inside selected trees. Selected trees and persisted
+  URI grants survive `acos_reset {"scope": "task"}`; a clearing scope drops them.
 * **When the Host allows no FUSE mount** (no `/dev/fuse`, or no unprivileged user
   namespaces, as in many containers), and with the opt-in Host Zygote
   (`ACOS_ART_ZYGOTE=on`), an app sees only a read-only `/storage/emulated/0` with
