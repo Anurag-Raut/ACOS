@@ -1,6 +1,14 @@
 # ACOS — Status
 
-**As of 2026-12-26 (v0.12.0 development, branch `release/0.12.0`)**
+**As of 2026-12-26, HEAD `5656fb5de` (v0.12.0 development, branch `release/0.12.0`)**
+
+## v0.12.0 keyboard and microphone (2026-12-26)
+
+- **Keyboard:** the on-screen keyboard has the height of a real phone (883 px
+  portrait, 686 px landscape at 420 dpi). A touch on it does not reach the app.
+- **Microphone:** apps record silence or a WAV file through `AudioRecord`.
+  `MediaRecorder` and AAudio input do not work yet.
+- **Evidence:** `results/handoff/V012-IME-MIC/REPORT.md`.
 
 ## v0.12 split-APK development (2026-12-25)
 
