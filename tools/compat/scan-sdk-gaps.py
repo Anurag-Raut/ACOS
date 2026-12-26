@@ -267,7 +267,7 @@ def main():
             continue
         missing_calls = [c for c in aidl_calls if c not in handled_methods]
         service_missing = iface not in published_ifaces and iface in tombstone_ifaces
-        if missing_calls or service_missing:
+        if missing_calls or (service_missing and not aidl_calls):
             rows.append({
                 "apk_count": apk_count,
                 "manager": cls,
