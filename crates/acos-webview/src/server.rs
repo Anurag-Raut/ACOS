@@ -2044,6 +2044,7 @@ impl Conn {
                             );
                         }
                     }
+                    "damage" => self.nudge_render(&view, "damage"),
                     "fullscreen.enter" => {
                         self.send_event("fullscreen.enter", json!({"view": view.id}));
                         self.nudge_render(&view, "damage");

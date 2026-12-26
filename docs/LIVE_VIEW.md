@@ -398,7 +398,10 @@ acos view: http://127.0.0.1:54321/?t=<token>
   session from the registry, with a picture of the app in its real shape, the
   name (`device_name` when a person set one, else `app_label` or `package`),
   state, age, package, project dir, client and session id. Stale entries are
-  swept and hidden. Clicking a card opens it.
+  swept and hidden. Clicking a card opens it. The page also follows `#s=<session>`
+  in its address: a `hashchange` opens or switches to the named session (polling
+  for up to 5 s when the session is not listed yet), and an empty or removed
+  hash closes the open session.
 * **Card pictures (`GET /api/thumb/<session_id>`).** The answer is one PNG/JPEG
   frame, or `204` when the session has not produced one. A session somebody
   watches answers with its live frame. Otherwise the hub returns the last frame
@@ -422,6 +425,11 @@ acos view: http://127.0.0.1:54321/?t=<token>
   them, and the feed labels all of them `agent`. The page is ~180 KB of self-contained inline HTML/CSS/JS: no CDN, no
   external request, nothing served from disk, and no path parameter is used as a
   filesystem path (a session id is only matched against the registry).
+* **WebView page changes without a guest frame post.** The WebView page shim
+  watches DOM mutations, load and resize (16 ms throttle) and reports a `damage`
+  WebAPI event. The broker sends `render.invalidated`, so the provider pulls a
+  new frame and the live stream (and screenshots) show CSS or JS changes from a
+  dev-server WebSocket without a page reload.
 * **Look.** The page follows `prefers-color-scheme`; a button switches between
   system, light and dark, and the browser remembers the choice for that origin.
   `Back`, `Home` and `Recents` sit under the device, the other controls beside
@@ -432,19 +440,25 @@ acos view: http://127.0.0.1:54321/?t=<token>
   overlays one transparent `div.<ShortClass>.acos-mirror-node` per visible Android
   view inside `#mirror-dom`, ordered in `z-index` so the smallest/deepest view at
   any point is on top (matching `findDeepestNodeAt`). Each element carries
-  `data-testid` (full Android resource id when present), `role` (derived from the
-  Android class), `aria-label` (class, text or content description, id, bounds,
-  and activity), and `data-android-class` / `data-resource-id` / `data-bounds` /
-  `data-activity`. Long `TextView`s with two or more paragraphs also get one
+  `data-testid` (React Native `testID` when present, else the full Android
+  resource id), `role` (derived from the Android class), `aria-label` (class,
+  text or content description, id, testID, bounds, and activity), and
+  `data-android-class` / `data-resource-id` / `data-bounds` / `data-activity`.
+  Annotate reports the same `testID`; a picked child without its own `testID`
+  inherits the nearest ancestor's `testID`. The guest reads `testID` from the
+  `react_test_id` view tag (resolved by name from the app's resources), or from
+  a view id resource name that is not an Android `pkg:id/name` id. Long `TextView`s with two or more paragraphs also get one
   `role="paragraph"` box per paragraph and one `role="link"` box per line of
   each `ClickableSpan`/`URLSpan`, with `data-kind`, `data-url`, and the URL in
   `aria-label`. Boxes come from the real `android.text.Layout` (lines, scroll,
   padding, gravity, RTL), clipped to the visible part, capped at 64 paragraphs
   and 64 links per view. Link boxes sit above paragraph boxes above the
   `TextView`; the `TextView` stays selectable where no child covers it. The
-  extra tree work runs only for `/api/tree` (`text_boxes: true`), never for
-  normal observe/MCP tree reads. Compose text semantics have no `Layout`, so
-  they get no child boxes. Password field text (`password: true`) and its
+  extra tree work (paragraph/link boxes and React Native `testID`) runs only
+  for `/api/tree` (`text_boxes: true`), never for normal observe/MCP tree reads.
+  Compose text semantics have no `android.text.Layout`, and ACOS has no
+  Compose-specific reading code (only generic `AccessibilityNodeProvider`
+  traversal), so Compose texts get no child boxes. Password field text (`password: true`) and its
   `text_boxes` are never exposed in the DOM or `/api/tree` responses. Refreshes reconcile elements in place by stable
   key (window + class + resource id, or tree path) so picked elements stay
   connected across animations and foreign hover classes (such as Paseo's

@@ -2205,16 +2205,23 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   every request (treat the URL as a secret); frames stop the moment the last tab
   closes. `acos view --once --json` lists the sessions and exits. In **T3 Code**,
   open that URL in the built-in preview pane (paste it in the pane's address
-  bar); no patch or plugin is needed. Long `TextView`s with two or more
+  bar); no patch or plugin is needed. The page follows `#s=<session>` in its
+  address: a `hashchange` opens or switches to the named session (polling up to
+  5 s when it is not listed yet), and an empty or removed hash closes it. The
+  mirror DOM and Annotate report React Native `testID` (`data-testid` prefers
+  `testID` over the Android resource id; Annotate inherits the nearest
+  ancestor's `testID`). Long `TextView`s with two or more
   paragraphs also get one mirror box per paragraph and one per line of each
   `ClickableSpan`/`URLSpan`, with the link text and URL. Boxes come from the
   real `android.text.Layout` (lines, scroll, padding, gravity, RTL), clipped to
   the visible part, capped at 64 paragraphs and 64 links per view. Link boxes
   sit above paragraph boxes above the `TextView`; the `TextView` stays
-  selectable where no child covers it. The extra tree work runs only for the
-  live view's tree request; normal `acos observe` and `acos_observe_tree`
-  output is unchanged. Compose text semantics have no `Layout`, so they get no
-  child boxes.
+  selectable where no child covers it. The extra tree work (`testID` and text
+  boxes) runs only for the live view's tree request; normal `acos observe` and
+  `acos_observe_tree` output is unchanged. Compose text semantics have no
+  `android.text.Layout`, and ACOS has no Compose-specific reading code (only
+  generic `AccessibilityNodeProvider` traversal), so Compose texts get no child
+  boxes.
 * **The MCP session tools run real ART by default.** On the first session tool
   call the server starts its **own** private `acos serve --engine art` on a
   private socket under `$XDG_RUNTIME_DIR/acos/mcp-<pid>-…/` and forwards
@@ -2605,9 +2612,19 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   which the provider sends: loopback `http` requests (`127.0.0.1`, `localhost`,
   `::1`) are paused and answered by the provider's `req.intercept` handler,
   which fetches them inside the guest network namespace with a raw HTTP/1.1
-  socket and returns `action: continue` when the guest cannot reach the address,
-  so the engine fetches it directly. Without this flag the broker lets the
-  engine request loopback URLs directly.
+  socket. With `network: real` and the host port closed, the request fails with
+  `net::ERR_CONNECTION_REFUSED` (no fallback to the Host engine network). When
+  the `network` module is off (only `lo` is up), a failed guest connect returns
+  `action: continue` so the engine fetches the loopback URL directly. The
+  WebSocket handshake still uses the engine's Host network, not the guest
+  host-port path. Without this flag the broker lets the engine request loopback
+  URLs directly.
+
+  A WebView page that changes DOM, CSS or JS without a guest frame post (for
+  example a dev-server WebSocket live reload) reports a `damage` WebAPI event
+  from an injected MutationObserver (16 ms throttle, also on load and resize).
+  The broker sends `render.invalidated`, so the provider pulls a new frame and
+  the live view and screenshots show the change without a page reload.
 
   Main-frame document requests in a served view are paused by `Fetch` until
   `nav.shouldOverride` answers: a denied navigation fails with `net::ERR_ABORTED`
