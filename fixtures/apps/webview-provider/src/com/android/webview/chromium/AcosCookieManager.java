@@ -10,6 +10,7 @@ public final class AcosCookieManager extends CookieManager {
     private static final String TAG = "ACOSWvCookie";
     private final WebViewChromiumFactoryProvider mProvider;
     private volatile boolean mAcceptCookie = true;
+    private volatile boolean mAcceptFileSchemeCookies;
 
     AcosCookieManager(WebViewChromiumFactoryProvider provider) {
         mProvider = provider;
@@ -175,6 +176,18 @@ public final class AcosCookieManager extends CookieManager {
         } catch (RuntimeException e) {
             Log.w(TAG, "removeExpiredCookie failed: " + e);
         }
+    }
+
+    public boolean hasCookies(boolean privateBrowsing) {
+        return hasCookies();
+    }
+
+    protected boolean allowFileSchemeCookiesImpl() {
+        return mAcceptFileSchemeCookies;
+    }
+
+    protected void setAcceptFileSchemeCookiesImpl(boolean accept) {
+        mAcceptFileSchemeCookies = accept;
     }
 
     @Override

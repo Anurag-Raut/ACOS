@@ -8,6 +8,10 @@
 // request for the W0 counted resources is counted server-side.
 
 const http = require('http');
+const https = require('https');
+const fs = require('fs');
+const path = require('path');
+const { execFileSync } = require('child_process');
 
 const JS_MARKER = 'ACOS_W0_MARKER_JS_918273';
 const CSS_MARKER = 'ACOS_W0_MARKER_CSS_918273';
@@ -114,6 +118,60 @@ const server = http.createServer((req, res) => {
     res.end();
     return;
   }
+  if (path === '/probe-icon.png') {
+    count(path);
+    const redPng = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAH0lEQVR4nGP8z8DwnwEIwDiqgeG/EQ0Mo2EwDAAAG80C/6mN5g8AAAAASUVORK5CYII=',
+      'base64'
+    );
+    send(res, 200, 'image/png', { 'Cache-Control': 'no-store' }, redPng);
+    return;
+  }
+  if (path === '/icon-page') {
+    send(
+      res,
+      200,
+      'text/html; charset=utf-8',
+      { 'Cache-Control': 'no-store' },
+      '<!doctype html><head><title>Icons</title>'
+        + '<link rel="icon" href="/probe-icon.png">'
+        + '<link rel="apple-touch-icon" href="/apple-icon.png">'
+        + '<link rel="apple-touch-icon-precomposed" href="/apple-pre.png">'
+        + '</head><body>icon page ok</body>'
+    );
+    return;
+  }
+  if (path === '/no-icon') {
+    send(
+      res,
+      200,
+      'text/html; charset=utf-8',
+      { 'Cache-Control': 'no-store' },
+      '<!doctype html><head><title>Plain</title></head><body>plain page ok</body>'
+    );
+    return;
+  }
+  if (path === '/auth-secret') {
+    const auth = req.headers.authorization || '';
+    const expected = 'Basic ' + Buffer.from('ada:ada').toString('base64');
+    if (auth === expected) {
+      send(res, 200, 'text/html; charset=utf-8', { 'Cache-Control': 'no-store' },
+        '<!doctype html><title>Unlocked</title><body>secret ok ada</body>');
+    } else {
+      send(res, 401, 'text/html; charset=utf-8', {
+        'WWW-Authenticate': 'Basic realm="Vault"',
+        'Cache-Control': 'no-store',
+      }, '<!doctype html><body>denied 401</body>');
+    }
+    return;
+  }
+  if (path === '/auth-cancel') {
+    send(res, 401, 'text/html; charset=utf-8', {
+      'WWW-Authenticate': 'Basic realm="Locked"',
+      'Cache-Control': 'no-store',
+    }, '<!doctype html><body>locked 401</body>');
+    return;
+  }
   const resource = resources[path];
   if (resource) {
     count(path);
@@ -132,7 +190,42 @@ server.listen(port, '127.0.0.1', () => {
   process.stderr.write(`webview-cache devserver listening on 127.0.0.1:${port}\n`);
 });
 
+let tlsServer = null;
+try {
+  const tlsDir = fs.mkdtempSync(path.join(process.cwd(), '.tls-'));
+  const keyPath = path.join(tlsDir, 'key.pem');
+  const certPath = path.join(tlsDir, 'cert.pem');
+  try {
+    execFileSync('openssl', [
+      'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+      '-keyout', keyPath, '-out', certPath,
+      '-days', '1', '-subj', '/CN=acos-tls-probe.invalid',
+    ], { stdio: 'ignore' });
+    const key = fs.readFileSync(keyPath, 'utf8');
+    const cert = fs.readFileSync(certPath, 'utf8');
+    tlsServer = https.createServer({ key, cert }, (req, res) => {
+      const reqPath = (req.url || '/').split('?')[0];
+      if (reqPath === '/tls-ok') {
+        send(res, 200, 'text/html; charset=utf-8', { 'Cache-Control': 'no-store' },
+          '<!doctype html><title>TLS OK</title><body>tls secret ok</body>');
+        return;
+      }
+      send(res, 200, 'text/html; charset=utf-8', { 'Cache-Control': 'no-store' },
+        '<!doctype html><title>TLS Cancel</title><body>tls cancel body</body>');
+    });
+    tlsServer.listen(port + 1, '127.0.0.1', () => {
+      process.stderr.write(`webview-cache tls server listening on 127.0.0.1:${port + 1}\n`);
+    });
+  } finally {
+    fs.rmSync(tlsDir, { recursive: true, force: true });
+  }
+} catch (_) {
+}
+
 function stop() {
+  if (tlsServer) {
+    tlsServer.close();
+  }
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 500).unref();
 }

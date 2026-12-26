@@ -113,6 +113,7 @@ fn gate_config(session_dir: &Path, broker_socket: &Path, log: &Path) -> GateConf
         idle_shutdown: Some(Duration::from_secs(300)),
         log: Some(log.to_path_buf()),
         spawn_wait: acos_webview::gate::SPAWN_WAIT,
+        unsupported_log: None,
     }
 }
 

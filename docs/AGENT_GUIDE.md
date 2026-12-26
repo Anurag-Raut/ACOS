@@ -2459,7 +2459,7 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   | `CookieManager` (singleton) | `setAcceptCookie(bool)`, `setAcceptThirdPartyCookies(view, bool)`, `setCookie`, `getCookie`, `removeAllCookies`, `removeAllCookie`, `removeSessionCookies`, `removeSessionCookie`, `removeExpiredCookie`, `hasCookies`, `flush` | mapped to the session's Chromium `BrowserContext` through `Storage.*Cookies` with the context id. `setAcceptThirdPartyCookies` defaults to `false` and is applied per view/target (measured isolated across two Sessions on one shared engine with `Network.setCookieControls`; `Network.enable` is called once per view only when a network/cookie setting needs it). `setCookie` parses RFC 1123/850/asctime HTTP-date `Expires=` with `Max-Age` taking precedence; `hasCookies` ignores expired cookies; `parse_cookie_url` strips ports from bracketed IPv6 hosts; cookie ops on a stale engine generation return `NO_VIEW`. `setAcceptCookie(false)` applies to every page, popup and later WebView of the Session, and never to another Session: requests carry no cookie (the engine writes an empty `Cookie:` header), `Set-Cookie` is discarded, `document.cookie` and `cookieStore` read empty and `navigator.cookieEnabled` is `false`. The app's own `setCookie`/`getCookie`/remove calls keep working on the stored cookies, as on Android, and `setAcceptCookie(true)` gives them back to open pages without a reload. While cookies are off, the features whose requests the engine cannot strip are refused: WebSocket (the page gets an `error` event), and service worker, shared worker, nested worker and speculation rules (`NotSupportedError` with `ACOS UNSUPPORTED: …`, or no request). `setAcceptCookie(false)` itself throws with `UNSUPPORTED` when a service or shared worker already started in the Session. The context is ephemeral, so `flush()` is a no-op that reports `persisted: false, ephemeral: true` |
   | `canGoBack`, `canGoForward`, `goBack`, `goForward`, `copyBackForwardList` | — | `view.history` wire op over CDP `Page.getNavigationHistory` / `navigateToHistoryEntry`; the initial `about:blank` entry is hidden when real history exists. `copyBackForwardList()` returns a read-only `WebBackForwardList` of the engine entries (URL, title, current index and item; out-of-range `getItemAtIndex` returns `null`; `getOriginalUrl` returns the entry URL and `getFavicon` returns `null`) |
   | `getProgress` | — | progress is `10` when the new page starts and `100` when it is finished, and `onProgressChanged` gets both; `loadUrl`/`loadData` before layout are queued until `view.create` (never `NO_VIEW`); navigation tickets order only the `Page.navigate` command dispatch, not the load-completion wait, so a later explicit load starts promptly behind a stalled initial popup or `view.create` URL and wins, while two app `loadUrl`/`loadData` calls stay serialised as in stock WebView |
-  | `WebViewDatabase` (singleton) | — | the provider saves no form data or passwords: `hasFormData` and `hasUsernamePassword` answer `false`. HTTP-auth credentials that the app sets are kept for the life of the process and given back; the engine does not use them |
+  | `WebViewDatabase` (singleton) | — | the provider saves no form data or passwords: `hasFormData` and `hasUsernamePassword` answer `false`. HTTP-auth credentials that the app sets are kept for the life of the process and returned to `getHttpAuthUsernamePassword` (for use in `onReceivedHttpAuthRequest`) |
   | `WebViewFactoryProvider.Statics` | — | `getDefaultUserAgent` returns the shared engine UA; `findAddress` returns `null`; `setWebContentsDebuggingEnabled` accepted; `clearClientCertPreferences` runs its callback; `parseFileChooserResult` uses stock intent parsing; safe-browsing `initSafeBrowsing`/`setSafeBrowsingWhitelist` answer `false`; `getSafeBrowsingPrivacyPolicyUrl` returns a non-null policy URL. `getWebViewClassLoader` returns the provider class loader, so `WebViewFeature.isFeatureSupported` answers `false` honestly |
 
   The rest of the `WebView` API works as on Android, with these limits:
@@ -2469,14 +2469,14 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   | Size | `getContentHeight`, `getContentWidth`, `getScale`, `wrap_content`, a WebView that is not attached yet | — |
   | Drawing | `postVisualStateCallback`, `onPageCommitVisible`, `capturePicture` | the picture is the last frame |
   | Loading | extra headers, `postUrl`, `loadDataWithBaseURL` with the base URL as the origin and the history URL in `getUrl()`, `javascript:` URLs, `saveWebArchive` | — |
-  | Callbacks | page start, progress, title, console, resources, HTTP errors, `onReceivedError`, visited history, scale, close window, alert / confirm / prompt / before-unload dialogs | no SSL error, HTTP-auth or client-certificate callbacks, no favicon |
+  | Callbacks | page start, progress, title, console, resources, HTTP errors, `onReceivedError`, visited history, scale, close window, alert / confirm / prompt / before-unload dialogs, `onShowFileChooser` (`content://` and `file://` URIs), `onGeolocationPermissionsShowPrompt` / `HidePrompt` + `GeolocationPermissions` (reads from Session `location` module), `onPermissionRequest` / `onPermissionRequestCanceled` (`getUserMedia`; grants without a capture device return `NotFoundError`, never fake media), `onShowCustomView` / `onHideCustomView` (`element.requestFullscreen`), `onReceivedHttpAuthRequest` (`HttpAuthHandler` proceed/cancel/useHttpAuthUsernamePassword), `onReceivedSslError` (`SslErrorHandler` proceed/cancel, `SslError` primary error/url/X.509 certificate), `onReceivedIcon` / `onReceivedTouchIconUrl` / `getFavicon` (favicon downloads start at the first `WebIconDatabase.open`, provider-wide; before open a page with a declared icon makes no icon request and reports only its touch icon URLs) | no client-certificate callback |
   | History | `saveState`, `restoreState`, `clearHistory`, `goBackOrForward` | restored entries load again from the network |
   | JavaScript | interface results keep their type; `evaluateJavascript` | — |
   | Input | hardware keys, mouse wheel, long press, the View's own focus | — |
   | Find | `findAllAsync`, `findNext`, `clearMatches` | a match must be inside one text node; no `showFindDialog` |
-  | Timers | `onPause` stops frames | `pauseTimers` does not stop the timers of the page |
+  | Timers | `pauseTimers` and `resumeTimers` stop and restart `setTimeout`, `setInterval` and `requestAnimationFrame` in every WebView of one Session, including existing frames, cross-origin frames, new WebViews and pages created while paused, with pending delays keeping their remaining time; another Session is unaffected; the provider queues the wire call off the UI thread in call order; the shim is invisible to pages with no enumerable globals or pause marker and keeps native timer metadata (`name`, `length`, property descriptors and `toString` text); `onPause` stops frames | layout, HTML parsing, CSS transitions and animations, media, `Worker` timers and engine-internal timers are not paused (the pinned Chromium has no page timer-pause primitive); a pause or resume on a page blocked by a JavaScript dialog, HTTP auth or TLS error returns an honest error instead of blocking |
   | Storage | `WebStorage` delete and usage | no `getOrigins` |
-  | Not available | — | file chooser, geolocation prompt, permission requests, full screen, printing, translation, tracing |
+  | Not available | — | printing, translation, tracing |
 
   The guest wire `hello` is bound to the connection's gate-assigned Session: a
   non-empty `session` that differs is rejected with `BAD_REQUEST` and a later
@@ -2484,44 +2484,66 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   same connection's greeting) still works. `view.create` accepts an optional
   `javascriptInterfaces` object (`{name: [method,…]}`) so pre-registered
   interfaces are installed on the new document before the first popup page or
-  initial navigation runs.
+  initial navigation runs. `view.create` also accepts `loopbackIntercepts: true`,
+  which the provider sends: loopback `http` requests (`127.0.0.1`, `localhost`,
+  `::1`) are paused and answered by the provider's `req.intercept` handler,
+  which fetches them inside the guest network namespace with a raw HTTP/1.1
+  socket and returns `action: continue` when the guest cannot reach the address,
+  so the engine fetches it directly. Without this flag the broker lets the
+  engine request loopback URLs directly.
 
-  Stored-only because the engine already behaves that way (accepted value; the opposite
-  value throws): `setAllowContentAccess(false)`, `setAllowUniversalAccessFromFileURLs(false)`,
-  `setGeolocationEnabled(false)`,
-  `setSafeBrowsingEnabled(false)`,
-  `setDatabaseEnabled(false)`,
-  `setMediaPlaybackRequiresUserGesture(true)`,
-  `setLayoutAlgorithm(NORMAL)`, `setNeedInitialFocus(true)`, `setOffscreenPreRaster(false)`.
-  `setDisabledActionModeMenuItems` accepts and stores any value (there is no action-mode menu
-  to disable). The API-34 deprecated/no-op setters accept and store any value:
-  `setSavePassword`, `setSaveFormData`, `setLightTouchEnabled`, `setEnableSmoothTransition`,
-  `setRenderPriority`, `setPluginState`, `setDatabasePath`, `setGeolocationDatabasePath`,
-  `setDefaultZoom`.
+  Main-frame document requests in a served view are paused by `Fetch` until
+  `nav.shouldOverride` answers: a denied navigation fails with `net::ERR_ABORTED`
+  without committing or entering history, and an allowed navigation continues
+  before `shouldInterceptRequest`. Explicit app loads skip the override
+  callback, and `view.history` back/forward stops pausing documents for that
+  navigation.
 
-  Rejected values (structured `UnsupportedOperationException` naming the setter and value):
-  the opposite polarity of the stored-only setters above (`setAllowContentAccess(true)`,
-  `setAllowUniversalAccessFromFileURLs(true)`,
-  `setGeolocationEnabled(true)`, `setSafeBrowsingEnabled(true)`,
-  `setDatabaseEnabled(true)`, `setMediaPlaybackRequiresUserGesture(false)`,
-  `setMixedContentMode` other than 0, 1 or 2,
-  `setLayoutAlgorithm` other than `NORMAL`, `setNeedInitialFocus(false)`,
-  `setOffscreenPreRaster(true)`); `setCacheMode` other than -1 or 2;
-  `setTextZoom(<= 0)`; `setMinimumFontSize`, `setMinimumLogicalFontSize`,
-  `setDefaultTextEncodingName` (always); `CookieManager.setAcceptCookie(false)` after a service or
-  shared worker started; and a second,
-  different font-family change after `Page.setFontFamilies` was applied to that WebView.
+  `WebSettings` parity: a `WebSettings` setter never crashes an app with
+  `UnsupportedOperationException` when the Android 14 emulator accepts the call.
+  Defaults match Chromium `AwSettings` on API 34: `getDefaultTextEncodingName() == "UTF-8"`,
+  `getMinimumFontSize() == 8`, `getMinimumLogicalFontSize() == 8`,
+  `getDefaultFontSize() == 16`, `getDefaultFixedFontSize() == 13`,
+  `getLayoutAlgorithm() == NARROW_COLUMNS`, `getDomStorageEnabled() == false`,
+  `getAllowContentAccess() == true`, `getAllowFileAccess() == false`,
+  `getMediaPlaybackRequiresUserGesture() == true`, `getMixedContentMode() == MIXED_CONTENT_NEVER_ALLOW`,
+  `getSafeBrowsingEnabled()` follows the manifest meta-data (default `true`).
+  Invalid `setLayoutAlgorithm(null)` throws `IllegalArgumentException`, and
+  `setBlockNetworkLoads(false)` without `INTERNET` permission throws `SecurityException`,
+  matching Android 14.
 
-  Engine-default getters: `getDefaultTextEncodingName() == "windows-1252"`,
-  `getMinimumFontSize() == 0`, `getMinimumLogicalFontSize() == 0`,
-  `getLayoutAlgorithm() == NORMAL`, `getDefaultFixedFontSize() == 13`. The provider's
-  `getDomStorageEnabled()` defaults to `true` (the engine has DOM storage enabled; AOSP's
-  `WebSettings` API default is `false`), and `setDomStorageEnabled(false)` replays after
-  `view.create` when set before create. DOM-storage caveats: disabling takes effect
-  immediately and on every new document/iframe via the injected getters; `delete window.localStorage`
-  cannot restore it; another same-origin WebView with DOM storage enabled is unaffected, but
-  cross-window `storage` events from it are not suppressed; re-enabling takes effect only on
-  the next navigation.
+  Real per-view engine behaviour: `setTextZoom` (> 0), `setDefaultTextEncodingName`
+  (injects `charset` when header, BOM, and `<meta charset>` omit it),
+  `setCacheMode` (`LOAD_DEFAULT`, `LOAD_NO_CACHE`, `LOAD_CACHE_ONLY`),
+  `setMixedContentMode` (0, 1, 2; out-of-range treated as never allow),
+  `setAllowContentAccess` (`content://` via `ContentResolver`),
+  `setAllowFileAccess`, `setAllowFileAccessFromFileURLs`,
+  `setAllowUniversalAccessFromFileURLs` (per-view CORS headers for `file://` documents only),
+  `setMediaPlaybackRequiresUserGesture` (per-view user activation when `false`),
+  `setDomStorageEnabled`, `setJavaScriptEnabled`, font sizes and first font-family apply,
+  viewport and image/network blocking.
+
+  No visible effect on Android 14 (accepted and returned by getters): `setDatabaseEnabled`
+  (WebSQL removed; getter returns `false`), `setSafeBrowsingEnabled`, `setOffscreenPreRaster`,
+  `setLayoutAlgorithm(NORMAL | SINGLE_COLUMN | NARROW_COLUMNS)` (deprecated layout modes;
+  Chromium 157 only uses the value to enable text autosizing for `TEXT_AUTOSIZING`),
+  and the deprecated setters (`setSavePassword`, `setSaveFormData`, `setLightTouchEnabled`,
+  `setEnableSmoothTransition`, `setRenderPriority`, `setPluginState`, `setDatabasePath`,
+  `setGeolocationDatabasePath`, `setDefaultZoom`).
+
+  Honest per-view limitations (accepted, returned by getters, and logged once per view to
+  logcat and the Session's `unsupported.jsonl` with `kind: "webview_limitation"`):
+  `setMinimumFontSize`, `setMinimumLogicalFontSize`, `setNeedInitialFocus`,
+  `setDisabledActionModeMenuItems` (non-zero), `setTextZoom` (<= 0),
+  `setCacheMode(LOAD_CACHE_ELSE_NETWORK)` (expired entries are not served without revalidation),
+  `setBuiltInZoomControls(true)` with `setDisplayZoomControls(true)` (no on-screen zoom buttons),
+  `setLayoutAlgorithm(TEXT_AUTOSIZING)` (text autosizing is not enabled),
+  and a second different font-family change after `Page.setFontFamilies` was applied.
+  `CookieManager.setAcceptCookie(false)` after a service or shared worker started still throws.
+  DOM-storage caveats: disabling takes effect immediately and on every new document/iframe
+  via the injected getters; `delete window.localStorage` cannot restore it; another
+  same-origin WebView with DOM storage enabled is unaffected, but cross-window `storage`
+  events from it are not suppressed; re-enabling takes effect only on the next navigation.
 
   Visibility is provider-side only: hiding a WebView stops the provider pulling frames, and
   the broker's `view.setVisibility` changes no engine state. Its reply reports

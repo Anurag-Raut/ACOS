@@ -1,0 +1,65 @@
+version: 1
+name: webview-file-chooser
+description: >-
+  File chooser: onShowFileChooser receives FileChooserParams, content:// and file:// URIs become File objects with name/type/bytes, cancel and returning false leave no selection.
+app: fixtures/build/apps/webview-api-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 768
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webviewapi/.MainActivity
+      extras: {arm: filechooser}
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "chooser ready"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Pick Single"}}
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "chooser 1 mode=0 accept=[text/plain, .json] capture=true title=Pick doc hint=null action=android.intent.action.GET_CONTENT type=*/* extraMimes=[text/plain, application/json] multi=false"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "parse ok=1 cancel=null"}
+      timeout_ms: 20000
+  - wait_for:
+      selector: {text: {contains: "single content-note.txt|text/plain|hello from content"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Pick Multi"}}
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "chooser 2 mode=1 accept=[text/plain] capture=false title=null hint=null action=android.intent.action.GET_CONTENT type=text/plain extraMimes=none multi=true"}
+      timeout_ms: 20000
+  - wait_for:
+      selector: {text: {contains: "multi content-note.txt|text/plain|hello from content;local.json|application/json|{\"ok\":true}"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Pick Cancel"}}
+  - wait_for:
+      selector: {text: {contains: "cancel 0"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Pick Reject"}}
+  - wait_for:
+      selector: {text: {contains: "reject 0"}}
+      timeout_ms: 20000

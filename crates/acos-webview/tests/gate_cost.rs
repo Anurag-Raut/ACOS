@@ -95,6 +95,7 @@ fn a_session_that_never_connects_pays_a_socket_and_a_thread() {
             idle_shutdown: None,
             log: None,
             spawn_wait: Duration::from_millis(200),
+            unsupported_log: None,
         })
         .expect("gate start");
         starts.push(t0.elapsed());

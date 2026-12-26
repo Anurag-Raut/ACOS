@@ -30,6 +30,516 @@ pub(super) struct MainRequests {
 
 const MAX_DOCUMENTS: usize = 16;
 
+const TIMERS_SHIM_SOURCE: &str = r#"
+(() => {
+  if (Object.prototype.hasOwnProperty.call(window, '__acosSetTimersPaused')) return;
+  const getDesc = Object.getOwnPropertyDescriptor;
+  const setProp = Object.defineProperty;
+  const getProto = Object.getPrototypeOf;
+  const slice = Array.prototype.slice;
+  const nativeToString = Function.prototype.toString;
+  const nativeEval = eval;
+  const toNumber = (value) => +value;
+  const now = performance.now.bind(performance);
+  const texts = new WeakMap();
+  const originalToStringDesc = getDesc(Function.prototype, 'toString');
+  const patchedToString = ({ toString() {
+    const text = texts.get(this);
+    return text !== undefined ? text : nativeToString.call(this);
+  } }).toString;
+  setProp(patchedToString, 'name', { value: nativeToString.name, configurable: true });
+  setProp(patchedToString, 'length', { value: nativeToString.length, configurable: true });
+  texts.set(patchedToString, nativeToString.call(nativeToString));
+  setProp(Function.prototype, 'toString', {
+    value: patchedToString,
+    writable: originalToStringDesc.writable,
+    enumerable: originalToStringDesc.enumerable,
+    configurable: originalToStringDesc.configurable,
+  });
+  const names = [
+    'setTimeout',
+    'setInterval',
+    'clearTimeout',
+    'clearInterval',
+    'requestAnimationFrame',
+    'cancelAnimationFrame',
+  ];
+  const natives = {};
+  for (const name of names) {
+    if (typeof window[name] === 'function') natives[name] = window[name];
+  }
+  const make = (native, impl) => {
+    const wrapper = ({ call(...args) { return impl(this, args); } }).call;
+    setProp(wrapper, 'name', { value: native.name, configurable: true });
+    setProp(wrapper, 'length', { value: native.length, configurable: true });
+    texts.set(wrapper, nativeToString.call(native));
+    return wrapper;
+  };
+  const install = (name, wrapper) => {
+    let owner = window;
+    let desc = getDesc(owner, name);
+    while (!desc && owner) {
+      owner = getProto(owner);
+      if (owner) desc = getDesc(owner, name);
+    }
+    if (!owner || !desc || !('value' in desc)) return;
+    setProp(owner, name, {
+      value: wrapper,
+      writable: desc.writable,
+      enumerable: desc.enumerable,
+      configurable: desc.configurable,
+    });
+  };
+  if (!natives.setTimeout || !natives.setInterval || !natives.clearTimeout || !natives.clearInterval) {
+    return;
+  }
+  const origSetTimeout = natives.setTimeout.bind(window);
+  const origClearTimeout = natives.clearTimeout.bind(window);
+  const origRAF = natives.requestAnimationFrame
+    ? natives.requestAnimationFrame.bind(window)
+    : null;
+  const origCAF = natives.cancelAnimationFrame
+    ? natives.cancelAnimationFrame.bind(window)
+    : null;
+  let paused = false;
+  let nextTimerId = 1;
+  let nextRafId = 1;
+  const timers = new Map();
+  const rafs = new Map();
+  const requireWindow = (self) => {
+    if (self !== window) throw new TypeError('Illegal invocation');
+  };
+  const prepareHandler = (handler) => {
+    if (typeof handler === 'function') return { callable: true, fn: handler };
+    return { callable: false, script: '' + handler };
+  };
+  const runHandler = (handler, args) => {
+    if (handler.callable) {
+      handler.fn.apply(window, args);
+    } else {
+      nativeEval(handler.script);
+    }
+  };
+  const toLong = (value) => {
+    const number = toNumber(value);
+    const int = number | 0;
+    return int < 0 ? 0 : int;
+  };
+  const scheduleEntry = (id, entry) => {
+    const delay = entry.remaining;
+    entry.fireAt = now() + delay;
+    entry.nativeId = origSetTimeout(() => {
+      if (timers.get(id) !== entry || paused) return;
+      entry.nativeId = null;
+      if (entry.kind === 'timeout') {
+        timers.delete(id);
+        runHandler(entry.handler, entry.args);
+      } else {
+        entry.remaining = entry.delay;
+        try {
+          runHandler(entry.handler, entry.args);
+        } finally {
+          if (timers.get(id) === entry && !paused && entry.nativeId === null) {
+            scheduleEntry(id, entry);
+          }
+        }
+      }
+    }, delay);
+  };
+  const scheduleRafEntry = (id, entry) => {
+    if (!origRAF) return;
+    entry.nativeId = origRAF((timestamp) => {
+      if (rafs.get(id) !== entry || paused) return;
+      rafs.delete(id);
+      entry.nativeId = null;
+      entry.handler.fn.apply(window, [timestamp]);
+    });
+  };
+  const schedule = (self, args, kind) => {
+    requireWindow(self);
+    const handler = prepareHandler(args[0]);
+    const delay = toLong(args[1]);
+    const extra = slice.call(args, 2);
+    const id = nextTimerId++;
+    const entry = {
+      kind,
+      handler,
+      args: extra,
+      delay,
+      remaining: delay,
+      fireAt: 0,
+      nativeId: null,
+    };
+    timers.set(id, entry);
+    if (!paused) scheduleEntry(id, entry);
+    return id;
+  };
+  const cancelTimer = (self, args) => {
+    requireWindow(self);
+    const key = toNumber(args[0]) | 0;
+    const entry = timers.get(key);
+    if (!entry) return;
+    timers.delete(key);
+    if (entry.nativeId !== null) {
+      const nativeId = entry.nativeId;
+      entry.nativeId = null;
+      origClearTimeout(nativeId);
+    }
+  };
+  const scheduleRaf = (self, args) => {
+    requireWindow(self);
+    const fn = args[0];
+    if (typeof fn !== 'function') return origRAF(fn);
+    const id = nextRafId++;
+    const entry = { handler: { fn }, nativeId: null };
+    rafs.set(id, entry);
+    if (!paused) scheduleRafEntry(id, entry);
+    return id;
+  };
+  const cancelRaf = (self, args) => {
+    requireWindow(self);
+    const key = toNumber(args[0]) | 0;
+    const entry = rafs.get(key);
+    if (!entry) return;
+    rafs.delete(key);
+    if (entry.nativeId !== null) {
+      const nativeId = entry.nativeId;
+      entry.nativeId = null;
+      origCAF(nativeId);
+    }
+  };
+  const setPaused = (next) => {
+    const want = !!next;
+    if (want !== paused) {
+      if (want) {
+        paused = true;
+        const at = now();
+        for (const [id, entry] of Array.from(timers.entries())) {
+          if (timers.get(id) !== entry) continue;
+          if (entry.nativeId !== null) {
+            const nativeId = entry.nativeId;
+            entry.nativeId = null;
+            origClearTimeout(nativeId);
+            const remaining = entry.fireAt - at;
+            entry.remaining = remaining > 0 ? remaining : 0;
+          }
+        }
+        if (origCAF) {
+          for (const [id, entry] of Array.from(rafs.entries())) {
+            if (rafs.get(id) !== entry) continue;
+            if (entry.nativeId !== null) {
+              const nativeId = entry.nativeId;
+              entry.nativeId = null;
+              origCAF(nativeId);
+            }
+          }
+        }
+      } else {
+        paused = false;
+        for (const [id, entry] of Array.from(timers.entries())) {
+          if (timers.get(id) === entry && entry.nativeId === null && !paused) {
+            scheduleEntry(id, entry);
+          }
+        }
+        for (const [id, entry] of Array.from(rafs.entries())) {
+          if (rafs.get(id) === entry && entry.nativeId === null && !paused) {
+            scheduleRafEntry(id, entry);
+          }
+        }
+      }
+    }
+    const frames = window.frames;
+    for (let i = 0; i < frames.length; i++) {
+      try {
+        const child = frames[i];
+        if (!child) continue;
+        const fn = child.__acosSetTimersPaused;
+        if (typeof fn === 'function') fn(want);
+      } catch (_) {}
+    }
+    return paused;
+  };
+  install('setTimeout', make(natives.setTimeout, (self, args) => schedule(self, args, 'timeout')));
+  install('setInterval', make(natives.setInterval, (self, args) => schedule(self, args, 'interval')));
+  install('clearTimeout', make(natives.clearTimeout, cancelTimer));
+  install('clearInterval', make(natives.clearInterval, cancelTimer));
+  if (origRAF && origCAF) {
+    install('requestAnimationFrame', make(natives.requestAnimationFrame, scheduleRaf));
+    install('cancelAnimationFrame', make(natives.cancelAnimationFrame, cancelRaf));
+  }
+  setProp(window, '__acosSetTimersPaused', {
+    value: setPaused,
+    writable: false,
+    enumerable: false,
+    configurable: false,
+  });
+})();
+"#;
+
+const TIMERS_PAUSED_SOURCE: &str = "if (typeof window.__acosSetTimersPaused === 'function') window.__acosSetTimersPaused(true);";
+const TIMERS_RESUMED_SOURCE: &str = "if (typeof window.__acosSetTimersPaused === 'function') window.__acosSetTimersPaused(false);";
+const TIMERS_CALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+const GEOLOCATION_SHIM_SOURCE: &str = r#"
+(() => {
+  if (window.__acosWebApiGeo) return;
+  const pending = new Map();
+  let nextId = 1;
+  const send = (msg) => {
+    if (typeof window.__acos_webapi === 'function') {
+      window.__acos_webapi(JSON.stringify(msg));
+    }
+  };
+  const makeError = (code, message) => ({
+    code,
+    message: message || '',
+    PERMISSION_DENIED: 1,
+    POSITION_UNAVAILABLE: 2,
+    TIMEOUT: 3,
+  });
+  const start = (watch, success, error, options) => {
+    if (typeof success !== 'function') {
+      throw new TypeError("Failed to execute on 'Geolocation': parameter 1 is not of type 'Function'.");
+    }
+    const id = nextId++;
+    const opts = options || {};
+    const entry = {
+      watch,
+      success,
+      error: typeof error === 'function' ? error : null,
+      timer: null,
+    };
+    if (typeof opts.timeout === 'number' && Number.isFinite(opts.timeout) && opts.timeout >= 0) {
+      entry.timer = setTimeout(() => {
+        if (!pending.has(id)) return;
+        if (!watch) pending.delete(id);
+        send({ kind: 'geo.cancel', id });
+        if (entry.error) entry.error(makeError(3, 'Position acquisition timed out'));
+      }, opts.timeout);
+    }
+    pending.set(id, entry);
+    send({
+      kind: 'geo.request',
+      id,
+      watch,
+      origin: self.origin,
+      href: location.href,
+      secure: !!window.isSecureContext,
+      highAccuracy: !!opts.enableHighAccuracy,
+      maximumAge: typeof opts.maximumAge === 'number' && Number.isFinite(opts.maximumAge) ? opts.maximumAge : 0,
+    });
+    return id;
+  };
+  Object.defineProperty(window, '__acosWebApiGeo', {
+    value: (id, payload) => {
+      const entry = pending.get(id);
+      if (!entry) return false;
+      if (entry.timer !== null) {
+        clearTimeout(entry.timer);
+        entry.timer = null;
+      }
+      if (!entry.watch || !payload.ok) {
+        pending.delete(id);
+      }
+      if (payload.ok) {
+        const pos = {
+          coords: {
+            latitude: payload.latitude,
+            longitude: payload.longitude,
+            accuracy: payload.accuracy,
+            altitude: payload.altitude === undefined ? null : payload.altitude,
+            altitudeAccuracy: payload.altitudeAccuracy === undefined ? null : payload.altitudeAccuracy,
+            heading: payload.heading === undefined ? null : payload.heading,
+            speed: payload.speed === undefined ? null : payload.speed,
+          },
+          timestamp: payload.timestamp || Date.now(),
+        };
+        entry.success(pos);
+      } else if (entry.error) {
+        entry.error(makeError(payload.code || 2, payload.message || 'Position unavailable'));
+      }
+      return true;
+    },
+  });
+  const geo = {
+    getCurrentPosition(success, error, options) {
+      start(false, success, error, options);
+    },
+    watchPosition(success, error, options) {
+      return start(true, success, error, options);
+    },
+    clearWatch(id) {
+      const entry = pending.get(id);
+      if (entry) {
+        if (entry.timer !== null) clearTimeout(entry.timer);
+        pending.delete(id);
+        send({ kind: 'geo.cancel', id });
+      }
+    },
+  };
+  try {
+    Object.defineProperty(Navigator.prototype, 'geolocation', {
+      configurable: true,
+      get() { return geo; },
+    });
+  } catch (_) {
+    Object.defineProperty(navigator, 'geolocation', {
+      configurable: true,
+      get() { return geo; },
+    });
+  }
+})();
+"#;
+
+const PERMISSION_SHIM_SOURCE: &str = r#"
+(() => {
+  if (window.__acosWebApiPerm) return;
+  const pending = new Map();
+  let nextId = 1;
+  const send = (msg) => {
+    if (typeof window.__acos_webapi === 'function') {
+      window.__acos_webapi(JSON.stringify(msg));
+    }
+  };
+  Object.defineProperty(window, '__acosWebApiPerm', {
+    value: (id, payload) => {
+      const entry = pending.get(id);
+      if (!entry) return false;
+      pending.delete(id);
+      if (payload.granted) {
+        entry.reject(new DOMException(
+          payload.message || 'Requested device not found',
+          payload.errorName || 'NotFoundError'
+        ));
+      } else {
+        entry.reject(new DOMException(
+          payload.message || 'Permission denied',
+          payload.errorName || 'NotAllowedError'
+        ));
+      }
+      return true;
+    },
+  });
+  const getUserMedia = (constraints) => {
+    if (!window.isSecureContext) {
+      return Promise.reject(new DOMException('Only secure origins are allowed', 'NotAllowedError'));
+    }
+    const c = constraints || {};
+    const resources = [];
+    if (c.audio) resources.push('android.webkit.resource.AUDIO_CAPTURE');
+    if (c.video) resources.push('android.webkit.resource.VIDEO_CAPTURE');
+    if (resources.length === 0) {
+      return Promise.reject(new TypeError(
+        "Failed to execute 'getUserMedia' on 'MediaDevices': At least one of audio and video must be requested"
+      ));
+    }
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject });
+      send({
+        kind: 'perm.request',
+        id,
+        origin: self.origin,
+        resources,
+      });
+    });
+  };
+  const mediaDevices = navigator.mediaDevices;
+  if (mediaDevices) {
+    try {
+      Object.defineProperty(mediaDevices, 'getUserMedia', {
+        configurable: true,
+        value: getUserMedia,
+      });
+    } catch (_) {
+      mediaDevices.getUserMedia = getUserMedia;
+    }
+  } else if (window.isSecureContext) {
+    const shim = {
+      getUserMedia,
+      enumerateDevices: () => Promise.resolve([]),
+    };
+    try {
+      Object.defineProperty(Navigator.prototype, 'mediaDevices', {
+        configurable: true,
+        get() { return shim; },
+      });
+    } catch (_) {
+      Object.defineProperty(navigator, 'mediaDevices', {
+        configurable: true,
+        get() { return shim; },
+      });
+    }
+  }
+})();
+"#;
+
+const FULLSCREEN_SHIM_SOURCE: &str = r#"
+(() => {
+  if (window.__acosWebApiFullscreen) return;
+  const send = (msg) => {
+    if (typeof window.__acos_webapi === 'function') {
+      window.__acos_webapi(JSON.stringify(msg));
+    }
+  };
+  const isSupported = () => window.__acosFullscreenSupported !== false;
+  let active = false;
+  const sync = () => {
+    const now = Boolean(document.fullscreenElement);
+    if (now && !active) {
+      active = true;
+      send({ kind: 'fullscreen.enter' });
+    } else if (!now && active) {
+      active = false;
+      send({ kind: 'fullscreen.exit' });
+    }
+  };
+  document.addEventListener('fullscreenchange', sync, true);
+  const origRequest = Element.prototype.requestFullscreen;
+  if (typeof origRequest === 'function') {
+    Element.prototype.requestFullscreen = function(...args) {
+      if (!isSupported()) {
+        return Promise.reject(new TypeError('Fullscreen is not supported'));
+      }
+      const p = origRequest.apply(this, args);
+      if (p && typeof p.then === 'function') {
+        p.then(() => sync(), () => {});
+      }
+      return p;
+    };
+  }
+  const origExit = Document.prototype.exitFullscreen;
+  if (typeof origExit === 'function') {
+    Document.prototype.exitFullscreen = function(...args) {
+      const p = origExit.apply(this, args);
+      if (p && typeof p.then === 'function') {
+        p.then(() => sync(), () => {});
+      }
+      return p;
+    };
+  }
+  const origEnabled = Object.getOwnPropertyDescriptor(Document.prototype, 'fullscreenEnabled');
+  if (origEnabled && typeof origEnabled.get === 'function') {
+    Object.defineProperty(Document.prototype, 'fullscreenEnabled', {
+      configurable: true,
+      get() {
+        return isSupported() ? Boolean(origEnabled.get.call(this)) : false;
+      },
+    });
+  }
+  Object.defineProperty(window, '__acosWebApiFullscreen', {
+    value: {
+      exit() {
+        if (document.fullscreenElement && typeof document.exitFullscreen === 'function') {
+          return document.exitFullscreen().then(() => true, () => false);
+        }
+        return Promise.resolve(false);
+      },
+    },
+  });
+})();
+"#;
+
 /// How to answer a paused main document request.
 #[derive(Debug)]
 pub enum MainAnswer {
@@ -51,6 +561,26 @@ fn origin_of(url: &str) -> String {
     let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
     format!("{scheme}://{host}").to_ascii_lowercase()
+}
+
+fn host_from_origin(origin: &str) -> String {
+    let authority = origin
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(origin)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    if let Some(rest) = authority.strip_prefix('[') {
+        if let Some((v6, _)) = rest.split_once(']') {
+            return format!("[{v6}]");
+        }
+    }
+    authority
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(authority)
+        .to_string()
 }
 
 /// Whether a base URL can be the real URL of a document that the app supplies.
@@ -322,11 +852,17 @@ impl View {
             ));
         }
         let entry_id = entries[target as usize]["id"].as_i64().unwrap_or(target);
-        self.call(
+        self.history_navigation.store(true, Ordering::SeqCst);
+        let _ = self.apply_fetch_patterns();
+        let result = self.call(
             "Page.navigateToHistoryEntry",
             json!({"entryId": entry_id}),
             self.browser.call_timeout,
-        )?;
+        );
+        if let Err(e) = result {
+            self.finish_history_navigation();
+            return Err(e.into());
+        }
         Ok(self.nav.snapshot())
     }
 
@@ -446,6 +982,796 @@ impl View {
     pub fn answer_dialog(&self, accept: bool, text: &str) -> Result<()> {
         self.dialog_open.store(false, Ordering::SeqCst);
         self.close_dialog(accept, text)
+    }
+
+    pub(super) fn install_webapi_shims(&self) -> Result<()> {
+        for source in [
+            TIMERS_SHIM_SOURCE,
+            GEOLOCATION_SHIM_SOURCE,
+            PERMISSION_SHIM_SOURCE,
+            FULLSCREEN_SHIM_SOURCE,
+        ] {
+            self.call(
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({"runImmediately": true, "source": source}),
+                self.browser.call_timeout,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remember_webapi_context(&self, key: String, context_id: i64) {
+        let mut map = self.webapi_contexts.lock().expect("webapi contexts");
+        if map.len() >= 256 {
+            map.clear();
+        }
+        map.insert(key, context_id);
+    }
+
+    pub(crate) fn forget_webapi_context(&self, key: &str) {
+        self.webapi_contexts
+            .lock()
+            .expect("webapi contexts")
+            .remove(key);
+    }
+
+    /// Deliver a geolocation fix or error back to the page's pending request or watch.
+    pub fn answer_geolocation(&self, id: i64, payload: &Value, keep: bool) -> Result<Value> {
+        let key = format!("geo:{id}");
+        let context_id = {
+            let mut map = self.webapi_contexts.lock().expect("webapi contexts");
+            if keep && payload["ok"].as_bool() == Some(true) {
+                map.get(&key).copied()
+            } else {
+                map.remove(&key)
+            }
+        };
+        let Some(context_id) = context_id else {
+            return Ok(json!({"view": self.id, "id": id, "delivered": false}));
+        };
+        let encoded = serde_json::to_string(payload)
+            .map_err(|e| Error::proto(code::BAD_REQUEST, format!("bad geolocation payload: {e}")))?;
+        let expression = format!(
+            "Boolean(window.__acosWebApiGeo && window.__acosWebApiGeo({id}, {encoded}))"
+        );
+        let res = self.call(
+            "Runtime.evaluate",
+            json!({
+                "expression": expression,
+                "contextId": context_id,
+                "returnByValue": true,
+            }),
+            self.browser.call_timeout,
+        );
+        let delivered = res
+            .ok()
+            .and_then(|val| val["result"]["value"].as_bool())
+            .unwrap_or(false);
+        Ok(json!({"view": self.id, "id": id, "delivered": delivered}))
+    }
+
+    /// Answer a pending `getUserMedia` permission request with deny or honest no-device error.
+    pub fn answer_permission(
+        &self,
+        id: i64,
+        granted: bool,
+        error_name: Option<&str>,
+        message: Option<&str>,
+    ) -> Result<Value> {
+        let key = format!("perm:{id}");
+        let context_id = self
+            .webapi_contexts
+            .lock()
+            .expect("webapi contexts")
+            .remove(&key);
+        let Some(context_id) = context_id else {
+            return Ok(json!({"view": self.id, "requestId": id, "delivered": false}));
+        };
+        let payload = json!({
+            "granted": granted,
+            "errorName": error_name.unwrap_or(if granted { "NotFoundError" } else { "NotAllowedError" }),
+            "message": message.unwrap_or(if granted {
+                "Requested device not found"
+            } else {
+                "Permission denied"
+            }),
+        });
+        let encoded = serde_json::to_string(&payload)
+            .map_err(|e| Error::proto(code::BAD_REQUEST, format!("bad permission payload: {e}")))?;
+        let expression = format!(
+            "Boolean(window.__acosWebApiPerm && window.__acosWebApiPerm({id}, {encoded}))"
+        );
+        let res = self.call(
+            "Runtime.evaluate",
+            json!({
+                "expression": expression,
+                "contextId": context_id,
+                "returnByValue": true,
+            }),
+            self.browser.call_timeout,
+        );
+        let delivered = res
+            .ok()
+            .and_then(|val| val["result"]["value"].as_bool())
+            .unwrap_or(false);
+        Ok(json!({"view": self.id, "requestId": id, "delivered": delivered}))
+    }
+
+    /// Pause or resume page JavaScript timers (`setTimeout`, `setInterval`, `requestAnimationFrame`) for this view.
+    pub fn set_timers_paused(&self, paused: bool) -> Result<()> {
+        let mut script_slot = self.timers_script.lock().expect("timers script");
+        if self.timers_paused.load(Ordering::SeqCst) == paused {
+            return Ok(());
+        }
+        if self.dialog_open.load(Ordering::SeqCst)
+            || !self.pending_auth.lock().expect("pending auth").is_empty()
+            || !self.pending_ssl.lock().expect("pending ssl").is_empty()
+        {
+            return Err(Error::proto(code::TIMEOUT, "the page cannot answer now"));
+        }
+        let source = if paused {
+            TIMERS_PAUSED_SOURCE
+        } else {
+            TIMERS_RESUMED_SOURCE
+        };
+        let res = self.pumped_call(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({"runImmediately": true, "source": source}),
+            TIMERS_CALL_TIMEOUT,
+        )?;
+        let identifier = res["identifier"]
+            .as_str()
+            .ok_or_else(|| {
+                Error::proto(
+                    code::INTERNAL,
+                    "addScriptToEvaluateOnNewDocument: no identifier",
+                )
+            })?
+            .to_string();
+        let previous = script_slot.replace(identifier);
+        let mut cleanup = None;
+        if let Some(old_id) = previous {
+            if let Err(e) = self.pumped_call(
+                "Page.removeScriptToEvaluateOnNewDocument",
+                json!({"identifier": old_id}),
+                TIMERS_CALL_TIMEOUT,
+            ) {
+                cleanup = Some(e);
+            }
+        }
+        self.timers_paused.store(paused, Ordering::SeqCst);
+        if let Some(e) = cleanup {
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Control whether `element.requestFullscreen` is allowed (true only when the app overrides `onShowCustomView`).
+    pub fn set_fullscreen_supported(&self, supported: bool) -> Result<()> {
+        self.fullscreen_supported.store(supported, Ordering::SeqCst);
+        let mut script_slot = self.fullscreen_script.lock().expect("fullscreen script");
+        if let Some(old_id) = script_slot.take() {
+            let _ = self.call(
+                "Page.removeScriptToEvaluateOnNewDocument",
+                json!({"identifier": old_id}),
+                self.browser.call_timeout,
+            );
+        }
+        if !supported {
+            let res = self.call(
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({"runImmediately": true, "source": "window.__acosFullscreenSupported = false;"}),
+                self.browser.call_timeout,
+            )?;
+            *script_slot = res["identifier"].as_str().map(str::to_string);
+        }
+        drop(script_slot);
+        let expr = if supported {
+            "window.__acosFullscreenSupported = true;"
+        } else {
+            "window.__acosFullscreenSupported = false;"
+        };
+        let _ = self.call(
+            "Runtime.evaluate",
+            json!({"expression": expr, "returnByValue": true}),
+            self.browser.call_timeout,
+        );
+        Ok(())
+    }
+
+    /// Ask the page to leave fullscreen (`CustomViewCallback.onCustomViewHidden`).
+    pub fn exit_fullscreen(&self) -> Result<Value> {
+        let res = self.call(
+            "Runtime.evaluate",
+            json!({
+                "expression": "window.__acosWebApiFullscreen ? window.__acosWebApiFullscreen.exit() : false",
+                "awaitPromise": true,
+                "returnByValue": true,
+            }),
+            self.browser.call_timeout,
+        )?;
+        let exited = res["result"]["value"].as_bool().unwrap_or(false);
+        Ok(json!({"view": self.id, "exited": exited}))
+    }
+
+    /// Enable or disable `Fetch.authRequired` interception for `onReceivedHttpAuthRequest`.
+    pub fn set_http_auth_enabled(&self, enabled: bool) -> Result<()> {
+        let prev = self.http_auth_enabled.swap(enabled, Ordering::SeqCst);
+        if prev != enabled {
+            if !enabled {
+                self.auth_attempts.lock().expect("auth attempts").clear();
+                self.pending_auth.lock().expect("pending auth").clear();
+            }
+            self.apply_fetch_patterns()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn auth_required_event(&self, p: &Value) -> Vec<ViewEvent> {
+        let request_id = p["requestId"].as_str().unwrap_or("").to_string();
+        if request_id.is_empty() {
+            return Vec::new();
+        }
+        let challenge = &p["authChallenge"];
+        let origin = challenge["origin"].as_str().unwrap_or("");
+        let host = host_from_origin(origin);
+        let realm = challenge["realm"].as_str().unwrap_or("").to_string();
+        let scheme = challenge["scheme"].as_str().unwrap_or("").to_string();
+        let is_proxy = challenge["source"].as_str() == Some("Proxy");
+        let first_attempt = {
+            let mut attempts = self.auth_attempts.lock().expect("auth attempts");
+            if attempts.len() >= 256 {
+                attempts.clear();
+            }
+            attempts.insert(request_id.clone())
+        };
+        {
+            let mut pending = self.pending_auth.lock().expect("pending auth");
+            if pending.len() >= 256 {
+                pending.clear();
+            }
+            pending.insert(request_id.clone());
+        }
+        vec![ViewEvent::AuthRequired {
+            request_id,
+            host,
+            realm,
+            scheme,
+            is_proxy,
+            first_attempt,
+        }]
+    }
+
+    /// Answer a paused HTTP authentication challenge (`proceed` or `cancel`).
+    pub fn answer_http_auth(
+        &self,
+        request_id: &str,
+        action: &str,
+        username: Option<&str>,
+        password: Option<&str>,
+    ) -> Result<Value> {
+        self.pending_auth
+            .lock()
+            .expect("pending auth")
+            .remove(request_id);
+        let response = match action {
+            "proceed" => json!({
+                "response": "ProvideCredentials",
+                "username": username.unwrap_or(""),
+                "password": password.unwrap_or(""),
+            }),
+            "cancel" => json!({"response": "CancelAuth"}),
+            other => {
+                return Err(Error::proto(
+                    code::BAD_REQUEST,
+                    format!("unknown http auth action {other:?}"),
+                ));
+            }
+        };
+        self.call(
+            "Fetch.continueWithAuth",
+            json!({
+                "requestId": request_id,
+                "authChallengeResponse": response,
+            }),
+            self.browser.call_timeout,
+        )?;
+        Ok(json!({
+            "view": self.id,
+            "requestId": request_id,
+            "action": action,
+        }))
+    }
+
+    /// Enable or disable `Security.certificateError` interception for `onReceivedSslError`.
+    pub fn set_ssl_error_enabled(&self, enabled: bool) -> Result<()> {
+        let prev = self.ssl_error_enabled.swap(enabled, Ordering::SeqCst);
+        if prev != enabled {
+            if enabled {
+                self.call("Security.enable", json!({}), self.browser.call_timeout)?;
+            } else {
+                self.pending_ssl.lock().expect("pending ssl").clear();
+            }
+            self.call(
+                "Security.setOverrideCertificateErrors",
+                json!({"override": enabled}),
+                self.browser.call_timeout,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn ssl_error_event(&self, p: &Value) -> Vec<ViewEvent> {
+        let Some(event_id) = p["eventId"].as_i64() else {
+            return Vec::new();
+        };
+        let error_type = p["errorType"].as_str().unwrap_or("ERR_CERT_INVALID").to_string();
+        let url = p["requestURL"].as_str().unwrap_or("").to_string();
+        {
+            let mut pending = self.pending_ssl.lock().expect("pending ssl");
+            if pending.len() >= 256 {
+                pending.clear();
+            }
+            pending.insert(event_id);
+        }
+        vec![ViewEvent::SslError {
+            event_id,
+            error_type,
+            url,
+        }]
+    }
+
+    /// Answer a paused TLS certificate error (`continue` or `cancel`).
+    pub fn answer_ssl_error(&self, event_id: i64, action: &str) -> Result<Value> {
+        self.pending_ssl
+            .lock()
+            .expect("pending ssl")
+            .remove(&event_id);
+        let cdp_action = match action {
+            "proceed" | "continue" => "continue",
+            "cancel" => "cancel",
+            other => {
+                return Err(Error::proto(
+                    code::BAD_REQUEST,
+                    format!("unknown ssl error action {other:?}"),
+                ));
+            }
+        };
+        self.call(
+            "Security.handleCertificateError",
+            json!({"eventId": event_id, "action": cdp_action}),
+            self.browser.call_timeout,
+        )?;
+        Ok(json!({
+            "view": self.id,
+            "eventId": event_id,
+            "action": cdp_action,
+        }))
+    }
+}
+
+/// Probe a TLS server with a minimal TLS 1.2 ClientHello to extract its leaf DER X.509 certificate.
+pub(crate) fn fetch_peer_certificate_der(url: &str) -> Option<Vec<u8>> {
+    use std::io::{Read, Write};
+    use std::net::{TcpStream, ToSocketAddrs};
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("HTTPS://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let (v6, tail) = after_bracket.split_once(']')?;
+        let port = tail
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(443);
+        (v6.to_string(), port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        (h.to_string(), p.parse::<u16>().ok().unwrap_or(443))
+    } else {
+        (authority.to_string(), 443)
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let addr = (host.as_str(), port).to_socket_addrs().ok()?.next()?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+
+    let hello = build_tls12_client_hello(&host);
+    stream.write_all(&hello).ok()?;
+
+    let mut hs_buf = Vec::new();
+    let mut total_read = 0usize;
+    let mut header = [0u8; 5];
+    while total_read < 65536 {
+        if stream.read_exact(&mut header).is_err() {
+            break;
+        }
+        let content_type = header[0];
+        let rec_len = u16::from_be_bytes([header[3], header[4]]) as usize;
+        if rec_len == 0 || rec_len > 18432 {
+            break;
+        }
+        let mut body = vec![0u8; rec_len];
+        if stream.read_exact(&mut body).is_err() {
+            break;
+        }
+        total_read += rec_len;
+        if content_type == 21 {
+            break;
+        }
+        if content_type != 22 {
+            continue;
+        }
+        hs_buf.extend_from_slice(&body);
+        if let Some(cert) = parse_tls_certificate_from_handshake(&hs_buf) {
+            return Some(cert);
+        }
+    }
+    None
+}
+
+fn build_tls12_client_hello(host: &str) -> Vec<u8> {
+    let mut exts = Vec::new();
+    if host.parse::<std::net::IpAddr>().is_err() && !host.is_empty() {
+        let name = host.as_bytes();
+        let entry_len = 1 + 2 + name.len();
+        let list_len = entry_len;
+        exts.extend_from_slice(&0x0000u16.to_be_bytes());
+        exts.extend_from_slice(&((2 + list_len) as u16).to_be_bytes());
+        exts.extend_from_slice(&(list_len as u16).to_be_bytes());
+        exts.push(0x00);
+        exts.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        exts.extend_from_slice(name);
+    }
+    exts.extend_from_slice(&[0x00, 0x0a, 0x00, 0x08, 0x00, 0x06, 0x00, 0x1d, 0x00, 0x17, 0x00, 0x18]);
+    exts.extend_from_slice(&[0x00, 0x0b, 0x00, 0x02, 0x01, 0x00]);
+    exts.extend_from_slice(&[
+        0x00, 0x0d, 0x00, 0x0e, 0x00, 0x0c,
+        0x08, 0x04, 0x04, 0x01, 0x04, 0x03, 0x05, 0x01, 0x06, 0x01, 0x02, 0x01,
+    ]);
+
+    let suites: &[u8] = &[
+        0xc0, 0x2f, 0xc0, 0x30, 0xc0, 0x2b, 0xc0, 0x2c,
+        0x00, 0x9c, 0x00, 0x9d, 0x00, 0x2f, 0x00, 0x35,
+    ];
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0x03, 0x03]);
+    body.extend_from_slice(&[0x42u8; 32]);
+    body.push(0x00);
+    body.extend_from_slice(&(suites.len() as u16).to_be_bytes());
+    body.extend_from_slice(suites);
+    body.extend_from_slice(&[0x01, 0x00]);
+    body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+    body.extend_from_slice(&exts);
+
+    let hs_len = body.len();
+    let mut hs = Vec::with_capacity(4 + hs_len);
+    hs.push(0x01);
+    hs.push(((hs_len >> 16) & 0xff) as u8);
+    hs.push(((hs_len >> 8) & 0xff) as u8);
+    hs.push((hs_len & 0xff) as u8);
+    hs.extend_from_slice(&body);
+
+    let mut rec = Vec::with_capacity(5 + hs.len());
+    rec.push(0x16);
+    rec.extend_from_slice(&[0x03, 0x01]);
+    rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+    rec.extend_from_slice(&hs);
+    rec
+}
+
+fn parse_tls_certificate_from_handshake(buf: &[u8]) -> Option<Vec<u8>> {
+    let mut off = 0usize;
+    while off + 4 <= buf.len() {
+        let hs_type = buf[off];
+        let hs_len = ((buf[off + 1] as usize) << 16)
+            | ((buf[off + 2] as usize) << 8)
+            | (buf[off + 3] as usize);
+        off += 4;
+        if off + hs_len > buf.len() {
+            return None;
+        }
+        let msg = &buf[off..off + hs_len];
+        off += hs_len;
+        if hs_type == 11 {
+            if msg.len() < 6 {
+                return None;
+            }
+            let total_len =
+                ((msg[0] as usize) << 16) | ((msg[1] as usize) << 8) | (msg[2] as usize);
+            if total_len < 3 || 3 + total_len > msg.len() {
+                return None;
+            }
+            let cert_len =
+                ((msg[3] as usize) << 16) | ((msg[4] as usize) << 8) | (msg[5] as usize);
+            if cert_len == 0 || 6 + cert_len > msg.len() {
+                return None;
+            }
+            return Some(msg[6..6 + cert_len].to_vec());
+        }
+    }
+    None
+}
+
+impl View {
+
+    pub(super) fn file_chooser_event(&self, p: &Value) -> Vec<ViewEvent> {
+        let Some(backend_node_id) = p["backendNodeId"].as_i64() else {
+            return Vec::new();
+        };
+        let mode = match p["mode"].as_str().unwrap_or("selectSingle") {
+            "selectMultiple" => "multiple".to_string(),
+            _ => "single".to_string(),
+        };
+        let seq = self.file_chooser_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let request_id = format!("fc-{seq}");
+        {
+            let mut map = self.file_choosers.lock().expect("file choosers");
+            if map.len() >= 64 {
+                map.clear();
+            }
+            map.insert(request_id.clone(), backend_node_id);
+        }
+        let mut accept = Vec::new();
+        let mut capture = false;
+        let mut title = None;
+        if let Ok(described) = self.pumped_call(
+            "DOM.describeNode",
+            json!({"backendNodeId": backend_node_id}),
+            self.browser.call_timeout,
+        ) {
+            if let Some(attrs) = described["node"]["attributes"].as_array() {
+                for pair in attrs.chunks_exact(2) {
+                    let Some(name) = pair[0].as_str() else {
+                        continue;
+                    };
+                    let val = pair[1].as_str().unwrap_or("");
+                    if name.eq_ignore_ascii_case("accept") {
+                        accept = val
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|entry| !entry.is_empty())
+                            .map(str::to_string)
+                            .collect();
+                    } else if name.eq_ignore_ascii_case("capture") {
+                        capture = true;
+                    } else if name.eq_ignore_ascii_case("title") && !val.is_empty() {
+                        title = Some(val.to_string());
+                    }
+                }
+            }
+        }
+        vec![ViewEvent::FileChooser {
+            request_id,
+            mode,
+            accept,
+            capture,
+            title,
+            filename_hint: None,
+        }]
+    }
+
+    /// Supply the selected files (or cancel when empty) for an intercepted `<input type=file>`.
+    pub fn answer_file_chooser(&self, request_id: &str, files: &[Value]) -> Result<Value> {
+        let backend_node_id = self
+            .file_choosers
+            .lock()
+            .expect("file choosers")
+            .remove(request_id)
+            .ok_or_else(|| Error::proto(code::BAD_REQUEST, "unknown file chooser request"))?;
+        let mut validated = Vec::with_capacity(files.len());
+        for entry in files {
+            let name = entry["name"]
+                .as_str()
+                .ok_or_else(|| Error::proto(code::BAD_REQUEST, "file entry needs name"))?;
+            let mime = entry["mime"].as_str().unwrap_or("");
+            let data_b64 = entry["dataB64"]
+                .as_str()
+                .ok_or_else(|| Error::proto(code::BAD_REQUEST, "file entry needs dataB64"))?;
+            if base64_decode(data_b64).is_none() {
+                return Err(Error::proto(code::BAD_REQUEST, "file entry has invalid dataB64"));
+            }
+            validated.push(json!({
+                "name": name,
+                "mime": mime,
+                "dataB64": data_b64,
+            }));
+        }
+        let resolved = match self.call(
+            "DOM.resolveNode",
+            json!({"backendNodeId": backend_node_id}),
+            self.browser.call_timeout,
+        ) {
+            Ok(val) => val,
+            Err(_) if validated.is_empty() => {
+                return Ok(json!({
+                    "view": self.id,
+                    "applied": false,
+                    "cancelled": true,
+                    "count": 0,
+                }));
+            }
+            Err(e) => return Err(e),
+        };
+        let Some(object_id) = resolved["object"]["objectId"].as_str() else {
+            return Ok(json!({
+                "view": self.id,
+                "applied": false,
+                "cancelled": validated.is_empty(),
+                "count": 0,
+            }));
+        };
+        if validated.is_empty() {
+            let _ = self.call(
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId": object_id,
+                    "functionDeclaration": "function() { this.dispatchEvent(new Event('cancel', {bubbles: true})); }",
+                    "returnByValue": true,
+                }),
+                self.browser.call_timeout,
+            );
+            return Ok(json!({
+                "view": self.id,
+                "applied": false,
+                "cancelled": true,
+                "count": 0,
+            }));
+        }
+        let apply_fn = r#"function(items) {
+            const list = (!this.multiple && items.length > 1) ? [items[0]] : items;
+            const dt = new DataTransfer();
+            for (const f of list) {
+                const bin = atob(f.dataB64);
+                const bytes = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i++) {
+                    bytes[i] = bin.charCodeAt(i);
+                }
+                dt.items.add(new File([bytes], f.name, {type: f.mime || ''}));
+            }
+            this.files = dt.files;
+            this.dispatchEvent(new Event('input', {bubbles: true, composed: true}));
+            this.dispatchEvent(new Event('change', {bubbles: true}));
+            return this.files.length;
+        }"#;
+        let res = self.call(
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId": object_id,
+                "functionDeclaration": apply_fn,
+                "arguments": [{"value": validated}],
+                "returnByValue": true,
+            }),
+            self.browser.call_timeout,
+        )?;
+        let count = res["result"]["value"].as_u64().unwrap_or(0);
+        Ok(json!({
+            "view": self.id,
+            "applied": count > 0,
+            "cancelled": false,
+            "count": count,
+        }))
+    }
+
+    /// Let the page download favicons (`WebIconDatabase.open`) or keep them off.
+    pub fn set_icon_downloads(&self, enabled: bool) -> Result<()> {
+        self.icon_downloads.store(enabled, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Collect the page's declared `<link rel="icon">` and `apple-touch-icon` links.
+    /// Touch icon links are always reported without a network request; a favicon
+    /// is downloaded only after the app opened the icon database.
+    pub fn collect_icons(&self, _page_url: &str) -> Result<Value> {
+        if self.closed.load(Ordering::SeqCst)
+            || self.dialog_open.load(Ordering::SeqCst)
+            || !self.pending_auth.lock().expect("pending auth").is_empty()
+            || !self.pending_ssl.lock().expect("pending ssl").is_empty()
+        {
+            return Ok(json!({}));
+        }
+        let links_script = r#"(() => {
+  const links = Array.from(document.querySelectorAll('link[rel][href]'));
+  const touchIcons = [];
+  let iconUrl = null;
+  for (const link of links) {
+    const rels = (link.getAttribute('rel') || '').toLowerCase().trim().split(/\s+/);
+    const href = link.href || '';
+    if (!href) continue;
+    if (rels.includes('apple-touch-icon-precomposed')) {
+      touchIcons.push({ url: href, precomposed: true });
+    } else if (rels.includes('apple-touch-icon')) {
+      touchIcons.push({ url: href, precomposed: false });
+    }
+    if (!iconUrl && rels.includes('icon')) {
+      iconUrl = href;
+    }
+  }
+  return { pageUrl: location.href, iconUrl, touchIcons };
+})()"#;
+        let res = self.call(
+            "Runtime.evaluate",
+            json!({
+                "expression": links_script,
+                "returnByValue": true,
+            }),
+            Duration::from_secs(4),
+        )?;
+        let mut info = res["result"]["value"].clone();
+        if !self.icon_downloads.load(Ordering::SeqCst) {
+            return Ok(info);
+        }
+        let Some(icon_url) = info["iconUrl"]
+            .as_str()
+            .filter(|url| !url.is_empty())
+            .map(str::to_string)
+        else {
+            return Ok(info);
+        };
+        let url_literal = serde_json::to_string(&icon_url)
+            .map_err(|e| Error::proto(code::INTERNAL, format!("icon url encode: {e}")))?;
+        let icon_script = format!(
+            r#"(async (iconUrl) => {{
+  const toBase64 = (buf) => {{
+    const bytes = new Uint8Array(buf);
+    if (bytes.length === 0 || bytes.length > 1048576) return null;
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 8192) {{
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+    }}
+    return btoa(bin);
+  }};
+  const loadImg = (url, cors) => new Promise((resolve) => {{
+    const img = new Image();
+    if (cors) img.crossOrigin = 'anonymous';
+    img.onload = () => {{
+      if (!img.naturalWidth || !img.naturalHeight) {{ resolve(null); return; }}
+      try {{
+        const c = document.createElement('canvas');
+        c.width = Math.min(img.naturalWidth, 256);
+        c.height = Math.min(img.naturalHeight, 256);
+        c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+        const dataUrl = c.toDataURL('image/png');
+        const idx = dataUrl.indexOf('base64,');
+        resolve(idx >= 0 ? dataUrl.slice(idx + 7) : null);
+      }} catch (_) {{
+        resolve(null);
+      }}
+    }};
+    img.onerror = () => resolve(null);
+    img.src = url;
+  }});
+  let iconB64 = await loadImg(iconUrl, true);
+  if (!iconB64 && iconUrl.startsWith('data:')) {{
+    iconB64 = await loadImg(iconUrl, false);
+  }}
+  if (!iconB64 && !iconUrl.startsWith('data:')) {{
+    try {{
+      const resp = await fetch(iconUrl);
+      if (resp.ok && resp.status === 200) {{
+        const ct = (resp.headers.get('content-type') || '').toLowerCase();
+        if (ct.includes('image/png') || ct.includes('image/jpeg') || ct.includes('image/webp') || ct.includes('image/gif')) {{
+          iconB64 = toBase64(await resp.arrayBuffer());
+        }}
+      }}
+    }} catch (_) {{}}
+  }}
+  return iconB64;
+}})({url_literal})"#
+        );
+        let loaded = self.call(
+            "Runtime.evaluate",
+            json!({
+                "expression": icon_script,
+                "awaitPromise": true,
+                "returnByValue": true,
+            }),
+            Duration::from_secs(4),
+        )?;
+        if let Some(b64) = loaded["result"]["value"].as_str() {
+            info["iconB64"] = json!(b64);
+        }
+        Ok(info)
     }
 
     pub(super) fn resource_event(&self, method: &str, p: &Value) -> Vec<ViewEvent> {

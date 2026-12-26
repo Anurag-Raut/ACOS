@@ -21,24 +21,23 @@
 //! * **a fair queue** — waiting views are granted the engine in priority order,
 //!   then FIFO by arrival; a retry re-enters at the back, so the transient
 //!   retries interleave with other views instead of running back to back;
-//! * **input first, and it preempts** — the frames a tap/touch/key needs are
-//!   granted before guest pull frames, an input pull that joins an outstanding
-//!   guest pull promotes it to input priority, and an attempt that is *not* for
-//!   input is **abandoned at its next slice** as soon as an input pull is
-//!   waiting ([`AttemptCtx::preempted`]). Before this, an input frame's wait was
-//!   the whole fairness budget (750 ms) even though the engine was only ever
-//!   going to be needed by the gesture: measured 333 ms of dead wait before a
-//!   1 ms input frame in `results/handoff/WVTAIL/` (task: a tap's end-to-end
-//!   click under 1 s);
+//! * **input first** — the frames a tap/touch/key needs are granted before
+//!   guest pull frames, and an input pull that joins an outstanding guest pull
+//!   promotes it to input priority. The gate can mark a non-input attempt as
+//!   preemptible ([`AttemptCtx::preempted`]), but the view never abandons an
+//!   in-flight `beginFrame`: overlapping `IssueExternalBeginFrame` crashes the
+//!   pinned engine. Instead, a view with more than one open view probes the
+//!   page main thread before entering the gate and skips `beginFrame` for a
+//!   page that is busy in script, so a slow page does not hold the engine for
+//!   the gesture;
 //! * **no unbounded blocking** — a caller whose deadline passes while queued
 //!   fails with a structured error instead of hanging on a mutex.
 //!
-//! An abandoned attempt is honest about what it left behind: the engine still
+//! A timed-out attempt is honest about what it left behind: the engine still
 //! finishes the frame it was told to produce (DevTools has no cancel), so its
-//! reply arrives for a request nobody waits on any more; the next `beginFrame`
-//! for that view can answer `Another frame is pending`, which the view treats as
-//! the transient it is ([`crate::view::View::begin_frame`]) instead of handing
-//! back the previous frame as if it were this one.
+//! reply arrives later; the next `beginFrame` for that view drains the
+//! outstanding request first, because a second request overlaps the compositor
+//! and crashes the engine (see [`crate::view::View::begin_frame`]).
 //!
 //! The gate is per [`crate::broker::Browser`], i.e. one per host, so it also
 //! orders the views of different sessions that share the broker (ADR-0031
@@ -118,10 +117,10 @@ pub enum Attempt {
     /// back of the queue (giving other views the engine first) while attempts
     /// remain and the caller's deadline has not passed.
     Retry(String),
-    /// An input frame took the engine mid-attempt ([`AttemptCtx::preempted`]).
-    /// The gate re-queues the pull at the back **without** spending one of its
-    /// attempts: the frame was never finished, so the pull lost no budget of its
-    /// own, and the engine's late reply for it is dropped by the CDP client.
+    /// An attempt yielded at [`AttemptCtx::preempted`] before issuing its
+    /// frame. The gate re-queues the pull at the back **without** spending one
+    /// of its attempts. The view does not use this, because abandoning an
+    /// already-issued `beginFrame` overlaps the engine's compositor.
     Yield(String),
     Failed { code: String, message: String },
 }

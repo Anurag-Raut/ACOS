@@ -1416,6 +1416,12 @@ fn create_w1_view(guest: &WireGuest, view: i64) {
             }),
         )
         .unwrap_or_else(|e| panic!("view.create {view}: {e}"));
+    guest
+        .call(
+            "view.settings",
+            json!({"view": view, "settings": {"domStorageEnabled": true}}),
+        )
+        .unwrap_or_else(|e| panic!("view.settings {view}: {e}"));
 }
 
 fn wire_eval(guest: &WireGuest, view: i64, script: &str) -> Value {

@@ -190,6 +190,7 @@ fn config(dir: &Path, broker_socket: &Path, broker: BrokerSource) -> GateConfig 
         // the gate removes the session directory wholesale.
         log: dir.parent().map(|p| p.join("broker.log")),
         spawn_wait: Duration::from_secs(2),
+        unsupported_log: None,
     }
 }
 

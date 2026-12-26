@@ -566,6 +566,9 @@ fn cookies_off_is_refused_after_a_service_worker_and_survives_a_restart() {
     assert_eq!(bad["code"], json!("BAD_REQUEST"), "{bad}");
     accept_cookies(&b, false).expect("b off");
     host.broker.restart_now().expect("restart engine");
+    let _ = b
+        .wait_event("engine.restarted", Duration::from_secs(5))
+        .expect("engine.restarted event after restart_now");
     b.hello();
     create_view(&b, 1);
     load(&b, 1, &page);

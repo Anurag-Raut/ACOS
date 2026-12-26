@@ -146,7 +146,7 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public android.graphics.Bitmap getFavicon() {
-        return null;
+        return mCore.favicon();
     }
     @Override
     public android.webkit.WebView.HitTestResult getHitTestResult() {
@@ -198,7 +198,7 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public java.lang.String getTouchIconUrl() {
-        return null;
+        return mCore.touchIconUrl();
     }
     @Override
     public java.lang.String getUrl() {
@@ -315,8 +315,7 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public void pauseTimers() {
-        android.util.Log.w(WebViewChromiumCore.TAG,
-                "pauseTimers: ACOS keeps the page timers running");
+        mCore.pauseTimers();
     }
     @Override
     public void postMessageToMainFrame(android.webkit.WebMessage p0, android.net.Uri p1) {
@@ -356,7 +355,7 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public void resumeTimers() {
-        // `pauseTimers` stops nothing, so there is nothing to start.
+        mCore.resumeTimers();
     }
     @Override
     public void savePassword(java.lang.String p0, java.lang.String p1, java.lang.String p2) {
