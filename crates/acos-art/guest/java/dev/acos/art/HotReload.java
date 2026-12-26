@@ -49,6 +49,8 @@ final class HotReload {
     private HotReload() {
     }
 
+    private static native String allowAttach();
+
     private static native String init();
 
     private static native String redefine(Class<?>[] classes, MappedByteBuffer[] dex,
@@ -99,15 +101,16 @@ final class HotReload {
     private static void attachAgent(File dir) throws Throwable {
         if (sAgentReady) return;
         String agent = new File(dir, "libacos_hot_reload.so").getPath();
+        System.load(agent);
+        String error = allowAttach();
+        if (error != null) throw new IllegalStateException(error);
         Class<?> debug = Class.forName("dalvik.system.VMDebug");
         call(null, debug, "startMethodTracingDdms",
                 new Class<?>[] {int.class, int.class, boolean.class, int.class},
                 TRACE_BUFFER_BYTES, 0, false, 0);
-        String error;
         try {
             call(null, debug, "attachAgent",
                     new Class<?>[] {String.class, ClassLoader.class}, agent, null);
-            System.load(agent);
             error = init();
         } finally {
             call(null, debug, "stopMethodTracing", new Class<?>[0]);

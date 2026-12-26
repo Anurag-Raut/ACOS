@@ -127,6 +127,22 @@ JNIEXPORT jint JNICALL Agent_OnAttach(JavaVM *vm, char *options, void *reserved)
   return 0;
 }
 
+/**
+ * Allow this process to attach an agent. ART refuses that in a process that a
+ * zygote started without the JDWP flag. Returns an error or null.
+ */
+JNIEXPORT jstring JNICALL Java_dev_acos_art_HotReload_allowAttach(JNIEnv *env, jclass self) {
+  JavaVM *vm;
+  (*env)->GetJavaVM(env, &vm);
+  void (*set_jdwp_allowed)(jboolean) =
+      symbol_of((*vm)->GetEnv, "_ZN3art3Dbg14SetJdwpAllowedEb");
+  if (!set_jdwp_allowed) {
+    return (*env)->NewStringUTF(env, "libart.so has no Dbg::SetJdwpAllowed");
+  }
+  set_jdwp_allowed(JNI_TRUE);
+  return NULL;
+}
+
 /** Keep ART debuggable and open the JVMTI environment. Returns an error or null. */
 JNIEXPORT jstring JNICALL Java_dev_acos_art_HotReload_init(JNIEnv *env, jclass self) {
   if (ti) return NULL;
