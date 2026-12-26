@@ -5190,6 +5190,31 @@ public final class WebViewChromiumCore {
             }
         }
 
+        private boolean guestHasNetwork() {
+            try {
+                java.io.BufferedReader reader = new java.io.BufferedReader(
+                        new java.io.FileReader("/proc/net/dev"));
+                try {
+                    String line;
+                    while ((line = reader.readLine()) != null) {
+                        int colon = line.indexOf(':');
+                        if (colon <= 0) {
+                            continue;
+                        }
+                        String name = line.substring(0, colon).trim();
+                        if (!name.isEmpty() && !"lo".equals(name)) {
+                            return true;
+                        }
+                    }
+                } finally {
+                    reader.close();
+                }
+            } catch (Exception e) {
+                Log.i(TAG, "req.intercept loopback network probe failed: " + e);
+            }
+            return false;
+        }
+
         private boolean isLoopbackHttpUrl(String url) {
             if (!url.startsWith("http://")) {
                 return false;
@@ -5274,6 +5299,11 @@ public final class WebViewChromiumCore {
                 try {
                     socket.connect(new InetSocketAddress(host, port), 5000);
                 } catch (IOException connectFailure) {
+                    if (guestHasNetwork()) {
+                        Log.i(TAG, "req.intercept loopback " + host + ":" + port
+                                + " refused in guest");
+                        return denied(result, "net::ERR_CONNECTION_REFUSED");
+                    }
                     Log.i(TAG, "req.intercept loopback " + host + ":" + port
                             + " not reachable in guest; continuing in engine");
                     result.put("action", "continue");
