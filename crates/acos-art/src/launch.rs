@@ -1679,7 +1679,7 @@ impl SecondaryPool {
         fs::create_dir_all(&app_dir)?;
         let staged = app_dir.join(&name);
         crate::app::stage_apk(apk, &staged)?;
-        crate::app::ensure_apk_mountpoint(&self.shared.root.data, &name, apk)?;
+        crate::app::fill_apk_mountpoint(&self.shared.root.data, &name, apk)?;
         let lib_root = self.run_root.join("app-lib-extra").join(&extra_package);
         fs::create_dir_all(&lib_root)?;
         Ok(ExtraApk {
@@ -2567,7 +2567,7 @@ pub(crate) fn launch_session(
         .unwrap_or_else(|| "app.apk".to_string());
     let apk = run.dir("app").join(&apk_name);
     crate::app::stage_apk(&opts.apk, &apk)?;
-    crate::app::ensure_apk_mountpoint(&root.data, &apk_name, &opts.apk)?;
+    crate::app::ensure_apk_mountpoint(&root.data, &apk_name)?;
     // The same file as the guest sees it (H17 binds the per-run copy
     // read-only at `/data/app/<name>`).
     let guest_apk = format!("/data/app/{apk_name}");
@@ -2585,7 +2585,7 @@ pub(crate) fn launch_session(
         );
         let staged_split = run.dir("app").join(&split_guest_name);
         crate::app::stage_apk(split_path, &staged_split)?;
-        crate::app::ensure_apk_mountpoint(&root.data, &split_guest_name, split_path)?;
+        crate::app::ensure_apk_mountpoint(&root.data, &split_guest_name)?;
         staged_splits.push((staged_split, format!("/data/app/{split_guest_name}")));
     }
     crate::stage("apk-stage");
@@ -2688,14 +2688,14 @@ pub(crate) fn launch_session(
         used_guest_apk_names.insert(name.clone());
         let staged = run.dir("app").join(&name);
         crate::app::stage_apk(extra, &staged)?;
-        crate::app::ensure_apk_mountpoint(&root.data, &name, extra)?;
+        crate::app::ensure_apk_mountpoint(&root.data, &name)?;
         let mut extra_staged_splits = Vec::new();
         if let Some(split_list) = extra_splits_map.get(&extra.display().to_string()) {
             for (idx, sp) in split_list.iter().enumerate() {
                 let sname = unique_guest_apk_name(sp, None, idx, &mut used_guest_apk_names);
                 let staged_sp = run.dir("app").join(&sname);
                 crate::app::stage_apk(sp, &staged_sp)?;
-                crate::app::ensure_apk_mountpoint(&root.data, &sname, sp)?;
+                crate::app::ensure_apk_mountpoint(&root.data, &sname)?;
                 extra_staged_splits.push((staged_sp, format!("/data/app/{sname}")));
             }
         }

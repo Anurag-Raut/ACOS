@@ -275,7 +275,7 @@ pub fn render_app(root: &ArtRoot, opts: &AppOpts) -> Result<AppResult> {
         .unwrap_or_else(|| "app.apk".to_string());
     let apk = run.dir("app").join(&apk_name);
     stage_apk(&opts.apk, &apk)?;
-    ensure_apk_mountpoint(&root.data, &apk_name, &opts.apk)?;
+    ensure_apk_mountpoint(&root.data, &apk_name)?;
 
     let package = match &opts.package {
         Some(p) => p.clone(),
@@ -1276,16 +1276,28 @@ pub(crate) fn stage_apk(from: &Path, to: &Path) -> Result<()> {
 ///
 /// bwrap cannot create a file inside a read-only bind, and the shared
 /// `/data/app` is bound read-only, so the destination must already exist. It is
-/// written **once** and never rewritten: every guest sees its own copy bound
-/// over it, and no guest can be handed a torn or another session's APK.
-pub(crate) fn ensure_apk_mountpoint(data: &Path, name: &str, from: &Path) -> Result<()> {
+/// an empty file: every guest process gets the APKs of its session bound over it.
+pub(crate) fn ensure_apk_mountpoint(data: &Path, name: &str) -> Result<()> {
     let shared = data.join("app");
     fs::create_dir_all(&shared)?;
-    let at = shared.join(name);
-    if at.exists() {
-        return Ok(());
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(shared.join(name))?;
+    Ok(())
+}
+
+/// Put the bytes of an APK that joins a running session at its mount point. A
+/// process that already runs cannot get a new bind, so it reads this file. The
+/// file keeps its inode, because a rename would remove the binds other sessions
+/// have on it, and it is not written again once it has bytes.
+pub(crate) fn fill_apk_mountpoint(data: &Path, name: &str, from: &Path) -> Result<()> {
+    ensure_apk_mountpoint(data, name)?;
+    let at = data.join("app").join(name);
+    if fs::metadata(&at)?.len() == 0 {
+        fs::copy(from, &at)?;
     }
-    stage_apk(from, &at)
+    Ok(())
 }
 
 /// Hard-link `from` to `to` (same filesystem: both live under the repo), falling

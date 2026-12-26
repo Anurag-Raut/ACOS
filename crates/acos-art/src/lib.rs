@@ -4257,6 +4257,25 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A launch leaves an empty mount point; an APK that joins a running session
+    /// fills it in place.
+    #[test]
+    fn apk_mountpoint_is_empty_until_a_running_session_needs_it() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = scratch_dir("apk-mountpoint");
+        let from = dir.join("input.apk");
+        fs::write(&from, b"bytes").unwrap();
+        crate::app::ensure_apk_mountpoint(&dir, "a.apk").expect("mount point");
+        let at = dir.join("app/a.apk");
+        let before = fs::metadata(&at).unwrap();
+        assert_eq!(before.len(), 0);
+        crate::app::fill_apk_mountpoint(&dir, "a.apk", &from).expect("fill");
+        crate::app::ensure_apk_mountpoint(&dir, "a.apk").expect("again");
+        assert_eq!(fs::read(&at).unwrap(), b"bytes");
+        assert_eq!(fs::metadata(&at).unwrap().ino(), before.ino());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     fn storage_sandbox_root(tag: &str) -> (PathBuf, ArtRoot) {
         use std::os::unix::fs::DirBuilderExt;
         let data = scratch_dir(tag);

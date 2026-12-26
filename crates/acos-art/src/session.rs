@@ -409,7 +409,7 @@ pub fn session(root: &ArtRoot, opts: &SessionOpts) -> Result<SessionReport> {
         .unwrap_or_else(|| "app.apk".to_string());
     let apk = sdir.join("app").join(&apk_name);
     crate::app::stage_apk(&opts.apk, &apk)?;
-    crate::app::ensure_apk_mountpoint(&root.data, &apk_name, &opts.apk)?;
+    crate::app::ensure_apk_mountpoint(&root.data, &apk_name)?;
 
     let package = match &opts.package {
         Some(p) => p.clone(),
