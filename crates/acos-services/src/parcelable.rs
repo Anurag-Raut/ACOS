@@ -2811,6 +2811,31 @@ pub static SPECS: &[ParcelableSpec] = &[
         ],
         verification: Verification::Prefix,
     },
+    ParcelableSpec {
+        class: "android.media.MediaRoute2Info",
+        fields: &[
+            FieldOp::Str16,
+            FieldOp::CharSequence,
+            FieldOp::StringList,
+            FieldOp::Int,
+            FieldOp::Bool,
+            FieldOp::Named("android.net.Uri"),
+            FieldOp::CharSequence,
+            FieldOp::Int,
+            FieldOp::Str16,
+            FieldOp::Str16,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Str16,
+            FieldOp::StringArray,
+            FieldOp::Bundle,
+            FieldOp::Str16,
+            FieldOp::Bool,
+            FieldOp::String8Array,
+        ],
+        verification: Verification::Full,
+    },
 ];
 
 /// Look up a spec by dotted class name.

@@ -100,3 +100,62 @@ fn the_core_audio_service_reports_no_a2dp_output() {
     assert_eq!(reply.read_int32().expect("exception word"), 0);
     assert!(!reply.read_bool().expect("bool"));
 }
+
+
+#[test]
+fn system_routes_report_the_builtin_speaker_route() {
+    use acos_services::value::Parcelable;
+
+    for uid in [UID, 1000] {
+        let mut session = session(Profile::Off);
+        let host = session.host_mut();
+        let binder = host.check_service("media_router").expect("lookup").expect("media_router");
+        let method = host.method(ROUTER, "getSystemRoutes").expect("method").clone();
+        let mut data = codec::build_request(ROUTER, &method, &[]).expect("request");
+        data.set_data_position(0);
+        let mut reply = Parcel::new();
+        push_calling_identity(uid, 100);
+        let result = host.transact(binder, method.code, &mut data, &mut reply, 0);
+        pop_calling_identity();
+        result.expect("getSystemRoutes");
+        reply.set_data_position(0);
+        assert_eq!(reply.read_int32().expect("exception word"), 0);
+        assert_eq!(reply.read_int32().expect("count"), 1);
+        assert_eq!(reply.read_int32().expect("present"), 1);
+        let route = acos_services::parcelable::read_payload("android.media.MediaRoute2Info", &mut reply)
+            .expect("route payload");
+        assert_eq!(reply.data_position(), reply.data_size(), "no trailing bytes");
+        let Parcelable::Ordered { values, .. } = route else {
+            panic!("expected ordered route");
+        };
+        assert_eq!(values[0], string("DEFAULT_ROUTE"));
+        assert_eq!(values[1], string("Phone"));
+        assert_eq!(
+            values[2],
+            Value::StringList(Some(vec![
+                Some("android.media.route.feature.LIVE_AUDIO".into()),
+                Some("android.media.route.feature.LIVE_VIDEO".into()),
+                Some("android.media.route.feature.LOCAL_PLAYBACK".into()),
+            ]))
+        );
+        assert_eq!(values[3], Value::Int(2));
+        assert_eq!(values[4], Value::Bool(true));
+        assert_eq!(values[5], Value::NamedParcelable(Parcelable::Null));
+        assert_eq!(values[6], Value::Str(None));
+        assert_eq!(values[7], Value::Int(2));
+        assert_eq!(values[8], Value::Str(None));
+        assert_eq!(values[9], Value::Str(None));
+        assert_eq!(values[10], Value::Int(1));
+        assert_eq!(values[11], Value::Int(15));
+        assert_eq!(values[12], Value::Int(10));
+        assert_eq!(values[13], Value::Str(None));
+        assert_eq!(values[14], Value::StringArray(Some(Vec::new())));
+        assert_eq!(values[15], Value::Bundle(None));
+        assert_eq!(
+            values[16],
+            string("com.android.server.media/.SystemMediaRoute2Provider")
+        );
+        assert_eq!(values[17], Value::Bool(false));
+        assert_eq!(values[18], Value::StringArray(Some(Vec::new())));
+    }
+}
