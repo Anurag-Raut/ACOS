@@ -4591,13 +4591,12 @@ impl ServiceHost {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(record) = state.lookup(Some(package)) {
-            if record.app.uid == uid_i {
-                return true;
-            }
-            if (90_000..100_000).contains(&uid_i) {
-                return true;
-            }
-            return false;
+            let isolated = (99_000..100_000).contains(&uid_i)
+                && record
+                    .services
+                    .iter()
+                    .any(|service| service.flags & crate::pms::FLAG_ISOLATED_PROCESS != 0);
+            return record.app.uid == uid_i || isolated;
         }
         state
             .packages_for_uid(uid_i)
