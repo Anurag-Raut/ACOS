@@ -198,3 +198,166 @@ Both tiers have the same two non-feature failures:
 - `ece2bad2d` test(arm64): pin instrumentation count and add missing-translator scenario
 - `44b85d963` docs(arm64): document stock translator support, ABI reporting, and ADR-0034
 - Final report commit: this file.
+
+---
+
+# Part 2: round 2 ARM pass on v0.12.0
+
+## Summary
+
+| Item | Result |
+|---|---|
+| First 30-app set | ACOS **21/30 works** on the final sweep (21/30 first attempt). Round-2 start was **17/30**; the first report was **15/30**. API 34 emulator **19/30 raw works**, **18/30 meaningful** (Resticopia is a false positive); ACOS matches **17/18** meaningful (17/19 raw). New works from fixes: Play Maker, dlectio, words.hk. NouTube passed in the final sweep after failing earlier; it is intermittent. |
+| Second 30-app set | Seed `20261227`, frozen in `tools/compat/apps-arm-30-set2.tsv`. ACOS **22/30 works** (22/30 first attempt). Emulator **22/30 raw works**, **21/30 meaningful** (Jigsaw is a false positive); ACOS matches **18/21** meaningful (18/22 raw). No before baseline: this set has one after run. |
+| ARM fixes | Filter GL extensions the translated proxy cannot call; synthesize arm64 auxv; advertise versioned Vulkan features when an ICD is staged; wait for looper start; run isolated services in their own translated process; bind the stock ART APEX without a copy. |
+| Isolated process fixture | `arm64-isolated.yaml` passes (6 steps): separate process, uid `99002`, `abi=aarch64`, ARM JNI, no internet. `negative/arm64-isolated-same-process.yaml` fails as expected. |
+| ART APEX cost | Removed **211,172,966 bytes** per launch tree (new value 0 bytes). Same filesystem median elapsed `597.0 -> 568.0 ms`; tmpfs `617.2 -> 558.1 ms`. |
+| x86_64 proof | 10/10 before and 10/10 after; all `abi=x86_64`, `translated=false`, no translator in `/proc/<pid>/maps`. Wall median `152.5 -> 141.0 ms` (noise). |
+| Tests | `acos-art` 384 passed, 1 ignored; `acos-apk` 86 passed; `acos-services` 607 passed; `acos-binder-peer` 97 passed; doc tests 19 passed; `modules_doc` 2 passed; arm64 scenarios 5 positive pass, 8 negative non-pass. Workability tier 0: 6/8 pass, 2 environment failures; tier 1: 27/47 pass, 18 pinned expected-negative, 2 environment failures. |
+| Docs | `docs/AGENT_GUIDE.md`, `docs/internals/overview.md`, `docs/internals/decisions.md` updated. |
+
+## Scores
+
+The first-set final sweep ran on the final release binary. The pre-final sweep on `8eea2d09e` gave 20/30. NouTube failed at round-2 start and in the pre-final sweep, then passed on the first attempt in the final sweep; count it as intermittent.
+
+| Set | Starting point | Pre-final | Final ACOS | Emulator raw | Emulator meaningful | Both meaningful |
+|---|---:|---:|---:|---:|---:|---:|
+| First set | 17/30 (first report 15/30) | 20/30 | **21/30** | 19/30 | 18/30 | **17/18** (17/19 raw) |
+| Second set | not measured | 23/30 | **22/30** | 22/30 | 21/30 | **18/21** (18/22 raw) |
+
+First-set final new works against the round-2 start: `Play Maker 1.15.2`, `dlectio 0.2.7`, `words.hk 粵典 3.4.0`, and intermittent `NouTube 0.7.12`. Second-set pre-final had `Hoop Draw 1.0.0` pass after retry; on the final sweep it failed twice, so final is 22/30, not 23/30.
+
+Emulator false positives: `Resticopia 0.8.7` (first set) and `Jigsaw 1.3.0` (second set) had foreground `com.android.settings`, not app UI. Jigsaw is a Godot app that asks for all-files access. Excluding these two gives the meaningful columns above.
+
+### First set: apps that still do not work
+
+| App | ACOS final | Emulator | Root cause / status |
+|---|---|---|---|
+| Conversations 2.21.5+free | degraded `APP_CRASHED` | works | `SIGSEGV` in `libconscrypt_jni.so` at offset `0x25106c`, thread `ReferenceQueueD...` (`NativeAllocationRegistry$CleanerThunk` cleanup path). Open ARM/native cleanup issue. |
+| PiPixiv 2.9.1 | crash `APP_CRASHED` | `APP_EXITED` | `SIGSEGV` in `libonnxruntime.so` at offset `0x3898a0`. Emulator also exits, so not an ACOS-only fault. |
+| Volksverpetzer 2.6.1 | degraded `BLANK_WEBVIEW` | crash | Offline DNS `UnknownHostException` plus uniform WebView text region. Both fail differently. |
+| FOSS Warn 1.1.1 | launched | launched | No tappable targets on both. |
+| Resticopia 0.8.7 | crash `APP_CRASHED` | false positive | `Settings.Secure.bluetooth_name` `SecurityException`: AOSP `@Readable(maxTargetSdk = Build.VERSION_CODES.S)` (31), app targetSdk 34. Android rule, not ARM. |
+| PaperPhoneLite 3.1.8 | crash `APP_CRASHED` | `BLANK_WEBVIEW` | WebView provider rejects `getCookieManager()` on ACOS; emulator also blank. Service/WebView gap. |
+| Brevier 0.30.0 | crash `APP_CRASHED` | crash | `JSONTokener` null-string NPE while creating the app; emulator also fails in app startup. |
+| PySolFC 3.7.0 | launched | launched | No tappable targets (game canvas) on both. The retry looper crash is fixed. |
+| iyox Wormhole 0.2.8 | crash `NO_FRESH_FRAME` | `BLANK_WEBVIEW` | GL init now succeeds. `IDeviceIdentifiersPolicyService.getSerialForPackage` returns null; SurfaceView draw is skipped. Service gap plus frame open item. |
+| NouTube 0.7.12 | works final | works | Intermittent: earlier `NouTubeView.setSettings` failed with `ExceptionInInitializerError`; final sweep passed first attempt. |
+
+### Second set: apps that still do not work
+
+| App | ACOS final | Emulator | Root cause / status |
+|---|---|---|---|
+| TypeAssist 4.3.0 | degraded `APP_CRASHED` | works | Tap opens `ACCESSIBILITY_SETTINGS`; `ActivityNotFoundException` because ACOS has no Settings activity. Service/UI track. |
+| Agora 2.3.8 | crash `APP_CRASHED` | `APP_EXITED` | `SIGSEGV` in `libonnxruntime.so` at offset `0x3898a0`. Emulator also exits; not an ACOS-only fault. |
+| Hoop Draw 1.0.0 | degraded `PLACEHOLDER_CONTENT` | works | Second observation is not settled (`window-undrawn`). Pre-final passed after retry: intermittent game/window settle issue. |
+| PaperCraft 0.13.4 | crash `NO_FRESH_FRAME` | launched | Native `android_app` lifecycle; final run skipped draw (`view_not_visible`), earlier run got an empty tree after `onSurfaceCreated` and Pause/Stop/Destroy. Emulator launches with no tappable targets. |
+| Open Surge: retro game engine 6.1.3.0-fdroid | crash `GUEST_EXITED` | launched | Allegro SurfaceView; final guest exited while idle (status 0), earlier `surfaceDestroyed` right after creation. Emulator launches with no tappable targets. |
+| Photo Light Meter 1.0 | crash `APP_CRASHED` | launched | Missing framework native `android.app.NativeActivity.loadNativeCode` (`UnsatisfiedLinkError`). Emulator launches with no tappable targets. |
+| Featherline: HRT Tracker 1.4.2 | crash `NO_FRESH_FRAME` | works | First traversal skipped draw (`draw_skip=traversal:view_not_visible`); activity is resumed. Compose window visibility open item. |
+| Jigsaw 1.3.0 | crash `GUEST_EXITED` | false positive | Godot 4.4.1 draws, requests `MANAGE_EXTERNAL_STORAGE`, `MANAGE_DOCUMENTS` `NameNotFound`, then exits with status 0. Emulator string is a settings screen false positive. |
+
+## Root-cause fixes
+
+| Area | Root cause | Change | Evidence |
+|---|---|---|---|
+| Flutter / Skia GL | Software GL reported ANGLE extension names that the ARM translator proxy cannot serve through `eglGetProcAddress` (`GL_ANGLE_base_vertex_base_instance`, `GL_ANGLE_multi_draw`, `GL_CHROMIUM_bind_uniform_location`). | In translated processes `render_shim.c` filters these tokens from `glGetString(GL_EXTENSIONS)`, `glGetStringi` and `GL_NUM_EXTENSIONS`, and wraps `eglGetProcAddress`/`dlsym` for those entry points. Native x86_64 processes are unchanged. | `arm64-proxy` probe shows `ext_multi_draw=0 ext_base_vertex=0 ext_bind_uniform=0`; negative scenario expecting `ext_bind_uniform=1` fails. `words.hk` works; `iyox` gets past GL init. |
+| dlectio `Undefined instruction 0xd5380000` | Translated processes read the x86_64 host `/proc/self/auxv` with x86 HWCAP values instead of ARM HWCAPs. | The launcher builds an arm64 auxv from `system/etc/cpuinfo.arm64.txt` (`AT_PAGESZ`, `AT_HWCAP`, `AT_CLKTCK`, `AT_HWCAP2`) and binds it for translated processes; `HWCAP_CPUID` bit 11 is set only when `cpuid` is listed. | Unit tests cover cpuid present and absent; probe reports `proc_hwcap=0x7ff` (not x86); `dlectio` works. The local sysroot cpuinfo does not list `cpuid`; emulator auxv was not read separately. |
+| Godot / Vulkan features | Godot asks `hasSystemFeature` for `FEATURE_VULKAN_HARDWARE_LEVEL` and `FEATURE_VULKAN_HARDWARE_VERSION` with minimum versions; ACOS returned feature booleans without versions. | `FeatureTable` stores a version per feature, compares the requested version, and returns it in `getSystemAvailableFeatures`. The launcher enables the Vulkan entries only when the selected GL provider stages a Vulkan ICD. | `pms::tests::vulkan_features_carry_versions_when_enabled`; `Play Maker` works (previously `SIGSEGV` in `GLThread`). |
+| `startBinderLooper -> 0` | The host driver returned before `AttachCurrentThread` finished; retries could see state 0. | The looper thread signals ready or failed through a condition variable; the caller waits up to 30 s. | `driver_test.c` covers the wait; `binder-peer` 97 tests pass; PySolFC no longer hits the retry crash. |
+| Isolated services | `android:isolatedProcess` services were not given their own translated guest process. | The manifest parser records the flag; AMS/service start/bind paths build isolated secondary specs with distinct process names, isolated uid (`99000 + tag`), no internet, and the same ARM translation path; `running_tag`, UID change and package removal handle all process tags. | `arm64-isolated.yaml` pass (6 steps): `pid=7 uid=99002 abi=aarch64 own_uid=10192 separate=1 isolated=1`; negative same-process scenario fails; `isolated_spec_tests` and `isolated_service_bind_waits_only_for_its_own_process_name` pass. |
+| ART APEX copy | `prepare_trusted_art_apex` built an ART APEX tree per launch with hard links, and copied it when the run path was on another filesystem (tmpfs). | Removed the per-run tree. The sandbox binds the stock APEX children read-only one by one and binds the boot image at `/apex/com.android.art/bootimg`; sandbox rules are unchanged. | `art_boot_binds_stock_apex_children_and_boot_image_without_copy`; table below. |
+
+### ART APEX cost
+
+Three launches each; old binary built from the parent commit, new binary from the final report commit. `seen_apex_ms` is null and `apex_bytes=0` for the new binary.
+
+| Filesystem | Binary | Elapsed runs (ms) | Median elapsed (ms) | Median internal (ms) | APEX bytes |
+|---|---|---|---:|---:|---:|
+| same | old | 674.9, 562.1, 597.0 | 597.0 | 241 | 211,172,966 |
+| same | new | 594.3, 553.6, 568.0 | 568.0 | 217 | 0 |
+| tmpfs | old | 942.6, 609.3, 617.2 | 617.2 | 226 | 211,172,966 |
+| tmpfs | new | 593.6, 543.3, 558.1 | 558.1 | 207 | 0 |
+
+### Isolated-process fixture
+
+`fixtures/apps/arm64-probe` gained `IsolatedService` with `android:isolatedProcess="true"` and ARM JNI. `MainActivity` binds the service and prints the probe line. `scenarios/arm64-isolated.yaml` asserts `abi=aarch64`, `separate=1` and `isolated=1`; the service runs with an isolated uid and no internet. `scenarios/negative/arm64-isolated-same-process.yaml` requires `isolated=0` and fails on the real `isolated=1` line.
+
+### Emulator parity notes
+
+- `dlectio` works on the API 34 emulator and now on ACOS; the emulator auxv was not read in this round.
+- `PiPixiv` and `Agora` both fail on emulator and ACOS in `libonnxruntime.so` at `0x3898a0`; no ACOS-only fault.
+- `Resticopia` and `Jigsaw` emulator "works" are settings-screen false positives, not app UI.
+- `Brevier`, `FOSS Warn`, `PySolFC`, `PaperCraft`, `Open Surge` and `Photo Light Meter` also do not work on emulator.
+
+## x86_64 isolation proof
+
+10 launches before (parent binary) and 10 after (final binary) of x86_64 `hello-jni`:
+
+| Metric | Before | After |
+|---|---|---|
+| Passed launches | 10/10 | 10/10 |
+| `abi` / `translated` | `x86_64` / `false` | `x86_64` / `false` |
+| Translator in `/proc/<pid>/maps` | no | no |
+| Maps paths | `/apex/com.android.art/lib64/libnativebridge.so`, `/data/app-lib/x86_64/libhellojni.so`, `/system/lib64/libnativebridge_lazy.so` | same |
+| Wall median | 152.5 ms | 141.0 ms |
+| Wall mean | 154.0 ms | 140.2 ms |
+| Peak median | 44 MiB | 49 MiB |
+| VmHWM median | 203.35 MiB | 206.85 MiB |
+
+## Tests and checks
+
+| Command / crate | Result |
+|---|---|
+| `ACOS_ALLOW_ART_SKIP=1 cargo test -p acos-art --lib -- --test-threads=1` | 384 passed, 1 ignored |
+| `ACOS_ALLOW_ART_SKIP=1 cargo test -p acos-apk` | 86 passed (7 targets) |
+| `cargo test -p acos-services --lib --test device_configuration_info --test native_libs_install` | 602 + 1 + 4 = 607 passed |
+| `cargo test -p acos-binder-peer --tests` | 97 passed across targets |
+| `cargo test -p acos-mcp --test docs --test guide --test documentation_args` | 1 + 4 + 14 = 19 passed |
+| `cargo test -p acos-services --test modules_doc` | 2 passed |
+
+`acos-art` needs `--test-threads=1` because a pre-existing test toggles the global `acos_services::network::PROFILE` while zygote tests prepare sessions; parallel runs deadlock in `DnsProxy::drop`. This was not changed.
+
+| Scenario | Expected | Result |
+|---|---|---|
+| `arm64-hello-jni.yaml` | pass | pass |
+| `arm64-proxy.yaml` | pass | pass; 24 steps |
+| `arm64-split-lab.yaml` | pass | pass |
+| `arm64-two-process.yaml` | pass | pass |
+| `arm64-isolated.yaml` | pass | pass; 6 steps |
+| `negative/arm64-crash.yaml` | non-pass | crash `APP_CRASHED` |
+| `negative/arm64-hello-jni-wrong.yaml` | non-pass | fail `ASSERTION_FAILED` (`isa=aarch64`) |
+| `negative/arm64-isolated-same-process.yaml` | non-pass | fail `ASSERTION_FAILED` (`isolated=1`) |
+| `negative/arm64-proxy-filtered-extension-wrong.yaml` | non-pass | fail `ASSERTION_FAILED` (`ext_bind_uniform=0`) |
+| `negative/arm64-proxy-hwcap-cpuid-wrong.yaml` | non-pass | fail `ASSERTION_FAILED` (`proc_hwcap=0x7ff`) |
+| `negative/arm32-only-unsupported-abi.yaml` | non-pass | unsupported `UNSUPPORTED_ABI` |
+| `negative/split-arm-only.yaml` | non-pass | unsupported `UNSUPPORTED_ABI` |
+| `negative/arm64-missing-translator.yaml` | non-pass | unsupported `UNSUPPORTED_ABI` naming missing `system/lib64/libndk_translation.so` |
+
+Workability (`tools/verify/workability.sh --tier N --profile release`, final release binaries):
+
+| Tier | Total | Passed | Pinned expected-negative | Failed |
+|---|---:|---:|---:|---:|
+| 0 | 8 | 6 | 0 | 2 |
+| 1 | 47 | 27 | 18 | 2 |
+
+Both tiers have only the two pre-existing environment failures from the first report: `check:status` (`STATUS.md` behind HEAD) and `check:scenario-app-audit` (private APKs absent and `split-lab-dir.yaml` directory app). `check:layout` passes.
+
+## Open points
+
+- First-set remaining apps: Conversations `libconscrypt_jni.so` cleanup `SIGSEGV`; PaperPhoneLite WebView `getCookieManager`; iyox missing `IDeviceIdentifiersPolicyService` and skipped SurfaceView draw; Resticopia `bluetooth_name` target-SDK rule; NouTube intermittent `ExceptionInInitializerError`. PiPixiv, Volksverpetzer, Brevier, FOSS Warn and PySolFC also fail on emulator.
+- Second-set remaining apps: TypeAssist missing Settings activity; Featherline Compose visibility draw skip; Hoop Draw intermittent unsettled second observation; Jigsaw Godot `MANAGE_EXTERNAL_STORAGE` request and exit; PaperCraft native lifecycle; Open Surge Allegro surface lifecycle; Photo Light Meter missing `NativeActivity.loadNativeCode`; Agora `libonnxruntime.so` also fails on emulator.
+- Pre-existing `acos-art` test race on the global `network::PROFILE` (use `--test-threads=1`); not part of ARM round 2.
+- Emulator `AT_HWCAP` was not read directly in round 2; dlectio works on both, and the local sysroot cpuinfo has no `cpuid` bit.
+
+## Commit hashes (branch `v0120/arm2`)
+
+- `3cc380607` fix(arm64): filter proxy GL extensions and synthesize ARM auxv
+- `0456959e0` fix(services): advertise versioned Vulkan features when ICD is selected
+- `91f4503c2` fix(binder): wait for looper start without the 500 ms race
+- `2fe695588` fix(arm64): run isolated services and bind ART boot image without apex copy
+- `8eea2d09e` test(arm64): freeze second arm-only sample (seed 20261227)
+- `1c3691ebd` test(binder): cover the looper start wait in the host driver test
+- `24621988f` test(arm64): cover filtered GL extensions, ARM auxv, and isolated services
+- `fde64f097` docs(arm64): describe round 2 ARM fixes
+- Part 2 report commit: this file.
