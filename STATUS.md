@@ -1,6 +1,6 @@
 # ACOS — Status
 
-**As of 2026-12-26, HEAD `5656fb5de` (v0.12.0 development, branch `release/0.12.0`)**
+**As of 2026-12-26, HEAD `6477ba34b` (v0.12.0 development, branch `release/0.12.0`)**
 
 ## v0.12.0 keyboard and microphone (2026-12-26)
 
