@@ -337,7 +337,7 @@ tasks:
     setup:
       - tap text "Don’t allow"
       - launch
-      - tap text "Don’t allow"
+      - tap text "Don’t allow & don’t ask again"
     steps:
       - launch
       - tap desc "New Connection"
@@ -345,6 +345,7 @@ tasks:
       - fill_dialog "Hostname" "example.com"
       - tap desc "Save"
       - launch
+      - wait 2
     final_text: "Office desktop"
 
   - app: Bote 3.0
@@ -352,7 +353,7 @@ tasks:
     setup:
       - tap text "Don’t allow"
       - launch
-      - tap text "Don’t allow"
+      - tap text "Don’t allow & don’t ask again"
       - launch
       - tap desc "New event"
       - fill text "Your name" "Alex"
@@ -388,7 +389,7 @@ tasks:
       - wait 1
       - tap text "Don’t allow"
       - launch
-      - tap text "Don’t allow"
+      - tap text "Don’t allow & don’t ask again"
     steps:
       - launch
       - tap desc "Open"
@@ -405,11 +406,11 @@ tasks:
     setup:
       - tap text "Don’t allow"
       - launch
-      - tap text "Don’t allow"
+      - tap text "Don’t allow & don’t ask again"
     steps:
       - launch
-      - tap xy 536,178
-      - fill text "Username" "Alex"
+      - tap right text "Welcome back, User"
+      - fill right text "Your Name" "Alex"
       - key back
       - launch
     final_text: "Welcome back, Alex"
