@@ -211,7 +211,7 @@ A name a phone publishes that this build does not. Each row says what the app ob
 | `usagestats` | `system.usage` | structured `UNSUPPORTED_ANDROID_API` | no usage-stats service (nothing records app usage) |
 | `dropbox` | `system.dropbox` | structured `UNSUPPORTED_ANDROID_API` | no DropBox service |
 | `device_policy` | `system.dpm` | Android's no-hardware answer (off node: manager reports no hardware) | no device admin or owner (no managed device/profile) |
-| `batterystats` | `system.battery` | structured `UNSUPPORTED_ANDROID_API` | no battery-stats service |
+| `batterystats` | `system.battery` | Android's no-hardware answer (off node: manager reports no hardware) | no battery-stats service |
 | `batteryproperties` | `system.battery` | Android's no-hardware answer (off node: manager reports no hardware) | no battery hardware |
 | `fingerprint` | `hw.biometric` | Android's no-hardware answer (off node: manager reports no hardware) | no fingerprint/biometric HAL |
 | `auth` | `hw.biometric` | Android's no-hardware answer (off node: manager reports no hardware) | no biometric authentication service |

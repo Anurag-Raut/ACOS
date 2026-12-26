@@ -1185,7 +1185,9 @@ acos_service_ctl {"module": "system.jobs", "op": "stop", "args": {"job_id": 6, "
 transition broadcasts: `status`, `set {charging?, level?, idle?, storage_low?}`,
 `reset`. When off, `batteryproperties` is an off node answering AOSP's
 unsupported-property status `-22` (so `BatteryManager` returns `MIN_VALUE`),
-`batterystats` is a tombstone, and AOSP's no-battery sticky
+`batterystats` is an off node answering the no-battery state (`isCharging`
+false, `computeBatteryTimeRemaining`/`computeChargeTimeRemaining` -1,
+accounting no-ops only with `UPDATE_DEVICE_STATS`), and AOSP's no-battery sticky
 `ACTION_BATTERY_CHANGED` is published with `present=false` (status/health
 unknown, level 0, scale 100, plugged 0, voltage/temp 0, empty technology,
 the six stock zero extras, `seq=1`). Example:
@@ -2498,7 +2500,9 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   AOSP's no-battery sticky `ACTION_BATTERY_CHANGED` is published with
   `present=false` (health/status unknown, level 0, scale 100, plugged 0,
   voltage/temp 0, empty technology, the six stock zero extras, sequence 1), and
-  `batterystats` is a tombstone. WebView zoom:
+  `batterystats` is an off node answering the no-battery state (`isCharging`
+  false, time-remaining -1, accounting no-ops only with
+  `UPDATE_DEVICE_STATS`). WebView zoom:
   `setSupportZoom`/`setBuiltInZoomControls` are honoured via CDP page-scale
   pinch clamped to the page's `minimum-scale`/`maximum-scale` and
   `user-scalable=no`. `setBuiltInZoomControls` and `setDisplayZoomControls` store

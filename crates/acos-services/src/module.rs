@@ -1273,8 +1273,8 @@ pub const TOMBSTONES: &[Tombstone] = &[
         descriptor: "com.android.internal.app.IBatteryStats",
         module: "system.battery",
         reason: "no battery-stats service",
-        reaction: AospReaction::Tombstone,
-        evidence: "SystemServiceRegistry.java:1426-1436 getServiceOrThrow; null already throws at getSystemService",
+        reaction: AospReaction::OffNode,
+        evidence: "core/java/com/android/internal/app/IBatteryStats.aidl (codes 1-14 enforce UPDATE_DEVICE_STATS as void no-ops, 15 has no permission, 16/20/21 enforce BATTERY_STATS, 17-19 need none) + services/core/java/com/android/server/am/BatteryStatsService.java (isCharging/computeBatteryTimeRemaining/computeChargeTimeRemaining return -1 when nothing is computed); a device without a battery publishes batterystats and reports that state, so the system.battery off node answers the no-battery surface and keeps statistics-only calls unsupported",
     },
     Tombstone {
         name: "batteryproperties",
