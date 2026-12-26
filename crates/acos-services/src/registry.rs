@@ -153,6 +153,7 @@ pub const NAMES: &[(&str, &str)] = &[
     // dereferences it in `Application.onCreate` (an unmanaged device answers an
     // empty restrictions Bundle).
     ("restrictions", "android.content.IRestrictionsManager"),
+    ("locale", "android.app.ILocaleManager"),
     // CW-3: a stock device always publishes `appwidget`; without it
     // `AppWidgetManager.getInstance()` is null and app code dereferences it.
     (
@@ -758,6 +759,11 @@ pub fn install_with_handles_and_insets(
         "restrictions",
         crate::extras::RESTRICTIONS_DESCRIPTOR,
         Box::new(crate::extras::RestrictionsService::new()),
+    );
+    host.register_dynamic_named(
+        "locale",
+        crate::extras::LOCALE_DESCRIPTOR,
+        Box::new(crate::extras::LocaleService::new()),
     );
     host.register_dynamic_named(
         "deviceidle",

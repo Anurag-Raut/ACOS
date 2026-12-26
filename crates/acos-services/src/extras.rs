@@ -1223,6 +1223,79 @@ impl ServiceObject for RestrictionsService {
 }
 
 // ---------------------------------------------------------------------------
+// ILocaleManager ("locale")
+// ---------------------------------------------------------------------------
+
+/// Descriptor of `android.app.ILocaleManager`.
+pub const LOCALE_DESCRIPTOR: &str = "android.app.ILocaleManager";
+const LOCALE_SET_APPLICATION_LOCALES: u32 = 1;
+const LOCALE_GET_APPLICATION_LOCALES: u32 = 2;
+const LOCALE_GET_SYSTEM_LOCALES: u32 = 3;
+const LOCALE_SET_OVERRIDE_LOCALE_CONFIG: u32 = 4;
+const LOCALE_GET_OVERRIDE_LOCALE_CONFIG: u32 = 5;
+const LOCALE_SYSTEM_LOCALES: &str = "en-US";
+
+/// `android.app.ILocaleManager`: no app-specific locale is set.
+#[derive(Debug, Default)]
+pub struct LocaleService;
+
+impl LocaleService {
+    /// New handler.
+    #[must_use]
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl ServiceObject for LocaleService {
+    fn call(
+        &mut self,
+        interface: &str,
+        method: &MethodInfo,
+        _args: &[Value],
+    ) -> Result<CallResult> {
+        Err(unsupported(interface, method))
+    }
+
+    fn raw_transact(
+        &mut self,
+        interface: &str,
+        code: u32,
+        data: &mut acos_parcel::Parcel,
+        reply: &mut acos_parcel::Parcel,
+    ) -> Result<bool> {
+        if interface != LOCALE_DESCRIPTOR {
+            return Ok(false);
+        }
+        match code {
+            LOCALE_GET_APPLICATION_LOCALES => {
+                let _package = data.read_string16()?;
+                let _user = data.read_int32()?;
+                crate::exception::write_no_exception(reply);
+                reply.write_int32(1);
+                reply.write_string8("")?;
+                Ok(true)
+            }
+            LOCALE_GET_SYSTEM_LOCALES => {
+                crate::exception::write_no_exception(reply);
+                reply.write_int32(1);
+                reply.write_string8(LOCALE_SYSTEM_LOCALES)?;
+                Ok(true)
+            }
+            LOCALE_GET_OVERRIDE_LOCALE_CONFIG => {
+                let _package = data.read_string16()?;
+                let _user = data.read_int32()?;
+                crate::exception::write_no_exception(reply);
+                reply.write_int32(0);
+                Ok(true)
+            }
+            LOCALE_SET_APPLICATION_LOCALES | LOCALE_SET_OVERRIDE_LOCALE_CONFIG => Ok(false),
+            _ => Ok(false),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // IDeviceIdleController ("deviceidle")
 // ---------------------------------------------------------------------------
 
@@ -2513,6 +2586,32 @@ mod tests {
             )[0],
             Value::Int(MAX_SHORTCUTS_PER_ACTIVITY)
         );
+    }
+
+    #[test]
+    fn locale_service_returns_an_empty_locale_list_for_the_app() {
+        let mut service = LocaleService::new();
+        let mut data = Parcel::new();
+        data.write_string16("de.huppke.questlog").unwrap();
+        data.write_int32(0);
+        data.set_data_position(0);
+        let mut reply = Parcel::new();
+        assert!(service
+            .raw_transact(LOCALE_DESCRIPTOR, LOCALE_GET_APPLICATION_LOCALES, &mut data, &mut reply)
+            .unwrap());
+        reply.set_data_position(0);
+        assert_eq!(reply.read_int32().unwrap(), 0);
+        assert_eq!(reply.read_int32().unwrap(), 1);
+        assert_eq!(reply.read_string8().unwrap(), Some(String::new()));
+        let mut empty = Parcel::new();
+        let mut reply2 = Parcel::new();
+        assert!(service
+            .raw_transact(LOCALE_DESCRIPTOR, LOCALE_GET_SYSTEM_LOCALES, &mut empty, &mut reply2)
+            .unwrap());
+        reply2.set_data_position(0);
+        assert_eq!(reply2.read_int32().unwrap(), 0);
+        assert_eq!(reply2.read_int32().unwrap(), 1);
+        assert_eq!(reply2.read_string8().unwrap(), Some("en-US".into()));
     }
 
     #[test]
