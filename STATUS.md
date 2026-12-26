@@ -1,6 +1,6 @@
 # ACOS — Status
 
-**As of 2026-12-26, HEAD `6ef174394` (v0.12.0 development, branch `release/0.12.0`)**
+**As of 2026-12-26, HEAD `15dfe843c` (v0.12.0 development, branch `release/0.12.0`)**
 
 ## v0.12.0 hot reload and ARM round 2 (2026-12-26)
 
