@@ -1,13 +1,24 @@
 # ACOS — Status
 
-**As of 2026-12-26, HEAD `6477ba34b` (v0.12.0 development, branch `release/0.12.0`)**
+**As of 2026-12-26, HEAD `d33f17353` (v0.12.0 development, branch `release/0.12.0`)**
+
+## v0.12.0 hot reload and ARM round 2 (2026-12-26)
+
+- **Hot reload:** `acos session reload` puts changed Kotlin/Java code and
+  resources into the running app (median 214 ms). A change that ART cannot take
+  starts the app again and says why. Split APK Sessions are refused.
+  Evidence: `results/handoff/V012-HOT-RELOAD/REPORT.md`.
+- **ARM-only apps:** two sets of 30 apps. ACOS works on 43 of 60. Of the 39 apps
+  that work on the emulator, 35 work on ACOS (90 %). Isolated services run in
+  their own process. Evidence: `results/handoff/V012-ARM/REPORT.md`.
 
 ## v0.12.0 keyboard and microphone (2026-12-26)
 
 - **Keyboard:** the on-screen keyboard has the height of a real phone (883 px
   portrait, 686 px landscape at 420 dpi). A touch on it does not reach the app.
 - **Microphone:** apps record silence or a WAV file through `AudioRecord`.
-  `MediaRecorder` and AAudio input do not work yet.
+  `MediaRecorder` records 3GP, MP4 and OGG files, with pause and resume. AAudio
+  and OpenSL ES input do not work yet.
 - **Evidence:** `results/handoff/V012-IME-MIC/REPORT.md`.
 
 ## v0.12 round 2 compatibility fixes (2026-12-26)
