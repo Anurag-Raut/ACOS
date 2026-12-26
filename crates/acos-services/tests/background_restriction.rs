@@ -14,6 +14,7 @@ fn service() -> AtmsService {
     let mut state = AtmsState::new();
     state.ams.manifests.packages.push(PackageRecord {
         package: PACKAGE.into(),
+        component_splits: Default::default(),
         uid: UID as i32,
         target_sdk: Some(34),
         activities: Vec::new(),
