@@ -1,6 +1,6 @@
 # ACOS — Status
 
-**As of 2026-12-25, HEAD `04acfcf55` (v0.12 split-APK development, branch `v0120/splits`)**
+**As of 2026-12-25, HEAD `2374268ce` (v0.12 split-APK development, branch `v0120/splits`)**
 
 ## v0.12 split-APK development (2026-12-25)
 

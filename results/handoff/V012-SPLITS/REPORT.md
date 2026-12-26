@@ -62,7 +62,7 @@ No new daemon, process, or ACOS wire protocol is needed. Splits travel through t
 
 ### ADB
 
-Private ADB server on port 5157 (not port 5037), release CLI from `eb7709a1b`:
+Private ADB server on port 5157 (not port 5037), release CLI of this branch:
 
 - `adb install-multiple base res x86 feature` -> `Success`.
 - `pm path dev.acos.fixtures.splitlab` -> four `package:` lines (base, config.res, config.x86_64, feature).
@@ -82,12 +82,12 @@ Inspect replies for Pocket Casts and Zulip are capped by large component counts;
 
 ## Corrections made during verification
 
-- `66d65e440`: `acos verify` pre-resolves archives/folders once and passes the original inputs; `verify_with_resolved` and `ResolvedInputs` preserve the split selection report and remove the false `SCENARIO_APP_OVERRIDDEN` warning.
-- `ead1fd099`: mapped split error codes in `failure.rs` and fixed split-lab resource/signer fixtures.
-- `209ad2b97`: selected the matching API-34 variant from bundletool `toc.pb` in `.apks` archives.
-- `04acfcf55`: `tools/verify/workability.py` scenario app audit accepts APK directory app paths.
-- `b732463a0`, `f264625db`: filled the new split fields in existing `PackageRecord`/test fixtures.
-- `eb7709a1b`: recorded v0.12 split-APK status and limits in `STATUS.md`.
+- `acos verify` pre-resolves archives/folders once and passes the original inputs; `verify_with_resolved` and `ResolvedInputs` preserve the split selection report and remove the false `SCENARIO_APP_OVERRIDDEN` warning.
+- mapped split error codes in `failure.rs` and fixed split-lab resource/signer fixtures.
+- selected the matching API-34 variant from bundletool `toc.pb` in `.apks` archives.
+- `tools/verify/workability.py` scenario app audit accepts APK directory app paths.
+- filled the new split fields in existing `PackageRecord`/test fixtures.
+- recorded v0.12 split-APK status and limits in `STATUS.md`.
 
 ## Test results
 
@@ -108,7 +108,7 @@ Inspect replies for Pocket Casts and Zulip are capped by large component counts;
 
 ### Crate tests
 
-Full run at `04acfcf55`: `cargo test -p acos-apk -p acos-protocol -p acos-services -p acos-art -p acos-cli -p acos-mcp -p acos-verify -p acos-runtime --no-fail-fast -- --test-threads=4` (guarded).
+Full run on the finished code: `cargo test -p acos-apk -p acos-protocol -p acos-services -p acos-art -p acos-cli -p acos-mcp -p acos-verify -p acos-runtime --no-fail-fast -- --test-threads=4` (guarded).
 
 | Crate | Full-run passed | Failed | Ignored |
 |---|---:|---:|---:|
@@ -135,7 +135,7 @@ Targeted reruns resolved the environment/prerequisite failures:
 
 5 launches of `fixtures/build/apps/counter.apk` each, release binaries, private runtime folders, warm daemon, unique Session per sample, same v0110 sysroot; medians:
 
-| Metric | Current (`eb7709a1b`) | Installed 0.11.1 |
+| Metric | Current | Installed 0.11.1 |
 |---|---:|---:|
 | Launch time (`result.timing.total_ms`) | 301 ms | 313 ms |
 | Boot time (`boot_ms`) | 158 ms | 170 ms |
@@ -165,21 +165,3 @@ Outer wall includes the same 10-second client exit wait in both builds. Launch p
 - The frozen Rust VM engine does not take split APKs; this feature targets the ART engine.
 - Test prerequisites not committed as binaries: corpus editor APK under `.cache/corpus/k1/apks` is absent; `testlab` APKs are built by `tools/build/build-instrumented-tests.sh`; live hostile S8 is opt-in.
 - Pre-existing failure: `crates/acos-runtime/tests/parcelable_java.rs` Notification-with-PendingIntent byte comparison.
-
-## Commits (branch `v0120/splits`)
-
-`aeb173d43` parse split manifests, validate sets, extract archives
-`5fd0fda42` services split metadata, SparseArray codec, native libs
-`d85bb1ef4` art staging, bind mounts, LaunchMain split wiring
-`70f406c05` protocol/verify/MCP split inputs
-`ec9b60aba` CLI launch/inspect/verify/serve/ADB splits
-`c45b0a59e` split-lab fixture sources, build target, scenarios
-`ead1fd099` split error-code mapping and fixture fixes
-`209ad2b97` bundletool `toc.pb` variant selection
-`ece99e21c` docs and `toc.pb` test
-`b732463a0` test fixture split fields (part 1)
-`f264625db` test fixture split fields (part 2)
-`66d65e440` verify resolved-input report fix
-`04acfcf55` workability APK-directory audit fix
-`eb7709a1b` STATUS.md v0.12 update
-
