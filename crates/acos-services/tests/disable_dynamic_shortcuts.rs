@@ -529,3 +529,84 @@ fn disable_shortcuts_rejects_same_user_sibling_uid_and_preserves_state() {
         vec![(OTHER_PACKAGE.into(), "v-2".into())]
     );
 }
+
+fn push_parcel(package: &str, id: &str, shortcut_package: &str, present: bool) -> Parcel {
+    let mut data = Parcel::new();
+    data.write_interface_token(ISHORTCUT_SERVICE).expect("token");
+    data.write_string16(package).expect("package");
+    if present {
+        data.write_int32(1);
+        data.write_int32(0); // ShortcutInfo.mUserId
+        data.write_string8(id).expect("id");
+        data.write_string8(shortcut_package)
+            .expect("shortcut package");
+        data.write_int32(0); // ShortcutInfo.mActivity (null)
+    } else {
+        data.write_int32(0);
+    }
+    data.write_int32(0); // userId argument
+    data.set_data_position(0);
+    data
+}
+
+#[test]
+fn push_dynamic_shortcut_parses_and_stores_the_id() {
+    let (mut host, binder, state) = host_with_shortcuts(&[], &[]);
+    {
+        let _guard = CallingGuard::enter(UID_OWN, PID_OWN);
+        let mut data = push_parcel(OWN_PACKAGE, "push-1", OWN_PACKAGE, true);
+        let mut reply = Parcel::new();
+        host.transact(binder, 24, &mut data, &mut reply, 0)
+            .expect("pushDynamicShortcut accepted");
+        reply.set_data_position(0);
+        assert_eq!(reply.read_int32().expect("exception"), NO_EXCEPTION);
+        assert_eq!(reply.data_avail(), 0);
+    }
+    assert_eq!(remaining(&state), vec![(OWN_PACKAGE.into(), "push-1".into())]);
+
+    {
+        let _guard = CallingGuard::enter(UID_OWN, PID_OWN);
+        let mut data = push_parcel(OWN_PACKAGE, "push-1", OWN_PACKAGE, true);
+        let mut reply = Parcel::new();
+        host.transact(binder, 24, &mut data, &mut reply, 0)
+            .expect("pushDynamicShortcut replaces the same id");
+    }
+    assert_eq!(remaining(&state), vec![(OWN_PACKAGE.into(), "push-1".into())]);
+
+    {
+        let _guard = CallingGuard::enter(UID_OWN, PID_OWN);
+        let mut data = push_parcel(OWN_PACKAGE, "push-2", OTHER_PACKAGE, true);
+        let mut reply = Parcel::new();
+        let err = host
+            .transact(binder, 24, &mut data, &mut reply, 0)
+            .expect_err("shortcut package mismatch rejected");
+        assert_eq!(err.exception_code(), EX_ILLEGAL_ARGUMENT);
+    }
+    assert_eq!(remaining(&state), vec![(OWN_PACKAGE.into(), "push-1".into())]);
+
+    {
+        let _guard = CallingGuard::enter(UID_OWN, PID_OWN);
+        let mut data = push_parcel(OWN_PACKAGE, "push-3", OWN_PACKAGE, false);
+        let mut reply = Parcel::new();
+        let err = host
+            .transact(binder, 24, &mut data, &mut reply, 0)
+            .expect_err("null shortcut rejected");
+        assert_eq!(err.exception_code(), EX_ILLEGAL_ARGUMENT);
+    }
+
+    let mut truncated = Parcel::new();
+    truncated
+        .write_interface_token(ISHORTCUT_SERVICE)
+        .expect("token");
+    truncated.write_string16(OWN_PACKAGE).expect("package");
+    truncated.write_int32(1);
+    truncated.set_data_position(0);
+    let mut reply = Parcel::new();
+    let err = host
+        .transact(binder, 24, &mut truncated, &mut reply, 0)
+        .expect_err("truncated push rejected");
+    assert!(matches!(
+        err,
+        ServiceError::BadRequest { .. } | ServiceError::Parcel(_)
+    ));
+}
