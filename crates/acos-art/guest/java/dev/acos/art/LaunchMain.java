@@ -8580,6 +8580,7 @@ public final class LaunchMain {
                 // Symbol: `_ZN7android29register_android_app_ActivityEP7_JNIEnv`
                 // (`nm -D .cache/art/sysroot/system/lib64/libandroid_runtime.so`).
                 "register_android_app_Activity",
+                "register_android_app_NativeActivity",
                 // LoadedApk.createOrUpdateClassLoaderLocked -> libnativeloader
                 // (the APK's class loader namespace).
                 "register_com_android_internal_os_ClassLoaderFactory",
@@ -8625,6 +8626,7 @@ public final class LaunchMain {
                 // `InputChannel`, whose `<clinit>` calls
                 // `nativeGetFinalizer()`.
                 "register_android_view_InputChannel",
+                "register_android_view_InputQueue",
                 // `ViewRootImpl.setView` (line 1455 on API 34) constructs
                 // `WindowInputEventReceiver`, whose `InputEventReceiver.<init>`
                 // calls `nativeInit(...)`. libandroid_runtime exports the
