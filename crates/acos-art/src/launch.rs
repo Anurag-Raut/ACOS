@@ -11451,6 +11451,39 @@ fn select_orientation_target(
 /// (highest-generation) one to every active process. Requests for a secondary
 /// process that has not spawned yet are deferred up to 10 s and reported when
 /// they expire. Returns whether a target was applied.
+fn drain_app_night_mode(
+    live: &acos_services::registry::LiveHandles,
+    guest_stdin: &mut Option<GuestProbeChannel>,
+    current_theme: &mut &'static str,
+    theme_cmds_sent: &mut u64,
+) {
+    let pending = live
+        .uimode
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take_pending_app_ui_mode();
+    let Some((_uid, ui_mode)) = pending else {
+        return;
+    };
+    let next_theme = if ui_mode & acos_services::declared::UI_MODE_NIGHT_MASK
+        == acos_services::declared::UI_MODE_NIGHT_YES
+    {
+        "dark"
+    } else {
+        "light"
+    };
+    if *current_theme == next_theme {
+        return;
+    }
+    if let Some(writer) = guest_stdin.as_mut() {
+        let cmd = format!("THEME {next_theme}\n");
+        if writer.write_all(cmd.as_bytes()).is_ok() && writer.flush().is_ok() {
+            *theme_cmds_sent += 1;
+            *current_theme = next_theme;
+        }
+    }
+}
+
 fn drain_orientation_requests(
     live: &acos_services::registry::LiveHandles,
     probe_state: &Arc<std::sync::Mutex<ProbeState>>,
@@ -13802,6 +13835,7 @@ fn interactive_serve(
             &mut evidence,
             frame_wait,
         );
+        drain_app_night_mode(live, &mut guest_stdin, &mut current_theme, &mut theme_cmds_sent);
         let _ = drain_pip_commands(live, &mut guest_stdin, secondary);
         let marker_path = staging.join("activity-resumed.marker");
         let marker = marker_path.is_file();
@@ -14100,6 +14134,7 @@ fn interactive_serve(
             &mut evidence,
             frame_wait,
         );
+        drain_app_night_mode(live, &mut guest_stdin, &mut current_theme, &mut theme_cmds_sent);
         let _ = drain_pip_commands(live, &mut guest_stdin, secondary);
         // MPROC5c: the idle kill runs before every wait, and the wait itself is
         // bounded by the next idle deadline, so an idle process is killed on
