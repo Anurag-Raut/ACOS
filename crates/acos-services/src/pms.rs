@@ -4916,6 +4916,39 @@ impl ServiceObject for PmsService {
                     _ => SIGNATURE_UNKNOWN_PACKAGE,
                 })]
             }
+            "hasSigningCertificate" | "hasUidSigningCertificate" => {
+                let certificate = match args.get(1) {
+                    Some(Value::ByteArray(Some(bytes))) => bytes.as_slice(),
+                    _ => &[],
+                };
+                let input_type = args.get(2).and_then(Value::as_int).unwrap_or(0);
+                let matches = |signatures: &[Vec<u8>]| {
+                    let [stored] = signatures else {
+                        return false;
+                    };
+                    match input_type {
+                        0 => stored.as_slice() == certificate,
+                        1 => Sha256::digest(stored).as_slice() == certificate,
+                        _ => false,
+                    }
+                };
+                let result = if method.name == "hasUidSigningCertificate" {
+                    let uid = args.first().and_then(Value::as_int).unwrap_or(-1);
+                    state
+                        .packages_for_uid(uid)
+                        .into_iter()
+                        .filter_map(|package| state.query_package(Some(&package)))
+                        .max_by_key(|record| record.package.last_update_time)
+                        .is_some_and(|record| matches(&record.package.signatures))
+                } else {
+                    args.first()
+                        .and_then(Value::as_str)
+                        .filter(|name| !name.is_empty())
+                        .and_then(|name| state.query_package(Some(name)))
+                        .is_some_and(|record| matches(&record.package.signatures))
+                };
+                vec![Value::Bool(result)]
+            }
             // K2/R3: read-only package queries. The permission controller is
             // the AOSP module package (a device with the module has it); an
             // install-source info for a locally installed APK has a null

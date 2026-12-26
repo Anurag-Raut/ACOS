@@ -163,3 +163,50 @@ fn get_package_info_versioned_matches_the_installed_package() {
         vec![Value::TypedObject(Parcelable::Null)]
     );
 }
+
+#[test]
+fn signing_certificate_queries_compare_the_stored_certificate() {
+    use std::sync::{Arc, Mutex};
+
+    use acos_services::host::Wiring;
+    use acos_services::pms::{PmsService, PmsState};
+    use acos_services::ServiceObject;
+    use sha2::{Digest, Sha256};
+
+    let mut state = PmsState::new();
+    let cert = vec![1u8, 2, 3, 4];
+    state.primary_mut().package.signatures = vec![cert.clone()];
+    let digest: Vec<u8> = Sha256::digest(&cert).to_vec();
+    let uid = state.primary().app.uid;
+    let mut pms = PmsService::new(Arc::new(Mutex::new(state)), Wiring::default());
+    let method = |name: &str| {
+        acos_aidl::lookup_by_name("android.content.pm.IPackageManager", name).expect("AIDL entry")
+    };
+    let check = |pms: &mut PmsService, name: &str, subject: Value, cert: &[u8], kind: i32| {
+        let args = [
+            subject,
+            Value::ByteArray(Some(cert.to_vec())),
+            Value::Int(kind),
+        ];
+        pms.call("android.content.pm.IPackageManager", method(name), &args)
+            .expect("supported method")
+            .reply
+            .remove(0)
+            .as_bool()
+            .expect("bool")
+    };
+    let package = "dev.acos.fixtures.helloviews";
+    assert!(check(&mut pms, "hasSigningCertificate", Value::Str(Some(package.into())), &cert, 0));
+    assert!(check(&mut pms, "hasSigningCertificate", Value::Str(Some(package.into())), &digest, 1));
+    assert!(!check(&mut pms, "hasSigningCertificate", Value::Str(Some(package.into())), &[9, 9], 0));
+    assert!(!check(&mut pms, "hasSigningCertificate", Value::Str(Some(package.into())), &digest, 0));
+    assert!(!check(&mut pms, "hasSigningCertificate", Value::Str(Some(package.into())), &cert, 2));
+    assert!(!check(&mut pms, "hasSigningCertificate", Value::Str(Some("com.example.absent".into())), &cert, 0));
+    assert!(check(&mut pms, "hasUidSigningCertificate", Value::Int(uid), &cert, 0));
+    assert!(check(&mut pms, "hasUidSigningCertificate", Value::Int(uid), &digest, 1));
+    assert!(!check(&mut pms, "hasUidSigningCertificate", Value::Int(12345), &cert, 0));
+    let mut multi = PmsState::new();
+    multi.primary_mut().package.signatures = vec![cert.clone(), vec![5, 6]];
+    let mut pms = PmsService::new(Arc::new(Mutex::new(multi)), Wiring::default());
+    assert!(!check(&mut pms, "hasSigningCertificate", Value::Str(Some(package.into())), &cert, 0));
+}
