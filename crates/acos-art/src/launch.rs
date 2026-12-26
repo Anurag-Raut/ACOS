@@ -5878,6 +5878,20 @@ fn host_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Tell the agent that the on-screen keyboard took this touch and the app got no event.
+fn note_keyboard_touch(settle: &mut serde_json::Value) {
+    if let Some(settle) = settle.as_object_mut() {
+        settle.insert("handled_by".into(), serde_json::json!("keyboard"));
+        settle.insert(
+            "warning".into(),
+            serde_json::json!(
+                "the touch is on the on-screen keyboard, so the app got no event; hide the \
+                 keyboard with the back key or scroll the target above it, and use `text` to type"
+            ),
+        );
+    }
+}
+
 /// SETTLE5: the demand-probe channel's own health, attached to a settle
 /// timeout so it names the side that stalled. `probe-floor` used to read as
 /// "no fresh sample", which is equally consistent with a dead wake channel, a
@@ -15804,6 +15818,38 @@ fn interactive_serve(
                     }
                 }
             }
+            "set_ime_mode" => {
+                let Some(mode) = request.get("mode").and_then(|v| v.as_str()) else {
+                    let reply = serde_json::json!({
+                        "ok": false, "cmd": cmd, "code": "BAD_REQUEST",
+                        "error": "set_ime_mode needs `mode` full or toolbar",
+                    });
+                    protocol_write(&reply);
+                    evidence.push(reply);
+                    continue;
+                };
+                let result = live
+                    .wms
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .set_ime_mode(mode);
+                match result {
+                    Ok(display) => {
+                        let reply = serde_json::json!({
+                            "ok": true, "cmd": cmd,
+                            "mode": mode,
+                            "ime_height": display.bars.ime_visible.height(),
+                        });
+                        protocol_write(&reply);
+                        evidence.push(reply);
+                    }
+                    Err(error) => {
+                        let reply = config_refusal(cmd, "BAD_REQUEST", &error);
+                        protocol_write(&reply);
+                        evidence.push(reply);
+                    }
+                }
+            }
             "rotate" | "panel_rotate" => {
                 // ROT3/U3: one shared display-rotation operation for the CLI op
                 // and app-originated orientation requests. The helper refuses a
@@ -16677,6 +16723,15 @@ fn interactive_serve(
                     is_shade_pull_down(&wms.wm.display, swipe_from, swipe_to)
                 };
                 let mut no_focused_editor = false;
+                let on_keyboard = matches!(cmd, "tap" | "long_press" | "swipe")
+                    && !shade_pull
+                    && {
+                        let (at_x, at_y) = if cmd == "swipe" { swipe_from } else { (x, y) };
+                        live.wms
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .ime_consumes_point(at_x, at_y)
+                    };
                 let injected = if is_home_key {
                     match control.submit(
                         serde_json::json!({"cmd": "services", "op": "launch_home"}),
@@ -17273,6 +17328,9 @@ fn interactive_serve(
                     let mut settle_json = settle_timing.to_json(false, ack_ms);
                     let health = probe_health_json(probe_state);
                     insert_settle_diagnostics(&mut settle_json, &latest);
+                    if on_keyboard {
+                        note_keyboard_touch(&mut settle_json);
+                    }
                     if let Some(set) = settle_json.as_object_mut() {
                         set.insert("probe".into(), health.clone());
                     }
@@ -17425,7 +17483,11 @@ fn interactive_serve(
                         "new_probe_seq": p1,
                     }),
                 );
-                map.insert("settle".into(), settle_timing.to_json(true, ack_ms));
+                let mut settle_json = settle_timing.to_json(true, ack_ms);
+                if on_keyboard {
+                    note_keyboard_touch(&mut settle_json);
+                }
+                map.insert("settle".into(), settle_json);
                 let new_prompts: Vec<serde_json::Value> = live
                     .prompts
                     .lock()

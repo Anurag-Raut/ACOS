@@ -3716,10 +3716,28 @@ impl ArtSession {
                 }
                 Ok(reply)
             }
+            "set_ime_mode" => {
+                let mode = args
+                    .get("mode")
+                    .and_then(|value| value.as_str())
+                    .ok_or_else(|| BackendError::Failed {
+                        code: acos_protocol::ErrorCode::InvalidArgument,
+                        detail:
+                            "ui.set_ime_mode needs `args: {\"mode\": \"full\"|\"toolbar\"}`"
+                                .to_string(),
+                    })?;
+                let mut reply = self.set_ime_mode(mode)?;
+                if let Some(object) = reply.as_object_mut() {
+                    object.insert("module".into(), serde_json::json!("ui"));
+                    object.insert("op".into(), serde_json::json!("set_ime_mode"));
+                    object.remove("tree");
+                }
+                Ok(reply)
+            }
             other => Err(BackendError::Failed {
                 code: acos_protocol::ErrorCode::InvalidArgument,
                 detail: format!(
-                    "ui control op {other:?} does not exist (ops: set_theme, rotate, set_locale, set_density)"
+                    "ui control op {other:?} does not exist (ops: set_theme, rotate, set_locale, set_density, set_ime_mode)"
                 ),
             }),
         }
@@ -3771,6 +3789,25 @@ impl ArtSession {
         };
         self.request_tree_with(settle, true)?;
         Ok(reply)
+    }
+
+    pub fn set_ime_mode(&mut self, mode: &str) -> Result<serde_json::Value, BackendError> {
+        let normalized = match mode.trim().to_ascii_lowercase().as_str() {
+            "full" | "phone" | "soft" => "full",
+            "toolbar" | "hardware" => "toolbar",
+            other => {
+                return Err(BackendError::Failed {
+                    code: acos_protocol::ErrorCode::InvalidArgument,
+                    detail: format!(
+                        "ime mode must be full or toolbar (got {other:?})"
+                    ),
+                })
+            }
+        };
+        self.command(serde_json::json!({
+            "cmd": "set_ime_mode",
+            "mode": normalized,
+        }))
     }
 
     pub fn set_theme(&mut self, theme: &str) -> Result<serde_json::Value, BackendError> {

@@ -3300,7 +3300,7 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
                     || (ctl.module == "ui"
                         && matches!(
                             ctl.op.as_str(),
-                            "set_theme" | "rotate" | "set_locale" | "set_density"
+                            "set_theme" | "rotate" | "set_locale" | "set_density" | "set_ime_mode"
                         ));
                 // `media.playback` attaches itself on the first media call, so a
                 // step may drive it without naming it; while it is still off the
@@ -4077,6 +4077,7 @@ steps:
             "{module: ui, op: rotate, args: {rotation: 0}}",
             "{module: ui, op: set_locale, args: {locale: fr-FR}}",
             "{module: ui, op: set_density, args: {density_dpi: 320}}",
+            "{module: ui, op: set_ime_mode, args: {mode: toolbar}}",
         ] {
             let yaml = format!("{head}  - service_ctl: {step}\n");
             let scenario =

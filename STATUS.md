@@ -1,6 +1,6 @@
 # ACOS — Status
 
-**As of 2026-12-25, HEAD `2374268ce` (v0.12 split-APK development, branch `v0120/splits`)**
+**As of 2026-12-26 (v0.12.0 development, branch `release/0.12.0`)**
 
 ## v0.12 split-APK development (2026-12-25)
 
@@ -31,7 +31,7 @@
 - **New:** the WebView API that real apps use (callbacks, history, POST, dialogs, keys, size), named CLI Sessions, a private runtime folder, the keyboard rules of Android 14, touch mode as on the emulator.
 - **Compatibility:** 49 of 50 real apps work (measured with v0.11.0).
 - **Speed and memory:** the same as v0.11.0, see [`results/metrics/v0.11.1.md`](results/metrics/v0.11.1.md).
-- **Known limits:** some WebView callbacks are missing (see the notes), audio effects do not change the sound, no microphone, no split APKs, service worker requests are not intercepted, `am instrument` runs in its own Session.
+- **Known limits:** some WebView callbacks are missing (see the notes), audio effects do not change the sound, the microphone source is silence or a WAV file (no real microphone; `MediaRecorder` and speech recognition are not supported), no split APKs, service worker requests are not intercepted, `am instrument` runs in its own Session.
 
 ## Current direction (ART)
 

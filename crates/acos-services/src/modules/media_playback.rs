@@ -18,10 +18,12 @@ use crate::module::{
     AttachMode, Budget, ControlOp, Module, ModuleConfig, ModuleManifest, ModuleReport, Profile,
     SecurityClass, ServiceProvide,
 };
+use crate::permissions::{PermissionStore, PERMISSION_GRANTED, SYSTEM_UID};
 use crate::refs::GuestRefs;
-use crate::value::Value;
+use crate::value::{Parcelable, Value};
 
 mod effects;
+mod record;
 mod sink;
 
 pub const MODULE_ID: &str = "media.playback";
@@ -43,6 +45,7 @@ pub const MEDIA_PLAYER_DESCRIPTOR: &str = "android.media.IMediaPlayerService";
 pub const MEDIA_EXTRACTOR_NAME: &str = "media.extractor";
 pub const MEDIA_EXTRACTOR_DESCRIPTOR: &str = "android.IMediaExtractorService";
 pub const AUDIO_TRACK_DESCRIPTOR: &str = "android.media.IAudioTrack";
+pub const AUDIO_RECORD_DESCRIPTOR: &str = "android.media.IAudioRecord";
 pub const AUDIO_FOCUS_DISPATCHER_DESCRIPTOR: &str = "android.media.IAudioFocusDispatcher";
 
 const CBLK_HEADER_BYTES: usize = 0xe8;
@@ -60,6 +63,9 @@ const CBLK_FLAG_INVALID: u32 = 0x04;
 const MAX_EVENTS: usize = 128;
 const MAX_TRANSFER_BYTES: usize = 16 * 1024 * 1024;
 const MAX_RETAINED_RELEASED_TRACKS: usize = 32;
+const MAX_RETAINED_RELEASED_RECORDS: usize = 32;
+const MAX_RECORD_SAMPLE_RATE: i32 = 192_000;
+const STATUS_PERMISSION_DENIED: i32 = -1;
 const MAX_CAPTURED_PCM_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CODEC_CLIENTS: usize = 64;
 const EX_SERVICE_SPECIFIC: i32 = -8;
@@ -169,6 +175,15 @@ const TX_TRACK_SET_AUDIO_DESC_MIX_LEVEL: u32 = 16;
 const TX_TRACK_GET_PLAYBACK_RATE_PARAMS: u32 = 17;
 const TX_TRACK_SET_PLAYBACK_RATE_PARAMS: u32 = 18;
 
+const TX_RECORD_START: u32 = 1;
+const TX_RECORD_STOP: u32 = 2;
+const TX_RECORD_GET_ACTIVE_MICROPHONES: u32 = 3;
+const TX_RECORD_SET_PREFERRED_MICROPHONE_DIRECTION: u32 = 4;
+const TX_RECORD_SET_PREFERRED_MICROPHONE_FIELD_DIMENSION: u32 = 5;
+const TX_RECORD_SHARE_AUDIO_HISTORY: u32 = 6;
+
+const AUDIO_RECORDING_CONFIGURATION_CLASS: &str = "android.media.AudioRecordingConfiguration";
+
 const TX_FOCUS_DISPATCH_CHANGE: u32 = 1;
 
 pub const SERVICES: &[ServiceProvide] = &[
@@ -206,7 +221,7 @@ pub const SERVICES: &[ServiceProvide] = &[
     },
 ];
 
-const CONTROL_OPS: [ControlOp; 10] = [
+const CONTROL_OPS: [ControlOp; 11] = [
     ControlOp {
         name: "status",
         args: "none",
@@ -240,6 +255,10 @@ const CONTROL_OPS: [ControlOp; 10] = [
         args: "{path: string, track_id?: u32}",
     },
     ControlOp {
+        name: "set_microphone",
+        args: "optional {source?: \"silence\"|\"wav\", path?: string, loop?: bool}",
+    },
+    ControlOp {
         name: "events",
         args: "optional {limit?: usize}",
     },
@@ -253,7 +272,7 @@ fn manifest_ref() -> &'static ModuleManifest {
     static MANIFEST: ModuleManifest = ModuleManifest {
         id: MODULE_ID,
         version: "1.0.0",
-        summary: "In-process APEX Codec2/Extractor/MediaPlayer bridge, AudioFlinger/AudioPolicy/AudioTrack PCM sink, and Surface/GLES video frame accounting",
+        summary: "In-process APEX Codec2/Extractor/MediaPlayer bridge, AudioFlinger/AudioPolicy/AudioTrack PCM sink, AudioRecord microphone source, and Surface/GLES video frame accounting",
         services: SERVICES,
         replaces: &[AUDIO_SERVICE_NAME],
         process_initializers: &[],
@@ -764,7 +783,11 @@ struct MediaPlaybackState {
     bluetooth_sco_on: bool,
     bluetooth_a2dp_on: bool,
     tracks: Vec<AudioTrackRecord>,
+    records: Vec<record::AudioRecordRecord>,
+    microphone: record::MicrophoneSource,
     next_track_id: u32,
+    next_record_id: u32,
+    next_input_id: i32,
     next_unique_id: i32,
     /// `acquireAudioSessionId` counts per session and process.
     session_refs: BTreeMap<(i32, i32), u32>,
@@ -778,6 +801,7 @@ struct MediaPlaybackState {
     active_outputs: i32,
     capture: PcmCapture,
     retired: RetiredTotals,
+    retired_records: record::RetiredRecordTotals,
     codec_clients: Vec<CodecClientRecord>,
     video_frames_baseline: u64,
     scripted_video_frames: u64,
@@ -806,7 +830,11 @@ impl MediaPlaybackState {
             bluetooth_sco_on: false,
             bluetooth_a2dp_on: false,
             tracks: Vec::new(),
+            records: Vec::new(),
+            microphone: record::MicrophoneSource::default(),
             next_track_id: 1,
+            next_record_id: 1,
+            next_input_id: 1,
             next_unique_id: 100,
             session_refs: BTreeMap::new(),
             next_port_id: 10,
@@ -819,6 +847,7 @@ impl MediaPlaybackState {
             active_outputs: 0,
             capture: PcmCapture::new(profile == Profile::Real),
             retired: RetiredTotals::default(),
+            retired_records: record::RetiredRecordTotals::default(),
             codec_clients: Vec::new(),
             video_frames_baseline: 0,
             scripted_video_frames: 0,
@@ -831,13 +860,143 @@ impl MediaPlaybackState {
         for track in &mut self.tracks {
             track.clear_stats();
         }
+        self.records.retain(|r| r.state != record::RecordState::Released);
+        for rec in &mut self.records {
+            rec.clear_stats();
+        }
         self.effects.reset();
         self.capture.clear();
         self.retired = RetiredTotals::default();
+        self.retired_records = record::RetiredRecordTotals::default();
         self.events.clear();
         self.injected_errors.clear();
         self.scripted_video_frames = 0;
         self.scripted_frame_source = None;
+    }
+
+    fn release_record(&mut self, record_id: u32) -> bool {
+        self.pump_records();
+        let Some(rec) = self
+            .records
+            .iter_mut()
+            .find(|r| r.id == record_id && r.state != record::RecordState::Released)
+        else {
+            return false;
+        };
+        rec.release_resources();
+        self.push_event("record_release", json!({ "record_id": record_id }));
+        self.prune_released_records();
+        true
+    }
+
+    fn release_records_where(
+        &mut self,
+        kind: &str,
+        pred: impl Fn(&record::AudioRecordRecord) -> bool,
+    ) -> usize {
+        self.pump_records();
+        let ids: Vec<u32> = self
+            .records
+            .iter()
+            .filter(|r| r.state != record::RecordState::Released && pred(r))
+            .map(|r| r.id)
+            .collect();
+        for id in &ids {
+            if let Some(rec) = self.records.iter_mut().find(|r| r.id == *id) {
+                rec.release_resources();
+            }
+            self.push_event(kind, json!({ "record_id": id }));
+        }
+        self.prune_released_records();
+        ids.len()
+    }
+
+    fn prune_released_records(&mut self) {
+        let mut released = self
+            .records
+            .iter()
+            .filter(|r| r.state == record::RecordState::Released)
+            .count();
+        while released > MAX_RETAINED_RELEASED_RECORDS {
+            let Some(pos) = self
+                .records
+                .iter()
+                .position(|r| r.state == record::RecordState::Released)
+            else {
+                break;
+            };
+            let old = self.records.remove(pos);
+            self.retired_records.absorb(&old);
+            released -= 1;
+        }
+    }
+
+    fn pump_records(&mut self) {
+        let Self {
+            records,
+            microphone,
+            ..
+        } = self;
+        let now = sink::sink_now();
+        for rec in records.iter_mut() {
+            rec.pump(&microphone.source, now);
+        }
+    }
+
+    fn package_for_uid(&self, uid: u32) -> String {
+        self.permissions
+            .as_ref()
+            .and_then(|store| {
+                store
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .package_for_uid(uid)
+            })
+            .unwrap_or_default()
+    }
+
+    fn microphone_json(&self) -> JsonValue {
+        let source = &self.microphone.source;
+        let source_frames = if source.channels > 0 {
+            source.frames.len() / source.channels
+        } else {
+            0
+        };
+        let duration_ms = if source.sample_rate > 0 {
+            source_frames as u64 * 1000 / u64::from(source.sample_rate)
+        } else {
+            0
+        };
+        let mut frames_read = self.retired_records.frames_read;
+        let mut frames_produced = self.retired_records.frames_produced;
+        let mut overruns = self.retired_records.overruns;
+        let mut active_records = 0usize;
+        for rec in &self.records {
+            frames_read = frames_read.saturating_add(rec.frames_read);
+            frames_produced = frames_produced.saturating_add(rec.frames_produced);
+            overruns = overruns.saturating_add(rec.overruns);
+            if rec.state == record::RecordState::Recording {
+                active_records += 1;
+            }
+        }
+        let records: Vec<JsonValue> = self.records.iter().map(record::AudioRecordRecord::to_json).collect();
+        json!({
+            "source": source.kind,
+            "path": source.path,
+            "loop": source.loop_playback,
+            "sample_rate": source.sample_rate,
+            "channels": source.channels,
+            "source_frames": source_frames,
+            "duration_ms": duration_ms,
+            "source_config": source.summary_json(),
+            "recording": active_records > 0,
+            "active_records": active_records,
+            "frames_read": frames_read,
+            "frames_produced": frames_produced,
+            "overruns": overruns,
+            "live_fds": self.records.iter().map(record::AudioRecordRecord::live_fds).sum::<usize>(),
+            "records": records,
+        })
     }
 
     fn release_track(&mut self, track_id: u32) -> bool {
@@ -876,27 +1035,37 @@ impl MediaPlaybackState {
     }
 
     /// Count one `acquireAudioSessionId` of the calling process. An
-    /// `AudioTrack` makes this call right after its creation.
+    /// `AudioTrack` or `AudioRecord` makes this call right after its creation.
     fn acquire_audio_session(&mut self, session: i32) {
         let pid = acos_parcel::calling_pid();
         *self.session_refs.entry((session, pid)).or_insert(0) += 1;
-        let new = |t: &&mut AudioTrackRecord| {
+        let new_track = |t: &&mut AudioTrackRecord| {
             t.session_id == session && t.owner_pid == pid && !t.holds_session
         };
-        if let Some(track) = self.tracks.iter_mut().find(new) {
+        if let Some(track) = self.tracks.iter_mut().find(new_track) {
             track.holds_session = true;
+            return;
+        }
+        let new_record = |r: &&mut record::AudioRecordRecord| {
+            r.session_id == session && r.owner_pid == pid && !r.holds_session
+        };
+        if let Some(rec) = self.records.iter_mut().find(new_record) {
+            rec.holds_session = true;
         }
     }
 
     /// Drop one `acquireAudioSessionId` of the calling process. The destructor
-    /// of an `AudioTrack` stops the track and then makes this call; an
-    /// `AudioEffect` makes it too. A track is gone when the process holds the
-    /// session fewer times than it has tracks in it: this is the oldest track
-    /// that does not play.
+    /// of an `AudioTrack` or `AudioRecord` stops it and then makes this call;
+    /// an `AudioEffect` makes it too. An object is gone when the process holds
+    /// the session fewer times than it has live holders: this is the oldest
+    /// track that does not play, else the oldest record.
     fn release_audio_session(&mut self, session: i32) {
         let pid = acos_parcel::calling_pid();
         let Some(count) = self.session_refs.get_mut(&(session, pid)) else {
             self.release_tracks_where("track_release", |t| t.session_id == session);
+            self.release_records_where("record_release", |r| {
+                r.session_id == session && r.owner_pid == pid
+            });
             return;
         };
         *count -= 1;
@@ -910,10 +1079,25 @@ impl MediaPlaybackState {
             .filter(|t| t.session_id == session && t.owner_pid == pid && t.holds_session)
             .filter(|t| t.state != TrackState::Released)
             .collect();
-        if holders.len() > count {
-            holders.sort_by_key(|t| t.state == TrackState::Playing);
-            let gone = holders[0].id;
-            self.release_track(gone);
+        let record_ids: Vec<u32> = self
+            .records
+            .iter()
+            .filter(|r| {
+                r.session_id == session
+                    && r.owner_pid == pid
+                    && r.holds_session
+                    && r.state != record::RecordState::Released
+            })
+            .map(|r| r.id)
+            .collect();
+        if holders.len() + record_ids.len() > count {
+            if holders.is_empty() {
+                self.release_record(record_ids[0]);
+            } else {
+                holders.sort_by_key(|t| t.state == TrackState::Playing);
+                let gone = holders[0].id;
+                self.release_track(gone);
+            }
         }
     }
 
@@ -982,6 +1166,7 @@ impl MediaPlaybackState {
     }
 
     fn pump_playing(&mut self) {
+        self.pump_records();
         let Self {
             tracks,
             capture,
@@ -1139,6 +1324,7 @@ impl MediaPlaybackState {
             "effects": audio["effects"],
             "effects_note": audio["effects_note"],
             "audio": audio,
+            "microphone": self.microphone_json(),
         })
     }
 
@@ -1308,6 +1494,19 @@ fn write_service_specific(reply: &mut Parcel, message: &str, code: i32) -> Resul
     reply.write_int32(0);
     reply.write_int32(code);
     Ok(())
+}
+
+fn reject_record_permission_denied(
+    st: &mut MediaPlaybackState,
+    reply: &mut Parcel,
+    detail: &str,
+) -> Result<bool> {
+    write_service_specific(reply, detail, STATUS_PERMISSION_DENIED)?;
+    st.push_event(
+        "record_rejected",
+        json!({ "code": STATUS_PERMISSION_DENIED, "detail": detail }),
+    );
+    Ok(true)
 }
 
 fn write_parcelable_sized(
@@ -1639,6 +1838,43 @@ fn sample_format_info(pcm_type: i8) -> (usize, bool) {
     }
 }
 
+fn is_system_only_record_source(source: i32) -> bool {
+    !matches!(source, 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 9 | 10)
+}
+
+fn build_audio_recording_configuration(
+    rec: &record::AudioRecordRecord,
+    client_uid: i32,
+    package: &str,
+) -> Value {
+    let format = || {
+        Value::IntArray(Some(vec![
+            0x07,
+            record::java_encoding(rec.pcm_type),
+            rec.sample_rate,
+            rec.channel_mask,
+            0,
+        ]))
+    };
+    Value::Parcelable(Parcelable::ordered(
+        AUDIO_RECORDING_CONFIGURATION_CLASS,
+        vec![
+            Value::Int(rec.session_id),
+            Value::Int(rec.source),
+            format(),
+            format(),
+            Value::Int(0),
+            Value::Str(Some(package.to_string())),
+            Value::Int(client_uid),
+            Value::Int(rec.port_id),
+            Value::Bool(false),
+            Value::Int(rec.source),
+            Value::Int(0),
+            Value::Int(0),
+        ],
+    ))
+}
+
 fn build_focus_delivery(target: BinderId, focus_change: i32, client_id: &str) -> PendingDelivery {
     let mut data = Parcel::new();
     let _ = data.write_interface_token(AUDIO_FOCUS_DISPATCHER_DESCRIPTOR);
@@ -1699,6 +1935,7 @@ const FIRST_USE_AUDIO_METHODS: &[&str] = &[
     "requestAudioFocus",
     "unregisterAudioFocusClient",
     "getCurrentAudioFocus",
+    "getActiveRecordingConfigurations",
 ];
 
 /// Whether transaction `code` on the service `descriptor` needs
@@ -1949,6 +2186,28 @@ impl ServiceObject for AudioServiceNode {
                 let gain = st.focus_stack.last().map_or(0, |f| f.focus_gain);
                 vec![Value::Int(gain)]
             }
+            "getActiveRecordingConfigurations" => {
+                st.pump_records();
+                let uid = acos_parcel::calling_uid();
+                let privileged = uid == SYSTEM_UID
+                    || st.has_permission(uid, "android.permission.MODIFY_AUDIO_ROUTING");
+                let mut configs = Vec::new();
+                for rec in st.records.iter().filter(|r| {
+                    r.state == record::RecordState::Recording
+                        && !is_system_only_record_source(r.source)
+                }) {
+                    let (client_uid, package) = if privileged {
+                        let owner = u32::try_from(rec.uid).unwrap_or(0);
+                        (rec.uid, st.package_for_uid(owner))
+                    } else {
+                        (-1, String::new())
+                    };
+                    configs.push(build_audio_recording_configuration(
+                        rec, client_uid, &package,
+                    ));
+                }
+                vec![Value::List(Some(configs))]
+            }
             _ => {
                 let settings = |st: &MediaPlaybackState| {
                     let audio = lock_audio(&st.shared);
@@ -2075,6 +2334,373 @@ impl AudioFlingerService {
             "track_rejected",
             json!({ "code": code, "detail": detail }),
         );
+        Ok(true)
+    }
+
+    fn reject_record(&self, reply: &mut Parcel, code: i32, detail: &str) -> Result<bool> {
+        write_service_specific(reply, detail, code)?;
+        lock(&self.state).push_event(
+            "record_rejected",
+            json!({ "code": code, "detail": detail }),
+        );
+        Ok(true)
+    }
+
+    fn handle_create_record(&mut self, data: &mut Parcel, reply: &mut Parcel) -> Result<bool> {
+        if lock(&self.state).profile == Profile::Stub {
+            return self.reject_record(
+                reply,
+                STATUS_NO_INIT,
+                "media.playback:stub has no microphone; createRecord answers NO_INIT",
+            );
+        }
+        let mut attr = OutputAttrSummary::default();
+        attr.channel_tag = 0;
+        attr.channel_mask = 0;
+        attr.sample_rate = 0;
+        attr.format_type = 0;
+        attr.pcm_type = -1;
+        let mut flags = 0i32;
+        let mut req_frame_count = 0i64;
+        let mut req_notification = 0i64;
+        let mut selected_device_id = 0i32;
+        let mut session_id = 0i32;
+        let parsed = if data.read_parcelable_marker()? {
+            read_parcelable_bounded(data, |p, end| {
+                if p.data_position() < end {
+                    read_audio_attributes_internal(p, &mut attr)?;
+                }
+                if p.data_position() < end {
+                    read_audio_config_base(p, &mut attr)?;
+                }
+                if p.data_position() < end {
+                    skip_parcelable(p)?;
+                }
+                if p.data_position() + 32 > end {
+                    return Err(rejected("createRecord: request is truncated"));
+                }
+                let _riid = p.read_int32()?;
+                flags = p.read_int32()?;
+                req_frame_count = p.read_int64()?;
+                req_notification = p.read_int64()?;
+                selected_device_id = p.read_int32()?;
+                session_id = p.read_int32()?;
+                Ok(())
+            })
+        } else {
+            Ok(())
+        };
+        match parsed {
+            Ok(()) => {}
+            Err(ServiceError::ModuleRejected { detail, .. }) => {
+                return self.reject_record(reply, STATUS_BAD_VALUE, &detail);
+            }
+            Err(other) => return Err(other),
+        }
+
+        let source = attr.source;
+        if source < 0 || !((0..=10).contains(&source) || (1997..=2000).contains(&source)) {
+            return self.reject_record(
+                reply,
+                STATUS_BAD_VALUE,
+                &format!("createRecord: audio source {source} is not valid"),
+            );
+        }
+        let reported_source = if source == 0 { 1 } else { source };
+        if attr.format_type != 1 || !matches!(attr.pcm_type, 0..=5) {
+            return self.reject_record(
+                reply,
+                STATUS_BAD_VALUE,
+                &format!(
+                    "createRecord: invalid audio format type {} pcm {}",
+                    attr.format_type, attr.pcm_type
+                ),
+            );
+        }
+        let sample_rate = attr.sample_rate;
+        if !(8_000..=MAX_RECORD_SAMPLE_RATE).contains(&sample_rate) {
+            return self.reject_record(
+                reply,
+                STATUS_BAD_VALUE,
+                &format!("createRecord: sample rate {sample_rate} is not supported"),
+            );
+        }
+        let channel_bits = match attr.channel_tag {
+            2 => (attr.channel_mask as u32).count_ones(),
+            3 => ((attr.channel_mask as u32) & 0x3fff_ffff).count_ones(),
+            _ => (attr.channel_mask as u32).count_ones(),
+        };
+        let channels = channel_bits as usize;
+        if attr.channel_mask == 0 || !(1..=8).contains(&channels) {
+            return self.reject_record(
+                reply,
+                STATUS_BAD_VALUE,
+                &format!(
+                    "createRecord: channel layout tag {} mask {} is not valid",
+                    attr.channel_tag, attr.channel_mask
+                ),
+            );
+        }
+        if session_id < 0 {
+            return self.reject_record(
+                reply,
+                STATUS_BAD_VALUE,
+                &format!("createRecord: session {session_id} is not an audio session"),
+            );
+        }
+        if req_frame_count < 0 || req_notification < 0 {
+            return self.reject_record(
+                reply,
+                STATUS_BAD_VALUE,
+                "createRecord: frame counts must not be negative",
+            );
+        }
+        let frame_size = channels * record::sample_bytes(attr.pcm_type).max(1);
+        let (bits_per_sample, is_float) = sample_format_info(attr.pcm_type);
+        let (min_frames, max_notification) = record::min_record_frame_count(sample_rate);
+        let requested_frames = usize::try_from(req_frame_count).unwrap_or(usize::MAX);
+        let frame_count = requested_frames.max(min_frames);
+        let notification_frame_count =
+            if (1..=i64::try_from(max_notification).unwrap_or(i64::MAX)).contains(&req_notification) {
+                req_notification as usize
+            } else {
+                max_notification
+            };
+        let ring_frames = match frame_count.checked_next_power_of_two() {
+            Some(frames) => frames,
+            None => {
+                return self.reject_record(
+                    reply,
+                    STATUS_BAD_VALUE,
+                    "createRecord: frame count overflows the ring size",
+                )
+            }
+        };
+        let cblk_bytes = ring_frames
+            .checked_mul(frame_size)
+            .and_then(|bytes| bytes.checked_add(CBLK_HEADER_BYTES))
+            .filter(|bytes| *bytes <= MAX_TRANSFER_BYTES);
+        let Some(cblk_bytes) = cblk_bytes else {
+            return self.reject_record(
+                reply,
+                STATUS_BAD_VALUE,
+                &format!(
+                    "createRecord: ring of {frame_count} frames x {frame_size} bytes exceeds the {MAX_TRANSFER_BYTES}-byte transfer cap"
+                ),
+            );
+        };
+        if frame_count
+            .checked_mul(frame_size)
+            .is_none_or(|bytes| bytes > MAX_TRANSFER_BYTES)
+        {
+            return self.reject_record(
+                reply,
+                STATUS_BAD_VALUE,
+                &format!(
+                    "createRecord: frameCount {req_frame_count} x frameSize {frame_size} exceeds the {MAX_TRANSFER_BYTES}-byte transfer cap"
+                ),
+            );
+        }
+
+        let mut st = lock(&self.state);
+        if st.detached {
+            return Err(unsupported(
+                AUDIO_FLINGER_DESCRIPTOR,
+                TX_AF_CREATE_RECORD,
+                "createRecord",
+            ));
+        }
+        let uid = acos_parcel::calling_uid();
+        let pid = acos_parcel::calling_pid();
+        let record_audio = st.has_permission(uid, "android.permission.RECORD_AUDIO");
+        let exempt_record = matches!(reported_source, 8 | 1997 | 1998);
+        if !exempt_record && !record_audio {
+            return reject_record_permission_denied(
+                &mut st,
+                reply,
+                "createRecord: Permission denial: RECORD_AUDIO is not granted",
+            );
+        }
+        let can_capture_output =
+            st.has_permission(uid, "android.permission.CAPTURE_AUDIO_OUTPUT");
+        let is_call_source = matches!(reported_source, 2 | 3 | 4);
+        if is_call_source && !can_capture_output {
+            return reject_record_permission_denied(
+                &mut st,
+                reply,
+                "createRecord: Permission denial: CAPTURE_AUDIO_OUTPUT is required",
+            );
+        }
+        if reported_source == 1997 && !can_capture_output {
+            return reject_record_permission_denied(
+                &mut st,
+                reply,
+                "createRecord: Permission denial: CAPTURE_AUDIO_OUTPUT is required",
+            );
+        }
+        if reported_source == 1998
+            && !can_capture_output
+            && !st.has_permission(uid, "android.permission.CAPTURE_TUNER_AUDIO_INPUT")
+        {
+            return reject_record_permission_denied(
+                &mut st,
+                reply,
+                "createRecord: Permission denial: CAPTURE_AUDIO_OUTPUT is required",
+            );
+        }
+        let can_capture_hotword =
+            st.has_permission(uid, "android.permission.CAPTURE_AUDIO_HOTWORD");
+        if reported_source == 1999 && !can_capture_hotword {
+            return reject_record_permission_denied(
+                &mut st,
+                reply,
+                "createRecord: Permission denial: CAPTURE_AUDIO_HOTWORD is required",
+            );
+        }
+        if flags & ((1 << 2) | (1 << 7) | (1 << 8)) != 0 && !can_capture_hotword {
+            return reject_record_permission_denied(
+                &mut st,
+                reply,
+                "createRecord: Permission denial: CAPTURE_AUDIO_HOTWORD is required",
+            );
+        }
+        if source == 2000
+            && !st.has_permission(uid, "android.permission.ACCESS_ULTRASOUND")
+        {
+            return reject_record_permission_denied(
+                &mut st,
+                reply,
+                "createRecord: Permission denial: ACCESS_ULTRASOUND is required",
+            );
+        }
+
+        let flinger_cblk = ParcelFd::memfd_sealed_sized(
+            "acos-audiorecord-cblk",
+            cblk_bytes as u64,
+        )
+        .map_err(|e| ServiceError::Internal(format!("memfd_sized failed: {e}")))?;
+        let cblk_file = File::from(
+            ParcelFd::dup(flinger_cblk.as_fd())
+                .map_err(|e| ServiceError::Internal(format!("dup cblk failed: {e}")))?
+                .into_owned(),
+        );
+        let record_id = st.next_record_id;
+        st.next_record_id = st.next_record_id.saturating_add(1);
+        let port_id = st.next_port_id;
+        st.next_port_id = st.next_port_id.saturating_add(1);
+        let input_id = st.next_input_id;
+        st.next_input_id = st.next_input_id.saturating_add(1);
+        if session_id == 0 {
+            session_id = st.next_unique_id;
+            st.next_unique_id = st.next_unique_id.saturating_add(1);
+        }
+        let rec = record::AudioRecordRecord {
+            id: record_id,
+            port_id,
+            session_id,
+            holds_session: false,
+            owner_pid: pid,
+            uid: i32::try_from(uid).unwrap_or(-1),
+            source: reported_source,
+            sample_rate,
+            channels,
+            channel_mask: attr.channel_mask,
+            pcm_type: attr.pcm_type,
+            bits_per_sample,
+            is_float,
+            frame_size,
+            frame_count,
+            notification_frame_count,
+            flags,
+            cblk_file: Some(cblk_file),
+            state: record::RecordState::Stopped,
+            last_tick: None,
+            credit: 0.0,
+            timeline: 0,
+            front_seen: 0,
+            server_pos: 0,
+            frames_produced: 0,
+            frames_read: 0,
+            overruns: 0,
+        };
+        rec.init_cblk();
+        st.records.push(rec);
+        st.push_event(
+            "record_create",
+            json!({
+                "record_id": record_id,
+                "session_id": session_id,
+                "source": reported_source,
+                "sample_rate": sample_rate,
+                "channels": channels,
+                "bits_per_sample": bits_per_sample,
+                "frame_count": frame_count,
+                "notification_frame_count": notification_frame_count,
+            }),
+        );
+        drop(st);
+
+        let record_binder = self.nodes.register(
+            AUDIO_RECORD_DESCRIPTOR,
+            Box::new(AudioRecordNode {
+                record_id,
+                state: Arc::clone(&self.state),
+            }),
+        );
+
+        write_status_ok(reply);
+        reply.write_parcelable_marker(true);
+        write_parcelable_sized(reply, |p| {
+            p.write_int32(flags & !1);
+            p.write_int64(frame_count as i64);
+            p.write_int64(notification_frame_count as i64);
+            p.write_int32(selected_device_id);
+            p.write_int32(session_id);
+            p.write_int32(sample_rate);
+            p.write_int32(input_id);
+            p.write_int32(1);
+            write_shared_file_region(p, flinger_cblk.as_fd(), 0, cblk_bytes as i64, true)?;
+            p.write_int32(0);
+            p.write_int32(port_id);
+            p.write_strong_binder(record_binder);
+            write_audio_config_base(p, &attr)?;
+            write_audio_config_base(p, &attr)?;
+            Ok(())
+        })?;
+        Ok(true)
+    }
+
+    fn handle_get_input_buffer_size(
+        &self,
+        data: &mut Parcel,
+        reply: &mut Parcel,
+    ) -> Result<bool> {
+        let sample_rate = data.read_int32().unwrap_or(0);
+        let (format_type, pcm_type, _encoding) =
+            read_audio_format_description(data).unwrap_or((0, -1, String::new()));
+        let (channel_tag, channel_mask) =
+            read_audio_channel_layout(data).unwrap_or((0, 0));
+        let channel_bits = match channel_tag {
+            2 => (channel_mask as u32).count_ones(),
+            3 => ((channel_mask as u32) & 0x3fff_ffff).count_ones(),
+            _ => (channel_mask as u32).count_ones(),
+        };
+        let channels = channel_bits as usize;
+        let bytes = if (1..=MAX_RECORD_SAMPLE_RATE).contains(&sample_rate)
+            && format_type == 1
+            && matches!(pcm_type, 0..=5)
+            && channel_mask != 0
+            && (1..=8).contains(&channels)
+        {
+            let frames = (u64::from(sample_rate as u32) * 16 / 1000) & !3;
+            frames
+                .saturating_mul(channels as u64)
+                .saturating_mul(record::sample_bytes(pcm_type) as u64)
+        } else {
+            0
+        };
+        write_status_ok(reply);
+        reply.write_int64(bytes.min(i64::MAX as u64) as i64);
         Ok(true)
     }
 
@@ -2420,11 +3046,8 @@ impl ServiceObject for AudioFlingerService {
                 write_status_ok(reply);
                 reply.write_int32(0);
             }
-            // AudioFlinger answers 0 bytes when no input device takes the
-            // configuration; this Session has no microphone.
             TX_AF_GET_INPUT_BUFFER_SIZE => {
-                write_status_ok(reply);
-                reply.write_int64(0);
+                return self.handle_get_input_buffer_size(data, reply);
             }
             TX_AF_QUERY_NUMBER_EFFECTS => {
                 write_status_ok(reply);
@@ -2447,13 +3070,7 @@ impl ServiceObject for AudioFlingerService {
             TX_AF_CREATE_EFFECT => {
                 return effects::create_effect(&self.state, &self.nodes, data, reply)
             }
-            TX_AF_CREATE_RECORD => {
-                return Err(unsupported(
-                    interface,
-                    code,
-                    "createRecord: the Session has no microphone",
-                ))
-            }
+            TX_AF_CREATE_RECORD => return self.handle_create_record(data, reply),
             _ => return Err(unsupported(interface, code, format!("tx_{code}"))),
         }
         Ok(true)
@@ -2461,7 +3078,15 @@ impl ServiceObject for AudioFlingerService {
 
     fn next_delivery_deadline(&self) -> Option<Instant> {
         let st = lock(&self.state);
-        st.tracks.iter().filter_map(AudioTrackRecord::next_tick).min()
+        st.tracks
+            .iter()
+            .filter_map(AudioTrackRecord::next_tick)
+            .chain(
+                st.records
+                    .iter()
+                    .filter_map(record::AudioRecordRecord::next_tick),
+            )
+            .min()
     }
 
     fn advance_timed(&mut self, _now: Instant) {
@@ -2476,6 +3101,7 @@ impl ServiceObject for AudioFlingerService {
         if pid > 0 {
             st.session_refs.retain(|(_, owner), _| *owner != pid);
             st.release_tracks_where("track_owner_died", |t| t.owner_pid == pid);
+            st.release_records_where("record_owner_died", |r| r.owner_pid == pid);
             st.effects.process_died(pid);
         }
         st.effects.refs().drain_released()
@@ -2663,6 +3289,103 @@ impl ServiceObject for AudioTrackNode {
 
     fn release_all_refs(&mut self) -> Vec<BinderId> {
         lock(&self.state).release_track(self.track_id);
+        Vec::new()
+    }
+
+    fn release_scope_refs(&mut self) -> Vec<BinderId> {
+        self.release_all_refs()
+    }
+}
+
+struct AudioRecordNode {
+    record_id: u32,
+    state: Arc<Mutex<MediaPlaybackState>>,
+}
+
+impl ServiceObject for AudioRecordNode {
+    fn serves_raw(&self, interface: &str, _method: &str) -> bool {
+        interface == AUDIO_RECORD_DESCRIPTOR
+    }
+
+    fn call(&mut self, interface: &str, method: &MethodInfo, _args: &[Value]) -> Result<CallResult> {
+        Err(unsupported(interface, method.code, &method.name))
+    }
+
+    fn raw_transact(
+        &mut self,
+        interface: &str,
+        code: u32,
+        data: &mut Parcel,
+        reply: &mut Parcel,
+    ) -> Result<bool> {
+        if interface != AUDIO_RECORD_DESCRIPTOR {
+            return Ok(false);
+        }
+        let mut st = lock(&self.state);
+        if st.detached {
+            return Err(unsupported(interface, code, "detached"));
+        }
+        match code {
+            TX_RECORD_START => {
+                let _event = data.read_int32().unwrap_or(0);
+                let _trigger_session = data.read_int32().unwrap_or(0);
+                let now = sink::sink_now();
+                if let Some(rec) = st
+                    .records
+                    .iter_mut()
+                    .find(|r| r.id == self.record_id && r.state != record::RecordState::Released)
+                {
+                    if !rec.is_recording() {
+                        rec.start(now);
+                    }
+                }
+                st.push_event("record_start", json!({ "record_id": self.record_id }));
+                write_status_ok(reply);
+            }
+            TX_RECORD_STOP => {
+                let now = sink::sink_now();
+                let MediaPlaybackState {
+                    records,
+                    microphone,
+                    ..
+                } = &mut *st;
+                if let Some(rec) = records
+                    .iter_mut()
+                    .find(|r| r.id == self.record_id && r.state != record::RecordState::Released)
+                {
+                    if rec.is_recording() {
+                        rec.stop(&microphone.source, now);
+                    }
+                }
+                st.push_event("record_stop", json!({ "record_id": self.record_id }));
+                write_status_ok(reply);
+            }
+            TX_RECORD_GET_ACTIVE_MICROPHONES => {
+                write_status_ok(reply);
+                reply.write_int32(0);
+            }
+            TX_RECORD_SET_PREFERRED_MICROPHONE_DIRECTION
+            | TX_RECORD_SET_PREFERRED_MICROPHONE_FIELD_DIMENSION
+            | TX_RECORD_SHARE_AUDIO_HISTORY => {
+                write_status_ok(reply);
+            }
+            _ => return Err(unsupported(interface, code, format!("tx_{code}"))),
+        }
+        Ok(true)
+    }
+
+    fn finished(&self) -> bool {
+        let st = lock(&self.state);
+        st.detached
+            || st
+                .records
+                .iter()
+                .find(|r| r.id == self.record_id)
+                .is_none_or(|r| r.state == record::RecordState::Released)
+    }
+
+    fn release_all_refs(&mut self) -> Vec<BinderId> {
+        lock(&self.state).release_record(self.record_id);
         Vec::new()
     }
 
@@ -3255,6 +3978,11 @@ impl Module for MediaPlaybackModule {
                 track.release_resources();
             }
             st.tracks.clear();
+            for rec in &mut st.records {
+                rec.release_resources();
+            }
+            st.records.clear();
+            st.retired_records = record::RetiredRecordTotals::default();
             st.publish_music_active();
             st.focus_stack.clear();
             st.session_refs.clear();
@@ -3278,7 +4006,9 @@ impl Module for MediaPlaybackModule {
                 let map = as_optional_object(args, "status")?;
                 ensure_only_keys(map, &[], "status")?;
                 let host_video_frames = host.compositor_video_frames_posted();
-                Ok(lock(&shared).status_json_with_video(host_video_frames))
+                let mut st = lock(&shared);
+                st.pump_records();
+                Ok(st.status_json_with_video(host_video_frames))
             }
             "codecs" => {
                 let map = as_optional_object(args, "codecs")?;
@@ -3561,6 +4291,63 @@ impl Module for MediaPlaybackModule {
                     "effects_note": effects_note,
                 }))
             }
+            "set_microphone" => {
+                let map = as_optional_object(args, "set_microphone")?;
+                ensure_only_keys(map, &["source", "path", "loop"], "set_microphone")?;
+                let source = match map.get("source") {
+                    None => {
+                        if map.contains_key("path") {
+                            "wav"
+                        } else {
+                            "silence"
+                        }
+                    }
+                    Some(JsonValue::String(s)) if matches!(s.as_str(), "silence" | "wav") => {
+                        s.as_str()
+                    }
+                    Some(_) => {
+                        return Err(rejected(
+                            "set_microphone: `source` must be \"silence\" or \"wav\"",
+                        ))
+                    }
+                };
+                let loop_playback = match map.get("loop") {
+                    None => false,
+                    Some(JsonValue::Bool(b)) => *b,
+                    Some(_) => return Err(rejected("set_microphone: `loop` must be boolean")),
+                };
+                let path = match map.get("path") {
+                    None => None,
+                    Some(JsonValue::String(s)) => Some(s.clone()),
+                    Some(_) => return Err(rejected("set_microphone: `path` must be a string")),
+                };
+                let microphone = match source {
+                    "silence" => {
+                        if let Some(p) = path.as_deref() {
+                            return Err(rejected(format!(
+                                "set_microphone: `path` {p:?} is not used with source \"silence\""
+                            )));
+                        }
+                        record::MicrophoneSource::set_silence()
+                    }
+                    _ => {
+                        let Some(path) = path.filter(|p| !p.is_empty()) else {
+                            return Err(rejected(
+                                "set_microphone: source \"wav\" requires a non-empty `path`",
+                            ));
+                        };
+                        let microphone =
+                            record::MicrophoneSource::set_wav(&path, loop_playback)
+                                .map_err(rejected)?;
+                        microphone
+                    }
+                };
+                let summary = microphone.source.summary_json();
+                let mut st = lock(&shared);
+                st.microphone = microphone;
+                st.push_event("microphone_set", summary.clone());
+                Ok(summary)
+            }
             "events" => {
                 let map = as_optional_object(args, "events")?;
                 ensure_only_keys(map, &["limit"], "events")?;
@@ -3588,7 +4375,7 @@ impl Module for MediaPlaybackModule {
                 Ok(json!({ "reset": true }))
             }
             other => Err(rejected(format!(
-                "unknown control op {other:?}; valid ops: status, codecs, audio, focus, set_volume, inject_error, set_frame, capture_audio, events, reset"
+                "unknown control op {other:?}; valid ops: status, codecs, audio, focus, set_volume, inject_error, set_frame, capture_audio, set_microphone, events, reset"
             ))),
         }
     }
@@ -4705,5 +5492,384 @@ mod tests {
         assert_eq!(status["video_frames_rendered"], 3);
         assert_eq!(details["video_frames_rendered"], status["video_frames_rendered"]);
         assert_eq!(details["has_video_frames"], true);
+    }
+
+    fn create_record_request(
+        source: i32,
+        sample_rate: i32,
+        channels: i32,
+        frame_count: i64,
+    ) -> Parcel {
+        let channel_mask = if channels == 1 { 1 } else { 3 };
+        let mut req = Parcel::new();
+        let _ = req.write_interface_token(AUDIO_FLINGER_DESCRIPTOR);
+        req.write_parcelable_marker(true);
+        write_parcelable_sized(&mut req, |p| {
+            let attr = OutputAttrSummary {
+                source,
+                content_type: 0,
+                usage: 0,
+                flags: 0,
+                tags: String::new(),
+                ..OutputAttrSummary::default()
+            };
+            write_audio_attributes_internal(p, &attr)?;
+            let config = OutputAttrSummary {
+                sample_rate,
+                channel_tag: 3,
+                channel_mask,
+                format_type: 1,
+                pcm_type: 1,
+                format_encoding: String::new(),
+                ..OutputAttrSummary::default()
+            };
+            write_audio_config_base(p, &config)?;
+            p.write_parcelable_marker(true);
+            write_parcelable_sized(p, |_| Ok(()))?;
+            p.write_int32(0);
+            p.write_int32(0);
+            p.write_int64(frame_count);
+            p.write_int64(0);
+            p.write_int32(0);
+            p.write_int32(0);
+            Ok(())
+        })
+        .unwrap();
+        req.set_data_position(0);
+        req
+    }
+
+    struct CreatedRecord {
+        binder: BinderId,
+        cblk: File,
+        session_id: i32,
+        port_id: i32,
+        frame_count: i64,
+        notification_frame_count: i64,
+        sample_rate: i32,
+        cblk_bytes: usize,
+    }
+
+    fn create_record_raw(
+        host: &mut ServiceHost,
+        source: i32,
+        sample_rate: i32,
+        channels: i32,
+        frame_count: i64,
+    ) -> Parcel {
+        let af = host.check_service(AUDIO_FLINGER_NAME).unwrap().unwrap();
+        let mut req = create_record_request(source, sample_rate, channels, frame_count);
+        let mut rep = Parcel::new();
+        host.transact(af, TX_AF_CREATE_RECORD, &mut req, &mut rep, 0)
+            .unwrap();
+        rep.set_data_position(0);
+        rep
+    }
+
+    fn create_record(
+        host: &mut ServiceHost,
+        source: i32,
+        sample_rate: i32,
+        channels: i32,
+        frame_count: i64,
+    ) -> CreatedRecord {
+        let mut rep = create_record_raw(host, source, sample_rate, channels, frame_count);
+        assert_eq!(rep.read_int32().unwrap(), 0);
+        assert!(rep.read_parcelable_marker().unwrap());
+        let start = rep.data_position();
+        let len = rep.read_int32().unwrap();
+        let _flags = rep.read_int32().unwrap();
+        let frame_count = rep.read_int64().unwrap();
+        let notification_frame_count = rep.read_int64().unwrap();
+        let _device = rep.read_int32().unwrap();
+        let session_id = rep.read_int32().unwrap();
+        let sample_rate = rep.read_int32().unwrap();
+        let _input_id = rep.read_int32().unwrap();
+        let _one = rep.read_int32().unwrap();
+        let (cblk, _offset, size) = read_optional_shared_file_region(&mut rep)
+            .unwrap()
+            .expect("record shared control block");
+        let _zero = rep.read_int32().unwrap();
+        let port_id = rep.read_int32().unwrap();
+        let binder = rep.read_strong_binder().unwrap().unwrap();
+        let mut attr = OutputAttrSummary::default();
+        attr.channel_tag = 0;
+        attr.channel_mask = 0;
+        attr.sample_rate = 0;
+        attr.format_type = 0;
+        attr.pcm_type = -1;
+        read_audio_config_base(&mut rep, &mut attr).unwrap();
+        read_audio_config_base(&mut rep, &mut attr).unwrap();
+        assert_eq!(attr.sample_rate, sample_rate);
+        assert_eq!(rep.data_position(), start + len as usize);
+        CreatedRecord {
+            binder,
+            cblk,
+            session_id,
+            port_id,
+            frame_count,
+            notification_frame_count,
+            sample_rate,
+            cblk_bytes: size as usize,
+        }
+    }
+
+    fn record_tx(host: &mut ServiceHost, binder: BinderId, code: u32) {
+        let mut req = Parcel::new();
+        req.write_interface_token(AUDIO_RECORD_DESCRIPTOR).unwrap();
+        if code == TX_RECORD_START {
+            req.write_int32(0);
+            req.write_int32(0);
+        }
+        req.set_data_position(0);
+        let mut rep = Parcel::new();
+        host.transact(binder, code, &mut req, &mut rep, 0).unwrap();
+        rep.set_data_position(0);
+        assert_eq!(rep.read_int32().unwrap(), 0);
+    }
+
+    fn tiny_wav(rate: u32, channels: u16, frames: usize) -> Vec<u8> {
+        let data_len = frames * channels as usize * 2;
+        let mut out = Vec::with_capacity(44 + data_len);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&((36 + data_len) as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&(rate * channels as u32 * 2).to_le_bytes());
+        out.extend_from_slice(&(channels * 2).to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(data_len as u32).to_le_bytes());
+        for i in 0..frames {
+            let v = ((i as f64 * 0.2).sin() * 12000.0) as i16;
+            for _ in 0..channels {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn set_microphone_control_validates_and_updates_status() {
+        let (mut reg, mut host) = attached(Profile::Real);
+        let path = std::env::temp_dir().join(format!("acos-mic-{}.wav", std::process::id()));
+        std::fs::write(&path, tiny_wav(16_000, 1, 1600)).unwrap();
+        let summary = reg
+            .control(
+                &mut host,
+                MODULE_ID,
+                "set_microphone",
+                &json!({ "source": "wav", "path": path, "loop": true }),
+            )
+            .unwrap();
+        assert_eq!(summary["source"], "wav");
+        assert_eq!(summary["sample_rate"], 16000);
+        assert_eq!(summary["channels"], 1);
+        assert_eq!(summary["frames"], 1600);
+        assert_eq!(summary["duration_ms"], 100);
+        assert_eq!(summary["loop"], true);
+        let status = reg.control(&mut host, MODULE_ID, "status", &json!({})).unwrap();
+        assert_eq!(status["microphone"]["source"], "wav");
+        assert_eq!(status["microphone"]["path"], path.to_string_lossy().as_ref());
+        assert_eq!(status["microphone"]["loop"], true);
+        assert_eq!(status["microphone"]["source_frames"], 1600);
+        let implicit = reg
+            .control(&mut host, MODULE_ID, "set_microphone", &json!({ "path": path }))
+            .unwrap();
+        assert_eq!(implicit["source"], "wav");
+        assert_eq!(implicit["loop"], false);
+        let silence = reg
+            .control(&mut host, MODULE_ID, "set_microphone", &json!({ "source": "silence" }))
+            .unwrap();
+        assert_eq!(silence["source"], "silence");
+        assert_eq!(silence["frames"], 0);
+        for (args, needle) in [
+            (json!({ "source": "bogus" }), "must be"),
+            (json!({ "source": "wav" }), "requires"),
+            (json!({ "source": "silence", "path": path }), "not used"),
+            (json!({ "source": "wav", "path": path, "loop": 1 }), "boolean"),
+            (json!({ "source": "wav", "path": path, "extra": true }), "unknown"),
+            (json!({ "source": "wav", "path": format!("{}.missing", path.display()) }), "cannot read"),
+        ] {
+            let err = reg
+                .control(&mut host, MODULE_ID, "set_microphone", &args)
+                .expect_err("bad microphone arguments rejected");
+            assert!(err.to_string().contains(needle), "{args}: {err}");
+        }
+        let bad_path = std::env::temp_dir().join(format!("acos-mic-bad-{}.wav", std::process::id()));
+        std::fs::write(&bad_path, b"not a wav").unwrap();
+        let err = reg
+            .control(
+                &mut host,
+                MODULE_ID,
+                "set_microphone",
+                &json!({ "source": "wav", "path": bad_path }),
+            )
+            .expect_err("bad WAV rejected");
+        assert!(err.to_string().contains("WAV"), "{err}");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&bad_path);
+    }
+
+    #[test]
+    fn create_record_wire_lifecycle_active_configs_and_release() {
+        let (mut reg, mut host) = attached(Profile::Real);
+        let path = std::env::temp_dir().join(format!("acos-mic-rec-{}.wav", std::process::id()));
+        std::fs::write(&path, tiny_wav(16_000, 1, 16_000)).unwrap();
+        reg.control(
+            &mut host,
+            MODULE_ID,
+            "set_microphone",
+            &json!({ "source": "wav", "path": path }),
+        )
+        .unwrap();
+        let rec = create_record(&mut host, 1, 16_000, 1, 16_000);
+        assert_eq!(rec.frame_count, 16_000);
+        assert_eq!(rec.notification_frame_count, 320);
+        assert_eq!(rec.sample_rate, 16_000);
+        assert!(rec.cblk_bytes >= CBLK_HEADER_BYTES + 16_000 * 2);
+        assert_eq!(rec.port_id, 10);
+        assert!(rec.session_id > 0);
+        acquire_session(&mut host, rec.session_id);
+
+        record_tx(&mut host, rec.binder, TX_RECORD_START);
+        play_for(&mut host, 20);
+        let status = reg.control(&mut host, MODULE_ID, "status", &json!({})).unwrap();
+        assert_eq!(status["microphone"]["recording"], true);
+        assert_eq!(status["microphone"]["active_records"], 1);
+        assert_eq!(status["microphone"]["records"][0]["state"], "recording");
+        assert_eq!(status["microphone"]["records"][0]["frames_produced"], 320);
+        let mut pcm = vec![0u8; 320 * 2];
+        rec.cblk
+            .read_exact_at(&mut pcm, CBLK_HEADER_BYTES as u64)
+            .unwrap();
+        assert!(pcm.iter().any(|byte| *byte != 0), "tone samples in the ring");
+
+        let audio = host.check_service(AUDIO_SERVICE_NAME).unwrap().unwrap();
+        let configs = host
+            .invoke(audio, AUDIO_SERVICE_DESCRIPTOR, "getActiveRecordingConfigurations", &[])
+            .unwrap();
+        let Value::List(Some(items)) = &configs[0] else {
+            panic!("expected a recording configuration list, got {:?}", configs);
+        };
+        assert_eq!(items.len(), 1);
+        let Value::Parcelable(config) = &items[0] else {
+            panic!("expected a parcelable configuration");
+        };
+        let Parcelable::Ordered { values, .. } = config else {
+            panic!("expected an ordered parcelable configuration");
+        };
+        assert_eq!(values[0], Value::Int(rec.session_id));
+        assert_eq!(values[1], Value::Int(1));
+        assert_eq!(values[7], Value::Int(rec.port_id));
+
+        let rear = read_u32(&rec.cblk, CBLK_OFF_REAR);
+        rec.cblk
+            .write_all_at(&rear.to_le_bytes(), CBLK_OFF_FRONT)
+            .unwrap();
+        let status = reg.control(&mut host, MODULE_ID, "status", &json!({})).unwrap();
+        assert_eq!(status["microphone"]["frames_read"], 320);
+        assert_eq!(status["microphone"]["records"][0]["frames_read"], 320);
+
+        record_tx(&mut host, rec.binder, TX_RECORD_STOP);
+        let status = reg.control(&mut host, MODULE_ID, "status", &json!({})).unwrap();
+        assert_eq!(status["microphone"]["recording"], false);
+        assert_eq!(status["microphone"]["records"][0]["state"], "stopped");
+        let configs = host
+            .invoke(audio, AUDIO_SERVICE_DESCRIPTOR, "getActiveRecordingConfigurations", &[])
+            .unwrap();
+        assert_eq!(configs[0], Value::List(Some(Vec::new())));
+
+        release_session(&mut host, rec.session_id);
+        let status = reg.control(&mut host, MODULE_ID, "status", &json!({})).unwrap();
+        assert_eq!(status["microphone"]["live_fds"], 0);
+        assert_eq!(status["microphone"]["records"][0]["state"], "released");
+        let flags = read_u32(&rec.cblk, CBLK_OFF_FLAGS);
+        assert_ne!(flags & CBLK_FLAG_INVALID, 0);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn create_record_requires_record_audio_permission() {
+        let mut reg = ModuleRegistry::new();
+        reg.add(Box::new(CoreModule::new())).unwrap();
+        reg.add(Box::new(MediaPlaybackModule::new())).unwrap();
+        let mut host = ServiceHost::new();
+        reg.attach(&mut host, "core", Profile::Real, &ModuleConfig::default())
+            .unwrap();
+        let store = Arc::new(Mutex::new(crate::permissions::PermissionStore::for_package(
+            "dev.acos.fixtures.audiorecordprobe",
+            &[],
+        )));
+        host.set_permission_store(Arc::clone(&store));
+        reg.attach(&mut host, MODULE_ID, Profile::Real, &ModuleConfig::default())
+            .unwrap();
+        acos_parcel::push_calling_identity(10_192, 4242);
+        let mut rep = create_record_raw(&mut host, 1, 16_000, 1, 16_000);
+        assert_eq!(rep.read_int32().unwrap(), EX_SERVICE_SPECIFIC);
+        let message = rep.read_string16().unwrap().unwrap_or_default();
+        assert!(message.contains("RECORD_AUDIO"), "{message}");
+        assert_eq!(rep.read_int32().unwrap(), 0);
+        assert_eq!(rep.read_int32().unwrap(), STATUS_PERMISSION_DENIED);
+        let status = reg.control(&mut host, MODULE_ID, "status", &json!({})).unwrap();
+        assert_eq!(status["microphone"]["records"], json!([]));
+        assert_eq!(status["microphone"]["live_fds"], 0);
+        assert_eq!(status["events_count"], 1);
+
+        store.lock().unwrap().grant("android.permission.RECORD_AUDIO");
+        let rec = create_record(&mut host, 1, 16_000, 1, 16_000);
+        assert!(rec.binder.0 > 0);
+        acos_parcel::registry::pop_calling_identity();
+    }
+
+    #[test]
+    fn reset_clears_record_stats_and_preserves_records() {
+        let (mut reg, mut host) = attached(Profile::Real);
+        let rec = create_record(&mut host, 1, 16_000, 1, 16_000);
+        acquire_session(&mut host, rec.session_id);
+        record_tx(&mut host, rec.binder, TX_RECORD_START);
+        play_for(&mut host, 20);
+        record_tx(&mut host, rec.binder, TX_RECORD_STOP);
+        reg.control(&mut host, MODULE_ID, "reset", &json!({})).unwrap();
+        let status = reg.control(&mut host, MODULE_ID, "status", &json!({})).unwrap();
+        assert_eq!(status["events_count"], 0);
+        assert_eq!(status["microphone"]["live_fds"], 1);
+        assert_eq!(status["microphone"]["frames_read"], 0);
+        assert_eq!(status["microphone"]["frames_produced"], 0);
+        assert_eq!(status["microphone"]["records"][0]["state"], "stopped");
+    }
+
+    #[test]
+    fn process_death_reclaims_that_process_records() {
+        let mut reg = ModuleRegistry::new();
+        reg.add(Box::new(CoreModule::new())).unwrap();
+        reg.add(Box::new(MediaPlaybackModule::new())).unwrap();
+        let mut host = ServiceHost::new();
+        reg.attach(&mut host, "core", Profile::Real, &ModuleConfig::default())
+            .unwrap();
+        let store = Arc::new(Mutex::new(crate::permissions::PermissionStore::for_package(
+            "dev.acos.fixtures.audiorecordprobe",
+            &[],
+        )));
+        store.lock().unwrap().grant("android.permission.RECORD_AUDIO");
+        host.set_permission_store(Arc::clone(&store));
+        reg.attach(&mut host, MODULE_ID, Profile::Real, &ModuleConfig::default())
+            .unwrap();
+        acos_parcel::push_calling_identity(10_100, 4242);
+        let doomed = create_record(&mut host, 1, 16_000, 1, 16_000);
+        acos_parcel::registry::pop_calling_identity();
+        acos_parcel::push_calling_identity(10_101, 4343);
+        let survivor = create_record(&mut host, 1, 16_000, 1, 16_000);
+        acos_parcel::registry::pop_calling_identity();
+        host.objects_process_died(4242);
+        let status = reg.control(&mut host, MODULE_ID, "status", &json!({})).unwrap();
+        assert_eq!(status["microphone"]["live_fds"], 1);
+        assert_eq!(status["microphone"]["records"][0]["state"], "released");
+        assert_eq!(status["microphone"]["records"][1]["state"], "stopped");
+        assert_eq!(status["microphone"]["records"][0]["port_id"], doomed.port_id);
+        assert_eq!(status["microphone"]["records"][1]["port_id"], survivor.port_id);
     }
 }

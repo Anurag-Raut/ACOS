@@ -1347,7 +1347,9 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              0|90|180|270}`); `op: set_locale` (`args: {\"locale\": \"fr-FR\"}`) updates the \
              locale/layout direction and broadcasts `ACTION_LOCALE_CHANGED` (reply carries \
              `layout_direction`, `broadcast_action`, `receivers`); `op: set_density` (`args: \
-             {\"density_dpi\": 72..1000}`) updates density and display metrics. For `intents`: \
+             {\"density_dpi\": 72..1000}`) updates density and display metrics; `op: set_ime_mode` \
+             (`args: {\"mode\": \"full\"|\"toolbar\"}`) selects the phone keyboard or the 48 dp \
+             hardware-keyboard toolbar and replies `mode` and `ime_height`. For `intents`: \
              `open_url` (`{url, package?, mime_type?, flags?}`) resolves and delivers an \
              `ACTION_VIEW` deep link / App Link (when unmatched, `error.code` is \
              `INVALID_ARGUMENT` and clients should check `error.details.art_code` for \
@@ -1378,7 +1380,9 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              is the session's React Native dev-loop control (no attach): `op: reload` broadcasts \
              `<package>.RELOAD_APP_ACTION` (zero receivers is `UNSUPPORTED_RN`), `op: dev_menu` \
              sends `KEYCODE_MENU` (the dev menu without a shake); `args: {metro_port}` also sends \
-             Metro's `POST /reload` / `devMenu`.",
+             Metro's `POST /reload` / `devMenu`. For `media.playback`: `op: set_microphone` \
+             (`args: {source?: \"silence\"|\"wav\", path?, loop?}`) selects silence or a WAV file \
+             as the microphone source; the module must be attached (`profile: real`).",
             json!({
                 "type": "object",
                 "additionalProperties": false,

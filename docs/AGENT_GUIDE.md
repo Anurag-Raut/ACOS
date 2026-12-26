@@ -880,14 +880,18 @@ must see the sensors.
 
 ### Media playback (`media.playback`)
 
-`media.playback` lets an app play real audio and video. You do not have to name
-it: a default Session starts with it `off` (0 ms, 0 MiB, nothing loaded), and the
-first call that needs audio output, audio focus, a codec, an extractor or a media
-player attaches it once as `real`. The verdict and `acos_services` then show
-`media.playback` with `auto: first media.playback transaction`, and a scenario can
-use `service_ctl media.playback` without a `services:` entry. Volume keys, stream
+`media.playback` lets an app play real audio and record microphone input. You do
+not have to name it: a default Session starts with it `off` (0 ms, 0 MiB, nothing
+loaded), and the first call that needs audio output, audio input, audio focus, a
+codec, an extractor or a media player attaches it once as `real`. The verdict and
+`acos_services` then show `media.playback` with
+`auto: first media.playback transaction`, and a scenario can use
+`service_ctl media.playback` without a `services:` entry. Volume keys, stream
 volume and audio mode never attach it; `core` and the module share one volume,
-mute and mode state, so a value set before the attach stays after it.
+mute and mode state, so a value set before the attach stays after it. To choose
+the microphone source before an app starts recording, attach the module at launch
+with `services: [{id: media.playback, profile: real}]` or
+`acos_launch {"services": [{"id": "media.playback", "profile": "real"}]}`.
 
 Set `media.playback: "off"` to test an app without playback: nothing attaches,
 `MediaCodecList` is empty, and `AudioTrack`, `MediaPlayer` and `MediaExtractor`
@@ -897,12 +901,26 @@ launch (`--service media.playback:real`, or `services:` in a scenario); a live
 `ACOS_ZYGOTE_SESSION` / `ACOS_ZYGOTE_APP`. The codec bridge `libacos_media.so` is
 built once per Host with NDK `clang++` and cached by content hash.
 
-A Session has no speaker and no microphone. `AudioRecord.getMinBufferSize`
-answers `ERROR_BAD_VALUE`. The sink plays in **real time**: it takes samples at
-the sample rate and speed of the track, so a clip of 40 s needs 40 s. As on
-Android, a stream starts when its buffer is full or on `stop()`, an underrun
-holds the position, and frames that the app flushes or releases before they
-play are in no level and no capture.
+A Session has no real speaker and no real microphone. `AudioRecord` and
+`IAudioFlinger.createRecord` return a real `IAudioRecord` with a shared ring
+buffer. The default microphone source is **silence** (a quiet room). Use
+`set_microphone` to play a generated WAV file as the microphone. The module
+converts sample rate, channel count and PCM format as the app asks, sends frames
+at real-time speed, and plays the file once followed by silence or repeats it
+with `loop: true`. The status reports `microphone.source`, `recording`,
+`active_records`, `frames_read` (frames the app has read), `frames_produced` and
+`records`; `AudioManager.getActiveRecordingConfigurations` lists active records
+with the session, source, format, package and port. `RECORD_AUDIO` follows API 34:
+without it, `AudioRecord.Builder` throws `UnsupportedOperationException`, the
+direct constructor stays uninitialized and `startRecording()` throws
+`IllegalStateException`. The permission checker service answers
+`IPermissionChecker.checkPermission` from the same runtime permission store.
+`AudioRecord.getMinBufferSize` uses the API 34 formula (`16000` mono `PCM_16BIT`
+answers `1024`). The audio sink plays in **real time**: it takes samples at the
+sample rate and speed of the track, so a clip of 40 s needs 40 s. As on Android, a
+stream starts when its buffer is full or on `stop()`, an underrun holds the
+position, and frames that the app flushes or releases before they play are in no
+level and no capture.
 
 `DynamicsProcessing` is the only audio effect, and it is control-only. It keeps
 its parameters, its enabled state and the priority of its handles, but it
@@ -930,7 +948,7 @@ agent script focus, volume and errors (`fidelity` says which one you got).
 
 | control op | arguments | effect |
 |---|---|---|
-| `status` | none | fidelity, audio frames and non-silence, `has_video_frames`, `video_frames_rendered`, active codecs |
+| `status` | none | fidelity, audio frames and non-silence, `has_video_frames`, `video_frames_rendered`, active codecs, `microphone` source and record counters |
 | `codecs` | none | the codec instances apps created (observed through the resource manager), never a declared catalogue |
 | `audio` | `{drain?}` | per-track PCM accounting of the samples played until now (`drain` first takes the samples that are due): frames, non-silent frames, head position, RMS, SHA-256 |
 | `focus` | `{action}` or `{change}` | send an audio-focus change to the current owner |
@@ -938,20 +956,47 @@ agent script focus, volume and errors (`fidelity` says which one you got).
 | `inject_error` | `{target, code?, clear?}` | make the next `create_track`, `get_output`, `focus` or `start` call fail; `codec`, `player`, `extractor` and `audio_service` are rejected because they run inside the guest |
 | `set_frame` | `{source, count?}` | `scripted` only: count synthetic video frames |
 | `capture_audio` | `{path, track_id?}` | `real` only: write the captured PCM as a WAV (IEEE-float WAV for float tracks); without `track_id` it is refused when the captured tracks differ in sample rate, channels or sample type, so pass `track_id` then |
+| `set_microphone` | `{source?: "silence"\|"wav", path?, loop?}` | `real` only: choose silence or a WAV file as the microphone source; `path` is required for `wav`; `loop` defaults to `false`; WAV accepts PCM 8/16/24/32-bit or float 32-bit, 1 to 8 channels, 8 to 192 kHz, up to 64 MiB |
 | `events` / `reset` | `{limit?}` / none | the ordered event log / clear the counters |
 
 ```
 acos verify scenarios/media-first-use-video.yaml --engine art --json       # default modules, attach on first use
 acos verify scenarios/media-player-av-real.yaml --engine art --json        # MediaPlayer + VideoView + extractor
 acos verify scenarios/media-codec-video-surface-real.yaml --engine art --json   # H.264 -> SurfaceView pixels
-acos verify scenarios/negative/media-corrupt-bitstream-wrong.yaml --engine art --json   # must fail
+acos verify scenarios/audio-record-tone.yaml --engine art --json           # AudioRecord hears the 440 Hz WAV
+acos verify scenarios/negative/audio-record-tone-wrong.yaml --engine art --json   # must fail
 ```
+
+Choose the microphone source through the same typed service control path:
+
+```yaml
+services:
+  - id: media.playback
+    profile: real
+steps:
+  - launch: {activity: dev.acos.fixtures.audiorecordprobe/.MainActivity}
+  - service_ctl:
+      module: media.playback
+      op: set_microphone
+      args:
+        source: wav
+        path: fixtures/build/media/media-playback-probe/sample.wav
+        loop: false
+      expect: {ok: true, value: {source: wav}}
+```
+
+The MCP call is `acos_service_ctl {"module": "media.playback", "op": "set_microphone", "args": {"source": "wav", "path": "fixtures/build/media/media-playback-probe/sample.wav", "loop": false}}`.
+The CLI call is `acos session ctl --module media.playback --op set_microphone --args '{"source":"wav","path":"fixtures/build/media/media-playback-probe/sample.wav","loop":false}'`.
 
 Honest limits: software decoders only (no hardware codecs, no `MediaDrm` /
 Widevine: `new MediaDrm` throws `UnsupportedSchemeException` and
 `MediaDrm.isCryptoSchemeSupported` throws `IllegalArgumentException` because the
 DRM HAL lookup fails, never fake frames);
-no microphone capture or `AudioRecord`; no real speaker, so audio is judged by
+the microphone never opens the Host microphone and has no speech recognizer;
+`AAudio` input keeps `UNSUPPORTED_ANDROID_API` (`media.aaudio` has no service);
+`MediaRecorder` passes the permission check and starts the stock `c2.android.amrnb.encoder`,
+but ACOS crashes in `JNIMediaRecorderListener::notify` during stop, so
+`MediaRecorder` is not supported yet; no real speaker, so audio is judged by
 the PCM counters, not by listening; a `TextureView` shows its video, camera or GL
 picture through a CPU copy, `isHardwareAccelerated()` is false, and a buffer
 format other than RGBA or YUV 4:2:0 is not drawn; the first video frame
@@ -1358,6 +1403,7 @@ frame), so a `bounds` claim — an assertion's own `bounds` **or**
   (`fresh-fast` or `bound-cache`), `resolve_ms` and `resolve_age_ms` (age of the
   resolved tree sample when the input began), alongside `guest_command_ms`,
   `absorb_ms`, `input_ack_ms` and `settle_estimate_ms`.
+* **On-screen keyboard.** The software IME uses the measured phone geometry: 883 px portrait and 686 px landscape at 1080x2400 and 420 dpi, derived from dp for other display densities and sizes. The same keyboard rectangle drives IME insets, insets animation, `adjustResize`, `adjustPan`, `adjustNothing`, dialogs above the keyboard, the services IME window frame, the UI tree, a plain keyboard drawing, and `acos view`. A tap, swipe or long press inside the visible keyboard area is consumed by the IME and never reaches the app below (the reply says `settle.handled_by: "keyboard"` with a `warning`); `text` and `key` remain the typing paths, and the drawn keys do not type. The old hardware-keyboard toolbar state is a session option: `acos_service_ctl {module: "ui", op: "set_ime_mode", args: {"mode": "toolbar"}}` or scenario `service_ctl: {module: ui, op: set_ime_mode, args: {mode: toolbar}, expect: {ok: true, ime_height: 126}}`. `mode` is `full` (aliases `phone`, `soft`) or `toolbar` (alias `hardware`); the toolbar is 48 dp tall. Set the mode before showing the keyboard.
 
 **Assertions and `timeout_ms`.** `assert_text`, `assert_visible`,
 `assert_not_visible` and `assert_state` honour `timeout_ms`: with it they poll
@@ -2137,7 +2183,7 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   first). (`rust-vm` does not support `rotate` and returns `UNSUPPORTED_BACKEND`.)
 * **Dark theme on ART.** `acos_launch {theme:"light"|"dark"}` / `acos launch --theme dark` / a scenario's top-level `theme: dark` set `Configuration.uiMode` before the first frame, so `-night` resources and day/night themes are dark from the first frame. Change it live with `acos_service_ctl {module:"ui", op:"set_theme", args:{"theme":"dark"|"light"}}` (CLI: `acos session ctl --module ui --op set_theme --args '{"theme":"dark"}'`) or scenario `set_theme` / `service_ctl: {module: ui, op: set_theme}`. `UiModeManager.getNightMode()`/`setNightMode()` answer the same state (`MODE_NIGHT_NO=1`, `MODE_NIGHT_YES=2`; auto/custom schedules are unsupported; an invalid mode raises `IllegalArgumentException`); the Binder `setNightMode()` updates manager and WMS state but does not push a live configuration change to already-running activities, so use the `ui` control op or `set_theme` for live delivery. The live control succeeds only when the guest acknowledges that same command: `ok: true` means the process configuration has the new theme, also during a launch or when no Activity is left. A refusal carries the same `rollback` field as `set_locale` (see the next entry). Activities declaring `android:configChanges="uiMode"` get `onConfigurationChanged`; others are relaunched with saved state via `ActivityRelaunchItem`, as AOSP does, and all non-finishing activities in the process are updated. Live theme is refused (`UNSUPPORTED_ANDROID_API`) when a secondary process is in the foreground. `theme: system` is `UNSUPPORTED_BACKEND`.
 * **WebView CSS color-scheme is not changed by ACOS theme control.** If the `webview` module is attached, the host-shared Chromium broker has no theme channel: `prefers-color-scheme` keeps the broker default. Theme replies and `acos verify` verdicts for a dark request carry `webview_css_color_scheme: "unchanged"` and an explicit `fidelity_note`; Android framework resources (`-night`) and `uiMode` are changed, WebView CSS is not.
-* **Locale and density on ART.** Change the live display locale with `acos_service_ctl {module:"ui", op:"set_locale", args:{"locale":"fr-FR"}}` (CLI: `acos session ctl --module ui --op set_locale --args '{"locale":"fr-FR"}'`) or scenario `set_locale` / `service_ctl: {module: ui, op: set_locale}`. The locale is BCP-47-ish (`fr-FR`, `ar-EG`, `zh-Hans-CN`; `_` normalizes to `-`). The change updates `Configuration`'s `LocaleList` and `userSetLocale` through the real `ActivityThread` configuration-change path, resolves resources by locale qualifier (e.g. `values-fr`), sets RTL layout direction for RTL languages/scripts, and broadcasts `ACTION_LOCALE_CHANGED`. The control (and `set_density`) succeeds only when the guest acknowledges that same command; a guest failure returns `GUEST_CONFIG_FAILED` (`INVALID_ARGUMENT`) at once, and no acknowledgement in time returns `NO_FRESH_TREE`. A refused `set_theme`, `set_locale` or `set_density` carries `rollback: {session_controller: "restored", guest: "unknown"}` in `error.details.reply`: the Session Controller put its own state back, but an Activity can keep part of the change, or the guest can still apply it later. Send the control again, or relaunch, before you trust the screen. If only the locale broadcast failed, the field is `{session_controller: "kept", guest: "applied"}`. Activities declaring `android:configChanges="locale|layoutDirection"` get `onConfigurationChanged`; others relaunch with saved state. The live reply carries `locale`, `layout_direction` (`0` ltr, `1` rtl), `broadcast_action` and `receivers`. Launches always start at the default locale (`en-US`); there is no launch-time locale option. Change the live display density with `acos_service_ctl {module:"ui", op:"set_density", args:{"density_dpi":320}}` (CLI: `acos session ctl --module ui --op set_density --args '{"density_dpi":320}'`) or scenario `set_density` / `service_ctl: {module: ui, op: set_density}`: `density_dpi` is `72..=1000`, updates `Configuration.densityDpi`, `DisplayMetrics`/`density`, dp resources, `screenWidthDp`/`screenHeightDp`/`smallestScreenWidthDp`, `screenLayout` and the density-derived status-bar strip. Activities declaring `android:configChanges="density|screenSize|smallestScreenSize|screenLayout"` get `onConfigurationChanged`; others relaunch with saved state. Live locale and density are refused (`UNSUPPORTED_ANDROID_API`) when a secondary process is in the foreground. `ui` also exposes `rotate` (`args: {"rotation": 0|90|180|270}`) and `set_theme` (`args: {"theme": "dark"|"light"}`).
+* **Locale and density on ART.** Change the live display locale with `acos_service_ctl {module:"ui", op:"set_locale", args:{"locale":"fr-FR"}}` (CLI: `acos session ctl --module ui --op set_locale --args '{"locale":"fr-FR"}'`) or scenario `set_locale` / `service_ctl: {module: ui, op: set_locale}`. The locale is BCP-47-ish (`fr-FR`, `ar-EG`, `zh-Hans-CN`; `_` normalizes to `-`). The change updates `Configuration`'s `LocaleList` and `userSetLocale` through the real `ActivityThread` configuration-change path, resolves resources by locale qualifier (e.g. `values-fr`), sets RTL layout direction for RTL languages/scripts, and broadcasts `ACTION_LOCALE_CHANGED`. The control (and `set_density`) succeeds only when the guest acknowledges that same command; a guest failure returns `GUEST_CONFIG_FAILED` (`INVALID_ARGUMENT`) at once, and no acknowledgement in time returns `NO_FRESH_TREE`. A refused `set_theme`, `set_locale` or `set_density` carries `rollback: {session_controller: "restored", guest: "unknown"}` in `error.details.reply`: the Session Controller put its own state back, but an Activity can keep part of the change, or the guest can still apply it later. Send the control again, or relaunch, before you trust the screen. If only the locale broadcast failed, the field is `{session_controller: "kept", guest: "applied"}`. Activities declaring `android:configChanges="locale|layoutDirection"` get `onConfigurationChanged`; others relaunch with saved state. The live reply carries `locale`, `layout_direction` (`0` ltr, `1` rtl), `broadcast_action` and `receivers`. Launches always start at the default locale (`en-US`); there is no launch-time locale option. Change the live display density with `acos_service_ctl {module:"ui", op:"set_density", args:{"density_dpi":320}}` (CLI: `acos session ctl --module ui --op set_density --args '{"density_dpi":320}'`) or scenario `set_density` / `service_ctl: {module: ui, op: set_density}`: `density_dpi` is `72..=1000`, updates `Configuration.densityDpi`, `DisplayMetrics`/`density`, dp resources, `screenWidthDp`/`screenHeightDp`/`smallestScreenWidthDp`, `screenLayout` and the density-derived status-bar strip. Activities declaring `android:configChanges="density|screenSize|smallestScreenSize|screenLayout"` get `onConfigurationChanged`; others relaunch with saved state. Live locale and density are refused (`UNSUPPORTED_ANDROID_API`) when a secondary process is in the foreground. `ui` also exposes `rotate` (`args: {"rotation": 0|90|180|270}`), `set_theme` (`args: {"theme": "dark"|"light"}`) and `set_ime_mode` (`args: {"mode": "full"|"toolbar"}`, reply `mode` and `ime_height`; see the on-screen keyboard rule above).
 * **Guest time zone and wall clock on ART (`system.time`).** The optional
   `system.time` module (`off` by default, `real`, hot attach, 0 MiB and 0 ms
   when unused) provides `status`, `set_timezone {tz}` and `set_time {timestamp_ms}

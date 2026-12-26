@@ -870,6 +870,21 @@ impl AppOpsService {
         }
     }
 
+    /// The mode of one app op for `IPermissionChecker.checkOp`, which runs in the
+    /// system server and so does not test who the caller is.
+    pub(crate) fn mode_for_checker(
+        store: &crate::permissions::PermissionStore,
+        code: i32,
+        uid: i32,
+        package: &str,
+    ) -> Result<i32> {
+        check_operation_range(code)?;
+        if !package_valid_for_uid(store, uid, package) {
+            return Ok(MODE_ERRORED);
+        }
+        Ok(Self::new(Arc::default()).mode_for(code, uid, Some(store)))
+    }
+
     fn check_mode(&self, code: i32, uid: i32, package: &str) -> i32 {
         let guard = self
             .store

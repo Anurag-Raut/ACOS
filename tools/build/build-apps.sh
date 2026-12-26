@@ -654,6 +654,9 @@ build_media_playback_probe
 # audio-effect-probe uses audio effects on the session of a playing AudioTrack.
 build_apk audio-effect-probe
 
+# audio-record-probe records from the ACOS microphone source and shows level and frequency.
+build_apk audio-record-probe
+
 # location-probe is the MODLOC fixture: it shows `getLastKnownLocation`, live
 # updates from a scripted track and the geocoder state on screen, so a scenario
 # can assert what the app really received (fixtures/apps/location-probe).

@@ -27,6 +27,14 @@ ffmpeg -nostdin -loglevel error -y \
     -ac 1 -c:a pcm_s16le "$STAGE/sample.wav"
 
 ffmpeg -nostdin -loglevel error -y \
+    -f lavfi -i "sine=frequency=440:sample_rate=22050:duration=2" \
+    -ac 2 -c:a pcm_s16le "$STAGE/stereo.wav"
+
+ffmpeg -nostdin -loglevel error -y \
+    -f lavfi -i "sine=frequency=440:sample_rate=44100:duration=0.25" \
+    -ac 1 -c:a pcm_s16le "$STAGE/short.wav"
+
+ffmpeg -nostdin -loglevel error -y \
     -f lavfi -i "sine=frequency=440:sample_rate=44100:duration=2" \
     -ac 1 -c:a aac -b:a 64k -f adts "$STAGE/sample.aac"
 
@@ -46,7 +54,7 @@ ffmpeg -nostdin -loglevel error -y \
     -c:v libx264 -profile:v baseline -pix_fmt yuv420p -g 5 -bf 0 \
     -movflags +faststart "$STAGE/video-only.mp4"
 
-for f in sample.wav sample.aac sample.h264 sample.mp4 video-only.mp4; do
+for f in sample.wav stereo.wav short.wav sample.aac sample.h264 sample.mp4 video-only.mp4; do
     [ -s "$STAGE/$f" ] || { echo "gen-media-fixtures: $f was not generated" >&2; exit 4; }
 done
 
