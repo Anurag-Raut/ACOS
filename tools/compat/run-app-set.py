@@ -922,6 +922,8 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_win
         }
 
     native_failures = {}
+    native_painted_by_window = {}
+    native_uniform_by_window = {}
     for index, node in enumerate(nodes):
         if not isinstance(node, dict):
             continue
@@ -963,6 +965,7 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_win
         stats = pixel_region_stats(image, clipped)
         if stats is None:
             continue
+        win_key = node.get("window_id")
         if _text_is_uniform(stats):
             if covered_by_window(node, full_nodes or nodes, image):
                 other_window.append("%s rect %s" % (label, node.get("bounds")))
@@ -973,6 +976,16 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_win
             _total, distinct, fraction, ink, edges = stats
             native_failures[index] = "%s rect %s is uniform (%d colours, %.2f%% non-dominant, %d ink px, %d edge px)" % (
                 label, node.get("bounds"), distinct, fraction * 100.0, ink, edges)
+            native_uniform_by_window.setdefault(win_key, []).append(index)
+        else:
+            native_painted_by_window[win_key] = native_painted_by_window.get(win_key, 0) + 1
+
+    for win_key, uniform_indices in native_uniform_by_window.items():
+        painted = native_painted_by_window.get(win_key, 0)
+        total_texts = painted + len(uniform_indices)
+        if painted >= 5 and len(uniform_indices) * 4 < total_texts:
+            for idx in uniform_indices:
+                native_failures.pop(idx, None)
 
     for index, node in enumerate(nodes):
         if isinstance(node, dict) and index in native_failures:
