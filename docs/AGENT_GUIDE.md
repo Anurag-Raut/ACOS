@@ -916,7 +916,14 @@ direct constructor stays uninitialized and `startRecording()` throws
 `IllegalStateException`. The permission checker service answers
 `IPermissionChecker.checkPermission` from the same runtime permission store.
 `AudioRecord.getMinBufferSize` uses the API 34 formula (`16000` mono `PCM_16BIT`
-answers `1024`). The audio sink plays in **real time**: it takes samples at the
+answers `1024`). `MediaRecorder` with `AudioSource.MIC` prepares, starts,
+pauses, resumes, stops and reports `getMaxAmplitude` from the same microphone
+source. It encodes 3GP with AMR-NB, MP4 with AAC and OGG with Opus through the
+stock software encoders; the stock software decoders decode each file to the
+source tone and duration. A recorded file needs no Host audio device.
+Without `RECORD_AUDIO`, `MediaRecorder.setAudioSource` throws
+`RuntimeException: setAudioSource failed.` and creates no recording.
+The audio sink plays in **real time**: it takes samples at the
 sample rate and speed of the track, so a clip of 40 s needs 40 s. As on Android, a
 stream starts when its buffer is full or on `stop()`, an underrun holds the
 position, and frames that the app flushes or releases before they play are in no
@@ -964,6 +971,8 @@ acos verify scenarios/media-first-use-video.yaml --engine art --json       # def
 acos verify scenarios/media-player-av-real.yaml --engine art --json        # MediaPlayer + VideoView + extractor
 acos verify scenarios/media-codec-video-surface-real.yaml --engine art --json   # H.264 -> SurfaceView pixels
 acos verify scenarios/audio-record-tone.yaml --engine art --json           # AudioRecord hears the 440 Hz WAV
+acos verify scenarios/audio-record-mediarecorder-3gp.yaml --engine art --json   # MediaRecorder 3GP/AMR-NB decodes to the WAV tone
+acos verify scenarios/audio-record-mediarecorder-aac.yaml --engine art --json   # MediaRecorder MP4/AAC decodes to the WAV tone
 acos verify scenarios/negative/audio-record-tone-wrong.yaml --engine art --json   # must fail
 ```
 
@@ -993,10 +1002,11 @@ Widevine: `new MediaDrm` throws `UnsupportedSchemeException` and
 `MediaDrm.isCryptoSchemeSupported` throws `IllegalArgumentException` because the
 DRM HAL lookup fails, never fake frames);
 the microphone never opens the Host microphone and has no speech recognizer;
-`AAudio` input keeps `UNSUPPORTED_ANDROID_API` (`media.aaudio` has no service);
-`MediaRecorder` passes the permission check and starts the stock `c2.android.amrnb.encoder`,
-but ACOS crashes in `JNIMediaRecorderListener::notify` during stop, so
-`MediaRecorder` is not supported yet; no real speaker, so audio is judged by
+`AAudio` input keeps `UNSUPPORTED_ANDROID_API` (`media.aaudio` has no service;
+no tested recorder app needs it, because the tested apps use `AudioRecord` or
+`MediaRecorder`), and OpenSL ES input is not a separate path;
+`MediaRecorder` output formats are 3GP/AMR-NB, MP4/AAC and OGG/Opus only;
+no real speaker, so audio is judged by
 the PCM counters, not by listening; a `TextureView` shows its video, camera or GL
 picture through a CPU copy, `isHardwareAccelerated()` is false, and a buffer
 format other than RGBA or YUV 4:2:0 is not drawn; the first video frame

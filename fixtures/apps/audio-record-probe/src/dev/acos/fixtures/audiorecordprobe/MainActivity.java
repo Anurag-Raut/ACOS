@@ -7,6 +7,9 @@ import android.media.AudioManager;
 import android.media.AudioRecord;
 import android.media.AudioRecordingConfiguration;
 import android.media.AudioTrack;
+import android.media.MediaCodec;
+import android.media.MediaExtractor;
+import android.media.MediaFormat;
 import android.media.MediaRecorder;
 import android.os.Bundle;
 import android.util.Log;
@@ -21,6 +24,7 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.List;
 
 /** Records with AudioRecord, measures level and frequency, and shows the results. */
@@ -50,6 +54,9 @@ public final class MainActivity extends Activity {
         addButton(root, "Active", this::active);
         addButton(root, "Permit", this::permission);
         addButton(root, "MediaRecorder", this::mediaRecorder);
+        addButton(root, "MediaRecorderAac", this::mediaRecorderAac);
+        addButton(root, "MediaRecorderOgg", this::mediaRecorderOgg);
+        addButton(root, "MediaRecorderPause", this::mediaRecorderPause);
 
         status = new TextView(this);
         status.setId(R.id.status);
@@ -391,21 +398,57 @@ public final class MainActivity extends Activity {
     }
 
     private void mediaRecorder() {
+        recordMedia("MEDIARECORDER", MediaRecorder.OutputFormat.THREE_GPP,
+                MediaRecorder.AudioEncoder.AMR_NB, "mr.3gp", false);
+    }
+
+    private void mediaRecorderAac() {
+        recordMedia("MEDIARECORDER_AAC", MediaRecorder.OutputFormat.MPEG_4,
+                MediaRecorder.AudioEncoder.AAC, "mr.m4a", false);
+    }
+
+    private void mediaRecorderOgg() {
+        recordMedia("MEDIARECORDER_OGG", MediaRecorder.OutputFormat.OGG,
+                MediaRecorder.AudioEncoder.OPUS, "mr.ogg", false);
+    }
+
+    private void mediaRecorderPause() {
+        recordMedia("MEDIARECORDER_PAUSE", MediaRecorder.OutputFormat.THREE_GPP,
+                MediaRecorder.AudioEncoder.AMR_NB, "mrpause.3gp", true);
+    }
+
+    private void recordMedia(String tag, int format, int encoder, String name, boolean pause) {
         MediaRecorder mr = null;
         try {
-            File f = new File(getFilesDir(), "mr.3gp");
+            File f = new File(getFilesDir(), name);
             mr = new MediaRecorder();
             mr.setAudioSource(MediaRecorder.AudioSource.MIC);
-            mr.setOutputFormat(MediaRecorder.OutputFormat.THREE_GPP);
-            mr.setAudioEncoder(MediaRecorder.AudioEncoder.AMR_NB);
+            mr.setOutputFormat(format);
+            mr.setAudioEncoder(encoder);
             mr.setOutputFile(f.getAbsolutePath());
             mr.prepare();
             mr.start();
-            Thread.sleep(200);
+            mr.getMaxAmplitude();
+            int amp = 0;
+            if (pause) {
+                Thread.sleep(400);
+                amp = Math.max(amp, mr.getMaxAmplitude());
+                mr.pause();
+                Thread.sleep(500);
+                mr.resume();
+                Thread.sleep(400);
+                amp = Math.max(amp, mr.getMaxAmplitude());
+            } else {
+                Thread.sleep(500);
+                amp = Math.max(amp, mr.getMaxAmplitude());
+                Thread.sleep(500);
+                amp = Math.max(amp, mr.getMaxAmplitude());
+            }
             mr.stop();
-            log("MEDIARECORDER ok bytes=" + f.length());
+            String decoded = decodeFile(f);
+            log(tag + " ok bytes=" + f.length() + " amp=" + amp + " " + decoded);
         } catch (Throwable t) {
-            log("MEDIARECORDER err=" + errOf(t));
+            log(tag + " err=" + errOf(t));
         } finally {
             if (mr != null) {
                 try {
@@ -417,6 +460,134 @@ public final class MainActivity extends Activity {
                 } catch (Throwable ignored) {
                 }
             }
+        }
+    }
+
+    private static String decodeFile(File f) throws Exception {
+        MediaExtractor ex = new MediaExtractor();
+        MediaCodec codec = null;
+        try {
+            ex.setDataSource(f.getAbsolutePath());
+            int track = -1;
+            MediaFormat fmt = null;
+            for (int i = 0; i < ex.getTrackCount(); i++) {
+                MediaFormat cur = ex.getTrackFormat(i);
+                String mime = cur.getString(MediaFormat.KEY_MIME);
+                if (mime != null && mime.startsWith("audio/")) {
+                    track = i;
+                    fmt = cur;
+                    break;
+                }
+            }
+            if (track < 0) {
+                throw new IllegalStateException("no audio track");
+            }
+            ex.selectTrack(track);
+            String mime = fmt.getString(MediaFormat.KEY_MIME);
+            int rate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE);
+            int channels = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+            codec = MediaCodec.createDecoderByType(mime);
+            String codecName = codec.getName();
+            codec.configure(fmt, null, null, 0);
+            codec.start();
+            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+            ByteArrayOutputStream pcm = new ByteArrayOutputStream();
+            boolean inEos = false;
+            boolean outEos = false;
+            long deadline = System.nanoTime() + 20_000_000_000L;
+            while (!outEos && System.nanoTime() < deadline) {
+                if (!inEos) {
+                    int idx = codec.dequeueInputBuffer(10_000);
+                    if (idx >= 0) {
+                        ByteBuffer in = codec.getInputBuffer(idx);
+                        in.clear();
+                        int n = ex.readSampleData(in, 0);
+                        long pts = ex.getSampleTime();
+                        if (n < 0) {
+                            codec.queueInputBuffer(idx, 0, 0, 0,
+                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                            inEos = true;
+                        } else {
+                            codec.queueInputBuffer(idx, 0, n, pts, 0);
+                            ex.advance();
+                        }
+                    }
+                }
+                int oidx = codec.dequeueOutputBuffer(info, 10_000);
+                if (oidx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    MediaFormat out = codec.getOutputFormat();
+                    if (out.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                        rate = out.getInteger(MediaFormat.KEY_SAMPLE_RATE);
+                    }
+                    if (out.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                        channels = out.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+                    }
+                } else if (oidx >= 0) {
+                    if (info.size > 0) {
+                        ByteBuffer out = codec.getOutputBuffer(oidx);
+                        byte[] chunk = new byte[info.size];
+                        out.position(info.offset);
+                        out.get(chunk);
+                        pcm.write(chunk, 0, info.size);
+                    }
+                    codec.releaseOutputBuffer(oidx, false);
+                    if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                        outEos = true;
+                    }
+                }
+            }
+            byte[] raw = pcm.toByteArray();
+            int channelsOut = Math.max(1, channels);
+            int frameBytes = channelsOut * 2;
+            int frames = raw.length / frameBytes;
+            int durationMs = rate > 0 ? frames * 1000 / rate : 0;
+            int peak = 0;
+            double sum = 0.0;
+            int crossings = 0;
+            double firstCross = -1.0;
+            double lastCross = -1.0;
+            int prev = 0;
+            for (int i = 0; i < frames; i++) {
+                int off = i * frameBytes;
+                int v = (short) ((raw[off] & 0xff) | (raw[off + 1] << 8));
+                int a = Math.abs(v);
+                if (a > peak) {
+                    peak = a;
+                }
+                sum += (double) v * (double) v;
+                if (i > 0 && prev <= 0 && v > 0) {
+                    double frac = prev == v ? 0.0 : (double) (-prev) / (double) (v - prev);
+                    double pos = (i - 1) + frac;
+                    if (firstCross < 0.0) {
+                        firstCross = pos;
+                    }
+                    lastCross = pos;
+                    crossings++;
+                }
+                prev = v;
+            }
+            double rms = frames > 0 ? Math.sqrt(sum / frames) : 0.0;
+            int freq = 0;
+            if (crossings > 1 && lastCross > firstCross) {
+                freq = (int) Math.round((crossings - 1) * 1000.0 * rate
+                        / ((lastCross - firstCross) * 1000.0));
+            }
+            return "mime=" + mime + " codec=" + codecName + " rate=" + rate
+                    + " ch=" + channelsOut + " frames=" + frames + " durMs=" + durationMs
+                    + " freq=" + freq + " rms=" + Math.round(rms) + " peak=" + peak
+                    + " eos=" + outEos;
+        } finally {
+            if (codec != null) {
+                try {
+                    codec.stop();
+                } catch (Throwable ignored) {
+                }
+                try {
+                    codec.release();
+                } catch (Throwable ignored) {
+                }
+            }
+            ex.release();
         }
     }
 }

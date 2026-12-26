@@ -128,7 +128,7 @@ pub(super) fn sink_now() -> Instant {
     Instant::now()
 }
 
-fn clock_ns(id: rustix::time::ClockId) -> i64 {
+pub(super) fn clock_ns(id: rustix::time::ClockId) -> i64 {
     let t = rustix::time::clock_gettime(id);
     t.tv_sec * 1_000_000_000 + t.tv_nsec
 }

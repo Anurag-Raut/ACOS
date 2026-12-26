@@ -4,8 +4,9 @@ description: >-
   Without RECORD_AUDIO, AudioRecord.Builder throws
   UnsupportedOperationException "Cannot create AudioRecord", the direct
   constructor stays uninitialized and startRecording throws
-  IllegalStateException, matching the API 34 emulator; the module status stays
-  idle and getMinBufferSize still answers.
+  IllegalStateException, and MediaRecorder.setAudioSource throws
+  RuntimeException "setAudioSource failed.", matching the API 34 emulator;
+  the module status stays idle and getMinBufferSize still answers.
 app: fixtures/build/apps/audio-record-probe.apk
 engine: art
 fallback: forbid
@@ -44,6 +45,13 @@ steps:
   - assert_text:
       selector: {id: status}
       text: {exact: "RECORD16 threw java.lang.UnsupportedOperationException: Cannot create AudioRecord"}
+  - tap: {selector: {text: {exact: "MediaRecorder"}}}
+  - wait_for:
+      selector: {id: status, text: {contains: "MEDIARECORDER"}}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "MEDIARECORDER err=java.lang.RuntimeException: setAudioSource failed."}
   - service_ctl:
       module: media.playback
       op: status

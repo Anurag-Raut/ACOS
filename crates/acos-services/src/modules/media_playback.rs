@@ -2622,6 +2622,7 @@ impl AudioFlingerService {
             frames_produced: 0,
             frames_read: 0,
             overruns: 0,
+            timestamp_seq: 0,
         };
         rec.init_cblk();
         st.records.push(rec);
