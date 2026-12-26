@@ -96,6 +96,18 @@ pub struct EngineSettings {
     popup_block_script: Option<String>,
     allow_file_access: Option<bool>,
     allow_file_access_from_file_urls: Option<bool>,
+    allow_content_access: Option<bool>,
+    allow_universal_access_from_file_urls: Option<bool>,
+    media_playback_requires_user_gesture: bool,
+    default_text_encoding_name: String,
+    default_text_encoding_set: bool,
+    minimum_font_size: i64,
+    minimum_logical_font_size: i64,
+    layout_algorithm: i64,
+    need_initial_focus: bool,
+    offscreen_pre_raster: bool,
+    safe_browsing_enabled: Option<bool>,
+    disabled_action_mode_menu_items: i64,
     accept_third_party_cookies: Option<bool>,
     network_enabled: bool,
 }
@@ -169,15 +181,155 @@ fn is_script_read_resource(resource_type: &str) -> bool {
     matches!(resource_type, "XHR" | "Fetch" | "EventSource" | "Ping" | "Other")
 }
 
+fn contains_ascii_ci(haystack: &[u8], needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+pub(crate) fn mime_is_textual(mime: &str) -> bool {
+    let base = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    base.starts_with("text/")
+        || matches!(
+            base.as_str(),
+            "application/xhtml+xml"
+                | "application/xml"
+                | "application/json"
+                | "application/javascript"
+                | "application/x-javascript"
+                | "image/svg+xml"
+        )
+}
+
+pub(crate) fn declares_document_charset(bytes: &[u8], mime: &str) -> bool {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF])
+        || bytes.starts_with(&[0xFF, 0xFE])
+        || bytes.starts_with(&[0xFE, 0xFF])
+    {
+        return true;
+    }
+    let lower = mime.to_ascii_lowercase();
+    if !(lower.contains("html") || lower.contains("xml") || lower.contains("svg")) {
+        return false;
+    }
+    let head = &bytes[..bytes.len().min(1024)];
+    (contains_ascii_ci(head, "<meta") && contains_ascii_ci(head, "charset"))
+        || (contains_ascii_ci(head, "<?xml") && contains_ascii_ci(head, "encoding"))
+}
+
+fn charset_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()
+        && trimmed.len() <= 64
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':')))
+    .then(|| trimmed.to_string())
+}
+
+fn header_value_for<'a>(headers: &'a [Value], name: &str) -> Option<&'a str> {
+    headers.iter().find_map(|header| {
+        header["name"]
+            .as_str()
+            .filter(|header_name| header_name.eq_ignore_ascii_case(name))
+            .and_then(|_| header["value"].as_str())
+    })
+}
+
+fn set_header(headers: &mut Vec<Value>, name: &str, value: String) -> bool {
+    let mut changed = false;
+    let mut seen = false;
+    headers.retain(|header| {
+        let matches = header["name"]
+            .as_str()
+            .is_some_and(|header_name| header_name.eq_ignore_ascii_case(name));
+        if !matches {
+            return true;
+        }
+        if !seen && header["value"].as_str() == Some(value.as_str()) {
+            seen = true;
+            changed = true;
+            return true;
+        }
+        changed = true;
+        false
+    });
+    if !seen {
+        headers.push(json!({"name": name, "value": value}));
+        changed = true;
+    }
+    changed
+}
+
+fn request_header_value<'a>(params: &'a Value, name: &str) -> Option<&'a str> {
+    params["request"]["headers"].as_object().and_then(|headers| {
+        headers.iter().find_map(|(key, value)| {
+            key.eq_ignore_ascii_case(name)
+                .then(|| value.as_str())
+                .flatten()
+        })
+    })
+}
+
+fn add_universal_cors_headers(headers: &mut Vec<Value>, params: &Value) -> bool {
+    let origin = request_header_value(params, "origin");
+    let mut changed = set_header(
+        headers,
+        "access-control-allow-origin",
+        origin.unwrap_or("*").to_string(),
+    );
+    if origin.is_some() {
+        changed |= set_header(
+            headers,
+            "access-control-allow-credentials",
+            "true".to_string(),
+        );
+    }
+    if params["request"]["method"].as_str() == Some("OPTIONS") {
+        let methods = request_header_value(params, "access-control-request-method")
+            .map(str::to_string)
+            .unwrap_or_else(|| "*".to_string());
+        changed |= set_header(headers, "access-control-allow-methods", methods);
+        let wanted = request_header_value(params, "access-control-request-headers")
+            .map(str::to_string)
+            .unwrap_or_else(|| "*".to_string());
+        changed |= set_header(headers, "access-control-allow-headers", wanted);
+    }
+    changed
+}
+
+fn response_body_prefix(body: &Value) -> Option<Vec<u8>> {
+    let text = body["body"].as_str()?;
+    if body["base64Encoded"].as_bool().unwrap_or(false) {
+        let take = text.len().min(2048);
+        let take = take - (take % 4);
+        let decoded = base64_decode(&text[..take])?;
+        Some(decoded.into_iter().take(1024).collect())
+    } else {
+        Some(text.as_bytes().iter().take(1024).copied().collect())
+    }
+}
+
 fn file_request_denied_by_policy(
     allow_file_access: Option<bool>,
     from_file_urls: Option<bool>,
+    allow_content_access: Option<bool>,
+    universal: Option<bool>,
     url: &str,
     resource_type: &str,
     is_main_doc: bool,
 ) -> bool {
     if is_android_res(url) {
         return true;
+    }
+    if url.starts_with("content://") {
+        return allow_content_access == Some(false);
     }
     if !url.starts_with("file://") {
         return false;
@@ -190,6 +342,9 @@ fn file_request_denied_by_policy(
         return false;
     }
     if is_script_read_resource(resource_type) {
+        if universal == Some(true) {
+            return false;
+        }
         if asset {
             return from_file_urls != Some(true);
         }
@@ -212,11 +367,16 @@ fn response_allows_file_origin(headers: &Value) -> bool {
 fn file_response_denied_by_policy(
     allow_file_access: Option<bool>,
     from_file_urls: Option<bool>,
+    allow_content_access: Option<bool>,
+    universal: Option<bool>,
     url: &str,
     resource_type: &str,
     is_main_doc: bool,
     headers: &Value,
 ) -> bool {
+    if url.starts_with("content://") {
+        return allow_content_access == Some(false);
+    }
     if !url.starts_with("file://") {
         return false;
     }
@@ -231,6 +391,9 @@ fn file_response_denied_by_policy(
         return false;
     }
     if is_script_read_resource(resource_type) {
+        if universal == Some(true) {
+            return false;
+        }
         if asset {
             return from_file_urls != Some(true);
         }
@@ -431,7 +594,7 @@ impl Default for EngineSettings {
             loads_images: true,
             block_network_image: false,
             block_network_loads: false,
-            dom_storage_enabled: true,
+            dom_storage_enabled: false,
             dom_storage_script: None,
             support_zoom: true,
             built_in_zoom_controls: false,
@@ -446,6 +609,18 @@ impl Default for EngineSettings {
             popup_block_script: None,
             allow_file_access: None,
             allow_file_access_from_file_urls: None,
+            allow_content_access: None,
+            allow_universal_access_from_file_urls: None,
+            media_playback_requires_user_gesture: true,
+            default_text_encoding_name: "UTF-8".to_string(),
+            default_text_encoding_set: false,
+            minimum_font_size: 8,
+            minimum_logical_font_size: 8,
+            layout_algorithm: 2,
+            need_initial_focus: true,
+            offscreen_pre_raster: false,
+            safe_browsing_enabled: None,
+            disabled_action_mode_menu_items: 0,
             accept_third_party_cookies: None,
             network_enabled: false,
         }
@@ -453,16 +628,11 @@ impl Default for EngineSettings {
 }
 
 fn resolve_zoom_settings(
-    current_built_in: bool,
-    current_display: bool,
+    _current_built_in: bool,
+    _current_display: bool,
     built_in: Option<bool>,
     display: Option<bool>,
 ) -> (Option<bool>, Option<bool>, bool) {
-    let final_built_in = built_in.unwrap_or(current_built_in);
-    let final_display = display.unwrap_or(current_display);
-    if final_built_in && final_display {
-        return (None, None, false);
-    }
     (built_in, display, true)
 }
 
@@ -560,9 +730,6 @@ impl InputAcks {
 
 /// How one `beginFrame` reply wait ended ([`View::await_reply`]).
 enum Reply {
-    /// A queued input frame needs the engine: the attempt is abandoned (the reply
-    /// is kept as [`View::pending_frame`] and drained by the next attempt).
-    Preempted,
     /// The attempt's budget is gone, the engine has not answered yet.
     Late,
     /// The request failed (the engine said no, or the pipe is gone).
@@ -1380,6 +1547,14 @@ impl NavState {
         g.call
             .as_ref()
             .is_some_and(|call| call.slot.get().is_none() && call.reply_loader.is_none())
+    }
+
+    fn explicit_navigation_matches(&self, url: &str) -> bool {
+        let g = self.inner.lock().expect("nav");
+        g.call.as_ref().is_some_and(|call| {
+            call.slot.get().is_none()
+                && without_fragment(&call.requested_url) == without_fragment(url)
+        })
     }
 
     /// Submit the stop for an overridden link with `send`, unless an explicit
@@ -3227,6 +3402,7 @@ pub enum ViewEvent {
         resource_type: String,
         frame_id: String,
         headers: Value,
+        post_data: Option<String>,
         is_asset: bool,
         /// The engine follows a redirect. Android asks the app only for the
         /// first URL.
@@ -3262,6 +3438,27 @@ pub enum ViewEvent {
         url: String,
         suggested_filename: String,
     },
+    FileChooser {
+        request_id: String,
+        mode: String,
+        accept: Vec<String>,
+        capture: bool,
+        title: Option<String>,
+        filename_hint: Option<String>,
+    },
+    AuthRequired {
+        request_id: String,
+        host: String,
+        realm: String,
+        scheme: String,
+        is_proxy: bool,
+        first_attempt: bool,
+    },
+    SslError {
+        event_id: i64,
+        error_type: String,
+        url: String,
+    },
 }
 
 /// A rendered frame (`render`).
@@ -3286,6 +3483,8 @@ pub struct FrameData {
 static NEXT_UID: AtomicU64 = AtomicU64::new(1);
 
 const MAX_VIEWPORT_RETRIES: u32 = 8;
+const FRAME_PROBE_WAIT: Duration = Duration::from_millis(50);
+const FRAME_PROBE_STEADY: Duration = Duration::from_millis(10);
 
 struct ViewportState {
     current: Mutex<Viewport>,
@@ -3426,9 +3625,26 @@ pub struct View {
     /// The load in progress takes the place of the whole history.
     replace_history: AtomicBool,
     resource_events: AtomicBool,
+    icon_downloads: AtomicBool,
     resources: Mutex<HashMap<String, page::Resource>>,
     /// A JavaScript dialog is open, so the page answers no DevTools call.
     dialog_open: AtomicBool,
+    file_choosers: Mutex<HashMap<String, i64>>,
+    file_chooser_seq: AtomicU64,
+    webapi_contexts: Mutex<HashMap<String, i64>>,
+    fullscreen_supported: AtomicBool,
+    fullscreen_script: Mutex<Option<String>>,
+    timers_paused: AtomicBool,
+    timers_ready: AtomicBool,
+    loopback_intercepts: AtomicBool,
+    navigation_intercepts: AtomicBool,
+    history_navigation: AtomicBool,
+    timers_script: Mutex<Option<String>>,
+    http_auth_enabled: AtomicBool,
+    auth_attempts: Mutex<std::collections::HashSet<String>>,
+    pending_auth: Mutex<std::collections::HashSet<String>>,
+    ssl_error_enabled: AtomicBool,
+    pending_ssl: Mutex<std::collections::HashSet<i64>>,
     /// The newest main-frame navigation is a reload.
     reloading: AtomicBool,
     /// The last input that gives the page transient user activation.
@@ -3452,6 +3668,9 @@ pub struct View {
     /// empties every session's view map (`results/handoff/WVTAIL/evidence/`). The
     /// next attempt therefore drains it first and keeps its pixels.
     pending_frame: Mutex<Option<PendingReply>>,
+    /// A cheap main-thread answer used to tell a responsive page from one busy
+    /// in script before asking the shared engine for a frame ([`View::await_frame_probe`]).
+    frame_probe: Mutex<Option<PendingReply>>,
     screencast_started: AtomicBool,
     /// `CookieManager.setAcceptCookie(false)` is active for this page.
     cookies_blocked: AtomicBool,
@@ -3556,8 +3775,25 @@ impl View {
             main_requests: Mutex::new(page::MainRequests::default()),
             replace_history: AtomicBool::new(false),
             resource_events: AtomicBool::new(false),
+            icon_downloads: AtomicBool::new(false),
             resources: Mutex::new(HashMap::new()),
             dialog_open: AtomicBool::new(false),
+            file_choosers: Mutex::new(HashMap::new()),
+            file_chooser_seq: AtomicU64::new(0),
+            webapi_contexts: Mutex::new(HashMap::new()),
+            fullscreen_supported: AtomicBool::new(true),
+            fullscreen_script: Mutex::new(None),
+            timers_paused: AtomicBool::new(false),
+            timers_ready: AtomicBool::new(false),
+            loopback_intercepts: AtomicBool::new(false),
+            navigation_intercepts: AtomicBool::new(false),
+            history_navigation: AtomicBool::new(false),
+            timers_script: Mutex::new(None),
+            http_auth_enabled: AtomicBool::new(false),
+            auth_attempts: Mutex::new(std::collections::HashSet::new()),
+            pending_auth: Mutex::new(std::collections::HashSet::new()),
+            ssl_error_enabled: AtomicBool::new(false),
+            pending_ssl: Mutex::new(std::collections::HashSet::new()),
             reloading: AtomicBool::new(false),
             last_input: Mutex::new(None),
             main_frame: Mutex::new(None),
@@ -3569,6 +3805,7 @@ impl View {
             popups: Mutex::new(PopupCorrelator::new()),
             frames: Frames::default(),
             pending_frame: Mutex::new(None),
+            frame_probe: Mutex::new(None),
             screencast_started: AtomicBool::new(false),
             cookies_blocked: AtomicBool::new(false),
             cookies_off_script: Mutex::new(None),
@@ -3668,6 +3905,40 @@ impl View {
         self.refresh_fetch_patterns();
     }
 
+    pub(crate) fn intercepts_loopback(&self) -> bool {
+        self.loopback_intercepts.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn explicit_navigation_matches(&self, url: &str) -> bool {
+        self.nav.explicit_navigation_matches(url)
+    }
+
+    pub fn enable_navigation_intercepts(&self) -> Result<()> {
+        if self.navigation_intercepts.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        if self.timers_ready() {
+            self.apply_fetch_patterns()?;
+        }
+        Ok(())
+    }
+
+    fn finish_history_navigation(&self) {
+        if self.history_navigation.swap(false, Ordering::SeqCst) {
+            let _ = self.apply_fetch_patterns();
+        }
+    }
+
+    pub fn enable_loopback_intercepts(&self) -> Result<()> {
+        if self.loopback_intercepts.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        if self.timers_ready() {
+            self.apply_fetch_patterns()?;
+        }
+        Ok(())
+    }
+
     pub fn finish_deferred_init(&self) -> Result<()> {
         self.set_viewport(self.viewport())?;
         self.apply_fetch_patterns()?;
@@ -3713,8 +3984,25 @@ impl View {
             main_requests: Mutex::new(page::MainRequests::default()),
             replace_history: AtomicBool::new(false),
             resource_events: AtomicBool::new(false),
+            icon_downloads: AtomicBool::new(false),
             resources: Mutex::new(HashMap::new()),
             dialog_open: AtomicBool::new(false),
+            file_choosers: Mutex::new(HashMap::new()),
+            file_chooser_seq: AtomicU64::new(0),
+            webapi_contexts: Mutex::new(HashMap::new()),
+            fullscreen_supported: AtomicBool::new(true),
+            fullscreen_script: Mutex::new(None),
+            timers_paused: AtomicBool::new(false),
+            timers_ready: AtomicBool::new(true),
+            loopback_intercepts: AtomicBool::new(false),
+            navigation_intercepts: AtomicBool::new(false),
+            history_navigation: AtomicBool::new(false),
+            timers_script: Mutex::new(None),
+            http_auth_enabled: AtomicBool::new(false),
+            auth_attempts: Mutex::new(std::collections::HashSet::new()),
+            pending_auth: Mutex::new(std::collections::HashSet::new()),
+            ssl_error_enabled: AtomicBool::new(false),
+            pending_ssl: Mutex::new(std::collections::HashSet::new()),
             reloading: AtomicBool::new(false),
             last_input: Mutex::new(None),
             main_frame: Mutex::new(None),
@@ -3726,6 +4014,7 @@ impl View {
             popups: Mutex::new(PopupCorrelator::new()),
             frames: Frames::default(),
             pending_frame: Mutex::new(None),
+            frame_probe: Mutex::new(None),
             screencast_started: AtomicBool::new(false),
             cookies_blocked: AtomicBool::new(false),
             cookies_off_script: Mutex::new(None),
@@ -3740,7 +4029,9 @@ impl View {
         for (method, params) in [
             ("Page.enable", json!({})),
             ("Page.setLifecycleEventsEnabled", json!({"enabled": true})),
+            ("Page.setInterceptFileChooserDialog", json!({"enabled": true})),
             ("Runtime.enable", json!({})),
+            ("Runtime.addBinding", json!({"name": bridge::WEBAPI_BINDING})),
             ("DOM.enable", json!({})),
             ("Accessibility.enable", json!({})),
             ("Log.enable", json!({})),
@@ -3762,6 +4053,8 @@ impl View {
             json!({"runImmediately": true, "source": FILE_FETCH_SHIM_SOURCE}),
             browser.call_timeout,
         )?;
+        view.install_webapi_shims()?;
+        view.install_dom_storage_default_script()?;
         Ok(view)
     }
 
@@ -3792,31 +4085,51 @@ impl View {
                 json!({"urlPattern": "*", "requestStage": "Response"}),
             ];
         }
-        if self.intercept_all.load(Ordering::SeqCst) {
-            return vec![json!({"urlPattern": "*", "requestStage": "Request"})];
-        }
-        let mut patterns = vec![
-            json!({"urlPattern": "file://*", "requestStage": "Request"}),
-            json!({"urlPattern": "content://*", "requestStage": "Request"}),
-        ];
         let settings = self.engine_settings.lock().expect("engine settings");
         let block_loads = settings.block_network_loads;
         let mode = settings.mixed_content_mode;
+        let universal = settings.allow_universal_access_from_file_urls == Some(true);
+        let custom_encoding = settings.default_text_encoding_set;
         drop(settings);
-        let block_mixed = (force_mixed && mode != 0) || self.mixed_content_patterns_needed();
-        const TYPES: &[&str] = &[
-            "Document", "Stylesheet", "Image", "Media", "Font", "Script", "XHR", "Fetch",
-            "EventSource", "Ping", "CSPViolationReport", "Other",
-        ];
-        if block_loads {
-            patterns.push(json!({"urlPattern": "http://*", "requestStage": "Request"}));
-            patterns.push(json!({"urlPattern": "https://*", "requestStage": "Request"}));
-        } else if block_mixed {
-            for t in TYPES {
-                patterns.push(json!({"urlPattern": "http://*", "resourceType": t, "requestStage": "Request"}));
+        let mut patterns = Vec::new();
+        if self.intercept_all.load(Ordering::SeqCst)
+            || self.http_auth_enabled.load(Ordering::SeqCst)
+        {
+            patterns.push(json!({"urlPattern": "*", "requestStage": "Request"}));
+        } else {
+            if self.navigation_intercepts.load(Ordering::SeqCst)
+                && !self.history_navigation.load(Ordering::SeqCst)
+            {
+                patterns.push(json!({"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}));
             }
+            patterns.push(json!({"urlPattern": "file://*", "requestStage": "Request"}));
+            patterns.push(json!({"urlPattern": "content://*", "requestStage": "Request"}));
+            let block_mixed = (force_mixed && mode != 0) || self.mixed_content_patterns_needed();
+            const TYPES: &[&str] = &[
+                "Document", "Stylesheet", "Image", "Media", "Font", "Script", "XHR", "Fetch",
+                "EventSource", "Ping", "CSPViolationReport", "Other",
+            ];
+            if block_loads {
+                patterns.push(json!({"urlPattern": "http://*", "requestStage": "Request"}));
+                patterns.push(json!({"urlPattern": "https://*", "requestStage": "Request"}));
+            } else if block_mixed {
+                for t in TYPES {
+                    patterns.push(json!({"urlPattern": "http://*", "resourceType": t, "requestStage": "Request"}));
+                }
+            }
+            if self.loopback_intercepts.load(Ordering::SeqCst) {
+                patterns.push(json!({"urlPattern": "http://127.0.0.1*", "requestStage": "Request"}));
+                patterns.push(json!({"urlPattern": "http://localhost*", "requestStage": "Request"}));
+            }
+            patterns.extend(self.main_request_patterns());
         }
-        patterns.extend(self.main_request_patterns());
+        if universal {
+            patterns.push(json!({"urlPattern": "http://*", "requestStage": "Response"}));
+            patterns.push(json!({"urlPattern": "https://*", "requestStage": "Response"}));
+        } else if custom_encoding {
+            patterns.push(json!({"urlPattern": "http://*", "resourceType": "Document", "requestStage": "Response"}));
+            patterns.push(json!({"urlPattern": "https://*", "resourceType": "Document", "requestStage": "Response"}));
+        }
         patterns
     }
 
@@ -3826,9 +4139,10 @@ impl View {
 
     fn apply_fetch_patterns_with(&self, force_mixed: bool) -> Result<()> {
         let patterns = self.fetch_patterns_with(force_mixed);
+        let handle_auth = self.http_auth_enabled.load(Ordering::SeqCst);
         self.call(
             "Fetch.enable",
-            json!({"patterns": patterns}),
+            json!({"patterns": patterns, "handleAuthRequests": handle_auth}),
             self.browser.call_timeout,
         )?;
         let mode = self.engine_settings.lock().expect("engine settings").mixed_content_mode;
@@ -3844,6 +4158,18 @@ impl View {
         EngineSettings {
             allow_file_access: prev.allow_file_access,
             allow_file_access_from_file_urls: prev.allow_file_access_from_file_urls,
+            allow_content_access: prev.allow_content_access,
+            allow_universal_access_from_file_urls: prev.allow_universal_access_from_file_urls,
+            media_playback_requires_user_gesture: prev.media_playback_requires_user_gesture,
+            default_text_encoding_name: prev.default_text_encoding_name.clone(),
+            default_text_encoding_set: prev.default_text_encoding_set,
+            minimum_font_size: prev.minimum_font_size,
+            minimum_logical_font_size: prev.minimum_logical_font_size,
+            layout_algorithm: prev.layout_algorithm,
+            need_initial_focus: prev.need_initial_focus,
+            offscreen_pre_raster: prev.offscreen_pre_raster,
+            safe_browsing_enabled: prev.safe_browsing_enabled,
+            disabled_action_mode_menu_items: prev.disabled_action_mode_menu_items,
             mixed_content_mode: prev.mixed_content_mode,
             ..EngineSettings::default()
         }
@@ -3979,36 +4305,160 @@ impl View {
         }
     }
 
-    /// A paused response while cookies are off: forget the cookies the engine
-    /// stored for it, then let the page see it. A `Speculation-Rules` header is
-    /// removed, because the requests it starts cannot be paused.
-    fn continue_response(&self, params: &Value) {
-        self.discard_stored_cookies();
-        let request_id = &params["requestId"];
-        let is_rules = |header: &Value| {
-            header["name"]
-                .as_str()
-                .is_some_and(|name| name.eq_ignore_ascii_case("speculation-rules"))
+    fn frame_document_is_file(&self, frame_id: Option<&str>) -> bool {
+        let main = self.main_frame.lock().expect("main frame").clone();
+        let frame_url = {
+            let urls = self.frame_urls.lock().expect("frame urls");
+            frame_id
+                .and_then(|id| urls.get(id))
+                .or_else(|| main.as_deref().and_then(|id| urls.get(id)))
+                .cloned()
         };
-        let headers = params["responseHeaders"].as_array();
-        let result = match headers.filter(|headers| headers.iter().any(is_rules)) {
-            Some(headers) => {
-                let kept: Vec<&Value> = headers.iter().filter(|h| !is_rules(h)).collect();
-                self.call(
-                    "Fetch.continueResponse",
-                    json!({
-                        "requestId": request_id,
-                        "responseCode": params["responseStatusCode"],
-                        "responseHeaders": kept,
-                    }),
-                    self.browser.call_timeout,
-                )
+        frame_url
+            .unwrap_or_else(|| self.main_url.lock().expect("main url").clone())
+            .starts_with("file://")
+    }
+
+    fn inject_default_charset(
+        &self,
+        request_id: &Value,
+        headers: &[Value],
+    ) -> Option<(Vec<Value>, Value)> {
+        let content_type = header_value_for(headers, "content-type").map(str::to_string)?;
+        let mime = content_type.split(';').next().unwrap_or("").trim();
+        if !mime_is_textual(mime) || contains_ascii_ci(content_type.as_bytes(), "charset=") {
+            return None;
+        }
+        let token = charset_token(&self.default_text_encoding_name())?;
+        let body = self
+            .call(
+                "Fetch.getResponseBody",
+                json!({"requestId": request_id}),
+                self.browser.call_timeout,
+            )
+            .ok()?;
+        let prefix = response_body_prefix(&body)?;
+        if declares_document_charset(&prefix, mime) {
+            return None;
+        }
+        let value = format!("{}; charset={token}", content_type.trim_end());
+        let mut updated = headers.to_vec();
+        set_header(&mut updated, "content-type", value);
+        Some((updated, body))
+    }
+
+    fn fulfill_with_default_charset(
+        &self,
+        request_id: &Value,
+        params: &Value,
+        headers: Vec<Value>,
+        body: &Value,
+    ) -> Result<()> {
+        let headers: Vec<Value> = headers
+            .into_iter()
+            .filter(|header| {
+                !header["name"].as_str().is_some_and(|name| {
+                    name.eq_ignore_ascii_case("content-encoding")
+                        || name.eq_ignore_ascii_case("content-length")
+                        || name.eq_ignore_ascii_case("transfer-encoding")
+                })
+            })
+            .collect();
+        let mut request = json!({
+            "requestId": request_id,
+            "responseCode": params["responseStatusCode"],
+            "responseHeaders": headers,
+        });
+        if let Some(phrase) = params["responseStatusText"]
+            .as_str()
+            .filter(|phrase| !phrase.is_empty())
+        {
+            request["responsePhrase"] = json!(phrase);
+        }
+        if let Some(text) = body["body"].as_str() {
+            if body["base64Encoded"].as_bool().unwrap_or(false) {
+                request["body"] = json!(text);
+            } else {
+                request["body"] = json!(base64_encode(text.as_bytes()));
             }
-            None => self.call(
+        }
+        match self.call("Fetch.fulfillRequest", request, self.browser.call_timeout) {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let _ = self.call(
+                    "Fetch.continueRequest",
+                    json!({"requestId": request_id}),
+                    self.browser.call_timeout,
+                );
+                Err(e)
+            }
+        }
+    }
+
+    /// A paused response: drop cookies when cookies are off, add the default
+    /// document encoding when the page does not declare one, and grant the
+    /// cross-origin headers that `allowUniversalAccessFromFileURLs` disables
+    /// web security for.
+    fn continue_response(&self, params: &Value) {
+        if self.cookies_blocked.load(Ordering::SeqCst) {
+            self.discard_stored_cookies();
+        }
+        let request_id = &params["requestId"];
+        let url = params
+            .pointer("/request/url")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let http = url.starts_with("http://") || url.starts_with("https://");
+        let resource_type = params["resourceType"].as_str().unwrap_or("");
+        let mut headers: Vec<Value> = params["responseHeaders"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let mut changed = false;
+        if self.cookies_blocked.load(Ordering::SeqCst) {
+            let before = headers.len();
+            headers.retain(|header| {
+                !header["name"]
+                    .as_str()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("speculation-rules"))
+            });
+            changed |= headers.len() != before;
+        }
+        let mut fulfill_body = None;
+        if http {
+            if self.allow_universal_access_from_file_urls() == Some(true)
+                && self.frame_document_is_file(params["frameId"].as_str())
+            {
+                changed |= add_universal_cors_headers(&mut headers, params);
+            }
+            let status_code = params["responseStatusCode"].as_u64().unwrap_or(0);
+            if resource_type == "Document" && (200..300).contains(&status_code) && status_code != 204 {
+                if let Some((updated, body)) = self.inject_default_charset(request_id, &headers) {
+                    headers = updated;
+                    fulfill_body = Some(body);
+                }
+            }
+        }
+        let result = if let Some(body) = fulfill_body.as_ref() {
+            self.fulfill_with_default_charset(request_id, params, headers, body)
+        } else if changed {
+            self.call(
+                "Fetch.continueResponse",
+                json!({
+                    "requestId": request_id,
+                    "responseCode": params["responseStatusCode"],
+                    "responseHeaders": headers,
+                }),
+                self.browser.call_timeout,
+            )
+            .map(|_| ())
+        } else {
+            self.call(
                 "Fetch.continueRequest",
                 json!({"requestId": request_id}),
                 self.browser.call_timeout,
-            ),
+            )
+            .map(|_| ())
         };
         if let Err(e) = result {
             eprintln!("acos-webview: continuing a paused response failed: {e}");
@@ -4033,11 +4483,34 @@ impl View {
         Ok(settings)
     }
 
+    fn install_dom_storage_default_script(&self) -> Result<()> {
+        if self
+            .engine_settings
+            .lock()
+            .expect("engine settings")
+            .dom_storage_enabled
+        {
+            return Ok(());
+        }
+        let res = self.call(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({"runImmediately": true, "source": DOM_STORAGE_DISABLE_SOURCE}),
+            self.browser.call_timeout,
+        )?;
+        self.engine_settings
+            .lock()
+            .expect("engine settings")
+            .dom_storage_script = res["identifier"].as_str().map(str::to_string);
+        Ok(())
+    }
+
     pub(crate) fn install_deferred_view(&self) -> Result<()> {
         for (method, params) in [
             ("Page.enable", json!({})),
             ("Page.setLifecycleEventsEnabled", json!({"enabled": true})),
+            ("Page.setInterceptFileChooserDialog", json!({"enabled": true})),
             ("Runtime.enable", json!({})),
+            ("Runtime.addBinding", json!({"name": bridge::WEBAPI_BINDING})),
             ("DOM.enable", json!({})),
             ("Accessibility.enable", json!({})),
             ("Log.enable", json!({})),
@@ -4058,7 +4531,14 @@ impl View {
             json!({"runImmediately": true, "source": FILE_FETCH_SHIM_SOURCE}),
             self.browser.call_timeout,
         )?;
+        self.install_webapi_shims()?;
+        self.install_dom_storage_default_script()?;
+        self.timers_ready.store(true, Ordering::SeqCst);
         Ok(())
+    }
+
+    pub(crate) fn timers_ready(&self) -> bool {
+        self.timers_ready.load(Ordering::SeqCst)
     }
 
     pub(crate) fn take_deferred_url(&self) -> Option<String> {
@@ -4560,6 +5040,43 @@ impl View {
             .allow_file_access_from_file_urls
     }
 
+    pub fn allow_content_access(&self) -> Option<bool> {
+        self.engine_settings
+            .lock()
+            .expect("engine settings")
+            .allow_content_access
+    }
+
+    pub fn allow_universal_access_from_file_urls(&self) -> Option<bool> {
+        self.engine_settings
+            .lock()
+            .expect("engine settings")
+            .allow_universal_access_from_file_urls
+    }
+
+    pub fn default_text_encoding_name(&self) -> String {
+        self.engine_settings
+            .lock()
+            .expect("engine settings")
+            .default_text_encoding_name
+            .clone()
+    }
+
+    pub fn media_playback_requires_user_gesture(&self) -> bool {
+        self.engine_settings
+            .lock()
+            .expect("engine settings")
+            .media_playback_requires_user_gesture
+    }
+
+    fn grant_media_user_gesture(&self, context_id: Option<i64>) {
+        let mut params = json!({"expression": "void 0", "userGesture": true});
+        if let Some(id) = context_id {
+            params["contextId"] = json!(id);
+        }
+        let _ = self.call("Runtime.evaluate", params, self.browser.call_timeout);
+    }
+
     pub fn is_main_frame(&self, frame_id: &str) -> bool {
         self.main_frame
             .lock()
@@ -4573,6 +5090,8 @@ impl View {
         file_request_denied_by_policy(
             self.allow_file_access(),
             self.allow_file_access_from_file_urls(),
+            self.allow_content_access(),
+            self.allow_universal_access_from_file_urls(),
             url,
             resource_type,
             is_main_doc,
@@ -4590,6 +5109,8 @@ impl View {
         file_response_denied_by_policy(
             self.allow_file_access(),
             self.allow_file_access_from_file_urls(),
+            self.allow_content_access(),
+            self.allow_universal_access_from_file_urls(),
             url,
             resource_type,
             is_main_doc,
@@ -4696,13 +5217,11 @@ impl View {
                     let mode = value.as_i64().ok_or_else(|| {
                         Error::proto(code::BAD_REQUEST, "cacheMode must be an integer")
                     })?;
-                    if mode == -1 || mode == 2 {
-                        next.cache_mode = mode;
+                    if next.cache_mode != mode {
                         cache_changed = true;
-                        applied.push(key.clone());
-                    } else {
-                        rejected.push(key.clone());
                     }
+                    next.cache_mode = mode;
+                    applied.push(key.clone());
                 }
                 "useWideViewPort" => {
                     let on = value.as_bool().ok_or_else(|| {
@@ -4773,15 +5292,110 @@ impl View {
                     let mode = value.as_i64().ok_or_else(|| {
                         Error::proto(code::BAD_REQUEST, "mixedContentMode must be an integer")
                     })?;
-                    if (0..=2).contains(&mode) {
-                        if next.mixed_content_mode != mode {
-                            fetch_changed = true;
-                        }
-                        next.mixed_content_mode = mode;
+                    let effective = if (0..=2).contains(&mode) { mode } else { 1 };
+                    if next.mixed_content_mode != effective {
+                        fetch_changed = true;
+                    }
+                    next.mixed_content_mode = effective;
+                    applied.push(key.clone());
+                }
+                "allowContentAccess" => {
+                    let on = value.as_bool().ok_or_else(|| {
+                        Error::proto(code::BAD_REQUEST, "allowContentAccess must be a boolean")
+                    })?;
+                    next.allow_content_access = Some(on);
+                    applied.push(key.clone());
+                }
+                "allowUniversalAccessFromFileURLs" => {
+                    let on = value.as_bool().ok_or_else(|| {
+                        Error::proto(
+                            code::BAD_REQUEST,
+                            "allowUniversalAccessFromFileURLs must be a boolean",
+                        )
+                    })?;
+                    if next.allow_universal_access_from_file_urls != Some(on) {
+                        fetch_changed = true;
+                    }
+                    next.allow_universal_access_from_file_urls = Some(on);
+                    applied.push(key.clone());
+                }
+                "mediaPlaybackRequiresUserGesture" => {
+                    let on = value.as_bool().ok_or_else(|| {
+                        Error::proto(
+                            code::BAD_REQUEST,
+                            "mediaPlaybackRequiresUserGesture must be a boolean",
+                        )
+                    })?;
+                    next.media_playback_requires_user_gesture = on;
+                    applied.push(key.clone());
+                }
+                "defaultTextEncodingName" => {
+                    let encoding = value.as_str().ok_or_else(|| {
+                        Error::proto(
+                            code::BAD_REQUEST,
+                            "defaultTextEncodingName must be a string",
+                        )
+                    })?;
+                    next.default_text_encoding_name = encoding.to_string();
+                    if !next.default_text_encoding_set {
+                        next.default_text_encoding_set = true;
+                        fetch_changed = true;
+                    }
+                    applied.push(key.clone());
+                }
+                "minimumFontSize" | "minimumLogicalFontSize" => {
+                    let size = value.as_i64().ok_or_else(|| {
+                        Error::proto(code::BAD_REQUEST, format!("{key} must be an integer"))
+                    })?;
+                    let clamped = size.clamp(1, 72);
+                    if key == "minimumFontSize" {
+                        next.minimum_font_size = clamped;
+                    } else {
+                        next.minimum_logical_font_size = clamped;
+                    }
+                    applied.push(key.clone());
+                }
+                "layoutAlgorithm" => {
+                    let algorithm = value.as_i64().ok_or_else(|| {
+                        Error::proto(code::BAD_REQUEST, "layoutAlgorithm must be an integer")
+                    })?;
+                    if (0..=3).contains(&algorithm) {
+                        next.layout_algorithm = algorithm;
                         applied.push(key.clone());
                     } else {
                         rejected.push(key.clone());
                     }
+                }
+                "needInitialFocus" => {
+                    let on = value.as_bool().ok_or_else(|| {
+                        Error::proto(code::BAD_REQUEST, "needInitialFocus must be a boolean")
+                    })?;
+                    next.need_initial_focus = on;
+                    applied.push(key.clone());
+                }
+                "offscreenPreRaster" => {
+                    let on = value.as_bool().ok_or_else(|| {
+                        Error::proto(code::BAD_REQUEST, "offscreenPreRaster must be a boolean")
+                    })?;
+                    next.offscreen_pre_raster = on;
+                    applied.push(key.clone());
+                }
+                "safeBrowsingEnabled" => {
+                    let on = value.as_bool().ok_or_else(|| {
+                        Error::proto(code::BAD_REQUEST, "safeBrowsingEnabled must be a boolean")
+                    })?;
+                    next.safe_browsing_enabled = Some(on);
+                    applied.push(key.clone());
+                }
+                "disabledActionModeMenuItems" => {
+                    let items = value.as_i64().ok_or_else(|| {
+                        Error::proto(
+                            code::BAD_REQUEST,
+                            "disabledActionModeMenuItems must be an integer",
+                        )
+                    })?;
+                    next.disabled_action_mode_menu_items = items;
+                    applied.push(key.clone());
                 }
                 "acceptThirdPartyCookies" => {
                     let on = value.as_bool().ok_or_else(|| {
@@ -4840,13 +5454,11 @@ impl View {
                     let zoom = value.as_i64().ok_or_else(|| {
                         Error::proto(code::BAD_REQUEST, "textZoom must be an integer")
                     })?;
-                    if zoom > 0 {
+                    if next.text_zoom != zoom {
                         next.text_zoom = zoom;
                         text_zoom_changed = true;
-                        applied.push(key.clone());
-                    } else {
-                        rejected.push(key.clone());
                     }
+                    applied.push(key.clone());
                 }
                 "standardFontFamily"
                 | "fixedFontFamily"
@@ -4928,6 +5540,18 @@ impl View {
                 json!({"cacheDisabled": next.cache_mode == 2}),
                 self.browser.call_timeout,
             )?;
+            if (next.cache_mode == 3) != (prev.cache_mode == 3) {
+                self.call(
+                    "Network.emulateNetworkConditions",
+                    json!({
+                        "offline": next.cache_mode == 3,
+                        "latency": 0,
+                        "downloadThroughput": -1,
+                        "uploadThroughput": -1,
+                    }),
+                    self.browser.call_timeout,
+                )?;
+            }
         }
         if network_changed {
             self.call(
@@ -4964,28 +5588,26 @@ impl View {
                 self.browser.call_timeout,
             )?;
         }
-        if next.dom_storage_enabled != prev.dom_storage_enabled {
-            if next.dom_storage_enabled {
-                if let Some(id) = prev.dom_storage_script.as_deref() {
-                    self.call(
-                        "Page.removeScriptToEvaluateOnNewDocument",
-                        json!({"identifier": id}),
-                        self.browser.call_timeout,
-                    )?;
-                }
-                next.dom_storage_script = None;
-            } else {
-                let res = self.call(
-                    "Page.addScriptToEvaluateOnNewDocument",
-                    json!({"runImmediately": true, "source": DOM_STORAGE_DISABLE_SOURCE}),
+        if next.dom_storage_enabled {
+            if let Some(id) = next.dom_storage_script.take() {
+                self.call(
+                    "Page.removeScriptToEvaluateOnNewDocument",
+                    json!({"identifier": id}),
                     self.browser.call_timeout,
                 )?;
-                next.dom_storage_script = res["identifier"].as_str().map(str::to_string);
             }
+        } else if next.dom_storage_script.is_none() {
+            let res = self.call(
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({"runImmediately": true, "source": DOM_STORAGE_DISABLE_SOURCE}),
+                self.browser.call_timeout,
+            )?;
+            next.dom_storage_script = res["identifier"].as_str().map(str::to_string);
         }
         if text_zoom_changed {
+            let effective = if next.text_zoom > 0 { next.text_zoom } else { 100 };
             next.text_zoom_script =
-                self.set_text_zoom_style(next.text_zoom, prev.text_zoom_script.as_deref())?;
+                self.set_text_zoom_style(effective, prev.text_zoom_script.as_deref())?;
         }
         if wide_changed || overview_changed {
             *self.viewport_options.lock().expect("viewport options") = viewport;
@@ -5025,7 +5647,12 @@ impl View {
                 next.accept_third_party_cookies = Some(accept);
             }
         }
+        let grant_media_gesture = !next.media_playback_requires_user_gesture
+            && prev.media_playback_requires_user_gesture;
         *self.engine_settings.lock().expect("engine settings") = next;
+        if grant_media_gesture {
+            self.grant_media_user_gesture(None);
+        }
         if fetch_changed {
             self.apply_fetch_patterns()?;
         }
@@ -5093,11 +5720,14 @@ impl View {
     /// Content size, scroll offset (display pixels) and page scale from the
     /// engine. A page with an open dialog cannot answer.
     pub fn layout_metrics(&self, pumped: bool) -> Result<Value> {
-        if self.dialog_open.load(Ordering::SeqCst) {
+        if self.dialog_open.load(Ordering::SeqCst)
+            || !self.pending_auth.lock().expect("pending auth").is_empty()
+            || !self.pending_ssl.lock().expect("pending ssl").is_empty()
+        {
             return Err(Error::proto(code::TIMEOUT, "the page has an open dialog"));
         }
         let m = if pumped {
-            self.pumped_call("Page.getLayoutMetrics", json!({}))?
+            self.pumped_call("Page.getLayoutMetrics", json!({}), self.browser.call_timeout)?
         } else {
             self.call("Page.getLayoutMetrics", json!({}), self.browser.call_timeout)?
         };
@@ -5119,17 +5749,29 @@ impl View {
     /// A page call on the thread that also answers paused requests. The engine holds
     /// page calls back while a new document waits for its request or a dialog is open,
     /// so this one gives up when the queue holds one of them.
-    fn pumped_call(&self, method: &str, params: Value) -> Result<Value> {
+    fn pumped_call(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
         let reply = self.send(method, params)?;
-        let deadline = Instant::now() + self.browser.call_timeout;
+        let deadline = Instant::now() + timeout;
         loop {
-            match reply.wait_shared(Duration::from_millis(10)) {
-                Err(CdpError::Timeout(..)) if Instant::now() < deadline => {
-                    if self.events.holds(|event| {
-                        event["method"] == "Page.javascriptDialogOpening"
-                            || (event["method"] == "Fetch.requestPaused"
-                                && event["params"]["resourceType"] == "Document")
-                    }) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Error::proto(
+                    code::TIMEOUT,
+                    format!("{method} did not answer within {timeout:?}"),
+                ));
+            }
+            match reply.wait_shared(left.min(Duration::from_millis(10))) {
+                Err(CdpError::Timeout(..)) => {
+                    if !self.pending_auth.lock().expect("pending auth").is_empty()
+                        || !self.pending_ssl.lock().expect("pending ssl").is_empty()
+                        || self.events.holds(|event| {
+                            event["method"] == "Page.javascriptDialogOpening"
+                                || event["method"] == "Fetch.authRequired"
+                                || event["method"] == "Security.certificateError"
+                                || (event["method"] == "Fetch.requestPaused"
+                                    && event["params"]["resourceType"] == "Document")
+                        })
+                    {
                         return Err(Error::proto(code::TIMEOUT, "the page cannot answer now"));
                     }
                 }
@@ -5170,7 +5812,10 @@ impl View {
     /// field, so the guest can answer `onCheckIsTextEditor` and open a real IME
     /// connection. The report is the page's own `document.activeElement`.
     pub fn focus_report(&self, pumped: bool) -> Result<Value> {
-        if self.dialog_open.load(Ordering::SeqCst) {
+        if self.dialog_open.load(Ordering::SeqCst)
+            || !self.pending_auth.lock().expect("pending auth").is_empty()
+            || !self.pending_ssl.lock().expect("pending ssl").is_empty()
+        {
             return Err(Error::proto(code::TIMEOUT, "the page has an open dialog"));
         }
         let script = r#"(() => {
@@ -5187,7 +5832,7 @@ impl View {
         })()"#;
         let params = json!({"expression": script, "returnByValue": true});
         let res = if pumped {
-            self.pumped_call("Runtime.evaluate", params)?
+            self.pumped_call("Runtime.evaluate", params, self.browser.call_timeout)?
         } else {
             self.call("Runtime.evaluate", params, self.browser.call_timeout)?
         };
@@ -5305,6 +5950,14 @@ impl View {
         self.render_with("png", timeout, FramePriority::Input)
     }
 
+    /// Render a frame for `format` under the fair gate.
+    ///
+    /// The pending viewport is applied before the gate is taken, so a slow
+    /// page's viewport retry cannot hold the engine or block other views. With
+    /// more than one open view, a short main-thread probe skips `beginFrame`
+    /// for a page that is busy in script: a guest pull gets its last real frame,
+    /// and an input frame waits for the page to answer before asking for the
+    /// compositor frame the page must produce for the gesture.
     pub fn render_with(
         &self,
         format: &str,
@@ -5319,19 +5972,97 @@ impl View {
                 ),
             ));
         }
+        let deadline = Instant::now() + timeout;
+        self.retry_pending_viewport()?;
+        let probe = self.browser.frames.open_views() > 1
+            && !self.dialog_open.load(Ordering::SeqCst)
+            && self.pending_auth.lock().expect("pending auth").is_empty()
+            && self.pending_ssl.lock().expect("pending ssl").is_empty();
+        if probe {
+            let blocking = priority == FramePriority::Input || self.frames.latest().is_none();
+            let steady = priority == FramePriority::Pull;
+            let mut ready = false;
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                if !self.await_frame_probe(left.min(FRAME_PROBE_WAIT)) {
+                    if !blocking {
+                        break;
+                    }
+                    continue;
+                }
+                if steady {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    std::thread::sleep(FRAME_PROBE_STEADY.min(left));
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero()
+                        || !self.await_frame_probe(left.min(FRAME_PROBE_WAIT))
+                    {
+                        if !blocking {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+                ready = true;
+                break;
+            }
+            if !ready {
+                if blocking {
+                    return Err(Error::proto(
+                        code::TIMEOUT,
+                        format!(
+                            "render: view {} page main thread did not answer within {timeout:?}",
+                            self.uid
+                        ),
+                    ));
+                }
+                if let Some((png, _, _)) = self.frames.latest() {
+                    return Ok(Arc::new(self.frame_data(png, false, 0.0)));
+                }
+            }
+        }
         self.browser
             .frames
             .pull(self.uid, priority, timeout, |ctx| self.begin_frame(ctx))
     }
 
+    fn await_frame_probe(&self, wait: Duration) -> bool {
+        let mut slot = self.frame_probe.lock().expect("frame probe");
+        if slot.is_none() {
+            match self.send("Runtime.evaluate", json!({"expression": "0"})) {
+                Ok(reply) => *slot = Some(reply),
+                Err(_) => return true,
+            }
+        }
+        let Some(reply) = slot.as_ref() else {
+            return true;
+        };
+        match reply.wait_shared(wait) {
+            Ok(_) => {
+                *slot = None;
+                true
+            }
+            Err(CdpError::Timeout(..)) => false,
+            Err(_) => {
+                *slot = None;
+                true
+            }
+        }
+    }
+
     /// Exactly one `beginFrame` attempt (the gate bounds it and serialises it).
     ///
-    /// The reply is awaited **in slices** ([`AttemptCtx::wait_slice`]) so a
-    /// queued input frame takes the engine without waiting for this attempt's
-    /// whole budget: when [`AttemptCtx::preempted`] turns true the attempt is
-    /// abandoned with [`Attempt::Yield`], the frame it would have produced is
-    /// finished by the engine anyway and its reply is dropped, and the pull
-    /// re-enters the fair queue behind the gesture.
+    /// The reply is awaited until the engine answers, so a second `beginFrame`
+    /// never overlaps the first (the pinned engine crashes on overlapping
+    /// `IssueExternalBeginFrame`). Preempting a running frame would overlap it
+    /// with the input frame's request, so the page probe keeps a busy page out
+    /// of `beginFrame` instead.
     ///
     /// `beginFrame` can answer "not attached to an active page" while a
     /// navigation is committing, `Another frame is pending` while an abandoned
@@ -5345,18 +6076,12 @@ impl View {
         if self.dialog_open.load(Ordering::SeqCst) {
             return self.last_frame_or_retry("the page has an open dialog".to_string(), 0.0);
         }
-        if let Err(e) = self.retry_pending_viewport() {
-            return Attempt::Failed {
-                code: e.code().to_string(),
-                message: format!("view {}: {e}", self.uid),
-            };
-        }
         // One `beginFrame` per view at a time, always: the request a previous
         // attempt left behind is drained (and its pixels kept) before a new one
         // is issued, because two outstanding frames for one page make the
         // engine's compositor fail. See [`View::pending_frame`].
         if let Some(outstanding) = self.pending_frame.lock().expect("pending frame").take() {
-            match self.await_reply(&outstanding, &ctx, t0) {
+            match self.await_reply(&outstanding) {
                 Ok(res) => {
                     // A guest pull may keep the pixels of the frame an abandoned
                     // attempt produced — they are real, and newer than the
@@ -5370,21 +6095,13 @@ impl View {
                         }
                     }
                 }
-                Err(Reply::Preempted) => {
-                    *self.pending_frame.lock().expect("pending frame") = Some(outstanding);
-                    return Attempt::Yield(format!(
-                        "view {}: frame abandoned after {}ms for a queued input frame",
-                        self.uid,
-                        t0.elapsed().as_millis()
-                    ));
-                }
                 Err(Reply::Late) => {
                     // Still outstanding: keep it, and do **not** issue a second
                     // one for this page. The pull retries behind the other views
                     // and picks the frame up when the engine answers.
                     *self.pending_frame.lock().expect("pending frame") = Some(outstanding);
                     return Attempt::Retry(format!(
-                        "view {}: the engine is still finishing the frame this view abandoned",
+                        "view {}: the engine is still finishing the previous frame for this view",
                         self.uid
                     ));
                 }
@@ -5405,25 +6122,14 @@ impl View {
                 return self.engine_error(e.to_string(), t0, ctx.final_attempt);
             }
         };
-        match self.await_reply(&reply, &ctx, t0) {
+        match self.await_reply(&reply) {
             Ok(res) => self.frame_from_begin_frame(&res, t0, ctx.final_attempt),
-            Err(Reply::Preempted) => {
-                // The engine keeps finishing this frame; keep the request so the
-                // next attempt for this view can drain it instead of overlaying
-                // a second `beginFrame` on it.
-                *self.pending_frame.lock().expect("pending frame") = Some(reply);
-                Attempt::Yield(format!(
-                    "view {}: frame abandoned after {}ms for a queued input frame",
-                    self.uid,
-                    t0.elapsed().as_millis()
-                ))
-            }
             Err(Reply::Late) => {
                 *self.pending_frame.lock().expect("pending frame") = Some(reply);
                 self.last_frame_or_retry(
                     format!(
                         "view {}: beginFrame did not answer within {:?}",
-                        self.uid, ctx.timeout
+                        self.uid, self.browser.frame_timeout
                     ),
                     t0.elapsed().as_secs_f64() * 1000.0,
                 )
@@ -5446,27 +6152,18 @@ impl View {
         self.last_frame_or_retry(message, engine_ms)
     }
 
-    /// Await one `beginFrame` reply in slices, so a queued input frame takes the
-    /// engine ([`AttemptCtx::preempted`]) and so the attempt's budget is honoured
-    /// (DevTools has no cancel: giving up means the reply arrives later, which is
-    /// why it is handed back to [`View::pending_frame`] and drained, never
-    /// overlapped).
-    fn await_reply(
-        &self,
-        reply: &PendingReply,
-        ctx: &AttemptCtx<'_>,
-        _t0: Instant,
-    ) -> std::result::Result<Value, Reply> {
-        let mut left = ctx.timeout;
+    /// Await one `beginFrame` reply until the engine answers or the browser frame
+    /// timeout expires (DevTools has no cancel: giving up means the reply arrives
+    /// later, which is why it is handed back to [`View::pending_frame`] and
+    /// drained, never overlapped).
+    fn await_reply(&self, reply: &PendingReply) -> std::result::Result<Value, Reply> {
+        let mut left = self.browser.frame_timeout;
         loop {
-            let slice = ctx.wait_slice(left);
+            let slice = left.min(Duration::from_millis(50)).max(Duration::from_millis(1));
             match reply.wait_shared(slice) {
                 Ok(res) => return Ok(res),
                 Err(CdpError::Timeout(..)) => {
                     left = left.saturating_sub(slice);
-                    if ctx.preempted() {
-                        return Err(Reply::Preempted);
-                    }
                     if left.is_zero() || self.dialog_open.load(Ordering::SeqCst) {
                         return Err(Reply::Late);
                     }
@@ -5481,8 +6178,8 @@ impl View {
     /// A *transient* engine answer is retried (the gate re-queues behind the
     /// other views) so the pull gets a frame the engine really produced for it:
     /// `Not attached to an active page` (a navigation is committing) and
-    /// `Another frame is pending` (an abandoned attempt — this view's, or one an
-    /// input frame preempted — is still finishing inside the engine). On the
+    /// `Another frame is pending` (an earlier attempt — this view's — is still
+    /// finishing inside the engine). On the
     /// pull's last attempt, or for a permanent error, the surface's last frame is
     /// the honest answer before the first paint nothing exists and the pull
     /// fails with the engine's own words.
@@ -5886,8 +6583,39 @@ impl View {
         status: u16,
         reason: Option<&str>,
         mime: Option<&str>,
-        headers: Value,
+        mut headers: Value,
     ) -> Result<()> {
+        let default_encoding = self.default_text_encoding_name();
+        let mut effective_mime = mime.map(str::to_string);
+        if effective_mime.is_none() {
+            effective_mime = headers.as_object().and_then(|obj| {
+                obj.iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                    .and_then(|(_, value)| value.as_str().map(str::to_string))
+            });
+        }
+        if let Some(current) = effective_mime.clone() {
+            let base = current.split(';').next().unwrap_or("").trim();
+            if let Some(token) = charset_token(&default_encoding) {
+                if mime_is_textual(base)
+                    && !contains_ascii_ci(current.as_bytes(), "charset=")
+                    && !declares_document_charset(body, base)
+                {
+                    let updated = format!("{}; charset={}", current.trim_end(), token);
+                    if mime.is_some() {
+                        effective_mime = Some(updated);
+                    } else if let Some(obj) = headers.as_object_mut() {
+                        for (name, value) in obj.iter_mut() {
+                            if name.eq_ignore_ascii_case("content-type") {
+                                *value = json!(updated);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let effective_mime = effective_mime;
+        let mime = effective_mime.as_deref();
         let mut hdrs: Vec<Value> = mime
             .iter()
             .map(|mime| json!({"name": "content-type", "value": mime}))
@@ -6164,8 +6892,19 @@ impl View {
                 let url = p["url"].as_str().unwrap_or("").to_string();
                 let is_redirect = p["reason"].as_str() == Some("redirect");
                 let main_frame = self.main_frame.lock().expect("main frame").clone();
+                let is_main = main_frame
+                    .as_deref()
+                    .is_none_or(|main| p["frameId"].as_str() == Some(main));
                 if (url.starts_with("http://") || url.starts_with("https://"))
-                    && main_frame.is_some_and(|main| p["frameId"].as_str() != Some(&main))
+                    && !is_main
+                {
+                    return Vec::new();
+                }
+                if is_main
+                    && (url.starts_with("http://")
+                        || url.starts_with("https://")
+                        || url.starts_with("file://")
+                        || url.starts_with("content://"))
                 {
                     return Vec::new();
                 }
@@ -6194,7 +6933,9 @@ impl View {
                         None,
                         now,
                     );
-                    self.apply_nav_effects(effects)
+                    let out = self.apply_nav_effects(effects);
+                    self.finish_history_navigation();
+                    out
                 } else {
                     if let Some(id) = &id {
                         self.frame_urls
@@ -6262,6 +7003,9 @@ impl View {
                     .pointer("/auxData/isDefault")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                if is_default && !self.media_playback_requires_user_gesture() {
+                    self.grant_media_user_gesture(Some(id));
+                }
                 let effects = self.nav.on_context_created(id, frame_id, is_default, now);
                 self.apply_nav_effects(effects)
             }
@@ -6277,10 +7021,13 @@ impl View {
                 self.apply_nav_effects(effects)
             }
             "Page.frameStoppedLoading" => {
-                let effects = self
-                    .nav
-                    .on_frame_stopped_loading(p["frameId"].as_str().unwrap_or(""));
-                self.apply_nav_effects(effects)
+                let frame_id = p["frameId"].as_str().unwrap_or("");
+                let effects = self.nav.on_frame_stopped_loading(frame_id);
+                let out = self.apply_nav_effects(effects);
+                if self.main_frame.lock().expect("main frame").as_deref() == Some(frame_id) {
+                    self.finish_history_navigation();
+                }
+                out
             }
             "Page.screencastFrame" => {
                 // See `set_viewport`: the stream exists to keep this target
@@ -6299,6 +7046,9 @@ impl View {
                 self.dialog_open.store(false, Ordering::SeqCst);
                 Vec::new()
             }
+            "Page.fileChooserOpened" => self.file_chooser_event(&p),
+            "Fetch.authRequired" => self.auth_required_event(&p),
+            "Security.certificateError" => self.ssl_error_event(&p),
             "__acos_closed__" => vec![ViewEvent::Closed],
             "Runtime.consoleAPICalled" | "Runtime.exceptionThrown" | "Log.entryAdded" => {
                 self.console_event(method, &p)
@@ -6336,6 +7086,7 @@ impl View {
                     resource_type,
                     frame_id,
                     headers: p["request"]["headers"].clone(),
+                    post_data: p["request"]["postData"].as_str().map(str::to_string),
                     is_redirect: p.get("redirectedRequestId").is_some(),
                 }]
             }
@@ -6742,6 +7493,8 @@ mod tests {
         assert!(file_request_denied_by_policy(
             Some(false),
             Some(true),
+            None,
+            None,
             page,
             "Document",
             true
@@ -6749,6 +7502,8 @@ mod tests {
         assert!(!file_request_denied_by_policy(
             Some(false),
             Some(false),
+            None,
+            None,
             asset,
             "Document",
             true
@@ -6756,6 +7511,8 @@ mod tests {
         assert!(file_request_denied_by_policy(
             Some(true),
             Some(true),
+            None,
+            None,
             res,
             "Document",
             true
@@ -6763,6 +7520,8 @@ mod tests {
         assert!(!file_request_denied_by_policy(
             Some(true),
             Some(false),
+            None,
+            None,
             sibling,
             "Document",
             false
@@ -6770,6 +7529,8 @@ mod tests {
         assert!(!file_request_denied_by_policy(
             Some(true),
             Some(false),
+            None,
+            None,
             sibling,
             "Image",
             false
@@ -6777,6 +7538,8 @@ mod tests {
         assert!(!file_request_denied_by_policy(
             Some(true),
             Some(false),
+            None,
+            None,
             sibling,
             "Stylesheet",
             false
@@ -6784,6 +7547,8 @@ mod tests {
         assert!(!file_request_denied_by_policy(
             Some(true),
             Some(false),
+            None,
+            None,
             sibling,
             "Font",
             false
@@ -6791,6 +7556,8 @@ mod tests {
         assert!(!file_request_denied_by_policy(
             Some(true),
             Some(false),
+            None,
+            None,
             sibling,
             "Media",
             false
@@ -6798,6 +7565,8 @@ mod tests {
         assert!(file_request_denied_by_policy(
             Some(true),
             Some(false),
+            None,
+            None,
             sibling,
             "EventSource",
             false
@@ -6805,6 +7574,8 @@ mod tests {
         assert!(file_request_denied_by_policy(
             Some(true),
             Some(false),
+            None,
+            None,
             sibling,
             "XHR",
             false
@@ -6812,6 +7583,8 @@ mod tests {
         assert!(!file_request_denied_by_policy(
             Some(true),
             Some(false),
+            None,
+            None,
             sibling,
             "Script",
             false
@@ -6819,6 +7592,8 @@ mod tests {
         assert!(!file_request_denied_by_policy(
             Some(true),
             Some(false),
+            None,
+            None,
             sibling,
             "Document",
             true
@@ -6826,12 +7601,7 @@ mod tests {
         assert!(!file_request_denied_by_policy(
             Some(true),
             Some(true),
-            sibling,
-            "Document",
-            false
-        ));
-        assert!(!file_request_denied_by_policy(
-            Some(true),
+            None,
             None,
             sibling,
             "Document",
@@ -6840,12 +7610,25 @@ mod tests {
         assert!(!file_request_denied_by_policy(
             Some(true),
             None,
+            None,
+            None,
+            sibling,
+            "Document",
+            false
+        ));
+        assert!(!file_request_denied_by_policy(
+            Some(true),
+            None,
+            None,
+            None,
             asset,
             "Image",
             false
         ));
         assert!(!file_request_denied_by_policy(
             Some(false),
+            None,
+            None,
             None,
             asset,
             "Image",
@@ -6854,6 +7637,8 @@ mod tests {
         assert!(!file_request_denied_by_policy(
             Some(false),
             Some(true),
+            None,
+            None,
             asset,
             "Image",
             false
@@ -6861,6 +7646,8 @@ mod tests {
         assert!(!file_request_denied_by_policy(
             Some(false),
             Some(false),
+            None,
+            None,
             asset,
             "Stylesheet",
             false
@@ -6868,6 +7655,8 @@ mod tests {
         assert!(!file_request_denied_by_policy(
             Some(false),
             Some(false),
+            None,
+            None,
             asset,
             "Script",
             false
@@ -6875,6 +7664,8 @@ mod tests {
         assert!(file_request_denied_by_policy(
             Some(false),
             Some(false),
+            None,
+            None,
             asset,
             "XHR",
             false
@@ -6882,12 +7673,16 @@ mod tests {
         assert!(!file_request_denied_by_policy(
             Some(false),
             Some(true),
+            None,
+            None,
             asset,
             "XHR",
             false
         ));
         assert!(!file_response_denied_by_policy(
             Some(true),
+            None,
+            None,
             None,
             sibling,
             "Image",
@@ -6897,6 +7692,8 @@ mod tests {
         assert!(!file_response_denied_by_policy(
             Some(true),
             Some(false),
+            None,
+            None,
             sibling,
             "Image",
             false,
@@ -6904,6 +7701,8 @@ mod tests {
         ));
         assert!(!file_response_denied_by_policy(
             Some(true),
+            None,
+            None,
             None,
             sibling,
             "Script",
@@ -6913,6 +7712,8 @@ mod tests {
         assert!(file_response_denied_by_policy(
             Some(true),
             Some(false),
+            None,
+            None,
             sibling,
             "XHR",
             false,
@@ -6921,6 +7722,8 @@ mod tests {
         assert!(!file_response_denied_by_policy(
             Some(true),
             Some(true),
+            None,
+            None,
             sibling,
             "XHR",
             false,
@@ -6928,6 +7731,8 @@ mod tests {
         ));
         assert!(!file_response_denied_by_policy(
             Some(true),
+            None,
+            None,
             None,
             asset,
             "Image",
@@ -6937,6 +7742,8 @@ mod tests {
         assert!(file_response_denied_by_policy(
             Some(true),
             None,
+            None,
+            None,
             asset,
             "XHR",
             false,
@@ -6945,6 +7752,8 @@ mod tests {
         assert!(!file_response_denied_by_policy(
             Some(true),
             Some(true),
+            None,
+            None,
             asset,
             "XHR",
             false,
@@ -6953,6 +7762,8 @@ mod tests {
         assert!(!file_response_denied_by_policy(
             Some(false),
             Some(false),
+            None,
+            None,
             asset,
             "Stylesheet",
             false,
@@ -8106,15 +8917,15 @@ mod tests {
         );
         assert_eq!(
             resolve_zoom_settings(false, true, Some(true), None),
-            (None, None, false)
+            (Some(true), None, true)
         );
         assert_eq!(
             resolve_zoom_settings(true, false, None, Some(true)),
-            (None, None, false)
+            (None, Some(true), true)
         );
         assert_eq!(
             resolve_zoom_settings(false, true, Some(true), Some(true)),
-            (None, None, false)
+            (Some(true), Some(true), true)
         );
     }
 

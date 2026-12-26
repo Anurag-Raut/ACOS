@@ -379,6 +379,8 @@ def _png_rows(path):
 
 
 WEBVIEW_MIN_DISTINCT_COLORS = 3
+WEBVIEW_MIN_PAGE_TEXT_COLORS = 8
+WEBVIEW_NATIVE_UI_MIN_FRACTION = 0.10
 TEXT_MIN_DISTINCT_COLORS = 2
 MIN_NON_DOMINANT_FRACTION = 0.01
 WEBVIEW_MIN_EXPOSED_FRACTION = 0.25
@@ -689,6 +691,78 @@ def _box_has_ink(stats):
     return edges >= TEXT_MIN_EDGE_PIXELS and edges >= total * TEXT_MIN_EDGE_FRACTION
 
 
+def _box_has_page_text_ink(stats):
+    if _box_has_ink(stats):
+        return True
+    _total, distinct, fraction, ink, _edges = stats
+    return (distinct >= WEBVIEW_MIN_PAGE_TEXT_COLORS
+            and fraction >= MIN_NON_DOMINANT_FRACTION
+            and ink >= TEXT_MIN_INK_PIXELS)
+
+
+def _union_area(rects):
+    xs = sorted({r[0] for r in rects} | {r[2] for r in rects})
+    ys = sorted({r[1] for r in rects} | {r[3] for r in rects})
+    area = 0
+    for xi in range(len(xs) - 1):
+        for yi in range(len(ys) - 1):
+            cell = (xs[xi], ys[yi], xs[xi + 1], ys[yi + 1])
+            if any(_contains(r, cell) for r in rects):
+                area += (cell[2] - cell[0]) * (cell[3] - cell[1])
+    return area
+
+
+def _native_sibling_ui_covers_webview(nodes, index, image, width, height, owners):
+    """Return True when a textless WebView sits behind painted native form controls.
+
+    The controls must be siblings, not descendants of the WebView, and together cover
+    at least one tenth of the visible WebView area. One clickable control is required.
+    """
+    host = nodes[index]
+    rect = node_bounds(host)
+    clipped = _clip_rect(rect, width, height)
+    if clipped is None:
+        return False
+    if any(
+            isinstance(other, dict) and other.get("virtual") is True
+            and owners.get(other_index) == index
+            for other_index, other in enumerate(nodes)):
+        return False
+    ancestors = _ancestors(nodes, index)
+    painted = []
+    clickable = False
+    for other_index, other in enumerate(nodes):
+        if other_index == index or not isinstance(other, dict):
+            continue
+        if other_index in ancestors or index in _ancestors(nodes, other_index):
+            continue
+        if other.get("virtual") is True or is_webview_node(other):
+            continue
+        if not _node_visible(other) or not _is_labelled(other):
+            continue
+        other_rect = node_bounds(other)
+        if other_rect is None:
+            continue
+        overlap = _intersect_rects(other_rect, clipped)
+        if overlap is None:
+            continue
+        other_clipped = _clip_rect(other_rect, width, height)
+        if other_clipped is None:
+            continue
+        stats = pixel_region_stats(image, other_clipped)
+        area = ((other_clipped[2] - other_clipped[0])
+                * (other_clipped[3] - other_clipped[1]))
+        if stats is None or stats[0] < area * 0.5 or _text_is_uniform(stats):
+            continue
+        painted.append(overlap)
+        if other.get("clickable"):
+            clickable = True
+    if len(painted) < 3 or not clickable:
+        return False
+    total = (clipped[2] - clipped[0]) * (clipped[3] - clipped[1])
+    return _union_area(painted) >= total * WEBVIEW_NATIVE_UI_MIN_FRACTION
+
+
 # Return True when `node` is only the uncovered strip of a text that other nodes
 # cover, so the strip cannot hold readable ink. Compose cuts covered areas out of
 # the bounds it reports. All of these must hold in the complete tree:
@@ -835,7 +909,7 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_win
                 continue
             if stats[0] < box_area * 0.5:
                 continue
-            if _box_has_ink(stats):
+            if _box_has_page_text_ink(stats):
                 text_ok = True
         geometries[index] = {
             "rect": rect,
@@ -843,6 +917,8 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_win
             "interior": interior,
             "masks": masks,
             "text_ok": text_ok,
+            "native_ui_ok": (not text_ok and _native_sibling_ui_covers_webview(
+                nodes, index, image, width, height, owners)),
         }
 
     native_failures = {}
@@ -874,6 +950,12 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_win
             if parse_bounds(node.get("bounds")) is None and parse_bounds(node.get("visible_bounds")) is None:
                 native_failures[index] = "%s rect %r has no checkable bounds" % (
                     label, node.get("bounds"))
+            continue
+        visible_rect = parse_bounds(node.get("visible_bounds"))
+        full_rect = parse_bounds(node.get("bounds"))
+        if (visible_rect is not None and full_rect is not None
+                and visible_rect != full_rect
+                and visible_rect[3] - visible_rect[1] < MIN_GLYPH_LINE_PX):
             continue
         clipped = _clip_rect(rect, width, height)
         if clipped is None:
@@ -916,14 +998,15 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_win
                 % (node.get("bounds"), exposed_pct)))
             continue
         _total, distinct, fraction, ink, edges = stats
-        if (distinct < WEBVIEW_MIN_DISTINCT_COLORS or fraction < MIN_NON_DOMINANT_FRACTION
-                or not _box_has_ink(stats)):
+        if (distinct < WEBVIEW_MIN_DISTINCT_COLORS
+                or fraction < MIN_NON_DOMINANT_FRACTION
+                or ink < TEXT_MIN_INK_PIXELS):
             host_results.append((
                 "BLANK_WEBVIEW",
                 "WebView rect %s is uniform (%d colours, %.2f%% non-dominant, %d ink px, %d edge px)"
                 % (node.get("bounds"), distinct, fraction * 100.0, ink, edges)))
             continue
-        if not geometry["text_ok"]:
+        if not geometry["text_ok"] and not geometry["native_ui_ok"]:
             host_results.append((
                 "WEBVIEW_UNVERIFIED",
                 "WebView rect %s has no exposed inked virtual page text"

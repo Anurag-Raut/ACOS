@@ -439,6 +439,91 @@ class WebViewPixelHonestyTest(unittest.TestCase):
             result = mod.blank_webview_outcome(nodes, path)
         self.assertEqual((result[0], result[1]), ("degraded", "BLANK_WEBVIEW"))
 
+    def test_rich_virtual_page_text_without_edges_passes(self):
+        tree = {"result": {"tree": {"nodes": [{
+            "class": "android.webkit.WebView", "webview": True,
+            "bounds": "[0,0][100,100]", "visible": True, "text": "",
+            "children": [{
+                "class": "android.widget.TextView", "virtual": True,
+                "bounds": "[10,10][90,90]", "visible": True,
+                "text": "Rich text", "children": []}]}]}}}
+        nodes = mod.tree_nodes(tree)
+        for shades, expected in ((8, None), (7, ("degraded", "WEBVIEW_UNVERIFIED"))):
+            with self.subTest(shades=shades), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "rich.png"
+                def pixel(x, y, shades=shades):
+                    if 10 <= x < 90 and 10 <= y < 90:
+                        level = ((x // 4) + (y // 4)) % shades
+                        value = 240 - level * 4
+                        return (value, value, value, 255)
+                    return (255, 255, 255, 255)
+                write_pixels_png(path, 100, 100, pixel)
+                result = mod.blank_webview_outcome(nodes, path)
+                if expected is None:
+                    self.assertIsNone(result)
+                else:
+                    self.assertEqual((result[0], result[1]), expected)
+
+    def _native_sibling_tree(self, buttons, clickable=(True, False, False), nested=False):
+        nodes = [
+            {"class": "android.webkit.WebView", "webview": True,
+             "bounds": "[0,0][300,400]", "visible": True, "text": "", "children": []},
+        ]
+        for index, bounds in enumerate(buttons):
+            node = {"class": "android.widget.Button", "bounds": bounds, "visible": True,
+                    "text": "Action %d" % index, "clickable": clickable[index],
+                    "children": []}
+            if nested:
+                nodes[0]["children"].append(node)
+            else:
+                nodes.append(node)
+        return mod.tree_nodes({"result": {"tree": {"nodes": nodes}}})
+
+    def _sibling_pixel(self, buttons):
+        def pixel(x, y):
+            for index, bounds in enumerate(buttons):
+                rect = mod.parse_bounds(bounds)
+                if rect[0] <= x < rect[2] and rect[1] <= y < rect[3]:
+                    return (30, 60, 200, 255) if x % 8 < 4 else (200, 220, 255, 255)
+            band = x * 4 // 300
+            colors = ((220, 60, 60, 255), (60, 180, 60, 255),
+                      (60, 60, 220, 255), (220, 180, 60, 255))
+            return colors[band % len(colors)]
+        return pixel
+
+    BUTTONS = ("[10,10][110,60]", "[10,70][110,120]", "[10,130][110,180]")
+
+    def test_painted_native_siblings_cover_textless_webview(self):
+        nodes = self._native_sibling_tree(self.BUTTONS)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "siblings.png"
+            write_pixels_png(path, 300, 400, self._sibling_pixel(self.BUTTONS))
+            self.assertIsNone(mod.blank_webview_outcome(nodes, path))
+
+    def test_native_siblings_need_clickable_and_three_controls(self):
+        cases = (
+            (self.BUTTONS, (False, False, False), False),
+            (self.BUTTONS[:2], (True, False), False),
+            (self.BUTTONS, (True, False, False), True),
+        )
+        for buttons, clickable, nested in cases:
+            with self.subTest(buttons=buttons, clickable=clickable, nested=nested), \
+                    tempfile.TemporaryDirectory() as tmp:
+                nodes = self._native_sibling_tree(buttons, clickable, nested)
+                path = Path(tmp) / "siblings.png"
+                write_pixels_png(path, 300, 400, self._sibling_pixel(buttons))
+                result = mod.blank_webview_outcome(nodes, path)
+                self.assertEqual((result[0], result[1]), ("degraded", "WEBVIEW_UNVERIFIED"))
+
+    def test_native_siblings_below_ten_percent_do_not_cover_webview(self):
+        buttons = ("[10,10][30,40]", "[10,50][30,80]", "[10,90][30,120]")
+        with tempfile.TemporaryDirectory() as tmp:
+            nodes = self._native_sibling_tree(buttons)
+            path = Path(tmp) / "small-siblings.png"
+            write_pixels_png(path, 300, 400, self._sibling_pixel(buttons))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertEqual((result[0], result[1]), ("degraded", "WEBVIEW_UNVERIFIED"))
+
     def test_later_overlapping_webview_masks_earlier_blank_webview(self):
         tree = {"result": {"tree": {"nodes": [
             {"class": "android.webkit.WebView", "webview": True, "bounds": "[0,0][300,400]",

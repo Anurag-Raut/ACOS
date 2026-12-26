@@ -1,0 +1,61 @@
+version: 1
+name: webview-fullscreen
+description: >-
+  Fullscreen: element.requestFullscreen invokes WebChromeClient.onShowCustomView, CustomViewCallback.onCustomViewHidden exits fullscreen and fires onHideCustomView, and page document.exitFullscreen also fires onHideCustomView.
+app: fixtures/build/apps/webview-api-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 768
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webviewapi/.MainActivity
+      extras: {arm: fullscreen}
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "fs ready"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Enter Fullscreen"}}
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "fs show view=true"}
+      timeout_ms: 20000
+  - wait_for:
+      selector: {text: {contains: "fs state player"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "App Exit Fullscreen"}}
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "fs hide"}
+      timeout_ms: 20000
+  - wait_for:
+      selector: {text: {contains: "fs state none"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Enter Fullscreen"}}
+  - wait_for:
+      selector: {text: {contains: "fs state player"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Page Exit Fullscreen"}}
+  - wait_for:
+      selector: {text: {contains: "fs state none"}}
+      timeout_ms: 20000

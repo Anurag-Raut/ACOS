@@ -1,0 +1,54 @@
+version: 1
+name: webview-timers
+description: >-
+  WebView.pauseTimers and resumeTimers stop and restart page JavaScript timers across every WebView of one Session, including new pages and new WebViews created while paused, without blocking the app.
+app: fixtures/build/apps/webview-api-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 768
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webviewapi/.MainActivity
+      extras: {arm: timers}
+      clear_state: true
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "timers start true"}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "timers pause held true"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "timers new page held true"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "timers new view held true"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "timers resumed true"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "timers done"}
+      timeout_ms: 20000

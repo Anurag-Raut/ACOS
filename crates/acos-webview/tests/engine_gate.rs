@@ -336,6 +336,8 @@ fn engine_gate() {
                     )
                 } else if url.ends_with("/app.js") {
                     ("document.title = 'asset-js-ok';", "text/javascript")
+                } else if url.starts_with("http://127.0.0.1:") {
+                    return json!({"action": "continue"});
                 } else {
                     return json!({"action": "fail", "reason": "ERR_FILE_NOT_FOUND"});
                 };

@@ -183,6 +183,7 @@ pub fn gate_enabled() -> bool {
 pub fn start_gate(
     session_dir: &Path,
     run_root: &Path,
+    unsupported_log: Option<std::path::PathBuf>,
 ) -> Result<Option<acos_webview::Gate>, Error> {
     if !gate_enabled() {
         return Ok(None);
@@ -212,6 +213,7 @@ pub fn start_gate(
                 .join("broker.log"),
         ),
         spawn_wait: acos_webview::gate::SPAWN_WAIT,
+        unsupported_log,
     })
     .map_err(|e| Error::Layout(format!("WebView gate at {}: {e}", session_dir.display())))?;
     // The run root is only used to keep the note honest in tests; the gate

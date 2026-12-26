@@ -1,0 +1,65 @@
+version: 1
+name: webview-permissions
+description: >-
+  Permission requests: WebChromeClient.onPermissionRequest (origin, resources, grant, deny, partial grant) and onPermissionRequestCanceled for getUserMedia, returning honest NotFoundError after grant with no capture device.
+app: fixtures/build/apps/webview-api-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 768
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webviewapi/.MainActivity
+      extras: {arm: permissions}
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "perm ready"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Perm Deny"}}
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "perm 1 origin=https://cards.example.invalid res=[android.webkit.resource.AUDIO_CAPTURE, android.webkit.resource.VIDEO_CAPTURE]"}
+      timeout_ms: 20000
+  - wait_for:
+      selector: {text: {contains: "deny NotAllowedError"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Perm Grant"}}
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "perm 2 origin=https://cards.example.invalid res=[android.webkit.resource.VIDEO_CAPTURE]"}
+      timeout_ms: 20000
+  - wait_for:
+      selector: {text: {contains: "grant NotFoundError"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Perm Partial"}}
+  - wait_for:
+      selector: {text: {contains: "partial NotAllowedError"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Perm Cancel"}}
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "perm canceled same=true"}
+      timeout_ms: 20000
+  - wait_for:
+      selector: {text: {contains: "perm left"}}
+      timeout_ms: 20000

@@ -2297,7 +2297,11 @@ pub(crate) fn launch_session(
     // (`results/handoff/WV5b/REPORT.md` §3). WV8: and a session without the
     // module pays nothing at all: the gate is the module's.
     let webview_gate = if webview_real {
-        crate::webview_socket::start_gate(&webview_socket_dir, run.path())?
+        crate::webview_socket::start_gate(
+            &webview_socket_dir,
+            run.path(),
+            Some(out.join("unsupported.jsonl")),
+        )?
     } else {
         None
     };

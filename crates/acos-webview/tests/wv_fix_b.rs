@@ -37,6 +37,7 @@ fn gate(dir: &Path, broker_socket: &Path, bin: &Path) -> Gate {
         idle_shutdown: Some(Duration::from_secs(10)),
         log: Some(dir.join("broker.log")),
         spawn_wait: acos_webview::gate::SPAWN_WAIT,
+        unsupported_log: None,
     })
     .expect("start gate")
 }
@@ -1362,6 +1363,68 @@ fn loopback_http_page_is_not_mixed_content_blocked() {
 
 
 #[test]
+fn provider_loopback_intercepts_are_opt_in_and_fulfilled_by_guest() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "provider_loopback_intercepts_are_opt_in_and_fulfilled_by_guest",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("loopback-flag");
+    guest
+        .call(
+            "view.create",
+            json!({"view": 2, "width": 1080, "height": 2400, "density": 2.625,
+                   "loopbackIntercepts": true}),
+        )
+        .expect("view 2 create");
+    let url = "http://127.0.0.1:9/guest-loopback";
+    let body = b"<!doctype html><html><body><h1 id=x>guest loopback page</h1></body></html>";
+    guest.set_intercept_file(
+        url,
+        json!({
+            "action": "fulfill",
+            "status": 200,
+            "mime": "text/html",
+            "bodyB64": acos_webview::view::base64_encode(body),
+        }),
+    );
+    guest
+        .call("view.loadUrl", json!({"view": 2, "url": url}))
+        .expect("load guest loopback");
+    assert_eq!(
+        eval_view(&guest, 2, "document.getElementById('x').textContent"),
+        "guest loopback page"
+    );
+    let seen = guest.seen();
+    let intercept = seen
+        .iter()
+        .find(|(_, msg)| {
+            msg["op"] == json!("req.intercept")
+                && msg["view"] == json!(2)
+                && msg["url"] == json!(url)
+        })
+        .expect("guest loopback request must reach req.intercept");
+    assert_eq!(intercept.1["postData"], json!(""), "{}", intercept.1);
+
+    let plain = guest
+        .call("view.loadUrl", json!({"view": 1, "url": url}))
+        .expect_err("a view without loopbackIntercepts must not use req.intercept");
+    assert_eq!(plain["code"], json!("NAVIGATION_FAILED"), "{plain}");
+    assert!(
+        seen.iter().all(|(_, msg)| !(msg["op"] == json!("req.intercept")
+            && msg["view"] == json!(1)
+            && msg["url"] == json!(url))),
+        "view 1 must not intercept loopback: {:?}",
+        guest.seen()
+    );
+    teardown(root, guest, g);
+}
+
+#[test]
 fn adopted_popup_applies_child_settings_before_first_navigation() {
     if acos_test_support::require_prereq(
         engine_test_enabled(),
@@ -1974,7 +2037,7 @@ fn adoption_setup_validation_errors_keep_their_codes() {
                 "height": 420,
                 "density": 2.625,
                 "targetId": target,
-                "settings": {"cacheMode": 5}
+                "settings": {"unknownSetting": true}
             }),
         )
         .expect_err("rejected setting must fail");
@@ -3223,6 +3286,56 @@ fn uncommitted_navigation_keeps_document_for_fragments() {
         });
         assert_eq!(nav_pairs(&guest, from), expected, "{path}");
     }
+    teardown(root, guest, g);
+}
+
+/// Android never asks `shouldOverrideUrlLoading` about a POST form or a reload,
+/// so an app that overrides every link does not cancel them.
+#[test]
+fn post_forms_and_reloads_skip_should_override() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "post_forms_and_reloads_skip_should_override",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("postreload");
+    let server = NavServer::start(|path, _| match path {
+        "/login" => html(page("Logged in", "<p>welcome</p>")),
+        _ => html(page(
+            "Form",
+            "<form method=post action='/login'><input name=u value=ada><button id=send>go</button></form>\
+             <a id=link href='/linked'>link</a>",
+        )),
+    });
+    let fast = Duration::from_secs(5);
+    let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+    let record = Arc::clone(&asked);
+    guest.set_override_responder(move |url| {
+        record.lock().unwrap().push(url.to_string());
+        false
+    });
+    let base = server.url("/form");
+    load_within(&guest, &base, fast).expect("form page");
+    wait_finished(&guest, 1, &base, "Form", fast);
+    guest.call("view.reload", json!({"view": 1})).expect("reload");
+    server.wait_seen("/form", 2, fast);
+    eval_view(&guest, 1, "location.reload(); 'ok'");
+    server.wait_seen("/form", 3, fast);
+    wait_until("reloaded form", fast, || {
+        eval_view(&guest, 1, "String(!!document.getElementById('send'))") == "true"
+    });
+    click(&guest, "send");
+    wait_until("login page", fast, || eval_view(&guest, 1, "document.title") == "Logged in");
+    assert_eq!(*asked.lock().unwrap(), Vec::<String>::new());
+
+    load_within(&guest, &base, fast).expect("form page again");
+    click(&guest, "link");
+    wait_until("link asked", fast, || !asked.lock().unwrap().is_empty());
+    assert_eq!(*asked.lock().unwrap(), vec![server.url("/linked")]);
     teardown(root, guest, g);
 }
 

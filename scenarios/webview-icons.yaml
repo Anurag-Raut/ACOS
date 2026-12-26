@@ -1,0 +1,62 @@
+version: 1
+name: webview-icons
+description: >-
+  Favicon and touch icons: before WebIconDatabase.open a page with a declared icon makes no icon request and sends only touch icon URLs; after open, onReceivedIcon, onReceivedTouchIconUrl (regular and precomposed), and getFavicon return the page's icon and reset to null on a page without one.
+app: fixtures/build/apps/webview-api-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+expectation_reason: >-
+  Starts the fixture's local HTTP server through the dev_server step to serve /icon-page, /probe-icon.png, /__counts and /no-icon, then verifies closed-database silence before opening WebIconDatabase.
+needs_env: [metro]
+budgets:
+  memory_mib: 768
+  wall_ms: 180000
+steps:
+  - dev_server:
+      op: start
+      project: fixtures/apps/webview-probe
+      node_modules: fixtures/apps/webview-probe/devserver
+      port: 18081
+      expose_to_guest: false
+      timeout_ms: 30000
+  - launch:
+      activity: dev.acos.fixtures.webviewapi/.MainActivity
+      extras: {arm: icons}
+      clear_state: true
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "closed icons requests=0 received=false"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "touchIcon url=http://127.0.0.1:18081/apple-icon.png pre=false"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "touchIcon url=http://127.0.0.1:18081/apple-pre.png pre=true"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "icon received w=16 h=16 getFavicon=true"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "plain favicon=null"}
+      timeout_ms: 20000
+  - dev_server: {op: stop}
+  - assert_no_crash: {}

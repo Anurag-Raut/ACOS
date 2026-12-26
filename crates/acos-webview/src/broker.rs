@@ -397,6 +397,8 @@ struct CookiePolicy {
 
 pub struct Session {
     cookies: Mutex<CookiePolicy>,
+    timers_paused: AtomicBool,
+    timers_lock: Mutex<()>,
     pub id: String,
     pub context_id: String,
     pub views: Mutex<HashMap<i64, Arc<View>>>,
@@ -427,6 +429,42 @@ impl Session {
             view.set_discard_cookies(true);
         }
         Ok(())
+    }
+
+    /// Start `view` with the Session's timer pause state.
+    pub(crate) fn apply_timers_policy(&self, view: &View) -> Result<()> {
+        let _guard = self.timers_lock.lock().expect("timers lock");
+        let paused = self.timers_paused.load(Ordering::SeqCst);
+        view.set_timers_paused(paused)
+    }
+
+    /// Pause or resume JavaScript timers across every live WebView in this Session.
+    pub fn set_timers_paused(&self, paused: bool) -> Result<usize> {
+        let _guard = self.timers_lock.lock().expect("timers lock");
+        let views = self.timer_views();
+        let previous = self.timers_paused.load(Ordering::SeqCst);
+        for view in &views {
+            if let Err(e) = view.set_timers_paused(paused) {
+                if previous != paused {
+                    for view in &views {
+                        let _ = view.set_timers_paused(previous);
+                    }
+                }
+                return Err(e);
+            }
+        }
+        self.timers_paused.store(paused, Ordering::SeqCst);
+        Ok(views.len())
+    }
+
+    fn timer_views(&self) -> Vec<Arc<View>> {
+        self.views
+            .lock()
+            .expect("views")
+            .values()
+            .filter(|view| !view.closed.load(Ordering::SeqCst) && view.timers_ready())
+            .cloned()
+            .collect()
     }
 
     fn live_views(&self) -> Vec<Arc<View>> {
@@ -1194,6 +1232,8 @@ impl Broker {
         );
         let session = Arc::new(Session {
             cookies: Mutex::new(cookies),
+            timers_paused: AtomicBool::new(false),
+            timers_lock: Mutex::new(()),
             id: id.to_string(),
             context_id,
             views: Mutex::new(HashMap::new()),
@@ -1415,6 +1455,10 @@ impl Broker {
         session.insert(Arc::clone(&view))?;
         self.open_views.fetch_add(1, Ordering::SeqCst);
         if let Err(e) = session.apply_cookie_policy(&view) {
+            let _ = self.destroy_view(session, id);
+            return Err(e);
+        }
+        if let Err(e) = session.apply_timers_policy(&view) {
             let _ = self.destroy_view(session, id);
             return Err(e);
         }
@@ -1655,6 +1699,10 @@ impl Broker {
                 Some(&child_session),
                 Duration::from_secs(5),
             );
+            if let Err(e) = session.apply_timers_policy(&view) {
+                let _ = self.destroy_view(session, id);
+                return Err(e);
+            }
         }
         self.sync_gate_views(&browser);
         self.touch();
@@ -1893,6 +1941,8 @@ mod tests {
     fn session(generation: u64) -> Session {
         Session {
             cookies: Mutex::new(CookiePolicy::default()),
+            timers_paused: AtomicBool::new(false),
+            timers_lock: Mutex::new(()),
             id: "wv".to_string(),
             context_id: "ctx".to_string(),
             views: Mutex::new(HashMap::new()),

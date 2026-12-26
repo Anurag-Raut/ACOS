@@ -141,6 +141,8 @@ pub struct GateConfig {
     /// bind ([`SPAWN_WAIT`] in production; shorter in tests that assert the
     /// unreachable path).
     pub spawn_wait: Duration,
+    /// JSONL file where the daemon records per-view WebView limitations.
+    pub unsupported_log: Option<PathBuf>,
 }
 
 /// Counters a caller (or a test) can assert on.
@@ -365,9 +367,22 @@ fn serve_one(guest: UnixStream, cfg: GateConfig, shared: Arc<Shared>) {
 /// Normative copy of `results/handoff/WVB/WIRE.md` §0.1; its byte-level test is
 /// the executable form of that section.
 pub fn encode_attach(session_id: &str, build: &str) -> Vec<u8> {
+    encode_attach_with_log(session_id, build, None)
+}
+
+/// The attach line with the daemon's limitation log path when one was configured.
+pub fn encode_attach_with_log(
+    session_id: &str,
+    build: &str,
+    unsupported_log: Option<&Path>,
+) -> Vec<u8> {
     // `serde_json`'s object order is sorted, so the bytes are deterministic and
     // a test can pin them exactly.
-    let line = json!({"attach": ATTACH_PROTO, "session": session_id, "build": build});
+    let mut line =
+        json!({"attach": ATTACH_PROTO, "session": session_id, "build": build});
+    if let Some(path) = unsupported_log {
+        line["unsupportedLog"] = json!(path.to_string_lossy());
+    }
     let mut bytes = line.to_string().into_bytes();
     bytes.push(b'\n');
     bytes
@@ -703,7 +718,11 @@ fn attach(cfg: &GateConfig, shared: &Arc<Shared>) -> Result<UnixStream> {
         match UnixStream::connect(&endpoint) {
             Ok(mut stream) => {
                 let peer = read_peer_cred(&stream);
-                match write_attach(&mut stream, &cfg.session_id) {
+                match write_attach_with_log(
+                    &mut stream,
+                    &cfg.session_id,
+                    cfg.unsupported_log.as_deref(),
+                ) {
                     Ok(AttachAnswer::Accepted { build: _ }) => return Ok(stream),
                     Ok(AttachAnswer::Mismatch {
                         daemon,
@@ -861,10 +880,18 @@ fn attach(cfg: &GateConfig, shared: &Arc<Shared>) -> Result<UnixStream> {
 /// One line, then the daemon's one-line answer: nothing from the guest can be
 /// in flight yet (the guest speaks only after this returns), so no buffered
 /// reader is involved and no wire byte is ever swallowed here.
-fn write_attach(stream: &mut UnixStream, session_id: &str) -> std::io::Result<AttachAnswer> {
+fn write_attach_with_log(
+    stream: &mut UnixStream,
+    session_id: &str,
+    unsupported_log: Option<&Path>,
+) -> std::io::Result<AttachAnswer> {
     stream.set_read_timeout(Some(ATTACH_IO_TIMEOUT))?;
     stream.set_write_timeout(Some(ATTACH_IO_TIMEOUT))?;
-    stream.write_all(&encode_attach(session_id, crate::build_id()))?;
+    stream.write_all(&encode_attach_with_log(
+        session_id,
+        crate::build_id(),
+        unsupported_log,
+    ))?;
     stream.flush()?;
     let mut answer = Vec::new();
     let mut byte = [0u8; 1];
@@ -884,6 +911,11 @@ fn write_attach(stream: &mut UnixStream, session_id: &str) -> std::io::Result<At
     stream.set_read_timeout(None)?;
     stream.set_write_timeout(None)?;
     Ok(classify_attach(parse_attach_answer(&answer)))
+}
+
+#[cfg(test)]
+fn write_attach(stream: &mut UnixStream, session_id: &str) -> std::io::Result<AttachAnswer> {
+    write_attach_with_log(stream, session_id, None)
 }
 
 /// How a spawned daemon is detached from the session that woke it up.
@@ -1145,6 +1177,7 @@ mod tests {
             idle_shutdown: Some(Duration::from_secs(600)),
             log: None,
             spawn_wait: Duration::from_secs(1),
+            unsupported_log: None,
         }
     }
 
