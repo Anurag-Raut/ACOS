@@ -2,7 +2,8 @@ use acos_apk::manifest::Manifest;
 use acos_apk::Apk;
 
 use crate::module::{ModuleConfig, ModuleSpec, Profile};
-use crate::modules::{accessibility, permissions, webview};
+use crate::capability_prompts::SETTINGS_ACTIONS;
+use crate::modules::{accessibility, permissions, settings, webview};
 use crate::permissions::{protection_bits, PermissionStore};
 
 /// The exact `auto` reason recorded when `media.session` attaches on its first
@@ -74,6 +75,33 @@ fn dex_bytes_reference_webview(bytes: &[u8]) -> bool {
             .windows(descriptor.len())
             .any(|window| window == *descriptor)
     })
+}
+
+fn dex_settings_action(bytes: &[u8]) -> Option<&'static str> {
+    SETTINGS_ACTIONS.iter().copied().find(|action| {
+        bytes
+            .windows(action.len())
+            .any(|window| window == action.as_bytes())
+    })
+}
+
+/// The auto-attached `system.settings` spec when the DEX names a handled
+/// settings action and the caller did not choose a profile for it.
+#[must_use]
+pub fn choose_settings_spec(
+    settings_action: Option<&'static str>,
+    existing: &[ModuleSpec],
+) -> Option<ModuleSpec> {
+    let action = settings_action?;
+    if existing
+        .iter()
+        .any(|spec| spec.id == settings::MODULE_ID)
+    {
+        return None;
+    }
+    let mut spec = ModuleSpec::new(settings::MODULE_ID, Profile::Real);
+    spec.auto = Some(format!("dex references {action}"));
+    Some(spec)
 }
 
 pub fn choose_auto_specs(
@@ -163,6 +191,14 @@ fn auto_attach_specs_with(
         skip_if_system_apk_missing(spec, &missing);
     }
     specs.extend(additions);
+    let settings_action = apk
+        .dex_files
+        .iter()
+        .find_map(|dex| dex_settings_action(&dex.bytes));
+    if let Some(mut spec) = choose_settings_spec(settings_action, specs) {
+        skip_if_system_apk_missing(&mut spec, &missing);
+        specs.push(spec);
+    }
     if let Some(mut spec) =
         choose_flutter_introspection_spec(flutter_engine_reason(apk), specs)
     {
@@ -359,6 +395,32 @@ mod tests {
             ModuleSpec::new("webview", Profile::Stub),
         ];
         assert!(choose_auto_specs(&m, true, &both).is_empty());
+    }
+
+    #[test]
+    fn dex_settings_action_auto_attaches_settings() {
+        assert_eq!(
+            dex_settings_action(b"\x01android.settings.MANAGE_DEFAULT_APPS_SETTINGS\x02"),
+            Some("android.settings.MANAGE_DEFAULT_APPS_SETTINGS")
+        );
+        assert_eq!(dex_settings_action(b"settings"), None);
+        let spec = choose_settings_spec(
+            Some("android.settings.MANAGE_DEFAULT_APPS_SETTINGS"),
+            &[],
+        )
+        .expect("spec");
+        assert_eq!(spec.id, settings::MODULE_ID);
+        assert_eq!(spec.profile, Profile::Real);
+        assert_eq!(
+            spec.auto.as_deref(),
+            Some("dex references android.settings.MANAGE_DEFAULT_APPS_SETTINGS")
+        );
+        let explicit = vec![ModuleSpec::new(settings::MODULE_ID, Profile::Off)];
+        assert!(choose_settings_spec(
+            Some("android.settings.MANAGE_DEFAULT_APPS_SETTINGS"),
+            &explicit
+        )
+        .is_none());
     }
 
     #[test]

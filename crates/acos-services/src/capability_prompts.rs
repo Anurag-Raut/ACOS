@@ -245,20 +245,23 @@ pub struct SavedIntent {
     pub caller_tag: Option<u32>,
 }
 
+/// Every `android.settings.*` action handled by `system.settings:real`.
+pub const SETTINGS_ACTIONS: &[&str] = &[
+    "android.settings.SETTINGS",
+    "android.settings.WIFI_SETTINGS",
+    "android.settings.APPLICATION_DETAILS_SETTINGS",
+    "android.settings.ACCESSIBILITY_SETTINGS",
+    "android.settings.action.MANAGE_OVERLAY_PERMISSION",
+    "android.settings.APP_NOTIFICATION_SETTINGS",
+    "android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION",
+    "android.settings.MANAGE_ALL_FILES_ACCESS_PERMISSION",
+    "android.settings.MANAGE_DEFAULT_APPS_SETTINGS",
+];
+
 /// Whether `com.android.settings` (`system.settings:real`) handles `action`.
 #[must_use]
 pub fn settings_action_supported(action: &str) -> bool {
-    matches!(
-        action,
-        "android.settings.SETTINGS"
-            | "android.settings.WIFI_SETTINGS"
-            | "android.settings.APPLICATION_DETAILS_SETTINGS"
-            | "android.settings.ACCESSIBILITY_SETTINGS"
-            | "android.settings.action.MANAGE_OVERLAY_PERMISSION"
-            | "android.settings.APP_NOTIFICATION_SETTINGS"
-            | "android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION"
-            | "android.settings.MANAGE_ALL_FILES_ACCESS_PERMISSION"
-    )
+    SETTINGS_ACTIONS.contains(&action)
 }
 
 /// Short human-readable title for a supported `android.settings.*` action.
@@ -272,6 +275,7 @@ pub fn settings_action_title(action: &str) -> &'static str {
         "android.settings.APP_NOTIFICATION_SETTINGS" => "App Notification Settings",
         "android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION" => "All Files Access",
         "android.settings.MANAGE_ALL_FILES_ACCESS_PERMISSION" => "All Files Access",
+        "android.settings.MANAGE_DEFAULT_APPS_SETTINGS" => "Default Apps Settings",
         _ => "System Settings",
     }
 }
@@ -1251,5 +1255,19 @@ mod tests {
             )),
             "a start without a result must not offer picker actions"
         );
+    }
+
+    #[test]
+    fn default_apps_settings_action_is_supported() {
+        assert!(settings_action_supported(
+            "android.settings.MANAGE_DEFAULT_APPS_SETTINGS"
+        ));
+        assert_eq!(
+            settings_action_title("android.settings.MANAGE_DEFAULT_APPS_SETTINGS"),
+            "Default Apps Settings"
+        );
+        assert!(!settings_action_supported(
+            "android.settings.LOCATION_SOURCE_SETTINGS"
+        ));
     }
 }

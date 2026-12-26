@@ -21,6 +21,9 @@ import android.widget.LinearLayout;
 import android.widget.Switch;
 import android.widget.TextView;
 
+import android.content.Intent;
+import android.content.pm.ResolveInfo;
+
 import java.lang.reflect.Method;
 
 import java.util.ArrayList;
@@ -104,6 +107,9 @@ public class SettingsActivity extends Activity {
         } else if (Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION.equals(action)) {
             title = "All files access";
             detail = renderAllFilesAccess(null, true);
+        } else if ("android.settings.MANAGE_DEFAULT_APPS_SETTINGS".equals(action)) {
+            title = "Default apps";
+            detail = renderDefaultHome();
         } else {
             title = "Settings";
             detail = "System settings";
@@ -115,6 +121,22 @@ public class SettingsActivity extends Activity {
                 + " data=" + (data != null ? data.toString() : "none")
                 + " title=" + title
                 + " detail=" + detail);
+    }
+
+
+    private String renderDefaultHome() {
+        Intent home = new Intent(Intent.ACTION_MAIN);
+        home.addCategory(Intent.CATEGORY_HOME);
+        ResolveInfo resolved = null;
+        try {
+            resolved = getPackageManager().resolveActivity(home, 0);
+        } catch (Throwable t) {
+            Log.w(TAG, "resolveActivity HOME failed: " + t);
+        }
+        String pkg = resolved != null && resolved.activityInfo != null
+                ? resolved.activityInfo.packageName
+                : null;
+        return "Default home app: " + (pkg != null && !pkg.isEmpty() ? pkg : "(none)");
     }
 
     private String renderAccessibilityServices() {
