@@ -704,6 +704,19 @@
     }
 
     #[test]
+    fn a_module_that_could_not_attach_stays_in_the_launch_reply_with_its_reason() {
+        let (rows, off) = attached_modules(&[
+            json!({"id": "core", "profile": "real", "state": "attached"}),
+            json!({"id": "network", "profile": "off", "state": "off", "auto": "wanted; skipped: no pasta"}),
+            json!({"id": "webview", "profile": "off", "state": "off", "auto": null}),
+        ]);
+        assert_eq!(off, 2);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1]["profile"], json!("off"));
+        assert_eq!(rows[1]["auto"], json!("wanted; skipped: no pasta"));
+    }
+
+    #[test]
     fn lean_launch_lists_attached_modules_only_and_drops_verbose_blocks() {
         let modules = vec![
             json!({"id": "core", "profile": "real", "state": "attached", "fidelity": "real",

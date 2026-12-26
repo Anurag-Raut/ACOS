@@ -7657,11 +7657,13 @@ fn is_attached_module(row: &Value) -> bool {
 }
 
 /// The launch reply's attached-module list: compact rows plus the count of
-/// modules this session did not attach.
+/// modules this session did not attach. A module that the launch wanted to
+/// attach but could not stays in the list, `off` with its reason in `auto`.
 fn attached_modules(modules: &[Value]) -> (Vec<Value>, usize) {
+    let off = modules.iter().filter(|row| !is_attached_module(row)).count();
     let attached: Vec<Value> = modules
         .iter()
-        .filter(|row| is_attached_module(row))
+        .filter(|row| is_attached_module(row) || row.get("auto").is_some_and(Value::is_string))
         .map(|row| {
             let mut entry = json!({
                 "id": row.get("id").and_then(Value::as_str).unwrap_or(""),
@@ -7673,7 +7675,6 @@ fn attached_modules(modules: &[Value]) -> (Vec<Value>, usize) {
             entry
         })
         .collect();
-    let off = modules.len().saturating_sub(attached.len());
     (attached, off)
 }
 

@@ -10,6 +10,8 @@ fallback: report-and-escalate
 api_level: 34
 isolation: process
 services:
+  - id: network
+    profile: "off"
   - id: webview
     profile: real
 display:

@@ -25,5 +25,5 @@ steps:
       timeout_ms: 12000
   - assert_text:
       selector: {id: status}
-      text: {contains: "defaults: fixed=13 encoding=windows-1252 minFont=0 minLogical=0 layout=NORMAL domStorage=true"}
+      text: {contains: "defaults: fixed=13 encoding=UTF-8 minFont=8 minLogical=8 layout=NARROW_COLUMNS domStorage=false"}
       timeout_ms: 12000

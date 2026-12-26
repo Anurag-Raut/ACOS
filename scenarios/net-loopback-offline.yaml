@@ -6,6 +6,9 @@ description: >-
   address, while non-loopback connect fails with ENETUNREACH and DNS fails with
   UnknownHostException.
 app: fixtures/build/apps/net-loopback-probe.apk
+services:
+  - id: network
+    profile: "off"
 engine: art
 fallback: report-and-escalate
 api_level: 34

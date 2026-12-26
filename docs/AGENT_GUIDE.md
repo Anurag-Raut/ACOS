@@ -2449,7 +2449,13 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   declares a dangerous permission, `webview` (`real`) when the manifest
   declares `android.software.webview` or its DEX references WebView, and
   `accessibility` (`real`, `config: {introspection: true}`) when the APK
-  bundles `lib/x86_64/libflutter.so` (Flutter semantics); an explicit
+  bundles `lib/x86_64/libflutter.so` (Flutter semantics), and `network`
+  (`real`) when the manifest declares `android.permission.INTERNET`. The app
+  then reaches real servers, as on a phone: for an app that must not (private
+  data, telemetry, repeatable tests), launch with
+  `services: [{"id": "network", "profile": "off"}]`. `network` stays `off` with
+  the reason in `auto` when the Host has no `pasta`, under the persistent Host
+  Zygote, and with `gms: microg`. An explicit
   `services` entry for that module (including `off`) always wins, and an
   auto-attached module whose system APK is missing is skipped as `off` with
   the reason added to `auto` in the launch reply's `modules[]` row (an

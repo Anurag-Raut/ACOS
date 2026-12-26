@@ -3,7 +3,7 @@
 # One scenario file per arm, because the arm is a *launch-time* choice (a netns is
 # joined at exec):
 #
-#   net-network-off.yaml      module not attached  -> the honest offline device
+#   net-network-off.yaml      network: off          -> the honest offline device
 #   net-network-real.yaml     network:real         -> a real HTTPS fetch
 #   net-network-offline.yaml  network:real + hot offline/online controls
 #
@@ -14,7 +14,7 @@
 version: 1
 name: net-network-off
 description: >-
-  With no `network` module attached, the app sees an honest device with no
+  With `network: off`, the app sees an honest device with no
   network: `NetworkCapabilities` has no VALIDATED capability, `LinkProperties`
   has no address, DNS server or route, `/dev/socket/dnsproxyd` does not exist,
   and the real HTTPS GET fails with a Java exception (never a fake HTTP 200).
@@ -35,6 +35,9 @@ expectation: pass
 budgets:
   memory_mib: 512
   wall_ms: 120000
+services:
+  - id: network
+    profile: "off"
 steps:
   - launch:
       activity: dev.acos.fixtures.netcheck/.MainActivity

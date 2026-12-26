@@ -14,6 +14,10 @@
 - **Web pages in apps:** a CSS or JS change from a dev server shows in the picture
   in about 0.3 s without a page reload. The live view shows the React Native
   `testID`. Evidence: `results/handoff/V012-LIVE-WEB/REPORT.md`.
+- **Internet by default:** an app that declares `INTERNET` gets a real network, as
+  on the emulator. `network: off` wins. It adds about 22 ms (7 %) to a start;
+  that is work for v0.13.0. Evidence:
+  `results/handoff/V012-INTERNET-DEFAULT/REPORT.md`.
 - **ARM-only apps:** two sets of 30 apps. ACOS works on 43 of 60. Of the 39 apps
   that work on the emulator, 35 work on ACOS (90 %). Isolated services run in
   their own process. Evidence: `results/handoff/V012-ARM/REPORT.md`.

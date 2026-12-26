@@ -520,6 +520,59 @@ fn network_real_requested(specs: &[acos_services::module::ModuleSpec]) -> bool {
     }) || acos_services::network::spike_override()
 }
 
+/// The `network` module of a launch whose request does not name it: `real` when
+/// the app declares `INTERNET`, as on a phone. When this Host cannot give a
+/// network, the module stays `off` with the reason, and the app still starts.
+fn auto_network_spec(
+    permissions: &[acos_apk::manifest::UsesPermission],
+    existing: &[acos_services::module::ModuleSpec],
+    unavailable: impl FnOnce() -> Option<String>,
+) -> Option<acos_services::module::ModuleSpec> {
+    use acos_services::module::{ModuleSpec, Profile};
+    use acos_services::modules::{gms, network};
+    if existing.iter().any(|spec| spec.id == network::MODULE_ID)
+        || !permissions.iter().any(|used| {
+            used.name == "android.permission.INTERNET" && used.max_sdk.is_none_or(|max| max >= 34)
+        })
+    {
+        return None;
+    }
+    let microg = existing
+        .iter()
+        .any(|spec| spec.id == gms::MODULE_ID && spec.profile == Profile::Microg);
+    let blocked = if microg {
+        Some("gms:microg needs an offline Session".to_string())
+    } else {
+        unavailable()
+    };
+    let reason = "manifest declares android.permission.INTERNET";
+    let mut spec = ModuleSpec::new(
+        network::MODULE_ID,
+        if blocked.is_some() { Profile::Off } else { Profile::Real },
+    );
+    spec.auto = Some(match blocked {
+        Some(why) => format!("{reason}; auto-attach skipped: {why}"),
+        None => reason.to_string(),
+    });
+    Some(spec)
+}
+
+fn network_unavailable_reason(zygote: bool) -> Option<String> {
+    if zygote {
+        return Some("the persistent Host Zygote has no network".to_string());
+    }
+    if std::env::var_os(crate::spike_net::SESSION_ID_ENV).is_none_or(|id| id.is_empty()) {
+        return Some("a launch without a session id has no network".to_string());
+    }
+    if let Err(error) = crate::spike_net::netd_bin_resolved() {
+        return Some(error);
+    }
+    if acos_netd::pasta::resolved_path().is_none() {
+        return Some("`pasta` is not installed on the Host".to_string());
+    }
+    (!Path::new("/dev/net/tun").exists()).then(|| "the Host has no /dev/net/tun".to_string())
+}
+
 /// Run the real `ActivityThread.main`-style startup until `Application.onCreate`.
 pub fn launch(root: &ArtRoot, opts: &LaunchOpts) -> Result<LaunchResult> {
     // W7: the in-process peer's `WmsState` is built from this process's env, so
@@ -2426,6 +2479,11 @@ pub(crate) fn launch_session(
         }
     }
     acos_services::modules::auto_attach::auto_attach_specs(&source_apk, &mut module_specs);
+    if !acos_services::network::spike_override() {
+        module_specs.extend(auto_network_spec(&source_manifest.uses_permissions, &module_specs, || {
+            network_unavailable_reason(session_dir.is_some() || zygote_app.is_some())
+        }));
+    }
     // K2A/K4: `security.keystore:real` (and the omitted default's first-use
     // hook) gets a Session-private host vault outside every guest bind mount.
     // A Session-managed app-data path owns its vault through `SessionData`; a
@@ -19860,3 +19918,7 @@ mod arm64_auxv_tests;
 #[cfg(test)]
 #[path = "isolated_spec_tests.rs"]
 mod isolated_spec_tests;
+
+#[cfg(test)]
+#[path = "auto_network_tests.rs"]
+mod auto_network_tests;
