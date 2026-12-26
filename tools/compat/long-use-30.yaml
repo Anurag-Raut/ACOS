@@ -12,14 +12,19 @@
 #   launch                              restart the app (am start -S)
 #   tap text|desc|id "<value>" [--index N]   tap the matching visible node
 #   tap descsub "<value>" [--index N]   tap a node whose content-desc contains value
+#   tap at <kind> "<value>" fx,fy       tap a point inside the matching node bounds
+#   tap right|below <kind> "<value>"    tap the nearest clickable node right of / below
 #   tap xy <x>,<y>                      tap screen coordinates
 #   fill text "<hint>" "<value>"        tap the field with this hint, clear, type
+#   fill at|right|below <kind> "<value>" [fx,fy] "<value>"
+#                                       fill an editable field at / right of / below a node
 #   fill xy <x>,<y> "<value>"           tap coordinates, clear, type
 #   fill_dialog "<row>" "<value>"       tap a row, type into its dialog field, tap OK
 #   type "<value>"                      clear the focused field and type
 #   key back                            press Back
 #   wait <seconds>                      wait
 #   swipe <x1>,<y1>,<x2>,<y2>           swipe between two points
+#   swipe at <kind> "<value>" f1 f2     swipe between two points inside the matching node
 
 tasks:
   - app: OpenCalc 3.2.0
@@ -127,7 +132,7 @@ tasks:
     steps:
       - launch
       - tap text "Start a new group"
-      - tap xy 670,508
+      - tap right text "Name"
       - type "Trip to Berlin"
       - tap text "Create"
       - tap text "Just me"
@@ -211,9 +216,9 @@ tasks:
       - tap text "Jogar nível 1"
       - tap text "1" --index 1
       - wait 2
-      - swipe 156,596,156,1058
-      - swipe 619,442,619,904
-      - swipe 310,1058,924,1058
+      - swipe at descsub "Tabuleiro de 6 por 6" 0.078,0.078 0.078,0.583
+      - swipe at descsub "Tabuleiro de 6 por 6" 0.586,0.078 0.586,0.583
+      - swipe at descsub "Tabuleiro de 6 por 6" 0.247,0.751 0.922,0.751
       - launch
     final_text: "CAMPANHA · 1 DE 300 NÍVEIS"
 
@@ -253,7 +258,7 @@ tasks:
       - tap desc "Let’s start"
       - tap desc "Continue"
       - wait 1
-      - tap xy 1013,551
+      - tap at descsub "ALEX Radio" 0.94,0.5
       - tap desc "My favourites"
       - launch
       - tap desc "My favourites"
@@ -262,17 +267,17 @@ tasks:
   - app: Rune 0.5.8
     framework: Flutter
     setup:
-      - fill xy 540,869 "example-pass-123"
-      - fill xy 540,767 "example-pass-123"
-      - tap xy 160,1163
+      - fill below descsub "Your notes are encrypted" "example-pass-123"
+      - fill below desc "Strong" "example-pass-123"
+      - tap descsub "I understand my passphrase cannot be recovered"
       - tap desc "Create vault"
     steps:
       - tap desc "New note"
-      - fill xy 540,278 "Shopping list"
-      - fill xy 540,500 "Milk and bread"
+      - fill below desc "Note info" "Shopping list"
+      - fill below text "Shopping list" "Milk and bread"
       - tap desc "Back"
       - launch
-      - fill xy 540,1226 "example-pass-123"
+      - fill below desc "Rune is locked" "example-pass-123"
       - tap desc "Unlock"
     final_text: "Shopping list"
 
@@ -292,9 +297,9 @@ tasks:
       - launch
       - tap descsub "Birds"
       - tap desc "Presets"
-      - fill xy 460,2202 "Rainy night"
-      - tap xy 954,2202
-      - tap xy 954,2202
+      - fill below desc "Presets" "Rainy night"
+      - tap right text "Rainy night"
+      - tap right desc "Save current mix"
       - launch
       - tap desc "Presets"
     final_text: "Rainy night"
@@ -365,10 +370,10 @@ tasks:
     framework: WebView
     steps:
       - launch
-      - tap xy 762,136
+      - tap desc "Add Profile"
       - tap text "Manual Settings"
       - tap text "Profile Name"
-      - fill xy 540,775 "Test profile"
+      - fill text "Pending edit" "Test profile"
       - tap text "OK"
       - tap desc "Apply"
       - launch

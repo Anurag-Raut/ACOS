@@ -36,6 +36,19 @@ def parse_xy(text):
     return int(parts[0]), int(parts[1])
 
 
+def parse_fraction(text):
+    parts = text.split(",")
+    if len(parts) != 2:
+        raise ValueError("bad relative point: %s" % text)
+    values = (float(parts[0]), float(parts[1]))
+    if any(v < 0.0 or v > 1.0 for v in values):
+        raise ValueError("relative point out of bounds: %s" % text)
+    return values
+
+
+SELECTOR_KINDS = ("text", "desc", "id", "descsub")
+
+
 def parse_action(text):
     tokens = shlex.split(text)
     if not tokens:
@@ -54,6 +67,9 @@ def parse_action(text):
         if len(parts) != 4:
             raise ValueError("bad swipe: %s" % text)
         return {"raw": text, "op": "swipe", "points": [int(p) for p in parts]}
+    if name == "swipe" and len(tokens) == 6 and tokens[1] == "at" and tokens[2] in SELECTOR_KINDS:
+        return {"raw": text, "op": "swipe_at", "kind": tokens[2], "value": tokens[3],
+                "start": parse_fraction(tokens[4]), "end": parse_fraction(tokens[5])}
     if name == "fill_dialog" and len(tokens) == 3:
         return {"raw": text, "op": "fill_dialog", "row": tokens[1], "value": tokens[2]}
     if name == "tap" and len(tokens) >= 3:
@@ -61,7 +77,19 @@ def parse_action(text):
         if kind == "xy" and len(tokens) == 3:
             x, y = parse_xy(tokens[2])
             return {"raw": text, "op": "tap_xy", "x": x, "y": y}
-        if kind in ("text", "desc", "id", "descsub"):
+        if kind in ("at", "right", "below") and len(tokens) >= 4 and tokens[2] in SELECTOR_KINDS:
+            action = {"raw": text, "op": "tap_" + kind, "kind": tokens[2], "value": tokens[3]}
+            rest = tokens[4:]
+            if kind == "at":
+                if len(rest) != 1:
+                    raise ValueError("bad relative tap: %s" % text)
+                action["point"] = parse_fraction(rest[0])
+            elif rest:
+                if len(rest) != 2 or rest[0] != "--index":
+                    raise ValueError("bad tap options: %s" % text)
+                action["index"] = int(rest[1])
+            return action
+        if kind in SELECTOR_KINDS:
             value = tokens[2]
             index = None
             rest = tokens[3:]
@@ -77,6 +105,18 @@ def parse_action(text):
         if kind == "xy":
             x, y = parse_xy(tokens[2])
             return {"raw": text, "op": "fill_xy", "x": x, "y": y, "value": tokens[3]}
+    if name == "fill" and len(tokens) >= 5 and tokens[1] in ("at", "right", "below") and tokens[2] in SELECTOR_KINDS:
+        action = {"raw": text, "op": "fill_" + tokens[1], "kind": tokens[2], "value": tokens[3]}
+        if tokens[1] == "at":
+            if len(tokens) != 6:
+                raise ValueError("bad relative fill: %s" % text)
+            action["point"] = parse_fraction(tokens[4])
+            action["text"] = tokens[5]
+        else:
+            if len(tokens) != 5:
+                raise ValueError("bad relative fill: %s" % text)
+            action["text"] = tokens[4]
+        return action
     raise ValueError("unknown action: %s" % text)
 
 
@@ -270,6 +310,78 @@ def tap_point(node):
         return None
     x1, y1, x2, y2 = rect
     return (x1 + x2) // 2, (y1 + y2) // 2
+
+
+def node_rect(node):
+    return parse_bounds(node.get("visible_bounds")) or parse_bounds(node.get("bounds"))
+
+
+def relative_point(node, fraction):
+    rect = node_rect(node)
+    if not rect:
+        return None
+    x1, y1, x2, y2 = rect
+    fx, fy = fraction
+    return int(round(x1 + (x2 - x1) * fx)), int(round(y1 + (y2 - y1) * fy))
+
+
+def is_editable(node):
+    return "EditText" in str(node.get("class") or "") or node.get("editable") is True
+
+
+def target_right(anchor, nodes, editable):
+    a = node_rect(anchor)
+    if not a:
+        return None
+    ax1, ay1, ax2, ay2 = a
+    best = None
+    for node in ordered_visible_nodes(nodes):
+        if node is anchor:
+            continue
+        if editable and not is_editable(node):
+            continue
+        if not editable and not node.get("clickable"):
+            continue
+        r = node_rect(node)
+        if not r:
+            continue
+        x1, y1, x2, y2 = r
+        if x1 < ax2:
+            continue
+        vertical_gap = max(0, y1 - ay2, ay1 - y2)
+        if vertical_gap > 160:
+            continue
+        key = (vertical_gap, x1 - ax2, abs((y1 + y2) - (ay1 + ay2)))
+        if best is None or key < best[0]:
+            best = (key, node)
+    return best[1] if best else None
+
+
+def target_below(anchor, nodes, editable):
+    a = node_rect(anchor)
+    if not a:
+        return None
+    ax1, ay1, ax2, ay2 = a
+    best = None
+    for node in ordered_visible_nodes(nodes):
+        if node is anchor:
+            continue
+        if editable and not is_editable(node):
+            continue
+        if not editable and not node.get("clickable"):
+            continue
+        r = node_rect(node)
+        if not r:
+            continue
+        x1, y1, x2, y2 = r
+        if y1 < ay2:
+            continue
+        if min(x2, ax2) <= max(x1, ax1):
+            continue
+        key = (y1 - ay2, abs((x1 + x2) - (ax1 + ax2)))
+        if best is None or key < best[0]:
+            best = (key, node)
+    return best[1] if best else None
 
 
 def visible_texts(nodes):
@@ -469,6 +581,25 @@ def run_action(acos, env, action, nodes):
         if not ok:
             return False, "%s: %s" % (code, one_line(message or err))
         return True, "swiped %d,%d to %d,%d" % (x1, y1, x2, y2)
+    if op == "swipe_at":
+        matches = selector_matches(nodes, "tap_" + action["kind"], action["value"])
+        if not matches:
+            return False, "swipe anchor %s %r matched 0 node(s)" % (
+                action["kind"], action["value"])
+        anchor = matches[0]
+        start = relative_point(anchor, action["start"])
+        end = relative_point(anchor, action["end"])
+        if start is None or end is None:
+            return False, "swipe anchor %s %r has no bounds" % (
+                action["kind"], action["value"])
+        _rc, envelope, err, timed_out = run_cli(
+            acos, ["session", "swipe", "--session", SESSION, str(start[0]), str(start[1]),
+                   str(end[0]), str(end[1]), "--settle", "content", "--json"], env)
+        ok, code, message = env_status(envelope, timed_out)
+        if not ok:
+            return False, "%s: %s" % (code, one_line(message or err))
+        return True, "swiped %d,%d to %d,%d within %s %r" % (
+            start[0], start[1], end[0], end[1], action["kind"], action["value"])
     if op == "tap_xy":
         _rc, envelope, err, timed_out = run_cli(
             acos, ["session", "tap", "--session", SESSION, str(action["x"]),
@@ -477,6 +608,32 @@ def run_action(acos, env, action, nodes):
         if not ok:
             return False, "%s: %s" % (code, one_line(message or err))
         return True, "tapped %d,%d" % (action["x"], action["y"])
+    if op in ("tap_at", "tap_right", "tap_below"):
+        matches = selector_matches(nodes, "tap_" + action["kind"], action["value"])
+        if not matches:
+            return False, "%s anchor %s %r matched 0 node(s)" % (
+                op, action["kind"], action["value"])
+        index = action.get("index") if action.get("index") is not None else 0
+        if index >= len(matches):
+            return False, "%s anchor %s %r index %d out of range" % (
+                op, action["kind"], action["value"], index)
+        anchor = matches[index]
+        if op == "tap_at":
+            point = relative_point(anchor, action["point"])
+        else:
+            node = target_right(anchor, nodes, False) if op == "tap_right" else target_below(anchor, nodes, False)
+            point = tap_point(node) if node is not None else None
+        if point is None:
+            return False, "%s found no target for %s %r" % (
+                op, action["kind"], action["value"])
+        _rc, envelope, err, timed_out = run_cli(
+            acos, ["session", "tap", "--session", SESSION, str(point[0]),
+                   str(point[1]), "--settle", "content", "--json"], env)
+        ok, code, message = env_status(envelope, timed_out)
+        if not ok:
+            return False, "%s: %s" % (code, one_line(message or err))
+        return True, "%s %s %r at %d,%d" % (
+            op, action["kind"], action["value"], point[0], point[1])
     if op in ("tap_text", "tap_desc", "tap_id", "tap_descsub"):
         matches = selector_matches(nodes, op, action["value"])
         index = action.get("index") if action.get("index") is not None else 0
@@ -518,6 +675,31 @@ def run_action(acos, env, action, nodes):
         if not ok:
             return False, typed
         return True, "tapped %d,%d, %s" % (action["x"], action["y"], typed)
+    if op in ("fill_at", "fill_right", "fill_below"):
+        matches = selector_matches(nodes, "tap_" + action["kind"], action["value"])
+        if not matches:
+            return False, "%s anchor %s %r matched 0 node(s)" % (
+                op, action["kind"], action["value"])
+        anchor = matches[0]
+        if op == "fill_at":
+            point = relative_point(anchor, action["point"])
+        else:
+            node = target_right(anchor, nodes, True) if op == "fill_right" else target_below(anchor, nodes, True)
+            point = tap_point(node) if node is not None else None
+        if point is None:
+            return False, "%s found no editable field for %s %r" % (
+                op, action["kind"], action["value"])
+        _rc, envelope, err, timed_out = run_cli(
+            acos, ["session", "tap", "--session", SESSION, str(point[0]),
+                   str(point[1]), "--settle", "content", "--json"], env)
+        ok, code, message = env_status(envelope, timed_out)
+        if not ok:
+            return False, "%s: %s" % (code, one_line(message or err))
+        ok, typed = type_text(acos, env, action["text"])
+        if not ok:
+            return False, typed
+        return True, "%s %s %r at %d,%d, %s" % (
+            op, action["kind"], action["value"], point[0], point[1], typed)
     if op == "fill_dialog":
         vis = ordered_visible_nodes(nodes)
         matches = [n for n in vis if str(n.get("text") or "") == action["row"]]
