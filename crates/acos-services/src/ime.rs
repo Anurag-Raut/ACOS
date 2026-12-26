@@ -1087,6 +1087,8 @@ impl ServiceObject for ImeService {
             "getCurrentInputMethodSubtype" | "getLastInputMethodSubtype" => {
                 vec![Value::TypedObject(crate::value::Parcelable::Null)]
             }
+            "setAdditionalInputMethodSubtypes"
+            | "setExplicitlyEnabledInputMethodSubtypes" => Vec::new(),
             "isInputMethodShown" | "isStylusHandwritingAvailableAsUser" => {
                 vec![Value::Bool(false)]
             }

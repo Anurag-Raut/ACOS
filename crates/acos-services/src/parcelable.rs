@@ -986,6 +986,11 @@ pub static SPECS: &[ParcelableSpec] = &[
         fields: &[FieldOp::Str8],
         verification: Verification::Full,
     },
+    ParcelableSpec {
+        class: "android.os.RemoteCallback",
+        fields: &[FieldOp::Binder],
+        verification: Verification::Full,
+    },
     // `android.app.WindowConfiguration.writeToParcel` (API 34):
     //   mBounds.writeToParcel(dest, flags)
     //   writeTypedObject(mAppBounds, flags)
@@ -2940,6 +2945,26 @@ pub static SPECS: &[ParcelableSpec] = &[
             FieldOp::Int,
             FieldOp::Bundle,
             FieldOp::Bool,
+        ],
+        verification: Verification::Full,
+    },
+    ParcelableSpec {
+        class: "android.view.inputmethod.InputMethodSubtype",
+        fields: &[
+            FieldOp::Int,
+            FieldOp::CharSequence,
+            FieldOp::Str8,
+            FieldOp::Str8,
+            FieldOp::Int,
+            FieldOp::Str16,
+            FieldOp::Str16,
+            FieldOp::Str16,
+            FieldOp::Str16,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
         ],
         verification: Verification::Full,
     },

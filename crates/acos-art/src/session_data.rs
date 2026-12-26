@@ -745,6 +745,12 @@ pub fn create_dir_nofollow(parent: &Path, name: &str) -> io::Result<PathBuf> {
     ensure_private_child(parent, name, true, &mut created)
 }
 
+/// Create the separate device-protected data directory for `package`.
+pub fn create_device_protected_dir(app_data: &Path, package: &str) -> io::Result<PathBuf> {
+    let root = create_dir_nofollow(app_data, ".device-protected")?;
+    create_dir_nofollow(&root, package)
+}
+
 pub fn create_dir_nofollow_at(parent: RawFd, name: &str) -> io::Result<OwnedFd> {
     let cname = c_name(name)?;
     let rc = unsafe { libc::mkdirat(parent, cname.as_ptr(), 0o700) };

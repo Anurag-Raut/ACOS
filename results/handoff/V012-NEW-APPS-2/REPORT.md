@@ -58,6 +58,48 @@ Open points after the fix pass:
 - Failed apps still failing (11): Messages (`REQUEST_ROLE` activity absent), Fast Draw (exit 0 before first frame; `IActivityManager.getMimeTypeFilterAsync` code 111), Komi Store (`String.split` NPE), Fcitx5 (native SIGSEGV), Chess Clock (`OBSERVATION_UNSETTLED`), Mobapp Game (no tappable targets), Quest Log (`LocaleManager.getApplicationLocales()` NPE), Komelia (`GUEST_EXITED` exit 0), TextTL (excluded folder picker), 2048 Open Fun Game (`GLThread 13` SIGSEGV), OssWallet (`BLANK_WEBVIEW`).
 - Full test suite: `acos-services` 1869 passed, 3 ignored; `acos-wm` 129 passed; `acos-art` 472 passed, 1 ignored; `acos-cli` 648 passed, 33 ignored; `acos-mcp` 204 passed, 2 ignored. All had 0 failures. `cccb9aded`, `ca03fd66c`, and `42cf3a354` are test-only fixes for existing expectations exposed by the full suite.
 
+## Set 2 last pass (`v0120/set2-last`)
+
+The last 9 set-2 items ran on the committed release binaries. Run output was kept in local scratch during the pass and deleted after the pass.
+
+| Measure | Before | After |
+|---|---:|---:|
+| Set 2 last 9 apps | 0 / 9 works | 5 / 9 works; 1 crash correctly classified; 3 degraded or launched with proven causes |
+| Long-use task 4 (Fcitx5) | fail | pass (5.3 s) |
+| Long-use task 24 (Track Work Time) | fail | pass (8.0 s) |
+| Sample of 15 previously working apps | 15 / 15 works | 15 / 15 works |
+| Required test suite | - | 3337 passed, 39 ignored, 0 failed (251 test binaries + 4 doc-test suites) |
+| Doc and contract tests | - | `docs` 1, `documentation_args` 4, `guide` 14, `modules_doc` 2 passed |
+
+| # | App | Cause | Fix (commit) | Before -> after |
+|---:|---|---|---|---|
+| 1 | Fast Draw 2.2.1 | `IActivityManager` code 111 `getMimeTypeFilterAsync` had no answer; `RemoteCallback` had no Parcelable codec | `RemoteCallback` codec and empty-result answer (`c06a29998`) | `SERVICE_BAD_REQUEST`, guest exit 0 before frame -> launches and renders UI (tree 3 nodes, 2 taps OK, first frame 262 ms); degraded `OBSERVATION_UNSETTLED (traversal)` because `ShadowDrawable.draw` calls `setTint`/`setTintList` on every draw, which calls `invalidateSelf()` and schedules a traversal every frame; changing region `[238,170][841,233]` is the two tab icons; C1 pixels are identical. Proven app behavior; settle rules unchanged. `IWindowSession.setWallpaperPosition` code 18 remains structured `UNSUPPORTED_ANDROID_API` |
+| 2 | Komi Store 1.9.2 | Guest environment had no Android `PATH`; `String.split` received null | Add `_PATH_DEFPATH` from `bionic/libc/include/paths.h` to the guest sandbox environment (`fef5ddf73`) | `String.split` NPE -> works (tree 20 nodes, 2 taps OK) |
+| 3 | Chess Clock 1.2.2 | Tap starts the app's `CountDownTimer`; periodic main-Looper messages and clock text tick each second | Proven cause; no product fix; settle rules unchanged | `OBSERVATION_UNSETTLED (queue)` -> same degraded result; long-use task 5 passes; emulator tree also shows ticking `9:49`/`9:43` |
+| 4 | Mobapp Game v0.9.8 | Canvas-only `SurfaceView` (`RootContainerView`) has no tappable nodes; emulator's only tappable node was the system immersive cling `Got it`; final emulator tree has 4 non-clickable nodes | Proven cause; no product fix | `launched`, no tappable targets -> same; no product gap |
+| 5 | Fcitx5 0.1.3-0-g048f581c | `LaunchMain` set `deviceProtectedDataDir` to the credential data directory; the app unpacked assets into the device-protected path then deleted legacy copies from the same path (`Couldn't find keyboard-us`, native SIGSEGV). IME subtype setter codes 14/15 had no answer. ACOS launches with launcher `MAIN` action, so `SetupActivity` appears; the emulator harness started `MainActivity` with a null intent action | Separate device-protected path `/data/app-data/.device-protected/<pkg>` (`a888429d5`); `InputMethodSubtype` codec and void subtype setter answers (`c2ab3b5a2`); long-use task taps `SKIP` in setup and after relaunch (`4117865cf`) | Native SIGSEGV and long-use fail -> works (tree 4 nodes, 2 taps OK); long-use task 4 passes in 5.3 s |
+| 6 | Track Work Time 1.1.27 | Long-use task used the emulator DocumentsUI folder picker; ACOS has no DocumentsUI | Add `pick_tree` runner step that calls `service_ctl intents pick_tree` for `Documents`; task setup is `tap text "OK"` then `pick_tree "Documents"` (`984b8b4cf`) | Long-use fail -> works (tree 14 nodes, 2 taps OK); long-use task 24 passes in 8.0 s |
+| 7 | Quest Log 0.3.0 | `ILocaleManager` was not published; `getApplicationLocales()` threw NPE | Publish raw `LocaleService` for `android.app.ILocaleManager` codes 1..5 with empty app `LocaleList`, `en-US` system locales, and null override config (`7ae82ba53`); regenerate `docs/MODULES.md` (`ac244f082`) | `getApplicationLocales()` NPE -> works (tree 9 nodes, 2 taps OK) |
+| 8 | Messages 1.0.10 | `REQUEST_ROLE` had no activity | Add `com.android.permissioncontroller.role.ui.RequestRoleActivity` and manifest filter; return `RESULT_CANCELED` and finish (`285f5b9d7`) | Crash/no activity -> works (tree 5 nodes, 2 taps OK) |
+| 9 | XScreenSaver 6.09 | App crashes with `LOOPER_THREW` / `ActivityNotFoundException: LIVE_WALLPAPER_CHOOSER`; ACOS reported `NO_FRESH_FRAME` with `infra_timeout` because a settled tap with no C1 buffer returned before checking the guest crash record | Tap `Ok(None)` branch polls child/crash record up to 150 ms, then calls `guest_exit_reply` and ends the session if the guest ended or crashed; CLI maps to `APP_CRASHED`/`app_crash` with `guest_crash_detail`; compat runner tap failure uses `classify` (`7ae96eac6`) | `degraded/NO_FRESH_FRAME` (`infra_timeout`) -> `crash/APP_CRASHED`, failure class `android.content.ActivityNotFoundException`, outer `java.lang.RuntimeException`; missing chooser is out of scope |
+| Extra | BabakPlayer 15 | Locale setter returned unsupported, so `setApplicationLocales` threw `UnsupportedOperationException` during ViewModel creation | `LocaleService` now stores application locales and override locale config (`42808c5e3`) | Crash `Cannot create an instance of class b7.c` -> works (tree 9 nodes, 2 taps OK) |
+
+Emulator differences:
+
+- Fcitx5: the emulator harness started `MainActivity` with a null intent action, so `processIntent` skipped `SetupActivity`. ACOS sends the launcher `MAIN` action, so `SetupActivity` appears. The task now taps `SKIP` in setup and after the later relaunch.
+- Track Work Time: the emulator task uses DocumentsUI (`Documents`, `USE THIS FOLDER`, `ALLOW`, `NO`). ACOS has no DocumentsUI; the runner `pick_tree` step answers the captured `ACTION_OPEN_DOCUMENT_TREE` for `/storage/emulated/0/Documents` through `intents pick_tree`. No check is skipped.
+- Fast Draw: the emulator runner does not require strict settle; the app continuously invalidates the tab icons on both devices. ACOS strict settle correctly reports `traversal`.
+- Chess Clock: the emulator tree also shows the ticking clock; ACOS strict settle correctly reports `queue`.
+- Mobapp Game: the emulator's only tappable node was the system immersive cling `Got it`; the final emulator tree has 4 non-clickable nodes. ACOS has the same canvas-only content with no tappable nodes.
+
+Open points after the last pass:
+
+- Fast Draw remains degraded `OBSERVATION_UNSETTLED (traversal)` because the app invalidates its tab icons on every draw; the launch blocker is fixed and settle rules are unchanged.
+- Chess Clock remains degraded `OBSERVATION_UNSETTLED (queue)` because the app ticks every second; long-use task 5 passes.
+- Mobapp Game remains `launched` with no tappable targets because the app is canvas-only; no product fix.
+- XScreenSaver is now reported as `crash/APP_CRASHED`; the missing `LIVE_WALLPAPER_CHOOSER` activity is out of scope.
+- Poop Log, Komelia, OssWallet, and 2048 Open Fun Game are left out per the task brief.
+
 ## Picker and manifest
 
 - Seed: `20261228`.

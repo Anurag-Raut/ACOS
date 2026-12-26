@@ -1223,6 +1223,129 @@ impl ServiceObject for RestrictionsService {
 }
 
 // ---------------------------------------------------------------------------
+// ILocaleManager ("locale")
+// ---------------------------------------------------------------------------
+
+/// Descriptor of `android.app.ILocaleManager`.
+pub const LOCALE_DESCRIPTOR: &str = "android.app.ILocaleManager";
+const LOCALE_SET_APPLICATION_LOCALES: u32 = 1;
+const LOCALE_GET_APPLICATION_LOCALES: u32 = 2;
+const LOCALE_GET_SYSTEM_LOCALES: u32 = 3;
+const LOCALE_SET_OVERRIDE_LOCALE_CONFIG: u32 = 4;
+const LOCALE_GET_OVERRIDE_LOCALE_CONFIG: u32 = 5;
+const LOCALE_SYSTEM_LOCALES: &str = "en-US";
+
+/// `android.app.ILocaleManager`: no app-specific locale is set by default.
+#[derive(Debug, Default)]
+pub struct LocaleService {
+    application_locales: HashMap<(String, i32), String>,
+    override_configs: HashMap<(String, i32), (i32, Option<String>)>,
+}
+
+impl LocaleService {
+    /// New handler.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl ServiceObject for LocaleService {
+    fn call(
+        &mut self,
+        interface: &str,
+        method: &MethodInfo,
+        _args: &[Value],
+    ) -> Result<CallResult> {
+        Err(unsupported(interface, method))
+    }
+
+    fn raw_transact(
+        &mut self,
+        interface: &str,
+        code: u32,
+        data: &mut acos_parcel::Parcel,
+        reply: &mut acos_parcel::Parcel,
+    ) -> Result<bool> {
+        if interface != LOCALE_DESCRIPTOR {
+            return Ok(false);
+        }
+        match code {
+            LOCALE_SET_APPLICATION_LOCALES => {
+                let package = data.read_string16()?.unwrap_or_default();
+                let user = data.read_int32()?;
+                let locales = if data.read_int32()? != 0 {
+                    data.read_string8()?.unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let _from_delegate = data.read_bool()?;
+                self.application_locales.insert((package, user), locales);
+                crate::exception::write_no_exception(reply);
+                Ok(true)
+            }
+            LOCALE_GET_APPLICATION_LOCALES => {
+                let package = data.read_string16()?.unwrap_or_default();
+                let user = data.read_int32()?;
+                let locales = self
+                    .application_locales
+                    .get(&(package, user))
+                    .map(String::as_str)
+                    .unwrap_or("");
+                crate::exception::write_no_exception(reply);
+                reply.write_int32(1);
+                reply.write_string8(locales)?;
+                Ok(true)
+            }
+            LOCALE_GET_SYSTEM_LOCALES => {
+                crate::exception::write_no_exception(reply);
+                reply.write_int32(1);
+                reply.write_string8(LOCALE_SYSTEM_LOCALES)?;
+                Ok(true)
+            }
+            LOCALE_SET_OVERRIDE_LOCALE_CONFIG => {
+                let package = data.read_string16()?.unwrap_or_default();
+                let user = data.read_int32()?;
+                if data.read_int32()? != 0 {
+                    let status = data.read_int32()?;
+                    let locales = if data.read_int32()? != 0 {
+                        data.read_string8()?
+                    } else {
+                        None
+                    };
+                    self.override_configs
+                        .insert((package, user), (status, locales));
+                } else {
+                    self.override_configs.remove(&(package, user));
+                }
+                crate::exception::write_no_exception(reply);
+                Ok(true)
+            }
+            LOCALE_GET_OVERRIDE_LOCALE_CONFIG => {
+                let package = data.read_string16()?.unwrap_or_default();
+                let user = data.read_int32()?;
+                crate::exception::write_no_exception(reply);
+                if let Some((status, locales)) = self.override_configs.get(&(package, user)) {
+                    reply.write_int32(1);
+                    reply.write_int32(*status);
+                    match locales {
+                        Some(tags) => {
+                            reply.write_int32(1);
+                            reply.write_string8(tags)?;
+                        }
+                        None => reply.write_int32(0),
+                    }
+                } else {
+                    reply.write_int32(0);
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // IDeviceIdleController ("deviceidle")
 // ---------------------------------------------------------------------------
 
@@ -2513,6 +2636,103 @@ mod tests {
             )[0],
             Value::Int(MAX_SHORTCUTS_PER_ACTIVITY)
         );
+    }
+
+    #[test]
+    fn locale_service_returns_an_empty_locale_list_for_the_app() {
+        let mut service = LocaleService::new();
+        let mut data = Parcel::new();
+        data.write_string16("de.huppke.questlog").unwrap();
+        data.write_int32(0);
+        data.set_data_position(0);
+        let mut reply = Parcel::new();
+        assert!(service
+            .raw_transact(LOCALE_DESCRIPTOR, LOCALE_GET_APPLICATION_LOCALES, &mut data, &mut reply)
+            .unwrap());
+        reply.set_data_position(0);
+        assert_eq!(reply.read_int32().unwrap(), 0);
+        assert_eq!(reply.read_int32().unwrap(), 1);
+        assert_eq!(reply.read_string8().unwrap(), Some(String::new()));
+        let mut empty = Parcel::new();
+        let mut reply2 = Parcel::new();
+        assert!(service
+            .raw_transact(LOCALE_DESCRIPTOR, LOCALE_GET_SYSTEM_LOCALES, &mut empty, &mut reply2)
+            .unwrap());
+        reply2.set_data_position(0);
+        assert_eq!(reply2.read_int32().unwrap(), 0);
+        assert_eq!(reply2.read_int32().unwrap(), 1);
+        assert_eq!(reply2.read_string8().unwrap(), Some("en-US".into()));
+    }
+
+    #[test]
+    fn locale_service_stores_application_locales_and_override_config() {
+        let mut service = LocaleService::new();
+        let mut set = Parcel::new();
+        set.write_string16("com.cocode.babakplayer").unwrap();
+        set.write_int32(0);
+        set.write_int32(1);
+        set.write_string8("de-DE").unwrap();
+        set.write_bool(false);
+        set.set_data_position(0);
+        let mut reply = Parcel::new();
+        assert!(service
+            .raw_transact(LOCALE_DESCRIPTOR, LOCALE_SET_APPLICATION_LOCALES, &mut set, &mut reply)
+            .unwrap());
+        reply.set_data_position(0);
+        assert_eq!(reply.read_int32().unwrap(), 0);
+
+        let mut get = Parcel::new();
+        get.write_string16("com.cocode.babakplayer").unwrap();
+        get.write_int32(0);
+        get.set_data_position(0);
+        let mut reply = Parcel::new();
+        assert!(service
+            .raw_transact(LOCALE_DESCRIPTOR, LOCALE_GET_APPLICATION_LOCALES, &mut get, &mut reply)
+            .unwrap());
+        reply.set_data_position(0);
+        assert_eq!(reply.read_int32().unwrap(), 0);
+        assert_eq!(reply.read_int32().unwrap(), 1);
+        assert_eq!(reply.read_string8().unwrap(), Some("de-DE".into()));
+
+        let mut set_config = Parcel::new();
+        set_config.write_string16("com.cocode.babakplayer").unwrap();
+        set_config.write_int32(0);
+        set_config.write_int32(1);
+        set_config.write_int32(0);
+        set_config.write_int32(1);
+        set_config.write_string8("en-US,de-DE").unwrap();
+        set_config.set_data_position(0);
+        let mut reply = Parcel::new();
+        assert!(service
+            .raw_transact(
+                LOCALE_DESCRIPTOR,
+                LOCALE_SET_OVERRIDE_LOCALE_CONFIG,
+                &mut set_config,
+                &mut reply,
+            )
+            .unwrap());
+        reply.set_data_position(0);
+        assert_eq!(reply.read_int32().unwrap(), 0);
+
+        let mut get_config = Parcel::new();
+        get_config.write_string16("com.cocode.babakplayer").unwrap();
+        get_config.write_int32(0);
+        get_config.set_data_position(0);
+        let mut reply = Parcel::new();
+        assert!(service
+            .raw_transact(
+                LOCALE_DESCRIPTOR,
+                LOCALE_GET_OVERRIDE_LOCALE_CONFIG,
+                &mut get_config,
+                &mut reply,
+            )
+            .unwrap());
+        reply.set_data_position(0);
+        assert_eq!(reply.read_int32().unwrap(), 0);
+        assert_eq!(reply.read_int32().unwrap(), 1);
+        assert_eq!(reply.read_int32().unwrap(), 0);
+        assert_eq!(reply.read_int32().unwrap(), 1);
+        assert_eq!(reply.read_string8().unwrap(), Some("en-US,de-DE".into()));
     }
 
     #[test]

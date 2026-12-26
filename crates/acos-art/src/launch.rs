@@ -1305,6 +1305,7 @@ fn spawn_secondary(
         fs::create_dir_all(spec.run_root.join(sub))?;
     }
     let app_dir = crate::session_data::create_dir_nofollow(&shared.app_data, &spec.package)?;
+    let _ = crate::session_data::create_device_protected_dir(&shared.app_data, &spec.package)?;
     if spec.layout.abi == acos_apk::ARM64_ABI {
         fs::create_dir_all(app_dir.join("code_cache"))?;
     }
@@ -2925,6 +2926,7 @@ pub(crate) fn launch_session(
         let _ = fs::remove_file(staging.join(stale));
     }
     let package_dir = crate::session_data::create_dir_nofollow(&app_data, &package)?;
+    let _ = crate::session_data::create_device_protected_dir(&app_data, &package)?;
     if primary_translated {
         fs::create_dir_all(package_dir.join("code_cache"))?;
     }
@@ -2941,6 +2943,7 @@ pub(crate) fn launch_session(
     // package gets, so its own `dataDir` exists before it runs.
     for extra in &extras {
         let extra_dir = crate::session_data::create_dir_nofollow(&app_data, &extra.package)?;
+        let _ = crate::session_data::create_device_protected_dir(&app_data, &extra.package)?;
         if extra.layout.abi == acos_apk::ARM64_ABI {
             fs::create_dir_all(extra_dir.join("code_cache"))?;
         }
@@ -18089,6 +18092,43 @@ fn interactive_serve(
                     }
                     Ok(Some(capture)) => capture,
                     Ok(None) => {
+                        let crash_deadline = Instant::now() + Duration::from_millis(150);
+                        let (status, crashed) = loop {
+                            let status = child.try_wait().ok().flatten();
+                            let crashed = probe_state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .guest_launch
+                                .get(&0)
+                                .is_some_and(|record| record.instance == 0);
+                            if status.is_some() || crashed || Instant::now() >= crash_deadline {
+                                break (status, crashed);
+                            }
+                            std::thread::sleep(Duration::from_millis(2));
+                        };
+                        if status.is_some() || crashed {
+                            let reply = guest_exit_reply(
+                                cmd,
+                                format!(
+                                    "the guest ended after the gesture with no C1 buffer (status {})",
+                                    status
+                                        .map(|s| s.to_string())
+                                        .unwrap_or_else(|| "none".to_string())
+                                ),
+                                probe_state,
+                                status,
+                                serde_json::json!({
+                                    "gesture": {"seqs": injected.seqs, "token": format!("{:#x}", injected.token.0)},
+                                }),
+                            );
+                            protocol_write(&reply);
+                            evidence.push(reply);
+                            write_session_evidence(out, &evidence);
+                            return Ok(SessionEnd {
+                                status,
+                                clean: false,
+                            });
+                        }
                         let reply = serde_json::json!({
                             "ok": false, "cmd": cmd, "code": "NO_FRESH_FRAME",
                             "error": "the guest reported a new frame but C1 stored no buffer",

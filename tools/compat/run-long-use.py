@@ -58,6 +58,8 @@ def parse_action(text):
         return {"raw": text, "op": "launch"}
     if name == "wait" and len(tokens) == 2:
         return {"raw": text, "op": "wait", "seconds": float(tokens[1])}
+    if name == "pick_tree" and len(tokens) == 2:
+        return {"raw": text, "op": "pick_tree", "path": tokens[1]}
     if name == "type" and len(tokens) == 2:
         return {"raw": text, "op": "type", "value": tokens[1]}
     if name == "key" and len(tokens) == 2 and tokens[1] == "back":
@@ -562,6 +564,15 @@ def run_action(acos, env, action, nodes):
         if not ok:
             return False, "%s: %s" % (code, one_line(message or err))
         return True, "session reset scope task"
+    if op == "pick_tree":
+        _rc, envelope, err, timed_out = run_cli(
+            acos, ["session", "ctl", "--session", SESSION, "--module", "intents",
+                   "--op", "pick_tree", "--args", json.dumps({"path": action["path"]}),
+                   "--json"], env)
+        ok, code, message = env_status(envelope, timed_out)
+        if not ok:
+            return False, "%s: %s" % (code, one_line(message or err))
+        return True, "picked tree %r" % action["path"]
     if op == "type":
         return type_text(acos, env, action["value"])
     if op == "key":

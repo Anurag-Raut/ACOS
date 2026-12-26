@@ -2479,7 +2479,7 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
             ok, code, message = env_status(tap_env, tap_to)
             if not ok:
                 record_envelope(evidence, tap_env, code, message or tap_err)
-                final_result = "hang" if classify(code, message, "degraded") == "hang" else "degraded"
+                final_result = classify(code, message, "degraded")
                 return final_result, code, one_line(message or tap_err)
             taps += 1
             if taps == 2:
