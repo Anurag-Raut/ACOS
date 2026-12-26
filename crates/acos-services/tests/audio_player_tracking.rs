@@ -217,11 +217,12 @@ fn core_tracks_two_players_updates_and_releases() {
     let mut device = build_player_event(piid1, PLAYER_UPDATE_DEVICE_ID, 9);
     transact_oneway(&mut host, binder, TX_PLAYER_EVENT, &mut device).unwrap();
 
-    // Unsupported playerEvent updates must fail honestly instead of returning success.
     let mut port_upd = build_player_event(piid2, PLAYER_UPDATE_PORT_ID, 12);
-    let err = transact_oneway(&mut host, binder, TX_PLAYER_EVENT, &mut port_upd)
-        .expect_err("PLAYER_UPDATE_PORT_ID is unsupported");
-    assert!(matches!(err, ServiceError::UnsupportedAndroidApi { code: TX_PLAYER_EVENT, .. }));
+    transact_oneway(&mut host, binder, TX_PLAYER_EVENT, &mut port_upd).unwrap();
+    let mut muted_upd = build_player_event(piid2, 7, 16);
+    transact_oneway(&mut host, binder, TX_PLAYER_EVENT, &mut muted_upd).unwrap();
+    let mut format_upd = build_player_event(piid2, 8, 0);
+    transact_oneway(&mut host, binder, TX_PLAYER_EVENT, &mut format_upd).unwrap();
 
     // Core silent service must not fake active playback after PLAYER_STATE_STARTED.
     assert!(!is_music_active(&mut host, binder));
@@ -469,10 +470,7 @@ fn attached_media_playback_uses_shared_player_decoder_and_tracks_by_owner() {
             Err(ServiceError::BadRequest { .. })
         ));
         let mut port_upd = build_player_event(piid1, PLAYER_UPDATE_PORT_ID, 2);
-        assert!(matches!(
-            transact_oneway(&mut host, binder, TX_PLAYER_EVENT, &mut port_upd),
-            Err(ServiceError::UnsupportedAndroidApi { code: TX_PLAYER_EVENT, .. })
-        ));
+        transact_oneway(&mut host, binder, TX_PLAYER_EVENT, &mut port_upd).unwrap();
     }
 
     // Attached playback must not report music active solely from playerEvent.
@@ -503,4 +501,194 @@ fn attached_media_playback_uses_shared_player_decoder_and_tracks_by_owner() {
         .control(&mut host, "media.playback", "status", &json!({}))
         .unwrap();
     assert_eq!(status["fidelity"], "stub");
+}
+
+
+fn transact_call(
+    host: &mut ServiceHost,
+    binder: BinderId,
+    name: &str,
+    args: &[acos_services::value::Value],
+) -> Result<Vec<acos_services::value::Value>, ServiceError> {
+    let method = host.method(AUDIO_DESC, name).expect("method").clone();
+    let mut data =
+        acos_services::codec::build_request(AUDIO_DESC, &method, args).expect("build request");
+    data.set_data_position(0);
+    let mut reply = Parcel::new();
+    host.transact(binder, method.code, &mut data, &mut reply, 0)?;
+    reply.set_data_position(0);
+    acos_services::codec::parse_reply(AUDIO_DESC, &method, &mut reply)
+}
+
+fn attributes_value(usage: i32, content_type: i32, flags: i32) -> acos_services::value::Value {
+    use acos_services::value::{Parcelable, Value};
+    Value::TypedObject(Parcelable::ordered(
+        "android.media.AudioAttributes",
+        vec![
+            Value::Int(usage),
+            Value::Int(content_type),
+            Value::Int(-1),
+            Value::Int(flags),
+            Value::Int(0),
+            Value::StringArray(Some(Vec::new())),
+            Value::Cond {
+                present: false,
+                values: Vec::new(),
+            },
+        ],
+    ))
+}
+
+#[test]
+fn core_reports_tracked_playback_configurations_by_privilege() {
+    use acos_services::value::{Parcelable, Value};
+
+    let mut host = ServiceHost::standard();
+    let binder = audio_service_binder(&mut host);
+    let (piid1, piid2) = {
+        let _owner = IdentityGuard::push(10_192, 2001);
+        let mut req1 = build_track_player(
+            PLAYER_TYPE_JAM_MEDIAPLAYER,
+            1,
+            2,
+            false,
+            Some(BinderId(0x511)),
+            42,
+        );
+        let piid1 = transact_track_player(&mut host, binder, &mut req1);
+        let mut req2 = build_track_player(
+            PLAYER_TYPE_JAM_SOUNDPOOL,
+            13,
+            4,
+            true,
+            Some(BinderId(0x512)),
+            0,
+        );
+        let piid2 = transact_track_player(&mut host, binder, &mut req2);
+        let mut started = build_player_event(piid1, PLAYER_STATE_STARTED, 7);
+        transact_oneway(&mut host, binder, TX_PLAYER_EVENT, &mut started).unwrap();
+        (piid1, piid2)
+    };
+
+    let unprivileged = {
+        let _caller = IdentityGuard::push(10_500, 5001);
+        transact_call(&mut host, binder, "getActivePlaybackConfigurations", &[]).unwrap()
+    };
+    let Value::List(Some(items)) = &unprivileged[0] else {
+        panic!("expected typed list, got {:?}", unprivileged);
+    };
+    assert_eq!(items.len(), 1, "only the started player is public");
+    let Value::Parcelable(Parcelable::Ordered { values, .. }) = &items[0] else {
+        panic!("expected AudioPlaybackConfiguration payload");
+    };
+    assert_eq!(values[0], Value::Int(piid1));
+    assert_eq!(values[1], Value::Int(0));
+    assert_eq!(values[2], Value::Int(0));
+    assert_eq!(values[3], Value::Int(-1));
+    assert_eq!(values[4], Value::Int(-1));
+    assert_eq!(values[5], Value::Int(-1));
+    assert_eq!(values[6], Value::Int(PLAYER_STATE_STARTED));
+    let Value::Parcelable(Parcelable::Ordered { values: attrs, .. }) = &values[7] else {
+        panic!("expected AudioAttributes");
+    };
+    assert_eq!(attrs[0], Value::Int(1));
+    assert_eq!(attrs[1], Value::Int(2));
+    assert_eq!(attrs[2], Value::Int(-1));
+    assert_eq!(attrs[3], Value::Int(0x800));
+    assert_eq!(attrs[4], Value::Int(0));
+    assert_eq!(attrs[5], Value::StringArray(Some(Vec::new())));
+    assert!(matches!(attrs[6], Value::Cond { present: false, .. }));
+    assert_eq!(values[8], Value::Binder(None));
+    assert_eq!(values[9], Value::Int(0));
+    assert_eq!(values[10], Value::Bool(false));
+    assert_eq!(values[11], Value::Int(0));
+    assert_eq!(values[12], Value::Int(0));
+
+    let privileged = {
+        let _caller = IdentityGuard::push(1000, 5002);
+        transact_call(&mut host, binder, "getActivePlaybackConfigurations", &[]).unwrap()
+    };
+    let Value::List(Some(items)) = &privileged[0] else {
+        panic!("expected typed list, got {:?}", privileged);
+    };
+    assert_eq!(items.len(), 2, "privileged callers see every player");
+    let Value::Parcelable(Parcelable::Ordered { values, .. }) = &items[0] else {
+        panic!("expected AudioPlaybackConfiguration payload");
+    };
+    assert_eq!(values[0], Value::Int(piid1));
+    assert_eq!(values[1], Value::Int(7));
+    assert_eq!(values[2], Value::Int(0));
+    assert_eq!(values[3], Value::Int(PLAYER_TYPE_JAM_MEDIAPLAYER));
+    assert_eq!(values[4], Value::Int(10_192));
+    assert_eq!(values[5], Value::Int(2001));
+    assert_eq!(values[6], Value::Int(PLAYER_STATE_STARTED));
+    assert_eq!(values[8], Value::Binder(Some(BinderId(0x511))));
+    assert_eq!(values[9], Value::Int(42));
+    let Value::Parcelable(Parcelable::Ordered { values, .. }) = &items[1] else {
+        panic!("expected AudioPlaybackConfiguration payload");
+    };
+    assert_eq!(values[0], Value::Int(piid2));
+    assert_eq!(values[6], Value::Int(1));
+}
+
+#[test]
+fn core_audio_queries_return_typed_lists_and_enforce_permissions() {
+    use acos_services::value::Value;
+
+    let mut host = ServiceHost::standard();
+    let binder = audio_service_binder(&mut host);
+
+    {
+        let _caller = IdentityGuard::push(10_500, 5003);
+        let reply = transact_call(&mut host, binder, "getActiveRecordingConfigurations", &[])
+            .expect("recording configurations");
+        assert_eq!(reply, vec![Value::List(Some(Vec::new()))]);
+    }
+
+    let attrs = attributes_value(1, 2, 0);
+    {
+        let _caller = IdentityGuard::push(10_500, 5004);
+        let error = transact_call(&mut host, binder, "getDevicesForAttributes", &[attrs.clone()])
+            .expect_err("missing audio routing permissions");
+        assert!(
+            matches!(error, ServiceError::Android { code: -1, ref message } if message == "Missing MODIFY_AUDIO_ROUTING or QUERY_AUDIO_STATE permissions"),
+            "{error:?}"
+        );
+        let reply = transact_call(
+            &mut host,
+            binder,
+            "getDevicesForAttributesUnprotected",
+            &[attrs.clone()],
+        )
+        .expect("unprotected query");
+        assert_eq!(reply, vec![Value::List(Some(Vec::new()))]);
+        let error = transact_call(
+            &mut host,
+            binder,
+            "getDevicesForAttributesUnprotected",
+            &[Value::TypedObject(acos_services::value::Parcelable::Null)],
+        )
+        .expect_err("null attributes");
+        assert_eq!(
+            error.exception_code(),
+            acos_services::exception::EX_NULL_POINTER
+        );
+    }
+    {
+        let _caller = IdentityGuard::push(1000, 5005);
+        let reply = transact_call(&mut host, binder, "getDevicesForAttributes", &[attrs])
+            .expect("privileged query");
+        assert_eq!(reply, vec![Value::List(Some(Vec::new()))]);
+        let error = transact_call(
+            &mut host,
+            binder,
+            "getDevicesForAttributes",
+            &[Value::TypedObject(acos_services::value::Parcelable::Null)],
+        )
+        .expect_err("null attributes");
+        assert_eq!(
+            error.exception_code(),
+            acos_services::exception::EX_NULL_POINTER
+        );
+    }
 }
