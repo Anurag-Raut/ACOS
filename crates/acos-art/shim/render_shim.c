@@ -1298,7 +1298,7 @@ static void* acos_media_bridge(int use) {
                      ACOS_SWCODEC_LIBS);
             set_paths(paths);
         }
-        __system_property_set("debug.stagefright.c2-poolmask", "655360");
+        __system_property_set("debug.stagefright.c2-poolmask", "917504");
         __system_property_set("media.stagefright.extractremote", "false");
         bridge = dlopen(ACOS_MEDIA_BRIDGE, RTLD_NOW | RTLD_GLOBAL);
         if (!bridge) LOG("media bridge: %s", dlerror());
