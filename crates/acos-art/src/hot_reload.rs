@@ -649,3 +649,107 @@ fn remove_dir(dir: &Path) -> Result<()> {
         _ => Ok(()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Outcome = std::result::Result<Changes, (&'static str, String)>;
+
+    /// Compare two fixture APKs. `None` is a counted skip.
+    fn compare_builds(old: &str, new: &str) -> Option<Outcome> {
+        let open = |name: &str| {
+            let path = acos_test_support::repo_root().join(format!("fixtures/build/apps/{name}.apk"));
+            acos_test_support::require_prereq(
+                path.exists(),
+                "hot_reload compare",
+                &format!("{name}.apk is missing: run ACOS_APP_ONLY=hot-reload (and hello-views) tools/build/build-apps.sh"),
+            )?;
+            Some(Apk::open(&path).unwrap())
+        };
+        Some(compare(&open(old)?, &open(new)?))
+    }
+
+    fn assert_changes(old: &str, new: &str, classes: &[(&str, ClassChange)], added: usize, resources: bool) {
+        let Some(outcome) = compare_builds(old, new) else { return };
+        let changes = outcome.unwrap();
+        let found: Vec<(&str, ClassChange)> = changes
+            .classes
+            .iter()
+            .map(|c| (c.name.as_str(), c.change.clone()))
+            .collect();
+        assert_eq!(found, classes, "{old} -> {new}");
+        assert_eq!(changes.classes_added, added, "{old} -> {new}");
+        assert_eq!(changes.resources_changed > 0, resources, "{old} -> {new}");
+        assert_eq!(changes.restart, None, "{old} -> {new}");
+        for class in &changes.classes {
+            let dex = DexFile::parse(class.dex.clone()).unwrap();
+            assert_eq!(dex.class_defs().len(), 1);
+            let descriptor = dex.type_descriptor(dex.class_defs()[0].class_idx).unwrap();
+            assert_eq!(java_name(descriptor), class.name);
+        }
+    }
+
+    const GREETER: &str = "dev.acos.fixtures.hotreload.Greeter";
+
+    #[test]
+    fn a_compare_names_each_kind_of_change() {
+        assert_changes("hot-reload-base", "hot-reload-base", &[], 0, false);
+        assert_changes("hot-reload-base", "hot-reload-body", &[(GREETER, ClassChange::Body)], 0, false);
+        assert_changes("hot-reload-base", "hot-reload-members", &[(GREETER, ClassChange::Structural)], 1, false);
+        assert_changes("hot-reload-base", "hot-reload-resources", &[], 0, true);
+        assert_changes("hot-reload-base", "hot-reload-all", &[(GREETER, ClassChange::Structural)], 1, true);
+    }
+
+    #[test]
+    fn a_removed_member_and_a_changed_manifest_start_the_app_again() {
+        if let Some(outcome) = compare_builds("hot-reload-members", "hot-reload-body") {
+            let changes = outcome.unwrap();
+            assert!(
+                matches!(&changes.classes[0].change, ClassChange::Restart(why) if why.contains("was removed")),
+                "{:?}", changes.classes[0].change
+            );
+        }
+        if let Some(outcome) = compare_builds("hot-reload-base", "hot-reload-manifest") {
+            assert_eq!(outcome.unwrap().restart.as_deref(), Some("AndroidManifest.xml changed"));
+        }
+    }
+
+    #[test]
+    fn another_signer_or_package_is_refused() {
+        for (new, code) in [
+            ("hot-reload-other-signer", "SIGNATURE_MISMATCH"),
+            ("hello-views", "PACKAGE_MISMATCH"),
+        ] {
+            if let Some(outcome) = compare_builds("hot-reload-base", new) {
+                assert_eq!(outcome.unwrap_err().0, code);
+            }
+        }
+    }
+
+    #[test]
+    fn a_loaded_class_takes_only_changes_that_art_supports() {
+        let class = |header: &str, fields: &[(&str, u32)], initializer: &[u8], body: &[u8]| Shape {
+            header: header.into(),
+            fields: fields.iter().map(|(name, flags)| (name.to_string(), *flags)).collect(),
+            methods: BTreeMap::new(),
+            initializer: initializer.to_vec(),
+            body: body.to_vec(),
+        };
+        let old = class("A", &[("f", 1)], b"i", b"b");
+        assert_eq!(class_change(&old, &class("A", &[("f", 1)], b"i", b"c")), ClassChange::Body);
+        assert_eq!(
+            class_change(&old, &class("A", &[("f", 1), ("g", 1)], b"i", b"b")),
+            ClassChange::Structural
+        );
+        for (new, why) in [
+            (class("B", &[("f", 1)], b"i", b"b"), "superclass"),
+            (class("A", &[], b"i", b"b"), "field f was removed"),
+            (class("A", &[("f", 2)], b"i", b"b"), "modifiers of the field f"),
+            (class("A", &[("f", 1)], b"j", b"b"), "static initializer"),
+        ] {
+            let change = class_change(&old, &new);
+            assert!(matches!(&change, ClassChange::Restart(r) if r.contains(why)), "{change:?}");
+        }
+    }
+}
