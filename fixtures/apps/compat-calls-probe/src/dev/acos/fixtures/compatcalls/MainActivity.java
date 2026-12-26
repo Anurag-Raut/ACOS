@@ -5,12 +5,16 @@ import android.app.ActivityManager;
 import android.app.AppOpsManager;
 import android.content.ComponentName;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.content.pm.ProviderInfo;
 import android.graphics.Rect;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.os.Binder;
+import android.os.Debug;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
@@ -19,10 +23,13 @@ import android.os.Process;
 import android.os.UserManager;
 import android.os.storage.StorageManager;
 import android.os.storage.StorageVolume;
+import android.telephony.PhoneStateListener;
+import android.telephony.TelephonyManager;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.system.OsConstants;
 import android.util.Log;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.TextView;
 
 import java.io.File;
@@ -51,6 +58,8 @@ public class MainActivity extends Activity {
             "dev.acos.fixtures.compatcalls.STORAGE_PROBE";
     private static final String ACTION_STDIO_DUP2_REDIRECT =
             "dev.acos.fixtures.compatcalls.STDIO_DUP2_REDIRECT";
+    private static final String ACTION_SDK_GAP_QUERIES =
+            "dev.acos.fixtures.compatcalls.SDK_GAP_QUERIES";
     private static final String EXTRA_STORAGE_SECONDARY = "storage_secondary";
     private static final String STORAGE_MARKER_NAME = "latest.log";
     private static final byte[] STORAGE_MARKER =
@@ -83,6 +92,11 @@ public class MainActivity extends Activity {
         if (getIntent() != null
                 && ACTION_STDIO_DUP2_REDIRECT.equals(getIntent().getAction())) {
             runStdioDup2Probe((TextView) findViewById(R.id.tasks_report));
+            return;
+        }
+        if (getIntent() != null
+                && ACTION_SDK_GAP_QUERIES.equals(getIntent().getAction())) {
+            checkSdkGapQueries((TextView) findViewById(R.id.tasks_report));
             return;
         }
         if (getIntent() != null
@@ -651,6 +665,93 @@ public class MainActivity extends Activity {
                 });
             }
         }, "prefs-apply-worker").start();
+    }
+
+    private void checkSdkGapQueries(TextView out) {
+        try {
+            ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+            Debug.MemoryInfo[] infos = am.getProcessMemoryInfo(new int[]{Process.myPid(), 0});
+            boolean memorySelf = infos != null && infos.length == 2
+                    && infos[0] != null && infos[0].getTotalPss() > 0;
+            boolean memoryZero = infos != null && infos.length == 2
+                    && infos[1] != null && infos[1].getTotalPss() == 0;
+            Object starts = ActivityManager.class
+                    .getMethod("getHistoricalProcessStartReasons", int.class)
+                    .invoke(am, 0);
+            boolean startsEmpty = starts instanceof List && ((List<?>) starts).isEmpty();
+            InputMethodManager imm =
+                    (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+            boolean stylus = imm != null && imm.isStylusHandwritingAvailable();
+            PackageManager pm = getPackageManager();
+            PackageInfo info = pm.getPackageInfo(getPackageName(), PackageManager.GET_SIGNATURES);
+            byte[] cert = info.signatures.length == 1
+                    ? info.signatures[0].toByteArray() : new byte[0];
+            byte[] wrong = new byte[cert.length];
+            for (int i = 0; i < cert.length; i++) {
+                wrong[i] = (byte) (cert[i] ^ 0xff);
+            }
+            boolean signCert = cert.length > 0
+                    && pm.hasSigningCertificate(getPackageName(), cert,
+                            PackageManager.CERT_INPUT_RAW_X509);
+            boolean signWrong = !pm.hasSigningCertificate(getPackageName(), wrong,
+                    PackageManager.CERT_INPUT_RAW_X509);
+            boolean uidCert = cert.length > 0
+                    && pm.hasSigningCertificate(Process.myUid(), cert,
+                            PackageManager.CERT_INPUT_RAW_X509);
+            boolean uidWrong = !pm.hasSigningCertificate(Process.myUid(), wrong,
+                    PackageManager.CERT_INPUT_RAW_X509);
+            startService(new Intent(this, ProbeService.class));
+            List<ActivityManager.RunningServiceInfo> services = am.getRunningServices(50);
+            boolean ownService = false;
+            boolean scoped = services != null && !services.isEmpty();
+            if (services != null) {
+                for (ActivityManager.RunningServiceInfo serviceInfo : services) {
+                    ComponentName name = serviceInfo.service;
+                    if (name == null || !getPackageName().equals(name.getPackageName())) {
+                        scoped = false;
+                    }
+                    if (name != null
+                            && ProbeService.class.getName().equals(name.getClassName())
+                            && serviceInfo.started
+                            && (serviceInfo.flags
+                                    & ActivityManager.RunningServiceInfo.FLAG_STARTED) != 0
+                            && serviceInfo.uid == Process.myUid()) {
+                        ownService = true;
+                    }
+                }
+            }
+            stopService(new Intent(this, ProbeService.class));
+            TelephonyManager telephony =
+                    (TelephonyManager) getSystemService(Context.TELEPHONY_SERVICE);
+            int simState = telephony == null ? -1 : telephony.getSimState();
+            boolean iccPresent = telephony != null && telephony.hasIccCard();
+            boolean phoneListener = false;
+            if (telephony != null) {
+                PhoneStateListener listener = new PhoneStateListener() {};
+                telephony.listen(listener, PhoneStateListener.LISTEN_CALL_STATE);
+                telephony.listen(listener, PhoneStateListener.LISTEN_NONE);
+                phoneListener = true;
+            }
+            String report = "queries ok memory_self=" + memorySelf
+                    + " memory_zero=" + memoryZero
+                    + " starts_empty=" + startsEmpty
+                    + " stylus=" + stylus
+                    + " sign_cert=" + signCert
+                    + " sign_wrong=" + signWrong
+                    + " uid_cert=" + uidCert
+                    + " uid_wrong=" + uidWrong
+                    + " services_own=" + ownService
+                    + " services_scoped=" + scoped
+                    + " sim_absent=" + (simState == TelephonyManager.SIM_STATE_ABSENT)
+                    + " icc_absent=" + !iccPresent
+                    + " phone_listener=" + phoneListener;
+            Log.i(TAG, report);
+            out.setText(report);
+        } catch (Throwable t) {
+            String report = "queries FAIL " + t;
+            Log.e(TAG, report, t);
+            out.setText(report);
+        }
     }
 
     private static void flushMainLooper(Handler mainHandler) throws InterruptedException {

@@ -130,6 +130,7 @@ pub struct BoundService {
     pub package: String,
     /// Service class (fully qualified).
     pub class: String,
+    pub process_name: String,
     /// The host-minted service token (AOSP's `ServiceRecord.token`): the binder
     /// the app receives in `scheduleCreateService`/`scheduleBindService` and
     /// hands back in `publishService`.
@@ -349,9 +350,15 @@ impl HostServices {
             }
             return Ok(out);
         }
+        let process_name = if service_info.flags & crate::pms::FLAG_ISOLATED_PROCESS != 0 {
+            format!("{}:{}", service_info.process_name, service_info.name)
+        } else {
+            resolved.package.clone()
+        };
         let mut record = BoundService {
             package: resolved.package.clone(),
             class: resolved.class.clone(),
+            process_name,
             token: token_binder.0,
             connections: Vec::new(),
             created: false,
@@ -427,6 +434,7 @@ impl HostServices {
         let record = BoundService {
             package: resolved.package.clone(),
             class: resolved.class.clone(),
+            process_name: resolved.package.clone(),
             token: 0,
             connections: vec![ServiceConnection {
                 binder: connection,
@@ -527,12 +535,13 @@ impl HostServices {
     /// `ServiceInfo` (it owns the package manager) and then calls
     /// [`Self::assign_process`], so no lock is held across two hosts' state.
     #[must_use]
-    pub fn waiting_for_process(&self, package: &str) -> Vec<(String, String)> {
+    pub fn waiting_for_process(&self, package: &str, process_name: &str) -> Vec<(String, String)> {
         self.services
             .iter()
             .filter(|s| {
                 !s.host_owned
                     && s.package == package
+                    && s.process_name == process_name
                     && s.owner_tag.is_none()
                     && s.connections.iter().any(|c| c.auto_create)
             })
@@ -1171,7 +1180,7 @@ mod tests {
             "nothing to deliver before the process exists"
         );
         assert_eq!(
-            services.waiting_for_process("dev.acos.fixtures.procb"),
+            services.waiting_for_process("dev.acos.fixtures.procb", "dev.acos.fixtures.procb"),
             vec![(
                 "dev.acos.fixtures.procb".to_string(),
                 "dev.acos.fixtures.procb.EchoService".to_string()
@@ -1189,6 +1198,67 @@ mod tests {
             )
             .expect("flush");
         assert_eq!(flushed.len(), 2);
+    }
+
+    #[test]
+    fn isolated_service_bind_waits_only_for_its_own_process_name() {
+        let mut services = HostServices::new();
+        services.enabled = true;
+        let (mut info, app) = service_info();
+        info.name = "dev.acos.fixtures.procb.IsolatedService".into();
+        info.flags = crate::pms::FLAG_ISOLATED_PROCESS;
+        let mut resolved = resolved();
+        resolved.class = "dev.acos.fixtures.procb.IsolatedService".into();
+        let mut isolated_facts = IntentFacts::default();
+        isolated_facts.component = Some((
+            "dev.acos.fixtures.procb".into(),
+            "dev.acos.fixtures.procb.IsolatedService".into(),
+        ));
+        let out = services
+            .bind(
+                &resolved,
+                BinderId(0x0000_0200_0000_0003),
+                0x0000_0001_0000_0009,
+                &isolated_facts,
+                &info,
+                &app,
+                None,
+                true,
+            )
+            .expect("bind");
+        assert!(out.is_empty());
+        let isolated_name =
+            "dev.acos.fixtures.procb:dev.acos.fixtures.procb.IsolatedService";
+        assert!(services
+            .waiting_for_process("dev.acos.fixtures.procb", "dev.acos.fixtures.procb")
+            .is_empty());
+        assert_eq!(
+            services.waiting_for_process("dev.acos.fixtures.procb", isolated_name),
+            vec![(
+                "dev.acos.fixtures.procb".to_string(),
+                "dev.acos.fixtures.procb.IsolatedService".to_string()
+            )]
+        );
+        let flushed = services
+            .assign_process(
+                2,
+                0x0000_0002_0000_0002,
+                "dev.acos.fixtures.procb",
+                "dev.acos.fixtures.procb.IsolatedService",
+                &info,
+                &app,
+            )
+            .expect("assign");
+        assert_eq!(
+            flushed
+                .iter()
+                .map(|delivery| delivery.code)
+                .collect::<Vec<_>>(),
+            vec![SCHEDULE_CREATE_SERVICE, SCHEDULE_BIND_SERVICE]
+        );
+        assert!(flushed
+            .iter()
+            .all(|delivery| delivery.target.0 == 0x0000_0002_0000_0002));
     }
 
     #[test]
@@ -1493,7 +1563,7 @@ mod tests {
         assert!(services.holds_connection(0x0000_0001_0000_0007));
         assert!(!services.services[0].created);
         assert!(services
-            .waiting_for_process("dev.acos.fixtures.procb")
+            .waiting_for_process("dev.acos.fixtures.procb", "dev.acos.fixtures.procb")
             .is_empty());
         let flushed = services
             .assign_process(
@@ -1721,7 +1791,7 @@ mod tests {
             )
             .expect("plain bind");
         assert!(services
-            .waiting_for_process("dev.acos.fixtures.procb")
+            .waiting_for_process("dev.acos.fixtures.procb", "dev.acos.fixtures.procb")
             .is_empty());
         services
             .bind(
@@ -1737,7 +1807,7 @@ mod tests {
             .expect("auto bind of the same connection");
         assert_eq!(
             services
-                .waiting_for_process("dev.acos.fixtures.procb")
+                .waiting_for_process("dev.acos.fixtures.procb", "dev.acos.fixtures.procb")
                 .len(),
             1
         );

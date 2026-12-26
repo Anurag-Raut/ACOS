@@ -1,0 +1,67 @@
+version: 1
+name: webview-http-auth
+description: >-
+  HTTP authentication: onReceivedHttpAuthRequest receives host/realm and useHttpAuthUsernamePassword (true on first attempt, false after rejection), proceed authenticates, and cancel loads the 401 response.
+app: fixtures/build/apps/webview-api-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: network
+    profile: "off"
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+expectation_reason: >-
+  Starts the fixture's local HTTP server through the dev_server step to serve 401 Basic auth challenges.
+needs_env: [metro]
+budgets:
+  memory_mib: 768
+  wall_ms: 180000
+steps:
+  - dev_server:
+      op: start
+      project: fixtures/apps/webview-probe
+      node_modules: fixtures/apps/webview-probe/devserver
+      port: 18081
+      expose_to_guest: false
+      timeout_ms: 30000
+  - launch:
+      activity: dev.acos.fixtures.webviewapi/.MainActivity
+      extras: {arm: httpauth}
+      clear_state: true
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "auth 1 host=127.0.0.1 realm=Vault useStored=true"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "auth 2 host=127.0.0.1 realm=Vault useStored=false"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "auth finished http://127.0.0.1:18081/auth-secret"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "auth body \"secret ok ada\""}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "auth 3 host=127.0.0.1 realm=Locked useStored=true"}
+      timeout_ms: 20000
+  - wait_for:
+      selector: {text: {contains: "locked 401"}}
+      timeout_ms: 20000
+  - dev_server: {op: stop}
+  - assert_no_crash: {}

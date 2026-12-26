@@ -26,6 +26,7 @@
             exported: Some(true),
             launch_mode: None,
             process: None,
+            isolated_process: None,
             permission: None,
             foreground_service_type: None,
             grant_uri_permissions: None,
@@ -58,6 +59,7 @@
             screen_orientation: None,
             task_affinity: None,
             parent_activity_name: None,
+            split_name: None,
         };
         let declared = DeclaredComponent::from_apk("pkg", &component);
         let suffix = &declared.filters[0].paths;
@@ -78,6 +80,7 @@
             exported,
             launch_mode: None,
             process: None,
+            isolated_process: None,
             permission: None,
             foreground_service_type: None,
             grant_uri_permissions: None,
@@ -101,6 +104,7 @@
             screen_orientation: None,
             task_affinity: None,
             parent_activity_name: None,
+            split_name: None,
         };
         let exported =
             |e, n| DeclaredComponent::from_apk("pkg", &component(e, n)).exported;
@@ -176,6 +180,7 @@
             }],
             target_sdk: None,
             disabled: Default::default(),
+            component_splits: Default::default(),
         });
         db
     }
@@ -1567,6 +1572,7 @@
             providers: vec![],
             target_sdk: None,
             disabled: Default::default(),
+            component_splits: Default::default(),
         });
         state.manifests = db;
 
@@ -1708,6 +1714,7 @@
             providers: vec![],
             target_sdk: None,
             disabled: Default::default(),
+            component_splits: Default::default(),
         });
         state.manifests = db;
 
@@ -2026,6 +2033,7 @@
             providers: vec![],
             target_sdk: None,
             disabled: Default::default(),
+            component_splits: Default::default(),
         });
         state.manifests = db;
         state.register_receiver(
@@ -2156,6 +2164,7 @@
             providers: vec![],
             target_sdk: None,
             disabled: Default::default(),
+            component_splits: Default::default(),
         });
         state
     }
@@ -2655,6 +2664,7 @@
             providers: vec![],
             target_sdk: None,
             disabled: Default::default(),
+            component_splits: Default::default(),
         });
         assert_eq!(
             manifest_state
@@ -2817,6 +2827,7 @@
             providers: vec![],
             target_sdk: None,
             disabled: Default::default(),
+            component_splits: Default::default(),
         });
         state.intent_senders.bind_nodes(vec![730]);
         acos_parcel::registry::push_calling_identity(10_120, 81);

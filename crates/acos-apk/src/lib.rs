@@ -30,8 +30,12 @@ pub mod error;
 pub mod manifest;
 pub mod native;
 pub mod signing;
+pub mod splits;
 
-pub use apk::{AbiGate, Apk, ApkEntry, DexFile, NativeLib, HOST_ABI, SUPPORTED_ABIS};
+pub use apk::{
+    missing_arm64_component, AbiGate, AbiPolicy, Apk, ApkEntry, DexFile, NativeLib, ARM64_ABI,
+    HOST_ABI, NDK_TRANSLATION_PROXIES,
+};
 pub use arsc::{Config, ResValue, ResourceEntry, ResourcePackage, ResourceTable, TypeSpec};
 pub use axml::{TypedValue, XmlAttribute, XmlDocument, XmlNode};
 pub use error::{ApkError, Result};
@@ -41,3 +45,8 @@ pub use manifest::{
 };
 pub use native::{missing_native_libs, NativeLibWarning, NATIVE_LIB_MISSING, SYSTEM_LIBS};
 pub use signing::SigningInfo;
+pub use splits::{
+    build_split_dependencies, is_archive_path, resolve_package_inputs, validate_opened_apks,
+    validate_opened_apks_with_policy, validate_package_apks, validate_package_apks_with_policy,
+    PackageApks, ResolvedPackageApks, SplitChoice, SplitInfo, SplitSelector,
+};

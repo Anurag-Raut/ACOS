@@ -235,6 +235,96 @@ pub(crate) fn caller_owns_package(pms: Option<&Arc<Mutex<PmsState>>>, package: &
         .any(|name| name == package)
 }
 
+fn mark_appwidget_provider_inherited(
+    pms: &Arc<Mutex<PmsState>>,
+    caller_uid: u32,
+    package: &str,
+    component: &str,
+) -> bool {
+    let Ok(uid) = i32::try_from(caller_uid) else {
+        return false;
+    };
+    let mut state = pms
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut changed = false;
+    for record in &mut state.packages {
+        if record.app.uid != uid {
+            continue;
+        }
+        for provider in &mut record.widget_providers {
+            if provider.package != package || provider.component != component {
+                continue;
+            }
+            if let Parcelable::Ordered { values, .. } = &mut provider.info {
+                if let Some(field) = values.get_mut(23) {
+                    *field = Value::Bool(true);
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// `AppWidgetServiceImpl.notifyProviderInheritance`: refuse the call when the
+/// caller does not own a listed component's package, and otherwise mark the
+/// matching installed providers as extended from `AppWidgetProvider`.
+pub(crate) fn notify_provider_inheritance(
+    pms: Option<&Arc<Mutex<PmsState>>>,
+    args: &[Value],
+) -> Result<()> {
+    let Some(Value::List(Some(items))) = args.first() else {
+        return Ok(());
+    };
+    let mut components = Vec::with_capacity(items.len());
+    for item in items {
+        let parcelable = match item {
+            Value::Parcelable(parcelable) => parcelable,
+            _ => {
+                return Err(ServiceError::BadRequest {
+                    interface: "com.android.internal.appwidget.IAppWidgetService".into(),
+                    method: "notifyProviderInheritance".into(),
+                    detail: "notifyProviderInheritance expects ComponentName[]".into(),
+                })
+            }
+        };
+        let Parcelable::Ordered { class, values } = parcelable else {
+            return Ok(());
+        };
+        if class != "android.content.ComponentName" || values.len() != 2 {
+            return Err(ServiceError::BadRequest {
+                interface: "com.android.internal.appwidget.IAppWidgetService".into(),
+                method: "notifyProviderInheritance".into(),
+                detail: "notifyProviderInheritance expects ComponentName[]".into(),
+            });
+        }
+        let (Some(package), Some(component)) = (
+            values[0].as_str(),
+            values[1].as_str(),
+        ) else {
+            return Ok(());
+        };
+        components.push((package.to_string(), component.to_string()));
+    }
+    let caller_uid = acos_parcel::calling_uid();
+    for (package, _) in &components {
+        if !caller_owns_package(pms, package) {
+            return Err(ServiceError::Android {
+                code: crate::exception::EX_SECURITY,
+                message: format!("Package {package} does not belong to {caller_uid}"),
+            });
+        }
+    }
+    let Some(pms) = pms else {
+        return Ok(());
+    };
+    for (package, component) in &components {
+        mark_appwidget_provider_inherited(pms, caller_uid, package, component);
+    }
+    Ok(())
+}
+
 /// Authenticate a Binder caller for operations on `package`.
 fn caller_may_act_for_package(pms: Option<&Arc<Mutex<PmsState>>>, package: &str) -> bool {
     caller_owns_package(pms, package)
@@ -757,6 +847,48 @@ impl ServiceObject for ShortcutService {
                 // (it has no rate limiter yet).
                 vec![Value::Bool(true)]
             }
+            "pushDynamicShortcut" => {
+                let package = str_arg(args, 0).unwrap_or_default();
+                self.authorize_package(&package)?;
+                let shortcut = args.get(1).and_then(Value::as_parcelable);
+                let id = match shortcut
+                    .and_then(|s| s.field(0))
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                {
+                    Some(id) => id.to_string(),
+                    None => {
+                        return Err(ServiceError::android(
+                            crate::exception::EX_ILLEGAL_ARGUMENT,
+                            "shortcut ID must not be empty",
+                        ));
+                    }
+                };
+                let declared_package = shortcut
+                    .and_then(|s| s.field(1))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if declared_package != package {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        "shortcut package does not match packageName",
+                    ));
+                }
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st
+                    .immutable_shortcuts
+                    .iter()
+                    .any(|(pkg, immutable)| pkg == &package && immutable == &id)
+                {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        format!("Manifest shortcut ID={id} may not be manipulated via APIs"),
+                    ));
+                }
+                remove_shortcuts(&mut st, &package, std::slice::from_ref(&id));
+                st.shortcuts.push((package, id));
+                Vec::new()
+            }
             "removeDynamicShortcuts"
             | "removeAllDynamicShortcuts"
             | "removeLongLivedShortcuts"
@@ -1083,6 +1215,178 @@ impl ServiceObject for RestrictionsService {
                 // read with `readTypedObject` (presence word 0).
                 crate::exception::write_no_exception(reply);
                 reply.write_int32(0);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IDeviceIdleController ("deviceidle")
+// ---------------------------------------------------------------------------
+
+/// Descriptor of `android.os.IDeviceIdleController`.
+pub const DEVICEIDLE_DESCRIPTOR: &str = "android.os.IDeviceIdleController";
+const DEVICEIDLE_ADD_POWER_SAVE_WHITELIST_APP: u32 = 1;
+const DEVICEIDLE_ADD_POWER_SAVE_WHITELIST_APPS: u32 = 2;
+const DEVICEIDLE_REMOVE_POWER_SAVE_WHITELIST_APP: u32 = 3;
+const DEVICEIDLE_REMOVE_SYSTEM_POWER_WHITELIST_APP: u32 = 4;
+const DEVICEIDLE_RESTORE_SYSTEM_POWER_WHITELIST_APP: u32 = 5;
+const DEVICEIDLE_GET_REMOVED_SYSTEM_POWER_WHITELIST_APPS: u32 = 6;
+const DEVICEIDLE_GET_SYSTEM_POWER_WHITELIST_EXCEPT_IDLE: u32 = 7;
+const DEVICEIDLE_GET_SYSTEM_POWER_WHITELIST: u32 = 8;
+const DEVICEIDLE_GET_USER_POWER_WHITELIST: u32 = 9;
+const DEVICEIDLE_GET_FULL_POWER_WHITELIST_EXCEPT_IDLE: u32 = 10;
+const DEVICEIDLE_GET_FULL_POWER_WHITELIST: u32 = 11;
+const DEVICEIDLE_GET_APP_ID_WHITELIST_EXCEPT_IDLE: u32 = 12;
+const DEVICEIDLE_GET_APP_ID_WHITELIST: u32 = 13;
+const DEVICEIDLE_GET_APP_ID_USER_WHITELIST: u32 = 14;
+const DEVICEIDLE_GET_APP_ID_TEMP_WHITELIST: u32 = 15;
+const DEVICEIDLE_IS_POWER_SAVE_WHITELIST_EXCEPT_IDLE_APP: u32 = 16;
+const DEVICEIDLE_IS_POWER_SAVE_WHITELIST_APP: u32 = 17;
+const DEVICEIDLE_ADD_POWER_SAVE_TEMP_WHITELIST_APP: u32 = 18;
+const DEVICEIDLE_ADD_POWER_SAVE_TEMP_WHITELIST_APP_FOR_MMS: u32 = 19;
+const DEVICEIDLE_ADD_POWER_SAVE_TEMP_WHITELIST_APP_FOR_SMS: u32 = 20;
+const DEVICEIDLE_WHITELIST_APP_TEMPORARILY: u32 = 21;
+const DEVICEIDLE_EXIT_IDLE: u32 = 22;
+const DEVICEIDLE_SET_PRE_IDLE_TIMEOUT_MODE: u32 = 23;
+const DEVICEIDLE_RESET_PRE_IDLE_TIMEOUT_MODE: u32 = 24;
+
+/// `android.os.IDeviceIdleController`: a fresh device with no power-save
+/// whitelist entries and no idle restriction active.
+#[derive(Debug, Default)]
+pub struct DeviceIdleService;
+
+impl DeviceIdleService {
+    /// New handler.
+    #[must_use]
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl ServiceObject for DeviceIdleService {
+    fn call(
+        &mut self,
+        interface: &str,
+        method: &MethodInfo,
+        _args: &[Value],
+    ) -> Result<CallResult> {
+        Err(unsupported(interface, method))
+    }
+
+    fn raw_transact(
+        &mut self,
+        interface: &str,
+        code: u32,
+        data: &mut acos_parcel::Parcel,
+        reply: &mut acos_parcel::Parcel,
+    ) -> Result<bool> {
+        if interface != DEVICEIDLE_DESCRIPTOR {
+            return Ok(false);
+        }
+        match code {
+            DEVICEIDLE_GET_REMOVED_SYSTEM_POWER_WHITELIST_APPS
+            | DEVICEIDLE_GET_SYSTEM_POWER_WHITELIST_EXCEPT_IDLE
+            | DEVICEIDLE_GET_SYSTEM_POWER_WHITELIST
+            | DEVICEIDLE_GET_USER_POWER_WHITELIST
+            | DEVICEIDLE_GET_FULL_POWER_WHITELIST_EXCEPT_IDLE
+            | DEVICEIDLE_GET_FULL_POWER_WHITELIST => {
+                crate::exception::write_no_exception(reply);
+                reply.write_string16_array(Some(&[]))?;
+                Ok(true)
+            }
+            DEVICEIDLE_GET_APP_ID_WHITELIST_EXCEPT_IDLE
+            | DEVICEIDLE_GET_APP_ID_WHITELIST
+            | DEVICEIDLE_GET_APP_ID_USER_WHITELIST
+            | DEVICEIDLE_GET_APP_ID_TEMP_WHITELIST => {
+                crate::exception::write_no_exception(reply);
+                reply.write_int32_array(Some(&[]))?;
+                Ok(true)
+            }
+            DEVICEIDLE_IS_POWER_SAVE_WHITELIST_EXCEPT_IDLE_APP
+            | DEVICEIDLE_IS_POWER_SAVE_WHITELIST_APP => {
+                let _ = data.read_string16_lenient();
+                crate::exception::write_no_exception(reply);
+                reply.write_int32(0);
+                Ok(true)
+            }
+            DEVICEIDLE_ADD_POWER_SAVE_WHITELIST_APP
+            | DEVICEIDLE_ADD_POWER_SAVE_WHITELIST_APPS
+            | DEVICEIDLE_REMOVE_POWER_SAVE_WHITELIST_APP
+            | DEVICEIDLE_REMOVE_SYSTEM_POWER_WHITELIST_APP
+            | DEVICEIDLE_RESTORE_SYSTEM_POWER_WHITELIST_APP
+            | DEVICEIDLE_ADD_POWER_SAVE_TEMP_WHITELIST_APP
+            | DEVICEIDLE_ADD_POWER_SAVE_TEMP_WHITELIST_APP_FOR_MMS
+            | DEVICEIDLE_ADD_POWER_SAVE_TEMP_WHITELIST_APP_FOR_SMS
+            | DEVICEIDLE_WHITELIST_APP_TEMPORARILY
+            | DEVICEIDLE_EXIT_IDLE
+            | DEVICEIDLE_SET_PRE_IDLE_TIMEOUT_MODE
+            | DEVICEIDLE_RESET_PRE_IDLE_TIMEOUT_MODE => {
+                crate::exception::write_exception(
+                    reply,
+                    crate::exception::EX_UNSUPPORTED_OPERATION,
+                    "device idle whitelist and mode changes are not supported on ACOS",
+                )?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+}
+
+/// Descriptor of `android.os.IDeviceIdentifiersPolicyService`.
+pub const DEVICE_IDENTIFIERS_DESCRIPTOR: &str = "android.os.IDeviceIdentifiersPolicyService";
+const DEVICE_IDENTIFIERS_GET_SERIAL: u32 = 1;
+const DEVICE_IDENTIFIERS_GET_SERIAL_FOR_PACKAGE: u32 = 2;
+const DEVICE_IDENTIFIERS_UNKNOWN: &str = "unknown";
+
+/// `android.os.IDeviceIdentifiersPolicyService`: no app on ACOS holds the
+/// privileged `READ_PRIVILEGED_PHONE_STATE` permission, so every serial query
+/// answers `Build.UNKNOWN` (`"unknown"`) exactly like stock Android.
+#[derive(Debug, Default)]
+pub struct DeviceIdentifiersService;
+
+impl DeviceIdentifiersService {
+    /// New handler.
+    #[must_use]
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl ServiceObject for DeviceIdentifiersService {
+    fn call(
+        &mut self,
+        interface: &str,
+        method: &MethodInfo,
+        _args: &[Value],
+    ) -> Result<CallResult> {
+        Err(unsupported(interface, method))
+    }
+
+    fn raw_transact(
+        &mut self,
+        interface: &str,
+        code: u32,
+        data: &mut acos_parcel::Parcel,
+        reply: &mut acos_parcel::Parcel,
+    ) -> Result<bool> {
+        if interface != DEVICE_IDENTIFIERS_DESCRIPTOR {
+            return Ok(false);
+        }
+        match code {
+            DEVICE_IDENTIFIERS_GET_SERIAL => {
+                crate::exception::write_no_exception(reply);
+                reply.write_string16_opt(Some(DEVICE_IDENTIFIERS_UNKNOWN))?;
+                Ok(true)
+            }
+            DEVICE_IDENTIFIERS_GET_SERIAL_FOR_PACKAGE => {
+                let _ = data.read_string16_lenient();
+                let _ = data.read_string16_lenient();
+                crate::exception::write_no_exception(reply);
+                reply.write_string16_opt(Some(DEVICE_IDENTIFIERS_UNKNOWN))?;
                 Ok(true)
             }
             _ => Ok(false),
@@ -1555,6 +1859,13 @@ impl ServiceObject for AppWidgetService {
             if !empty_ids {
                 return Err(unsupported(interface, method));
             }
+            return Ok(CallResult {
+                reply: Vec::new(),
+                deliveries: Vec::new(),
+            });
+        }
+        if method.name == "notifyProviderInheritance" {
+            notify_provider_inheritance(self.pms.as_ref(), args)?;
             return Ok(CallResult {
                 reply: Vec::new(),
                 deliveries: Vec::new(),

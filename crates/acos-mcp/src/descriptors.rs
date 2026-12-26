@@ -640,7 +640,11 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              (native), TIMEOUT, RESOURCE_LIMIT, UNSUPPORTED_JAVA_API/UNSUPPORTED_ANDROID_API (a \
              framework native the engine does not implement yet, naming `details.api`).",
             with_base(json!({
-                "apk": {"type": "string", "description": "Path to the .apk, under ACOS_ALLOWED_ROOTS."},
+                "apk": {"type": "string", "description": "Path to the .apk (or a .apks/.xapk/.apkm archive or APK directory), under ACOS_ALLOWED_ROOTS."},
+                "splits": {
+                    "type": "array", "items": {"type": "string"},
+                    "description": "Optional split APK paths belonging to the same package as `apk` (config and feature splits), under ACOS_ALLOWED_ROOTS. ART only; pass `replace: true` on a live session to update to a different split set for the same package while preserving app data."
+                },
                 "verbose": verbose_property(),
                 "full": {
                     "type": "boolean",
@@ -659,7 +663,7 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                 },
                 "replace": {
                     "type": "boolean",
-                    "description": "E3: on a live session with the same APK, restart the guest \
+                    "description": "E3: on a live session with the same APK (or a different split set for the same package), restart the guest \
                                     process (task reset, app data preserved) instead of returning \
                                     the existing live tree. The reply reports `relaunch:true` and \
                                     `reused_live_session:false`."
@@ -1334,7 +1338,7 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
             "ADR-0029 item 4: drive a scripted module's state or the `intents` router on a live \
              session (`acos_service_ctl`). `module` is the id (`intents`, `net.telephony`, \
              `hw.biometric`, ...), `op` is the module's own control operation (`open_url`, \
-             `pick_file`, `last`, `list`, `result`, `clear`, `calls`, `reset`, `sms`, \
+             `pick_file`, `pick_tree`, `last`, `list`, `result`, `clear`, `calls`, `reset`, `sms`, \
              `call_state`, `scan`, `auth`, ...) and `args` is that op's object. The built-in \
              `module: ui` controls the live display: `op: set_theme` (`args: {\"theme\": \
              \"dark\"|\"light\"}`) for a live Android `uiMode` change; when the `webview` \
@@ -1343,7 +1347,9 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              0|90|180|270}`); `op: set_locale` (`args: {\"locale\": \"fr-FR\"}`) updates the \
              locale/layout direction and broadcasts `ACTION_LOCALE_CHANGED` (reply carries \
              `layout_direction`, `broadcast_action`, `receivers`); `op: set_density` (`args: \
-             {\"density_dpi\": 72..1000}`) updates density and display metrics. For `intents`: \
+             {\"density_dpi\": 72..1000}`) updates density and display metrics; `op: set_ime_mode` \
+             (`args: {\"mode\": \"full\"|\"toolbar\"}`) selects the phone keyboard or the 48 dp \
+             hardware-keyboard toolbar and replies `mode` and `ime_height`. For `intents`: \
              `open_url` (`{url, package?, mime_type?, flags?}`) resolves and delivers an \
              `ACTION_VIEW` deep link / App Link (when unmatched, `error.code` is \
              `INVALID_ARGUMENT` and clients should check `error.details.art_code` for \
@@ -1354,7 +1360,12 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              app's task); \
              `pick_file` (`{path?, cancel?, display_name?, mime_type?, writable?, capture_seq?}`) \
              fulfills a captured file/photo picker via `content://com.acos.picker/...` or cancels \
-             it with `RESULT_CANCELED`; it answers only picker captures. `pick_file` and \
+             it with `RESULT_CANCELED`; it answers only picker captures. \
+             `pick_tree` (`{path?, cancel?, capture_seq?}`) fulfills a captured \
+             `ACTION_OPEN_DOCUMENT_TREE` with a folder under `/storage/emulated/0` (an empty \
+             path selects the storage root) and answers the delivered tree URI with \
+             read/write/persistable flags; `cancel: true` answers `RESULT_CANCELED`. It answers \
+             only tree captures. `pick_file`, `pick_tree` and \
              `result` answer the activity that made the captured request, in whichever app \
              process (when a reply cannot reach it or the capture already has an acknowledged \
              answer — even if that acknowledgement came after an earlier reply said \
@@ -1374,14 +1385,19 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              is the session's React Native dev-loop control (no attach): `op: reload` broadcasts \
              `<package>.RELOAD_APP_ACTION` (zero receivers is `UNSUPPORTED_RN`), `op: dev_menu` \
              sends `KEYCODE_MENU` (the dev menu without a shake); `args: {metro_port}` also sends \
-             Metro's `POST /reload` / `devMenu`.",
+             Metro's `POST /reload` / `devMenu`. `module: app`, `op: reload` \
+             (`args: {apk}`, no attach) runs a new build of the session's app: `mode` is \
+             `swapped` (same process, state kept), `app_restarted` (data kept, `reason` says \
+             why) or `no_change`. For `media.playback`: `op: set_microphone` \
+             (`args: {source?: \"silence\"|\"wav\", path?, loop?}`) selects silence or a WAV file \
+             as the microphone source; the module must be attached (`profile: real`).",
             json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["module", "op"],
                 "properties": {
-                    "module": {"type": "string", "minLength": 1, "description": "Module id (`intents`, `net.telephony`, `hw.biometric`, `hw.bluetooth`, `feedback.vibrator`)."},
-                    "op": {"type": "string", "minLength": 1, "description": "The module's control operation name (`open_url`, `pick_file`, `last`, `calls`, `sms`, `auth`, `scan`, ...)."},
+                    "module": {"type": "string", "minLength": 1, "description": "Module id (`app`, `intents`, `net.telephony`, `hw.biometric`, `hw.bluetooth`, `feedback.vibrator`)."},
+                    "op": {"type": "string", "minLength": 1, "description": "The module's control operation name (`reload`, `open_url`, `pick_file`, `pick_tree`, `last`, `calls`, `sms`, `auth`, `scan`, ...)."},
                     "args": {"type": "object", "description": "Op arguments (op-specific; see `acos_capabilities` modules[].controls)."},
                     "base": base.clone()
                 }

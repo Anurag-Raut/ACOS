@@ -258,6 +258,11 @@ pub static SPECS: &[ParcelableSpec] = &[
         verification: Verification::Curated,
     },
     ParcelableSpec {
+        class: "android.content.pm.VersionedPackage",
+        fields: &[FieldOp::Str8, FieldOp::Long],
+        verification: Verification::Full,
+    },
+    ParcelableSpec {
         class: "android.content.pm.PackageItemInfo",
         fields: &[
             FieldOp::Str8,         // name
@@ -541,6 +546,17 @@ pub static SPECS: &[ParcelableSpec] = &[
     // `Signature[]`, the signature-scheme version, `writeArraySet(mPublicKeys)`
     // (ACOS sends the null set, `-1`) and the past-certificate `Signature[]`
     // (the proof-of-rotation lineage, which `acos-apk` does not parse: null).
+    ParcelableSpec {
+        class: "android.content.pm.ConfigurationInfo",
+        fields: &[
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
+        ],
+        verification: Verification::Full,
+    },
     ParcelableSpec {
         class: "android.content.pm.SigningDetails",
         fields: &[
@@ -914,6 +930,34 @@ pub static SPECS: &[ParcelableSpec] = &[
     ParcelableSpec {
         class: "android.view.SurfaceControl$RefreshRateRange",
         fields: &[FieldOp::Float, FieldOp::Float],
+        verification: Verification::Full,
+    },
+    ParcelableSpec {
+        class: "android.view.Surface",
+        fields: &[
+            FieldOp::Str16,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Binder,
+            FieldOp::Binder,
+        ],
+        verification: Verification::Curated,
+    },
+    ParcelableSpec {
+        class: "android.hardware.display.VirtualDisplayConfig",
+        fields: &[
+            FieldOp::Str8,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Typed("android.view.Surface"),
+            FieldOp::Str8,
+            FieldOp::Int,
+            FieldOp::Bool,
+            FieldOp::ArraySet,
+            FieldOp::Float,
+        ],
         verification: Verification::Full,
     },
     // `android.graphics.Insets.writeToParcel` (Insets.java:181-186); the cutout's
@@ -1435,6 +1479,40 @@ pub static SPECS: &[ParcelableSpec] = &[
         ],
         verification: Verification::Curated,
     },
+    ParcelableSpec {
+        class: "android.app.ActivityManager$RunningServiceInfo",
+        fields: &[
+            FieldOp::StaticComponentName,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Str16,
+            FieldOp::Int,
+            FieldOp::Long,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Long,
+            FieldOp::Long,
+            FieldOp::Int,
+            FieldOp::Str16,
+            FieldOp::Int,
+        ],
+        verification: Verification::Curated,
+    },
+    ParcelableSpec {
+        class: "android.app.ActivityManager$ProcessErrorStateInfo",
+        fields: &[
+            FieldOp::Int,
+            FieldOp::Str16,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Str16,
+            FieldOp::Str16,
+            FieldOp::Str16,
+            FieldOp::Str16,
+        ],
+        verification: Verification::Curated,
+    },
     // `android.app.servertransaction.ClientTransaction.writeToParcel`, from the
     // **image's** bytecode (MPROC6, `dexdump -d` of
     // `.cache/boot/android-34/dex/framework/classes.dex`):
@@ -1513,6 +1591,35 @@ pub static SPECS: &[ParcelableSpec] = &[
         // (`Landroid/net/Uri$HierarchicalUri;->writeToParcel`).
         fields: &[FieldOp::Int, FieldOp::Str8],
         verification: Verification::Curated,
+    },
+    ParcelableSpec {
+        class: "android.net.Uri$StringUri",
+        fields: &[FieldOp::Int, FieldOp::Str8],
+        verification: Verification::Curated,
+    },
+    ParcelableSpec {
+        class: "android.net.Uri$OpaqueUri",
+        fields: &[FieldOp::Int, FieldOp::Str8],
+        verification: Verification::Curated,
+    },
+    ParcelableSpec {
+        class: "android.net.Uri$HierarchicalUri",
+        fields: &[FieldOp::Int, FieldOp::Str8],
+        verification: Verification::Curated,
+    },
+    ParcelableSpec {
+        class: "android.content.UriPermission",
+        fields: &[
+            FieldOp::Named("android.net.Uri"),
+            FieldOp::Int,
+            FieldOp::Long,
+        ],
+        verification: Verification::Full,
+    },
+    ParcelableSpec {
+        class: "android.app.GrantedUriPermission",
+        fields: &[FieldOp::Named("android.net.Uri"), FieldOp::Str16],
+        verification: Verification::Full,
     },
     ParcelableSpec {
         class: "android.app.job.JobInfo$TriggerContentUri",
@@ -1946,12 +2053,12 @@ pub static SPECS: &[ParcelableSpec] = &[
     //   ... the same presence+list pair for mDataSchemes, mStaticDataTypes,
     //       mDataTypes and mMimeGroups (this build has both type lists and
     //       mime groups; the r75 tag does not)
-    //   if (mDataSchemeSpecificParts != null) writeInt(1), count, each
-    //       PatternMatcher.writeToParcel(dest, flags); else writeInt(0)
-    //   if (mDataAuthorities != null)         writeInt(1), count, each
-    //       IntentFilter$AuthorityEntry.writeToParcel(dest); else writeInt(0)
-    //   if (mDataPaths != null)               writeInt(1), count, each
-    //       PatternMatcher.writeToParcel(dest, flags); else writeInt(0)
+    //   writeInt(N), each PatternMatcher.writeToParcel(dest, flags) for
+    //       mDataSchemeSpecificParts (N = 0 for null or empty)
+    //   writeInt(N), each IntentFilter$AuthorityEntry.writeToParcel(dest) for
+    //       mDataAuthorities (N = 0 for null or empty)
+    //   writeInt(N), each PatternMatcher.writeToParcel(dest, flags) for
+    //       mDataPaths (N = 0 for null or empty)
     //   writeInt(mPriority)
     //   writeInt(mHasStaticPartialTypes)        // boolean written as int
     //   writeInt(mHasDynamicPartialTypes)
@@ -1964,7 +2071,10 @@ pub static SPECS: &[ParcelableSpec] = &[
     // There is no required permission, title or group id on this wire (the tag
     // has them; the image does not). `writeStringArray` and `writeStringList`
     // share one wire shape, so the action array and the optional lists are the
-    // same `int count` + `String16` sequence.
+    // same `int count` + `String16` sequence. The three pattern/authority lists
+    // have no presence marker: the image bytecode jumps around a single
+    // `writeInt(size)` in both the null and the non-null branch
+    // (classes.dex `IntentFilter.writeToParcel` 0x0063-0x00c3).
     ParcelableSpec {
         class: "android.os.PatternMatcher",
         fields: &[
@@ -1993,11 +2103,9 @@ pub static SPECS: &[ParcelableSpec] = &[
             FieldOp::Cond(&[FieldOp::StringList]), // mStaticDataTypes
             FieldOp::Cond(&[FieldOp::StringList]), // mDataTypes
             FieldOp::Cond(&[FieldOp::StringList]), // mMimeGroups
-            FieldOp::Cond(&[FieldOp::CountedNested("android.os.PatternMatcher")]),
-            FieldOp::Cond(&[FieldOp::CountedNested(
-                "android.content.IntentFilter$AuthorityEntry",
-            )]),
-            FieldOp::Cond(&[FieldOp::CountedNested("android.os.PatternMatcher")]),
+            FieldOp::CountedNested("android.os.PatternMatcher"),
+            FieldOp::CountedNested("android.content.IntentFilter$AuthorityEntry"),
+            FieldOp::CountedNested("android.os.PatternMatcher"),
             FieldOp::Int,                                 // mPriority
             FieldOp::Int,                                 // mHasStaticPartialTypes
             FieldOp::Int,                                 // mHasDynamicPartialTypes
@@ -2021,6 +2129,17 @@ pub static SPECS: &[ParcelableSpec] = &[
             FieldOp::Long, // secondaryServerThreshold
             FieldOp::Long, // visibleAppThreshold
             FieldOp::Long, // foregroundAppThreshold
+        ],
+        verification: Verification::Full,
+    },
+    ParcelableSpec {
+        class: "android.os.Debug$MemoryInfo",
+        fields: &[
+            FieldOp::Int, FieldOp::Int, FieldOp::Int, FieldOp::Int, FieldOp::Int, FieldOp::Int,
+            FieldOp::Int, FieldOp::Int, FieldOp::Int, FieldOp::Int, FieldOp::Int, FieldOp::Int,
+            FieldOp::Int, FieldOp::Int, FieldOp::Int, FieldOp::Int, FieldOp::Int, FieldOp::Int,
+            FieldOp::Int, FieldOp::Int, FieldOp::Int, FieldOp::Int, FieldOp::Int, FieldOp::Int,
+            FieldOp::Int, FieldOp::Int, FieldOp::Int, FieldOp::Int, FieldOp::IntArray,
         ],
         verification: Verification::Full,
     },
@@ -2713,6 +2832,20 @@ pub static SPECS: &[ParcelableSpec] = &[
         // against the image's `UserHandle(Parcel)`.
         verification: Verification::Curated,
     },
+    ParcelableSpec {
+        class: "android.content.pm.IncrementalStatesInfo",
+        fields: &[FieldOp::Bool, FieldOp::Float, FieldOp::Long],
+        verification: Verification::Full,
+    },
+    ParcelableSpec {
+        class: "android.content.pm.LauncherActivityInfoInternal",
+        fields: &[
+            FieldOp::Typed("android.content.pm.ActivityInfo"),
+            FieldOp::Typed("android.content.pm.IncrementalStatesInfo"),
+            FieldOp::Typed("android.os.UserHandle"),
+        ],
+        verification: Verification::Full,
+    },
     // `android.os.WorkSource.writeToParcel` (`WorkSource.java:1165-1179`):
     // `mNum`, `int[] mUids`, `String[] mNames`, then the `mChains` pre-allocation
     // count (`-1` for null) and, when non-null, `writeParcelableList(mChains)`.
@@ -2753,6 +2886,62 @@ pub static SPECS: &[ParcelableSpec] = &[
             FieldOp::Bundle,
         ],
         verification: Verification::Prefix,
+    },
+    ParcelableSpec {
+        class: "android.media.MediaRoute2Info",
+        fields: &[
+            FieldOp::Str16,
+            FieldOp::CharSequence,
+            FieldOp::StringList,
+            FieldOp::Int,
+            FieldOp::Bool,
+            FieldOp::Named("android.net.Uri"),
+            FieldOp::CharSequence,
+            FieldOp::Int,
+            FieldOp::Str16,
+            FieldOp::Str16,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Str16,
+            FieldOp::StringArray,
+            FieldOp::Bundle,
+            FieldOp::Str16,
+            FieldOp::Bool,
+            FieldOp::String8Array,
+        ],
+        verification: Verification::Full,
+    },
+    ParcelableSpec {
+        class: "android.media.RouteDiscoveryPreference",
+        fields: &[
+            FieldOp::StringList,
+            FieldOp::StringList,
+            FieldOp::StringList,
+            FieldOp::Bool,
+            FieldOp::Bundle,
+        ],
+        verification: Verification::Full,
+    },
+    ParcelableSpec {
+        class: "android.media.RoutingSessionInfo",
+        fields: &[
+            FieldOp::Str16,
+            FieldOp::CharSequence,
+            FieldOp::Str16,
+            FieldOp::Str16,
+            FieldOp::Str16,
+            FieldOp::StringList,
+            FieldOp::StringList,
+            FieldOp::StringList,
+            FieldOp::StringList,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Bundle,
+            FieldOp::Bool,
+        ],
+        verification: Verification::Full,
     },
 ];
 
@@ -2806,6 +2995,15 @@ pub fn attribution_source_data(
         other => return Err(format!("expected AttributionSource typed object, got {other:?}")),
     };
     parse_attribution_source(parcelable, ATTRIBUTION_SOURCE_CLASS, 1)
+}
+
+/// Decode the `AttributionSourceState` at the read position of a raw transaction.
+pub(crate) fn read_attribution_source_state(parcel: &mut Parcel) -> Result<AttributionSourceData> {
+    if !parcel.read_parcelable_marker()? {
+        return Err(bad("AttributionSourceState is null"));
+    }
+    let source = read_payload(ATTRIBUTION_SOURCE_STATE_CLASS, parcel)?;
+    parse_attribution_source(&source, ATTRIBUTION_SOURCE_STATE_CLASS, 1).map_err(bad)
 }
 
 fn parse_attribution_source(
@@ -3029,12 +3227,19 @@ fn write_sync_noted_app_op(parcel: &mut Parcel, value: &Parcelable) -> Result<()
 /// `android.media.AudioAttributes` — `writeToParcel` switches on the parcel
 /// flags (`FLATTEN_TAGS`), so it is a curated codec like [`read_icon`].
 pub const AUDIO_ATTRIBUTES_CLASS: &str = "android.media.AudioAttributes";
+/// `android.media.AudioRecordingConfiguration` — `writeToParcel` in
+/// `base/media/java/android/media/AudioRecordingConfiguration.java:351`.
+pub const AUDIO_RECORDING_CONFIGURATION_CLASS: &str =
+    "android.media.AudioRecordingConfiguration";
 /// `AudioAttributes.FLATTEN_TAGS` (`base/media/java/android/media/AudioAttributes.java:1339`).
 const AUDIO_ATTR_FLATTEN_TAGS: i32 = 0x1;
 /// `AudioAttributes.ATTR_PARCEL_IS_NULL_BUNDLE` (`:1341`) — no bundle body follows.
 const AUDIO_ATTR_NULL_BUNDLE: i32 = -1977;
 /// `AudioAttributes.ATTR_PARCEL_IS_VALID_BUNDLE` (`:1342`).
 const AUDIO_ATTR_VALID_BUNDLE: i32 = 1980;
+
+/// `android.media.AudioPlaybackConfiguration` (`AudioPlaybackConfiguration.java:777-795`).
+pub const AUDIO_PLAYBACK_CONFIGURATION_CLASS: &str = "android.media.AudioPlaybackConfiguration";
 
 /// `AudioAttributes.writeToParcel` (`AudioAttributes.java:1349-1368`).
 ///
@@ -3083,6 +3288,90 @@ fn read_audio_attributes(parcel: &mut Parcel) -> Result<Parcelable> {
         }
     }
     Ok(Parcelable::ordered(AUDIO_ATTRIBUTES_CLASS, values))
+}
+
+/// The writer for [`AUDIO_RECORDING_CONFIGURATION_CLASS`]'s 12-field value
+/// shape. The two `AudioFormat` fields are 5-int arrays and the two effect
+/// lists are empty (this Session has no audio effects on an input).
+fn write_audio_recording_configuration(parcel: &mut Parcel, values: &[Value]) -> Result<()> {
+    if values.len() != 12 {
+        return Err(ServiceError::BadReply {
+            interface: "parcelable".into(),
+            method: AUDIO_RECORDING_CONFIGURATION_CLASS.into(),
+            detail: format!("expected 12 fields, got {}", values.len()),
+        });
+    }
+    parcel.write_int32(expect_int(&values[0])?);
+    parcel.write_int32(expect_int(&values[1])?);
+    for value in &values[2..4] {
+        let format = expect_int_array(value)?
+            .ok_or_else(|| bad("AudioRecordingConfiguration format is null"))?;
+        if format.len() != 5 {
+            return Err(bad(format!(
+                "AudioRecordingConfiguration format has {} fields, expected 5",
+                format.len()
+            )));
+        }
+        for field in format {
+            parcel.write_int32(*field);
+        }
+    }
+    parcel.write_int32(expect_int(&values[4])?);
+    parcel.write_string16_opt(expect_str(&values[5])?)?;
+    parcel.write_int32(expect_int(&values[6])?);
+    parcel.write_int32(expect_int(&values[7])?);
+    parcel.write_bool(expect_bool(&values[8])?);
+    parcel.write_int32(expect_int(&values[9])?);
+    let client_effects = expect_int(&values[10])?;
+    let device_effects = expect_int(&values[11])?;
+    if client_effects != 0 || device_effects != 0 {
+        return Err(unsupported("android.media.audiofx.AudioEffect.Descriptor"));
+    }
+    parcel.write_int32(0);
+    parcel.write_int32(0);
+    Ok(())
+}
+
+fn read_audio_recording_configuration(parcel: &mut Parcel) -> Result<Parcelable> {
+    let session_id = parcel.read_int32()?;
+    let source = parcel.read_int32()?;
+    let mut format = || -> Result<Value> {
+        let mut fields = Vec::with_capacity(5);
+        for _ in 0..5 {
+            fields.push(parcel.read_int32()?);
+        }
+        Ok(Value::IntArray(Some(fields)))
+    };
+    let client_format = format()?;
+    let device_format = format()?;
+    let client_session = parcel.read_int32()?;
+    let package = parcel.read_string16()?;
+    let client_uid = parcel.read_int32()?;
+    let port_id = parcel.read_int32()?;
+    let silenced = parcel.read_bool()?;
+    let client_source = parcel.read_int32()?;
+    let client_effects = parcel.read_int32()?;
+    let device_effects = parcel.read_int32()?;
+    if client_effects != 0 || device_effects != 0 {
+        return Err(unsupported("android.media.audiofx.AudioEffect.Descriptor"));
+    }
+    Ok(Parcelable::ordered(
+        AUDIO_RECORDING_CONFIGURATION_CLASS,
+        vec![
+            Value::Int(session_id),
+            Value::Int(source),
+            client_format,
+            device_format,
+            Value::Int(client_session),
+            Value::Str(package),
+            Value::Int(client_uid),
+            Value::Int(port_id),
+            Value::Bool(silenced),
+            Value::Int(client_source),
+            Value::Int(0),
+            Value::Int(0),
+        ],
+    ))
 }
 
 /// The writer for [`read_audio_attributes`]'s value shape.
@@ -3134,6 +3423,40 @@ fn write_audio_attributes(parcel: &mut Parcel, value: &Parcelable) -> Result<()>
         }
         _ => Err(bad("AudioAttributes bundle field is not Cond")),
     }
+}
+
+fn read_audio_playback_configuration(parcel: &mut Parcel) -> Result<Parcelable> {
+    let mut values = Vec::with_capacity(13);
+    for _ in 0..7 {
+        values.push(Value::Int(parcel.read_int32()?));
+    }
+    values.push(Value::Parcelable(read_audio_attributes(parcel)?));
+    values.push(Value::Binder(parcel.read_strong_binder()?));
+    values.push(Value::Int(parcel.read_int32()?));
+    values.push(Value::Bool(parcel.read_bool()?));
+    values.push(Value::Int(parcel.read_int32()?));
+    values.push(Value::Int(parcel.read_int32()?));
+    Ok(Parcelable::ordered(AUDIO_PLAYBACK_CONFIGURATION_CLASS, values))
+}
+
+fn write_audio_playback_configuration(parcel: &mut Parcel, values: &[Value]) -> Result<()> {
+    if values.len() != 13 {
+        return Err(bad(format!(
+            "expected {AUDIO_PLAYBACK_CONFIGURATION_CLASS} with 13 fields, got {}",
+            values.len()
+        )));
+    }
+    for value in &values[..7] {
+        parcel.write_int32(expect_int(value)?);
+    }
+    let attributes = expect_parcelable(&values[7])?;
+    write_audio_attributes(parcel, attributes)?;
+    parcel.write_strong_binder_opt(values[8].as_binder());
+    parcel.write_int32(expect_int(&values[9])?);
+    parcel.write_bool(expect_bool(&values[10])?);
+    parcel.write_int32(expect_int(&values[11])?);
+    parcel.write_int32(expect_int(&values[12])?);
+    Ok(())
 }
 
 fn unsupported(class: &str) -> ServiceError {
@@ -3245,6 +3568,12 @@ fn read_known_payload(class: &str, parcel: &mut Parcel) -> Result<Option<Parcela
     }
     if class == AUDIO_ATTRIBUTES_CLASS {
         return read_audio_attributes(parcel).map(Some);
+    }
+    if class == AUDIO_PLAYBACK_CONFIGURATION_CLASS {
+        return read_audio_playback_configuration(parcel).map(Some);
+    }
+    if class == AUDIO_RECORDING_CONFIGURATION_CLASS {
+        return read_audio_recording_configuration(parcel).map(Some);
     }
     if class == SYNC_NOTED_APP_OP_CLASS {
         return read_sync_noted_app_op(parcel).map(Some);
@@ -3464,6 +3793,12 @@ pub fn write_payload(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
     if class == AUDIO_ATTRIBUTES_CLASS {
         return write_audio_attributes(parcel, value);
     }
+    if class == AUDIO_PLAYBACK_CONFIGURATION_CLASS {
+        return write_audio_playback_configuration(parcel, values);
+    }
+    if class == AUDIO_RECORDING_CONFIGURATION_CLASS {
+        return write_audio_recording_configuration(parcel, values);
+    }
     if class == SYNC_NOTED_APP_OP_CLASS {
         return write_sync_noted_app_op(parcel, value);
     }
@@ -3563,12 +3898,26 @@ fn read_field(field: FieldOp, parcel: &mut Parcel) -> Result<Value> {
             if n < 0 {
                 Value::Skipped
             } else if n == 0 {
-                // `writeSparseArray(new SparseArray<>())` writes a `0` count
-                // (the framework's `DisplayInfo()` initial value). Only the
-                // empty array is modelled; see `write_field`.
                 Value::List(Some(Vec::new()))
             } else {
-                return Err(unsupported("android.util.SparseArray"));
+                let mut entries = Vec::with_capacity(n as usize);
+                for _ in 0..n {
+                    let key = parcel.read_int32()?;
+                    let tag = parcel.read_int32()?;
+                    if tag != 18 {
+                        return Err(unsupported("android.util.SparseArray"));
+                    }
+                    let len = parcel.read_int32()?;
+                    let mut arr = Vec::new();
+                    if len > 0 {
+                        arr.reserve(len as usize);
+                        for _ in 0..len {
+                            arr.push(parcel.read_int32()?);
+                        }
+                    }
+                    entries.push((key, arr));
+                }
+                Value::SparseIntArray(Some(entries))
             }
         }
         FieldOp::Bundle => Value::Bundle(read_bundle(parcel)?),
@@ -3826,10 +4175,11 @@ fn read_field(field: FieldOp, parcel: &mut Parcel) -> Result<Value> {
                         crate::value::DynamicValue::Parcelable(p) => {
                             out.push(Value::Parcelable(p));
                         }
+                        crate::value::DynamicValue::String(s) => out.push(Value::Str(s)),
                         crate::value::DynamicValue::Null => out.push(Value::Skipped),
                         other => {
                             return Err(bad(format!(
-                                "writeArraySet element {other:?} is not a parcelable"
+                                "writeArraySet element {other:?} is not supported"
                             )))
                         }
                     }
@@ -4055,10 +4405,25 @@ fn write_field(field: FieldOp, parcel: &mut Parcel, value: &Value) -> Result<()>
             parcel.append_from(&source, 0, bytes.len())?;
         }
         FieldOp::SparseArray => match value {
-            Value::Skipped | Value::List(None) => parcel.write_int32(-1),
-            // `DisplayInfo.thermalRefreshRateThrottling` defaults to an empty
-            // `SparseArray`, which writes a `0` count, not the null `-1`.
+            Value::Skipped | Value::List(None) | Value::SparseIntArray(None) => {
+                parcel.write_int32(-1)
+            }
             Value::List(Some(items)) if items.is_empty() => parcel.write_int32(0),
+            Value::SparseIntArray(Some(entries)) => {
+                parcel.write_int32(
+                    i32::try_from(entries.len()).map_err(|_| bad("sparse array too large"))?,
+                );
+                for (key, ints) in entries {
+                    parcel.write_int32(*key);
+                    parcel.write_int32(18);
+                    parcel.write_int32(
+                        i32::try_from(ints.len()).map_err(|_| bad("int array too large"))?,
+                    );
+                    for item in ints {
+                        parcel.write_int32(*item);
+                    }
+                }
+            }
             _ => return Err(unsupported("android.util.SparseArray")),
         },
         FieldOp::Bundle => write_bundle(parcel, expect_bundle(value)?)?,
@@ -4311,25 +4676,19 @@ fn write_field(field: FieldOp, parcel: &mut Parcel, value: &Value) -> Result<()>
                     i32::try_from(items.len()).map_err(|_| bad("ArraySet too large"))?,
                 );
                 for item in items {
-                    let p = expect_parcelable(item)?;
-                    write_dynamic(parcel, &crate::value::DynamicValue::Parcelable(p.clone()))?;
-                }
-            }
-            _ => return Err(bad(format!("expected an ArraySet value, got {value:?}"))),
-        },
-        FieldOp::Icon => {
-            let payload = expect_parcelable(value)?;
-            write_icon(parcel, payload)?;
-        }
-        FieldOp::ArraySet => match value {
-            Value::List(None) | Value::Skipped => parcel.write_int32(-1),
-            Value::List(Some(items)) => {
-                parcel.write_int32(
-                    i32::try_from(items.len()).map_err(|_| bad("ArraySet too large"))?,
-                );
-                for item in items {
-                    let p = expect_parcelable(item)?;
-                    write_dynamic(parcel, &crate::value::DynamicValue::Parcelable(p.clone()))?;
+                    let dynamic = match item {
+                        Value::Parcelable(p) => {
+                            crate::value::DynamicValue::Parcelable(p.clone())
+                        }
+                        Value::Str(s) => crate::value::DynamicValue::String(s.clone()),
+                        Value::Skipped => crate::value::DynamicValue::Null,
+                        other => {
+                            return Err(bad(format!(
+                                "expected an ArraySet element, got {other:?}"
+                            )))
+                        }
+                    };
+                    write_dynamic(parcel, &dynamic)?;
                 }
             }
             _ => return Err(bad(format!("expected an ArraySet value, got {value:?}"))),

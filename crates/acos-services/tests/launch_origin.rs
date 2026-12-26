@@ -52,6 +52,7 @@ fn state_with_manifests() -> AmsState {
             providers: vec![],
             disabled: Default::default(),
             target_sdk: None,
+            component_splits: Default::default(),
         });
     }
     state.manifests = db;

@@ -1300,6 +1300,9 @@ impl InputHost {
     /// applied.
     pub fn tap(&self, x: f32, y: f32, ack_wait: Duration) -> Result<InjectedGesture> {
         if self.stack.is_some() {
+            if self.ime_blocks_point(x, y) {
+                return Ok(Self::ime_consumed_gesture());
+            }
             let Some(target) = self.touch_target(x, y) else {
                 return Err(no_touch_target(x, y));
             };
@@ -1353,6 +1356,9 @@ impl InputHost {
         ack_wait: Duration,
     ) -> Result<InjectedGesture> {
         if self.stack.is_some() {
+            if self.ime_blocks_point(from.0, from.1) {
+                return Ok(Self::ime_consumed_gesture());
+            }
             let Some(target) = self.touch_target(from.0, from.1) else {
                 return Err(no_touch_target(from.0, from.1));
             };
@@ -1386,6 +1392,9 @@ impl InputHost {
         ack_wait: Duration,
     ) -> Result<InjectedGesture> {
         if self.stack.is_some() {
+            if self.ime_blocks_point(x, y) {
+                return Ok(Self::ime_consumed_gesture());
+            }
             let Some(target) = self.touch_target(x, y) else {
                 return Err(no_touch_target(x, y));
             };
@@ -1433,6 +1442,24 @@ impl InputHost {
             });
         };
         self.collect(&token, &gesture, ack_wait)
+    }
+
+    fn ime_blocks_point(&self, x: f32, y: f32) -> bool {
+        let Some(stack) = self.stack.as_ref() else {
+            return false;
+        };
+        stack
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ime_consumes_point(x, y)
+    }
+
+    fn ime_consumed_gesture() -> InjectedGesture {
+        InjectedGesture {
+            token: BinderId(0),
+            seqs: Vec::new(),
+            acks: Vec::new(),
+        }
     }
 
     /// True while `token` still has an open, registered input channel.
@@ -1500,6 +1527,11 @@ impl InputHost {
         if pointers.is_empty() {
             return Err((ChannelError::BadPointerCount(0), false));
         }
+        if let Some((token, _)) = *pinned_target {
+            if token.0 == 0 {
+                return Ok((BinderId(0), (0, 0), Self::ime_consumed_gesture()));
+            }
+        }
         let ((token, origin), local_pointers, gesture) = if let Some((token, origin)) =
             *pinned_target
         {
@@ -1518,6 +1550,10 @@ impl InputHost {
             ((token, origin), local, gesture)
         } else if self.stack.is_some() {
             let (hit_x, hit_y) = hit_point.unwrap_or((pointers[0].1, pointers[0].2));
+            if self.ime_blocks_point(hit_x, hit_y) {
+                *pinned_target = Some((BinderId(0), (0, 0)));
+                return Ok((BinderId(0), (0, 0), Self::ime_consumed_gesture()));
+            }
             let Some(target) = self.touch_target(hit_x, hit_y) else {
                 return Err((no_touch_target(hit_x, hit_y), false));
             };
@@ -2249,6 +2285,69 @@ mod touch_target_tests {
             "the swipe follows the point, not the dialog's focus"
         );
         assert!(injected.seqs.len() >= 3, "DOWN, MOVEs, UP");
+    }
+
+    #[test]
+    fn a_visible_ime_consumes_taps_swipes_long_presses_and_touch_frames() {
+        let (host, stack) = host_with_stack();
+        stack
+            .lock()
+            .expect("wms")
+            .set_ime_visible(true)
+            .expect("show IME");
+        let tap = host
+            .tap(540.0, 1800.0, Duration::from_millis(1))
+            .expect("tap in the IME is consumed");
+        assert_eq!(tap.token, BinderId(0));
+        assert!(tap.seqs.is_empty());
+        assert!(tap.acks.is_empty());
+        let swipe = host
+            .swipe(
+                (540.0, 1800.0),
+                (300.0, 1300.0),
+                Duration::from_millis(1),
+                Duration::from_millis(1),
+            )
+            .expect("swipe in the IME is consumed");
+        assert_eq!(swipe.token, BinderId(0));
+        assert!(swipe.seqs.is_empty());
+        let long_press = host
+            .long_press(
+                540.0,
+                1800.0,
+                Duration::from_millis(1),
+                Duration::from_millis(1),
+            )
+            .expect("long press in the IME is consumed");
+        assert_eq!(long_press.token, BinderId(0));
+        assert!(long_press.seqs.is_empty());
+        let mut pinned = None;
+        let (token, origin, gesture) = host
+            .touch_frame(
+                crate::input_channel::ACTION_DOWN,
+                &mut pinned,
+                0,
+                0,
+                &[(0, 540.0, 1800.0)],
+                Duration::from_millis(1),
+            )
+            .expect("touch down in the IME is consumed");
+        assert_eq!(token, BinderId(0));
+        assert_eq!(origin, (0, 0));
+        assert!(gesture.seqs.is_empty());
+        assert_eq!(pinned, Some((BinderId(0), (0, 0))));
+        let (token, _, gesture) = host
+            .touch_frame(
+                crate::input_channel::ACTION_MOVE,
+                &mut pinned,
+                1,
+                1,
+                &[(0, 300.0, 1300.0)],
+                Duration::from_millis(1),
+            )
+            .expect("a blocked touch stream stays blocked");
+        assert_eq!(token, BinderId(0));
+        assert!(gesture.seqs.is_empty());
     }
 
     #[test]

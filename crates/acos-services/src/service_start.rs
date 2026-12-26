@@ -60,6 +60,7 @@ pub struct ForegroundState {
 pub struct StartRecord {
     pub package: String,
     pub class: String,
+    pub process_name: String,
     pub start_requested: bool,
     pub call_start: bool,
     pub last_start_id: i32,
@@ -111,6 +112,7 @@ impl StartRecord {
         Self {
             package: package.to_string(),
             class: class.to_string(),
+            process_name: package.to_string(),
             start_requested: false,
             call_start: false,
             last_start_id: 0,
@@ -191,6 +193,7 @@ pub struct StartTable {
 pub struct ProcessHandle {
     pub tag: u32,
     pub package: String,
+    pub process_name: String,
     pub thread: u64,
 }
 
@@ -270,6 +273,11 @@ impl StartTable {
         self.find(package, class)
     }
 
+    #[must_use]
+    pub fn records(&self) -> &[StartRecord] {
+        &self.records
+    }
+
     pub fn forget(&mut self, package: &str, class: &str) {
         let Some(index) = self
             .records
@@ -330,10 +338,23 @@ impl HostServices {
         fg_required: bool,
         caller_tag: Option<u32>,
     ) {
+        self.record_start_in_process(package, class, package, intent, fg_required, caller_tag);
+    }
+
+    pub fn record_start_in_process(
+        &mut self,
+        package: &str,
+        class: &str,
+        process_name: &str,
+        intent: &IntentFacts,
+        fg_required: bool,
+        caller_tag: Option<u32>,
+    ) {
         if !self.enabled {
             return;
         }
         let record = self.starts.entry(package, class);
+        record.process_name = process_name.to_string();
         record.start_requested = true;
         record.stop_check = false;
         record.foreground.required = fg_required;
@@ -637,7 +658,9 @@ impl HostServices {
             if !(wants_delivery || record.stop_check || timed_out) {
                 continue;
             }
-            let has_process = processes.iter().any(|p| p.package == record.package);
+            let has_process = processes
+                .iter()
+                .any(|p| p.package == record.package && p.process_name == record.process_name);
             let instance = self
                 .services
                 .iter()
@@ -718,7 +741,11 @@ impl HostServices {
         if !record.start_requested || record.pending_starts.is_empty() {
             return Vec::new();
         }
-        let Some(process) = processes.iter().find(|p| p.package == package) else {
+        let process_name = record.process_name.clone();
+        let Some(process) = processes
+            .iter()
+            .find(|p| p.package == package && p.process_name == process_name)
+        else {
             return Vec::new();
         };
         let existing = self.services.iter().position(|s| s.key() == key);
@@ -734,6 +761,7 @@ impl HostServices {
                 BoundService {
                     package: package.to_string(),
                     class: class.to_string(),
+                    process_name,
                     token: token.0,
                     connections: Vec::new(),
                     created: false,
@@ -1020,6 +1048,7 @@ mod tests {
         vec![ProcessHandle {
             tag: 1,
             package: PKG.into(),
+            process_name: PKG.into(),
             thread: THREAD,
         }]
     }

@@ -235,6 +235,9 @@ pub fn run_template(root: &ArtRoot, plan_dir: &Path, shims: SessionShims) -> Res
             };
             let child_opts = LaunchOpts {
                 apk: slot.apk.clone(),
+                split_apks: std::env::var_os("ACOS_SPLIT_APKS")
+                    .map(|value| std::env::split_paths(&value).collect())
+                    .unwrap_or_default(),
                 until: slot.until.clone(),
                 out: Some(slot.out.clone()),
                 timeout: Duration::from_secs(slot.timeout_s.max(1)),

@@ -39,6 +39,19 @@ APEX modules and Google and Pixel configuration overlays.
    small ACOS overlay (`tools/build/build-framework-overlay.sh`) and generates a
    boot image. It does not change the installed SDK image.
 
+### ARM64-v8a translation (stock SDK image content)
+
+ACOS can run APKs that ship only `lib/arm64-v8a/` native code. It uses the stock
+ARM native bridge that the API-34 `google_apis` `x86_64` system image already
+contains: `system/lib64/libndk_translation.so`, its
+`libndk_translation_proxy_*.so` libraries, `system/lib64/arm64` and
+`system/etc/cpuinfo.arm64.txt`. This feature is on by default when the extracted
+sysroot has all of those files; no environment variable is needed. The
+translator is part of the user's own SDK image and is never part of ACOS, its
+release archive or any install prefix. If a component is missing, ACOS refuses
+an arm64-only app with `UNSUPPORTED_ABI` and names the missing path. Normal
+`x86_64` apps never load the translator.
+
 **Do not redistribute the extracted files.** This includes
 `.cache/art/sysroot`, `.cache/boot/android-34` and the boot images that ACOS
 generates from them. `tools/release/install.sh` copies these files into
@@ -273,7 +286,7 @@ merges `build-cache` entries by key.
 
 ```bash
 acos doctor                     # preflight: is this host able to run ACOS?
-acos inspect app.apk
+acos inspect app.apk            # or: acos inspect base.apk split1.apk ... / app.apks
 acos verify --engine art --scenario my-scenario.yaml --artifacts out/my-run
 ```
 

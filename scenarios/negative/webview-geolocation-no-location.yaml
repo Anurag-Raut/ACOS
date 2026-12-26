@@ -1,0 +1,40 @@
+version: 1
+name: webview-geolocation-no-location
+description: >-
+  Wrong twin of webview-geolocation: without the ACOS location module attached, WebView must report POSITION_UNAVAILABLE and never invent a position.
+app: fixtures/build/apps/webview-api-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 768
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webviewapi/.MainActivity
+      extras: {arm: geolocation}
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "geo ready"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Geo Allow"}}
+  - assert_text:
+      selector: {text: {contains: "allow "}}
+      text: {contains: "allow ok"}
+      timeout_ms: 8000

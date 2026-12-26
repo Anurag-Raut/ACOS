@@ -2493,15 +2493,19 @@ impl PlayerTracker {
             | PLAYER_STATE_IDLE
             | PLAYER_STATE_STARTED
             | PLAYER_STATE_PAUSED
-            | PLAYER_STATE_STOPPED => {
-                if event_id < 0 {
+            | PLAYER_STATE_STOPPED
+            | PLAYER_UPDATE_MUTED
+            | PLAYER_UPDATE_FORMAT => {
+                if matches!(event, PLAYER_STATE_UNKNOWN..=PLAYER_STATE_STOPPED) && event_id < 0 {
                     return Err(audio_bad_request(
                         "playerEvent",
                         format!("invalid device id {event_id}"),
                     ));
                 }
                 entry.state = event;
-                entry.device_id = event_id;
+                if event == PLAYER_STATE_STARTED {
+                    entry.device_id = event_id;
+                }
                 Ok(())
             }
             PLAYER_UPDATE_DEVICE_ID => {
@@ -2514,13 +2518,7 @@ impl PlayerTracker {
                 entry.device_id = event_id;
                 Ok(())
             }
-            PLAYER_UPDATE_PORT_ID | PLAYER_UPDATE_MUTED | PLAYER_UPDATE_FORMAT => {
-                Err(ServiceError::UnsupportedAndroidApi {
-                    interface: AUDIO_SERVICE_DESCRIPTOR.to_string(),
-                    code: TX_PLAYER_EVENT,
-                    method: "playerEvent".to_string(),
-                })
-            }
+            PLAYER_UPDATE_PORT_ID => Ok(()),
             other => Err(audio_bad_request(
                 "playerEvent",
                 format!("invalid player event {other}"),
@@ -2580,6 +2578,89 @@ impl PlayerTracker {
                 refs.release(binder);
             }
         }
+    }
+}
+
+fn anonymize_audio_attributes(attributes: &Parcelable) -> Parcelable {
+    let field = |index| attributes.field(index).and_then(Value::as_int).unwrap_or(0);
+    let usage = field(0);
+    let content_type = field(1);
+    let flags = field(3);
+    const FLAG_ALL_PUBLIC: i32 = 0x111;
+    const FLAG_NO_MEDIA_PROJECTION: i32 = 0x400;
+    const FLAG_NO_SYSTEM_CAPTURE: i32 = 0x1000;
+    const FLAG_MUTE_HAPTIC: i32 = 0x800;
+    let allow_all = flags & (FLAG_NO_MEDIA_PROJECTION | FLAG_NO_SYSTEM_CAPTURE) == 0;
+    let capture = if allow_all {
+        0
+    } else {
+        FLAG_NO_MEDIA_PROJECTION | FLAG_NO_SYSTEM_CAPTURE
+    };
+    Parcelable::ordered(
+        crate::parcelable::AUDIO_ATTRIBUTES_CLASS,
+        vec![
+            Value::Int(usage),
+            Value::Int(content_type),
+            Value::Int(-1),
+            Value::Int((flags & FLAG_ALL_PUBLIC) | capture | FLAG_MUTE_HAPTIC),
+            Value::Int(0),
+            Value::StringArray(Some(Vec::new())),
+            Value::Cond {
+                present: false,
+                values: Vec::new(),
+            },
+        ],
+    )
+}
+
+fn audio_playback_configuration(player: &TrackedPlayer, anonymized: bool) -> Parcelable {
+    let (device_id, muted_state, player_type, client_uid, client_pid) = if anonymized {
+        (0, 0, -1, -1, -1)
+    } else {
+        (
+            player.device_id,
+            0,
+            player.player_type,
+            player.owner_uid as i32,
+            player.owner_pid,
+        )
+    };
+    let (attributes, binder, session_id) = if anonymized {
+        (anonymize_audio_attributes(&player.attributes), None, 0)
+    } else {
+        (
+            player.attributes.clone(),
+            Some(player.player_binder),
+            player.session_id,
+        )
+    };
+    Parcelable::ordered(
+        crate::parcelable::AUDIO_PLAYBACK_CONFIGURATION_CLASS,
+        vec![
+            Value::Int(player.piid),
+            Value::Int(device_id),
+            Value::Int(muted_state),
+            Value::Int(player_type),
+            Value::Int(client_uid),
+            Value::Int(client_pid),
+            Value::Int(player.state),
+            Value::Parcelable(attributes),
+            Value::Binder(binder),
+            Value::Int(session_id),
+            Value::Bool(false),
+            Value::Int(0),
+            Value::Int(0),
+        ],
+    )
+}
+
+fn require_audio_attributes(args: &[Value]) -> Result<()> {
+    match args.first().and_then(Value::as_parcelable) {
+        Some(parcelable) if !matches!(parcelable, Parcelable::Null) => Ok(()),
+        _ => Err(ServiceError::Android {
+            code: crate::exception::EX_NULL_POINTER,
+            message: "attributes must not be null".into(),
+        }),
     }
 }
 
@@ -3522,6 +3603,43 @@ impl ServiceObject for AudioService {
                 vec![Value::Str(None), Value::Int(0)],
             ))],
             "abandonAudioFocus" => vec![Value::Int(1)],
+            "getActivePlaybackConfigurations" => {
+                let privileged = self.has_permission(
+                    acos_parcel::calling_uid(),
+                    "android.permission.MODIFY_AUDIO_ROUTING",
+                );
+                let items = state
+                    .players
+                    .players
+                    .values()
+                    .filter(|player| privileged || player.state == PLAYER_STATE_STARTED)
+                    .map(|player| {
+                        Value::Parcelable(audio_playback_configuration(player, !privileged))
+                    })
+                    .collect();
+                vec![Value::List(Some(items))]
+            }
+            "getActiveRecordingConfigurations" => vec![Value::List(Some(Vec::new()))],
+            "getDevicesForAttributes" => {
+                let uid = acos_parcel::calling_uid();
+                if !self.has_permission(uid, "android.permission.MODIFY_AUDIO_ROUTING")
+                    && !self.has_permission(uid, "android.permission.QUERY_AUDIO_STATE")
+                {
+                    return Err(ServiceError::Android {
+                        code: crate::exception::EX_SECURITY,
+                        message: "Missing MODIFY_AUDIO_ROUTING or QUERY_AUDIO_STATE permissions"
+                            .into(),
+                    });
+                }
+                require_audio_attributes(args)?;
+                vec![Value::List(Some(Vec::new()))]
+            }
+            "getDevicesForAttributesUnprotected" => {
+                require_audio_attributes(args)?;
+                vec![Value::List(Some(Vec::new()))]
+            }
+            "getRingerModeExternal" => vec![Value::Int(2)],
+            "isMicrophoneMuted" => vec![Value::Bool(false)],
             _ => {
                 return Err(ServiceError::UnsupportedAndroidApi {
                     interface: interface.to_string(),
@@ -3849,6 +3967,41 @@ impl ServiceObject for MediaRouterService {
                 Vec::new()
             }
             "unregisterClient" | "setDiscoveryRequest" | "setSelectedRoute" => Vec::new(),
+            "verifyPackageExists" => {
+                let package = args.first().and_then(Value::as_str).unwrap_or_default();
+                let pms = self
+                    .pms
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let exists = pms
+                    .packages
+                    .iter()
+                    .any(|installed| installed.app.package_name == package)
+                    || pms.uid_packages.iter().any(|(_, name)| name == package);
+                vec![Value::Bool(exists)]
+            }
+            "registerRouter2" => {
+                if args.first().and_then(Value::as_binder).is_none() {
+                    return Err(ServiceError::BadRequest {
+                        interface: interface.to_string(),
+                        method: method.name.clone(),
+                        detail: "router must not be null".into(),
+                    });
+                }
+                let package = args.get(1).and_then(Value::as_str).unwrap_or_default();
+                if !crate::extras::caller_owns_package(Some(&self.pms), package) {
+                    return Err(ServiceError::Android {
+                        code: crate::exception::EX_SECURITY,
+                        message: "packageName must match the calling uid".into(),
+                    });
+                }
+                Vec::new()
+            }
+            "unregisterRouter2"
+            | "setDiscoveryRequestWithRouter2"
+            | "setRouteListingPreference"
+            | "updateScanningStateWithRouter2" => Vec::new(),
+            "getRemoteSessions" => vec![Value::List(Some(Vec::new()))],
             "getState" => vec![Value::TypedObject(Parcelable::Null)],
             "isPlaybackActive" => vec![Value::Bool(
                 self.audio
@@ -3857,6 +4010,42 @@ impl ServiceObject for MediaRouterService {
                     .players
                     .uid_is_playing(acos_parcel::calling_uid()),
             )],
+            "getSystemRoutes" => {
+                let audio = self
+                    .audio
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let volume_max = audio.stream_max_volume(STREAM_MUSIC).unwrap_or(0);
+                let volume = audio.stream_volume(STREAM_MUSIC).unwrap_or(0);
+                vec![Value::List(Some(vec![Value::Parcelable(
+                    default_speaker_route(volume_max, volume),
+                )]))]
+            }
+            "getSystemSessionInfo" | "getSystemSessionInfoForPackage" => {
+                let package = if method.name == "getSystemSessionInfoForPackage" {
+                    args.last().and_then(Value::as_str)
+                } else {
+                    Some("")
+                };
+                let Some(package) = package else {
+                    return Err(ServiceError::BadRequest {
+                        interface: interface.to_string(),
+                        method: method.name.clone(),
+                        detail: "packageName must not be null".into(),
+                    });
+                };
+                let audio = self
+                    .audio
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let volume_max = audio.stream_max_volume(STREAM_MUSIC).unwrap_or(0);
+                let volume = audio.stream_volume(STREAM_MUSIC).unwrap_or(0);
+                vec![Value::TypedObject(system_routing_session(
+                    package,
+                    volume_max,
+                    volume,
+                ))]
+            }
             _ => {
                 return Err(ServiceError::UnsupportedAndroidApi {
                     interface: interface.to_string(),
@@ -3870,6 +4059,61 @@ impl ServiceObject for MediaRouterService {
             deliveries: Vec::new(),
         })
     }
+}
+
+fn system_routing_session(package: &str, volume_max: i32, volume: i32) -> Parcelable {
+    Parcelable::ordered(
+        "android.media.RoutingSessionInfo",
+        vec![
+            Value::Str(Some("SYSTEM_SESSION".into())),
+            Value::Str(Some("Phone".into())),
+            Value::Str(None),
+            Value::Str(Some(package.into())),
+            Value::Str(None),
+            Value::StringList(Some(vec![Some("DEFAULT_ROUTE".into())])),
+            Value::StringList(Some(vec![Some("DEFAULT_ROUTE".into())])),
+            Value::StringList(Some(Vec::new())),
+            Value::StringList(Some(Vec::new())),
+            Value::Int(1),
+            Value::Int(volume_max),
+            Value::Int(volume),
+            Value::Bundle(None),
+            Value::Bool(true),
+        ],
+    )
+}
+
+fn default_speaker_route(volume_max: i32, volume: i32) -> Parcelable {
+    Parcelable::ordered(
+        "android.media.MediaRoute2Info",
+        vec![
+            Value::Str(Some("DEFAULT_ROUTE".into())),
+            Value::Str(Some("Phone".into())),
+            Value::StringList(Some(vec![
+                Some("android.media.route.feature.LIVE_AUDIO".into()),
+                Some("android.media.route.feature.LIVE_VIDEO".into()),
+                Some("android.media.route.feature.LOCAL_PLAYBACK".into()),
+            ])),
+            Value::Int(2),
+            Value::Bool(true),
+            Value::NamedParcelable(Parcelable::Null),
+            Value::Str(None),
+            Value::Int(2),
+            Value::Str(None),
+            Value::Str(None),
+            Value::Int(1),
+            Value::Int(volume_max),
+            Value::Int(volume),
+            Value::Str(None),
+            Value::StringArray(Some(Vec::new())),
+            Value::Bundle(None),
+            Value::Str(Some(
+                "com.android.server.media/.SystemMediaRoute2Provider".into(),
+            )),
+            Value::Bool(false),
+            Value::StringArray(Some(Vec::new())),
+        ],
+    )
 }
 
 /// `IContentCaptureManager` state.

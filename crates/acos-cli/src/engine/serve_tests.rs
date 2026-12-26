@@ -704,6 +704,19 @@
     }
 
     #[test]
+    fn a_module_that_could_not_attach_stays_in_the_launch_reply_with_its_reason() {
+        let (rows, off) = attached_modules(&[
+            json!({"id": "core", "profile": "real", "state": "attached"}),
+            json!({"id": "network", "profile": "off", "state": "off", "auto": "wanted; skipped: no pasta"}),
+            json!({"id": "webview", "profile": "off", "state": "off", "auto": null}),
+        ]);
+        assert_eq!(off, 2);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1]["profile"], json!("off"));
+        assert_eq!(rows[1]["auto"], json!("wanted; skipped: no pasta"));
+    }
+
+    #[test]
     fn lean_launch_lists_attached_modules_only_and_drops_verbose_blocks() {
         let modules = vec![
             json!({"id": "core", "profile": "real", "state": "attached", "fidelity": "real",
@@ -2478,7 +2491,10 @@
         engine.live = crate::live_registry::LiveRegistry::at(dir.join("live"));
         let session = ArtSession::start(&apk, dir).expect("fake session starts");
         let held = Arc::new(HeldArtSession {
-            apk,
+            apk: Mutex::new(apk),
+            splits: Vec::new(),
+            split_report: None,
+            _split_extract_dir: None,
             artifacts: dir.to_path_buf(),
             trust: Trust::Trusted,
             label: Mutex::new(String::new()),
@@ -2880,7 +2896,10 @@
         std::fs::create_dir_all(state.parent().unwrap()).unwrap();
         std::fs::write(&state, b"kept").unwrap();
         let held = Arc::new(HeldArtSession {
-            apk: apk.clone(),
+            apk: Mutex::new(apk.clone()),
+            splits: Vec::new(),
+            split_report: None,
+            _split_extract_dir: None,
             artifacts: dir.clone(),
             trust: Trust::Trusted,
             label: Mutex::new(String::new()),
@@ -3011,7 +3030,7 @@
             true
         );
         assert_eq!(
-            engine.held("s_switch").expect("held").apk,
+            engine.held("s_switch").expect("held").apk(),
             std::fs::canonicalize(&apk_a).unwrap()
         );
 
@@ -3031,7 +3050,7 @@
             "{result}"
         );
         assert_eq!(
-            engine.held("s_switch").expect("held").apk,
+            engine.held("s_switch").expect("held").apk(),
             std::fs::canonicalize(&apk_b).unwrap()
         );
         engine.held("s_switch").unwrap().session.lock().unwrap().close().expect("close");
@@ -3240,7 +3259,10 @@
         engine.live = crate::live_registry::LiveRegistry::at(dir.join("live"));
         let session = ArtSession::start(&apk, &dir).expect("fake session starts");
         let held = Arc::new(HeldArtSession {
-            apk: apk.clone(),
+            apk: Mutex::new(apk.clone()),
+            splits: Vec::new(),
+            split_report: None,
+            _split_extract_dir: None,
             artifacts: dir.clone(),
             trust: Trust::Trusted,
             label: Mutex::new(String::new()),
@@ -3343,7 +3365,10 @@
         engine.live = crate::live_registry::LiveRegistry::at(live_dir.clone());
         let session = ArtSession::start(&apk, &dir).expect("fake session starts");
         let held = Arc::new(HeldArtSession {
-            apk: apk.clone(),
+            apk: Mutex::new(apk.clone()),
+            splits: Vec::new(),
+            split_report: None,
+            _split_extract_dir: None,
             artifacts: dir.clone(),
             trust: Trust::Trusted,
             label: Mutex::new(String::new()),
@@ -3429,7 +3454,10 @@
         engine.live = crate::live_registry::LiveRegistry::at(live_dir.clone());
         let session = ArtSession::start(&apk, &dir).expect("fake session starts");
         let held = Arc::new(HeldArtSession {
-            apk: apk.clone(),
+            apk: Mutex::new(apk.clone()),
+            splits: Vec::new(),
+            split_report: None,
+            _split_extract_dir: None,
             artifacts: dir.clone(),
             trust: Trust::Trusted,
             label: Mutex::new(String::new()),
@@ -3479,7 +3507,10 @@
         engine.live = crate::live_registry::LiveRegistry::at(live_dir.clone());
         let session = ArtSession::start(&apk, &dir).expect("fake session starts");
         let held = Arc::new(HeldArtSession {
-            apk: apk.clone(),
+            apk: Mutex::new(apk.clone()),
+            splits: Vec::new(),
+            split_report: None,
+            _split_extract_dir: None,
             artifacts: dir.clone(),
             trust: Trust::Trusted,
             label: Mutex::new(String::new()),
@@ -3539,7 +3570,10 @@
         engine.live = crate::live_registry::LiveRegistry::at(live_dir.clone());
         let session = ArtSession::start(&apk, &dir).expect("fake session starts");
         let held = Arc::new(HeldArtSession {
-            apk: apk.clone(),
+            apk: Mutex::new(apk.clone()),
+            splits: Vec::new(),
+            split_report: None,
+            _split_extract_dir: None,
             artifacts: dir.clone(),
             trust: Trust::Trusted,
             label: Mutex::new(String::new()),

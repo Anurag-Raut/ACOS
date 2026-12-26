@@ -50,7 +50,7 @@ fn vibrator_manager_is_absent_when_off_and_other_tombstones_stay_installed() {
     );
 
     // A real remaining tombstone must still publish and refuse transactions.
-    let error = transact_with_token(&mut host, "launcherapps", 1, |_| {})
+    let error = transact_with_token(&mut host, "usagestats", 1, |_| {})
         .expect_err("remaining tombstone must still refuse");
     assert_eq!(error.code(), "UNSUPPORTED_ANDROID_API");
     match error {
@@ -60,9 +60,9 @@ fn vibrator_manager_is_absent_when_off_and_other_tombstones_stay_installed() {
             attach,
             ..
         } => {
-            assert_eq!(service, "launcherapps");
-            assert_eq!(module, "system.launcherapps");
-            assert!(attach.contains("acos_launch") && attach.contains("system.launcherapps"));
+            assert_eq!(service, "usagestats");
+            assert_eq!(module, "system.usage");
+            assert!(attach.contains("acos_launch") && attach.contains("system.usage"));
         }
         other => panic!("expected ModuleUnavailable, got {other:?}"),
     }

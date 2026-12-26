@@ -1,0 +1,60 @@
+version: 1
+name: keyboard-adjust-nothing
+description: >-
+  With adjustNothing, the layout does not move, the IME covers the button,
+  and a tap on the covered button does not reach the app.
+app: fixtures/build/apps/text-input.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 180000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.textinput/.MainActivity
+      intent_action: dev.acos.fixtures.textinput.ACTION_KEYBOARD_NOTHING
+      clear_state: true
+  - tap:
+      selector: {id: kb_button}
+  - wait_for:
+      selector: {id: kb_status, text: {contains: "clicks=1"}}
+      timeout_ms: 10000
+  - tap:
+      selector: {id: kb_field}
+  - wait_for:
+      selector:
+        id: kb_status
+        text:
+          exact: "mode=nothing ime=true ime_bottom=883 field_y=2051 field_moved=false button_y=2169 button_moved=false decor_y=0 decor_resized=false pan_moved=false visible_bottom=2337 ime_top=1517 covered=true clicks=1"
+      timeout_ms: 10000
+  - assert_visible:
+      selector: {id: kb_field}
+      bounds: [42, 2051, 1038, 2169]
+  - assert_visible:
+      selector: {id: kb_button}
+      bounds: [42, 2169, 1038, 2295]
+  - assert_region:
+      x: 0
+      y: 1517
+      w: 1080
+      h: 883
+      min_distinct_colors: 4
+      max_distinct_colors: 4
+  - tap:
+      selector: {id: kb_button}
+      settle: content
+      settle_timeout_ms: 8000
+      expect_change: false
+  - assert_text:
+      selector: {id: kb_status}
+      text: {contains: "covered=true clicks=1"}
+  - assert_log:
+      tag: AcosKeyboard
+      since_previous_step: false
+      ordered: true
+      patterns:
+        - "button_click mode=nothing clicks=1"
+        - "mode=nothing ime=true ime_bottom=883"
+  - assert_no_crash: {}

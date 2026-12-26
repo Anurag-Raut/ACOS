@@ -18,6 +18,8 @@ use super::*;
 pub(crate) const PAGE_BINDING: &str = "__acos_jsi";
 /// The binding that a message port uses to report a page reply.
 pub(crate) const PORT_BINDING: &str = "__acos_port";
+/// The non-blocking binding used by async page APIs (geolocation, permissions, fullscreen).
+pub(crate) const WEBAPI_BINDING: &str = "__acos_webapi";
 /// `prompt()` text that waits for the answer of one interface call.
 pub(crate) const CALL_PROMPT: &str = "__acos_jsi_wait:";
 
@@ -243,6 +245,11 @@ pub(crate) enum BridgeEvent {
         default_prompt: String,
         url: String,
     },
+    WebApi {
+        context_id: i64,
+        origin: String,
+        payload: Value,
+    },
 }
 
 /// Parse `allowedOriginRules`: `*`, or `scheme://[host[:port]]`, where the host
@@ -340,6 +347,23 @@ impl View {
                 let payload: Value = serde_json::from_str(p["payload"].as_str()?).ok()?;
                 if p["name"].as_str() == Some(PORT_BINDING) {
                     return Some(BridgeEvent::PortMessage(payload));
+                }
+                if p["name"].as_str() == Some(WEBAPI_BINDING) {
+                    let context_id = p["executionContextId"].as_i64()?;
+                    let origin = self
+                        .bridge
+                        .contexts
+                        .lock()
+                        .expect("contexts")
+                        .get(&context_id)
+                        .map(|(_, origin)| origin.clone())
+                        .filter(|origin| !origin.is_empty() && origin != "null")
+                        .unwrap_or_else(|| text(&payload["origin"]));
+                    return Some(BridgeEvent::WebApi {
+                        context_id,
+                        origin,
+                        payload,
+                    });
                 }
                 if payload["listener"].is_string() {
                     let context_id = p["executionContextId"].as_i64()?;

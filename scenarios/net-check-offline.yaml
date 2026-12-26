@@ -34,6 +34,9 @@ expectation: pass
 budgets:
   memory_mib: 512
   wall_ms: 60000
+services:
+  - id: network
+    profile: "off"
 steps:
   - launch:
       activity: dev.acos.fixtures.netcheck/.MainActivity

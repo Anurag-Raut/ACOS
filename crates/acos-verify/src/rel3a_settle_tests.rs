@@ -273,6 +273,8 @@
         std::fs::write(&scenario_path, scenario_yaml).expect("scenario file");
         let options = RunOptions {
             apk: PathBuf::from("fixtures/build/apps/counter.apk"),
+            splits: Vec::new(),
+            split_report: None,
             scenario_path,
             artifacts_dir: temp.clone(),
             required_fidelity: None,
@@ -555,6 +557,8 @@
         std::fs::write(&scenario_path, &yaml).expect("scenario file");
         let options = RunOptions {
             apk: PathBuf::from("fixtures/build/apps/counter.apk"),
+            splits: Vec::new(),
+            split_report: None,
             scenario_path,
             artifacts_dir: temp.clone(),
             required_fidelity: None,

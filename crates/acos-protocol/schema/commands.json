@@ -841,7 +841,7 @@
       "description": "`capability-report`: what this engine can do for an APK/scenario.",
       "properties": {
         "apk": {
-          "description": "APK path.",
+          "description": "APK path (or `.apks`/`.xapk`/`.apkm` archive or APK directory).",
           "type": "string"
         },
         "base": {
@@ -861,6 +861,16 @@
           "description": "Optional scenario to check against.",
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "splits": {
+          "description": "Optional split APK paths belonging to the same package as `apk`.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
             "null"
           ]
         }
@@ -1256,7 +1266,7 @@
           "type": "boolean"
         },
         "apk": {
-          "description": "APK path (workspace-relative or absolute).",
+          "description": "APK path (workspace-relative or absolute); may also be a `.apks`/`.xapk`/`.apkm` archive or APK directory.",
           "type": "string"
         },
         "base": {
@@ -1271,6 +1281,16 @@
           "default": false,
           "description": "Include native library details.",
           "type": "boolean"
+        },
+        "splits": {
+          "description": "Optional split APK paths belonging to the same package as `apk`.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         }
       },
       "required": [
@@ -1823,7 +1843,7 @@
           ]
         },
         "apk": {
-          "description": "APK path.",
+          "description": "APK path (or `.apks`/`.xapk`/`.apkm` archive or APK directory).",
           "type": "string"
         },
         "base": {
@@ -1870,6 +1890,16 @@
           "description": "Human label for the session (also used in artifacts).",
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "splits": {
+          "description": "Optional split APK paths belonging to the same package as `apk`.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
             "null"
           ]
         }
@@ -2043,7 +2073,7 @@
           ]
         },
         "apk": {
-          "description": "APK path (overrides the scenario `app` when set).",
+          "description": "APK path (overrides the scenario `app` when set); may also be a `.apks`/`.xapk`/`.apkm` archive or APK directory.",
           "type": [
             "string",
             "null"
@@ -2109,6 +2139,16 @@
         "scenario": {
           "description": "Scenario path.",
           "type": "string"
+        },
+        "splits": {
+          "description": "Optional split APK paths belonging to the same package as `apk` (overrides scenario `splits` when set).",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         }
       },
       "required": [

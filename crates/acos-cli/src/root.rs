@@ -38,6 +38,14 @@ pub fn sysroot() -> Option<PathBuf> {
     sysroot_from(runtime_root())
 }
 
+#[must_use]
+pub fn abi_policy() -> acos_apk::AbiPolicy {
+    match sysroot() {
+        Some(dir) => acos_apk::AbiPolicy::detect(&dir),
+        None => acos_apk::AbiPolicy::x86_64_only(),
+    }
+}
+
 /// [`sysroot`] with the runtime root passed in (testable).
 #[must_use]
 pub fn sysroot_from(root: Option<PathBuf>) -> Option<PathBuf> {

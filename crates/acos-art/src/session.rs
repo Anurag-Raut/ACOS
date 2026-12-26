@@ -439,7 +439,8 @@ pub fn session(root: &ArtRoot, opts: &SessionOpts) -> Result<SessionReport> {
 
     // W48: the heap seam (`ACOS_ART_HEAP*`) is applied and validated here, so
     // the properties ART reads below are the ones the session reports.
-    crate::Props::for_launch()?.write(&root.data.join(crate::props::PROPS_FILE))?;
+    let abi_policy = acos_apk::AbiPolicy::detect(&root.sysroot);
+    crate::Props::for_launch_with_policy(&abi_policy)?.write(&root.data.join(crate::props::PROPS_FILE))?;
 
     // Per-session /dev/socket: `Logd` unlinks and rebinds `logdw`, so sharing
     // the directory with another session would hijack its log sink.
@@ -1013,8 +1014,26 @@ pub fn session(root: &ArtRoot, opts: &SessionOpts) -> Result<SessionReport> {
     // timeout — is a teardown decision, never crash evidence: keeping those would
     // leak one full run tree (native libs included) per normal teardown.
     // `ACOS_ART_KEEP_SESSION=1` still keeps everything, exempt from the cap.
-    let guest_signal = status.and_then(|st| std::os::unix::process::ExitStatusExt::signal(&st));
+    let mut guest_signal = status.and_then(|st| std::os::unix::process::ExitStatusExt::signal(&st));
+    if guest_signal.is_none() {
+        if let Some(code) = status.and_then(|st| st.code()) {
+            if (129..=192).contains(&code) {
+                guest_signal = Some(code - 128);
+            }
+        }
+    }
     let native_crash = guest_signal.and_then(|_| crate::crash::analyze(&stdout, &stderr, &[]));
+    if let Some(sig) = native_crash
+        .as_ref()
+        .and_then(|c| c.signal)
+        .and_then(|s| i32::try_from(s).ok())
+    {
+        if crate::is_guest_crash_signal(sig)
+            && !guest_signal.is_some_and(crate::is_guest_crash_signal)
+        {
+            guest_signal = Some(sig);
+        }
+    }
     if let Some(crash) = &native_crash {
         diagnostics.push(format!("native crash: {}", crash.summary()));
     }

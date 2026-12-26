@@ -61,6 +61,7 @@ pub mod display;
 pub mod display_events;
 pub mod error;
 pub mod exception;
+pub mod external_storage;
 pub mod extras;
 pub mod fill_in; // PIFILLIN: `Intent.fillIn`, the one implementation (AOSP rules)
 pub mod frame_hash;
@@ -99,6 +100,7 @@ pub mod sensors; // MODSENS: native sensorservice (SensorManager/SensorEventConn
 pub mod service_bind; // MPROC8: host-side ActiveServices for a guest bindService
 pub mod service_start;
 pub mod shared_storage;
+pub mod uri_grants;
 pub mod status_strip;
 pub mod surface_client;
 pub mod trace;

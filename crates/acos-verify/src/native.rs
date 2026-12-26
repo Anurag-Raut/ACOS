@@ -469,6 +469,12 @@ impl Backend for NativeBackend {
     }
 
     fn launch(&mut self, request: &LaunchRequest) -> Result<LaunchOutcome, BackendError> {
+        if !request.splits.is_empty() {
+            return Err(BackendError::Error {
+                code: ErrorCode::UnsupportedBackend,
+                detail: "split APKs require the real ART engine (--engine art)".to_string(),
+            });
+        }
         // A second launch replaces the previous worker (the session owns one VM).
         if let Some(session) = self.session.take() {
             session.close();

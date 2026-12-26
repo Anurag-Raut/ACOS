@@ -44,7 +44,7 @@ server on the host and renders it.
   so a post-launch opt-in is always too late. `acos-netd hostport add 8081`
   (relay-level) is now applied to every session at attach
   (`apply_relay_host_ports`), which also keeps NET3's per-session form
-  (`hostport add 8081 --session acos-<id>`).
+  (`acos session net hostport`).
 - **App**: `tools/build/build-rn-hello.sh debug` → `fixtures/build/apps/rn-debug.apk`:
   no embedded `assets/index.android.bundle`, `getUseDeveloperSupport() == true`,
   and `debug_http_host = localhost:8081` (the `adb reverse` shape: `acos-netd`'s

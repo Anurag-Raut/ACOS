@@ -25,6 +25,20 @@ pub const UNSUPPORTED_ABI: &str = "UNSUPPORTED_ABI";
 pub const NATIVE_LIB_NOT_FOUND: &str = "NATIVE_LIB_NOT_FOUND";
 /// A native library entry name attempts to escape its target directory.
 pub const ZIP_SLIP: &str = "ZIP_SLIP";
+/// The base APK requires splits that are missing from the provided APK set.
+pub const INSTALL_FAILED_MISSING_SPLIT: &str = "INSTALL_FAILED_MISSING_SPLIT";
+/// A split APK set is malformed (missing/multiple base, duplicate split, bad dependency).
+pub const APK_SPLIT_INVALID: &str = "APK_SPLIT_INVALID";
+/// Split APKs disagree on package name or version code.
+pub const APK_SPLIT_MISMATCH: &str = "APK_SPLIT_MISMATCH";
+/// Split APKs disagree on signing certificates.
+pub const APK_SPLIT_SIGNER_MISMATCH: &str = "APK_SPLIT_SIGNER_MISMATCH";
+/// A split archive exceeds the untrusted entry count or byte size cap.
+pub const APK_ARCHIVE_LIMIT: &str = "APK_ARCHIVE_LIMIT";
+/// A split archive contains a symlink or path traversal entry.
+pub const APK_ARCHIVE_UNSAFE: &str = "APK_ARCHIVE_UNSAFE";
+/// A directory or archive has an ambiguous set of APKs.
+pub const APK_SPLIT_AMBIGUOUS: &str = "APK_SPLIT_AMBIGUOUS";
 
 /// An error produced by APK ingest.
 #[derive(Debug, Clone, PartialEq, Eq)]

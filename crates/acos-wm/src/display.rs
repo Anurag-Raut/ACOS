@@ -9,7 +9,7 @@
 //! | app bounds `[0,128][1080,2337]` | `mAppBounds=Rect(0, 128 - 1080, 2337)` |
 //! | status bar `[0,0][1080,128]` | `InsetsSource ... type=statusBars frame=[0,0][1080,128]` |
 //! | nav bar `[0,2337][1080,2400]` | `type=navigationBars frame=[0,2337][1080,2400]` |
-//! | IME `[0,2274][1080,2400]` | `type=ime ... visibleFrame=[0,2274][1080,2400]` |
+//! | IME `[0,1517][1080,2400]` | `type=ime ... visibleFrame=[0,1517][1080,2400]` |
 //! | cutout `[0,0][1080,128]` | `type=displayCutout frame=[0,0][1080,128]` |
 //! | app window frame `[0,128][1080,2337]` | `nonDecorFrame=[0,128][1080,2337]` |
 
@@ -104,8 +104,46 @@ pub const FRAME_INTERVAL_NANOS: i64 = 16_666_667;
 pub const STATUS_BAR_TOP: i32 = 128;
 /// Navigation-bar bottom inset (`[0,2337][1080,2400]`).
 pub const NAV_BAR_BOTTOM: i32 = 63;
-/// IME height when visible (`2400 - 2274`).
-pub const IME_VISIBLE_HEIGHT: i32 = 126;
+/// IME height when visible in portrait (`2400 - 1517`), measured at 420 dpi.
+pub const IME_VISIBLE_HEIGHT: i32 = 883;
+/// IME height when visible in landscape, measured at 420 dpi.
+pub const IME_LANDSCAPE_HEIGHT: i32 = 686;
+/// Portrait IME height in dp (`883 / 2.625`, about 336.38 dp).
+pub const IME_VISIBLE_HEIGHT_DP: f32 = 883.0 / DENSITY;
+/// Landscape IME height in dp (`686 / 2.625`, about 261.33 dp).
+pub const IME_LANDSCAPE_HEIGHT_DP: f32 = 686.0 / DENSITY;
+/// Small hardware-keyboard toolbar height in dp (`126 / 2.625`, 48 dp).
+pub const IME_TOOLBAR_HEIGHT_DP: f32 = 48.0;
+
+fn ime_height_px(density: f32, landscape: bool, toolbar: bool) -> i32 {
+    let dp = if toolbar {
+        IME_TOOLBAR_HEIGHT_DP
+    } else if landscape {
+        IME_LANDSCAPE_HEIGHT_DP
+    } else {
+        IME_VISIBLE_HEIGHT_DP
+    };
+    (dp * density).round().max(0.0) as i32
+}
+
+fn ime_visible_rect(frame: RectI, status_bar: RectI, density: f32, toolbar: bool) -> RectI {
+    let height = ime_height_px(density, frame.width() > frame.height(), toolbar)
+        .min(frame.height());
+    let side_bar = !status_bar.is_empty()
+        && status_bar.height() >= frame.height()
+        && status_bar.width() < frame.width();
+    let left = if side_bar && status_bar.left <= frame.left {
+        status_bar.right
+    } else {
+        frame.left
+    };
+    let right = if side_bar && status_bar.right >= frame.right {
+        status_bar.left
+    } else {
+        frame.right
+    };
+    RectI::new(left, frame.bottom - height, right, frame.bottom)
+}
 
 /// The status bar's height **in the rotated configuration**, in dp.
 ///
@@ -131,7 +169,7 @@ pub struct SystemBars {
     pub nav_bar: RectI,
     /// `type=tappableElement frame=[0,0][0,0]`, source id `0xfc050006`.
     pub nav_bar_tappable: RectI,
-    /// `type=ime visibleFrame=[0,2274][1080,2400]`, source id `3` (hidden).
+    /// `type=ime visibleFrame=[0,1517][1080,2400]`, source id `3` (hidden).
     pub ime_visible: RectI,
     /// `type=displayCutout frame=[0,0][1080,128]`, source id `27`.
     pub display_cutout: RectI,
@@ -299,6 +337,8 @@ pub struct DisplaySpec {
     pub rotation: u8,
     /// W7: whether the app window is carved or the insets are reported.
     pub insets_mode: InsetsMode,
+    /// Hardware-keyboard state: the small IME toolbar (`48 dp`) instead of the phone keyboard.
+    pub ime_toolbar: bool,
 }
 
 impl Default for DisplaySpec {
@@ -327,6 +367,7 @@ impl DisplaySpec {
             bars: SystemBars::reference(),
             rotation: 0,
             insets_mode: InsetsMode::Carve,
+            ime_toolbar: false,
         }
     }
 
@@ -377,13 +418,15 @@ impl DisplaySpec {
         let width = width.max(1);
         let height = height.max(1);
         let density = density_dpi as f32 / 160.0;
+        let status_bar = RectI::new(0, 0, width, status_bar_top);
+        let frame = RectI::new(0, 0, width, height);
         let bars = SystemBars {
-            status_bar: RectI::new(0, 0, width, status_bar_top),
+            status_bar,
             status_bar_tappable: RectI::new(0, 0, width, status_bar_top),
             status_bar_config: RectI::new(0, 0, 0, 0),
             nav_bar: RectI::new(0, height - nav_bar_bottom, width, height),
             nav_bar_tappable: RectI::new(0, 0, 0, 0),
-            ime_visible: RectI::new(0, height, width, height),
+            ime_visible: ime_visible_rect(frame, status_bar, density, false),
             display_cutout: RectI::new(0, 0, width, status_bar_top),
             mandatory_system_gestures_top: RectI::new(0, 0, width, status_bar_top),
             mandatory_system_gestures_bottom: RectI::new(0, height - nav_bar_bottom, width, height),
@@ -392,7 +435,7 @@ impl DisplaySpec {
         };
         Self {
             id: 0,
-            frame: RectI::new(0, 0, width, height),
+            frame,
             app_bounds: RectI::new(0, status_bar_top, width, height - nav_bar_bottom),
             density_dpi,
             density,
@@ -401,6 +444,7 @@ impl DisplaySpec {
             bars,
             rotation: 0,
             insets_mode,
+            ime_toolbar: false,
         }
     }
 
@@ -467,6 +511,12 @@ impl DisplaySpec {
                 out.frame.top + h,
             )
         };
+        out.bars.ime_visible = ime_visible_rect(
+            out.frame,
+            out.bars.status_bar,
+            out.density,
+            out.ime_toolbar,
+        );
         out
     }
 
@@ -487,6 +537,26 @@ impl DisplaySpec {
                 out.frame.top + h,
             );
         }
+        out.bars.ime_visible = ime_visible_rect(
+            out.frame,
+            out.bars.status_bar,
+            out.density,
+            out.ime_toolbar,
+        );
+        out
+    }
+
+    /// The same display with the hardware-keyboard toolbar as the IME height.
+    #[must_use]
+    pub fn with_ime_toolbar(&self, toolbar: bool) -> Self {
+        let mut out = *self;
+        out.ime_toolbar = toolbar;
+        out.bars.ime_visible = ime_visible_rect(
+            out.frame,
+            out.bars.status_bar,
+            out.density,
+            out.ime_toolbar,
+        );
         out
     }
 
@@ -699,27 +769,29 @@ impl DisplaySpec {
     }
 
     /// `InsetsSourceControl` surface positions from the dumpsys `Control map`:
-    /// `ime → (0,128)`, `statusBars → (0,0)`, `navigationBars → (0,2274)`.
+    /// portrait `ime → (0,128)`, `statusBars → (0,0)`, `navigationBars → (0,2337)`;
+    /// landscape `ime → (128,63)`, `statusBars → (0,0)`, `navigationBars → (0,1017)`.
     #[must_use]
-    pub const fn source_control_positions(&self) -> [(&'static str, i32, PointI, InsetsI); 3] {
+    pub fn source_control_positions(&self) -> [(&'static str, i32, PointI, InsetsI); 3] {
+        let config = self.config_insets();
         [
             (
                 "ime",
                 3,
-                PointI::new(0, STATUS_BAR_TOP),
-                InsetsI::new(0, 0, 0, 883),
+                PointI::new(config.left, config.top),
+                InsetsI::new(0, 0, 0, self.bars.ime_visible.height()),
             ),
             (
                 "statusBars",
                 0x9b1a_0000u32 as i32,
                 PointI::new(0, 0),
-                InsetsI::new(0, STATUS_BAR_TOP, 0, 0),
+                InsetsI::new(0, config.top, 0, 0),
             ),
             (
                 "navigationBars",
                 0xfc05_0001u32 as i32,
-                PointI::new(0, 2274),
-                InsetsI::new(0, 0, 0, NAV_BAR_BOTTOM),
+                PointI::new(self.bars.nav_bar.left, self.bars.nav_bar.top),
+                InsetsI::new(0, 0, 0, self.bars.nav_bar.height()),
             ),
         ]
     }
@@ -880,8 +952,8 @@ mod tests {
         assert_eq!(d.frame, RectI::new(0, 0, 1080, 2400));
         assert_eq!(d.app_bounds, RectI::new(0, 128, 1080, 2337));
         assert_eq!(d.app_insets(), InsetsI::new(0, 128, 0, 63));
-        assert_eq!(d.bars.ime_visible.height(), 126);
-        assert_eq!(d.bars.ime_visible.top, 2274);
+        assert_eq!(d.bars.ime_visible.height(), 883);
+        assert_eq!(d.bars.ime_visible.top, 1517);
     }
 
     #[test]
@@ -894,7 +966,33 @@ mod tests {
         assert_eq!(d.app_insets(), InsetsI::new(0, 108, 0, 0));
         assert_eq!(d.density, 2.5);
         assert_eq!(d.density_dpi, 400);
+        assert_eq!(d.bars.ime_visible.height(), 841);
         assert!(!d.has_navigation_bar());
+    }
+
+    #[test]
+    fn ime_geometry_is_dp_derived_and_has_a_toolbar_mode() {
+        let phone = DisplaySpec::reference_1080x2400();
+        assert!(!phone.ime_toolbar);
+        assert_eq!(phone.bars.ime_visible, RectI::new(0, 1517, 1080, 2400));
+        let toolbar = phone.with_ime_toolbar(true);
+        assert!(toolbar.ime_toolbar);
+        assert_eq!(toolbar.bars.ime_visible, RectI::new(0, 2274, 1080, 2400));
+        let land_toolbar = toolbar.rotated(1);
+        assert_eq!(land_toolbar.bars.ime_visible, RectI::new(128, 954, 2400, 1080));
+        let dense = DisplaySpec::custom(1440, 3200, 560, 160, 80);
+        assert_eq!(
+            dense.bars.ime_visible.height(),
+            (IME_VISIBLE_HEIGHT_DP * 3.5).round() as i32
+        );
+        assert_eq!(
+            dense.rotated(1).bars.ime_visible.height(),
+            (IME_LANDSCAPE_HEIGHT_DP * 3.5).round() as i32
+        );
+        assert_eq!(
+            dense.with_ime_toolbar(true).bars.ime_visible.height(),
+            (IME_TOOLBAR_HEIGHT_DP * 3.5).round() as i32
+        );
     }
 
     #[test]
@@ -902,7 +1000,8 @@ mod tests {
         let d = DisplaySpec::reference_1080x2400();
         let c = d.source_control_positions();
         assert_eq!(c[0].2, PointI::new(0, 128));
-        assert_eq!(c[2].2, PointI::new(0, 2274));
+        assert_eq!(c[0].3.bottom, 883);
+        assert_eq!(c[2].2, PointI::new(0, 2337));
         assert_eq!(c[2].3.bottom, 63);
     }
 
@@ -923,6 +1022,11 @@ mod tests {
         // the bottom edge (`mNavigationBarCanMove == false`).
         assert_eq!(land.bars.status_bar, RectI::new(0, 0, 128, 1080));
         assert_eq!(land.bars.nav_bar, RectI::new(0, 1017, 2400, 1080));
+        assert_eq!(land.bars.ime_visible, RectI::new(128, 394, 2400, 1080));
+        let lc = land.source_control_positions();
+        assert_eq!(lc[0].2, PointI::new(128, 63));
+        assert_eq!(lc[0].3.bottom, 686);
+        assert_eq!(lc[2].2, PointI::new(0, 1017));
         assert_eq!(land.app_insets(), InsetsI::new(128, 0, 0, 63));
         assert_eq!(land.app_bounds, RectI::new(128, 0, 2400, 1017));
         // ... and the dp screen size follows the frame, not the rotation.

@@ -7,6 +7,7 @@ rust-version.workspace = true
 description = "ACOS in-process Android system services: Binder dispatch, mini PMS/ATMS, Settings provider and display/misc state machines."
 
 [dependencies]
+memchr = "2.8"
 aes = "0.8"
 aes-gcm = "0.10"
 acos-aidl = { path = "../acos-aidl" }

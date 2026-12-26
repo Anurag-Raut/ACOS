@@ -146,10 +146,11 @@ fn insets_state_round_trips_with_reference_sources() {
     assert_eq!(state.sources.len(), 10);
     assert!(matches!(state.display_cutout, Cutout::Present(_)));
     roundtrip(state.clone());
-    // The IME source is hidden but carries its visible frame.
+    // A hidden IME source has an empty frame and no visible frame, like the device.
     let ime = state.sources.iter().find(|s| s.id == 3).unwrap();
     assert!(!ime.visible);
-    assert_eq!(ime.visible_frame, Some(RectI::new(0, 2274, 1080, 2400)));
+    assert_eq!(ime.frame, RectI::new(0, 0, 0, 0));
+    assert_eq!(ime.visible_frame, None);
     // Status/nav insets are the measured 128/63.
     assert_eq!(state.visible_insets_for(inset_type::STATUS_BAR).top, 128);
     assert_eq!(
@@ -176,7 +177,7 @@ fn insets_state_ime_visible_round_trips() {
     let dc = DisplaySpec::reference_1080x2400();
     let state = reference_insets_state(&dc, true);
     roundtrip(state.clone());
-    assert_eq!(state.visible_insets_for(inset_type::IME).bottom, 126);
+    assert_eq!(state.visible_insets_for(inset_type::IME).bottom, 883);
 }
 
 #[test]
@@ -190,7 +191,7 @@ fn optional_codecs_round_trip() {
         id: 3,
         type_: inset_type::IME,
         frame: RectI::new(0, 0, 0, 0),
-        visible_frame: Some(RectI::new(0, 2274, 1080, 2400)),
+        visible_frame: Some(RectI::new(0, 1517, 1080, 2400)),
         visible: false,
         flags: 0,
         insets_rounded_corner_frame: false,

@@ -187,6 +187,64 @@ public class MainActivity extends Activity {
         }
     }
 
+    private static final class LiveBridge {
+        private final MainActivity activity;
+
+        LiveBridge(MainActivity activity) {
+            this.activity = activity;
+        }
+
+        @JavascriptInterface
+        public void report(String what) {
+            activity.append("live report " + what);
+        }
+    }
+
+    private void runLiveReload() {
+        String url = getIntent() == null ? null : getIntent().getStringExtra("url");
+        if (url == null || url.isEmpty()) {
+            url = "http://127.0.0.1:18081/";
+        }
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        status = new TextView(this);
+        status.setId(R.id.status);
+        status.setTextSize(11f);
+        status.setGravity(Gravity.START);
+        status.setText("uid=" + Process.myUid() + " pid=" + Process.myPid() + "\n");
+        root.addView(status, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 420));
+        final String pageUrl = url;
+        ProbeWebView wv = new ProbeWebView(this, "L", pageUrl);
+        wv.setId(R.id.webview);
+        WebSettings settings = wv.getSettings();
+        settings.setJavaScriptEnabled(true);
+        settings.setDomStorageEnabled(true);
+        wv.addJavascriptInterface(new LiveBridge(this), "acosLive");
+        wv.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView view, String loadedUrl) {
+                append("live finished url=" + loadedUrl);
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request,
+                    android.webkit.WebResourceError error) {
+                append("live error url=" + request.getUrl() + " code=" + error.getErrorCode()
+                        + " message=" + error.getDescription());
+            }
+        });
+        wv.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onConsoleMessage(android.webkit.ConsoleMessage message) {
+                append("live console " + message.message());
+                return true;
+            }
+        });
+        root.addView(wv, new LinearLayout.LayoutParams(900, 760));
+        setContentView(root);
+    }
+
     private static final class Bridge {
         private final MainActivity activity;
 
@@ -1433,6 +1491,10 @@ public class MainActivity extends Activity {
         }
         if (getIntent() != null && "cache-pair".equals(getIntent().getStringExtra("arm"))) {
             runCachePair();
+            return;
+        }
+        if (getIntent() != null && "live-reload".equals(getIntent().getStringExtra("arm"))) {
+            runLiveReload();
             return;
         }
         if (getIntent() != null && getIntent().getBooleanExtra("pinch", false)) {

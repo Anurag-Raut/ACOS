@@ -68,6 +68,7 @@ fn gate(dir: &Path, broker_socket: &Path, bin: &Path) -> Gate {
         idle_shutdown: Some(Duration::from_secs(10)),
         log: Some(dir.join("broker.log")),
         spawn_wait: acos_webview::gate::SPAWN_WAIT,
+        unsupported_log: None,
     })
     .expect("start gate")
 }

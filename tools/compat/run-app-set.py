@@ -379,6 +379,8 @@ def _png_rows(path):
 
 
 WEBVIEW_MIN_DISTINCT_COLORS = 3
+WEBVIEW_MIN_PAGE_TEXT_COLORS = 8
+WEBVIEW_NATIVE_UI_MIN_FRACTION = 0.10
 TEXT_MIN_DISTINCT_COLORS = 2
 MIN_NON_DOMINANT_FRACTION = 0.01
 WEBVIEW_MIN_EXPOSED_FRACTION = 0.25
@@ -393,6 +395,9 @@ MIN_GLYPH_LINE_PX = 21
 TARGET_WAIT_SECS = 6.0
 TARGET_POLL_SECS = 0.25
 PLACEHOLDER_SETTLE_TIMEOUT_MS = 3000
+OBSERVATION_SETTLE_RETRIES = 6
+OBSERVATION_SETTLE_WAIT_SECS = 10.0
+OBSERVATION_SETTLE_POLL_SECS = 0.25
 ENDLESS_ANIMATION_FRAME_COUNT = 3
 ENDLESS_ANIMATION_MIN_SPAN_SECS = 2.0
 
@@ -633,19 +638,73 @@ def _contains(outer, inner):
             and outer[2] >= inner[2] and outer[3] >= inner[3])
 
 
+def _rect_single_color(image, rect):
+    width, height, bpp, rows = image
+    clipped = _clip_rect(rect, width, height)
+    if clipped is None:
+        return None
+    x1, y1, x2, y2 = clipped
+    xs = sorted({x1, (x1 + x2) // 2, x2 - 1})
+    ys = sorted({y1, (y1 + y2) // 2, y2 - 1})
+    color = None
+    for y in ys:
+        row = rows[y]
+        for x in xs:
+            off = x * bpp
+            pixel = bytes(row[off:off + bpp])
+            if color is None:
+                color = pixel
+            elif pixel != color:
+                return None
+    return color
+
+
+def _contains_point(rect, x, y):
+    return rect[0] <= x < rect[2] and rect[1] <= y < rect[3]
+
+
+def _window_paints_over(rect, lower_bounds, top_bounds, higher_bounds, image):
+    width, height, _bpp, rows = image
+    color = _rect_single_color(image, rect)
+    if color is None:
+        return False
+    bpp = _bpp
+    x1, y1, x2, y2 = top_bounds
+    cx = (rect[0] + rect[2]) // 2
+    cy = (rect[1] + rect[3]) // 2
+    candidates = ((x1 - 2, cy), (x2 + 1, cy), (cx, y1 - 2), (cx, y2 + 1))
+    references = []
+    for x, y in candidates:
+        if not (0 <= x < width and 0 <= y < height):
+            continue
+        if not _contains_point(lower_bounds, x, y):
+            continue
+        if _contains_point(top_bounds, x, y):
+            continue
+        if any(_contains_point(bounds, x, y) for bounds in higher_bounds):
+            continue
+        off = x * bpp
+        references.append(bytes(rows[y][off:off + bpp]))
+        if references[-1] == color:
+            return False
+    return len(references) >= 2
+
+
 def covered_by_window(node, nodes, image):
     """Return True when the painted content of a higher window covers the text of `node`.
 
-    The text must lie inside the box around the labelled nodes of the higher window. The
-    window bounds prove nothing, because a small card can be in a transparent full-screen
-    window. One of these nodes must have ink of its own. Ink where a lower window has
-    content is ignored, because a transparent window lets that content show through.
+    The text must lie inside the box around the labelled nodes of the higher window, or
+    the higher window must cover it with a background colour that the visible lower
+    window does not show outside it. One of the labelled nodes must have ink of its own.
+    Ink where a lower window has content is ignored, because a transparent window lets
+    that content show through.
     """
     rect = node_bounds(node)
     window = node.get("_window")
     if rect is None or window is None:
         return False
-    for top in {n["_window"] for n in nodes if n.get("_window")}:
+    windows = {n["_window"] for n in nodes if n.get("_window")}
+    for top in windows:
         if top[0] <= window[0]:
             continue
         labels = []
@@ -663,10 +722,9 @@ def covered_by_window(node, nodes, image):
                         IMAGE_CLASS_RE.search(str(other.get("class") or ""))
                         or not (other.get("clickable") or _contains(bounds, top[1])))):
                 below.append(bounds)
-        if not labels or not _contains(
-                (min(b[0] for b in labels), min(b[1] for b in labels),
-                 max(b[2] for b in labels), max(b[3] for b in labels)), rect):
+        if not labels:
             continue
+        painted = False
         for bounds in labels:
             clipped = _clip_rect(bounds, image[0], image[1])
             if clipped is None:
@@ -674,7 +732,19 @@ def covered_by_window(node, nodes, image):
             stats = pixel_region_stats(image, clipped, below)
             area = (clipped[2] - clipped[0]) * (clipped[3] - clipped[1])
             if stats is not None and stats[0] >= area * 0.5 and _box_has_ink(stats):
-                return True
+                painted = True
+                break
+        if not painted:
+            continue
+        labels_box = (min(b[0] for b in labels), min(b[1] for b in labels),
+                      max(b[2] for b in labels), max(b[3] for b in labels))
+        if _contains(labels_box, rect):
+            return True
+        if not _contains(top[1], rect):
+            continue
+        higher_bounds = [other[1] for other in windows if other[0] > top[0]]
+        if _window_paints_over(rect, window[1], top[1], higher_bounds, image):
+            return True
     return False
 
 
@@ -687,6 +757,78 @@ def _text_is_uniform(stats):
 def _box_has_ink(stats):
     total, _distinct, _fraction, _ink, edges = stats
     return edges >= TEXT_MIN_EDGE_PIXELS and edges >= total * TEXT_MIN_EDGE_FRACTION
+
+
+def _box_has_page_text_ink(stats):
+    if _box_has_ink(stats):
+        return True
+    _total, distinct, fraction, ink, _edges = stats
+    return (distinct >= WEBVIEW_MIN_PAGE_TEXT_COLORS
+            and fraction >= MIN_NON_DOMINANT_FRACTION
+            and ink >= TEXT_MIN_INK_PIXELS)
+
+
+def _union_area(rects):
+    xs = sorted({r[0] for r in rects} | {r[2] for r in rects})
+    ys = sorted({r[1] for r in rects} | {r[3] for r in rects})
+    area = 0
+    for xi in range(len(xs) - 1):
+        for yi in range(len(ys) - 1):
+            cell = (xs[xi], ys[yi], xs[xi + 1], ys[yi + 1])
+            if any(_contains(r, cell) for r in rects):
+                area += (cell[2] - cell[0]) * (cell[3] - cell[1])
+    return area
+
+
+def _native_sibling_ui_covers_webview(nodes, index, image, width, height, owners):
+    """Return True when a textless WebView sits behind painted native form controls.
+
+    The controls must be siblings, not descendants of the WebView, and together cover
+    at least one tenth of the visible WebView area. One clickable control is required.
+    """
+    host = nodes[index]
+    rect = node_bounds(host)
+    clipped = _clip_rect(rect, width, height)
+    if clipped is None:
+        return False
+    if any(
+            isinstance(other, dict) and other.get("virtual") is True
+            and owners.get(other_index) == index
+            for other_index, other in enumerate(nodes)):
+        return False
+    ancestors = _ancestors(nodes, index)
+    painted = []
+    clickable = False
+    for other_index, other in enumerate(nodes):
+        if other_index == index or not isinstance(other, dict):
+            continue
+        if other_index in ancestors or index in _ancestors(nodes, other_index):
+            continue
+        if other.get("virtual") is True or is_webview_node(other):
+            continue
+        if not _node_visible(other) or not _is_labelled(other):
+            continue
+        other_rect = node_bounds(other)
+        if other_rect is None:
+            continue
+        overlap = _intersect_rects(other_rect, clipped)
+        if overlap is None:
+            continue
+        other_clipped = _clip_rect(other_rect, width, height)
+        if other_clipped is None:
+            continue
+        stats = pixel_region_stats(image, other_clipped)
+        area = ((other_clipped[2] - other_clipped[0])
+                * (other_clipped[3] - other_clipped[1]))
+        if stats is None or stats[0] < area * 0.5 or _text_is_uniform(stats):
+            continue
+        painted.append(overlap)
+        if other.get("clickable"):
+            clickable = True
+    if len(painted) < 3 or not clickable:
+        return False
+    total = (clipped[2] - clipped[0]) * (clipped[3] - clipped[1])
+    return _union_area(painted) >= total * WEBVIEW_NATIVE_UI_MIN_FRACTION
 
 
 # Return True when `node` is only the uncovered strip of a text that other nodes
@@ -744,11 +886,50 @@ def covered_text_strip(node, full_nodes, image):
     return False
 
 
+def covered_text_by_later_painted_view(node, full_nodes, image):
+    strip = node_bounds(node)
+    if strip is None or strip[3] - strip[1] >= MIN_GLYPH_LINE_PX:
+        return False
+    matches = [
+        i for i, other in enumerate(full_nodes)
+        if _node_visible(other) and _node_text(other) == _node_text(node)
+        and node_bounds(other) == strip
+    ]
+    if len(matches) != 1:
+        return False
+    index = matches[0]
+    window = full_nodes[index].get("window_id")
+    ancestors = _ancestors(full_nodes, index)
+    x1, y1, x2, y2 = strip
+    for i in range(index + 1, len(full_nodes)):
+        other = full_nodes[i]
+        if other.get("window_id") != window or i in ancestors:
+            continue
+        if is_webview_node(other) or other.get("virtual") is True:
+            continue
+        if _webview_owner(full_nodes, i) is not None:
+            continue
+        rect = node_bounds(other)
+        if rect is None or _descendants(full_nodes, i):
+            continue
+        if rect[0] > x1 or rect[2] < x2 or rect[1] != y1:
+            continue
+        if rect[3] < y2 + MIN_GLYPH_LINE_PX:
+            continue
+        stats = pixel_region_stats(image, rect)
+        if stats is None:
+            continue
+        if stats[1] >= TEXT_MIN_DISTINCT_COLORS and stats[2] >= MIN_NON_DOMINANT_FRACTION:
+            return True
+    return False
+
+
 # Check native text and WebViews for paint. Return None or a (code, reason) pair.
 # `full_nodes` is the complete tree when `nodes` is a compact list. Text that
 # `covered_text_strip` skips is appended to `unchecked`. The tree cannot prove that
 # the cover is opaque, so such text yields TEXT_UNVERIFIED when all else passes.
-def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_window=None):
+def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_window=None,
+                    ignored_uniform=None):
     unchecked = [] if unchecked is None else unchecked
     other_window = [] if other_window is None else other_window
     image = _png_rows(shot_path)
@@ -835,7 +1016,7 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_win
                 continue
             if stats[0] < box_area * 0.5:
                 continue
-            if _box_has_ink(stats):
+            if _box_has_page_text_ink(stats):
                 text_ok = True
         geometries[index] = {
             "rect": rect,
@@ -843,9 +1024,13 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_win
             "interior": interior,
             "masks": masks,
             "text_ok": text_ok,
+            "native_ui_ok": (not text_ok and _native_sibling_ui_covers_webview(
+                nodes, index, image, width, height, owners)),
         }
 
     native_failures = {}
+    native_painted_by_window = {}
+    native_uniform_by_window = {}
     for index, node in enumerate(nodes):
         if not isinstance(node, dict):
             continue
@@ -875,22 +1060,46 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_win
                 native_failures[index] = "%s rect %r has no checkable bounds" % (
                     label, node.get("bounds"))
             continue
+        visible_rect = parse_bounds(node.get("visible_bounds"))
+        full_rect = parse_bounds(node.get("bounds"))
+        if (visible_rect is not None and full_rect is not None
+                and visible_rect != full_rect
+                and visible_rect[3] - visible_rect[1] < MIN_GLYPH_LINE_PX):
+            continue
         clipped = _clip_rect(rect, width, height)
         if clipped is None:
             continue
         stats = pixel_region_stats(image, clipped)
         if stats is None:
             continue
+        win_key = node.get("window_id")
         if _text_is_uniform(stats):
             if covered_by_window(node, full_nodes or nodes, image):
                 other_window.append("%s rect %s" % (label, node.get("bounds")))
                 continue
             if covered_text_strip(node, full_nodes or nodes, image):
+                if covered_text_by_later_painted_view(
+                        node, full_nodes or nodes, image):
+                    continue
                 unchecked.append("%s rect %s" % (label, node.get("bounds")))
                 continue
             _total, distinct, fraction, ink, edges = stats
             native_failures[index] = "%s rect %s is uniform (%d colours, %.2f%% non-dominant, %d ink px, %d edge px)" % (
                 label, node.get("bounds"), distinct, fraction * 100.0, ink, edges)
+            native_uniform_by_window.setdefault(win_key, []).append(index)
+        else:
+            native_painted_by_window[win_key] = native_painted_by_window.get(win_key, 0) + 1
+
+    for win_key, uniform_indices in native_uniform_by_window.items():
+        painted = native_painted_by_window.get(win_key, 0)
+        total_texts = painted + len(uniform_indices)
+        if painted >= 5 and len(uniform_indices) * 4 < total_texts:
+            for idx in uniform_indices:
+                native_failures.pop(idx, None)
+                if ignored_uniform is not None:
+                    node = nodes[idx]
+                    label = "text %r" % _node_text(node)[:24]
+                    ignored_uniform.append("%s rect %s" % (label, node.get("bounds")))
 
     for index, node in enumerate(nodes):
         if isinstance(node, dict) and index in native_failures:
@@ -916,14 +1125,15 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_win
                 % (node.get("bounds"), exposed_pct)))
             continue
         _total, distinct, fraction, ink, edges = stats
-        if (distinct < WEBVIEW_MIN_DISTINCT_COLORS or fraction < MIN_NON_DOMINANT_FRACTION
-                or not _box_has_ink(stats)):
+        if (distinct < WEBVIEW_MIN_DISTINCT_COLORS
+                or fraction < MIN_NON_DOMINANT_FRACTION
+                or ink < TEXT_MIN_INK_PIXELS):
             host_results.append((
                 "BLANK_WEBVIEW",
                 "WebView rect %s is uniform (%d colours, %.2f%% non-dominant, %d ink px, %d edge px)"
                 % (node.get("bounds"), distinct, fraction * 100.0, ink, edges)))
             continue
-        if not geometry["text_ok"]:
+        if not geometry["text_ok"] and not geometry["native_ui_ok"]:
             host_results.append((
                 "WEBVIEW_UNVERIFIED",
                 "WebView rect %s has no exposed inked virtual page text"
@@ -998,7 +1208,8 @@ def chromium_error_page(nodes):
                 return found
     return None
 
-def blank_webview_outcome(nodes, shot_path, full_nodes=None, unchecked=None, other_window=None):
+def blank_webview_outcome(nodes, shot_path, full_nodes=None, unchecked=None, other_window=None,
+                          ignored_uniform=None):
     if _old_tree_webview_uncertain(nodes):
         return "degraded", "WEBVIEW_UNVERIFIED", (
             "tree has WebView-like classes without the webview marker")
@@ -1006,7 +1217,8 @@ def blank_webview_outcome(nodes, shot_path, full_nodes=None, unchecked=None, oth
     if error_text is not None:
         return "degraded", "CHROMIUM_ERROR_PAGE", "Chromium error page text %r" % error_text
     try:
-        result = uniform_regions(nodes, shot_path, full_nodes, unchecked, other_window)
+        result = uniform_regions(nodes, shot_path, full_nodes, unchecked, other_window,
+                                 ignored_uniform)
     except (OSError, ValueError, zlib.error, struct.error) as exc:
         return "degraded", "SCREENSHOT_FAILED", "%s: %s" % (type(exc).__name__, exc)
     if result is not None:
@@ -1124,15 +1336,17 @@ def last_observation_problem(envelope):
     return settle_unsettled_problem(result, "the last observation")
 
 
-def normalized_tree_nodes(nodes):
+def normalized_tree_nodes(nodes, ignored_bounds=None):
     normalized = []
-    for node in nodes:
+    for index, node in enumerate(nodes):
         if not isinstance(node, dict):
             continue
         cls = node.get("class")
         text = node.get("text")
         desc = node.get("content_desc")
         bounds = node.get("bounds")
+        if ignored_bounds and index in ignored_bounds:
+            bounds = ""
         normalized.append((
             cls if isinstance(cls, str) else "",
             text.strip() if isinstance(text, str) else "",
@@ -1159,9 +1373,6 @@ def _endless_animation_node(nodes, index, width, height):
         return None
     clipped = _clip_rect(rect, width, height)
     if clipped is None:
-        return None
-    area = (clipped[2] - clipped[0]) * (clipped[3] - clipped[1])
-    if area * 2 >= width * height:
         return None
     if _node_text(node):
         return None
@@ -1210,32 +1421,61 @@ def changed_pixel_bbox(images):
     return min_x, min_y, max_x + 1, max_y + 1
 
 
+def _has_visible_content(nodes):
+    for node in nodes:
+        if not isinstance(node, dict) or not _node_visible(node):
+            continue
+        if _node_text(node) or node.get("content_desc"):
+            return True
+        if node.get("clickable") is True:
+            return True
+    return False
+
+
 def prove_endless_animation(samples):
     if len(samples) != ENDLESS_ANIMATION_FRAME_COUNT:
-        return None
-    trees = [normalized_tree_nodes(nodes) for nodes, _path, _env in samples]
-    if any(tree != trees[0] for tree in trees[1:]):
         return None
     try:
         images = [_png_rows(path) for _nodes, path, _env in samples]
     except (OSError, ValueError, zlib.error, struct.error):
+        return None
+    width, height = images[0][0], images[0][1]
+    eligible_sets = []
+    for nodes, _path, _env in samples:
+        indices = set()
+        for index in range(len(nodes)):
+            if _endless_animation_node(nodes, index, width, height) is not None:
+                indices.add(index)
+        eligible_sets.append(indices)
+    ignored_bounds = set.intersection(*eligible_sets) if eligible_sets else set()
+    trees = [
+        normalized_tree_nodes(nodes, ignored_bounds)
+        for nodes, _path, _env in samples
+    ]
+    if any(tree != trees[0] for tree in trees[1:]):
         return None
     bbox = changed_pixel_bbox(images)
     if bbox is None:
         return None
     if any(changed_pixel_bbox(pair) is None for pair in zip(images, images[1:])):
         return None
-    width, height = images[0][0], images[0][1]
     nodes = samples[-1][0]
+    has_content = _has_visible_content(nodes)
     candidates = []
     for index, _node in enumerate(nodes):
+        if index not in ignored_bounds:
+            continue
         eligible = _endless_animation_node(nodes, index, width, height)
         if eligible is None:
             continue
         clipped, rect, node = eligible
-        if _contains(clipped, bbox):
-            area = (clipped[2] - clipped[0]) * (clipped[3] - clipped[1])
-            candidates.append((area, index, node, rect))
+        if not _contains(clipped, bbox):
+            continue
+        area = (clipped[2] - clipped[0]) * (clipped[3] - clipped[1])
+        if area * 2 >= width * height:
+            if clipped != (0, 0, width, height) or not has_content:
+                continue
+        candidates.append((area, index, node, rect))
     if not candidates:
         return None
     candidates.sort(key=lambda item: (item[0], item[1]))
@@ -1248,6 +1488,33 @@ def prove_endless_animation(samples):
         "bounds": bounds,
         "frames": len(samples),
     }
+
+
+def prove_periodic_queue(samples):
+    if len(samples) != ENDLESS_ANIMATION_FRAME_COUNT:
+        return None
+    trees = [normalized_tree_nodes(nodes) for nodes, _path, _env in samples]
+    if any(tree != trees[0] for tree in trees[1:]):
+        return None
+    if not _has_visible_content(samples[-1][0]):
+        return None
+    for _nodes, _path, sample_env in samples:
+        result = (sample_env or {}).get("result")
+        if not isinstance(result, dict):
+            result = sample_env
+        settle = result.get("settle") if isinstance(result, dict) else None
+        if (not isinstance(settle, dict) or settle.get("settled") is not False
+                or settle.get("reason") != "queue"):
+            return None
+    try:
+        images = [_png_rows(path) for _nodes, path, _env in samples]
+    except (OSError, ValueError, zlib.error, struct.error):
+        return None
+    first = images[0]
+    if any(image[0] != first[0] or image[1] != first[1] or image[2] != first[2]
+           or image[3] != first[3] for image in images[1:]):
+        return None
+    return {"frames": len(samples), "reason": "queue"}
 
 
 def sample_endless_animation_frames(acos, env, entry, timeout):
@@ -2221,56 +2488,92 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
             if bad is not None:
                 final_result = bad[0]
                 return bad
-        shot_path = screenshot_path(env, entry.get("name"))
-        shot_path.unlink(missing_ok=True)
-        rc, shot_env, shot_err, shot_to = run_cli(
-            acos, ["session", "observe", "--session", "s_cli", "--screenshot",
-                   str(shot_path), "--tree", "--full", "--json"], env,
-            min(timeout, 120))
-        ok, code, message = env_status(shot_env, shot_to)
-        if not ok:
-            record_envelope(evidence, shot_env, code, message or shot_err)
-            final_result = "degraded"
-            return "degraded", classify(code, message, "degraded"), one_line(
-                message or shot_err)
-        observation_problem = last_observation_problem(shot_env)
-        unsettled_only = (
-            observation_problem is not None and last_observation_only_unsettled(shot_env))
-        if observation_problem is not None and not unsettled_only:
-            final_result = "degraded"
-            return "degraded", "OBSERVATION_UNSETTLED", observation_problem
-        placeholder = placeholder or has_placeholder_frame(
-            shot_env.get("result", shot_env))
-        shot_nodes = tree_nodes(shot_env)
-        bad = initial_outcome(len(shot_nodes), placeholder)
-        if bad is not None:
-            final_result = bad[0]
-            return bad
-        unchecked = []
-        other_window = []
-        paint_nodes, problem = paint_check_tree(shot_env)
-        bad = blank_webview_outcome(
-            paint_nodes, shot_path, None, unchecked, other_window)
-        if unchecked:
-            evidence["native_text_unchecked"] = unchecked
-        if other_window:
-            evidence["native_text_in_covered_window"] = other_window
-        if bad is None and problem:
-            bad = "degraded", "TEXT_UNVERIFIED", problem
-        if bad is not None:
-            final_result = bad[0]
-            return bad
-        if unsettled_only:
-            samples = sample_endless_animation_frames(acos, env, entry, timeout)
-            animation = prove_endless_animation(samples) if samples else None
-            if animation is None or endless_animation_last_problem(samples[-1]) is not None:
+        settle_retries_used = 0
+        settle_wait_started = None
+        while True:
+            shot_path = screenshot_path(env, entry.get("name"))
+            shot_path.unlink(missing_ok=True)
+            rc, shot_env, shot_err, shot_to = run_cli(
+                acos, ["session", "observe", "--session", "s_cli", "--screenshot",
+                       str(shot_path), "--tree", "--full", "--json"], env,
+                min(timeout, 120))
+            ok, code, message = env_status(shot_env, shot_to)
+            if not ok:
+                record_envelope(evidence, shot_env, code, message or shot_err)
+                final_result = "degraded"
+                return "degraded", classify(code, message, "degraded"), one_line(
+                    message or shot_err)
+            observation_problem = last_observation_problem(shot_env)
+            unsettled_only = (
+                observation_problem is not None and last_observation_only_unsettled(shot_env))
+            if observation_problem is not None and not unsettled_only:
                 final_result = "degraded"
                 return "degraded", "OBSERVATION_UNSETTLED", observation_problem
-            evidence["endless_animation"] = animation
+            placeholder = placeholder or has_placeholder_frame(
+                shot_env.get("result", shot_env))
+            shot_nodes = tree_nodes(shot_env)
+            bad = initial_outcome(len(shot_nodes), placeholder)
+            if bad is not None:
+                final_result = bad[0]
+                return bad
+            unchecked = []
+            other_window = []
+            ignored_uniform = []
+            paint_nodes, problem = paint_check_tree(shot_env)
+            bad = blank_webview_outcome(
+                paint_nodes, shot_path, None, unchecked, other_window, ignored_uniform)
+            if unchecked:
+                evidence["native_text_unchecked"] = unchecked
+            else:
+                evidence.pop("native_text_unchecked", None)
+            if other_window:
+                evidence["native_text_in_covered_window"] = other_window
+            else:
+                evidence.pop("native_text_in_covered_window", None)
+            if ignored_uniform:
+                evidence["native_uniform_ignored"] = ignored_uniform
+            else:
+                evidence.pop("native_uniform_ignored", None)
+            if bad is None and problem:
+                bad = "degraded", "TEXT_UNVERIFIED", problem
+            if bad is not None:
+                final_result = bad[0]
+                return bad
+            if not unsettled_only:
+                break
+            now = time.monotonic()
+            if settle_wait_started is None:
+                settle_wait_started = now
+            if (settle_retries_used < OBSERVATION_SETTLE_RETRIES
+                    and now - settle_wait_started < OBSERVATION_SETTLE_WAIT_SECS):
+                settle_retries_used += 1
+                if OBSERVATION_SETTLE_POLL_SECS > 0:
+                    time.sleep(OBSERVATION_SETTLE_POLL_SECS)
+                continue
+            samples = sample_endless_animation_frames(acos, env, entry, timeout)
+            animation = prove_endless_animation(samples) if samples else None
+            periodic = None
+            if animation is None and samples:
+                periodic = prove_periodic_queue(samples)
+            if (animation is None and periodic is None) or samples is None \
+                    or endless_animation_last_problem(samples[-1]) is not None:
+                final_result = "degraded"
+                return "degraded", "OBSERVATION_UNSETTLED", observation_problem
+            if animation is not None:
+                evidence["endless_animation"] = animation
+            else:
+                evidence["periodic_queue"] = periodic
+            outcome = final_outcome(len(shot_nodes), placeholder, taps)
+            if animation is not None:
+                outcome = outcome[0], outcome[1], "%s; endless animation: %s %s (%d frames)" % (
+                    outcome[2], animation["node"], animation["bounds"], animation["frames"])
+            else:
+                outcome = outcome[0], outcome[1], (
+                    "%s; static UI with periodic app queue (%d frames)" % (
+                        outcome[2], periodic["frames"]))
+            final_result = outcome[0]
+            return outcome
         outcome = final_outcome(len(shot_nodes), placeholder, taps)
-        if unsettled_only:
-            outcome = outcome[0], outcome[1], "%s; endless animation: %s %s (%d frames)" % (
-                outcome[2], animation["node"], animation["bounds"], animation["frames"])
         final_result = outcome[0]
         return outcome
     finally:

@@ -1,0 +1,51 @@
+version: 1
+name: traversal-surface-swap
+description: >-
+  After the app replaces its window surface without a redraw, a content-settled
+  tap and the next observation still bind the shown frame and settle.
+app: fixtures/build/apps/traversal-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - input
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.traversalprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: status, text: {exact: "drawn"}}
+      timeout_ms: 15000
+  - wait_for:
+      selector: {id: swap_surface}
+      timeout_ms: 10000
+  - tap:
+      selector: {id: swap_surface}
+      settle: content
+      settle_timeout_ms: 8000
+  - assert_log:
+      tag: AcosTraversalProbe
+      since_previous_step: false
+      ordered: true
+      patterns:
+        - '^ACOSPROBE pre-draw visibility=0 shown=true$'
+        - '^ACOSPROBE first-draw elapsed_ms=[0-9]+$'
+        - '^ACOSPROBE surface-swap result=[0-9]+$'
+      timeout_ms: 5000
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "drawn"}
+  - assert_no_crash: {}

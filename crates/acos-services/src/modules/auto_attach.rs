@@ -2,7 +2,8 @@ use acos_apk::manifest::Manifest;
 use acos_apk::Apk;
 
 use crate::module::{ModuleConfig, ModuleSpec, Profile};
-use crate::modules::{accessibility, permissions, webview};
+use crate::capability_prompts::SETTINGS_ACTIONS;
+use crate::modules::{accessibility, permissions, settings, webview};
 use crate::permissions::{protection_bits, PermissionStore};
 
 /// The exact `auto` reason recorded when `media.session` attaches on its first
@@ -20,6 +21,14 @@ pub const PLAYBACK_FIRST_USE_AUTO: &str = "first media.playback transaction";
 /// The exact `auto` reason recorded when `net.wifi` attaches on its first
 /// `wifi` or `servicediscovery` service lookup.
 pub const WIFI_FIRST_USE_AUTO: &str = "first wifi service lookup";
+
+/// The exact `auto` reason recorded when `system.launcherapps` attaches on its
+/// first `launcherapps` service lookup.
+pub const LAUNCHER_APPS_FIRST_USE_AUTO: &str = "first launcher apps service lookup";
+
+/// The exact `auto` reason recorded when `net.telephony` attaches on its first
+/// telephony service lookup.
+pub const TELEPHONY_FIRST_USE_AUTO: &str = "first telephony service lookup";
 
 pub fn dangerous_permission_reason(manifest: &Manifest) -> Option<String> {
     let declared_dangerous: Vec<&str> = manifest
@@ -55,17 +64,51 @@ pub fn webview_reason(manifest: &Manifest, has_dex_webview: bool) -> Option<Stri
 }
 
 fn dex_bytes_reference_webview(bytes: &[u8]) -> bool {
-    const DESCRIPTORS: [&[u8]; 4] = [
-        b"Landroid/webkit/WebView;",
-        b"Landroid/webkit/WebViewClient;",
-        b"Landroid/webkit/WebChromeClient;",
-        b"Landroid/webkit/WebSettings;",
-    ];
-    DESCRIPTORS.iter().any(|descriptor| {
-        bytes
-            .windows(descriptor.len())
-            .any(|window| window == *descriptor)
+    dex_name(
+        bytes,
+        "Landroid/webkit/Web",
+        &[
+            "Landroid/webkit/WebView;",
+            "Landroid/webkit/WebViewClient;",
+            "Landroid/webkit/WebChromeClient;",
+            "Landroid/webkit/WebSettings;",
+        ],
+    )
+    .is_some()
+}
+
+fn dex_settings_action(bytes: &[u8]) -> Option<&'static str> {
+    dex_name(bytes, "android.settings.", SETTINGS_ACTIONS)
+}
+
+/// The first of `names` in the DEX, found in one pass over their common prefix.
+/// This runs at each launch and an app can have tens of megabytes of DEX.
+fn dex_name(bytes: &[u8], prefix: &str, names: &[&'static str]) -> Option<&'static str> {
+    memchr::memmem::find_iter(bytes, prefix).find_map(|at| {
+        names
+            .iter()
+            .copied()
+            .find(|name| bytes[at..].starts_with(name.as_bytes()))
     })
+}
+
+/// The auto-attached `system.settings` spec when the DEX names a handled
+/// settings action and the caller did not choose a profile for it.
+#[must_use]
+pub fn choose_settings_spec(
+    settings_action: Option<&'static str>,
+    existing: &[ModuleSpec],
+) -> Option<ModuleSpec> {
+    let action = settings_action?;
+    if existing
+        .iter()
+        .any(|spec| spec.id == settings::MODULE_ID)
+    {
+        return None;
+    }
+    let mut spec = ModuleSpec::new(settings::MODULE_ID, Profile::Real);
+    spec.auto = Some(format!("dex references {action}"));
+    Some(spec)
 }
 
 pub fn choose_auto_specs(
@@ -95,8 +138,12 @@ pub fn choose_auto_specs(
 }
 
 pub fn flutter_engine_reason(apk: &Apk) -> Option<String> {
-    apk.find_native_lib("x86_64", "libflutter.so")
-        .map(|_| "APK bundles lib/x86_64/libflutter.so".to_string())
+    for abi in [acos_apk::HOST_ABI, acos_apk::ARM64_ABI] {
+        if apk.find_native_lib(abi, "libflutter.so").is_some() {
+            return Some(format!("APK bundles lib/{abi}/libflutter.so"));
+        }
+    }
+    None
 }
 
 fn choose_flutter_introspection_spec(
@@ -155,6 +202,14 @@ fn auto_attach_specs_with(
         skip_if_system_apk_missing(spec, &missing);
     }
     specs.extend(additions);
+    let settings_action = apk
+        .dex_files
+        .iter()
+        .find_map(|dex| dex_settings_action(&dex.bytes));
+    if let Some(mut spec) = choose_settings_spec(settings_action, specs) {
+        skip_if_system_apk_missing(&mut spec, &missing);
+        specs.push(spec);
+    }
     if let Some(mut spec) =
         choose_flutter_introspection_spec(flutter_engine_reason(apk), specs)
     {
@@ -196,6 +251,15 @@ mod tests {
             providers: Vec::new(),
             instrumentations: Vec::new(),
             protected_broadcasts: Vec::new(),
+            split: None,
+            revision_code: 0,
+            is_feature_split: false,
+            config_for_split: None,
+            uses_split_names: Vec::new(),
+            is_split_required: false,
+            required_split_types: Vec::new(),
+            split_types: Vec::new(),
+            isolated_splits: false,
         }
     }
 
@@ -342,6 +406,32 @@ mod tests {
             ModuleSpec::new("webview", Profile::Stub),
         ];
         assert!(choose_auto_specs(&m, true, &both).is_empty());
+    }
+
+    #[test]
+    fn dex_settings_action_auto_attaches_settings() {
+        assert_eq!(
+            dex_settings_action(b"\x01android.settings.MANAGE_DEFAULT_APPS_SETTINGS\x02"),
+            Some("android.settings.MANAGE_DEFAULT_APPS_SETTINGS")
+        );
+        assert_eq!(dex_settings_action(b"settings"), None);
+        let spec = choose_settings_spec(
+            Some("android.settings.MANAGE_DEFAULT_APPS_SETTINGS"),
+            &[],
+        )
+        .expect("spec");
+        assert_eq!(spec.id, settings::MODULE_ID);
+        assert_eq!(spec.profile, Profile::Real);
+        assert_eq!(
+            spec.auto.as_deref(),
+            Some("dex references android.settings.MANAGE_DEFAULT_APPS_SETTINGS")
+        );
+        let explicit = vec![ModuleSpec::new(settings::MODULE_ID, Profile::Off)];
+        assert!(choose_settings_spec(
+            Some("android.settings.MANAGE_DEFAULT_APPS_SETTINGS"),
+            &explicit
+        )
+        .is_none());
     }
 
     #[test]

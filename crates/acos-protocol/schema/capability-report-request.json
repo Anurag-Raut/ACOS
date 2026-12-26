@@ -215,7 +215,7 @@
   "description": "`capability-report`: what this engine can do for an APK/scenario.",
   "properties": {
     "apk": {
-      "description": "APK path.",
+      "description": "APK path (or `.apks`/`.xapk`/`.apkm` archive or APK directory).",
       "type": "string"
     },
     "base": {
@@ -235,6 +235,16 @@
       "description": "Optional scenario to check against.",
       "type": [
         "string",
+        "null"
+      ]
+    },
+    "splits": {
+      "description": "Optional split APK paths belonging to the same package as `apk`.",
+      "items": {
+        "type": "string"
+      },
+      "type": [
+        "array",
         "null"
       ]
     }

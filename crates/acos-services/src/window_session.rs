@@ -559,8 +559,14 @@ fn write_size_compat_scale(reply: &mut Parcel, values: &[f32], client_len: i32) 
 /// rejection) and an uninitialised channel.
 /// The `int` that `addToDisplay*` answers: the result code, plus the touch mode.
 fn add_result_code(state: &WmsState, result: i32) -> i32 {
-    if result == acos_wm::wms::ADD_OKAY && state.is_in_touch_mode(0) {
-        result | acos_wm::wms::ADD_FLAG_IN_TOUCH_MODE
+    if result == acos_wm::wms::ADD_OKAY {
+        result
+            | acos_wm::wms::ADD_FLAG_APP_VISIBLE
+            | if state.is_in_touch_mode(0) {
+                acos_wm::wms::ADD_FLAG_IN_TOUCH_MODE
+            } else {
+                0
+            }
     } else {
         result
     }
@@ -921,12 +927,12 @@ impl ServiceObject for WindowSessionService {
                 // W5 finding: the real WMS also sends `IWindow`
                 // `dispatchAppVisibility(true)` here, and `ViewRootImpl`
                 // derives `mAppVisible` from the add result's
-                // `ADD_FLAG_APP_VISIBLE` bit — which ACOS does not set — so
-                // `getHostVisibility()` is GONE until that callback arrives.
-                // W6 delivers it in `drain_raw_deliveries` (after this reply),
-                // one callback only: W5's attempt to flush the whole queue from
-                // both add and relayout hung the guest (results/art-runtime/
-                // W5.md §5.1).
+                // `ADD_FLAG_APP_VISIBLE` bit, set by `add_result_code` for a
+                // visible window (AOSP sets it for `mActivityRecord == null ||
+                // isClientVisible()`). W6 delivers the callback in
+                // `drain_raw_deliveries` (after this reply), one callback only:
+                // W5's attempt to flush the whole queue from both add and
+                // relayout hung the guest (results/art-runtime/W5.md §5.1).
                 // `viewVisibility` is not part of the add policy yet; record it
                 // in the trace surface only (see W1.md §4).
                 let _ = view_visibility;

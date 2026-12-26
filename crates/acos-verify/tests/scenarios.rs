@@ -69,6 +69,8 @@ fn run_with_reference(scenario_name: &str, app: &str, artifacts_name: &str) -> R
     let mut backend = ReferenceBackend::new(&reference);
     let options = RunOptions {
         apk,
+        splits: Vec::new(),
+        split_report: None,
         scenario_path: scenario_path(scenario_name),
         artifacts_dir: artifacts,
         required_fidelity: None,
@@ -136,6 +138,8 @@ fn run_positive_yaml_with_reference(yaml: &str, app: &str, artifacts_name: &str)
     let mut backend = ReferenceBackend::new(&reference);
     let options = RunOptions {
         apk,
+        splits: Vec::new(),
+        split_report: None,
         scenario_path: scenario_path("hello-views.yaml"),
         artifacts_dir: artifacts.clone(),
         required_fidelity: None,
@@ -235,6 +239,8 @@ steps:
     let mut backend = ReferenceBackend::new(reference_dir("hello-views"));
     let options = RunOptions {
         apk: workspace().join("fixtures/build/apps/hello-views.apk"),
+        splits: Vec::new(),
+        split_report: None,
         scenario_path: workspace().join("scenarios/hello-views.yaml"),
         artifacts_dir: artifacts.clone(),
         required_fidelity: None,
@@ -324,6 +330,8 @@ steps:
     let mut backend = LaunchOnlyBackend { manifest: None };
     let options = RunOptions {
         apk: workspace().join("fixtures/build/apps/hello-views.apk"),
+        splits: Vec::new(),
+        split_report: None,
         scenario_path: workspace().join("scenarios/hello-views.yaml"),
         artifacts_dir: artifacts.clone(),
         required_fidelity: Some(Fidelity::ArtReference),
@@ -351,6 +359,7 @@ fn verify_envelope_satisfies_protocol_invariants() {
     let request = VerifyRequest {
         base: acos_protocol::RequestBase::new("req_envelope"),
         apk: Some(workspace().join(&scenario.app).display().to_string()),
+        splits: None,
         scenario: scenario_path("negative/wrong-text.yaml")
             .display()
             .to_string(),
@@ -627,6 +636,8 @@ fn run_slice_with_settle(
     backend.settle_pixels = settle_pixels;
     let options = RunOptions {
         apk: workspace().join("fixtures/build/apps/hello-views.apk"),
+        splits: Vec::new(),
+        split_report: None,
         scenario_path: workspace().join("scenarios/hello-views.yaml"),
         artifacts_dir: artifacts.clone(),
         required_fidelity: None,
@@ -656,6 +667,8 @@ fn run_slice_keep(
     let mut backend = SliceBackend::new(mode, initial, after);
     let options = RunOptions {
         apk: workspace().join("fixtures/build/apps/hello-views.apk"),
+        splits: Vec::new(),
+        split_report: None,
         scenario_path: workspace().join("scenarios/hello-views.yaml"),
         artifacts_dir: artifacts.clone(),
         required_fidelity: None,
@@ -1222,6 +1235,8 @@ steps:
     backend.unsettled_through = unsettled_through;
     let options = RunOptions {
         apk: workspace().join("fixtures/build/apps/hello-views.apk"),
+        splits: Vec::new(),
+        split_report: None,
         scenario_path: workspace().join("scenarios/hello-views.yaml"),
         artifacts_dir: artifacts.clone(),
         required_fidelity: None,
@@ -1446,6 +1461,8 @@ fn run_log_scenario(
 ) -> RunOutcome {
     let options = RunOptions {
         apk: workspace().join("fixtures/build/apps/hello-views.apk"),
+        splits: Vec::new(),
+        split_report: None,
         scenario_path: workspace().join("scenarios/v2-art-counter.yaml"),
         artifacts_dir: artifacts.to_path_buf(),
         required_fidelity: None,
@@ -1718,6 +1735,8 @@ fn run_ordered(scenario: &Scenario, backend: &mut dyn Backend) -> (RunOutcome, P
     let artifacts = scratch("ordered-log");
     let options = RunOptions {
         apk: workspace().join("fixtures/build/apps/hello-views.apk"),
+        splits: Vec::new(),
+        split_report: None,
         scenario_path: workspace().join("scenarios/v2-art-counter.yaml"),
         artifacts_dir: artifacts.clone(),
         required_fidelity: None,
@@ -1986,6 +2005,7 @@ steps:
     let request = VerifyRequest {
         base: acos_protocol::RequestBase::new("req_provenance"),
         apk: None,
+        splits: None,
         scenario: scenario_file.display().to_string(),
         artifacts: dir.join("artifacts").display().to_string(),
         overwrite: false,
@@ -2069,6 +2089,7 @@ steps:
     let request = VerifyRequest {
         base: acos_protocol::RequestBase::new("req_provenance_override"),
         apk: Some(used.display().to_string()),
+        splits: None,
         scenario: scenario_file.display().to_string(),
         artifacts: dir.join("artifacts").display().to_string(),
         overwrite: false,
@@ -2148,6 +2169,7 @@ steps:
     let request = VerifyRequest {
         base: acos_protocol::RequestBase::new("req_engine_mismatch"),
         apk: None,
+        splits: None,
         scenario: scenario_file.display().to_string(),
         artifacts: dir.join("artifacts").display().to_string(),
         overwrite: false,
@@ -2219,6 +2241,7 @@ steps:
     let request = VerifyRequest {
         base: acos_protocol::RequestBase::new("req_engine_omitted"),
         apk: None,
+        splits: None,
         scenario: scenario_file.display().to_string(),
         artifacts: dir.join("artifacts").display().to_string(),
         overwrite: false,
@@ -2324,6 +2347,7 @@ steps:
     let request = VerifyRequest {
         base: acos_protocol::RequestBase::new("req_input_changed"),
         apk: None,
+        splits: None,
         scenario: scenario_file.display().to_string(),
         artifacts: dir.join("artifacts").display().to_string(),
         overwrite: false,
@@ -2409,6 +2433,7 @@ steps:
     let request = VerifyRequest {
         base: acos_protocol::RequestBase::new("req_relative_app"),
         apk: None,
+        splits: None,
         scenario: linked.display().to_string(),
         artifacts: dir.join("artifacts").display().to_string(),
         overwrite: false,
@@ -2601,6 +2626,8 @@ steps:
     let _ = std::fs::remove_dir_all(&artifacts);
     let options = RunOptions {
         apk: workspace().join("fixtures/build/apps/hello-views.apk"),
+        splits: Vec::new(),
+        split_report: None,
         scenario_path: workspace().join("scenarios/hello-views.yaml"),
         artifacts_dir: artifacts.clone(),
         required_fidelity: None,

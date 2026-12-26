@@ -520,10 +520,13 @@ impl Props {
         p
     }
 
-    /// The table a **launch** serves: the stock table with the validated
-    /// `ACOS_ART_HEAP*` overrides applied. An invalid value is
-    /// `INVALID_HEAP_CONFIG`, never a silent default.
+    /// The table a **launch** serves with the x86_64-only ABI policy.
     pub fn for_launch() -> Result<Self> {
+        Self::for_launch_with_policy(&acos_apk::AbiPolicy::x86_64_only())
+    }
+
+    /// The table a **launch** serves under the sysroot's resolved ABI policy.
+    pub fn for_launch_with_policy(policy: &acos_apk::AbiPolicy) -> Result<Self> {
         let heap = HeapConfig::from_env().map_err(|e| Error::InvalidHeapConfig(e.to_string()))?;
         let mut p = Self::android34();
         heap.apply(&mut p);
@@ -557,14 +560,27 @@ impl Props {
                 p.set("ro.hardware.vulkan", &vulkan);
                 p.set("acos.guest.gles.vulkan", &vulkan);
             }
+            p.set("ro.opengles.version", "196608");
+        }
+        if policy.supports(acos_apk::ARM64_ABI) {
+            p.set("ro.product.cpu.abilist", "x86_64,arm64-v8a");
+            p.set("ro.product.cpu.abilist64", "x86_64,arm64-v8a");
+            p.set("ro.dalvik.vm.native.bridge", "libndk_translation.so");
+            p.set("ro.enable.native.bridge.exec", "1");
+            p.set("ro.dalvik.vm.isa.arm64", "x86_64");
         }
         Ok(p)
     }
 
-    /// The table the `linkerconfig` generation step is served: the launch
-    /// table without [`LINKERCONFIG_MODE_KEYS`].
+    /// The table the `linkerconfig` generation step is served with the
+    /// x86_64-only policy.
     pub fn for_linkerconfig() -> Result<Self> {
-        let mut p = Self::for_launch()?;
+        Self::for_linkerconfig_with_policy(&acos_apk::AbiPolicy::x86_64_only())
+    }
+
+    /// The table the `linkerconfig` generation step is served under `policy`.
+    pub fn for_linkerconfig_with_policy(policy: &acos_apk::AbiPolicy) -> Result<Self> {
+        let mut p = Self::for_launch_with_policy(policy)?;
         for key in LINKERCONFIG_MODE_KEYS {
             p.entries.remove(key);
         }

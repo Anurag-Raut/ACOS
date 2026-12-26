@@ -295,7 +295,7 @@
       ]
     },
     "apk": {
-      "description": "APK path (overrides the scenario `app` when set).",
+      "description": "APK path (overrides the scenario `app` when set); may also be a `.apks`/`.xapk`/`.apkm` archive or APK directory.",
       "type": [
         "string",
         "null"
@@ -361,6 +361,16 @@
     "scenario": {
       "description": "Scenario path.",
       "type": "string"
+    },
+    "splits": {
+      "description": "Optional split APK paths belonging to the same package as `apk` (overrides scenario `splits` when set).",
+      "items": {
+        "type": "string"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
     }
   },
   "required": [

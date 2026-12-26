@@ -245,20 +245,23 @@ pub struct SavedIntent {
     pub caller_tag: Option<u32>,
 }
 
+/// Every `android.settings.*` action handled by `system.settings:real`.
+pub const SETTINGS_ACTIONS: &[&str] = &[
+    "android.settings.SETTINGS",
+    "android.settings.WIFI_SETTINGS",
+    "android.settings.APPLICATION_DETAILS_SETTINGS",
+    "android.settings.ACCESSIBILITY_SETTINGS",
+    "android.settings.action.MANAGE_OVERLAY_PERMISSION",
+    "android.settings.APP_NOTIFICATION_SETTINGS",
+    "android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION",
+    "android.settings.MANAGE_ALL_FILES_ACCESS_PERMISSION",
+    "android.settings.MANAGE_DEFAULT_APPS_SETTINGS",
+];
+
 /// Whether `com.android.settings` (`system.settings:real`) handles `action`.
 #[must_use]
 pub fn settings_action_supported(action: &str) -> bool {
-    matches!(
-        action,
-        "android.settings.SETTINGS"
-            | "android.settings.WIFI_SETTINGS"
-            | "android.settings.APPLICATION_DETAILS_SETTINGS"
-            | "android.settings.ACCESSIBILITY_SETTINGS"
-            | "android.settings.action.MANAGE_OVERLAY_PERMISSION"
-            | "android.settings.APP_NOTIFICATION_SETTINGS"
-            | "android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION"
-            | "android.settings.MANAGE_ALL_FILES_ACCESS_PERMISSION"
-    )
+    SETTINGS_ACTIONS.contains(&action)
 }
 
 /// Short human-readable title for a supported `android.settings.*` action.
@@ -272,6 +275,7 @@ pub fn settings_action_title(action: &str) -> &'static str {
         "android.settings.APP_NOTIFICATION_SETTINGS" => "App Notification Settings",
         "android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION" => "All Files Access",
         "android.settings.MANAGE_ALL_FILES_ACCESS_PERMISSION" => "All Files Access",
+        "android.settings.MANAGE_DEFAULT_APPS_SETTINGS" => "Default Apps Settings",
         _ => "System Settings",
     }
 }
@@ -801,34 +805,6 @@ impl CapabilityPromptState {
         Some(self.push_prompt(prompt))
     }
 
-    /// Record a picker action ACOS cannot serve, so the agent and human see a
-    /// clear refusal instead of a generic missing activity.
-    pub fn record_unsupported_picker(&mut self, action: &str, now_ms: u64) -> CapabilityPrompt {
-        self.next_seq += 1;
-        let prompt = CapabilityPrompt {
-            seq: self.next_seq,
-            utc_ms: now_ms,
-            trigger: PromptTrigger::IntentNotFound,
-            request: action.to_string(),
-            title: "Directory tree picker unsupported".into(),
-            message: format!(
-                "App requested {action}. ACOS has no DocumentsUI directory tree provider and does not return a tree URI; use ACTION_OPEN_DOCUMENT, ACTION_CREATE_DOCUMENT, GET_CONTENT, PICK or PICK_IMAGES with pick_file for single files."
-            ),
-            options: vec![PromptOption {
-                id: "use_file_picker".into(),
-                label: "Use a single-file picker instead".into(),
-                kind: PromptOptionKind::InfoOnly,
-                modules: Vec::new(),
-                control: None,
-                replay_intent: None,
-                url: None,
-                capture_seq: None,
-                accept: None,
-            }],
-        };
-        self.push_prompt(prompt)
-    }
-
     /// Record an external intent captured by [`crate::intents::IntentState`].
     pub fn record_captured_intent(&mut self, record: &CapturedIntent) -> CapabilityPrompt {
         let data = record.data.as_deref().unwrap_or("");
@@ -838,21 +814,34 @@ impl CapabilityPromptState {
             let accept = record.picker_accept_hint();
             let mime_desc = accept.as_deref().unwrap_or("*/*");
             let eff_action = record.effective_action();
-            let title = if record.is_create_document() {
+            let title = if record.is_tree_document() {
+                "Directory Tree requested".to_string()
+            } else if record.is_create_document() {
                 "Save Document requested".to_string()
             } else {
                 "File / Photo Picker requested".to_string()
             };
-            let message = format!(
-                "App requested `{eff_action}` (type `{mime_desc}`). Choose a host file to return as `content://com.acos.picker/...`, or cancel the picker."
-            );
+            let message = if record.is_tree_document() {
+                format!(
+                    "App requested `{eff_action}`. Choose a shared-storage folder to return as a tree URI, or cancel the picker."
+                )
+            } else {
+                format!(
+                    "App requested `{eff_action}` (type `{mime_desc}`). Choose a host file to return as `content://com.acos.picker/...`, or cancel the picker."
+                )
+            };
+            let pick_label = if record.is_tree_document() {
+                "Choose folder…".to_string()
+            } else {
+                "Choose file…".to_string()
+            };
             (
                 title,
                 message,
                 vec![
                     PromptOption {
                         id: "pick_file".into(),
-                        label: "Choose file…".into(),
+                        label: pick_label,
                         kind: PromptOptionKind::FilePicker,
                         modules: Vec::new(),
                         control: None,
@@ -948,22 +937,6 @@ impl CapabilityPromptState {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
-
-    #[test]
-    fn unsupported_tree_picker_prompt_names_the_refusal() {
-        let mut state = CapabilityPromptState::new();
-        let prompt = state.record_unsupported_picker(
-            crate::intents::ACTION_OPEN_DOCUMENT_TREE,
-            2_000,
-        );
-        assert_eq!(prompt.trigger, PromptTrigger::IntentNotFound);
-        assert_eq!(prompt.request, crate::intents::ACTION_OPEN_DOCUMENT_TREE);
-        assert_eq!(prompt.title, "Directory tree picker unsupported");
-        assert!(prompt.message.contains("DocumentsUI"));
-        assert!(prompt.message.contains("ACTION_OPEN_DOCUMENT"));
-        assert_eq!(prompt.options.len(), 1);
-        assert_eq!(prompt.options[0].kind, PromptOptionKind::InfoOnly);
-    }
 
     #[test]
     fn parses_play_store_and_market_uris() {
@@ -1251,5 +1224,19 @@ mod tests {
             )),
             "a start without a result must not offer picker actions"
         );
+    }
+
+    #[test]
+    fn default_apps_settings_action_is_supported() {
+        assert!(settings_action_supported(
+            "android.settings.MANAGE_DEFAULT_APPS_SETTINGS"
+        ));
+        assert_eq!(
+            settings_action_title("android.settings.MANAGE_DEFAULT_APPS_SETTINGS"),
+            "Default Apps Settings"
+        );
+        assert!(!settings_action_supported(
+            "android.settings.LOCATION_SOURCE_SETTINGS"
+        ));
     }
 }

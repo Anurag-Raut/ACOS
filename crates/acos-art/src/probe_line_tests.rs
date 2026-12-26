@@ -31,6 +31,8 @@
                 guest_launch: self.guest_launch.clone(),
                 process_instances: self.process_instances.clone(),
                 stdout_eof: Arc::clone(&self.stdout_eof),
+                stderr_eof: Arc::clone(&self.stderr_eof),
+                native_crash_lines: self.native_crash_lines.clone(),
                 oversized_lines: self.oversized_lines,
                 bad_probe_lines: self.bad_probe_lines,
                 trace: None,
@@ -665,6 +667,7 @@
             activity: None,
             seq,
             tree: serde_json::json!({"nodes": []}),
+            text_layouts: false,
             at_ms: 1_000,
             generation,
             session: None,
@@ -684,6 +687,8 @@
             time_cmd: None,
             locale_cmd: None,
             density_cmd: None,
+            reload_cmd: None,
+            reload: serde_json::Value::Null,
             theme_cmd: None,
             rotation: None,
             rotation_cmd: None,
@@ -916,4 +921,13 @@ fn probe_activity_is_parsed_and_empty_is_none() {
     );
     let empty = drain("ACOSPROBE {\"seq\":2,\"activity\":\"\",\"tree\":{\"nodes\":[]}}\n");
     assert_eq!(empty.latest.expect("sample").activity, None);
+}
+
+#[test]
+fn launch_main_registers_android_os_debug_natives() {
+    let src = include_str!("../guest/java/dev/acos/art/LaunchMain.java");
+    assert!(
+        src.contains("\"register_android_os_Debug\","),
+        "LaunchMain must register libandroid_runtime's android.os.Debug natives"
+    );
 }

@@ -56,6 +56,10 @@ const WAIT_FOR_MAX_POLL_INTERVAL_MS: u64 = 1000;
 pub struct RunOptions {
     /// APK to run (overrides the scenario `app`).
     pub apk: PathBuf,
+    /// Optional split APKs installed alongside `apk`.
+    pub splits: Vec<PathBuf>,
+    /// Optional structured split-selection report for provenance.
+    pub split_report: Option<serde_json::Value>,
     /// Scenario file path (for identity/reproducer).
     pub scenario_path: PathBuf,
     /// Artifacts output directory.
@@ -139,6 +143,8 @@ struct StepExec {
     observation: Option<SessionObservation>,
     produced_frame: Option<acos_protocol::FrameMeta>,
     session: Option<String>,
+    launch_abi: Option<String>,
+    launch_translated: Option<bool>,
     /// SE2: the settle record the step bound its frame with, when the backend
     /// reported one (a `launch` carries it in its detail).
     settle: Option<serde_json::Value>,
@@ -167,6 +173,8 @@ impl StepExec {
             observation: None,
             produced_frame: None,
             session: None,
+            launch_abi: None,
+            launch_translated: None,
             settle: None,
             delivery: None,
             until: None,
@@ -193,6 +201,8 @@ impl StepExec {
             observation: None,
             produced_frame: None,
             session: None,
+            launch_abi: None,
+            launch_translated: None,
             settle: None,
             delivery: None,
             until: None,
@@ -216,6 +226,8 @@ impl StepExec {
             observation: None,
             produced_frame: None,
             session: None,
+            launch_abi: None,
+            launch_translated: None,
             settle: None,
             delivery: None,
             until: None,
@@ -250,6 +262,8 @@ impl StepExec {
             observation: None,
             produced_frame: None,
             session: None,
+            launch_abi: None,
+            launch_translated: None,
             settle: None,
             delivery: None,
             until: None,
@@ -269,6 +283,8 @@ impl StepExec {
             observation: None,
             produced_frame: None,
             session: None,
+            launch_abi: None,
+            launch_translated: None,
             settle: None,
             delivery: None,
             until: None,
@@ -285,6 +301,8 @@ impl StepExec {
             observation: None,
             produced_frame: None,
             session: None,
+            launch_abi: None,
+            launch_translated: None,
             settle: None,
             delivery: None,
             until: None,
@@ -339,7 +357,7 @@ pub fn run_scenario(
     let inputs =
         acos_protocol::provenance::Inputs::capture(&options.apk, Some(&options.scenario_path));
     let caps = backend.capabilities();
-    let manifest = backend.manifest(&options.apk)?;
+    let manifest = backend.manifest_with_splits(&options.apk, &options.splits)?;
     artifacts::prepare(&options.artifacts_dir)?;
 
     let started_at = clock.now_rfc3339();
@@ -354,6 +372,8 @@ pub fn run_scenario(
     capabilities_used.insert(Capability::StaticManifest.as_str().to_string());
 
     let mut session_id: Option<String> = None;
+    let mut launch_abi: Option<String> = None;
+    let mut launch_translated: Option<bool> = None;
     let mut crashed: Option<CrashRecord> = None;
     let mut status = Status::Pass;
     let mut failure: Option<FailureClassification> = None;
@@ -550,6 +570,8 @@ pub fn run_scenario(
                 observation: None,
                 produced_frame: None,
                 session: None,
+            launch_abi: None,
+            launch_translated: None,
                 settle: None,
                 until: None,
                 launch_called: false,
@@ -575,6 +597,7 @@ pub fn run_scenario(
                 &manifest,
                 step,
                 &options.apk,
+                &options.splits,
                 scenario,
                 &options.scenario_path,
                 &cause_id,
@@ -648,6 +671,12 @@ pub fn run_scenario(
                 .session
                 .clone()
                 .or_else(|| exec.observation.as_ref().map(|o| o.session_id.clone()));
+        }
+        if exec.launch_abi.is_some() {
+            launch_abi = exec.launch_abi.clone();
+        }
+        if exec.launch_translated.is_some() {
+            launch_translated = exec.launch_translated;
         }
         if let Some(observation) = &exec.observation {
             if let Some(record) = &observation.crashed {
@@ -1034,8 +1063,16 @@ pub fn run_scenario(
     verdict.steps = steps.clone();
     verdict.captures = captures;
     verdict.failure = failure;
+    if launch_translated == Some(true) {
+        let abi_label = launch_abi.as_deref().unwrap_or("arm64-v8a");
+        notes.push(format!(
+            "abi: ran {abi_label} via arm64 native-bridge translation (translated: true)"
+        ));
+    }
     verdict.notes = notes;
     verdict.rn = (!rn_state.is_empty()).then_some(rn_state);
+    verdict.abi = launch_abi;
+    verdict.translated = launch_translated;
 
     // PROVENANCE: which inputs produced this verdict. The block is built here,
     // not in the CLI, so every front door (CLI, `acos serve`, MCP) and every
@@ -1050,6 +1087,20 @@ pub fn run_scenario(
             "scenario_engine".to_string(),
             serde_json::json!(scenario.engine.as_str()),
         );
+        if let Some(split_report) = &options.split_report {
+            object.insert("splits".to_string(), split_report.clone());
+        } else if !options.splits.is_empty() {
+            object.insert(
+                "splits".to_string(),
+                serde_json::json!({
+                    "paths": options
+                        .splits
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>(),
+                }),
+            );
+        }
     }
     for warning in &options.warnings {
         acos_protocol::provenance::push_warning(&mut provenance, warning.clone());
@@ -1329,6 +1380,7 @@ fn execute_step(
     manifest: &crate::backend::ManifestInfo,
     step: &Step,
     apk: &std::path::Path,
+    splits: &[PathBuf],
     scenario: &Scenario,
     scenario_path: &Path,
     cause_id: &str,
@@ -1375,6 +1427,7 @@ fn execute_step(
             backend.set_settle_timeout(launch.settle_timeout_ms);
             let request = LaunchRequest {
                 apk: apk.to_path_buf(),
+                splits: splits.to_vec(),
                 activity,
                 intent_action: launch.intent_action.clone(),
                 data: launch.data.clone(),
@@ -1390,6 +1443,15 @@ fn execute_step(
                     let mut exec = StepExec::pass();
                     exec.produced_frame = outcome.frame.clone();
                     exec.session = Some(outcome.session_id.clone());
+                    exec.launch_abi = outcome
+                        .detail
+                        .get("abi")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string);
+                    exec.launch_translated = outcome
+                        .detail
+                        .get("translated")
+                        .and_then(serde_json::Value::as_bool);
                     // SE2: the launch's settle record travels with the frame
                     // binding so a pixel assertion on a content-launched frame
                     // fails closed.
@@ -2082,24 +2144,10 @@ fn execute_step(
             backend.set_settle_timeout(reset_step.settle_timeout_ms);
             match backend.reset(reset_step.scope) {
                 Ok(()) => {
-                    // A reset leaves the app in its initial state, i.e. a new
-                    // completed frame. Bind that frame as this step's
-                    // observation, so a following pure assertion describes the
-                    // post-reset state instead of the pre-reset frame (and a
-                    // frame-advancing ledger entry). If the backend cannot
-                    // observe after the reset (an untrusted run refuses the
-                    // guest-asserted tree), the reset itself still passed; only
-                    // the ledger stays where it was, so a later tree assertion
-                    // fails closed as usual.
                     let mut exec = StepExec::pass();
-                    if let Ok(observation) = backend.observe() {
-                        if let Some(failure) = observation_binding_error(backend.id(), &observation)
-                        {
-                            return failure;
-                        }
-                        if meaningful_error(&observation).is_none() {
-                            exec.observation = Some(observation);
-                        }
+                    match observe_new_state(backend) {
+                        Ok(observation) => exec.observation = observation,
+                        Err(failure) => return failure,
                     }
                     exec
                 }
@@ -2142,7 +2190,16 @@ fn execute_step(
             Capability::Environment,
             "call_activity_method requires an injected debug hook that this build does not provide",
         ),
-        StepRef::ServiceCtl(ctl) => service_ctl_step(backend, ctl),
+        StepRef::ServiceCtl(ctl) => {
+            let mut exec = service_ctl_step(backend, ctl);
+            if exec.status == Status::Pass && reloads_app(ctl) {
+                match observe_new_state(backend) {
+                    Ok(observation) => exec.observation = observation,
+                    Err(failure) => return failure,
+                }
+            }
+            exec
+        }
         StepRef::Record(record) => record_step(backend, record),
         StepRef::DevServer(dev) => dev_server_step(backend, dev_host, dev),
         StepRef::AssertJsError(assertion) => {
@@ -3059,6 +3116,28 @@ fn record_step(backend: &mut dyn Backend, record: &RecordStep) -> StepExec {
     }
 }
 
+/// Observe the app after a step that replaced its state (`reset`, a reload), so
+/// that a following pure assertion describes the new state and not the frame
+/// before the step. If the backend cannot observe (an untrusted run refuses the
+/// guest-asserted tree), the step itself still passed. The frame ledger then
+/// stays where it was, and a later tree assertion fails closed as usual.
+fn observe_new_state(
+    backend: &mut dyn Backend,
+) -> Result<Option<SessionObservation>, StepExec> {
+    let Ok(observation) = backend.observe() else {
+        return Ok(None);
+    };
+    match observation_binding_error(backend.id(), &observation) {
+        Some(failure) => Err(failure),
+        None => Ok(meaningful_error(&observation).is_none().then_some(observation)),
+    }
+}
+
+/// `service_ctl: {module: app, op: reload}`: the app shows a new build.
+fn reloads_app(ctl: &ServiceCtlStep) -> bool {
+    ctl.module == "app" && ctl.op == "reload"
+}
+
 /// ADR-0029 item 4: one `service_ctl` step (attach/detach/control).
 ///
 /// A backend without the capability answers `unsupported` (never a pass); a
@@ -3885,6 +3964,9 @@ fn settled_observation_error(
 /// Steps that establish (or deliberately wait for) a new completed frame. A pure
 /// assertion step must describe the frame one of these left behind.
 fn frame_advancing_step(step: &Step) -> bool {
+    if let Some(StepRef::ServiceCtl(ctl)) = step.as_step() {
+        return reloads_app(ctl);
+    }
     matches!(
         step.as_step(),
         Some(
@@ -3931,6 +4013,8 @@ fn observation_binding_error(backend: &str, observation: &SessionObservation) ->
         observation: None,
         produced_frame: None,
         session: None,
+        launch_abi: None,
+        launch_translated: None,
         settle: None,
         delivery: None,
         until: None,
@@ -3977,6 +4061,8 @@ fn meaningful_error(observation: &SessionObservation) -> Option<StepExec> {
         observation: None,
         produced_frame: None,
         session: None,
+        launch_abi: None,
+        launch_translated: None,
         settle: None,
         delivery: None,
         until: None,
@@ -5121,6 +5207,8 @@ fn no_fresh_frame_failure(
         observation: Some(observation.clone()),
         produced_frame: None,
         session: None,
+        launch_abi: None,
+        launch_translated: None,
         settle: None,
         delivery: None,
         until: None,
@@ -5571,6 +5659,8 @@ fn static_launch_assertion(
                 observation: None,
                 produced_frame: None,
                 session: None,
+            launch_abi: None,
+            launch_translated: None,
                 settle: None,
                 delivery: None,
                 until: None,
@@ -5595,6 +5685,8 @@ fn static_launch_assertion(
             observation: None,
             produced_frame: None,
             session: None,
+            launch_abi: None,
+            launch_translated: None,
             settle: None,
             delivery: None,
             until: None,

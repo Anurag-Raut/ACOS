@@ -55,6 +55,7 @@ fn config(dir: &Path, broker_socket: &Path, broker: BrokerSource, root: &Path) -
         idle_shutdown: None,
         log: Some(root.join("broker.log")),
         spawn_wait: acos_webview::gate::SPAWN_WAIT,
+        unsupported_log: None,
     }
 }
 

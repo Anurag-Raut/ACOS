@@ -172,6 +172,91 @@ pub fn launch_activity(
     resolve_activity(&doc, resources.as_ref(), Some(class))
 }
 
+/// Resolve the launch activity across a base APK and any split APKs.
+pub fn launch_activity_from_apks(
+    base: impl AsRef<Path>,
+    splits: &[std::path::PathBuf],
+    intent: &acos_protocol::LaunchIntent,
+) -> Result<LauncherActivity, LauncherError> {
+    if splits.is_empty() {
+        return launch_activity(base, intent);
+    }
+    let base_path = base.as_ref();
+    let mut resolved = match launch_activity(base_path, intent) {
+        Ok(found) => Some(found),
+        Err(LauncherError::NoLauncher | LauncherError::NoSuchActivity { .. }) => None,
+        Err(err) => return Err(err),
+    };
+    let wanted = intent.component_parts().map(|(_, cls)| cls);
+    let mut extra_configs: Vec<(String, i32)> = Vec::new();
+    let mut extra_soft_inputs: Vec<(String, i32)> = Vec::new();
+    let mut extra_themes: Vec<(String, u32)> = Vec::new();
+    let mut extra_candidates: Vec<String> = Vec::new();
+
+    for split_path in splits {
+        let unreadable = |e: String| LauncherError::Manifest(format!("{}: {e}", split_path.display()));
+        let apk = crate::apk_facts::open_shared(split_path).map_err(&unreadable)?;
+        let doc = apk.manifest_dom().map_err(|e| unreadable(e.to_string()))?;
+        let resources = apk.resources().ok().flatten();
+        match resolve_activity(&doc, resources.as_ref(), wanted.as_deref()) {
+            Ok(split_launch) => {
+                extra_configs.extend(split_launch.activity_config_changes.iter().cloned());
+                extra_soft_inputs.extend(split_launch.activity_soft_input_modes.iter().cloned());
+                extra_themes.extend(split_launch.activity_themes.iter().cloned());
+                extra_candidates.extend(split_launch.candidates.iter().cloned());
+                if resolved.is_none() {
+                    resolved = Some(split_launch);
+                }
+            }
+            Err(LauncherError::NoLauncher | LauncherError::NoSuchActivity { .. }) => {
+                if let Ok(manifest) = acos_apk::manifest::Manifest::parse_with_resources(
+                    &doc,
+                    resources.as_ref(),
+                ) {
+                    for c in &manifest.activities {
+                        let fq = acos_apk::manifest::fq_name(&manifest.package, &c.name);
+                        extra_configs.push((fq.clone(), get_activity_config_changes(c.config_changes.unwrap_or(0))));
+                        extra_soft_inputs.push((fq.clone(), c.soft_input_mode.unwrap_or(0)));
+                        extra_themes.push((fq, c.theme.unwrap_or(0)));
+                    }
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    let mut found = resolved.ok_or_else(|| {
+        if let Some(component) = wanted {
+            LauncherError::NoSuchActivity {
+                component: component.to_string(),
+            }
+        } else {
+            LauncherError::NoLauncher
+        }
+    })?;
+    for pair in extra_configs {
+        if !found.activity_config_changes.iter().any(|(k, _)| k == &pair.0) {
+            found.activity_config_changes.push(pair);
+        }
+    }
+    for pair in extra_soft_inputs {
+        if !found.activity_soft_input_modes.iter().any(|(k, _)| k == &pair.0) {
+            found.activity_soft_input_modes.push(pair);
+        }
+    }
+    for pair in extra_themes {
+        if !found.activity_themes.iter().any(|(k, _)| k == &pair.0) {
+            found.activity_themes.push(pair);
+        }
+    }
+    for cand in extra_candidates {
+        if !found.candidates.contains(&cand) {
+            found.candidates.push(cand);
+        }
+    }
+    Ok(found)
+}
+
 // ---------------------------------------------------------------- the model
 
 #[derive(Debug, Clone)]

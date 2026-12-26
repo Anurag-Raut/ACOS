@@ -31,6 +31,13 @@ pub fn relative_path_arg(args: &Value) -> Option<(String, String, PathBuf)> {
             return Some(found);
         }
     }
+    if let Some(items) = args.get("splits").and_then(Value::as_array) {
+        for (index, item) in items.iter().enumerate() {
+            if let Some(found) = relative_path_field(Some(item), &format!("splits[{index}]")) {
+                return Some(found);
+            }
+        }
+    }
     if let Some(items) = args.get("app_files").and_then(Value::as_array) {
         for (index, item) in items.iter().enumerate() {
             if let Some(found) = relative_path_field(

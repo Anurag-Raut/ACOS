@@ -96,3 +96,42 @@ fn night_mode_propagates_into_configuration_ui_mode() {
     };
     assert_eq!(values[14], Value::Int(UI_MODE_TYPE_NORMAL | UI_MODE_NIGHT_YES));
 }
+
+#[test]
+fn set_application_night_mode_updates_per_uid_mode_and_wms() {
+    let state = Arc::new(Mutex::new(UiModeState::new()));
+    let wms = Arc::new(Mutex::new(WmsState::new()));
+    let mut service = UiModeService::new(Arc::clone(&state)).with_wms(Arc::clone(&wms));
+
+    acos_parcel::push_calling_identity(10_042, 4242);
+    service
+        .call(IFACE, &method("setApplicationNightMode"), &[Value::Int(MODE_NIGHT_YES)])
+        .expect("setApplicationNightMode YES");
+    acos_parcel::clear_calling_identity();
+
+    assert_eq!(state.lock().unwrap().ui_mode_for_uid(10_042), 0x21);
+    assert_eq!(state.lock().unwrap().ui_mode_for_uid(10_099), 0x11);
+    assert_eq!(wms.lock().unwrap().wm.merged_configuration().global.ui_mode, 0x21);
+    assert_eq!(
+        state.lock().unwrap().take_pending_app_ui_mode(),
+        Some((10_042, 0x21))
+    );
+
+    acos_parcel::push_calling_identity(10_042, 4242);
+    service
+        .call(
+            IFACE,
+            &method("setApplicationNightMode"),
+            &[Value::Int(acos_services::declared::MODE_NIGHT_AUTO)],
+        )
+        .expect("setApplicationNightMode AUTO");
+    acos_parcel::clear_calling_identity();
+
+    assert_eq!(state.lock().unwrap().ui_mode_for_uid(10_042), 0x11);
+    assert_eq!(wms.lock().unwrap().wm.merged_configuration().global.ui_mode, 0x11);
+
+    let err = service
+        .call(IFACE, &method("setApplicationNightMode"), &[Value::Int(99)])
+        .expect_err("invalid mode");
+    assert_eq!(err.exception_code(), acos_services::exception::EX_ILLEGAL_ARGUMENT);
+}

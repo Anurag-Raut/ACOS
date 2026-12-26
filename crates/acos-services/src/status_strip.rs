@@ -556,4 +556,94 @@ mod tests {
         );
         assert_eq!(hidden, before);
     }
+
+    #[test]
+    fn keyboard_overlay_uses_the_plain_four_colour_palette() {
+        for (width, height) in [(1080, 883), (2272, 686), (1080, 126)] {
+            let pixels = render_keyboard_overlay(width, height);
+            assert_eq!(pixels.len(), width as usize * height as usize * 4);
+            let mut colours = std::collections::BTreeSet::new();
+            for rgba in pixels.chunks_exact(4) {
+                colours.insert([rgba[0], rgba[1], rgba[2], rgba[3]]);
+            }
+            assert_eq!(
+                colours.into_iter().collect::<Vec<_>>(),
+                vec![
+                    [33, 36, 43, 255],
+                    [52, 56, 66, 255],
+                    [66, 71, 83, 255],
+                    [92, 98, 112, 255],
+                ],
+                "{width}x{height}"
+            );
+            assert_eq!(&pixels[0..4], &[92, 98, 112, 255]);
+        }
+        assert!(render_keyboard_overlay(0, 10).is_empty());
+    }
+}
+
+/// Render the plain keyboard overlay for the visible IME rectangle.
+pub fn render_keyboard_overlay(width: u32, height: u32) -> Vec<u8> {
+    let mut buf = vec![0u8; width as usize * height as usize * 4];
+    if width == 0 || height == 0 {
+        return buf;
+    }
+    let mut put = |x: i32, y: i32, rgba: [u8; 4]| {
+        if x < 0 || y < 0 || x >= width as i32 || y >= height as i32 {
+            return;
+        }
+        let at = (y as usize * width as usize + x as usize) * 4;
+        buf[at..at + 4].copy_from_slice(&rgba);
+    };
+    for y in 0..height as i32 {
+        for x in 0..width as i32 {
+            put(x, y, [33, 36, 43, 255]);
+        }
+    }
+    for x in 0..width as i32 {
+        for y in 0..3 {
+            put(x, y, [92, 98, 112, 255]);
+        }
+    }
+    let margin = ((width as i32) / 36).clamp(8, 28);
+    let gap = (margin / 2).max(4);
+    let top = margin + 8;
+    let bottom = (height as i32) - margin;
+    let rows = 4;
+    let row_gap = gap;
+    let row_h = ((bottom - top) - row_gap * (rows - 1)) / rows;
+    if row_h <= 0 {
+        return buf;
+    }
+    let counts = [10usize, 9, 9, 3];
+    for (row, count) in counts.iter().enumerate() {
+        let y0 = top + row as i32 * (row_h + row_gap);
+        let y1 = y0 + row_h;
+        let side = if row == 3 { margin * 4 } else { margin };
+        let usable = (width as i32) - side * 2;
+        let key_w = if *count > 1 {
+            (usable - gap * (*count as i32 - 1)) / *count as i32
+        } else {
+            usable
+        };
+        for key in 0..*count {
+            let x0 = side + key as i32 * (key_w + gap);
+            let x1 = if key + 1 == *count && row != 3 {
+                (width as i32) - side
+            } else {
+                x0 + key_w
+            };
+            let color = if row == 3 && count == &3 {
+                [52, 56, 66, 255]
+            } else {
+                [66, 71, 83, 255]
+            };
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    put(x, y, color);
+                }
+            }
+        }
+    }
+    buf
 }

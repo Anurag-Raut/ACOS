@@ -1,6 +1,73 @@
 # ACOS — Status
 
-**As of 2026-12-25, HEAD `f9306c362` (v0.11.1 release candidate, `release/0.11.1`)**
+**As of 2026-12-26, HEAD `15dfe843c` (v0.12.0 development, branch `release/0.12.0`)**
+
+## v0.12.0 hot reload and ARM round 2 (2026-12-26)
+
+- **Hot reload:** `acos session reload` puts changed Kotlin/Java code and
+  resources into the running app (median 214 ms). A change that ART cannot take
+  starts the app again and says why. Split APK Sessions are refused.
+  Evidence: `results/handoff/V012-HOT-RELOAD/REPORT.md`.
+- **Live view:** one box for each paragraph and link of a long `TextView`.
+  Compose texts have no such boxes yet. Evidence:
+  `results/handoff/V012-TEXT-BOXES/REPORT.md`.
+- **Web pages in apps:** a CSS or JS change from a dev server shows in the picture
+  in about 0.3 s without a page reload. The live view shows the React Native
+  `testID`. Evidence: `results/handoff/V012-LIVE-WEB/REPORT.md`.
+- **Internet by default:** an app that declares `INTERNET` gets a real network, as
+  on the emulator. `network: off` wins. It adds about 22 ms (7 %) to a start;
+  that is work for v0.13.0. Evidence:
+  `results/handoff/V012-INTERNET-DEFAULT/REPORT.md`.
+- **ARM-only apps:** two sets of 30 apps. ACOS works on 43 of 60. Of the 39 apps
+  that work on the emulator, 35 work on ACOS (90 %). Isolated services run in
+  their own process. Evidence: `results/handoff/V012-ARM/REPORT.md`.
+
+## v0.12.0 keyboard and microphone (2026-12-26)
+
+- **Keyboard:** the on-screen keyboard has the height of a real phone (883 px
+  portrait, 686 px landscape at 420 dpi). A touch on it does not reach the app.
+- **Microphone:** apps record silence or a WAV file through `AudioRecord`.
+  `MediaRecorder` records 3GP, MP4 and OGG files, with pause and resume. AAudio
+  and OpenSL ES input do not work yet.
+- **Evidence:** `results/handoff/V012-IME-MIC/REPORT.md`.
+
+## v0.12 round 2 compatibility fixes (2026-12-26)
+
+- **Fixes:** the activity manager reports the caller's own running services and
+  real process error state; `telephony.registry` publishes an honest no-SIM
+  state on first lookup; default-apps settings renders and `system.settings`
+  auto-attaches on handled `android.settings.*` actions; MediaRouter2 system
+  session and the API 34 14-field `RoutingSessionInfo` parcel; `android.os.Debug`
+  natives; the compatibility checker proves endless animation windows and
+  covered text strips by painted state and records ignored uniform labels.
+- **Compatibility:** new 100 both / emulator **81 / 84** (ACOS 90 / 100); old 50
+  **49 / 49** (ACOS 50 / 50); all 150 **130 / 133** (was 126 / 133). Open:
+  Matrix Rain (no live wallpaper chooser), Valencia Transit (network off by
+  default, ADR-0030), Assistral (Cloudflare challenge).
+- **Evidence:** `results/handoff/V012-ROUND2/REPORT.md`.
+
+## v0.12 split-APK development (2026-12-25)
+
+- **New:** apps that ship as a base APK plus config and feature splits now run on
+  the ART path. Inputs: multiple APK paths, one `.apks`/`.xapk`/`.apkm` archive,
+  or a folder of APKs. Supported in `acos launch`, `acos inspect`, `acos verify`,
+  scenario YAML, MCP (`apk` plus `splits`), and ADB commits
+  (`install-multiple`, `install-create/_write/_commit/_abandon`).
+- **Split checks:** package name, version code, signer, single base, duplicate
+  split name, required splits, and ABI gate match Android rules. Archive
+  selection picks ABI/density/locale splits for the Session and reports selected
+  and skipped splits.
+- **Runtime:** `ApplicationInfo`/`PackageInfo` split fields, split DEX,
+  resources, assets, native libraries, and components declared in feature splits
+  load through the stock ART framework. `--replace` keeps app data with a
+  different split set.
+- **Known limits (v0.12 branch):** split APKs need the ART engine. Pocket Casts
+  reports an honest `UNSUPPORTED_ANDROID_API` for
+  `IMediaRouterService.getSystemRoutes` at launch. The frozen Rust VM does not
+  run split packages. The corpus editor APK and `testlab` APKs are build
+  prerequisites for two crate test targets (see `fixtures/build` and
+  `.cache/corpus`).
+- **Evidence:** `results/handoff/V012-SPLITS/REPORT.md`.
 
 ## v0.11.1 release candidate (2026-12-25)
 
@@ -8,7 +75,7 @@
 - **New:** the WebView API that real apps use (callbacks, history, POST, dialogs, keys, size), named CLI Sessions, a private runtime folder, the keyboard rules of Android 14, touch mode as on the emulator.
 - **Compatibility:** 49 of 50 real apps work (measured with v0.11.0).
 - **Speed and memory:** the same as v0.11.0, see [`results/metrics/v0.11.1.md`](results/metrics/v0.11.1.md).
-- **Known limits:** some WebView callbacks are missing (see the notes), audio effects do not change the sound, no microphone, no split APKs, service worker requests are not intercepted, `am instrument` runs in its own Session.
+- **Known limits:** some WebView callbacks are missing (see the notes), audio effects do not change the sound, the microphone source is silence or a WAV file (no real microphone; `MediaRecorder` and speech recognition are not supported), no split APKs, service worker requests are not intercepted, `am instrument` runs in its own Session.
 
 ## Current direction (ART)
 

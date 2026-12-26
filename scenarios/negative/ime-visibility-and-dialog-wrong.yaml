@@ -19,7 +19,7 @@ steps:
       intent_action: dev.acos.fixtures.textinput.ACTION_IME_VISIBILITY_PROBE
       clear_state: true
   - wait_for:
-      selector: {id: ime_status, text: {exact: "phase=visible_editor ime=true bottom=126"}}
+      selector: {id: ime_status, text: {exact: "phase=visible_editor ime=true bottom=820"}}
       timeout_ms: 15000
   - tap:
       selector: {id: ime_next}
@@ -28,4 +28,4 @@ steps:
       timeout_ms: 15000
   - assert_text:
       selector: {id: ime_status}
-      text: {exact: "phase=visible_no_editor ime=true bottom=126"}
+      text: {exact: "phase=visible_no_editor ime=true bottom=820"}

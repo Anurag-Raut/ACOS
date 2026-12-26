@@ -23,6 +23,12 @@
         android:layout_height="wrap_content"
         android:text="Open tree" />
 
+    <Button
+        android:id="@+id/btn_restore"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Restore tree" />
+
     <TextView
         android:id="@+id/status"
         android:layout_width="match_parent"

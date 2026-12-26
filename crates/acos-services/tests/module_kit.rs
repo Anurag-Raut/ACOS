@@ -303,9 +303,9 @@ fn a_gap_name_answers_a_structured_tombstone_naming_the_module_and_the_attach_ca
         .check_service("vibrator_manager")
         .expect("lookup is infallible")
         .is_none());
-    assert!(installed.contains(&"launcherapps"));
+    assert!(installed.contains(&"usagestats"));
 
-    let error = transact(&mut host, "launcherapps", 1).expect_err("tombstone must error");
+    let error = transact(&mut host, "usagestats", 1).expect_err("tombstone must error");
     match &error {
         ServiceError::ModuleUnavailable {
             service,
@@ -313,10 +313,10 @@ fn a_gap_name_answers_a_structured_tombstone_naming_the_module_and_the_attach_ca
             attach,
             ..
         } => {
-            assert_eq!(service, "launcherapps");
-            assert_eq!(*module, "system.launcherapps");
+            assert_eq!(service, "usagestats");
+            assert_eq!(*module, "system.usage");
             assert!(
-                attach.contains("acos_launch") && attach.contains("system.launcherapps"),
+                attach.contains("acos_launch") && attach.contains("system.usage"),
                 "the tombstone must name the attach call, got {attach}"
             );
         }
@@ -540,7 +540,7 @@ fn the_standard_install_attaches_core_and_tombstones_the_gaps() {
         .expect("lookup is infallible")
         .is_none());
     assert!(host
-        .check_service("launcherapps")
+        .check_service("usagestats")
         .expect("lookup is infallible")
         .is_some());
 }
@@ -557,8 +557,8 @@ fn every_registered_module_passes_the_conformance_kit() {
     let ids = registry.ids();
     assert_eq!(
         ids.len(),
-        36,
-        "the standard registry must keep all 36 modules: {ids:?}"
+        37,
+        "the standard registry must keep all 37 modules: {ids:?}"
     );
     for id in ids {
         run_in_quiet_process(id);

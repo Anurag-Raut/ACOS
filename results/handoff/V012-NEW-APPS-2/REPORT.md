@@ -1,0 +1,231 @@
+# V012 new apps set 2: emulator result and 30 long-use tasks
+
+| Measure | Result |
+|---|---|
+| Apps in frozen manifest (`tools/compat/apps-new-100-set2.tsv`) | 100 |
+| APK downloads with matching sha256 | 100 / 100 |
+| Emulator `works` (first run and retry) | 94 / 100 |
+| False positives after screenshot review | 15 |
+| Real emulator works after screenshot review | 79 / 100 |
+| Emulator failures | 6 / 100 |
+| Retry changed a verdict | 0 apps |
+| Frameworks in manifest | Jetpack Compose 36, Views 24, WebView 22, Flutter 16, React Native 2, game engine 0 |
+| Frameworks after false positives | Jetpack Compose 29, Views 16, WebView 17, Flutter 15, React Native 2 |
+| Long-use tasks | 30 (`tools/compat/long-use-30.yaml`) |
+| Long-use task frameworks | Views 6, Jetpack Compose 10, Flutter 6, WebView 6, React Native 2 |
+| Long-use tasks passed on fresh install (emulator) | 30 / 30 |
+| ACOS long-use first run | 15 / 30 pass (214.8 s) |
+| ACOS long-use retry run | 0 / 15 pass (83.9 s) |
+| ACOS long-use final | 15 / 30 pass |
+| ACOS code changes | 0 |
+| Emulator stopped and AVD deleted | yes (PID 3631469, `.cache/set2-avd`) |
+
+## Picker and manifest
+
+- Seed: `20261228`.
+- Index packages: 5169.
+- Excluded old-manifest packages: 209 (49 + 100 + 30 + 30 from `apps.tsv`, `apps-new-100.tsv`, `apps-arm-30.tsv`, `apps-arm-30-set2.tsv`). No app overlaps; 100 unique apps remain.
+- Base filter result: 3651. ARM-only dropped: 373 (share 0.1022). Eligible ABI: 3278.
+- Filter reasons: old 1256, size 50, old_manifest 206, min_sdk 6.
+- Inspected candidates: 106. Replacements: 6, all for no launcher activity.
+
+| Replacement package | App | Version | Reason |
+|---|---|---|---|
+| `de.jeanlucmakiola.calendula` | Calendula: Calendar | 2.27.0 | no launcher activity |
+| `com.daniebeler.pfpixelix` | Pixelix | 5.2.2 | no launcher activity |
+| `org.projectmaxs.module.fileread` | MAXS Module FileRead | 0.5.19 | no launcher activity |
+| `de.spiritcroc.riotx` | SchildiChat Legacy | 1.6.66.sc93 | no launcher activity |
+| `com.seca.contacts` | Seca Contacts | 0.1.0-beta15 | no launcher activity |
+| `com.devwithzachary.completelinuxinstaller` | Complete Linux Installer | 1.11.0 | no launcher activity |
+
+All 100 APKs downloaded into `.cache/set2-apks` (1.5 GB) and every sha256 matches the frozen manifest. No download was impossible, so no frozen entry was removed later.
+
+## Emulator run
+
+- Own AVD `acos-set2-34` under `.cache/set2-avd`, with `ANDROID_AVD_HOME` in `.cache`.
+- API 34 `google_apis` x86_64 image, 1080x2400, headless, 3072 MB RAM, 4 cores.
+- Console port 5600, adb port 5601, own adb server port 5166. Other emulators and default adb port 5037 were not used.
+- All 100 apps ran in four batches of 25 through `tools/guard/guarded.sh --mem 10G --time 1500 --`.
+- Non-`works` apps were retried once. No retry changed a verdict.
+- Verdict and screenshot per app are in `.cache/set2-emulator` (results, phone screenshots, 7 inspected contact sheets, raw runs).
+- The emulator was stopped by explicit PID 3631469 after the runs, and the AVD and temporary emulator home directories were deleted.
+
+### Emulator failures (6 apps)
+
+| # | App | Framework | Result | Reason and evidence |
+|---:|---|---|---|---|
+| 7 | Truvark 2.1.0 | Jetpack Compose | `degraded/SCREENSHOT_FAILED` | `screencap failed: FLAG_SECURE window blocks screenshots`. Tree had 25 nodes and two taps OK. |
+| 27 | Komelia 0.20.0 | Jetpack Compose | `degraded/APP_EXITED` | Both attempts showed the app crash screen and the process died. Crash text: `UnsatisfiedLinkError: dlopen failed: library "libsqlitejdbc.so" not found`; stack starts at `org.sqlite.core.NativeDB.<clinit>`. |
+| 53 | Belarusian for AnySoftKeyboard 5.1.6158 | Views | `launched` | No tappable targets. Tree had 16 nodes. |
+| 54 | Gurgle 1.36 | WebView | `crash/APP_CRASHED` | `RuntimeException: Unable to start activity ComponentInfo{org.billthefarmer.gurgle/org.billthefarmer.gurgle.Gurgle}` caused by `NullPointerException: Attempt to invoke interface method 'int java.lang.CharSequence.length()' on a null object reference`. |
+| 57 | OssWallet 1.0.5 | Jetpack Compose | `degraded/SCREENSHOT_FAILED` | `screencap failed: FLAG_SECURE window blocks screenshots`. Tree had 20 nodes and two taps OK. |
+| 94 | 2048 Open Fun Game 1.16.4 | Views | `launched` | No tappable targets. Tree had 5 nodes. |
+
+### False positives (15 apps marked `works` but not a working app screen)
+
+All 94 `works` screenshots were inspected on the 7 contact sheets. Fifteen show a system screen or an app error instead of the app UI:
+
+| # | App | Framework | What the screenshot shows |
+|---:|---|---|---|
+| 4 | SubRead Anki 0.1.0 | Views | GMS sign-in screen |
+| 8 | TextTL 1.0 | Jetpack Compose | DocumentsUI file picker |
+| 9 | SmsReply 1.4 | Views | permission controller dialog |
+| 21 | SauceNAO 1.26 | Jetpack Compose | photo picker |
+| 22 | VolumeLockr 1.10.0 | WebView | Settings Do Not Disturb access screen |
+| 23 | Simple Audio Converter 1.0.5 | Flutter | app error dialog: `Error showing file picker selectDocumentForRead failed` |
+| 24 | Com-Phone Story Maker 1.8.2 | Views | permission controller dialog |
+| 32 | hEARtest 2.3 | Views | GMS sign-in screen |
+| 47 | Osmosis 1.6.0 | WebView | permission controller dialog |
+| 48 | SSHBorg 1.23.0 | Compose | Chrome first-run sign-in screen |
+| 49 | YacGuide 0.9.7 | Views | app error dialog: `Aktualisierung fehlgeschlagen für Länder und Gebiete`, `FileNotFoundException` |
+| 68 | Messages 1.0.10 | WebView | default SMS role dialog |
+| 70 | XScreenSaver 6.09 | WebView | live wallpaper picker |
+| 71 | Quest Log 0.3.0 | Jetpack Compose | DocumentsUI file picker |
+| 97 | Mirror 26.12.07 | Views | Settings All files access screen |
+
+After these 15 false positives, 79 apps have a real app screen and app UI. Borderline screens kept as works: AmSprung (header and tabs, empty list), gc (single PIN GC button), Fast Draw (own launcher UI), Fokus Launcher (own onboarding prompt), OSM Dashboard for OpenTracks (the app's own settings screen).
+
+## Frameworks
+
+| Framework | Manifest | Emulator `works` | Real works | Long-use tasks |
+|---|---:|---:|---:|---:|
+| Jetpack Compose | 36 | 33 | 29 | 10 |
+| Views | 24 | 22 | 16 | 6 |
+| WebView | 22 | 21 | 17 | 6 |
+| Flutter | 16 | 16 | 15 | 6 |
+| React Native | 2 | 2 | 2 | 2 |
+| Game engine | 0 | 0 | 0 | 0 |
+| Total | 100 | 94 | 79 | 30 |
+
+Game titles exist under other frameworks: Mobapp Game (Views, canvas-only), Sopa de Letras (Compose), Colorgram (Flutter), Flutter McSweepy (Flutter), Oubliettes (Compose). No app in this set uses a game engine, so the 30 tasks contain no game-engine task.
+
+## Long-use tasks
+
+`tools/compat/long-use-30.yaml` documents its simple format at the top. Each task has an app, framework, optional first-run `setup` for onboarding or permission choices, 5 to 8 task steps, and `final_text` that must be visible after the last step. Every task ran on a fresh install of its app on the API 34 emulator.
+
+- Final full pass: 29 / 30 tasks passed; the 29 runs took 722.3 s.
+- Transportr missed a permission-dialog step in that pass because the decode screen needed one more second; a `wait 1` step was added to its `setup`, and a fresh-install rerun passed in 47.7 s. All 30 runs together took 770.0 s.
+- All 30 tasks pass on a fresh install: 6/6 Views, 10/10 Compose, 6/6 Flutter, 6/6 WebView, 2/2 React Native.
+- Task steps are 5 to 8 for all 30 tasks. First-run `setup` steps cover onboarding and permission choices.
+- Evidence: `.cache/set2-long-use/results.json` and one final screenshot per task.
+
+| # | App | Framework | Steps | Final visible text | Emulator |
+|---:|---|---|---:|---|---|
+| 1 | OpenCalc 3.2.0 | Views | 8 | `12×3` | pass |
+| 2 | Counter 36 | Views | 8 | `Reading count` | pass |
+| 3 | DriveSoberly 1.2.5 | Views | 8 | `85` | pass |
+| 4 | Fcitx5 0.1.3-0-g048f581c | Views | 7 | `Program` | pass |
+| 5 | Chess Clock 1.2.2 | Views | 5 | `3 min` | pass |
+| 6 | Yeeemp 1.009 | Views | 8 | `sample event` | pass |
+| 7 | GymLoga 1.2 | Jetpack Compose | 8 | `1 SESSION` | pass |
+| 8 | Poop Log 1.2.0 | Jetpack Compose | 8 | `Type 4` | pass |
+| 9 | Quits 0.16.0 | Jetpack Compose | 7 | `Trip to Berlin` | pass |
+| 10 | NerdCalci 4.9.8 | Jetpack Compose | 8 | `Calc notes` | pass |
+| 11 | OSM Dashboard for OpenTracks 6.11.0 | Jetpack Compose | 6 | `Night` | pass |
+| 12 | Urn 1.7.1 | Jetpack Compose | 8 | `Best fruit` | pass |
+| 13 | Screen Off Timer 1.3.9 | Jetpack Compose | 5 | `10:00` | pass |
+| 14 | Jargon 1.2.0 | Jetpack Compose | 7 | `404` | pass |
+| 15 | L5RCM Companion 0.3.0 | Jetpack Compose | 6 | `book_of_air` | pass |
+| 16 | Sopa de Letras 1.0.5 | Jetpack Compose | 8 | `CAMPANHA · 1 DE 300 NÍVEIS` | pass |
+| 17 | Pappus Travel Planner 1.19.0 | Flutter | 7 | `Berlin Weekend` | pass |
+| 18 | Openreads 2.13.0 | Flutter | 7 | `Dune` | pass |
+| 19 | Freies Radio 1.0.4 | Flutter | 8 | `ALEX Radio` | pass |
+| 20 | Rune 0.5.8 | Flutter | 7 | `Shopping list` | pass |
+| 21 | Tirailleur 1.2.1 | Flutter | 5 | `100` | pass |
+| 22 | Whisper Noise 3.1.0 | Flutter | 8 | `Rainy night` | pass |
+| 23 | SoundTree Recorder 0.10.28 | WebView | 7 | `Recording –` | pass |
+| 24 | Track Work Time 1.1.27 | WebView | 5 | `PM` | pass |
+| 25 | aFreeRDP 3.34.1 | WebView | 6 | `Office desktop` | pass |
+| 26 | Bote 3.0 | WebView | 6 | `Trip to Hamburg` | pass |
+| 27 | ssrDroid 5.3.7-nightly | WebView | 8 | `Test profile` | pass |
+| 28 | Transportr - Public Transit 2.2.7 | WebView | 8 | `Dark` | pass (rerun) |
+| 29 | Closet-Archive 1.2.0 | React Native | 5 | `Welcome back, Alex` | pass |
+| 30 | TEA Kids 1.1.17 | React Native | 5 | `Hi! 👋` | pass |
+
+## ACOS long-use
+
+The 30 tasks in `tools/compat/long-use-30.yaml` also ran on ACOS with `tools/compat/run-long-use.py`. The release binaries were built at commit `81350dcf8` (merged `release/0.12.0` network session-name fix) with a private art copy at `.cache/art-apps`. The run used `tools/guard/guarded.sh --mem 10G --time 2400 --`. One new ACOS session ran per app. `launch` used `session reset --scope task` (app data kept). The runner saved the tree and screenshot after each step in `.cache/acos-long-use/<run>/<task>/`. A task passed only when `final_text` appeared in the live visible tree after the last step. Failed tasks ran once more.
+
+| Measure | Result |
+|---|---:|
+| Tasks | 30 |
+| First run | 15 / 30 pass (214.8 s) |
+| Retry run | 0 / 15 pass (83.9 s) |
+| Final | 15 / 30 pass |
+| Failed tasks | 15 |
+| ACOS faults | 3 |
+| ACOS unsupported API (honest refusal) | 1 |
+| System-app fixture UI text difference | 5 |
+| Task layout/coordinate difference | 6 |
+| Runner faults | 0 (after selector resolution fix) |
+
+| Framework | Tasks | First pass | Final pass |
+|---|---:|---:|---:|
+| Views | 6 | 5 | 5 |
+| Jetpack Compose | 10 | 6 | 6 |
+| Flutter | 6 | 3 | 3 |
+| WebView | 6 | 0 | 0 |
+| React Native | 2 | 1 | 1 |
+| Total | 30 | 15 | 15 |
+
+All 30 launches succeeded on the merged build. The retry run passed 0 tasks and repeated the same failures. Evidence: `.cache/acos-long-use/results.json`, `.cache/acos-long-use/run.log`, and per-step PNG/tree files in `.cache/acos-long-use/run-1` and `run-2`.
+
+| # | App | Framework | First | Retry | Final | Final text | First time (s) |
+|---:|---|---|---|---|---|---|---:|
+| 1 | OpenCalc 3.2.0 | Views | pass | - | pass | `12×3` | 9.1 |
+| 2 | Counter 36 | Views | pass | - | pass | `Reading count` | 8.6 |
+| 3 | DriveSoberly 1.2.5 | Views | pass | - | pass | `85` | 8.8 |
+| 4 | Fcitx5 0.1.3-0-g048f581c | Views | fail | fail | fail | `Program` | 2.1 |
+| 5 | Chess Clock 1.2.2 | Views | pass | - | pass | `3 min` | 6.8 |
+| 6 | Yeeemp 1.009 | Views | pass | - | pass | `sample event` | 8.9 |
+| 7 | GymLoga 1.2 | Jetpack Compose | pass | - | pass | `1 SESSION` | 9.3 |
+| 8 | Poop Log 1.2.0 | Jetpack Compose | fail | fail | fail | `Type 4` | 4.0 |
+| 9 | Quits 0.16.0 | Jetpack Compose | fail | fail | fail | `Trip to Berlin` | 6.2 |
+| 10 | NerdCalci 4.9.8 | Jetpack Compose | pass | - | pass | `Calc notes` | 7.3 |
+| 11 | OSM Dashboard for OpenTracks 6.11.0 | Jetpack Compose | pass | - | pass | `Night` | 7.5 |
+| 12 | Urn 1.7.1 | Jetpack Compose | pass | - | pass | `Best fruit` | 9.3 |
+| 13 | Screen Off Timer 1.3.9 | Jetpack Compose | fail | fail | fail | `10:00` | 0.4 |
+| 14 | Jargon 1.2.0 | Jetpack Compose | pass | - | pass | `404` | 6.1 |
+| 15 | L5RCM Companion 0.3.0 | Jetpack Compose | pass | - | pass | `book_of_air` | 10.3 |
+| 16 | Sopa de Letras 1.0.5 | Jetpack Compose | fail | fail | fail | `CAMPANHA · 1 DE 300 NÍVEIS` | 9.5 |
+| 17 | Pappus Travel Planner 1.19.0 | Flutter | pass | - | pass | `Berlin Weekend` | 12.8 |
+| 18 | Openreads 2.13.0 | Flutter | pass | - | pass | `Dune` | 16.4 |
+| 19 | Freies Radio 1.0.4 | Flutter | fail | fail | fail | `ALEX Radio` | 5.9 |
+| 20 | Rune 0.5.8 | Flutter | fail | fail | fail | `Shopping list` | 11.5 |
+| 21 | Tirailleur 1.2.1 | Flutter | pass | - | pass | `100` | 7.1 |
+| 22 | Whisper Noise 3.1.0 | Flutter | fail | fail | fail | `Rainy night` | 25.6 |
+| 23 | SoundTree Recorder 0.10.28 | WebView | fail | fail | fail | `Recording –` | 3.6 |
+| 24 | Track Work Time 1.1.27 | WebView | fail | fail | fail | `PM` | 2.0 |
+| 25 | aFreeRDP 3.34.1 | WebView | fail | fail | fail | `Office desktop` | 1.0 |
+| 26 | Bote 3.0 | WebView | fail | fail | fail | `Trip to Hamburg` | 0.9 |
+| 27 | ssrDroid 5.3.7-nightly | WebView | fail | fail | fail | `Test profile` | 4.0 |
+| 28 | Transportr - Public Transit 2.2.7 | WebView | fail | fail | fail | `Dark` | 4.2 |
+| 29 | Closet-Archive 1.2.0 | React Native | fail | fail | fail | `Welcome back, Alex` | 1.2 |
+| 30 | TEA Kids 1.1.17 | React Native | pass | - | pass | `Hi! 👋` | 4.4 |
+
+### Failure root causes
+
+| # | App | Failed step | Root cause | Class | Fix or finding |
+|---:|---|---|---|---|---|
+| 4 | Fcitx5 | `step-02 tap text "I DON'T NEED IT"` | The tap matched alert-dialog node `I DON'T NEED IT` `[242,1339][570,1481]` in lower window `window-2#0` (z=1, `occluded=null`, `visible=true`) behind resumed SetupActivity `main` (z=2, shown in `step-01-launch.png`). Tap center `406,1410` hit SetupActivity button `ENABLE INPUT METHOD` `[303,1324][778,1450]`. Its `startActivity` for `android.settings.INPUT_METHOD_SETTINGS` threw `ActivityNotFoundException` and crashed the guest. ACOS omits the action in `SETTINGS_ACTIONS` (`crates/acos-services/src/capability_prompts.rs:248-259`), has no handler in `fixtures/apps/settings/AndroidManifest.xml`, and marks occlusion only inside one window (`crates/acos-art/guest/java/dev/acos/art/LaunchMain.java:6308-6480`). AOSP API 34 Settings handles `android.settings.INPUT_METHOD_SETTINGS` (Language and input). | ACOS fault | Add the action mapping and fixture Settings handler. Mark lower-window nodes occluded by higher windows, or resolve taps to the topmost window only. |
+| 8 | Poop Log | `step-05 swipe 540,1900,540,700` | After `ADD DETAILS`, Compose invoked `Canvas.drawRenderNode`. ACOS disables window hardware rendering with `ThreadedRenderer.sRendererEnabled=false` (`crates/acos-art/guest/java/dev/acos/art/LaunchMain.java:569-573`). AOSP software `Canvas.drawRenderNode` intentionally throws `IllegalArgumentException: Software rendering doesn't support drawRenderNode` (`base/graphics/java/android/graphics/Canvas.java:2389-2390`). AOSP accelerated windows record child RenderNodes in `SkiaRecordingCanvas::drawRenderNode` (`base/libs/hwui/pipeline/skia/SkiaRecordingCanvas.cpp:164`). | ACOS fault | Rasterize RenderNode display lists in the software Canvas/compositor path, or supply a RecordingCanvas-equivalent path for Compose layers. |
+| 13 | Screen Off Timer | launch | Launch crashed at `DevicePolicyManager.isAdminActive`: `UnsupportedOperationException: "device_policy" is provided by service module "system.dpm", which is not attached`. `system.dpm` exists only as an off/tombstone module (`crates/acos-services/src/modules/tail_stubs.rs:210-217`, `crates/acos-services/src/module.rs:1263-1270`). Auto-attach (`crates/acos-services/src/modules/auto_attach.rs:221-241`) has no DevicePolicyManager rule. AOSP API 34 provides `DevicePolicyManager` service `device_policy` through `SystemServiceRegistry`. | ACOS fault | Auto-attach `system.dpm` (`profile: stub`) when DEX references `android.app.admin.DevicePolicyManager` (or declares a device-admin receiver), or implement the minimal service with honest false answers. |
+| 24 | Track Work Time | `setup-02 tap text "Documents"` | After `OK` on the storage dialog, the app showed `No file manager app available which supports opening directories!`. ACOS explicitly rejects `android.intent.action.OPEN_DOCUMENT_TREE`: `crates/acos-services/src/intents.rs:100-101`, `crates/acos-services/src/ams.rs:4189-4206`, `crates/acos-services/src/capability_prompts.rs:819`. AOSP API 34 DocumentsUI handles `ACTION_OPEN_DOCUMENT_TREE` (`base/core/java/android/content/Intent.java:4511`, `DocumentsContract`), which opens the folder picker used by the emulator steps `Documents`, `USE THIS FOLDER`, `ALLOW`, `NO`. | ACOS unsupported API (honest refusal) | Add a DocumentsUI fixture/handler for `ACTION_OPEN_DOCUMENT_TREE` that returns a tree URI and supports folder selection, or keep the explicit refusal as a documented gap. |
+| 23, 25, 26, 28, 29 | SoundTree, aFreeRDP, Bote, Transportr, Closet-Archive | `tap text "While using the app"` (23); `tap text "Don’t allow"` (25, 26, 28, 29) | ACOS showed the permission controller fixture dialog with title `Allow <pkg> to access?`, permission row, `Don't ask again`, `Deny`, and `Allow`. The fixture strings are `Allow`, `Deny`, `Don't ask again` (`fixtures/apps/permissioncontroller/res/values/strings.xml:5-7`); buttons are `deny_button`/`allow_button` (`res/layout/permission_dialog.xml:50-62`); title and handlers are in `GrantPermissionsActivity.java:106-127`. AOSP API 34 PermissionController uses the task text (`While using the app`, `Don’t allow`, and one-time choices). | System-app fixture UI text difference | Match AOSP labels/one-time choices in the permission controller fixture UI while keeping the result contract. The runner must not translate task text. |
+| 9 | Quits | `step-04 type "Trip to Berlin"` | `step-03 tap xy 670,508` missed the Name field. Its ACOS EditText bounds are `[345,510][996,636]`; y=508 is 2 px above the field. No field gained focus, so `type` returned `INPUT_NOT_HANDLED`. On the emulator the same coordinate is inside the field. | Task layout/coordinate difference | Layout/coordinate finding. No product or task change. |
+| 16 | Sopa de Letras | final text check | All 8 steps ran. Final tree showed `CAMPANHA · 0 DE 300 NÍVEIS` instead of `1`. The game board was `[85,590][995,1503]` and moved to `[85,436][995,1349]` after the first vertical swipe (word chips moved from y=1587 to y=1433). `MOON` and `DARK` stayed `por encontrar`; only `VENUS` became `encontrada` on step 7. The task swipes did not trace the expected letters on the ACOS layout. | Task layout/coordinate difference | Layout/gesture difference finding. No product or task change. |
+| 19 | Freies Radio | `step-06 tap desc "My favourites"` | `step-05 tap xy 1013,551` opened the ALEX Radio detail page instead of the favourite star. The first list row is `[0,532][1080,700]` and the star button is `[962,566][1064,666]` (center 1013,616); y=551 is 15 px above the star but inside the row. The detail page has no `My favourites` node. | Task layout/coordinate difference | Layout/coordinate finding. No product or task change. |
+| 20 | Rune | `step-02 fill xy 540,278 "Shopping list"` | The title EditText bounds are `[53,307][1028,380]`; y=278 is 29 px above the field in the toolbar gap. Focus stayed absent; `type` returned `INPUT_NOT_HANDLED: focused view returned null InputConnection`. | Task layout/coordinate difference | Layout/coordinate finding. No product or task change. |
+| 22 | Whisper Noise | final text check | All 8 steps ran and step-04 typed `Rainy night` into the focused field. The soft keyboard raised the bottom sheet: `Presets` title moved y=1697 to y=877 and the save button moved to `[891,1319][1017,1445]`. Steps 05 and 06 tapped `954,2202`, which is the keyboard area after the sheet moved, so the preset was not saved. Reopened Presets showed `No presets saved yet`. | Task layout/coordinate difference | IME layout difference finding. No product or task change. |
+| 27 | ssrDroid | `step-03 tap text "Manual Settings"` | `step-02 tap xy 762,136` missed the `Add Profile` action `[699,138][826,264]`; y=136 is 2 px above its top. The screen stayed on Profiles, so `Manual Settings` was absent. | Task layout/coordinate difference | Layout/coordinate finding. No product or task change. |
+
+### Runner fix
+
+The first ACOS runner attempt called `acos session tap --text/--content-desc/--id` with no index. The CLI rejects multiple visible matches with `AMBIGUOUS_SELECTOR`, which failed tasks 10 NerdCalci, 15 L5RCM Companion, and 21 Tirailleur. The runner now resolves selector matches from the saved full tree like the emulator runner: visible nodes only, topmost window first, exact field matching (`text` matches text or hint; `id` matches full id or suffix after `/`), default index 0, and a center tap. After this fix, tasks 10, 15, and 21 pass.
+
+## Limits and notes
+
+- The 100-app emulator run and the 30 long-use emulator tasks did not use ACOS. The ACOS long-use run is recorded above. No ACOS product code or documentation changed other than the picker exclude-list option, the set 2 files, and the long-use runner.
+- The emulator is not isolated: system dialogs, GMS, Chrome, DocumentsUI, MediaProvider, Settings and permission controller handled some taps. Those cases are counted as false positives above.
+- Task text uses only sample data and `example.com`; no account, login or personal data is used.
+- Scratch cleanup: AVD, temporary emulator homes, PID file and temporary `lt-*` scripts and screenshots were deleted after the tasks.

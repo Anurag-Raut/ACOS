@@ -40,7 +40,7 @@ const WORKERS: usize = 4;
 /// `NO_VIEW` investigation could not explain).
 const SLOW_OP_MS: u128 = 1500;
 /// Cap on concurrent `Fetch.requestPaused` round trips per connection.
-const MAX_INTERCEPTS: usize = 16;
+const MAX_INTERCEPTS: usize = 128;
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -271,7 +271,7 @@ fn start_server(
                                 }
                                 continue;
                             }
-                            let Some(session_id) = session_for(
+                            let Some((session_id, unsupported_log)) = session_for(
                                 &mut stream,
                                 &mode,
                                 live.iter().filter(|c| !c.closed()).count(),
@@ -287,6 +287,7 @@ fn start_server(
                                 stream,
                                 Arc::clone(&broker),
                                 session_id,
+                                unsupported_log,
                             ));
                             live.push(Arc::clone(&conn));
                             drop(live);
@@ -405,9 +406,9 @@ fn session_for(
     live_sessions: usize,
     stop: &AtomicBool,
     stop_cv: &(Mutex<()>, Condvar),
-) -> Option<String> {
+) -> Option<(String, Option<PathBuf>)> {
     match mode {
-        AcceptMode::Single(id) => Some(id.clone()),
+        AcceptMode::Single(id) => Some((id.clone(), None)),
         AcceptMode::Attached => {
             let line = read_line(stream, Duration::from_secs(2))?;
             let v: Value = serde_json::from_slice(&line).ok()?;
@@ -418,6 +419,10 @@ fn session_for(
             } else {
                 sid
             };
+            let unsupported_log = v["unsupportedLog"]
+                .as_str()
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from);
             match attach {
                 // v1 (a gate that predates the build check). Served, because it
                 // is the *client* that must not trust a stranger; the answer
@@ -474,7 +479,7 @@ fn session_for(
             stream.write_all(&bytes).ok()?;
             stream.flush().ok()?;
             stream.set_read_timeout(None).ok()?;
-            Some(sid)
+            Some((sid, unsupported_log))
         }
     }
 }
@@ -514,10 +519,17 @@ pub struct Conn {
     frame_pulls: AtomicUsize,
     pumps: Mutex<Vec<std::thread::JoinHandle<()>>>,
     hello: AtomicBool,
+    unsupported_log: Option<PathBuf>,
+    limitations: Mutex<std::collections::HashSet<(i64, String)>>,
 }
 
 impl Conn {
-    fn new(stream: UnixStream, broker: Arc<Broker>, session_id: String) -> Self {
+    fn new(
+        stream: UnixStream,
+        broker: Arc<Broker>,
+        session_id: String,
+        unsupported_log: Option<PathBuf>,
+    ) -> Self {
         let read_half = stream
             .try_clone()
             .unwrap_or_else(|_| stream.try_clone().expect("clone socket"));
@@ -535,6 +547,8 @@ impl Conn {
             frame_pulls: AtomicUsize::new(0),
             pumps: Mutex::new(Vec::new()),
             hello: AtomicBool::new(false),
+            unsupported_log,
+            limitations: Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -625,6 +639,36 @@ impl Conn {
                 ))
             }
         }
+    }
+
+    fn record_limitation(&self, view_id: i64, method: &str, message: &str) -> bool {
+        if !self
+            .limitations
+            .lock()
+            .expect("limitations")
+            .insert((view_id, method.to_string()))
+        {
+            return false;
+        }
+        let Some(path) = self.unsupported_log.as_deref() else {
+            return false;
+        };
+        let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        else {
+            return false;
+        };
+        use std::io::Write as _;
+        let line = json!({
+            "method": method,
+            "call": method,
+            "view": view_id,
+            "message": message,
+            "kind": "webview_limitation",
+        });
+        writeln!(file, "{line}").is_ok()
     }
 
     fn on_engine_restart(&self) {
@@ -922,6 +966,19 @@ impl Conn {
                 if op.starts_with("cookie.") {
                     return self.handle_cookie_op(op, req, &session);
                 }
+                if op == "session.setTimersPaused" {
+                    let paused = req["paused"].as_bool().ok_or_else(|| {
+                        Error::proto(
+                            crate::wire::code::BAD_REQUEST,
+                            "session.setTimersPaused needs paused",
+                        )
+                    })?;
+                    let views = session.set_timers_paused(paused)?;
+                    return Ok(Outcome::Value(json!({
+                        "paused": paused,
+                        "views": views,
+                    })));
+                }
                 self.handle_view_op(op, req, &session)
             }
         }
@@ -1006,6 +1063,10 @@ impl Conn {
                     Ok(())
                 };
                 let setup = |view: &Arc<crate::view::View>| -> Result<()> {
+                    view.enable_navigation_intercepts()?;
+                    if req["loopbackIntercepts"].as_bool() == Some(true) {
+                        view.enable_loopback_intercepts()?;
+                    }
                     if deferred {
                         view.install_deferred_view()?;
                     }
@@ -1075,6 +1136,14 @@ impl Conn {
                         }
                     }
                     if let Err(e) = view.release_deferred_pause() {
+                        let classified = match adopted_target.as_deref() {
+                            Some(target) => classify(session, &view, target, e),
+                            None => e,
+                        };
+                        let _ = self.broker.destroy_view(session, view_id);
+                        return Err(classified);
+                    }
+                    if let Err(e) = session.apply_timers_policy(&view) {
                         let classified = match adopted_target.as_deref() {
                             Some(target) => classify(session, &view, target, e),
                             None => e,
@@ -1243,6 +1312,22 @@ impl Conn {
                         let (applied, rejected) = view.apply_settings(settings)?;
                         Ok(Outcome::Value(json!({
                             "view": view_id, "applied": applied, "rejected": rejected
+                        })))
+                    }
+                    "view.limitation" => {
+                        let method = req["method"].as_str().unwrap_or("").trim().to_string();
+                        if method.is_empty() {
+                            return Err(Error::proto(
+                                code::BAD_REQUEST,
+                                "view.limitation needs method",
+                            ));
+                        }
+                        let message = req["message"].as_str().unwrap_or("").to_string();
+                        let recorded = self.record_limitation(view_id, &method, &message);
+                        Ok(Outcome::Value(json!({
+                            "view": view_id,
+                            "method": method,
+                            "recorded": recorded,
                         })))
                     }
                     "view.scrollTo" => {
@@ -1578,11 +1663,136 @@ impl Conn {
                         view.set_resource_events(enabled)?;
                         Ok(Outcome::Value(json!({"view": view_id, "enabled": enabled})))
                     }
+                    "view.setIconDownloads" => {
+                        let enabled = req["enabled"].as_bool().unwrap_or(false);
+                        view.set_icon_downloads(enabled)?;
+                        Ok(Outcome::Value(json!({"view": view_id, "enabled": enabled})))
+                    }
                     "view.answerDialog" => {
                         let accept = req["accept"].as_bool().unwrap_or(false);
                         view.answer_dialog(accept, req["text"].as_str().unwrap_or(""))?;
                         self.nudge_render(&view, "damage");
                         Ok(Outcome::Value(json!({"view": view_id, "accept": accept})))
+                    }
+                    "view.answerFileChooser" => {
+                        let request_id = req["requestId"].as_str().ok_or_else(|| {
+                            Error::proto(code::BAD_REQUEST, "view.answerFileChooser needs requestId")
+                        })?;
+                        let files = match req.get("files") {
+                            None | Some(Value::Null) => Vec::new(),
+                            Some(Value::Array(items)) => items.clone(),
+                            Some(_) => {
+                                return Err(Error::proto(
+                                    code::BAD_REQUEST,
+                                    "view.answerFileChooser files must be an array",
+                                ));
+                            }
+                        };
+                        let reply = view.answer_file_chooser(request_id, &files)?;
+                        self.nudge_render(&view, "damage");
+                        Ok(Outcome::Value(reply))
+                    }
+                    "view.answerGeolocation" => {
+                        let id = req["requestId"].as_i64().ok_or_else(|| {
+                            Error::proto(code::BAD_REQUEST, "view.answerGeolocation needs requestId")
+                        })?;
+                        let ok = req["ok"].as_bool().unwrap_or(false);
+                        let keep = req["keep"].as_bool().unwrap_or(false);
+                        let payload = if ok {
+                            let lat = req["latitude"].as_f64().ok_or_else(|| {
+                                Error::proto(code::BAD_REQUEST, "geolocation fix needs latitude")
+                            })?;
+                            let lng = req["longitude"].as_f64().ok_or_else(|| {
+                                Error::proto(code::BAD_REQUEST, "geolocation fix needs longitude")
+                            })?;
+                            let accuracy = req["accuracy"].as_f64().unwrap_or(0.0);
+                            let mut obj = json!({
+                                "ok": true,
+                                "latitude": lat,
+                                "longitude": lng,
+                                "accuracy": accuracy,
+                            });
+                            for field in ["altitude", "altitudeAccuracy", "heading", "speed", "timestamp"] {
+                                if let Some(v) = req.get(field) {
+                                    if !v.is_null() {
+                                        obj[field] = v.clone();
+                                    }
+                                }
+                            }
+                            obj
+                        } else {
+                            json!({
+                                "ok": false,
+                                "code": req["code"].as_i64().unwrap_or(2),
+                                "message": req["message"].as_str().unwrap_or("Position unavailable"),
+                            })
+                        };
+                        let reply = view.answer_geolocation(id, &payload, keep)?;
+                        self.nudge_render(&view, "damage");
+                        Ok(Outcome::Value(reply))
+                    }
+                    "view.answerPermission" => {
+                        let id = req["requestId"].as_i64().ok_or_else(|| {
+                            Error::proto(code::BAD_REQUEST, "view.answerPermission needs requestId")
+                        })?;
+                        let granted = req["granted"].as_bool().unwrap_or(false);
+                        let reply = view.answer_permission(
+                            id,
+                            granted,
+                            req["errorName"].as_str(),
+                            req["message"].as_str(),
+                        )?;
+                        self.nudge_render(&view, "damage");
+                        Ok(Outcome::Value(reply))
+                    }
+                    "view.setFullscreenSupported" => {
+                        let supported = req["supported"].as_bool().unwrap_or(false);
+                        view.set_fullscreen_supported(supported)?;
+                        Ok(Outcome::Value(
+                            json!({"view": view_id, "supported": supported}),
+                        ))
+                    }
+                    "view.exitFullscreen" => {
+                        let reply = view.exit_fullscreen()?;
+                        self.nudge_render(&view, "damage");
+                        Ok(Outcome::Value(reply))
+                    }
+                    "view.setHttpAuthEnabled" => {
+                        let enabled = req["enabled"].as_bool().unwrap_or(false);
+                        view.set_http_auth_enabled(enabled)?;
+                        Ok(Outcome::Value(
+                            json!({"view": view_id, "enabled": enabled}),
+                        ))
+                    }
+                    "view.answerHttpAuth" => {
+                        let request_id = req["requestId"].as_str().ok_or_else(|| {
+                            Error::proto(code::BAD_REQUEST, "view.answerHttpAuth needs requestId")
+                        })?;
+                        let action = req["action"].as_str().unwrap_or("cancel");
+                        let reply = view.answer_http_auth(
+                            request_id,
+                            action,
+                            req["username"].as_str(),
+                            req["password"].as_str(),
+                        )?;
+                        self.nudge_render(&view, "damage");
+                        Ok(Outcome::Value(reply))
+                    }
+                    "view.setSslErrorEnabled" => {
+                        let enabled = req["enabled"].as_bool().unwrap_or(false);
+                        view.set_ssl_error_enabled(enabled)?;
+                        Ok(Outcome::Value(
+                            json!({"view": view_id, "enabled": enabled}),
+                        ))
+                    }
+                    "view.answerSslError" => {
+                        let event_id = req["eventId"].as_i64().ok_or_else(|| {
+                            Error::proto(code::BAD_REQUEST, "view.answerSslError needs eventId")
+                        })?;
+                        let action = req["action"].as_str().unwrap_or("cancel");
+                        let reply = view.answer_ssl_error(event_id, action)?;
+                        self.nudge_render(&view, "damage");
+                        Ok(Outcome::Value(reply))
                     }
                     "view.setInterceptAll" => {
                         let enabled = req["enabled"].as_bool().unwrap_or(false);
@@ -1788,6 +1998,63 @@ impl Conn {
                         }),
                     );
                 }
+                BridgeEvent::WebApi {
+                    context_id,
+                    origin,
+                    payload,
+                } => match payload["kind"].as_str().unwrap_or("") {
+                    "geo.request" => {
+                        if let Some(id) = payload["id"].as_i64() {
+                            view.remember_webapi_context(format!("geo:{id}"), context_id);
+                            self.send_event(
+                                "geolocation.request",
+                                json!({
+                                    "view": view.id,
+                                    "requestId": id,
+                                    "watch": payload["watch"].as_bool().unwrap_or(false),
+                                    "origin": origin,
+                                    "href": payload["href"].as_str().unwrap_or(""),
+                                    "secure": payload["secure"].as_bool().unwrap_or(false),
+                                    "highAccuracy": payload["highAccuracy"].as_bool().unwrap_or(false),
+                                    "maximumAge": payload["maximumAge"].as_i64().unwrap_or(0),
+                                }),
+                            );
+                        }
+                    }
+                    "geo.cancel" => {
+                        if let Some(id) = payload["id"].as_i64() {
+                            view.forget_webapi_context(&format!("geo:{id}"));
+                            self.send_event(
+                                "geolocation.cancel",
+                                json!({"view": view.id, "requestId": id}),
+                            );
+                        }
+                    }
+                    "perm.request" => {
+                        if let Some(id) = payload["id"].as_i64() {
+                            view.remember_webapi_context(format!("perm:{id}"), context_id);
+                            self.send_event(
+                                "permission.request",
+                                json!({
+                                    "view": view.id,
+                                    "requestId": id,
+                                    "origin": origin,
+                                    "resources": payload["resources"],
+                                }),
+                            );
+                        }
+                    }
+                    "damage" => self.nudge_render(&view, "damage"),
+                    "fullscreen.enter" => {
+                        self.send_event("fullscreen.enter", json!({"view": view.id}));
+                        self.nudge_render(&view, "damage");
+                    }
+                    "fullscreen.exit" => {
+                        self.send_event("fullscreen.exit", json!({"view": view.id}));
+                        self.nudge_render(&view, "damage");
+                    }
+                    _ => {}
+                },
             }
         }
     }
@@ -1803,29 +2070,39 @@ impl Conn {
                     crate::view::ViewEvent::NavigationRequested { url, is_redirect } => {
                         // shouldOverrideUrlLoading: the guest decides, and a
                         // "no" cancels the navigation before it commits.
-                        let answer = self.host_request(
-                            "nav.shouldOverride",
-                            json!({
-                                "view": view.id, "url": url, "isRedirect": is_redirect,
-                                "isMainFrame": true, "gesture": view.has_user_gesture(),
-                            }),
-                        );
-                        match answer {
-                            Ok(a) if a["allow"].as_bool().unwrap_or(true) => {}
-                            Ok(_) => {
-                                let _ = view.cancel_overridden_navigation();
-                                self.send_event(
-                                    "navigation.failed",
-                                    json!({"view": view.id, "url": url, "code": crate::view::ERR_ABORTED,
-                                           "message": "cancelled by shouldOverrideUrlLoading"}),
+                        let conn = Arc::clone(self);
+                        let view = Arc::clone(&view);
+                        let view_id = view.id;
+                        let gesture = view.has_user_gesture();
+                        std::thread::Builder::new()
+                            .name(format!("wv-override-{view_id}"))
+                            .spawn(move || {
+                                let answer = conn.host_request(
+                                    "nav.shouldOverride",
+                                    json!({
+                                        "view": view_id, "url": url, "isRedirect": is_redirect,
+                                        "isMainFrame": true, "gesture": gesture,
+                                    }),
                                 );
-                            }
-                            Err(_) => {
-                                // No provider answer: fail closed (cancel) but do
-                                // not claim a load that never happened.
-                                let _ = view.cancel_overridden_navigation();
-                            }
-                        }
+                                match answer {
+                                    Ok(a) if a["allow"].as_bool().unwrap_or(true) => {}
+                                    Ok(_) => {
+                                        let _ = view.cancel_overridden_navigation();
+                                        conn.send_event(
+                                            "navigation.failed",
+                                            json!({"view": view_id, "url": url,
+                                                   "code": crate::view::ERR_ABORTED,
+                                                   "message": "cancelled by shouldOverrideUrlLoading"}),
+                                        );
+                                    }
+                                    Err(_) => {
+                                        // No provider answer: fail closed (cancel) but do
+                                        // not claim a load that never happened.
+                                        let _ = view.cancel_overridden_navigation();
+                                    }
+                                }
+                            })
+                            .ok();
                     }
                     crate::view::ViewEvent::NavigationCommitted { url } => {
                         let _ = view.settle_replaced_history();
@@ -1868,6 +2145,47 @@ impl Conn {
                         self.emit_focus_event(&view, true);
                         // The first paint of a loaded page is a new frame.
                         self.nudge_render(&view, "load");
+                        if !url.is_empty() && url != "about:blank" {
+                            let conn = Arc::clone(self);
+                            let icon_view = Arc::clone(&view);
+                            let page_url = url.clone();
+                            std::thread::Builder::new()
+                                .name(format!("wv-icon-{}", view.id))
+                                .spawn(move || {
+                                    if let Ok(info) = icon_view.collect_icons(&page_url) {
+                                        if let Some(touch) = info["touchIcons"].as_array() {
+                                            for item in touch {
+                                                if let Some(u) = item["url"].as_str() {
+                                                    if !u.is_empty() {
+                                                        conn.send_event(
+                                                            "page.touchIcon",
+                                                            json!({
+                                                                "view": icon_view.id,
+                                                                "url": u,
+                                                                "precomposed": item["precomposed"].as_bool().unwrap_or(false),
+                                                            }),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if let Some(b64) = info["iconB64"].as_str() {
+                                            if !b64.is_empty() {
+                                                conn.send_event(
+                                                    "page.icon",
+                                                    json!({
+                                                        "view": icon_view.id,
+                                                        "pageUrl": info["pageUrl"].as_str().unwrap_or(&page_url),
+                                                        "url": info["iconUrl"].as_str().unwrap_or(""),
+                                                        "dataB64": b64,
+                                                    }),
+                                                );
+                                            }
+                                        }
+                                    }
+                                })
+                                .ok();
+                        }
                     }
                     crate::view::ViewEvent::NavigationFailed { url, code, message } => {
                         self.send_event(
@@ -1961,6 +2279,73 @@ impl Conn {
                             }),
                         );
                     }
+                    crate::view::ViewEvent::FileChooser {
+                        request_id,
+                        mode,
+                        accept,
+                        capture,
+                        title,
+                        filename_hint,
+                    } => {
+                        self.send_event(
+                            "fileChooser.open",
+                            json!({
+                                "view": view.id,
+                                "requestId": request_id,
+                                "mode": mode,
+                                "accept": accept,
+                                "capture": capture,
+                                "title": title,
+                                "filenameHint": filename_hint,
+                            }),
+                        );
+                    }
+                    crate::view::ViewEvent::AuthRequired {
+                        request_id,
+                        host,
+                        realm,
+                        scheme,
+                        is_proxy,
+                        first_attempt,
+                    } => {
+                        self.send_event(
+                            "http.authRequired",
+                            json!({
+                                "view": view.id,
+                                "requestId": request_id,
+                                "host": host,
+                                "realm": realm,
+                                "scheme": scheme,
+                                "isProxy": is_proxy,
+                                "firstAttempt": first_attempt,
+                            }),
+                        );
+                    }
+                    crate::view::ViewEvent::SslError {
+                        event_id,
+                        error_type,
+                        url,
+                    } => {
+                        let conn = Arc::clone(self);
+                        let view_id = view.id;
+                        std::thread::Builder::new()
+                            .name(format!("wv-ssl-{view_id}"))
+                            .spawn(move || {
+                                let cert_b64 = crate::view::page::fetch_peer_certificate_der(&url)
+                                    .map(|der| crate::view::base64_encode(&der));
+                                conn.send_event(
+                                    "ssl.error",
+                                    json!({
+                                        "view": view_id,
+                                        "eventId": event_id,
+                                        "errorType": error_type,
+                                        "url": url,
+                                        "certB64": cert_b64,
+                                    }),
+                                );
+                            })
+                            .ok();
+                    }
                     crate::view::ViewEvent::RequestPaused {
                         request_id,
                         url,
@@ -1968,6 +2353,7 @@ impl Conn {
                         resource_type,
                         frame_id,
                         headers,
+                        post_data,
                         is_asset,
                         is_redirect,
                     } => {
@@ -2004,7 +2390,19 @@ impl Conn {
                             let _ = view.fail_request(&request_id, "ERR_ACCESS_DENIED");
                             continue;
                         }
-                        if !guest_scheme && !view.intercepts_all() {
+                        let is_main_frame = view.is_main_frame_request(
+                            &resource_type, &frame_id,
+                        );
+                        let override_candidate = resource_type == "Document"
+                            && is_main_frame
+                            && main_request.is_none()
+                            && method != "POST"
+                            && !view.is_reloading()
+                            && !view.explicit_navigation_matches(&url);
+                        let guest_intercept = guest_scheme
+                            || view.intercepts_all()
+                            || (view.intercepts_loopback() && is_local_loopback_url(&url));
+                        if !guest_intercept && !override_candidate {
                             let _ = view.continue_request(&request_id, &headers);
                             continue;
                         }
@@ -2026,10 +2424,12 @@ impl Conn {
                                     resource_type,
                                     frame_id,
                                     headers,
+                                    post_data,
                                     is_asset,
                                     guest_scheme,
                                     is_redirect,
                                     main_request,
+                                    override_candidate,
                                 );
                                 conn.intercepts.fetch_sub(1, Ordering::SeqCst);
                             })
@@ -2298,22 +2698,57 @@ impl Conn {
         resource_type: String,
         frame_id: String,
         headers: Value,
+        post_data: Option<String>,
         is_asset: bool,
         guest_scheme: bool,
         is_redirect: bool,
         main_request: Option<MainRequest>,
+        override_candidate: bool,
     ) {
         let is_main_frame = view.is_main_frame_request(&resource_type, &frame_id);
         let has_gesture = view.has_user_gesture();
-        let answer = self.host_request(
-            "req.intercept",
-            json!({
-                "view": view.id, "requestId": request_id, "url": url, "method": method,
-                "headers": &headers, "resourceType": resource_type, "isAsset": is_asset,
-                "frameId": frame_id, "isForMainFrame": is_main_frame,
-                "hasGesture": has_gesture, "isRedirect": is_redirect,
-            }),
-        );
+        if override_candidate {
+            let answer = self.host_request(
+                "nav.shouldOverride",
+                json!({
+                    "view": view.id, "url": url, "isRedirect": is_redirect,
+                    "isMainFrame": true, "gesture": has_gesture,
+                }),
+            );
+            let (allow, answered) = match answer {
+                Ok(v) => (v["allow"].as_bool().unwrap_or(true), true),
+                Err(_) => (false, false),
+            };
+            if !allow {
+                let _ = view.fail_request(&request_id, "ERR_ABORTED");
+                if answered {
+                    self.send_event(
+                        "navigation.failed",
+                        json!({"view": view.id, "url": url,
+                               "code": crate::view::ERR_ABORTED,
+                               "message": "cancelled by shouldOverrideUrlLoading"}),
+                    );
+                }
+                return;
+            }
+            let guest_intercept = guest_scheme
+                || view.intercepts_all()
+                || (view.intercepts_loopback() && is_local_loopback_url(&url));
+            if !guest_intercept {
+                let _ = view.continue_request(&request_id, &headers);
+                return;
+            }
+        }
+        let mut params = json!({
+            "view": view.id, "requestId": request_id, "url": url, "method": method,
+            "headers": &headers, "resourceType": resource_type, "isAsset": is_asset,
+            "frameId": frame_id, "isForMainFrame": is_main_frame,
+            "hasGesture": has_gesture, "isRedirect": is_redirect,
+        });
+        if is_local_loopback_url(&url) {
+            params["postData"] = json!(post_data.as_deref().unwrap_or(""));
+        }
+        let answer = self.host_request("req.intercept", params);
         let result = match answer {
             Ok(v) => v,
             Err(e) => {
@@ -2355,14 +2790,33 @@ impl Conn {
                     _ => mime.to_string(),
                 });
                 let mut headers = result["headers"].clone();
-                if url.starts_with("file://")
-                    && view.allow_file_access_from_file_urls() != Some(true)
-                {
+                let from_file = view.allow_file_access_from_file_urls() == Some(true);
+                let universal = view.allow_universal_access_from_file_urls() == Some(true);
+                let allowed_origin = if url.starts_with("file://") || url.starts_with("content://") {
+                    from_file || universal
+                } else {
+                    true
+                };
+                if !allowed_origin {
                     if let Some(obj) = headers.as_object_mut() {
                         obj.retain(|k, v| {
                             !(k.eq_ignore_ascii_case("access-control-allow-origin")
                                 && v.as_str() == Some("*"))
                         });
+                    }
+                } else if url.starts_with("file://") || url.starts_with("content://") {
+                    let has_origin = headers.as_object().is_some_and(|obj| {
+                        obj.iter().any(|(k, _)| {
+                            k.eq_ignore_ascii_case("access-control-allow-origin")
+                        })
+                    });
+                    if !has_origin {
+                        if let Some(obj) = headers.as_object_mut() {
+                            obj.insert(
+                                "access-control-allow-origin".to_string(),
+                                json!("*"),
+                            );
+                        }
                     }
                 }
                 let reason = result["reason"].as_str().filter(|r| !r.is_empty());
@@ -2392,6 +2846,23 @@ impl Conn {
             }
         }
     }
+}
+
+fn is_local_loopback_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1"
+    )
 }
 
 /// Add the fields of `more` to a JSON object.

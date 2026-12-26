@@ -61,12 +61,17 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
+use acos_parcel::Parcel;
+
+use crate::declared::AppOpsService;
 use crate::error::{Result, ServiceError};
+use crate::exception::write_no_exception;
 use crate::host::{CallResult, ServiceHost, ServiceObject};
 use crate::module::{
     AttachMode, Budget, ControlOp, Module, ModuleConfig, ModuleManifest, ModuleReport, Profile,
     SecurityClass, ServiceProvide,
 };
+use crate::parcelable::{read_attribution_source_state, AttributionSourceData};
 use crate::permissions::{PermissionStore, PERMISSION_GRANTED};
 use crate::value::{Parcelable, Value as WireValue};
 
@@ -74,6 +79,8 @@ use crate::value::{Parcelable, Value as WireValue};
 pub const SERVICE_NAME: &str = "permission";
 /// The AIDL descriptor of the interface it serves.
 pub const DESCRIPTOR: &str = "android.permission.IPermissionManager";
+/// The permission-checker service descriptor used by `PermissionChecker`.
+pub const CHECKER_DESCRIPTOR: &str = "android.permission.IPermissionChecker";
 /// The module id.
 pub const MODULE_ID: &str = "system.permissions";
 /// The guest system app that answers `ACTION_REQUEST_PERMISSIONS`
@@ -105,10 +112,102 @@ pub const CONFIG_KEYS: [&str; 5] = [
 /// `permissionmgr` is `core`'s second name for the same descriptor
 /// (`registry::install` aliases it), so it follows this module's registration
 /// and core's on detach without a second entry here.
-pub const SERVICES: &[ServiceProvide] = &[ServiceProvide {
-    name: SERVICE_NAME,
-    descriptor: DESCRIPTOR,
-}];
+pub const SERVICES: &[ServiceProvide] = &[
+    ServiceProvide {
+        name: SERVICE_NAME,
+        descriptor: DESCRIPTOR,
+    },
+    ServiceProvide {
+        name: "permission_checker",
+        descriptor: CHECKER_DESCRIPTOR,
+    },
+];
+
+/// `PermissionCheckerManager` results. The two refusals have the same numbers as
+/// `AppOpsManager.MODE_IGNORED` and `MODE_ERRORED`.
+const CHECKER_GRANTED: i32 = 0;
+const CHECKER_SOFT_DENIED: i32 = 1;
+const CHECKER_HARD_DENIED: i32 = 2;
+
+fn attribution_chain(
+    source: &AttributionSourceData,
+) -> impl Iterator<Item = &AttributionSourceData> {
+    std::iter::successors(Some(source), |hop| hop.next.as_deref())
+}
+
+struct PermissionCheckerNode {
+    store: Arc<Mutex<PermissionStore>>,
+}
+
+impl ServiceObject for PermissionCheckerNode {
+    fn call(
+        &mut self,
+        interface: &str,
+        method: &acos_aidl::MethodInfo,
+        _args: &[WireValue],
+    ) -> Result<CallResult> {
+        Err(ServiceError::UnsupportedAndroidApi {
+            interface: interface.to_string(),
+            code: method.code,
+            method: method.name.clone(),
+        })
+    }
+
+    fn raw_transact(
+        &mut self,
+        interface: &str,
+        code: u32,
+        data: &mut Parcel,
+        reply: &mut Parcel,
+    ) -> Result<bool> {
+        if interface != CHECKER_DESCRIPTOR {
+            return Ok(false);
+        }
+        match code {
+            1 => {
+                let permission = data.read_string16()?.unwrap_or_default();
+                let source = read_attribution_source_state(data)?;
+                let store = self
+                    .store
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let granted = attribution_chain(&source).all(|hop| {
+                    u32::try_from(hop.uid).is_ok_and(|uid| {
+                        store.check_uid_permission(uid, &permission) == PERMISSION_GRANTED
+                    })
+                });
+                write_no_exception(reply);
+                reply.write_int32(if granted { CHECKER_GRANTED } else { CHECKER_HARD_DENIED });
+                Ok(true)
+            }
+            2 => {
+                write_no_exception(reply);
+                Ok(true)
+            }
+            3 => {
+                let op = data.read_int32()?;
+                let source = read_attribution_source_state(data)?;
+                let store = self
+                    .store
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut result = CHECKER_GRANTED;
+                for hop in attribution_chain(&source) {
+                    let package = hop.package_name.as_deref().unwrap_or_default();
+                    let mode = AppOpsService::mode_for_checker(&store, op, hop.uid, package)?;
+                    if matches!(mode, CHECKER_SOFT_DENIED | CHECKER_HARD_DENIED) {
+                        result = mode;
+                        break;
+                    }
+                }
+                write_no_exception(reply);
+                reply.write_int32(result);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+}
 
 const CONTROL_OPS: [ControlOp; 4] = [
     ControlOp {
@@ -582,6 +681,13 @@ impl Module for PermissionsModule {
                 store: Arc::clone(&service_store),
             }) as Box<dyn ServiceObject>
         });
+        host.register_dynamic_named(
+            "permission_checker",
+            CHECKER_DESCRIPTOR,
+            Box::new(PermissionCheckerNode {
+                store: Arc::clone(&store),
+            }),
+        );
         self.store = Some(store);
         self.profile = profile;
         Ok(())
@@ -751,6 +857,62 @@ mod tests {
         spec.config = ModuleConfig::from_json(MODULE_ID, &json!({"extra": 1})).unwrap();
         let error = crate::module::validate_specs(&[spec]).expect_err("unknown key before attach");
         assert!(matches!(error, ServiceError::ModuleRejected { .. }));
+    }
+
+    #[test]
+    fn permission_checker_answers_permission_checks_from_the_shared_store() {
+        const PACKAGE: &str = "dev.acos.fixtures.audiorecordprobe";
+        const OP_RECORD_AUDIO: i32 = 27;
+        fn ask(
+            node: &mut PermissionCheckerNode,
+            code: u32,
+            package: &str,
+            head: impl Fn(&mut Parcel),
+        ) -> i32 {
+            let mut request = Parcel::new();
+            head(&mut request);
+            request.write_int32(1);
+            let start = request.data_position();
+            request.write_int32(0);
+            request.write_int32(42);
+            request.write_int32(10_192);
+            request.write_string16(package).unwrap();
+            request.write_string16_opt(None).unwrap();
+            request.write_strong_binder_opt(None);
+            request.write_int32(-1);
+            request.write_int32(-1);
+            let end = request.data_position();
+            request.set_data_position(start);
+            request.write_int32((end - start) as i32);
+            request.set_data_position(0);
+            let mut reply = Parcel::new();
+            assert!(node
+                .raw_transact(CHECKER_DESCRIPTOR, code, &mut request, &mut reply)
+                .unwrap());
+            reply.set_data_position(0);
+            assert_eq!(reply.read_int32().unwrap(), 0);
+            reply.read_int32().unwrap()
+        }
+        let permission = |p: &mut Parcel| {
+            p.write_string16("android.permission.RECORD_AUDIO").unwrap();
+        };
+        let op = |p: &mut Parcel| {
+            p.write_int32(OP_RECORD_AUDIO);
+        };
+        let store = Arc::new(Mutex::new(PermissionStore::for_package(PACKAGE, &[])));
+        store
+            .lock()
+            .unwrap()
+            .set_uid_grants(vec![(10_192, PACKAGE.to_string(), Vec::new())]);
+        let mut node = PermissionCheckerNode {
+            store: Arc::clone(&store),
+        };
+        assert_eq!(ask(&mut node, 1, PACKAGE, permission), CHECKER_HARD_DENIED);
+        assert_eq!(ask(&mut node, 3, PACKAGE, op), CHECKER_HARD_DENIED);
+        store.lock().unwrap().grant("android.permission.RECORD_AUDIO");
+        assert_eq!(ask(&mut node, 1, PACKAGE, permission), CHECKER_GRANTED);
+        assert_eq!(ask(&mut node, 3, PACKAGE, op), CHECKER_GRANTED);
+        assert_eq!(ask(&mut node, 3, "com.example.other", op), CHECKER_HARD_DENIED);
     }
 
     #[test]

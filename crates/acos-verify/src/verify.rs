@@ -1,9 +1,12 @@
 //! The top-level `verify` command: scenario in, evidence-backed envelope out.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use acos_apk::{is_archive_path, resolve_package_inputs, SplitSelector};
 use acos_protocol::artifacts::VERDICT_JSON;
 use acos_protocol::commands::{VerifyRequest, VerifyResponse};
+use acos_protocol::identity::DisplaySpec;
 use acos_protocol::scenario::Scenario;
 use acos_protocol::{
     Backend as ProtocolBackend, Envelope, ErrorCode, Evidence, Fidelity, Metrics, ProtocolError,
@@ -15,9 +18,29 @@ use crate::clock::{Clock, SystemClock};
 use crate::error::VerifyError;
 use crate::executor::{run_scenario, RunOptions};
 
+/// Package inputs already resolved by a front door that also started the session.
+#[derive(Debug, Clone)]
+pub struct ResolvedInputs {
+    /// Resolved base APK path.
+    pub apk: PathBuf,
+    /// Resolved split APK paths.
+    pub splits: Vec<PathBuf>,
+    /// Structured split selection report for provenance.
+    pub split_report: Option<serde_json::Value>,
+}
+
 /// Run `verify` with the host clock.
 pub fn verify(request: &VerifyRequest, backend: &mut dyn Backend) -> Envelope {
     verify_with_clock(request, backend, &SystemClock)
+}
+
+/// Run `verify` with package inputs resolved by the caller.
+pub fn verify_with_resolved(
+    request: &VerifyRequest,
+    backend: &mut dyn Backend,
+    resolved: ResolvedInputs,
+) -> Envelope {
+    verify_impl(request, backend, &SystemClock, Some(resolved))
 }
 
 /// Run `verify` with an explicit clock (tests use a [`crate::clock::FixedClock`]).
@@ -25,6 +48,15 @@ pub fn verify_with_clock(
     request: &VerifyRequest,
     backend: &mut dyn Backend,
     clock: &dyn Clock,
+) -> Envelope {
+    verify_impl(request, backend, clock, None)
+}
+
+fn verify_impl(
+    request: &VerifyRequest,
+    backend: &mut dyn Backend,
+    clock: &dyn Clock,
+    resolved_inputs: Option<ResolvedInputs>,
 ) -> Envelope {
     let request_id = request.base.request_id.clone();
 
@@ -87,18 +119,18 @@ pub fn verify_with_clock(
     // scenario directory. Only the value written into provenance is canonical.
     let scenario_path = acos_protocol::provenance::absolute(Path::new(&request.scenario));
     let declared_app = resolve_relative(&request.scenario, &scenario.app);
-    let apk = request
+    let apk_input = request
         .apk
         .as_deref()
         .map(|path| acos_protocol::provenance::absolute(Path::new(path)))
         .unwrap_or_else(|| acos_protocol::provenance::absolute(&declared_app));
-    if !apk.is_file() {
+    if !apk_input.exists() {
         let protocol = ProtocolError::new(
             ErrorCode::ApkIo,
-            format!("APK not found: {}", apk.display()),
+            format!("APK not found: {}", apk_input.display()),
         )
         .with_hint("Pass `--apk <path>` or fix the scenario `app` field.")
-        .with_details(serde_json::json!({"apk": apk.display().to_string()}));
+        .with_details(serde_json::json!({"apk": apk_input.display().to_string()}));
         return Envelope::failure(
             request_id,
             backend.protocol_backend(),
@@ -108,14 +140,115 @@ pub fn verify_with_clock(
         );
     }
 
-    // PROVENANCE: a `pass` says which APK it judged. When `--apk` and the
-    // scenario's own `app:` name different files the run is still valid (the
-    // flag is documented to override), but it is never silent: the warning goes
-    // into `provenance.warnings[]` in the envelope and in `verdict.json`.
+    let raw_splits: Vec<PathBuf> = if let Some(splits) = request.splits.as_ref() {
+        splits
+            .iter()
+            .map(|p| acos_protocol::provenance::absolute(Path::new(p)))
+            .collect()
+    } else if let Some(splits) = scenario.splits.as_ref() {
+        splits
+            .iter()
+            .map(|p| acos_protocol::provenance::absolute(&resolve_relative(&request.scenario, p)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    for split in &raw_splits {
+        if !split.exists() {
+            let protocol = ProtocolError::new(
+                ErrorCode::ApkIo,
+                format!("split APK not found: {}", split.display()),
+            )
+            .with_hint("Pass valid split APK paths or fix the scenario `splits` field.")
+            .with_details(serde_json::json!({"split": split.display().to_string()}));
+            return Envelope::failure(
+                request_id,
+                backend.protocol_backend(),
+                backend.fidelity(),
+                protocol,
+                Metrics::wall_ms(0),
+            );
+        }
+    }
+
+    let isolation = request.base.isolation.unwrap_or(scenario.isolation);
+    let mut scenario = scenario;
+    scenario.isolation = isolation;
+    if let Some(display) = request.base.display {
+        scenario.display = display;
+    }
+
+    let mut _extract_guard: Option<TempSplitDir> = None;
+    let (apk, splits, split_report) =
+        if let Some(resolved) = resolved_inputs {
+            (resolved.apk, resolved.splits, resolved.split_report)
+        } else if raw_splits.is_empty() && apk_input.is_file() && !is_archive_path(&apk_input) {
+            (apk_input.clone(), Vec::new(), None)
+        } else {
+            let mut inputs = Vec::with_capacity(1 + raw_splits.len());
+            inputs.push(apk_input.clone());
+            inputs.extend(raw_splits);
+            let extract_guard = match TempSplitDir::new(Path::new(&request.artifacts)) {
+                Ok(dir) => dir,
+                Err(e) => {
+                    let protocol = ProtocolError::new(
+                        ErrorCode::ApkIo,
+                        format!("cannot create split extraction directory: {e}"),
+                    );
+                    return Envelope::failure(
+                        request_id,
+                        backend.protocol_backend(),
+                        backend.fidelity(),
+                        protocol,
+                        Metrics::wall_ms(0),
+                    );
+                }
+            };
+            let density_dpi = match scenario.display {
+                DisplaySpec::Offscreen { density_dpi, .. } => density_dpi,
+                DisplaySpec::None => 420,
+            };
+            let locale = scenario
+                .steps
+                .iter()
+                .find_map(|s| s.set_locale.as_ref().map(|l| l.locale.clone()))
+                .unwrap_or_else(|| "en".to_string());
+            let policy = backend.abi_policy();
+            let selector = SplitSelector::from_policy(&policy, density_dpi, locale);
+            let resolved =
+                match resolve_package_inputs(&inputs, &selector, Some(extract_guard.path())) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        let code =
+                            ErrorCode::from_str_opt(err.code()).unwrap_or(ErrorCode::Internal);
+                        let protocol = ProtocolError::new(code, err.message().to_string())
+                            .with_details(serde_json::json!({
+                                "apk": apk_input.display().to_string(),
+                            }));
+                        return Envelope::failure(
+                            request_id,
+                            backend.protocol_backend(),
+                            backend.fidelity(),
+                            protocol,
+                            Metrics::wall_ms(0),
+                        );
+                    }
+                };
+            let report = serde_json::json!({
+                "base": resolved.apks.base.display().to_string(),
+                "selected": resolved.apks.selected,
+                "skipped": resolved.apks.skipped,
+            });
+            let base_path = resolved.apks.base;
+            let split_paths = resolved.apks.splits;
+            _extract_guard = Some(extract_guard);
+            (base_path, split_paths, Some(report))
+        };
+
     let mut warnings: Vec<serde_json::Value> = Vec::new();
     if request.apk.is_some() && !scenario.app.trim().is_empty() {
         let declared = acos_protocol::provenance::absolute(&declared_app);
-        let used = acos_protocol::provenance::absolute(&apk);
+        let used = acos_protocol::provenance::absolute(&apk_input);
         if declared != used {
             warnings.push(serde_json::json!({
                 "code": acos_protocol::provenance::WARN_SCENARIO_APP_OVERRIDDEN,
@@ -132,9 +265,6 @@ pub fn verify_with_clock(
         }
     }
 
-    // PROVENANCE: a scenario that pins one engine while another runs is never
-    // silent. The field does not select the engine (the request's `engine` does)
-    // — the warning states both words and the verdict keeps the engine that ran.
     if let Some(declared) = scenario_text
         .as_deref()
         .and_then(acos_protocol::scenario::declared_engine)
@@ -146,11 +276,7 @@ pub fn verify_with_clock(
             other => other,
         };
         if let Some(warning) = acos_protocol::scenario::engine_mismatch_warning(canonical, ran)
-            .filter(|_| {
-                // A declared engine always produces the mismatch warning; the
-                // legacy-spelling warning already explains the rename.
-                canonical != ran
-            })
+            .filter(|_| canonical != ran)
         {
             warnings.push(serde_json::json!({
                 "code": acos_protocol::provenance::WARN_SCENARIO_ENGINE_MISMATCH,
@@ -161,15 +287,10 @@ pub fn verify_with_clock(
         }
     }
 
-    let isolation = request.base.isolation.unwrap_or(scenario.isolation);
-    let mut scenario = scenario;
-    scenario.isolation = isolation;
-    if let Some(display) = request.base.display {
-        scenario.display = display;
-    }
-
     let options = RunOptions {
         apk,
+        splits,
+        split_report,
         scenario_path: scenario_path.clone(),
         artifacts_dir: PathBuf::from(&request.artifacts),
         required_fidelity: request.required_fidelity,
@@ -344,4 +465,38 @@ pub(crate) fn resolve_relative(scenario_path: &str, app: &str) -> PathBuf {
 /// The protocol backend of a backend, for callers that need to build envelopes.
 pub fn protocol_backend(backend: &dyn Backend) -> ProtocolBackend {
     backend.protocol_backend()
+}
+
+struct TempSplitDir {
+    path: PathBuf,
+}
+
+impl TempSplitDir {
+    fn new(artifacts_dir: &Path) -> std::io::Result<Self> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::var_os("ACOS_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                artifacts_dir
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+            })
+            .unwrap_or_else(std::env::temp_dir);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = root.join(format!(".acos-verify-splits-{}-{seq}", std::process::id()));
+        std::fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempSplitDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
 }

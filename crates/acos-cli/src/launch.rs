@@ -27,8 +27,9 @@ use crate::new_request_id;
 /// Arguments for `acos launch`.
 #[derive(Debug, clap::Args)]
 pub struct LaunchArgs {
-    /// APK to launch.
-    pub apk: PathBuf,
+    /// APK(s) to launch: one `.apk`, `base.apk split1.apk ...`, a `.apks`/`.xapk`/`.apkm` archive, or an APK directory.
+    #[arg(required = true, value_name = "APK")]
+    pub apks: Vec<PathBuf>,
 
     /// Wall-clock ceiling for the VM watchdog, in seconds.
     #[arg(long, default_value_t = 120)]
@@ -311,6 +312,29 @@ pub fn run(args: LaunchArgs) -> ExitCode {
             None => return reject_engine(&request_id, &args, value),
         },
     };
+    let primary_apk = &args.apks[0];
+    let has_splits = args.apks.len() > 1
+        || primary_apk.is_dir()
+        || acos_apk::is_archive_path(primary_apk);
+    if has_splits && engine == Some(Engine::RustVm) {
+        let envelope = Envelope::failure(
+            request_id,
+            ProtocolBackend::AcosNative,
+            Fidelity::NativeRuntime,
+            ProtocolError::new(
+                ErrorCode::UnsupportedBackend,
+                "split APKs and split archives require `--engine art`",
+            )
+            .with_hint("Use `--engine art` (or omit `--engine`) to launch split APKs on real ART."),
+            Metrics::wall_ms(0),
+        );
+        return finish_daemon(&envelope, args.json);
+    }
+    let engine = if has_splits && engine.is_none() {
+        Some(Engine::Art)
+    } else {
+        engine
+    };
     let art = engine == Some(Engine::Art);
     if art && crate::native_launch::native_requested(args.native) {
         return reject_engine_conflict(&request_id, &args);
@@ -351,8 +375,8 @@ pub fn run(args: LaunchArgs) -> ExitCode {
     // routes through the daemon even without `--keep`: the session must outlive
     // this process for `acos observe`/`tap` to address it. `--engine art` also
     // needs the daemon: the ART guest is its own process, not this one.
-    let flutter = !art && (args.flutter || detect_flutter(&args.apk));
-    let rn = !art && (args.rn || detect_react_native(&args.apk));
+    let flutter = !art && !has_splits && (args.flutter || detect_flutter(primary_apk));
+    let rn = !art && !has_splits && (args.rn || detect_react_native(primary_apk));
     // ADR-0029 item 4: validate every `--service` spec before a session exists,
     // and refuse when this route has no service table to attach to.
     let mut services = Vec::new();
@@ -475,14 +499,14 @@ pub fn run(args: LaunchArgs) -> ExitCode {
         // parse-and-check runs in this process; confinement is never entered
         // here, so the daemon spawn is still the first execution.
         if !art && crate::native_launch::native_requested(args.native) {
-            if let Err(err) = crate::native_launch::check_apk(&args.apk) {
+            if let Err(err) = crate::native_launch::check_apk(primary_apk) {
                 return reject_native_gate(&request_id, &args, &err);
             }
         }
         return run_keep(&args, &request_id, flutter, rn, engine, &services);
     }
     if crate::native_launch::native_requested(args.native) {
-        if let Err(err) = gate_native(&args.apk) {
+        if let Err(err) = gate_native(primary_apk) {
             return reject_native_gate(&request_id, &args, &err);
         }
     }
@@ -493,12 +517,12 @@ pub fn run(args: LaunchArgs) -> ExitCode {
         ..SessionOptions::default()
     });
     let session_id = session.id().to_string();
-    let result = session.launch(&args.apk);
+    let result = session.launch(primary_apk);
     session.close();
 
     match result {
         Ok(report) => {
-            let envelope = launch_envelope(&request_id, &session_id, &report, &args.apk);
+            let envelope = launch_envelope(&request_id, &session_id, &report, primary_apk);
             finish(&envelope, &args, &report);
             if envelope.status().is_pass() {
                 ExitCode::SUCCESS
@@ -542,7 +566,7 @@ fn run_keep(
     let daemon_pid = client.daemon_identity().pid();
     let daemon_socket = client.socket_path().to_path_buf();
     // The daemon's path check rejects `..`, so send a canonical absolute path.
-    let apk = std::fs::canonicalize(&args.apk).unwrap_or_else(|_| args.apk.clone());
+    let apk = std::fs::canonicalize(&args.apks[0]).unwrap_or_else(|_| args.apks[0].clone());
     let mut daemon_args = json!({
         "base": {"request_id": request_id, "session_id": args.session},
         "apk": apk.display().to_string(),
@@ -567,6 +591,16 @@ fn run_keep(
     // key unconditionally made every `acos launch --keep` fail with
     // INVALID_ARGUMENT (GL1 kept-session tests, 2026-11-17). One rule: a field
     // whose Rust value is `None` is absent from the request.
+    if args.apks.len() > 1 {
+        let splits: Vec<Value> = args.apks[1..]
+            .iter()
+            .map(|p| {
+                let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+                json!(canon.display().to_string())
+            })
+            .collect();
+        daemon_args["splits"] = json!(splits);
+    }
     if let Some(seconds) = args.idle_kill_seconds {
         daemon_args["idle_kill_seconds"] = json!(seconds);
     }

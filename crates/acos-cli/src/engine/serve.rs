@@ -48,7 +48,9 @@ use serde_json::{json, Value};
 
 use crate::trust::Trust;
 
-use super::art::{m5_now_us, m5_trace, p3_enabled, p3_trace, ArtSession, GuestExit};
+use super::art::{
+    m5_now_us, m5_trace, p3_enabled, p3_trace, ArtSession, GuestExit, APP_CTL,
+};
 use super::zygote_host::ZygoteHost;
 use super::{Engine, SessionBackend};
 
@@ -68,9 +70,21 @@ pub const EVIDENCE_HOST_PIXEL: &str = "host-pixel";
 /// The evidence label for anything only the guest asserts (tree, logs, acks).
 pub const EVIDENCE_GUEST_ASSERTED: &str = "guest-asserted";
 
+struct OwnedSplitDir(PathBuf);
+
+impl Drop for OwnedSplitDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// A socket session held by this daemon.
 struct HeldArtSession {
-    apk: PathBuf,
+    /// The APK that the app runs now: the launched one, or the last reloaded one.
+    apk: Mutex<PathBuf>,
+    splits: Vec<PathBuf>,
+    split_report: Option<Value>,
+    _split_extract_dir: Option<OwnedSplitDir>,
     /// Where this guest's frames and its `session-exit.json` go. Needed to
     /// classify a lost guest (W55).
     artifacts: PathBuf,
@@ -123,6 +137,10 @@ enum PublishedGuestToken {
 }
 
 impl HeldArtSession {
+    fn apk(&self) -> PathBuf {
+        self.apk.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     /// Record a (re)launch: its agent label and its start time. A launch on a
     /// live session is a new launch, so age restarts (the same rule
     /// `acos_status` uses for its owned sessions).
@@ -452,6 +470,7 @@ impl ServeEngine {
                     .display()
                     .to_string(),
             ),
+            tree_snapshot: None,
         }
     }
 
@@ -476,15 +495,52 @@ impl ServeEngine {
             self.republish_reset_guest(id, held, fresh);
         });
         if !republished {
-            if let Some(published) = held.published_guest_token() {
-                match self.live.remove_if_token(id, Some(&published)) {
-                    Ok(_) => held.set_published_guest_token(PublishedGuestToken::Gone),
-                    Err(error) => {
-                        eprintln!("acos serve: live view: cannot remove session {id}: {error}");
-                    }
-                }
+            self.unpublish_guest(id, held);
+        }
+        outcome
+    }
+
+    /// Remove the live-view registry entry of a session that lost its guest.
+    fn unpublish_guest(&self, id: &str, held: &HeldArtSession) {
+        let Some(published) = held.published_guest_token() else {
+            return;
+        };
+        match self.live.remove_if_token(id, Some(&published)) {
+            Ok(_) => held.set_published_guest_token(PublishedGuestToken::Gone),
+            Err(error) => {
+                eprintln!("acos serve: live view: cannot remove session {id}: {error}");
             }
         }
+    }
+
+    /// `acos_service_ctl {module: app, op: reload}`. A reload that starts the
+    /// app again replaces the guest, so it gets a new identity as in
+    /// [`Self::reset_guest`]; a swap keeps the process and its identity.
+    fn reload_app(
+        &self,
+        id: &str,
+        held: &HeldArtSession,
+        session: &mut ArtSession,
+        args: &Value,
+        allowed_roots: &[PathBuf],
+    ) -> Result<Value, BackendError> {
+        let mut args = args.clone();
+        if let Some(raw) = args.pointer("/args/apk").and_then(Value::as_str) {
+            let apk = acos_mcp::safety::validate_path(raw, allowed_roots)
+                .map_err(|reason| files_unsafe_path(reason, "apk", allowed_roots))?;
+            args["args"]["apk"] = json!(apk);
+        }
+        let before = session.guest_pid();
+        let outcome = core_service_ctl(session, &args);
+        if session.guest_pid() != before {
+            let _ = held.rotate_guest_token();
+            if session.guest_pid().is_some() {
+                self.republish_reset_guest(id, held, session);
+            } else {
+                self.unpublish_guest(id, held);
+            }
+        }
+        *held.apk.lock().unwrap_or_else(|e| e.into_inner()) = session.apk_path().to_path_buf();
         outcome
     }
 
@@ -560,7 +616,7 @@ impl ServeEngine {
                 "label": held.label(),
                 "age_s": held.age_s(),
                 "guest_rss_kb": session.guest_pid().and_then(guest_rss_kb),
-                "apk": held.apk.display().to_string(),
+                "apk": held.apk().display().to_string(),
                 "stage_reached": "first_frame",
                 "frame_seq": if exit.is_some() {
                     0
@@ -568,6 +624,8 @@ impl ServeEngine {
                     session.frame_info().map(|f| f.0).unwrap_or(0)
                 },
                 "engine": ENGINE_ART,
+                "abi": session.abi(),
+                "translated": session.translated(),
                 "boot_image": session.boot_image().cloned().unwrap_or(Value::Null),
                 "mode": if exit.is_some() {
                     "dead"
@@ -1229,7 +1287,7 @@ impl ServeEngine {
                 json!({"field": "extras", "extra_type": "parcelable"}),
             );
         }
-        let apk = match acos_mcp::safety::validate_path(apk_arg, &ctx.allowed_roots) {
+        let apk_input = match acos_mcp::safety::validate_path(apk_arg, &ctx.allowed_roots) {
             Ok(path) => path,
             Err(reason) => {
                 return art_failure(
@@ -1242,9 +1300,151 @@ impl ServeEngine {
                 );
             }
         };
-        // A previous guest for this id that has died is never served. Its frame
-        // is discarded and a fresh guest replaces it below; the reply says so.
+        let raw_splits: Vec<std::path::PathBuf> = match args.get("splits") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(items)) => {
+                let mut out = Vec::with_capacity(items.len());
+                for (index, item) in items.iter().enumerate() {
+                    let Some(raw) = item.as_str() else {
+                        return art_failure(
+                            request_id,
+                            Some(id),
+                            trust,
+                            ErrorCode::InvalidArgument,
+                            format!("splits[{index}] must be a string APK path"),
+                            json!({"field": format!("splits[{index}]")}),
+                        );
+                    };
+                    match acos_mcp::safety::validate_path(raw, &ctx.allowed_roots) {
+                        Ok(path) => out.push(path),
+                        Err(reason) => {
+                            return art_failure(
+                                request_id,
+                                Some(id),
+                                trust,
+                                ErrorCode::UnsafePath,
+                                format!("refusing split APK path `{raw}`: {reason}"),
+                                json!({"field": format!("splits[{index}]"), "apk": raw}),
+                            )
+                        }
+                    }
+                }
+                out
+            }
+            Some(other) => {
+                return art_failure(
+                    request_id,
+                    Some(id),
+                    trust,
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "splits must be an array of APK paths (got {})",
+                        json_kind(other)
+                    ),
+                    json!({"field": "splits"}),
+                )
+            }
+        };
+        let extra_package_splits: std::collections::BTreeMap<String, Vec<PathBuf>> =
+            match args.get("_extra_package_splits") {
+                Some(Value::Object(map)) => {
+                    let mut out = std::collections::BTreeMap::new();
+                    for (pkg, val) in map {
+                        let Some(items) = val.as_array() else {
+                            continue;
+                        };
+                        let mut paths = Vec::with_capacity(items.len());
+                        for item in items {
+                            if let Some(raw) = item.as_str() {
+                                if let Ok(path) =
+                                    acos_mcp::safety::validate_path(raw, &ctx.allowed_roots)
+                                {
+                                    paths.push(path);
+                                }
+                            }
+                        }
+                        if !paths.is_empty() {
+                            out.insert(pkg.clone(), paths);
+                        }
+                    }
+                    out
+                }
+                _ => std::collections::BTreeMap::new(),
+            };
+        let (apk, splits, split_report, split_extract_dir) = if raw_splits.is_empty()
+            && apk_input.is_file()
+            && !acos_apk::is_archive_path(&apk_input)
+        {
+            (apk_input, Vec::new(), None, None)
+        } else {
+            let mut inputs = Vec::with_capacity(1 + raw_splits.len());
+            inputs.push(apk_input.clone());
+            inputs.extend(raw_splits);
+            let extract_path = self.artifacts_root.join(format!(
+                ".splits-{}-{}",
+                sanitize_session_id(id),
+                new_launch_token()
+            ));
+            let needs_extract = inputs.iter().any(|p| acos_apk::is_archive_path(p));
+            let extract_dir = if needs_extract {
+                if let Err(e) = std::fs::create_dir_all(&extract_path) {
+                    return art_failure(
+                        request_id,
+                        Some(id),
+                        trust,
+                        ErrorCode::ApkIo,
+                        format!("cannot create split extraction directory: {e}"),
+                        json!({"apk": apk_arg}),
+                    );
+                }
+                Some(OwnedSplitDir(extract_path))
+            } else {
+                None
+            };
+            let abi_policy = crate::root::abi_policy();
+            let selector = acos_apk::SplitSelector::from_policy(
+                &abi_policy,
+                display_override
+                    .map(|d| d.density_dpi as u32)
+                    .unwrap_or(420),
+                "en",
+            );
+            let resolved = match acos_apk::resolve_package_inputs(
+                &inputs,
+                &selector,
+                extract_dir.as_ref().map(|d| d.0.as_path()),
+            ) {
+                Ok(resolved) => resolved,
+                Err(err) => {
+                    let code = ErrorCode::from_str_opt(err.code()).unwrap_or(ErrorCode::Internal);
+                    return art_failure(
+                        request_id,
+                        Some(id),
+                        trust,
+                        code,
+                        err.message().to_string(),
+                        json!({"apk": apk_arg}),
+                    );
+                }
+            };
+            let report = if !resolved.apks.selected.is_empty() || !resolved.apks.skipped.is_empty()
+            {
+                Some(json!({
+                    "selected": resolved.apks.selected,
+                    "skipped": resolved.apks.skipped,
+                }))
+            } else {
+                None
+            };
+            (
+                resolved.apks.base,
+                resolved.apks.splits,
+                report,
+                extract_dir,
+            )
+        };
         let mut replaced_guest: Option<Value> = None;
+        let mut replace_with_new_splits = false;
         if let Some(held) = self.held(id) {
             let dead = {
                 let mut session = held.session.lock().unwrap_or_else(|e| e.into_inner());
@@ -1270,36 +1470,45 @@ impl ServeEngine {
                             "served": false,
                         })),
                     });
-                    if held.apk != apk {
-                        details["previous_apk"] = json!(held.apk.display().to_string());
+                    if held.apk() != apk || held.splits != splits {
+                        details["previous_apk"] = json!(held.apk().display().to_string());
                         details["replaced_by_apk"] = json!(apk.display().to_string());
                     }
                     Some(details)
-                } else {
-                if held.apk != apk {
-                    return with_hint(
-                        art_failure(
-                            request_id,
-                            Some(id),
-                            held.trust,
-                            ErrorCode::InvalidArgument,
-                            format!(
-                                "session `{id}` already runs {} and a live guest cannot switch to {}; \
-                                 run `acos session destroy {id}` before launching another APK",
-                                held.apk.display(),
-                                apk.display()
+                } else if held.apk() != apk || held.splits != splits {
+                    let same_package = replace
+                        && acos_apk::Apk::open(&apk)
+                            .and_then(|opened| opened.manifest())
+                            .is_ok_and(|manifest| manifest.package == session.package());
+                    if same_package {
+                        replace_with_new_splits = true;
+                        None
+                    } else {
+                        return with_hint(
+                            art_failure(
+                                request_id,
+                                Some(id),
+                                held.trust,
+                                ErrorCode::InvalidArgument,
+                                format!(
+                                    "session `{id}` already runs {} and a live guest cannot switch to {}; \
+                                     run `acos session destroy {id}` before launching another APK",
+                                    held.apk().display(),
+                                    apk.display()
+                                ),
+                                json!({
+                                    "held_apk": held.apk().display().to_string(),
+                                    "requested_apk": apk.display().to_string(),
+                                }),
                             ),
-                            json!({
-                                "held_apk": held.apk.display().to_string(),
-                                "requested_apk": apk.display().to_string(),
-                            }),
-                        ),
-                        &format!(
-                            "One live serve session is one ART guest. Run `acos session destroy {id}` \
-                             (MCP `acos_destroy`), then launch the other APK."
-                        ),
-                    );
-                }
+                            &format!(
+                                "One live serve session is one ART guest. Pass `replace: true` to update \
+                                 the same package with a different split set, or run `acos session destroy {id}` \
+                                 (MCP `acos_destroy`) before launching another package."
+                            ),
+                        );
+                    }
+                } else {
                 // P12: animations are launch-time. A relaunch of a live session
                 // cannot silently change them.
                 if args.get("animations").is_some() && session.animations() != animations {
@@ -1453,6 +1662,9 @@ impl ServeEngine {
                 }
             };
             match dead {
+                None if replace_with_new_splits => {
+                    let _ = self.park_guest(id);
+                }
                 None => {
                     // Re-launch on the live session = hand back its bound live
                     // frame (the daemon's whole point); never boot a second
@@ -1590,7 +1802,7 @@ impl ServeEngine {
                 Some(details) => {
                     // Dead: drop the held session (dropping closes and reaps the
                     // process group) and start a fresh guest for the APK.
-                    let different_apk = held.apk != apk;
+                    let different_apk = held.apk() != apk;
                     self.art
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -1659,9 +1871,11 @@ impl ServeEngine {
             },
             None => (None, None),
         };
-        match ArtSession::start_with_apks_session_and_rn(
+        match ArtSession::start_with_splits_session_and_rn(
             &apk,
+            &splits,
             &extra_apks,
+            &extra_package_splits,
             &artifacts,
             animations,
             insets,
@@ -1682,7 +1896,9 @@ impl ServeEngine {
         ) {
             Ok(mut session) => {
                 let parked_args = parked.map(|parked| {
-                    session.set_app_data(parked.data);
+                    if session.app_data_dir() == Some(parked.data.path()) {
+                        session.set_app_data(parked.data);
+                    }
                     parked.args
                 });
                 let default_settle = if settle == "content" {
@@ -1750,7 +1966,10 @@ impl ServeEngine {
                     }
                 };
                 let held = Arc::new(HeldArtSession {
-                    apk: apk.clone(),
+                    apk: Mutex::new(apk.clone()),
+                    splits: splits.clone(),
+                    split_report: split_report.clone(),
+                    _split_extract_dir: split_extract_dir,
                     artifacts: artifacts.clone(),
                     trust,
                     label: Mutex::new(String::new()),
@@ -1777,7 +1996,10 @@ impl ServeEngine {
                     let session = held.session.lock().unwrap_or_else(|e| e.into_inner());
                     self.publish_live(id, &held, &session);
                 }
-                let adb = self.adb.get().map(|adb| adb.attach(id, &apk, &extra_apks));
+                let adb = self
+                    .adb
+                    .get()
+                    .map(|adb| adb.attach(id, &apk, &splits, &extra_apks));
                 let mut guard = held.session.lock().unwrap_or_else(|e| e.into_inner());
                 let mut reply = launch_reply(
                     request_id,
@@ -1787,7 +2009,7 @@ impl ServeEngine {
                     &started,
                     true,
                     false,
-                    false,
+                    replace_with_new_splits,
                     false,
                     replaced_guest,
                     verb_started,
@@ -2150,6 +2372,11 @@ impl ServeEngine {
             "acos_services" => service_control(&mut session, args),
             // MPROC1: session control ops (`acos_service_ctl`). The module and
             // op are the session's own vocabulary; nothing is translated here.
+            "acos_service_ctl"
+                if args.get("module").and_then(Value::as_str) == Some(APP_CTL) =>
+            {
+                self.reload_app(id, held, &mut session, args, allowed_roots)
+            }
             "acos_service_ctl" => service_ctl(&mut session, args),
             "acos_reset" => self.reset_guest(id, held, &mut session, args),
             "acos_files" => files_verb(&session, args, allowed_roots),
@@ -3255,7 +3482,7 @@ fn launch_reply(
         "data_preserved": restarted_on_live_session,
         "replaced_guest": replaced_guest,
         "activity": session.activity(),
-        "apk": held.apk.display().to_string(),
+        "apk": held.apk().display().to_string(),
         "artifacts_dir": std::fs::canonicalize(&held.artifacts)
             .unwrap_or_else(|_| held.artifacts.clone())
             .display()
@@ -3291,7 +3518,7 @@ fn launch_reply(
     // the fidelity. The digest is what makes "the launch passed" checkable
     // against the build under test (feedback 2026-11-14: a stale APK passed).
     result["provenance"] =
-        acos_protocol::provenance::block(&held.apk, None, ENGINE_ART, Fidelity::ArtReference);
+        acos_protocol::provenance::block(&held.apk(), None, ENGINE_ART, Fidelity::ArtReference);
     if let Some(name) = held.device_name() {
         result["device_name"] = json!(name);
     }
@@ -3308,6 +3535,8 @@ fn launch_reply(
     result["animations"] = json!(session.animations());
     result["theme"] = json!(session.theme());
     result["insets"] = json!(session.insets());
+    result["abi"] = json!(session.abi());
+    result["translated"] = json!(session.translated());
     if session.webview_attached() && session.theme() == "dark" {
         result["webview_css_color_scheme"] = json!("unchanged");
         result["fidelity_note"] = json!(
@@ -3318,6 +3547,17 @@ fn launch_reply(
     // launcher's ready line reported them.
     result["modules"] = json!(session.modules());
     result["extra_apks"] = extra_apks_json(session.extra_apks());
+    if !held.splits.is_empty() {
+        result["splits"] = json!(held
+            .splits
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>());
+    }
+    if let Some(report) = &held.split_report {
+        result["selected_splits"] = report["selected"].clone();
+        result["skipped_splits"] = report["skipped"].clone();
+    }
     // H13b: which boot image this session booted and whether its cache hit.
     result["boot_image"] = session
         .boot_image()
@@ -4192,11 +4432,16 @@ fn observe_tree(
     // default and unchanged; `fast` is for inspection/navigation, labelled in
     // the reply, and never accepted by an assertion.
     let settle = requested_settle_or(args, session.default_verb_settle())?;
+    let text_boxes = args
+        .get("text_boxes")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let t_begin = m5_now_us();
-    // FB2c item 6: a screenshot is captured by the same traversal as the tree,
-    // so the two cannot disagree about which frame is on screen.
-    let tree =
-        session.tree_with_settle_pixels(settle, !matches!(screenshot, ScreenshotRequest::None))?;
+    let tree = session.tree_with_settle_pixels_boxes(
+        settle,
+        !matches!(screenshot, ScreenshotRequest::None),
+        text_boxes,
+    )?;
     let t_tree = m5_now_us();
     let shaped = shaped_tree(artifacts, &tree, max_nodes, args);
     let t_end = m5_now_us();
@@ -5552,7 +5797,8 @@ impl PendingRn {
                 .any(|m| m.get("id").and_then(Value::as_str) == Some("network"))
                 || acos_netd::enabled();
             let opened = if has_network {
-                let relay_session = format!("acos-{}", session.session_id());
+                let relay_session =
+                    acos_services::network::relay_session_name(session.session_id());
                 // The session lock is held here: a stalled relay must not hold
                 // it. No answer means no opened port, never a guessed one.
                 acos_netd::client::Client::connect_raw()
@@ -6284,6 +6530,8 @@ fn status_value(session: &ArtSession) -> Value {
         "animations": session.animations(),
         "theme": session.theme(),
         "insets": session.insets(),
+        "abi": session.abi(),
+        "translated": session.translated(),
         "extra_apks": extra_apks_json(session.extra_apks()),
         "capabilities": {
             "tree": true, "screenshot": true, "tap": true, "tap_text": true,
@@ -7410,11 +7658,13 @@ fn is_attached_module(row: &Value) -> bool {
 }
 
 /// The launch reply's attached-module list: compact rows plus the count of
-/// modules this session did not attach.
+/// modules this session did not attach. A module that the launch wanted to
+/// attach but could not stays in the list, `off` with its reason in `auto`.
 fn attached_modules(modules: &[Value]) -> (Vec<Value>, usize) {
+    let off = modules.iter().filter(|row| !is_attached_module(row)).count();
     let attached: Vec<Value> = modules
         .iter()
-        .filter(|row| is_attached_module(row))
+        .filter(|row| is_attached_module(row) || row.get("auto").is_some_and(Value::is_string))
         .map(|row| {
             let mut entry = json!({
                 "id": row.get("id").and_then(Value::as_str).unwrap_or(""),
@@ -7426,7 +7676,6 @@ fn attached_modules(modules: &[Value]) -> (Vec<Value>, usize) {
             entry
         })
         .collect();
-    let off = modules.len().saturating_sub(attached.len());
     (attached, off)
 }
 
@@ -7886,6 +8135,9 @@ fn node_json_full(node: &UiNode) -> Value {
         "package": node.package,
         "children": node.children.iter().map(node_json_full).collect::<Vec<_>>(),
     });
+    if !node.test_id.is_empty() {
+        value["test_id"] = json!(node.test_id);
+    }
     if node.occluded {
         value["occluded"] = json!(true);
     }
@@ -7894,6 +8146,24 @@ fn node_json_full(node: &UiNode) -> Value {
     }
     if node.webview {
         value["webview"] = json!(true);
+    }
+    if !node.text_boxes.is_empty() {
+        value["text_boxes"] = json!(
+            node.text_boxes
+                .iter()
+                .map(|b| {
+                    let mut item = json!({
+                        "kind": b.kind,
+                        "bounds": b.bounds.to_string(),
+                        "text": b.text,
+                    });
+                    if !b.url.is_empty() {
+                        item["url"] = json!(b.url);
+                    }
+                    item
+                })
+                .collect::<Vec<_>>()
+        );
     }
     value
 }

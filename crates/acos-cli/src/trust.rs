@@ -278,8 +278,20 @@ impl Backend for TrustGuard {
         caps
     }
 
+    fn abi_policy(&self) -> acos_apk::AbiPolicy {
+        self.inner.abi_policy()
+    }
+
     fn manifest(&mut self, apk: &Path) -> Result<ManifestInfo, BackendError> {
         self.inner.manifest(apk)
+    }
+
+    fn manifest_with_splits(
+        &mut self,
+        apk: &Path,
+        splits: &[std::path::PathBuf],
+    ) -> Result<ManifestInfo, BackendError> {
+        self.inner.manifest_with_splits(apk, splits)
     }
 
     fn launch(&mut self, request: &LaunchRequest) -> Result<LaunchOutcome, BackendError> {

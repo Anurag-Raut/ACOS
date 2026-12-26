@@ -122,6 +122,7 @@ impl SessionBackend for RustVmSession {
         let activity = manifest.launcher_activity.clone();
         let request = LaunchRequest {
             apk: apk.to_path_buf(),
+            splits: Vec::new(),
             activity,
             intent_action: None,
             data: None,

@@ -11,6 +11,7 @@ pub mod gms;
 pub mod jobs;
 pub mod keystore;
 pub mod launcher;
+pub mod launcher_apps;
 pub mod location;
 pub mod media_playback;
 pub mod media_session;

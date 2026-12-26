@@ -329,6 +329,40 @@ class EndlessAnimationProofTest(unittest.TestCase):
                                 self._frame(tmp, "f%d.png" % i, marks), {}))
             self.assertIsNone(mod.prove_endless_animation(samples))
 
+    def test_changed_bounds_of_animated_leaf_are_accepted(self):
+        bounds = ("[50,100][130,180]", "[54,104][134,184]", "[40,90][120,170]")
+        with tempfile.TemporaryDirectory() as tmp:
+            samples = []
+            for i, marks in enumerate(self._moving_marks()):
+                node = dict(self.NODE, bounds=bounds[i])
+                samples.append(([node], self._frame(tmp, "f%d.png" % i, marks), {}))
+            result = mod.prove_endless_animation(samples)
+            self.assertEqual(result, {
+                "node": "android.widget.ImageView",
+                "bounds": "[40,90][120,170]",
+                "frames": 3,
+            })
+
+    def test_changed_bounds_of_labelled_node_are_rejected(self):
+        bounds = ("[50,100][130,180]", "[54,104][134,184]", "[40,90][120,170]")
+        with tempfile.TemporaryDirectory() as tmp:
+            samples = []
+            for i, marks in enumerate(self._moving_marks()):
+                node = {"class": "android.widget.TextView", "text": "Title",
+                        "bounds": bounds[i], "visible": True}
+                samples.append(([node], self._frame(tmp, "f%d.png" % i, marks), {}))
+            self.assertIsNone(mod.prove_endless_animation(samples))
+
+    def test_blank_page_with_changed_leaf_bounds_is_rejected(self):
+        bounds = ("[50,100][130,180]", "[54,104][134,184]", "[40,90][120,170]")
+        with tempfile.TemporaryDirectory() as tmp:
+            samples = []
+            for i, value in enumerate(bounds):
+                path = Path(tmp) / ("blank%d.png" % i)
+                write_pixels_png(path, 200, 300, lambda _x, _y: (255, 255, 255, 255))
+                samples.append(([dict(self.NODE, bounds=value)], path, {}))
+            self.assertIsNone(mod.prove_endless_animation(samples))
+
     def test_sample_spacing_counts_from_the_first_observation(self):
         clock = [0.0]
         calls = []
@@ -362,6 +396,66 @@ class EndlessAnimationProofTest(unittest.TestCase):
         large = {"class": "android.widget.ImageView", "bounds": "[0,0][200,160]",
                  "visible": True}
         self.assertIsNone(self._proof([large], self._moving_marks()))
+
+    def test_full_screen_animated_background_with_content_is_accepted(self):
+        background = {"class": "android.widget.ImageView", "bounds": "[0,0][200,300]",
+                      "visible": True}
+        title = {"class": "android.widget.TextView", "bounds": "[20,30][180,60]",
+                 "text": "Oracle", "visible": True}
+        frames = (
+            ((0, 0, 200, 10, (0, 0, 0, 255)),),
+            ((0, 0, 200, 20, (0, 0, 0, 255)),),
+            ((0, 0, 200, 30, (0, 0, 0, 255)),),
+        )
+        result = self._proof([background, title], frames)
+        self.assertEqual(result, {
+            "node": "android.widget.ImageView",
+            "bounds": "[0,0][200,300]",
+            "frames": 3,
+        })
+
+    def test_full_screen_animated_background_without_content_is_rejected(self):
+        background = {"class": "android.widget.ImageView", "bounds": "[0,0][200,300]",
+                      "visible": True}
+        frames = (
+            ((0, 0, 200, 10, (0, 0, 0, 255)),),
+            ((0, 0, 200, 20, (0, 0, 0, 255)),),
+            ((0, 0, 200, 30, (0, 0, 0, 255)),),
+        )
+        self.assertIsNone(self._proof([background], frames))
+
+    def _queue_proof(self, nodes, frames, reason="queue"):
+        with tempfile.TemporaryDirectory() as tmp:
+            samples = []
+            for i, marks in enumerate(frames):
+                env = {"result": {"settle": {"settled": False, "reason": reason,
+                                             "bound": "timeout"}}}
+                samples.append(([dict(node) for node in nodes],
+                                self._frame(tmp, "f%d.png" % i, marks), env))
+            return mod.prove_periodic_queue(samples)
+
+    def test_identical_frames_with_periodic_app_queue_are_proven(self):
+        button = {"class": "android.widget.Button", "bounds": "[50,100][130,180]",
+                  "text": "Next", "clickable": True, "visible": True}
+        static = (((60, 120, 70, 140, (0, 0, 0, 255)),),) * 3
+        self.assertEqual(self._queue_proof([button], static),
+                         {"frames": 3, "reason": "queue"})
+
+    def test_static_frames_with_other_unsettled_reason_are_rejected(self):
+        button = {"class": "android.widget.Button", "bounds": "[50,100][130,180]",
+                  "text": "Next", "clickable": True, "visible": True}
+        static = (((60, 120, 70, 140, (0, 0, 0, 255)),),) * 3
+        for reason in ("newer-store", "deadline", "animating"):
+            self.assertIsNone(self._queue_proof([button], static, reason))
+
+    def test_changing_frames_do_not_prove_a_periodic_queue(self):
+        button = {"class": "android.widget.Button", "bounds": "[50,100][130,180]",
+                  "text": "Next", "clickable": True, "visible": True}
+        self.assertIsNone(self._queue_proof([button], self._moving_marks()))
+
+    def test_static_queue_without_visible_content_is_rejected(self):
+        static = (((60, 120, 70, 140, (0, 0, 0, 255)),),) * 3
+        self.assertIsNone(self._queue_proof([self.NODE], static))
 
 
 class WebViewPixelHonestyTest(unittest.TestCase):
@@ -438,6 +532,91 @@ class WebViewPixelHonestyTest(unittest.TestCase):
             write_pixels_png(path, 300, 400, pixel)
             result = mod.blank_webview_outcome(nodes, path)
         self.assertEqual((result[0], result[1]), ("degraded", "BLANK_WEBVIEW"))
+
+    def test_rich_virtual_page_text_without_edges_passes(self):
+        tree = {"result": {"tree": {"nodes": [{
+            "class": "android.webkit.WebView", "webview": True,
+            "bounds": "[0,0][100,100]", "visible": True, "text": "",
+            "children": [{
+                "class": "android.widget.TextView", "virtual": True,
+                "bounds": "[10,10][90,90]", "visible": True,
+                "text": "Rich text", "children": []}]}]}}}
+        nodes = mod.tree_nodes(tree)
+        for shades, expected in ((8, None), (7, ("degraded", "WEBVIEW_UNVERIFIED"))):
+            with self.subTest(shades=shades), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "rich.png"
+                def pixel(x, y, shades=shades):
+                    if 10 <= x < 90 and 10 <= y < 90:
+                        level = ((x // 4) + (y // 4)) % shades
+                        value = 240 - level * 4
+                        return (value, value, value, 255)
+                    return (255, 255, 255, 255)
+                write_pixels_png(path, 100, 100, pixel)
+                result = mod.blank_webview_outcome(nodes, path)
+                if expected is None:
+                    self.assertIsNone(result)
+                else:
+                    self.assertEqual((result[0], result[1]), expected)
+
+    def _native_sibling_tree(self, buttons, clickable=(True, False, False), nested=False):
+        nodes = [
+            {"class": "android.webkit.WebView", "webview": True,
+             "bounds": "[0,0][300,400]", "visible": True, "text": "", "children": []},
+        ]
+        for index, bounds in enumerate(buttons):
+            node = {"class": "android.widget.Button", "bounds": bounds, "visible": True,
+                    "text": "Action %d" % index, "clickable": clickable[index],
+                    "children": []}
+            if nested:
+                nodes[0]["children"].append(node)
+            else:
+                nodes.append(node)
+        return mod.tree_nodes({"result": {"tree": {"nodes": nodes}}})
+
+    def _sibling_pixel(self, buttons):
+        def pixel(x, y):
+            for index, bounds in enumerate(buttons):
+                rect = mod.parse_bounds(bounds)
+                if rect[0] <= x < rect[2] and rect[1] <= y < rect[3]:
+                    return (30, 60, 200, 255) if x % 8 < 4 else (200, 220, 255, 255)
+            band = x * 4 // 300
+            colors = ((220, 60, 60, 255), (60, 180, 60, 255),
+                      (60, 60, 220, 255), (220, 180, 60, 255))
+            return colors[band % len(colors)]
+        return pixel
+
+    BUTTONS = ("[10,10][110,60]", "[10,70][110,120]", "[10,130][110,180]")
+
+    def test_painted_native_siblings_cover_textless_webview(self):
+        nodes = self._native_sibling_tree(self.BUTTONS)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "siblings.png"
+            write_pixels_png(path, 300, 400, self._sibling_pixel(self.BUTTONS))
+            self.assertIsNone(mod.blank_webview_outcome(nodes, path))
+
+    def test_native_siblings_need_clickable_and_three_controls(self):
+        cases = (
+            (self.BUTTONS, (False, False, False), False),
+            (self.BUTTONS[:2], (True, False), False),
+            (self.BUTTONS, (True, False, False), True),
+        )
+        for buttons, clickable, nested in cases:
+            with self.subTest(buttons=buttons, clickable=clickable, nested=nested), \
+                    tempfile.TemporaryDirectory() as tmp:
+                nodes = self._native_sibling_tree(buttons, clickable, nested)
+                path = Path(tmp) / "siblings.png"
+                write_pixels_png(path, 300, 400, self._sibling_pixel(buttons))
+                result = mod.blank_webview_outcome(nodes, path)
+                self.assertEqual((result[0], result[1]), ("degraded", "WEBVIEW_UNVERIFIED"))
+
+    def test_native_siblings_below_ten_percent_do_not_cover_webview(self):
+        buttons = ("[10,10][30,40]", "[10,50][30,80]", "[10,90][30,120]")
+        with tempfile.TemporaryDirectory() as tmp:
+            nodes = self._native_sibling_tree(buttons)
+            path = Path(tmp) / "small-siblings.png"
+            write_pixels_png(path, 300, 400, self._sibling_pixel(buttons))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertEqual((result[0], result[1]), ("degraded", "WEBVIEW_UNVERIFIED"))
 
     def test_later_overlapping_webview_masks_earlier_blank_webview(self):
         tree = {"result": {"tree": {"nodes": [
@@ -2193,6 +2372,26 @@ class CoveredTextStripTest(unittest.TestCase):
         self._assert_unverified(result)
         self.assertEqual(unchecked, ["text 'No history' rect " + self.STRIP])
 
+    def test_unitto_covered_strip_under_painted_later_view_is_ignored(self):
+        def cli(acos, args, env, timeout):
+            if "--screenshot" in args:
+                path = Path(args[args.index("--screenshot") + 1])
+                write_pixels_png(path, 300, 400, lambda x, y: (
+                    (20, 40, 60, 255) if 10 <= x < 60 and 70 <= y < 90
+                    else (30, 30, 30, 255) if 30 <= x < 60 and 210 <= y < 240
+                    else (255, 255, 255, 255)))
+            result = (settled({"tree": {"nodes": self._tree()}}, 300, 400)
+                      if "observe" in args else {})
+            return 0, {"ok": True, "status": "pass", "result": result}, "", False
+
+        evidence = {}
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(mod, "run_cli", side_effect=cli):
+            outcome = mod.run_app("acos", {"name": "x"}, Path("x.apk"),
+                                  {"ACOS_RUNTIME_DIR": tmp}, 30, set(), evidence)
+        self.assertEqual(outcome[0], "works")
+        self.assertNotIn("native_text_unchecked", evidence)
+
     def test_strip_cut_from_above_is_unchecked(self):
         later = [{"class": "View", "bounds": "[0,0][300,61]", "visible": True, "window_id": "w1"},
                  {"class": "View", "bounds": "[0,10][300,50]", "visible": True, "window_id": "w1"}]
@@ -2735,9 +2934,10 @@ class MainFlowTest(unittest.TestCase):
     # `launch(n)` returns the n-th launch reply: a result dict, or "timeout". `error` in the
     # dict makes the launch fail with that code.
     def _main(self, reply=None, inked=(), launch=None, names=("A",), environ=None, flags=(),
-              png=None, calls=None, shot_pngs=None):
+              png=None, calls=None, shot_pngs=None, shot_replies=None, settle_retries=0):
         envs, launches = [], []
         shot_calls = [0]
+        reply_calls = [0]
 
         def pixel(x, y):
             for x1, y1, x2, y2 in ((0, 0, 40, 40), *inked):
@@ -2768,7 +2968,12 @@ class MainFlowTest(unittest.TestCase):
                         "code": result["error"], "details": {
                             "session_exit_path": str(frames / "session-exit.json")}}}, "", False
             elif "observe" in args:
-                result = settled(dict(reply or {"tree": {"nodes": [self.BUTTON]}}))
+                base = dict(reply or {"tree": {"nodes": [self.BUTTON]}})
+                if "--screenshot" in args and shot_replies is not None:
+                    index = min(reply_calls[0], len(shot_replies) - 1)
+                    base = dict(shot_replies[index])
+                    reply_calls[0] += 1
+                result = settled(base)
                 if "--screenshot" in args:
                     shot = Path(args[args.index("--screenshot") + 1])
                     if shot_pngs is not None:
@@ -2791,6 +2996,8 @@ class MainFlowTest(unittest.TestCase):
                 rows.append("%s\tC\t%s\t\t" % (name, tmp / (name + ".apk")))
             (tmp / "apps.tsv").write_text("\n".join(rows))
             with mock.patch.object(mod, "REPO", tmp), mock.patch.object(mod, "run_cli", cli), \
+                    mock.patch.object(mod, "OBSERVATION_SETTLE_RETRIES", settle_retries), \
+                    mock.patch.object(mod, "OBSERVATION_SETTLE_POLL_SECS", 0.0), \
                     mock.patch.dict(mod.os.environ, environ or {"ACOS_ART_BOOT_IMAGE": "lz4"}), \
                     redirect_stdout(out):
                 mod.main(["--acos", str(tmp / "acos"), "--manifest", str(tmp / "apps.tsv"),
@@ -2799,14 +3006,14 @@ class MainFlowTest(unittest.TestCase):
         return doc, launches, envs, out.getvalue()
 
     # Judge a screen whose reply is one compact page. The page holds only the button.
-    def _judge(self, nodes, inked=(), windows=None, truncated=False, tree_path=None):
+    def _judge(self, nodes, inked=(), windows=None, truncated=False, tree_path=None, png=None):
         with tempfile.TemporaryDirectory() as tmp:
             full = Path(tmp) / "1.json"
             full.write_text(json.dumps({"nodes": [self.BUTTON, *nodes], "truncated": truncated,
                                         "windows": windows or []}))
             doc, *_ = self._main({
                 "tree": {"compact": True, "nodes": [self.BUTTON], "next_cursor": 1},
-                "tree_path": tree_path or str(full)}, inked)
+                "tree_path": tree_path or str(full)}, inked, png=png)
         app = doc["apps"][0]
         return (app["result"], app["code"]), app
 
@@ -2820,6 +3027,31 @@ class MainFlowTest(unittest.TestCase):
         self.assertEqual(self._judge([text], [(10, 70, 90, 110)])[0], ("works", "-"))
         web = self._node("android.webkit.WebView", "[0,60][100,200]", webview=True, text="")
         self.assertEqual(self._judge([web])[0], ("degraded", "BLANK_WEBVIEW"))
+
+    def test_minority_uniform_label_on_painted_screen_does_not_false_alarm(self):
+        painted_nodes = [
+            self._node("TextView", "[10,%d][180,%d]" % (50 + i * 30, 75 + i * 30), text="Row %d" % i)
+            for i in range(6)
+        ]
+        painted_rects = [(15, 55 + i * 30, 175, 70 + i * 30) for i in range(6)]
+        hidden_label = self._node("TextView", "[10,250][180,280]", text="Hidden label")
+        verdict, app = self._judge([*painted_nodes, hidden_label], painted_rects)
+        self.assertEqual(verdict, ("works", "-"))
+        self.assertEqual(app["native_uniform_ignored"],
+                         ["text 'Hidden label' rect [10,250][180,280]"])
+        blank_web = self._node("android.webkit.WebView", "[0,240][200,300]", webview=True, text="")
+        self.assertEqual(
+            self._judge([*painted_nodes, blank_web], painted_rects)[0],
+            ("degraded", "BLANK_WEBVIEW"),
+        )
+        many_uniform = [
+            self._node("TextView", "[10,%d][180,%d]" % (235 + i * 20, 250 + i * 20), text="Blank %d" % i)
+            for i in range(3)
+        ]
+        self.assertEqual(
+            self._judge([*painted_nodes, *many_uniform], painted_rects)[0],
+            ("degraded", "BLANK_WEBVIEW"),
+        )
 
     def test_incomplete_tree_is_unverified(self):
         self.assertEqual(self._judge([], tree_path="/missing.json")[0],
@@ -2879,6 +3111,16 @@ class MainFlowTest(unittest.TestCase):
         self.assertEqual((app["result"], app["code"]),
                          ("degraded", "OBSERVATION_UNSETTLED"))
 
+    def test_unsettled_queue_that_settles_on_reobserve_works(self):
+        queue = {"tree": {"nodes": [self.BUTTON]},
+                 "settle": {"settled": False, "reason": "queue",
+                            "animating": False, "bound": "timeout"}}
+        settled_reply = {"tree": {"nodes": [self.BUTTON]}}
+        doc, *_ = self._main(shot_replies=[queue, settled_reply], settle_retries=2)
+        app = doc["apps"][0]
+        self.assertEqual((app["result"], app["code"]), ("works", "-"))
+        self.assertNotIn("periodic_queue", app)
+
     def test_endless_animation_with_bound_frame_still_works(self):
         doc, *_ = self._main({"tree": {"nodes": [self.BUTTON]},
                               "settle": {"settled": False, "reason": "animating",
@@ -2924,6 +3166,26 @@ class MainFlowTest(unittest.TestCase):
                       app["cause"])
         self.assertIn("endless animation: android.widget.ImageView", out)
 
+    def test_static_page_with_periodic_app_queue_works(self):
+        shottmp = tempfile.NamedTemporaryFile(suffix=".png")
+        self.addCleanup(shottmp.close)
+        def pixel(x, y):
+            if x < 40 and y < 40 and x % 6 < 3:
+                return (0, 0, 0, 255) if x % 6 else (120, 0, 0, 255)
+            return (255, 255, 255, 255)
+        write_pixels_png(shottmp.name, 200, 300, pixel)
+        shot = Path(shottmp.name).read_bytes()
+        reply = {"tree": {"nodes": [self.BUTTON]},
+                 "settle": {"settled": False, "reason": "queue",
+                            "animating": False, "bound": "timeout"}}
+        with mock.patch.object(mod, "ENDLESS_ANIMATION_MIN_SPAN_SECS", 0.0):
+            doc, _launches, _envs, out = self._main(reply, shot_pngs=[shot] * 4)
+        app = doc["apps"][0]
+        self.assertEqual((app["result"], app["code"]), ("works", "-"))
+        self.assertEqual(app["periodic_queue"], {"frames": 3, "reason": "queue"})
+        self.assertIn("static UI with periodic app queue (3 frames)", app["cause"])
+        self.assertIn("static UI with periodic app queue", out)
+
     LOW = "[100,200][160,230]"
 
     def _windows(self, high_nodes, inked, high_z=1, low=()):
@@ -2960,6 +3222,36 @@ class MainFlowTest(unittest.TestCase):
         pane = self._node("FrameLayout", "[0,0][200,300]", content_desc="Bottom sheet")
         self.assertEqual(judge(sheet), ("degraded", "BLANK_WEBVIEW"))
         self.assertEqual(judge(pane, sheet), ("degraded", "BLANK_WEBVIEW"))
+
+    def test_low_label_under_opaque_card_padding_is_not_blank(self):
+        low = self._node("TextView", "[30,55][100,75]", text="Socials")
+        high = [self._node("TextView", "[30,80][120,110]", window_id="w1", text="Dialog")]
+        nodes = [low, self._node("DecorView", "[20,50][180,290]", window_id="w1",
+                                 children=high)]
+        windows = [{"id": "w0", "z": 0, "bounds": [0, 0, 200, 300]},
+                   {"id": "w1", "z": 1, "bounds": [20, 50, 180, 290]}]
+
+        def card_png(card_color):
+            def pixel(x, y):
+                if x < 40 and y < 40 and x % 6 < 3:
+                    return (0, 0, 0, 255)
+                if 20 <= x < 180 and 50 <= y < 290:
+                    if 30 <= x < 120 and 80 <= y < 110 and x % 6 < 3:
+                        return (0, 0, 0, 255)
+                    return card_color
+                return (255, 255, 255, 255)
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "card.png"
+                write_pixels_png(path, 200, 300, pixel)
+                return path.read_bytes()
+
+        verdict, app = self._judge(nodes, windows=windows, png=card_png((128, 128, 128, 255)))
+        self.assertEqual(verdict, ("works", "-"))
+        self.assertEqual(app["native_text_in_covered_window"],
+                         ["text 'Socials' rect [30,55][100,75]"])
+        transparent, _app = self._judge(nodes, windows=windows,
+                                        png=card_png((255, 255, 255, 255)))
+        self.assertEqual(transparent, ("degraded", "BLANK_WEBVIEW"))
 
     def test_higher_window_without_own_ink_does_not_hide_blank_text(self):
         title = self._node("TextView", "[30,60][120,90]", text="Forecast")

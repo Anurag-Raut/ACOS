@@ -174,6 +174,8 @@ pub struct WmsState {
     /// (W5). Populated on the first `relayout` of a window.
     pub surface_layers: std::collections::HashMap<u64, SurfaceLayerBinding>,
     added_ns: std::collections::HashMap<WindowId, i64>,
+    ime_visible: bool,
+    ime_overlay: Option<BinderId>,
     /// Where an IME show/hide signals that it queued the app-visible insets
     /// callbacks (see [`crate::DeliveryWake`]).
     ///
@@ -238,6 +240,8 @@ impl WmsState {
             live_input: None,
             surface_layers: std::collections::HashMap::new(),
             added_ns: std::collections::HashMap::new(),
+            ime_visible: false,
+            ime_overlay: None,
             wake: None,
         }
     }
@@ -246,6 +250,55 @@ impl WmsState {
     /// windows' layers (the `registry` install path does this).
     pub fn set_compositor(&mut self, compositor: Arc<Mutex<crate::surface_client::SurfaceState>>) {
         self.compositor = Some(compositor);
+        self.sync_ime_overlay();
+    }
+
+    fn sync_ime_overlay(&mut self) {
+        let Some(compositor) = self.compositor.clone() else {
+            return;
+        };
+        {
+            let mut state = compositor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(handle) = self.ime_overlay.take() {
+                state.destroy_layer_tree(handle);
+            }
+            if !self.ime_visible {
+                return;
+            }
+            let display = self.wm.display;
+            let rect = display.bars.ime_visible;
+            let Ok(width) = u32::try_from(rect.width()) else {
+                return;
+            };
+            let Ok(height) = u32::try_from(rect.height()) else {
+                return;
+            };
+            if width == 0 || height == 0 {
+                return;
+            }
+            let max_z = self.wm.windows.values().map(|w| w.z).max().unwrap_or(0);
+            let z = i32::try_from(max_z.saturating_add(1)).unwrap_or(i32::MAX);
+            let rgba = crate::status_strip::render_keyboard_overlay(width, height);
+            let placement = crate::surface_client::LayerPlacement {
+                x: rect.left,
+                y: rect.top,
+                z,
+                alpha: 1.0,
+                dim_amount: 0.0,
+                secure: false,
+            };
+            if let Some(handle) = state.create_host_layer(
+                "acos-ime-overlay",
+                placement,
+                width,
+                height,
+                &rgba,
+            ) {
+                self.ime_overlay = Some(handle);
+            }
+        }
     }
 
     /// Attach the live input dispatcher so focus changes outside a window
@@ -456,6 +509,7 @@ impl WmsState {
         self.wm.display = display;
         self.facts.width = display.frame.width();
         self.facts.height = display.frame.height();
+        self.sync_ime_overlay();
         display
     }
 
@@ -472,7 +526,24 @@ impl WmsState {
         let display = self.wm.display.with_density(density_dpi);
         self.wm.display = display;
         self.facts.density_dpi = display.density_dpi as i32;
+        self.sync_ime_overlay();
         display
+    }
+
+    pub fn set_ime_mode(&mut self, mode: &str) -> Result<DisplaySpec, String> {
+        let toolbar = match mode.trim().to_ascii_lowercase().as_str() {
+            "full" | "phone" | "soft" => false,
+            "toolbar" | "hardware" => true,
+            other => {
+                return Err(format!(
+                    "ime mode must be full or toolbar (got {other:?})"
+                ))
+            }
+        };
+        let display = self.wm.display.with_ime_toolbar(toolbar);
+        self.wm.display = display;
+        self.sync_ime_overlay();
+        Ok(display)
     }
 
     /// EMU: set (or clear) the live display locale (`wm set-locale`).
@@ -1067,6 +1138,18 @@ impl WmsState {
         Ok(())
     }
 
+    #[must_use]
+    pub fn ime_consumes_point(&self, x: f32, y: f32) -> bool {
+        if !self.ime_visible {
+            return false;
+        }
+        let rect = self.wm.display.bars.ime_visible;
+        x >= rect.left as f32
+            && x < rect.right as f32
+            && y >= rect.top as f32
+            && y < rect.bottom as f32
+    }
+
     /// The in-process IME showed/hid the soft input on the focused window.
     ///
     /// This is the IMMS side of `showSoftInput`/`hideSoftInput`: the IME bit of
@@ -1109,11 +1192,17 @@ impl WmsState {
                 }
             }
         }
+        if visible {
+            self.ime_visible = self.wm.focused_window().is_some_and(|w| w.ime_visible());
+        } else {
+            self.ime_visible = false;
+        }
         if frame_changed {
             if let Some(compositor) = self.compositor.clone() {
                 self.refresh_bound_layer_placements(&compositor);
             }
         }
+        self.sync_ime_overlay();
         self.wake_queued_deliveries(before);
         Ok(())
     }
@@ -1704,6 +1793,62 @@ mod tests {
         assert_eq!(st.current_animator_scale(), 1.0);
         assert!(st.has_navigation_bar(0));
         assert!(st.is_in_touch_mode(0));
+    }
+
+    #[test]
+    fn ime_mode_visibility_and_overlay_follow_the_display() {
+        let mut st = WmsState::new_with_insets(InsetsMode::Report);
+        let mut host = crate::host::ServiceHost::new();
+        let compositor = crate::surface_client::install(
+            &mut host,
+            crate::compositor_client::DisplayDescriptor::reference(),
+        );
+        st.set_compositor(Arc::clone(&compositor));
+        st.add_to_display_as_user(BinderId(0x71), app_params(), 0)
+            .unwrap();
+        assert!(!st.ime_consumes_point(540.0, 1800.0));
+        st.set_ime_visible(true).unwrap();
+        assert!(st.ime_consumes_point(540.0, 1800.0));
+        assert!(!st.ime_consumes_point(540.0, 1500.0));
+        assert!(!st.ime_consumes_point(-1.0, 1800.0));
+        {
+            let surface = compositor.lock().unwrap();
+            let overlays: Vec<_> = surface
+                .layers()
+                .filter(|layer| layer.name == "acos-ime-overlay")
+                .collect();
+            assert_eq!(overlays.len(), 1);
+            assert_eq!((overlays[0].width, overlays[0].height), (1080, 883));
+            assert_eq!(overlays[0].placement.unwrap().y, 1517);
+            assert!(overlays[0].latest.is_some());
+        }
+        let toolbar = st.set_ime_mode("toolbar").unwrap();
+        assert_eq!(toolbar.bars.ime_visible.height(), 126);
+        assert!(st.ime_consumes_point(540.0, 2300.0));
+        assert!(!st.ime_consumes_point(540.0, 1800.0));
+        {
+            let surface = compositor.lock().unwrap();
+            let overlays: Vec<_> = surface
+                .layers()
+                .filter(|layer| layer.name == "acos-ime-overlay")
+                .collect();
+            assert_eq!(overlays.len(), 1);
+            assert_eq!((overlays[0].width, overlays[0].height), (1080, 126));
+            assert_eq!(overlays[0].placement.unwrap().y, 2274);
+        }
+        assert!(st.set_ime_mode("bogus").is_err());
+        assert_eq!(st.display().ime_toolbar, true);
+        let full = st.set_ime_mode("phone").unwrap();
+        assert!(!full.ime_toolbar);
+        assert_eq!(full.bars.ime_visible.height(), 883);
+        assert!(st.ime_consumes_point(540.0, 1800.0));
+        st.set_ime_visible(false).unwrap();
+        assert!(!st.ime_consumes_point(540.0, 1800.0));
+        assert!(compositor
+            .lock()
+            .unwrap()
+            .layers()
+            .all(|layer| layer.name != "acos-ime-overlay"));
     }
 
     #[test]

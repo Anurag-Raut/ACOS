@@ -1,0 +1,90 @@
+version: 1
+name: arm64-proxy
+description: >-
+  Run an arm64-v8a-only native probe through native-bridge translation and
+  verify proxy GLES rendering, audio, camera, media, and isolation maps.
+app: fixtures/build/apps/arm64-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities: [lifecycle, ui.text, ui.offscreen, jni, native-loader]
+services:
+  - id: media.playback
+    profile: real
+  - id: hw.camera
+    profile: stub
+expectation: pass
+budgets: {memory_mib: 1536, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.arm64probe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {class: android.widget.TextView, text: {contains: "abi=aarch64"}}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {class: android.widget.TextView, text: {contains: "abi=aarch64"}}
+      text: {contains: "probe_maps=1"}
+  - assert_text:
+      selector: {class: android.widget.TextView, text: {contains: "gles init=1"}}
+      text: {contains: "makecurrent=1"}
+  - assert_text:
+      selector: {class: android.widget.TextView, text: {contains: "gles init=1"}}
+      text: {contains: "pixel=255,0,64,255"}
+  - assert_text:
+      selector: {class: android.widget.TextView, text: {contains: "gles init=1"}}
+      text: {contains: "glerr=0"}
+  - assert_text:
+      selector: {class: android.widget.TextView, text: {contains: "gles init=1"}}
+      text: {contains: "maps_egl=1"}
+  - assert_text:
+      selector: {class: android.widget.TextView, text: {contains: "gles init=1"}}
+      text: {contains: "maps_gles=1"}
+  - assert_text:
+      selector: {class: android.widget.TextView, text: {contains: "gles init=1"}}
+      text: {contains: "proc_hwcap=0x7ff"}
+  - assert_text:
+      selector: {class: android.widget.TextView, text: {contains: "gles init=1"}}
+      text: {contains: "ext_multi_draw=0 ext_base_vertex=0 ext_bind_uniform=0"}
+  - wait_for:
+      selector: {class: android.widget.TextView, text: {contains: "gles3 init=1"}}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {class: android.widget.TextView, text: {contains: "gles3 init=1"}}
+      text: {contains: "shaders=1 pixel=255,128,0,255 glerr=0"}
+  - wait_for:
+      selector: {class: android.widget.TextView, text: {contains: "surface_window=1"}}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {class: android.widget.TextView, text: {contains: "surface_window=1"}}
+      text: {contains: "mc=1"}
+  - assert_text:
+      selector: {class: android.widget.TextView, text: {contains: "surface_window=1"}}
+      text: {contains: "pixel=0,255,0,255 glerr=0"}
+  - assert_text:
+      selector: {class: android.widget.TextView, text: {contains: "opensl engine=0"}}
+      text: {contains: "player_realize=0"}
+  - assert_text:
+      selector: {class: android.widget.TextView, text: {contains: "opensl engine=0"}}
+      text: {contains: "maps=1"}
+  - assert_text:
+      selector: {class: android.widget.TextView, text: {contains: "aaudio build=0"}}
+      text: {contains: "open=0"}
+  - assert_text:
+      selector: {class: android.widget.TextView, text: {contains: "aaudio build=0"}}
+      text: {contains: "write=160"}
+  - assert_text:
+      selector: {class: android.widget.TextView, text: {contains: "camera rc=0"}}
+      text: {contains: "count=1"}
+  - assert_text:
+      selector: {class: android.widget.TextView, text: {contains: "camera rc=0"}}
+      text: {contains: "maps=1"}
+  - assert_text:
+      selector: {class: android.widget.TextView, text: {contains: "media decoder=1"}}
+      text: {contains: "format=1"}
+  - assert_text:
+      selector: {class: android.widget.TextView, text: {contains: "media decoder=1"}}
+      text: {contains: "maps=1"}
+  - assert_no_crash: {}

@@ -2271,10 +2271,18 @@ impl ServiceHost {
             let Some(resolved) = state.ams.manifests.find_service(&request.intent) else {
                 return false;
             };
+            let process_name = state
+                .ams
+                .manifests
+                .service_process_name(&resolved.package, &resolved.class);
             let target = state
                 .processes
                 .iter()
-                .find(|p| p.package_name == resolved.package && p.app_thread.is_some())
+                .find(|p| {
+                    p.package_name == resolved.package
+                        && p.process_name == process_name
+                        && p.app_thread.is_some()
+                })
                 .and_then(|p| p.app_thread.map(|thread| (p.tag, thread)));
             (resolved, target)
         };
@@ -2305,11 +2313,7 @@ impl ServiceHost {
                 auto_create,
             );
             if auto_create && target.is_none() && result.is_ok() {
-                state.ams.request_process(
-                    &resolved.package,
-                    &resolved.class,
-                    "bindRemoteViewsService",
-                );
+                state.ams.request_service_process(&resolved, "bindRemoteViewsService");
             }
             let now_held = state.ams.host_services.holds_connection(connection);
             let token_used = state.ams.host_services.by_token(token.0).is_some();
@@ -2387,10 +2391,18 @@ impl ServiceHost {
                                 .collect::<Vec<_>>()
                         );
                     }
+                    let process_name = state
+                        .ams
+                        .manifests
+                        .service_process_name(&resolved.package, &resolved.class);
                     let target = state
                         .processes
                         .iter()
-                        .find(|p| p.package_name == resolved.package && p.app_thread.is_some())
+                        .find(|p| {
+                            p.package_name == resolved.package
+                                && p.process_name == process_name
+                                && p.app_thread.is_some()
+                        })
                         .and_then(|p| p.app_thread.map(|thread| (p.tag, thread)));
                     (resolved, target)
                 };
@@ -2420,9 +2432,7 @@ impl ServiceHost {
                         auto_create,
                     );
                     if auto_create && target.is_none() && result.is_ok() {
-                        state
-                            .ams
-                            .request_process(&resolved.package, &resolved.class, "bindService");
+                        state.ams.request_service_process(&resolved, "bindService");
                     }
                     let now_held =
                         connection != 0 && state.ams.host_services.holds_connection(connection);
@@ -2521,10 +2531,10 @@ impl ServiceHost {
                         .processes
                         .iter()
                         .find(|p| p.app_thread == Some(thread))
-                        .map(|p| (p.tag, p.package_name.clone()))
+                        .map(|p| (p.tag, p.package_name.clone(), p.process_name.clone()))
                 });
-                if let Some((tag, package)) = record {
-                    self.start_waiting_services(tag, thread, &package);
+                if let Some((tag, package, process_name)) = record {
+                    self.start_waiting_services(tag, thread, &package, &process_name);
                 }
             }
             _ => {}
@@ -2538,7 +2548,7 @@ impl ServiceHost {
     /// The service table and the package manager are two hosts' state, so the
     /// records are read (lock released), resolved through the package manager and
     /// then assigned (lock taken again) — never both under one lock.
-    fn start_waiting_services(&mut self, tag: u32, thread: u64, package: &str) {
+    fn start_waiting_services(&mut self, tag: u32, thread: u64, package: &str, process_name: &str) {
         let Some(state) = self.ams_state() else {
             return;
         };
@@ -2546,7 +2556,10 @@ impl ServiceHost {
             let state = state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.ams.host_services.waiting_for_process(package)
+            state
+                .ams
+                .host_services
+                .waiting_for_process(package, process_name)
         };
         for (package, class) in waiting {
             let Some((info, app)) = self.service_record(&package, &class) else {
@@ -4148,6 +4161,36 @@ impl ServiceHost {
         service.set_package_from_apk_as(apk_path, guest_source_dir)
     }
 
+    /// Install the primary package from a base APK plus split APKs with guest paths.
+    pub fn install_package_from_apks_as(
+        &mut self,
+        apk_path: &std::path::Path,
+        guest_source_dir: Option<&str>,
+        splits: &[(std::path::PathBuf, String)],
+    ) -> Result<()> {
+        let service = self.pms_mut()?;
+        service.set_package_from_apks_as(apk_path, guest_source_dir, splits)
+    }
+
+    /// Install the primary package with the session ABI policy and native layout.
+    pub fn install_package_from_apks_as_with_layout(
+        &mut self,
+        apk_path: &std::path::Path,
+        guest_source_dir: Option<&str>,
+        splits: &[(std::path::PathBuf, String)],
+        policy: &acos_apk::AbiPolicy,
+        layout: Option<&crate::native_libs::NativeLibLayout>,
+    ) -> Result<()> {
+        let service = self.pms_mut()?;
+        service.set_package_from_apks_as_with_layout(
+            apk_path,
+            guest_source_dir,
+            splits,
+            policy,
+            layout,
+        )
+    }
+
     /// MPROC1: install an **additional** package into this session's package
     /// manager (the launched APK stays installed) and return its uid.
     pub fn install_extra_package_from_apk_as(
@@ -4158,6 +4201,44 @@ impl ServiceHost {
     ) -> Result<i32> {
         let service = self.pms_mut()?;
         service.install_extra_package_from_apk_as(apk_path, guest_source_dir, guest_native_lib_dir)
+    }
+
+    /// Install an additional package with split APKs into this session's package manager.
+    pub fn install_extra_package_from_apks_as(
+        &mut self,
+        apk_path: &std::path::Path,
+        guest_source_dir: Option<&str>,
+        guest_native_lib_dir: Option<&str>,
+        splits: &[(std::path::PathBuf, String)],
+    ) -> Result<i32> {
+        let service = self.pms_mut()?;
+        service.install_extra_package_from_apks_as(
+            apk_path,
+            guest_source_dir,
+            guest_native_lib_dir,
+            splits,
+        )
+    }
+
+    /// Install an extra package with the session ABI policy and native layout.
+    pub fn install_extra_package_from_apks_as_with_layout(
+        &mut self,
+        apk_path: &std::path::Path,
+        guest_source_dir: Option<&str>,
+        guest_native_lib_dir: Option<&str>,
+        splits: &[(std::path::PathBuf, String)],
+        policy: &acos_apk::AbiPolicy,
+        layout: Option<&crate::native_libs::NativeLibLayout>,
+    ) -> Result<i32> {
+        let service = self.pms_mut()?;
+        service.install_extra_package_from_apks_as_with_layout(
+            apk_path,
+            guest_source_dir,
+            guest_native_lib_dir,
+            splits,
+            policy,
+            layout,
+        )
     }
 
     fn synthetic_atms_state(
@@ -4510,7 +4591,12 @@ impl ServiceHost {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(record) = state.lookup(Some(package)) {
-            return record.app.uid == uid_i;
+            let isolated = (99_000..100_000).contains(&uid_i)
+                && record
+                    .services
+                    .iter()
+                    .any(|service| service.flags & crate::pms::FLAG_ISOLATED_PROCESS != 0);
+            return record.app.uid == uid_i || isolated;
         }
         state
             .packages_for_uid(uid_i)
@@ -5455,9 +5541,11 @@ impl ServiceHost {
         requests
             .into_iter()
             .map(|(package, class)| crate::ams::ProcessSpawnRequest {
+                process_name: package.clone(),
                 component: format!("{package}/{class}"),
                 package,
                 reason: "bindService".into(),
+                isolated: false,
             })
             .collect()
     }
@@ -5485,6 +5573,7 @@ impl ServiceHost {
                     p.app_thread.map(|thread| crate::service_start::ProcessHandle {
                         tag: p.tag,
                         package: p.package_name.clone(),
+                        process_name: p.process_name.clone(),
                         thread,
                     })
                 })

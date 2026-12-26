@@ -38,6 +38,7 @@ fn gate(dir: &Path, broker_socket: &Path, bin: &Path) -> Gate {
         idle_shutdown: Some(Duration::from_secs(10)),
         log: Some(dir.join("broker.log")),
         spawn_wait: acos_webview::gate::SPAWN_WAIT,
+        unsupported_log: None,
     })
     .expect("start gate")
 }
@@ -252,8 +253,8 @@ fn block_network_loads_images_and_cache_mode_are_applied() {
 
     for mode in [1, 3] {
         let reply = set_settings(&guest, json!({"cacheMode": mode}));
-        assert_eq!(reply["applied"], json!([]), "{reply}");
-        assert_eq!(keys(&reply["rejected"]), vec!["cacheMode".to_string()], "{reply}");
+        assert_eq!(reply["applied"], json!(["cacheMode"]), "{reply}");
+        assert_eq!(reply["rejected"], json!([]), "{reply}");
     }
     for bad_mode in [json!(null), json!("2"), json!(1.5), json!(true)] {
         let error = guest
@@ -323,6 +324,15 @@ fn dom_storage_disabled_is_per_view_and_reversible() {
     }
     let (root, g, guest) = setup("domstorage");
     let server = HttpServer::start();
+    guest
+        .call("view.loadUrl", json!({"view": 1, "url": server.url("/storage")}))
+        .expect("load default storage page");
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(
+        eval(&guest, "window.localStorage === null && window.sessionStorage === null"),
+        "true",
+        "WebSettings DOM storage defaults to false"
+    );
     let reply = set_settings(&guest, json!({"domStorageEnabled": false}));
     assert_eq!(reply["applied"], json!(["domStorageEnabled"]), "{reply}");
     assert_eq!(reply["rejected"], json!([]), "{reply}");
@@ -355,6 +365,12 @@ fn dom_storage_disabled_is_per_view_and_reversible() {
             json!({"view": 2, "width": 1080, "height": 2400, "density": 2.625}),
         )
         .expect("view 2 create");
+    guest
+        .call(
+            "view.settings",
+            json!({"view": 2, "settings": {"domStorageEnabled": true}}),
+        )
+        .expect("view 2 dom storage");
     guest
         .call("view.loadUrl", json!({"view": 2, "url": server.url("/storage")}))
         .expect("view 2 load");
@@ -548,8 +564,11 @@ fn text_zoom_scales_fonts_across_navigation_and_resets() {
     assert_eq!(eval(&guest, &expr), "16px");
 
     let reply = set_settings(&guest, json!({"textZoom": 0}));
-    assert_eq!(reply["applied"], json!([]), "{reply}");
-    assert_eq!(keys(&reply["rejected"]), vec!["textZoom".to_string()], "{reply}");
+    assert_eq!(reply["applied"], json!(["textZoom"]), "{reply}");
+    assert_eq!(reply["rejected"], json!([]), "{reply}");
+    let diag = eval(&guest, "JSON.stringify({href:location.href,ready:document.readyState,root:!!document.documentElement,body:document.body?document.body.innerHTML:null})");
+    let expr = format!("document.getElementById('a') ? getComputedStyle(document.getElementById('a')).fontSize : ('MISSING ' + {})", serde_json::to_string(&diag).unwrap());
+    assert_eq!(eval(&guest, &expr), "16px");
 
     teardown(root, guest, g);
 }
@@ -689,10 +708,306 @@ fn zoom_pair_is_validated_by_final_state_regardless_of_key_order() {
         &guest,
         json!({"builtInZoomControls": true, "displayZoomControls": true}),
     );
-    assert_eq!(reply["applied"], json!([]), "{reply}");
-    let rejected = keys(&reply["rejected"]);
-    assert!(rejected.contains(&"builtInZoomControls".to_string()), "{reply}");
-    assert!(rejected.contains(&"displayZoomControls".to_string()), "{reply}");
+    assert_eq!(keys(&reply["applied"]).len(), 2, "{reply}");
+    assert_eq!(reply["rejected"], json!([]), "{reply}");
 
+    teardown(root, guest, g);
+}
+
+#[test]
+fn default_text_encoding_applies_only_when_page_and_header_omit_charset() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "default_text_encoding_applies_only_when_page_and_header_omit_charset",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("enc");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        while !stop_srv.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let (ctype, body): (&str, &[u8]) = match path.as_str() {
+                        "/utf8" => ("text/html", b"<!doctype html><html><body><div id=t>caf\xc3\xa9</div></body></html>"),
+                        "/cp1252" => ("text/html", b"<!doctype html><html><body><div id=t>caf\xe9</div></body></html>"),
+                        "/meta" => ("text/html", b"<!doctype html><html><head><meta charset='windows-1252'></head><body><div id=t>caf\xe9</div></body></html>"),
+                        "/header" => ("text/html; charset=windows-1252", b"<!doctype html><html><body><div id=t>caf\xe9</div></body></html>"),
+                        _ => ("text/plain", b"caf\xe9"),
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(body);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    set_settings(&guest, json!({"javascriptEnabled": true}));
+    for (path, encoding, want_cs) in [
+        ("/utf8", "UTF-8", "UTF-8"),
+        ("/cp1252", "windows-1252", "windows-1252"),
+        ("/meta", "UTF-8", "windows-1252"),
+        ("/header", "UTF-8", "windows-1252"),
+        ("/plain", "windows-1252", "windows-1252"),
+    ] {
+        set_settings(&guest, json!({"defaultTextEncodingName": encoding}));
+        guest
+            .call("view.loadUrl", json!({"view": 1, "url": format!("http://{addr}{path}")}))
+            .expect("load");
+        std::thread::sleep(Duration::from_millis(120));
+        let got = eval(
+            &guest,
+            "JSON.stringify({cs:document.characterSet,t:document.getElementById('t')?document.getElementById('t').textContent:document.body.textContent})",
+        );
+        let parsed: Value = serde_json::from_str(&got).expect("json");
+        assert_eq!(parsed["cs"], json!(want_cs), "{path} {got}");
+        assert_eq!(parsed["t"], json!("caf\u{e9}"), "{path} {got}");
+    }
+    stop.store(true, Ordering::SeqCst);
+    let _ = TcpStream::connect(addr);
+    let _ = handle.join();
+    teardown(root, guest, g);
+}
+
+#[test]
+fn cache_only_serves_cached_and_blocks_uncached_network() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "cache_only_serves_cached_and_blocks_uncached_network",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("cache-only");
+    let server = HttpServer::start();
+    set_settings(&guest, json!({"cacheMode": -1}));
+    guest
+        .call("view.loadUrl", json!({"view": 1, "url": server.url("/cacheable")}))
+        .expect("prime");
+    std::thread::sleep(Duration::from_millis(150));
+    let before = server.hits();
+    assert_eq!(before, 1);
+
+    set_settings(&guest, json!({"cacheMode": 3}));
+    guest
+        .call("view.loadUrl", json!({"view": 1, "url": server.url("/cacheable")}))
+        .expect("cached hit");
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(server.hits(), 1);
+
+    let miss = guest.call("view.loadUrl", json!({"view": 1, "url": server.url("/uncached")}));
+    assert!(miss.is_err(), "LOAD_CACHE_ONLY must fail uncached URL: {miss:?}");
+    assert_eq!(server.hits(), 1);
+
+    set_settings(&guest, json!({"cacheMode": -1}));
+    guest
+        .call("view.loadUrl", json!({"view": 1, "url": server.url("/uncached")}))
+        .expect("online restored");
+    assert!(server.hits() >= 2);
+    teardown(root, guest, g);
+}
+
+#[test]
+fn media_autoplay_without_gesture_is_isolated_per_view() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "media_autoplay_without_gesture_is_isolated_per_view",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("autoplay");
+    guest
+        .call(
+            "view.create",
+            json!({"view": 2, "width": 1080, "height": 2400, "density": 2.625}),
+        )
+        .expect("view 2");
+    set_settings(
+        &guest,
+        json!({"javascriptEnabled": true, "mediaPlaybackRequiresUserGesture": false}),
+    );
+    guest
+        .call(
+            "view.settings",
+            json!({"view": 2, "settings": {"javascriptEnabled": true, "mediaPlaybackRequiresUserGesture": true}}),
+        )
+        .expect("view 2 settings");
+    let html = "<!doctype html><html><body>ok</body></html>";
+    load_data(&guest, html);
+    guest
+        .call(
+            "view.loadData",
+            json!({"view": 2, "mime": "text/html", "encoding": "utf8", "data": html}),
+        )
+        .expect("view 2 load");
+    std::thread::sleep(Duration::from_millis(150));
+
+    let v1 = eval(
+        &guest,
+        "JSON.stringify({a:(new AudioContext()).state,u:navigator.userActivation.hasBeenActive})",
+    );
+    assert_eq!(v1, r#"{"a":"running","u":true}"#);
+
+    let v2 = guest
+        .call(
+            "view.evaluateJavascript",
+            json!({"view": 2, "script": "JSON.stringify({a:(new AudioContext()).state,u:navigator.userActivation.hasBeenActive})"}),
+        )
+        .expect("eval v2")["valueJson"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let v2: String = serde_json::from_str(&v2).unwrap_or(v2);
+    assert_eq!(v2, r#"{"a":"suspended","u":false}"#);
+
+    teardown(root, guest, g);
+}
+
+#[test]
+fn universal_file_access_cors_applies_only_to_the_view_that_enabled_it() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "universal_file_access_cors_applies_only_to_the_view_that_enabled_it",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("universal-cors");
+    let server = HttpServer::start();
+    let api_url = server.url("/cacheable");
+    let page_html = format!(
+        "<!doctype html><html><body><script>window.__r='pending';fetch({:?}).then(r=>r.text()).then(t=>window.__r='ok:'+t.length).catch(e=>window.__r='err:'+e.name);</script></body></html>",
+        api_url
+    );
+    let page_b64 = acos_webview::view::base64_encode(page_html.as_bytes());
+    guest.set_intercept_file(
+        "file:///data/index.html",
+        json!({"action": "fulfill", "status": 200, "mime": "text/html", "headers": {}, "bodyB64": page_b64}),
+    );
+
+    guest
+        .call(
+            "view.create",
+            json!({"view": 2, "width": 1080, "height": 2400, "density": 2.625}),
+        )
+        .expect("view 2");
+    set_settings(
+        &guest,
+        json!({"javascriptEnabled": true, "allowFileAccess": true, "allowUniversalAccessFromFileURLs": true}),
+    );
+    guest
+        .call(
+            "view.settings",
+            json!({"view": 2, "settings": {"javascriptEnabled": true, "allowFileAccess": true, "allowUniversalAccessFromFileURLs": false}}),
+        )
+        .expect("view 2 settings");
+
+    guest
+        .call("view.loadUrl", json!({"view": 1, "url": "file:///data/index.html"}))
+        .expect("v1 load");
+    guest
+        .call("view.loadUrl", json!({"view": 2, "url": "file:///data/index.html"}))
+        .expect("v2 load");
+    std::thread::sleep(Duration::from_millis(300));
+
+    let r1 = eval(&guest, "String(window.__r)");
+    assert!(r1.starts_with("ok:"), "view 1 with universal access must succeed: {r1}");
+
+    let r2 = guest
+        .call("view.evaluateJavascript", json!({"view": 2, "script": "String(window.__r)"}))
+        .expect("eval v2")["valueJson"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let r2: String = serde_json::from_str(&r2).unwrap_or(r2);
+    assert!(r2.starts_with("err:"), "view 2 without universal access must fail CORS: {r2}");
+
+    teardown(root, guest, g);
+}
+
+#[test]
+fn view_limitation_records_once_per_view_and_method_in_unsupported_jsonl() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "view_limitation_records_once_per_view_and_method_in_unsupported_jsonl",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let root = scratch("limitation-log");
+    let log_path = root.join("unsupported.jsonl");
+    let broker_socket = root.join("run").join("broker.sock");
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_acos-webview"));
+    let g = Gate::start(GateConfig {
+        session_dir: root.join("s"),
+        session_id: "limitation-log".to_string(),
+        broker_socket,
+        broker: BrokerSource::Binary(bin),
+        engine_cache: None,
+        idle_shutdown: Some(Duration::from_secs(10)),
+        log: Some(root.join("broker.log")),
+        spawn_wait: acos_webview::gate::SPAWN_WAIT,
+        unsupported_log: Some(log_path.clone()),
+    })
+    .expect("start gate");
+    let guest = WireGuest::connect(g.socket());
+    guest.hello();
+    guest
+        .call(
+            "view.create",
+            json!({"view": 1, "width": 1080, "height": 2400, "density": 2.625}),
+        )
+        .expect("create");
+    let first = guest
+        .call(
+            "view.limitation",
+            json!({"view": 1, "method": "WebSettings.setMinimumFontSize", "message": "not enforced"}),
+        )
+        .expect("first limitation");
+    assert_eq!(first["recorded"], json!(true), "{first}");
+    let dup = guest
+        .call(
+            "view.limitation",
+            json!({"view": 1, "method": "WebSettings.setMinimumFontSize", "message": "not enforced"}),
+        )
+        .expect("dup limitation");
+    assert_eq!(dup["recorded"], json!(false), "{dup}");
+
+    let content = std::fs::read_to_string(&log_path).expect("read unsupported.jsonl");
+    let lines: Vec<Value> = content
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid json line"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["method"], json!("WebSettings.setMinimumFontSize"));
+    assert_eq!(lines[0]["kind"], json!("webview_limitation"));
     teardown(root, guest, g);
 }

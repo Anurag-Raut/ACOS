@@ -81,19 +81,27 @@ The permanent device exists before any app runs, so this works:
 
 ```bash
 adb install app.apk
+adb install-multiple base.apk split_config.x86_64.apk split_feature.apk
 adb shell am start -n com.example.app/.MainActivity
 ```
 
 `adb install` sends `pm install -S <size>` and streams the APK to a temporary
-file. The daemon validates the package name, signature block, SDK level,
-target SDK, native ABIs and `testOnly` flag, then keeps the APK in its private
-device directory. Supported flags are `-r`, `-t`, `-g`, `-d`, `-R` and
-`--bypass-low-target-sdk-block`. Split APKs and `install-multiple` are refused
-with clear `INSTALL_FAILED_MISSING_SPLIT` / `INSTALL_FAILED_INVALID_APK` text.
-The first `am start` launches a guest with the selected package and every
-other installed package attached. Later starts reuse a live guest that already
-has the package; changing packages stops the old guest and keeps app data and
-saved launch options.
+file. `adb install-multiple` (and raw `pm install-create`, `pm install-write`,
+`pm install-commit`, `pm install-abandon`) stages the base and split APKs in a
+device-private session directory, then commits them as one package set. The
+daemon validates package name, version code, signing certificates, SDK level,
+target SDK, native ABIs, duplicate split names, required splits
+(`isSplitRequired` / `requiredSplitTypes`), and `testOnly` flag, then stores
+the base and splits in its private device directory (`pm path <pkg>` prints one
+`package:/data/app/...` line per APK). Supported flags are `-r`, `-t`, `-g`,
+`-d`, `-R` and `--bypass-low-target-sdk-block`. Missing required splits fail
+with `INSTALL_FAILED_MISSING_SPLIT`; mismatched package, version, or signer
+fail with `INSTALL_FAILED_INVALID_APK` / `INSTALL_FAILED_UPDATE_INCOMPATIBLE`;
+ARM-only native splits fail with `INSTALL_FAILED_NO_MATCHING_ABIS`.
+The first `am start` launches a guest with the selected package (base + splits)
+and every other installed package attached. Later starts reuse a live guest
+that already has the package; changing packages stops the old guest and keeps
+app data and saved launch options.
 
 ## Services
 
@@ -318,8 +326,11 @@ No agent tool or protocol field changes are needed for either extension.
 - A Session without an app has no guest shell, no Android runtime process,
   and no `/sdcard` view. The permanent device still accepts package operations
   and `getprop`.
-- `adb install` is synchronous and one APK at a time; it refuses split APKs
-  instead of pretending they installed.
+- `adb install` installs one APK synchronously; `adb install-multiple` and
+  staged `pm install-create`/`install-write`/`install-commit`/`install-abandon`
+  install multi-APK split sets (base + config/feature splits). Missing required
+  splits or incompatible split sets fail with standard `INSTALL_FAILED_*`
+  errors rather than pretending to install.
 - `adb shell` is not a full shell: pipes, `grep`, quoting, and
   `/dev/null` redirects are supported by the line parser, while expansions,
   globbing, background jobs, and arbitrary redirects are refused.

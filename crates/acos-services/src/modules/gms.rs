@@ -1035,6 +1035,7 @@ pub fn synthetic_manifest() -> acos_apk::manifest::Manifest {
             exported: Some(true),
             launch_mode: None,
             process: None,
+            isolated_process: None,
             permission: None,
             foreground_service_type: None,
             grant_uri_permissions: None,
@@ -1063,9 +1064,11 @@ pub fn synthetic_manifest() -> acos_apk::manifest::Manifest {
             screen_orientation: None,
             task_affinity: None,
             parent_activity_name: None,
+            split_name: None,
         }],
         receivers: Vec::new(),
         providers: Vec::new(),
+        ..acos_apk::manifest::Manifest::default()
     }
 }
 

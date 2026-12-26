@@ -17,6 +17,8 @@ app: ../fixtures/build/apps/tail-probe.apk
 api_level: 34
 isolation: process
 services:
+  - id: net.telephony
+    profile: off
   - id: system.permissions
     profile: off
 display:

@@ -63,7 +63,7 @@ pub use native::NativeBackend;
 pub use reference::{ReferenceBackend, ReferenceState};
 pub use retention::{Decision, KeepArtifacts, RetentionReport, KEEP_ARTIFACTS_ENV};
 pub use settle::{content_signature, content_window_ms, ContentWindow};
-pub use verify::{verify, verify_with_clock};
+pub use verify::{verify, verify_with_clock, verify_with_resolved, ResolvedInputs};
 
 // Re-export the protocol types a caller needs to drive `verify`, so consumers do
 // not have to add `acos-protocol` themselves.

@@ -1,0 +1,58 @@
+version: 1
+name: webview-ssl-error
+description: >-
+  TLS errors: onReceivedSslError receives SslError (primary error SSL_UNTRUSTED, url, X.509 certificate CN), cancel aborts the navigation, and proceed loads the page.
+app: fixtures/build/apps/webview-api-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+expectation_reason: >-
+  Starts the fixture's local HTTP+HTTPS server through the dev_server step to serve a self-signed certificate on 127.0.0.1:18082.
+needs_env: [metro]
+budgets:
+  memory_mib: 768
+  wall_ms: 180000
+steps:
+  - dev_server:
+      op: start
+      project: fixtures/apps/webview-probe
+      node_modules: fixtures/apps/webview-probe/devserver
+      port: 18081
+      expose_to_guest: false
+      timeout_ms: 30000
+  - launch:
+      activity: dev.acos.fixtures.webviewapi/.MainActivity
+      extras: {arm: ssl}
+      clear_state: true
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "ssl 1 primary=3 url=https://127.0.0.1:18082/tls-cancel cn=acos-tls-probe.invalid x509=true"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "ssl afterCancel \"\""}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "ssl 2 primary=3 url=https://127.0.0.1:18082/tls-ok cn=acos-tls-probe.invalid x509=true"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "ssl body \"tls secret ok\""}
+      timeout_ms: 20000
+  - dev_server: {op: stop}
+  - assert_no_crash: {}

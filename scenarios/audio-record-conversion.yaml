@@ -1,0 +1,62 @@
+version: 1
+name: audio-record-conversion
+description: >-
+  A 22.05 kHz stereo WAV microphone source is resampled and mixed to 16 kHz
+  mono and 44.1 kHz stereo on demand: both recordings report the 440 Hz tone
+  with the fixture's measured stereo level.
+app: fixtures/build/apps/audio-record-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+services:
+  - id: system.permissions
+    profile: real
+  - id: media.playback
+    profile: real
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.audiorecordprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: status, text: {exact: "READY audiorecordprobe"}}
+      timeout_ms: 20000
+  - service_ctl:
+      module: media.playback
+      op: set_microphone
+      args:
+        source: wav
+        path: fixtures/build/media/media-playback-probe/stereo.wav
+        loop: false
+      expect:
+        ok: true
+        value:
+          source: wav
+          sample_rate: 22050
+          channels: 2
+          frames: 44100
+          duration_ms: 2000
+  - service_ctl:
+      module: system.permissions
+      op: grant
+      args: {permission: "android.permission.RECORD_AUDIO"}
+      expect:
+        ok: true
+  - tap: {selector: {text: {exact: "Record16"}}}
+  - wait_for:
+      selector: {id: status, text: {contains: "RECORD16"}}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "RECORD16 state=1 frames=8000 rms=2045 peak=2895 freq=440 errors=0 saved=8000"}
+  - tap: {selector: {text: {exact: "Record44"}}}
+  - wait_for:
+      selector: {id: status, text: {contains: "RECORD44"}}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "RECORD44 state=1 frames=22050 rms=2046 peak=2896 freq=440 errors=0 saved=44100"}
+  - assert_no_crash: {}

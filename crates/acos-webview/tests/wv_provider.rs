@@ -8,8 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use acos_webview::broker::{Broker, BrokerConfig};
+use acos_webview::cdp::CdpClient;
 use acos_webview::engine::EngineCache;
 use acos_webview::gate::{BrokerSource, Gate, GateConfig, SPAWN_WAIT};
+use acos_webview::sandbox::{engine_args, ProfileDir};
 use acos_webview::server::{serve_shared, ServerHandle, SharedConfig};
 use common::WireGuest;
 use serde_json::{json, Value};
@@ -38,6 +40,7 @@ fn gate(dir: &std::path::Path, broker_socket: &std::path::Path, bin: &std::path:
         idle_shutdown: Some(Duration::from_secs(10)),
         log: Some(dir.join("broker.log")),
         spawn_wait: SPAWN_WAIT,
+        unsupported_log: None,
     })
     .expect("start gate")
 }
@@ -193,6 +196,125 @@ fn read_whole_request(stream: &mut TcpStream, mut request: String) -> String {
     request
 }
 
+
+const TIMER_FACTS_PROBE_JS: &str = r#"
+(() => {
+  const out = {};
+  const names = ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval', 'requestAnimationFrame', 'cancelAnimationFrame'];
+  const structural = {};
+  for (const name of names) {
+    const fn = window[name];
+    const desc = Object.getOwnPropertyDescriptor(window, name);
+    structural[name] = {
+      own: Object.prototype.hasOwnProperty.call(window, name),
+      descriptor: desc ? { writable: desc.writable, enumerable: desc.enumerable, configurable: desc.configurable, accessor: !!(desc.get || desc.set) } : null,
+      name: fn.name,
+      length: fn.length,
+      ownKeys: Object.getOwnPropertyNames(fn),
+      text: fn.toString(),
+      callText: Function.prototype.toString.call(fn),
+    };
+  }
+  out.structural = structural;
+  const sample = function sample(a, b) { return a + b; };
+  const arrow = (x) => x + 1;
+  class SampleClass {}
+  const toStringDesc = Object.getOwnPropertyDescriptor(Function.prototype, 'toString');
+  out.toStringFacts = {
+    fn: sample.toString(),
+    arrow: arrow.toString(),
+    cls: SampleClass.toString(),
+    toStringName: Function.prototype.toString.name,
+    toStringLength: Function.prototype.toString.length,
+    toStringText: Function.prototype.toString.toString(),
+    toStringDesc: { writable: toStringDesc.writable, enumerable: toStringDesc.enumerable, configurable: toStringDesc.configurable },
+  };
+  out.enumerableAcos = Object.keys(window).filter((k) => k === '__acosSetTimersPaused' || k === '__acosTimersPaused');
+  out.hasPauseMarker = Object.prototype.hasOwnProperty.call(window, '__acosTimersPaused');
+  out.pauseMarkerIn = '__acosTimersPaused' in window;
+  const conversion = { valueOf: 0, toString: 0 };
+  setTimeout(() => {}, { valueOf() { conversion.valueOf++; return 5; } });
+  const stringHandlerId = setTimeout({ toString() { conversion.toString++; return 'window.__handlerStringRan = 1'; } }, 0);
+  clearTimeout(stringHandlerId);
+  out.conversion = { valueOf: conversion.valueOf, toString: conversion.toString };
+  const clearResults = [];
+  for (const value of [undefined, null, -1, 0, 999999, 'x', {}, [], NaN, 1.5]) {
+    try { clearTimeout(value); clearResults.push('ok'); } catch (e) { clearResults.push('throw:' + e.name); }
+  }
+  out.clearResults = clearResults;
+  const badThis = {};
+  for (const [label, fn] of [
+    ['setObjThis', () => setTimeout.call({}, () => {})],
+    ['setNullThis', () => setTimeout.call(null, () => {})],
+    ['setBorrowed', () => { const f = setTimeout; return f(() => {}); }],
+    ['clearObjThis', () => clearTimeout.call({}, 1)],
+    ['rafNullThis', () => requestAnimationFrame.call(null, () => {})],
+    ['cancelObjThis', () => cancelAnimationFrame.call({}, 1)],
+  ]) {
+    try {
+      const r = fn();
+      badThis[label] = 'ok';
+      if (typeof r === 'number') {
+        clearTimeout(r);
+        cancelAnimationFrame(r);
+      }
+    } catch (e) {
+      badThis[label] = 'throw:' + e.name;
+    }
+  }
+  out.badThis = badThis;
+  window.__delayFired = {};
+  const delays = [
+    ['undef', undefined],
+    ['nan', NaN],
+    ['neg', -5],
+    ['str', '10'],
+    ['big', 2147483648],
+    ['wrap', 4294967306],
+    ['inf', Infinity],
+    ['obj', { valueOf() { conversion.valueOf++; return 10; } }],
+    ['null', null],
+    ['bool', true],
+  ];
+  for (const [label, value] of delays) {
+    setTimeout(() => { window.__delayFired[label] = true; }, value);
+  }
+  out.conversionAfterDelays = conversion.valueOf;
+  const errors = [];
+  window.onerror = (message) => { errors.push(String(message)); };
+  setTimeout(() => { throw new Error('boom'); }, 0);
+  setTimeout('window.__cspStringRan = 1;', 0);
+  let strictThis = false;
+  setTimeout(function () { 'use strict'; strictThis = this === window; }, 0);
+  window.__nested = 0;
+  setTimeout(() => setTimeout(() => { window.__nested = 1; }, 0), 0);
+  let intervalCount = 0;
+  const interval = setInterval(() => { intervalCount++; }, 5);
+  setTimeout(() => {
+    clearInterval(interval);
+    const stopped = intervalCount;
+    setTimeout(() => {
+      out.intervalRan = stopped > 0;
+      out.intervalStopped = intervalCount === stopped;
+    }, 30);
+  }, 40);
+  window.__crossFrame = null;
+  const frame = document.createElement('iframe');
+  frame.srcdoc = '<script>setTimeout(function () { parent.__crossFrame = (this === parent) + ":" + (typeof setTimeout); }, 0);<\/script>';
+  document.body.appendChild(frame);
+  setTimeout(() => {
+    out.delaysFired = window.__delayFired;
+    out.strictThis = strictThis;
+    out.nested = window.__nested;
+    out.crossFrame = window.__crossFrame;
+    out.hasBoom = errors.some((message) => message.indexOf('boom') >= 0);
+    out.cspStringRan = !!window.__cspStringRan;
+    out.handlerStringRan = !!window.__handlerStringRan;
+    window.__acosFacts = out;
+  }, 300);
+})();
+"#;
+
 struct HttpServer {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
@@ -219,6 +341,49 @@ impl HttpServer {
                         let request = String::from_utf8_lossy(&buf[..n]).to_string();
                         let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
                         thread_paths.lock().unwrap().push(path.clone());
+                        if path == "/declared-icon.png" {
+                            const PNG: &[u8] = &[
+                                137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82,
+                                0, 0, 0, 16, 0, 0, 0, 16, 8, 6, 0, 0, 0, 31, 243, 255, 97,
+                                0, 0, 0, 31, 73, 68, 65, 84, 120, 156, 99, 252, 207, 192, 240,
+                                159, 1, 8, 192, 56, 170, 129, 225, 191, 17, 13, 12, 163, 97,
+                                48, 12, 0, 0, 27, 205, 2, 255, 169, 141, 230, 15, 0, 0, 0, 0,
+                                73, 69, 78, 68, 174, 66, 96, 130,
+                            ];
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                PNG.len()
+                            );
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(PNG);
+                            continue;
+                        }
+                        if path.starts_with("/auth") {
+                            let authorized = request.lines().any(|line| {
+                                line.split_once(':')
+                                    .is_some_and(|(k, v)| {
+                                        k.eq_ignore_ascii_case("authorization")
+                                            && v.trim() == "Basic YWRhOnNlY3JldA=="
+                                    })
+                            });
+                            let resp = if path == "/auth-secret" && authorized {
+                                let body = "<!doctype html><body>auth ok</body>";
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                )
+                            } else {
+                                let body = "<!doctype html><body>auth 401</body>";
+                                format!(
+                                    "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"TestRealm\"\r\nContent-Type: text/html\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                )
+                            };
+                            let _ = stream.write_all(resp.as_bytes());
+                            continue;
+                        }
                         let (mime, body) = if path == "/echo" {
                             ("text/plain", read_whole_request(&mut stream, request))
                         } else if path.starts_with("/img.png") {
@@ -251,6 +416,23 @@ impl HttpServer {
                             (
                                 "application/javascript",
                                 "window.__cacheRan = true;".to_string(),
+                            )
+                        } else if path.starts_with("/timer-facts") {
+                            (
+                                "text/html",
+                                format!(
+                                    "<!doctype html><html><head><meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'unsafe-inline'\"><title>Timer Facts</title></head><body><script>{}</script></body></html>",
+                                    TIMER_FACTS_PROBE_JS
+                                ),
+                            )
+                        } else if path.starts_with("/icon-declared") {
+                            (
+                                "text/html",
+                                "<!doctype html><html><head><title>Declared Icons</title>\
+                                 <link rel='icon' href='/declared-icon.png'>\
+                                 <link rel='apple-touch-icon' href='/declared-touch.png'>\
+                                 <link rel='apple-touch-icon-precomposed' href='/declared-pre.png'>\
+                                 </head><body>declared icons</body></html>".to_string(),
                             )
                         } else if path == "/one" {
                             (
@@ -840,10 +1022,11 @@ fn mixed_content_mode_blocks_insecure_subresources() {
         .call("view.loadUrl", json!({"view": 1, "url": server.url("/one")}))
         .expect("top-level navigation to http must not be mixed-content blocked");
     wait_eval_contains(&guest, 1, "location.href", "/one");
-    let bad = guest
+    let fallback = guest
         .call("view.settings", json!({"view": 1, "settings": {"mixedContentMode": 3}}))
-        .expect("settings rejects 3");
-    assert_eq!(bad["rejected"], json!(["mixedContentMode"]), "{bad}");
+        .expect("settings accepts unknown mode as never allow");
+    assert_eq!(fallback["applied"], json!(["mixedContentMode"]), "{fallback}");
+    assert_eq!(fallback["rejected"], json!([]), "{fallback}");
 
     teardown(root, guest, g);
 }
@@ -1206,7 +1389,7 @@ fn clear_cache_false_and_true_evict_http_cache_without_state_loss() {
     guest
         .call(
             "view.settings",
-            json!({"view": 1, "settings": {"javascriptEnabled": true}}),
+            json!({"view": 1, "settings": {"javascriptEnabled": true, "domStorageEnabled": true}}),
         )
         .expect("settings");
     load_cache_page(&guest, 1, &server, "cold");
@@ -1448,7 +1631,7 @@ fn clear_cache_simultaneous_contexts_stay_isolated() {
         guest
             .call(
                 "view.settings",
-                json!({"view": 1, "settings": {"javascriptEnabled": true}}),
+                json!({"view": 1, "settings": {"javascriptEnabled": true, "domStorageEnabled": true}}),
             )
             .expect("settings");
     }
@@ -1702,5 +1885,929 @@ fn an_open_dialog_keeps_the_view_usable_until_the_app_answers() {
         .call("view.answerDialog", json!({"view": 1, "accept": true}))
         .expect("answer");
     wait_eval_contains(&guest, 1, "String(window.answer)", "true");
+    teardown(root, guest, g);
+}
+
+#[test]
+fn file_chooser_supplies_selected_files_and_handles_cancel() {
+    if !require_w2_engine("file_chooser_supplies_selected_files_and_handles_cancel") {
+        return;
+    }
+    let (root, g, guest) = setup("file-chooser");
+    guest
+        .call("view.settings", json!({"view": 1, "settings": {"javascriptEnabled": true}}))
+        .expect("settings");
+    let html = r#"<!doctype html><body style='margin:0'>
+<button id=b1 style='position:fixed;top:0;left:0;width:300px;height:120px' onclick='f1.click()'>Single</button>
+<button id=b2 style='position:fixed;top:140px;left:0;width:300px;height:120px' onclick='f2.click()'>Multi</button>
+<button id=b3 style='position:fixed;top:280px;left:0;width:300px;height:120px' onclick='f3.click()'>Cancel</button>
+<input id=f1 type=file accept='text/plain, .json' capture title='Pick doc' style='display:none'>
+<input id=f2 type=file multiple style='display:none'>
+<input id=f3 type=file style='display:none'>
+<script>
+window.res = '';
+async function dump(el, tag) {
+  const parts = [];
+  for (const f of el.files) {
+    parts.push(f.name + '|' + f.type + '|' + (await f.text()));
+  }
+  window.res = tag + ':' + parts.join(';');
+}
+f1.addEventListener('change', () => dump(f1, 'single'));
+f2.addEventListener('change', () => dump(f2, 'multi'));
+f3.addEventListener('change', () => dump(f3, 'changed'));
+f3.addEventListener('cancel', () => { window.res = 'cancelled:' + f3.files.length; });
+</script></body>"#;
+    guest
+        .call(
+            "view.loadData",
+            json!({"view": 1, "mime": "text/html", "encoding": "utf8", "data": html}),
+        )
+        .expect("loadData");
+    guest.render(1);
+
+    guest
+        .call("input.tap", json!({"view": 1, "x": 100.0, "y": 50.0}))
+        .expect("tap single");
+    let ev1 = guest
+        .wait_event("fileChooser.open", Duration::from_secs(5))
+        .expect("fileChooser.open single");
+    assert_eq!(ev1["mode"], json!("single"), "{ev1}");
+    assert_eq!(ev1["accept"], json!(["text/plain", ".json"]), "{ev1}");
+    assert_eq!(ev1["capture"], json!(true), "{ev1}");
+    assert_eq!(ev1["title"], json!("Pick doc"), "{ev1}");
+    assert_eq!(ev1["filenameHint"], json!(null), "{ev1}");
+    let req1 = ev1["requestId"].as_str().expect("requestId").to_string();
+    let ans1 = guest
+        .call(
+            "view.answerFileChooser",
+            json!({
+                "view": 1,
+                "requestId": req1,
+                "files": [{"name": "note", "mime": "text/plain", "dataB64": "aGVsbG8gd29ybGQ="}],
+            }),
+        )
+        .expect("answer single");
+    assert_eq!(ans1["applied"], json!(true), "{ans1}");
+    assert_eq!(ans1["count"], json!(1), "{ans1}");
+    wait_eval_contains(&guest, 1, "window.res", "single:note|text/plain|hello world");
+
+    let before_multi = guest.events().len();
+    guest
+        .call("input.tap", json!({"view": 1, "x": 100.0, "y": 450.0}))
+        .expect("tap multi");
+    wait_for("multi chooser", Duration::from_secs(5), || {
+        guest
+            .events()
+            .into_iter()
+            .skip(before_multi)
+            .any(|ev| ev["event"] == json!("fileChooser.open"))
+    });
+    let ev2 = guest
+        .events()
+        .into_iter()
+        .skip(before_multi)
+        .find(|ev| ev["event"] == json!("fileChooser.open"))
+        .expect("ev2");
+    assert_eq!(ev2["mode"], json!("multiple"), "{ev2}");
+    assert_eq!(ev2["accept"], json!([]), "{ev2}");
+    assert_eq!(ev2["capture"], json!(false), "{ev2}");
+    let req2 = ev2["requestId"].as_str().expect("requestId").to_string();
+    let ans2 = guest
+        .call(
+            "view.answerFileChooser",
+            json!({
+                "view": 1,
+                "requestId": req2,
+                "files": [
+                    {"name": "a.txt", "mime": "text/plain", "dataB64": "b25l"},
+                    {"name": "b.json", "mime": "application/json", "dataB64": "eyJ4IjoxfQ=="},
+                ],
+            }),
+        )
+        .expect("answer multi");
+    assert_eq!(ans2["count"], json!(2), "{ans2}");
+    wait_eval_contains(
+        &guest,
+        1,
+        "window.res",
+        "multi:a.txt|text/plain|one;b.json|application/json|{\"x\":1}",
+    );
+
+    let before_cancel = guest.events().len();
+    guest
+        .call("input.tap", json!({"view": 1, "x": 100.0, "y": 850.0}))
+        .expect("tap cancel");
+    wait_for("cancel chooser", Duration::from_secs(5), || {
+        guest
+            .events()
+            .into_iter()
+            .skip(before_cancel)
+            .any(|ev| ev["event"] == json!("fileChooser.open"))
+    });
+    let ev3 = guest
+        .events()
+        .into_iter()
+        .skip(before_cancel)
+        .find(|ev| ev["event"] == json!("fileChooser.open"))
+        .expect("ev3");
+    let req3 = ev3["requestId"].as_str().expect("requestId").to_string();
+    let ans3 = guest
+        .call(
+            "view.answerFileChooser",
+            json!({"view": 1, "requestId": req3, "files": []}),
+        )
+        .expect("answer cancel");
+    assert_eq!(ans3["cancelled"], json!(true), "{ans3}");
+    wait_eval_contains(&guest, 1, "window.res", "cancelled:0");
+
+    let err = guest
+        .call(
+            "view.answerFileChooser",
+            json!({"view": 1, "requestId": req3, "files": []}),
+        )
+        .expect_err("reused requestId must fail");
+    assert_eq!(err["code"], json!("BAD_REQUEST"), "{err}");
+    teardown(root, guest, g);
+}
+
+#[test]
+fn geolocation_requests_deliver_fixes_watches_and_errors() {
+    if !require_w2_engine("geolocation_requests_deliver_fixes_watches_and_errors") {
+        return;
+    }
+    let (root, g, guest) = setup("geolocation");
+    guest
+        .call("view.settings", json!({"view": 1, "settings": {"javascriptEnabled": true}}))
+        .expect("settings");
+    let html = r#"<!doctype html><body><script>
+window.log = [];
+window.askOne = () => {
+  navigator.geolocation.getCurrentPosition(
+    p => window.log.push('pos:' + p.coords.latitude.toFixed(4) + ',' + p.coords.longitude.toFixed(4) + ':' + p.coords.accuracy),
+    e => window.log.push('err:' + e.code + ':' + e.message)
+  );
+};
+window.startWatch = () => {
+  window.wid = navigator.geolocation.watchPosition(
+    p => window.log.push('watch:' + p.coords.latitude.toFixed(4) + ',' + p.coords.longitude.toFixed(4)),
+    e => window.log.push('werr:' + e.code)
+  );
+  return window.wid;
+};
+window.stopWatch = () => { navigator.geolocation.clearWatch(window.wid); };
+</script></body>"#;
+    guest
+        .call(
+            "view.loadData",
+            json!({
+                "view": 1, "mime": "text/html", "encoding": "utf8",
+                "baseUrl": "https://geo.example.invalid/page",
+                "data": html,
+            }),
+        )
+        .expect("loadData");
+
+    eval(&guest, "window.askOne(); 'asked'");
+    let ev1 = guest
+        .wait_event("geolocation.request", Duration::from_secs(5))
+        .expect("geo req 1");
+    assert_eq!(ev1["origin"], json!("https://geo.example.invalid"), "{ev1}");
+    assert_eq!(ev1["secure"], json!(true), "{ev1}");
+    assert_eq!(ev1["watch"], json!(false), "{ev1}");
+    let id1 = ev1["requestId"].as_i64().expect("id1");
+    guest
+        .call(
+            "view.answerGeolocation",
+            json!({"view": 1, "requestId": id1, "ok": false, "code": 1, "message": "denied"}),
+        )
+        .expect("deny geo");
+    wait_eval_contains(&guest, 1, "window.log.join('|')", "err:1:denied");
+
+    let before_watch = guest.events().len();
+    eval(&guest, "String(window.startWatch())");
+    wait_for("watch request", Duration::from_secs(5), || {
+        guest
+            .events()
+            .into_iter()
+            .skip(before_watch)
+            .any(|ev| ev["event"] == json!("geolocation.request"))
+    });
+    let ev2 = guest
+        .events()
+        .into_iter()
+        .skip(before_watch)
+        .find(|ev| ev["event"] == json!("geolocation.request"))
+        .expect("ev2");
+    assert_eq!(ev2["watch"], json!(true), "{ev2}");
+    let id2 = ev2["requestId"].as_i64().expect("id2");
+    guest
+        .call(
+            "view.answerGeolocation",
+            json!({"view": 1, "requestId": id2, "ok": true, "keep": true, "latitude": 37.4220, "longitude": -122.0841, "accuracy": 4.0}),
+        )
+        .expect("fix 1");
+    wait_eval_contains(&guest, 1, "window.log.join('|')", "watch:37.4220,-122.0841");
+    guest
+        .call(
+            "view.answerGeolocation",
+            json!({"view": 1, "requestId": id2, "ok": true, "keep": true, "latitude": 37.4230, "longitude": -122.0850, "accuracy": 3.0}),
+        )
+        .expect("fix 2");
+    wait_eval_contains(&guest, 1, "window.log.join('|')", "watch:37.4230,-122.0850");
+
+    let before_cancel = guest.events().len();
+    eval(&guest, "window.stopWatch(); 'stopped'");
+    wait_for("watch cancel", Duration::from_secs(5), || {
+        guest
+            .events()
+            .into_iter()
+            .skip(before_cancel)
+            .any(|ev| ev["event"] == json!("geolocation.cancel") && ev["requestId"] == json!(id2))
+    });
+    teardown(root, guest, g);
+}
+
+#[test]
+fn permission_request_get_user_media_distinguishes_deny_and_grant() {
+    if !require_w2_engine("permission_request_get_user_media_distinguishes_deny_and_grant") {
+        return;
+    }
+    let (root, g, guest) = setup("permissions");
+    guest
+        .call("view.settings", json!({"view": 1, "settings": {"javascriptEnabled": true}}))
+        .expect("settings");
+    let html = r#"<!doctype html><body><script>
+window.out = [];
+window.ask = (tag, constraints) => {
+  navigator.mediaDevices.getUserMedia(constraints).then(
+    () => window.out.push(tag + ':stream'),
+    e => window.out.push(tag + ':' + e.name)
+  );
+};
+</script></body>"#;
+    guest
+        .call(
+            "view.loadData",
+            json!({
+                "view": 1, "mime": "text/html", "encoding": "utf8",
+                "baseUrl": "https://perm.example.invalid/page",
+                "data": html,
+            }),
+        )
+        .expect("loadData");
+
+    eval(&guest, "window.ask('deny', {audio: true, video: true}); 'asked'");
+    let ev1 = guest
+        .wait_event("permission.request", Duration::from_secs(5))
+        .expect("perm req 1");
+    assert_eq!(ev1["origin"], json!("https://perm.example.invalid"), "{ev1}");
+    assert_eq!(
+        ev1["resources"],
+        json!([
+            "android.webkit.resource.AUDIO_CAPTURE",
+            "android.webkit.resource.VIDEO_CAPTURE",
+        ]),
+        "{ev1}"
+    );
+    let id1 = ev1["requestId"].as_i64().expect("id1");
+    guest
+        .call("view.answerPermission", json!({"view": 1, "requestId": id1, "granted": false}))
+        .expect("deny perm");
+    wait_eval_contains(&guest, 1, "window.out.join('|')", "deny:NotAllowedError");
+
+    let before_grant = guest.events().len();
+    eval(&guest, "window.ask('grant', {video: true}); 'asked'");
+    wait_for("perm req 2", Duration::from_secs(5), || {
+        guest
+            .events()
+            .into_iter()
+            .skip(before_grant)
+            .any(|ev| ev["event"] == json!("permission.request"))
+    });
+    let ev2 = guest
+        .events()
+        .into_iter()
+        .skip(before_grant)
+        .find(|ev| ev["event"] == json!("permission.request"))
+        .expect("ev2");
+    assert_eq!(
+        ev2["resources"],
+        json!(["android.webkit.resource.VIDEO_CAPTURE"]),
+        "{ev2}"
+    );
+    let id2 = ev2["requestId"].as_i64().expect("id2");
+    guest
+        .call("view.answerPermission", json!({"view": 1, "requestId": id2, "granted": true}))
+        .expect("grant perm");
+    wait_eval_contains(&guest, 1, "window.out.join('|')", "grant:NotFoundError");
+    teardown(root, guest, g);
+}
+
+#[test]
+fn fullscreen_enter_exit_and_unsupported_rejection() {
+    if !require_w2_engine("fullscreen_enter_exit_and_unsupported_rejection") {
+        return;
+    }
+    let (root, g, guest) = setup("fullscreen");
+    guest
+        .call("view.settings", json!({"view": 1, "settings": {"javascriptEnabled": true}}))
+        .expect("settings");
+    let html = r#"<!doctype html><body style='margin:0'>
+<div id=box style='width:300px;height:120px;background:#222;color:#fff'>
+  <button id=go style='width:300px;height:120px' onclick="box.requestFullscreen().then(()=>{window.fs='entered'},e=>{window.fs='err:'+e.name})">Go Full</button>
+</div>
+<script>
+window.fs = 'idle';
+document.addEventListener('fullscreenchange', () => {
+  window.fsState = document.fullscreenElement ? document.fullscreenElement.id : 'none';
+});
+</script></body>"#;
+    guest
+        .call(
+            "view.loadData",
+            json!({"view": 1, "mime": "text/html", "encoding": "utf8", "data": html}),
+        )
+        .expect("loadData");
+    guest.render(1);
+
+    guest
+        .call("input.tap", json!({"view": 1, "x": 100.0, "y": 80.0}))
+        .expect("tap go full");
+    guest
+        .wait_event("fullscreen.enter", Duration::from_secs(5))
+        .expect("fullscreen.enter");
+    guest.render(1);
+    wait_eval_contains(&guest, 1, "window.fsState || ''", "box");
+
+    let before_exit = guest.events().len();
+    let reply = guest
+        .call("view.exitFullscreen", json!({"view": 1}))
+        .expect("exitFullscreen");
+    assert_eq!(reply["exited"], json!(true), "{reply}");
+    wait_for("fullscreen.exit", Duration::from_secs(5), || {
+        guest
+            .events()
+            .into_iter()
+            .skip(before_exit)
+            .any(|ev| ev["event"] == json!("fullscreen.exit"))
+    });
+    guest.render(1);
+    wait_eval_contains(&guest, 1, "window.fsState || ''", "none");
+
+    guest
+        .call("view.setFullscreenSupported", json!({"view": 1, "supported": false}))
+        .expect("disable fullscreen");
+    assert_eq!(eval(&guest, "String(document.fullscreenEnabled)"), "false");
+    guest
+        .call("input.tap", json!({"view": 1, "x": 100.0, "y": 80.0}))
+        .expect("tap when unsupported");
+    wait_eval_contains(&guest, 1, "window.fs", "err:TypeError");
+    teardown(root, guest, g);
+}
+
+#[test]
+fn http_auth_challenges_retry_proceed_and_cancel() {
+    if !require_w2_engine("http_auth_challenges_retry_proceed_and_cancel") {
+        return;
+    }
+    let (root, g, guest) = setup("http-auth");
+    let guest = Arc::new(guest);
+    let server = HttpServer::start();
+    guest
+        .call("view.settings", json!({"view": 1, "settings": {"javascriptEnabled": true}}))
+        .expect("settings");
+    guest
+        .call("view.setHttpAuthEnabled", json!({"view": 1, "enabled": true}))
+        .expect("enable http auth");
+
+    let url = server.url("/auth-secret");
+    let guest_nav = Arc::clone(&guest);
+    let url_clone = url.clone();
+    let loader = std::thread::spawn(move || {
+        guest_nav.call("view.loadUrl", json!({"view": 1, "url": url_clone}))
+    });
+
+    let ev1 = guest
+        .wait_event("http.authRequired", Duration::from_secs(5))
+        .expect("auth challenge 1");
+    assert_eq!(ev1["host"], json!("127.0.0.1"), "{ev1}");
+    assert_eq!(ev1["realm"], json!("TestRealm"), "{ev1}");
+    assert_eq!(ev1["firstAttempt"], json!(true), "{ev1}");
+    let req1 = ev1["requestId"].as_str().expect("req1").to_string();
+    let before_retry = guest.events().len();
+    guest
+        .call(
+            "view.answerHttpAuth",
+            json!({"view": 1, "requestId": req1, "action": "proceed", "username": "ada", "password": "wrong"}),
+        )
+        .expect("wrong creds");
+
+    wait_for("auth challenge 2", Duration::from_secs(5), || {
+        guest
+            .events()
+            .into_iter()
+            .skip(before_retry)
+            .any(|ev| ev["event"] == json!("http.authRequired"))
+    });
+    let ev2 = guest
+        .events()
+        .into_iter()
+        .skip(before_retry)
+        .find(|ev| ev["event"] == json!("http.authRequired"))
+        .expect("ev2");
+    assert_eq!(ev2["firstAttempt"], json!(false), "{ev2}");
+    let req2 = ev2["requestId"].as_str().expect("req2").to_string();
+    guest
+        .call(
+            "view.answerHttpAuth",
+            json!({"view": 1, "requestId": req2, "action": "proceed", "username": "ada", "password": "secret"}),
+        )
+        .expect("right creds");
+    loader.join().expect("loader").expect("load ok");
+    assert_eq!(eval(&guest, "document.body.innerText"), "auth ok");
+
+    let cancel_url = server.url("/auth-cancel");
+    let before_cancel = guest.events().len();
+    let guest_cancel = Arc::clone(&guest);
+    let cancel_loader = std::thread::spawn(move || {
+        guest_cancel.call("view.loadUrl", json!({"view": 1, "url": cancel_url}))
+    });
+    wait_for("cancel auth challenge", Duration::from_secs(5), || {
+        guest
+            .events()
+            .into_iter()
+            .skip(before_cancel)
+            .any(|ev| ev["event"] == json!("http.authRequired"))
+    });
+    let ev3 = guest
+        .events()
+        .into_iter()
+        .skip(before_cancel)
+        .find(|ev| ev["event"] == json!("http.authRequired"))
+        .expect("ev3");
+    let req3 = ev3["requestId"].as_str().expect("req3").to_string();
+    guest
+        .call(
+            "view.answerHttpAuth",
+            json!({"view": 1, "requestId": req3, "action": "cancel"}),
+        )
+        .expect("cancel auth");
+    cancel_loader.join().expect("cancel loader").expect("401 loaded");
+    assert_eq!(eval(&guest, "document.body.innerText"), "auth 401");
+    drop(guest);
+    let _ = std::fs::remove_dir_all(&root);
+    drop(g);
+}
+
+#[test]
+fn ssl_error_reports_certificate_proceed_and_cancel() {
+    if !require_w2_engine("ssl_error_reports_certificate_proceed_and_cancel") {
+        return;
+    }
+    let (root, g, guest) = setup("ssl-error");
+    let guest = Arc::new(guest);
+    let key_path = root.join("key.pem");
+    let cert_path = root.join("cert.pem");
+    let gen = std::process::Command::new("openssl")
+        .args([
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", key_path.to_str().unwrap(),
+            "-out", cert_path.to_str().unwrap(),
+            "-days", "1", "-subj", "/CN=engine-tls.invalid",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("openssl");
+    assert!(gen.success(), "openssl failed");
+    let script = r#"
+const https = require('https');
+const fs = require('fs');
+const srv = https.createServer({
+  key: fs.readFileSync(process.argv[1]),
+  cert: fs.readFileSync(process.argv[2]),
+}, (req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' });
+  res.end('<!doctype html><body>tls-engine-ok</body>');
+});
+srv.listen(0, '127.0.0.1', () => {
+  process.stdout.write(String(srv.address().port) + '\n');
+});
+"#;
+    let mut tls_child = std::process::Command::new("node")
+        .arg("-e")
+        .arg(script)
+        .arg(&key_path)
+        .arg(&cert_path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn local tls server");
+    let mut stdout_reader = std::io::BufReader::new(tls_child.stdout.take().expect("stdout"));
+    let mut port_line = String::new();
+    std::io::BufRead::read_line(&mut stdout_reader, &mut port_line).expect("read tls port");
+    let tls_port: u16 = port_line.trim().parse().expect("valid tls port");
+    guest
+        .call("view.settings", json!({"view": 1, "settings": {"javascriptEnabled": true}}))
+        .expect("settings");
+    guest
+        .call("view.setSslErrorEnabled", json!({"view": 1, "enabled": true}))
+        .expect("enable ssl errors");
+
+    let cancel_url = format!("https://127.0.0.1:{tls_port}/cancel");
+    let guest_cancel = Arc::clone(&guest);
+    let cancel_url_clone = cancel_url.clone();
+    let cancel_nav = std::thread::spawn(move || {
+        guest_cancel.call("view.loadUrl", json!({"view": 1, "url": cancel_url_clone}))
+    });
+    let ev1 = guest
+        .wait_event("ssl.error", Duration::from_secs(5))
+        .expect("ssl.error 1");
+    assert_eq!(ev1["errorType"], json!("ERR_CERT_AUTHORITY_INVALID"), "{ev1}");
+    assert_eq!(ev1["url"], json!(cancel_url), "{ev1}");
+    let cert_b64 = ev1["certB64"].as_str().expect("certB64 must be present");
+    assert!(cert_b64.len() > 100, "certB64 too short: {cert_b64}");
+    let id1 = ev1["eventId"].as_i64().expect("eventId 1");
+    guest
+        .call("view.answerSslError", json!({"view": 1, "eventId": id1, "action": "cancel"}))
+        .expect("cancel ssl");
+    let cancel_err = cancel_nav
+        .join()
+        .expect("cancel nav thread")
+        .expect_err("cancelled TLS load must fail");
+    assert!(
+        cancel_err["code"] == json!("NAVIGATION_ABORTED")
+            || cancel_err["code"] == json!("NAVIGATION_FAILED"),
+        "{cancel_err}"
+    );
+
+    let ok_url = format!("https://127.0.0.1:{tls_port}/ok");
+    let before_ok = guest.events().len();
+    let guest_ok = Arc::clone(&guest);
+    let ok_url_clone = ok_url.clone();
+    let ok_nav = std::thread::spawn(move || {
+        guest_ok.call("view.loadUrl", json!({"view": 1, "url": ok_url_clone}))
+    });
+    wait_for("ssl.error 2", Duration::from_secs(5), || {
+        guest
+            .events()
+            .into_iter()
+            .skip(before_ok)
+            .any(|ev| ev["event"] == json!("ssl.error"))
+    });
+    let ev2 = guest
+        .events()
+        .into_iter()
+        .skip(before_ok)
+        .find(|ev| ev["event"] == json!("ssl.error"))
+        .expect("ev2");
+    assert_eq!(ev2["url"], json!(ok_url), "{ev2}");
+    let id2 = ev2["eventId"].as_i64().expect("eventId 2");
+    guest
+        .call("view.answerSslError", json!({"view": 1, "eventId": id2, "action": "proceed"}))
+        .expect("proceed ssl");
+    ok_nav.join().expect("ok nav thread").expect("proceeded TLS load ok");
+    assert_eq!(eval(&guest, "document.body.innerText"), "tls-engine-ok");
+
+    let _ = tls_child.kill();
+    let _ = tls_child.wait();
+    drop(guest);
+    let _ = std::fs::remove_dir_all(&root);
+    drop(g);
+}
+
+#[test]
+fn page_icons_emit_favicon_and_touch_icon_events() {
+    if !require_w2_engine("page_icons_emit_favicon_and_touch_icon_events") {
+        return;
+    }
+    let (root, g, guest) = setup("icons");
+    let server = HttpServer::start();
+    guest
+        .call(
+            "view.settings",
+            json!({"view": 1, "settings": {"javascriptEnabled": true}}),
+        )
+        .expect("settings");
+    let page = server.url("/icon-declared");
+    guest
+        .call("view.loadUrl", json!({"view": 1, "url": page}))
+        .expect("load declared icon page");
+    wait_for("closed page touch icons", Duration::from_secs(5), || {
+        let evs = guest.events();
+        let has_regular = evs.iter().any(|ev| {
+            ev["event"] == json!("page.touchIcon")
+                && ev["url"] == json!(server.url("/declared-touch.png"))
+                && ev["precomposed"] == json!(false)
+        });
+        let has_pre = evs.iter().any(|ev| {
+            ev["event"] == json!("page.touchIcon")
+                && ev["url"] == json!(server.url("/declared-pre.png"))
+                && ev["precomposed"] == json!(true)
+        });
+        has_regular && has_pre
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !guest
+            .events()
+            .iter()
+            .any(|ev| ev["event"] == json!("page.icon")),
+        "a page with a declared icon must not emit page.icon before the icon database opens"
+    );
+    assert_eq!(
+        server.count_path("/declared-icon.png"),
+        0,
+        "a declared icon must make no network request before the icon database opens"
+    );
+    assert_eq!(
+        server.count_path("/declared-touch.png"),
+        0,
+        "touch icon links make no network request"
+    );
+    guest
+        .call(
+            "view.setIconDownloads",
+            json!({"view": 1, "enabled": true}),
+        )
+        .expect("enable icon downloads");
+    let opened_page = server.url("/icon-declared?open=1");
+    guest
+        .call("view.loadUrl", json!({"view": 1, "url": opened_page}))
+        .expect("load declared icon page after open");
+    let icon = guest
+        .wait_event("page.icon", Duration::from_secs(5))
+        .expect("page.icon");
+    assert!(
+        icon["dataB64"].as_str().is_some_and(|s| s.len() > 20),
+        "{icon}"
+    );
+    assert_eq!(icon["url"], json!(server.url("/declared-icon.png")));
+    assert!(
+        server.count_path("/declared-icon.png") >= 1,
+        "an opened icon database downloads the declared icon"
+    );
+    wait_for("opened page touch icons", Duration::from_secs(5), || {
+        let evs = guest.events();
+        let touch_count = evs
+            .iter()
+            .filter(|ev| {
+                ev["event"] == json!("page.touchIcon")
+                    && ev["url"] == json!(server.url("/declared-touch.png"))
+                    && ev["precomposed"] == json!(false)
+            })
+            .count();
+        let pre_count = evs
+            .iter()
+            .filter(|ev| {
+                ev["event"] == json!("page.touchIcon")
+                    && ev["url"] == json!(server.url("/declared-pre.png"))
+                    && ev["precomposed"] == json!(true)
+            })
+            .count();
+        touch_count >= 2 && pre_count >= 2
+    });
+    teardown(root, guest, g);
+}
+
+#[test]
+fn timers_pause_every_view_of_a_session_and_resume() {
+    if !require_w2_engine("timers_pause_every_view_of_a_session_and_resume") {
+        return;
+    }
+    let shared = Shared::start("timers");
+    for guest in [&shared.a, &shared.b] {
+        guest
+            .call(
+                "view.settings",
+                json!({"view": 1, "settings": {"javascriptEnabled": true, "domStorageEnabled": true}}),
+            )
+            .expect("settings");
+    }
+    let load_page = |guest: &WireGuest, view: i64, tag: &str| {
+        let html = format!(
+            "<!doctype html><body><div id=out>timers {tag}</div><script>\
+             window.tag='{tag}'; window.ticks=0; window.one=0;\
+             setInterval(()=>{{window.ticks++;}}, 20);\
+             setTimeout(()=>{{window.one=1;}}, 400);\
+             </script></body>"
+        );
+        guest
+            .call(
+                "view.loadData",
+                json!({
+                    "view": view,
+                    "mime": "text/html",
+                    "encoding": "utf8",
+                    "data": html,
+                }),
+            )
+            .unwrap_or_else(|e| panic!("load timers page {tag}: {e}"));
+        wait_eval_contains(guest, view, "String(window.tag || '')", tag);
+    };
+    load_page(&shared.a, 1, "a1");
+    load_page(&shared.b, 1, "b1");
+    wait_eval_contains(&shared.a, 1, "window.ticks > 0 ? 'yes' : 'no'", "yes");
+    wait_eval_contains(&shared.b, 1, "window.ticks > 0 ? 'yes' : 'no'", "yes");
+    assert_eq!(eval_view(&shared.a, 1, "String(window.one)"), "0");
+    let b_mark: i64 = eval_view(&shared.b, 1, "String(window.ticks)")
+        .parse()
+        .expect("B ticks");
+    let paused = shared
+        .a
+        .call("session.setTimersPaused", json!({"paused": true}))
+        .expect("pause A timers");
+    assert_eq!(paused, json!({"paused": true, "views": 1}));
+    let a_mark: i64 = eval_view(&shared.a, 1, "String(window.ticks)")
+        .parse()
+        .expect("A ticks");
+    std::thread::sleep(Duration::from_millis(300));
+    let a_after: i64 = eval_view(&shared.a, 1, "String(window.ticks)")
+        .parse()
+        .expect("A ticks after pause");
+    assert_eq!(a_after, a_mark, "A timers must stop while paused");
+    assert_eq!(
+        eval_view(&shared.a, 1, "String(window.one)"),
+        "0",
+        "A pending timeout must not fire while paused"
+    );
+    let b_after: i64 = eval_view(&shared.b, 1, "String(window.ticks)")
+        .parse()
+        .expect("B ticks after pause");
+    assert!(
+        b_after > b_mark,
+        "another Session must keep its timers running while A is paused"
+    );
+
+    load_page(&shared.a, 1, "a2");
+    shared
+        .a
+        .call(
+            "view.create",
+            json!({"view": 2, "width": 1080, "height": 2400, "density": 2.625}),
+        )
+        .expect("create A view 2");
+    shared
+        .a
+        .call(
+            "view.settings",
+            json!({"view": 2, "settings": {"javascriptEnabled": true}}),
+        )
+        .expect("A view 2 settings");
+    load_page(&shared.a, 2, "a3");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        eval_view(&shared.a, 1, "String(window.ticks) + ':' + String(window.one)"),
+        "0:0",
+        "a page loaded into an existing view while paused must stay paused"
+    );
+    assert_eq!(
+        eval_view(&shared.a, 2, "String(window.ticks) + ':' + String(window.one)"),
+        "0:0",
+        "a new view created and loaded while paused must stay paused"
+    );
+    let again = shared
+        .a
+        .call("session.setTimersPaused", json!({"paused": true}))
+        .expect("pause A timers again");
+    assert_eq!(again, json!({"paused": true, "views": 2}));
+    let resumed = shared
+        .a
+        .call("session.setTimersPaused", json!({"paused": false}))
+        .expect("resume A timers");
+    assert_eq!(resumed, json!({"paused": false, "views": 2}));
+    wait_for("A view 1 timers resume", Duration::from_secs(2), || {
+        eval_view(&shared.a, 1, "String(window.ticks)") != "0"
+    });
+    wait_for("A view 2 timers and timeout resume", Duration::from_secs(2), || {
+        eval_view(&shared.a, 2, "String(window.ticks)") != "0"
+            && eval_view(&shared.a, 2, "String(window.one)") == "1"
+    });
+    assert_eq!(eval_view(&shared.a, 2, "window.tag"), "a3");
+    shared.finish();
+}
+
+#[test]
+fn timers_shim_matches_plain_engine_and_stays_hidden() {
+    if !require_w2_engine("timers_shim_matches_plain_engine_and_stays_hidden") {
+        return;
+    }
+    let server = HttpServer::start();
+    let (root, g, guest) = setup("timer-facts");
+    guest
+        .call(
+            "view.settings",
+            json!({"view": 1, "settings": {"javascriptEnabled": true}}),
+        )
+        .expect("settings");
+    guest
+        .call(
+            "view.loadUrl",
+            json!({"view": 1, "url": server.url("/timer-facts")}),
+        )
+        .expect("load timer facts");
+    let mut acos_facts: Option<Value> = None;
+    wait_for("acos timer facts", Duration::from_secs(10), || {
+        let text = eval(
+            &guest,
+            "window.__acosFacts ? JSON.stringify(window.__acosFacts) : ''",
+        );
+        match serde_json::from_str::<Value>(&text) {
+            Ok(value) if value.is_object() => {
+                acos_facts = Some(value);
+                true
+            }
+            _ => false,
+        }
+    });
+    let acos_facts = acos_facts.expect("acos facts");
+    let hidden = eval(
+        &guest,
+        "JSON.stringify({keys: Object.keys(window).filter((k) => k === '__acosSetTimersPaused' || k === '__acosTimersPaused'), marker: '__acosTimersPaused' in window, desc: (() => { const d = Object.getOwnPropertyDescriptor(window, '__acosSetTimersPaused'); return d ? {writable: d.writable, enumerable: d.enumerable, configurable: d.configurable} : null; })()})",
+    );
+    let hidden: Value = serde_json::from_str(&hidden).expect("hidden facts json");
+    assert_eq!(hidden["keys"], json!([]), "{hidden}");
+    assert_eq!(hidden["marker"], json!(false), "{hidden}");
+    assert_eq!(
+        hidden["desc"],
+        json!({"writable": false, "enumerable": false, "configurable": false}),
+        "{hidden}"
+    );
+
+    let cache = EngineCache::default_cache();
+    let bin = cache.ensure().expect("engine install");
+    let profile_root = scratch("timer-facts-bare").join("profiles");
+    let profile = ProfileDir::create(&profile_root).expect("profile");
+    let mut cmd = std::process::Command::new(&bin);
+    cmd.args(engine_args(profile.path()));
+    let cdp = CdpClient::spawn(cmd).expect("spawn engine");
+    let created = cdp
+        .call(
+            "Target.createTarget",
+            json!({"url": "about:blank"}),
+            None,
+            Duration::from_secs(10),
+        )
+        .expect("create target");
+    let target = created["targetId"].as_str().expect("target id").to_string();
+    let attached = cdp
+        .call(
+            "Target.attachToTarget",
+            json!({"targetId": target, "flatten": true}),
+            None,
+            Duration::from_secs(10),
+        )
+        .expect("attach target");
+    let session = attached["sessionId"]
+        .as_str()
+        .expect("session id")
+        .to_string();
+    cdp.call(
+        "Page.navigate",
+        json!({"url": server.url("/timer-facts")}),
+        Some(&session),
+        Duration::from_secs(10),
+    )
+    .expect("navigate raw target");
+    let mut raw_facts: Option<Value> = None;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let reply = cdp
+            .call(
+                "Runtime.evaluate",
+                json!({
+                    "expression": "window.__acosFacts ? JSON.stringify(window.__acosFacts) : ''",
+                    "returnByValue": true,
+                }),
+                Some(&session),
+                Duration::from_secs(10),
+            )
+            .expect("evaluate raw target");
+        if let Some(text) = reply.pointer("/result/value").and_then(Value::as_str) {
+            if let Ok(value) = serde_json::from_str::<Value>(text) {
+                if value.is_object() {
+                    raw_facts = Some(value);
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    cdp.shutdown();
+    let _ = std::fs::remove_dir_all(&profile_root);
+    let raw_facts = raw_facts.expect("raw engine timer facts");
+    assert_eq!(acos_facts, raw_facts);
+    assert_eq!(acos_facts["hasPauseMarker"], json!(false));
+    assert_eq!(acos_facts["cspStringRan"], json!(false));
+    assert_eq!(acos_facts["handlerStringRan"], json!(false));
+    assert_eq!(acos_facts["delaysFired"]["wrap"], json!(true));
+    assert_eq!(acos_facts["delaysFired"]["obj"], json!(true));
+    assert_eq!(acos_facts["conversion"]["toString"], json!(1));
+    assert_eq!(acos_facts["strictThis"], json!(true));
+    assert_eq!(acos_facts["nested"], json!(1));
+    assert_eq!(acos_facts["intervalRan"], json!(true));
+    assert_eq!(acos_facts["intervalStopped"], json!(true));
+    assert_eq!(acos_facts["hasBoom"], json!(true));
     teardown(root, guest, g);
 }

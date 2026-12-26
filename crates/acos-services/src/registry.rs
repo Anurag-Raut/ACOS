@@ -159,6 +159,11 @@ pub const NAMES: &[(&str, &str)] = &[
         "appwidget",
         "com.android.internal.appwidget.IAppWidgetService",
     ),
+    ("deviceidle", "android.os.IDeviceIdleController"),
+    (
+        "device_identifiers",
+        "android.os.IDeviceIdentifiersPolicyService",
+    ),
 ];
 
 /// Names in [`NAMES`] that are backed by an **aux** binder rather than a service
@@ -225,6 +230,8 @@ pub struct LiveHandles {
     pub picker: std::sync::Arc<std::sync::Mutex<crate::picker_provider::PickerRegistry>>,
     pub shared: std::sync::Arc<std::sync::Mutex<crate::shared_storage::SharedStorage>>,
     pub uimode: std::sync::Arc<std::sync::Mutex<crate::declared::UiModeState>>,
+    /// Session URI permission grant table (`IUriGrantsManager`).
+    pub uri_grants: std::sync::Arc<std::sync::Mutex<crate::uri_grants::UriGrantStore>>,
 }
 
 /// Install the standard ACOS service set on `host`.
@@ -393,6 +400,7 @@ pub fn install_with_handles_and_insets(
     // Zero guest processes and zero allocations until a file is actually picked.
     let picker = Arc::new(Mutex::new(crate::picker_provider::PickerRegistry::new()));
     let shared = Arc::new(Mutex::new(crate::shared_storage::SharedStorage::default()));
+    let uri_grants = Arc::new(Mutex::new(crate::uri_grants::UriGrantStore::new()));
     let atms = Arc::new(Mutex::new(atms_state));
     // The handles a live session drives: the same input producer the window
     // sessions use, the compositor state, the window state, the intent capture
@@ -408,6 +416,7 @@ pub fn install_with_handles_and_insets(
         picker: Arc::clone(&picker),
         shared: Arc::clone(&shared),
         uimode: Arc::clone(&uimode),
+        uri_grants: Arc::clone(&uri_grants),
     };
     host.set_capability_prompts(Arc::clone(&prompts));
     host.set_picker_registry(Arc::clone(&picker));
@@ -750,6 +759,24 @@ pub fn install_with_handles_and_insets(
         crate::extras::RESTRICTIONS_DESCRIPTOR,
         Box::new(crate::extras::RestrictionsService::new()),
     );
+    host.register_dynamic_named(
+        "deviceidle",
+        crate::extras::DEVICEIDLE_DESCRIPTOR,
+        Box::new(crate::extras::DeviceIdleService::new()),
+    );
+    host.register_dynamic_named(
+        "device_identifiers",
+        crate::extras::DEVICE_IDENTIFIERS_DESCRIPTOR,
+        Box::new(crate::extras::DeviceIdentifiersService::new()),
+    );
+    host.register_dynamic_named(
+        "uri_grants",
+        crate::uri_grants::DESCRIPTOR,
+        Box::new(crate::uri_grants::UriGrantsService::with_store(
+            Arc::clone(&pms_shared),
+            Arc::clone(&uri_grants),
+        )),
+    );
     let contentservice = Arc::clone(&settings);
     let content_shared = Arc::clone(&shared);
     host.register("content", "android.content.IContentService", move |_w| {
@@ -990,6 +1017,17 @@ pub fn install_with_handles_and_insets(
         "com.android.server.am.ContentProviderConnection",
         Box::new(crate::provider::ProviderConnectionService),
     );
+    let external_storage_binder = host.register_dynamic(
+        crate::picker_provider::CONTENT_PROVIDER_DESCRIPTOR,
+        Box::new(crate::external_storage::ExternalStorageProviderService::new(
+            Arc::clone(&shared),
+            Arc::clone(&picker),
+        )),
+    );
+    let external_storage_connection = host.register_dynamic(
+        "com.android.server.am.ContentProviderConnection",
+        Box::new(crate::provider::ProviderConnectionService),
+    );
     // Serve `settings` and `com.acos.picker` from the provider registry:
     // `IActivityManager.getContentProvider` answers with these binders.
     if let Ok(mut state) = atms.lock() {
@@ -1042,6 +1080,22 @@ pub fn install_with_handles_and_insets(
                 init_order: 0,
                 binder: media_binder.0,
                 connection: media_connection.0,
+                no_release_needed: false,
+            });
+        state
+            .provider_registry
+            .register(crate::provider::ProviderEntry {
+                authority: crate::picker_provider::EXTERNAL_STORAGE_AUTHORITY.into(),
+                package: crate::external_storage::EXTERNAL_STORAGE_PACKAGE.into(),
+                class: crate::external_storage::EXTERNAL_STORAGE_CLASS.into(),
+                process_name: crate::external_storage::EXTERNAL_STORAGE_PROCESS.into(),
+                read_permission: String::new(),
+                write_permission: String::new(),
+                exported: true,
+                grant_uri_permissions: true,
+                init_order: 0,
+                binder: external_storage_binder.0,
+                connection: external_storage_connection.0,
                 no_release_needed: false,
             });
     }

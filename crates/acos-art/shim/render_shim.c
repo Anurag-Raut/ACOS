@@ -33,14 +33,18 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
+#include <stdatomic.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #ifndef __NR_memfd_create
@@ -58,9 +62,183 @@
         dprintf(2, "\n");             \
     } while (0)
 
+static int acos_translated_process(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* v = getenv("ACOSLAUNCH_TRANSLATED");
+        cached = v != NULL && v[0] == '1' && v[1] == '\0';
+    }
+    return cached;
+}
+
+extern void* __loader_dlsym(void*, const char*, const void*);
+
+static void* acos_handle(const char* soname, const char* path) {
+    void* h = dlopen(soname, RTLD_LAZY | RTLD_NOLOAD);
+    if (h == NULL) h = dlopen(path, RTLD_LAZY | RTLD_GLOBAL);
+    return h;
+}
+
+static int acos_extension_blocked(const char* token, size_t len) {
+    static const char* blocked[] = {
+        "GL_ANGLE_base_vertex_base_instance",
+        "GL_ANGLE_multi_draw",
+        "GL_CHROMIUM_bind_uniform_location",
+    };
+    for (size_t i = 0; i < sizeof(blocked) / sizeof(blocked[0]); i++) {
+        if (strlen(blocked[i]) == len && memcmp(blocked[i], token, len) == 0) return 1;
+    }
+    return 0;
+}
+
+static const char* acos_filter_extensions(const char* ext) {
+    if (ext == NULL || !acos_translated_process()) return ext;
+    static __thread char out[16384];
+    size_t o = 0;
+    const char* p = ext;
+    while (*p != '\0') {
+        while (*p == ' ') p++;
+        if (*p == '\0') break;
+        const char* start = p;
+        while (*p != '\0' && *p != ' ') p++;
+        size_t len = (size_t)(p - start);
+        if (acos_extension_blocked(start, len)) continue;
+        if (o != 0 && o + 1 < sizeof(out)) out[o++] = ' ';
+        if (o + len >= sizeof(out)) break;
+        memcpy(out + o, start, len);
+        o += len;
+    }
+    out[o] = '\0';
+    return out;
+}
+
+typedef const unsigned char* (*acos_gl_get_string_fn)(unsigned int);
+typedef const unsigned char* (*acos_gl_get_string_i_fn)(unsigned int, unsigned int);
+typedef void (*acos_gl_get_integerv_fn)(unsigned int, int*);
+typedef void (*acos_egl_get_proc_fn)(const char*);
+typedef void* (*acos_egl_get_proc_symbol_fn)(const char*);
+
+static void* g_gles_handle;
+static void* g_egl_handle;
+static volatile int g_arm_bridge_ready;
+
+static const char* acos_redirect_path(const char* path) {
+    if (g_arm_bridge_ready && path != NULL && strcmp(path, "/proc/self/auxv") == 0) {
+        return "/data/arm64.auxv";
+    }
+    return path;
+}
+
+static void acos_load_gl_libraries(void) {
+    if (!acos_translated_process()) return;
+    g_gles_handle = acos_handle("libGLESv2.so", "/system/lib64/libGLESv2.so");
+    g_egl_handle = acos_handle("libEGL.so", "/system/lib64/libEGL.so");
+}
+
+static acos_gl_get_string_fn acos_real_gl_get_string(void) {
+    static acos_gl_get_string_fn fn;
+    if (fn == NULL && g_gles_handle != NULL) {
+        fn = (acos_gl_get_string_fn)__loader_dlsym(g_gles_handle, "glGetString", __builtin_return_address(0));
+    }
+    return fn;
+}
+
+static acos_gl_get_string_i_fn acos_real_gl_get_string_i(void) {
+    static acos_gl_get_string_i_fn fn;
+    if (fn == NULL && g_gles_handle != NULL) {
+        fn = (acos_gl_get_string_i_fn)__loader_dlsym(g_gles_handle, "glGetStringi", __builtin_return_address(0));
+    }
+    return fn;
+}
+
+static acos_gl_get_integerv_fn acos_real_gl_get_integerv(void) {
+    static acos_gl_get_integerv_fn fn;
+    if (fn == NULL && g_gles_handle != NULL) {
+        fn = (acos_gl_get_integerv_fn)__loader_dlsym(g_gles_handle, "glGetIntegerv", __builtin_return_address(0));
+    }
+    return fn;
+}
+
+static const unsigned char* acos_gl_get_string(unsigned int name) {
+    acos_gl_get_string_fn fn = acos_real_gl_get_string();
+    if (fn == NULL) return NULL;
+    const unsigned char* value = fn(name);
+    if (name == 0x1F03 && acos_translated_process()) {
+        return (const unsigned char*)acos_filter_extensions((const char*)value);
+    }
+    return value;
+}
+
+static const unsigned char* acos_gl_get_string_i(unsigned int name, unsigned int index) {
+    acos_gl_get_string_i_fn fn = acos_real_gl_get_string_i();
+    if (fn == NULL) return NULL;
+    if (name != 0x1F03 || !acos_translated_process()) return fn(name, index);
+    unsigned int real_index = 0;
+    unsigned int kept = 0;
+    for (;;) {
+        const unsigned char* value = fn(0x1F03, real_index);
+        if (value == NULL) return NULL;
+        if (!acos_extension_blocked((const char*)value, strlen((const char*)value))) {
+            if (kept == index) return value;
+            kept++;
+        }
+        real_index++;
+        if (real_index > 4096u) return NULL;
+    }
+}
+
+static void acos_gl_get_integerv(unsigned int name, int* data) {
+    acos_gl_get_integerv_fn fn = acos_real_gl_get_integerv();
+    if (fn == NULL) return;
+    fn(name, data);
+    if (name != 0x821D || data == NULL || !acos_translated_process()) return;
+    acos_gl_get_string_i_fn fn_i = acos_real_gl_get_string_i();
+    if (fn_i == NULL) return;
+    int blocked = 0;
+    for (unsigned int i = 0; i < (unsigned int)*data; i++) {
+        const unsigned char* value = fn_i(0x1F03, i);
+        if (value == NULL) break;
+        if (acos_extension_blocked((const char*)value, strlen((const char*)value))) blocked++;
+    }
+    *data -= blocked;
+}
+
+static acos_egl_get_proc_symbol_fn acos_real_egl_get_proc(void) {
+    static acos_egl_get_proc_symbol_fn fn;
+    if (fn == NULL && g_egl_handle != NULL) {
+        fn = (acos_egl_get_proc_symbol_fn)__loader_dlsym(g_egl_handle, "eglGetProcAddress", __builtin_return_address(0));
+    }
+    return fn;
+}
+
+static void* acos_egl_get_proc(const char* name) {
+    if (name != NULL && acos_translated_process()) {
+        if (strcmp(name, "glGetString") == 0) return (void*)acos_gl_get_string;
+        if (strcmp(name, "glGetStringi") == 0) return (void*)acos_gl_get_string_i;
+        if (strcmp(name, "glGetIntegerv") == 0) return (void*)acos_gl_get_integerv;
+    }
+    acos_egl_get_proc_symbol_fn fn = acos_real_egl_get_proc();
+    if (fn == NULL) return NULL;
+    return fn(name);
+}
+
+void* dlsym(void* handle, const char* symbol) {
+    if (symbol != NULL && acos_translated_process()) {
+        if (handle == g_gles_handle) {
+            if (strcmp(symbol, "glGetString") == 0) return (void*)acos_gl_get_string;
+            if (strcmp(symbol, "glGetStringi") == 0) return (void*)acos_gl_get_string_i;
+            if (strcmp(symbol, "glGetIntegerv") == 0) return (void*)acos_gl_get_integerv;
+        } else if (handle == g_egl_handle) {
+            if (strcmp(symbol, "eglGetProcAddress") == 0) return (void*)acos_egl_get_proc;
+        }
+    }
+    return __loader_dlsym(handle, symbol, __builtin_return_address(0));
+}
+
 // ------------------------------------------------------------------ (1) load
 
 __attribute__((constructor)) static void acosart_load_framework(void) {
+    acos_load_gl_libraries();
     const char* list = getenv("ACOSART_LOAD");
     if (list == NULL || *list == '\0') list = "libandroid_runtime.so:libhwui.so";
     char buf[4096];
@@ -133,7 +311,7 @@ int open(const char* path, int flags, ...) {
     va_start(ap, flags);
     mode_t mode = (mode_t)va_arg(ap, int);
     va_end(ap);
-    return real(path, flags, mode);
+    return real(acos_redirect_path(path), flags, mode);
 }
 
 int open64(const char* path, int flags, ...) {
@@ -147,7 +325,27 @@ int open64(const char* path, int flags, ...) {
     va_start(ap, flags);
     mode_t mode = (mode_t)va_arg(ap, int);
     va_end(ap);
-    return real(path, flags, mode);
+    return real(acos_redirect_path(path), flags, mode);
+}
+
+int openat(int dirfd, const char* path, int flags, ...) {
+    static openat_fn real;
+    if (!real) real = (openat_fn)dlsym(RTLD_NEXT, "openat");
+    va_list ap;
+    va_start(ap, flags);
+    mode_t mode = (mode_t)va_arg(ap, int);
+    va_end(ap);
+    return real(dirfd, acos_redirect_path(path), flags, mode);
+}
+
+int openat64(int dirfd, const char* path, int flags, ...) {
+    static openat_fn real;
+    if (!real) real = (openat_fn)dlsym(RTLD_NEXT, "openat64");
+    va_list ap;
+    va_start(ap, flags);
+    mode_t mode = (mode_t)va_arg(ap, int);
+    va_end(ap);
+    return real(dirfd, acos_redirect_path(path), flags, mode);
 }
 
 int __open_2(const char* path, int flags) {
@@ -259,6 +457,237 @@ JNIEXPORT jint JNICALL Java_dev_acos_art_RenderNat_setTimeOffset(
         return 0;
     }
     fn((long long)offsetMs);
+    return 1;
+}
+
+static void* acos_nativebridge_handle(void) {
+    void* h = dlopen("libnativebridge.so", RTLD_NOW | RTLD_NOLOAD);
+    if (h == NULL) {
+        h = dlopen("/apex/com.android.art/lib64/libnativebridge.so", RTLD_NOW | RTLD_NOLOAD);
+    }
+    if (h == NULL) {
+        h = dlopen("libnativebridge.so", RTLD_NOW | RTLD_GLOBAL);
+    }
+    return h;
+}
+
+JNIEXPORT jint JNICALL Java_dev_acos_art_RenderNat_armPreInitializeBridge(
+        JNIEnv* env, jclass klass, jstring app_data_dir) {
+    (void)klass;
+    typedef bool (*fn_t)(const char*, const char*);
+    void* h = acos_nativebridge_handle();
+    fn_t fn = h ? (fn_t)dlsym(h, "PreInitializeNativeBridge") : NULL;
+    if (!fn) {
+        LOG("arm bridge: PreInitializeNativeBridge symbol missing");
+        return 0;
+    }
+    const char* dir = app_data_dir ? (*env)->GetStringUTFChars(env, app_data_dir, NULL) : NULL;
+    bool ok = fn(dir, "arm64");
+    if (dir) (*env)->ReleaseStringUTFChars(env, app_data_dir, dir);
+    if (ok) g_arm_bridge_ready = 1;
+    return ok ? 1 : 0;
+}
+
+JNIEXPORT jint JNICALL Java_dev_acos_art_RenderNat_forkProcess(JNIEnv* env, jclass klass) {
+    (void)env;
+    (void)klass;
+    pid_t pid = fork();
+    if (pid < 0) return -(jint)errno;
+    return (jint)pid;
+}
+
+JNIEXPORT jint JNICALL Java_dev_acos_art_RenderNat_waitForChild(
+        JNIEnv* env, jclass klass, jint pid) {
+    (void)env;
+    (void)klass;
+    int status = 0;
+    int rc;
+    do {
+        rc = waitpid((pid_t)pid, &status, 0);
+    } while (rc < 0 && errno == EINTR);
+    if (rc < 0) return 1;
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return 1;
+}
+
+typedef void (*acos_guest_call_add_arg64_fn)(void*, uint64_t);
+typedef void (*acos_guest_call_run_void_fn)(void*, uint64_t);
+
+static pthread_once_t g_guest_call_once = PTHREAD_ONCE_INIT;
+static int g_guest_call_resolved = 0;
+static acos_guest_call_add_arg64_fn g_guest_call_add_arg64 = NULL;
+static acos_guest_call_run_void_fn g_guest_call_run_void = NULL;
+
+struct acos_android_dlextinfo {
+    uint64_t flags;
+    void* reserved_addr;
+    size_t reserved_size;
+    int relro_fd;
+    int library_fd;
+    int64_t library_fd_offset;
+    void* library_namespace;
+};
+
+#define ACOS_DLEXT_USE_NAMESPACE 0x200ULL
+
+static void* acos_ndk_translation_handle(void) {
+    static const char* paths[] = {
+            "/system/lib64/libndk_translation.so",
+            "libndk_translation.so",
+    };
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        void* h = dlopen(paths[i], RTLD_NOW | RTLD_NOLOAD);
+        if (h != NULL) return h;
+    }
+    typedef void* (*acos_get_namespace_fn)(const char*);
+    typedef void* (*acos_android_dlopen_ext_fn)(const char*, int, const void*);
+    void* dl_android = dlopen("libdl_android.so", RTLD_NOW);
+    if (dl_android == NULL) {
+        dl_android = dlopen("/apex/com.android.runtime/lib64/bionic/libdl_android.so", RTLD_NOW);
+    }
+    if (dl_android == NULL) {
+        dl_android = dlopen("/system/apex/com.android.runtime/lib64/bionic/libdl_android.so",
+                            RTLD_NOW);
+    }
+    acos_get_namespace_fn get_namespace =
+            (acos_get_namespace_fn)dlsym(RTLD_DEFAULT, "android_get_exported_namespace");
+    if (get_namespace == NULL && dl_android != NULL) {
+        get_namespace =
+                (acos_get_namespace_fn)dlsym(dl_android, "android_get_exported_namespace");
+    }
+    acos_android_dlopen_ext_fn dlopen_ext =
+            (acos_android_dlopen_ext_fn)dlsym(RTLD_DEFAULT, "android_dlopen_ext");
+    if (dlopen_ext == NULL && dl_android != NULL) {
+        dlopen_ext = (acos_android_dlopen_ext_fn)dlsym(dl_android, "android_dlopen_ext");
+    }
+    if (dlopen_ext == NULL) {
+        void* dl = dlopen("libdl.so", RTLD_NOW);
+        if (dl == NULL) {
+            dl = dlopen("/apex/com.android.runtime/lib64/bionic/libdl.so", RTLD_NOW);
+        }
+        if (dl != NULL) {
+            dlopen_ext = (acos_android_dlopen_ext_fn)dlsym(dl, "android_dlopen_ext");
+        }
+    }
+    if (get_namespace == NULL || dlopen_ext == NULL) {
+        LOG("guest free-function: linker namespace lookup unavailable (get_ns=%p dlopen_ext=%p)",
+            (void*)get_namespace, (void*)dlopen_ext);
+        return NULL;
+    }
+    static const char* namespaces[] = {"system", "default", "com_android_art", "runtime"};
+    for (size_t n = 0; n < sizeof(namespaces) / sizeof(namespaces[0]); n++) {
+        void* ns = get_namespace(namespaces[n]);
+        if (ns == NULL) continue;
+        struct acos_android_dlextinfo info;
+        memset(&info, 0, sizeof(info));
+        info.flags = ACOS_DLEXT_USE_NAMESPACE;
+        info.library_namespace = ns;
+        for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+            void* h = dlopen_ext(paths[i], RTLD_NOW | RTLD_NOLOAD, &info);
+            if (h != NULL) return h;
+        }
+    }
+    LOG("guest free-function: libndk_translation.so not found");
+    return NULL;
+}
+
+static void acos_resolve_guest_call_symbols(void) {
+    if (g_guest_call_resolved) return;
+    g_guest_call_add_arg64 = (acos_guest_call_add_arg64_fn)dlsym(
+            RTLD_DEFAULT, "_ZN15ndk_translation9GuestCall11AddArgInt64Em");
+    g_guest_call_run_void = (acos_guest_call_run_void_fn)dlsym(
+            RTLD_DEFAULT, "_ZN15ndk_translation9GuestCall7RunVoidEm");
+    if (g_guest_call_add_arg64 == NULL || g_guest_call_run_void == NULL) {
+        void* h = acos_ndk_translation_handle();
+        if (h != NULL) {
+            if (g_guest_call_add_arg64 == NULL) {
+                g_guest_call_add_arg64 = (acos_guest_call_add_arg64_fn)dlsym(
+                        h, "_ZN15ndk_translation9GuestCall11AddArgInt64Em");
+            }
+            if (g_guest_call_run_void == NULL) {
+                g_guest_call_run_void = (acos_guest_call_run_void_fn)dlsym(
+                        h, "_ZN15ndk_translation9GuestCall7RunVoidEm");
+            }
+        }
+    }
+    g_guest_call_resolved = 1;
+    if (g_guest_call_add_arg64 == NULL || g_guest_call_run_void == NULL) {
+        LOG("guest free-function: GuestCall symbols unavailable (add=%p run=%p)",
+            (void*)g_guest_call_add_arg64, (void*)g_guest_call_run_void);
+    }
+}
+
+static int acos_pointer_mapping_is_executable(uintptr_t addr) {
+    FILE* maps = fopen("/proc/self/maps", "r");
+    if (maps == NULL) return 0;
+    char line[512];
+    int executable = 0;
+    while (fgets(line, sizeof(line), maps) != NULL) {
+        unsigned long start = 0;
+        unsigned long end = 0;
+        char perms[8];
+        if (sscanf(line, "%lx-%lx %7s", &start, &end, perms) != 3) continue;
+        if (addr < (uintptr_t)start || addr >= (uintptr_t)end) continue;
+        executable = strchr(perms, 'x') != NULL;
+        break;
+    }
+    fclose(maps);
+    return executable;
+}
+
+/**
+ * Whether a free function is host code. An app frees many objects through a few
+ * functions, so the answer is kept by address; bit 63, unused in a user address,
+ * holds it.
+ */
+static int acos_free_function_is_host(uintptr_t addr) {
+    static _Atomic uint64_t known[256];
+    const uint64_t host_bit = 1ULL << 63;
+    _Atomic uint64_t* slot = &known[(addr >> 2) % 256];
+    uint64_t seen = atomic_load_explicit(slot, memory_order_relaxed);
+    if ((seen & ~host_bit) == (uint64_t)addr) return (seen & host_bit) != 0;
+    int host = acos_pointer_mapping_is_executable(addr);
+    atomic_store_explicit(slot, (uint64_t)addr | (host ? host_bit : 0), memory_order_relaxed);
+    return host;
+}
+
+static void JNICALL acos_apply_free_function(
+        JNIEnv* env, jclass klass, jlong free_function, jlong native_ptr) {
+    (void)env;
+    (void)klass;
+    if (free_function == 0) return;
+    void* fn = (void*)(uintptr_t)free_function;
+    if (acos_free_function_is_host((uintptr_t)free_function)) {
+        ((void (*)(void*))fn)((void*)(uintptr_t)native_ptr);
+        return;
+    }
+    pthread_once(&g_guest_call_once, acos_resolve_guest_call_symbols);
+    if (g_guest_call_add_arg64 == NULL || g_guest_call_run_void == NULL) {
+        LOG("guest free-function: cannot dispatch guest callback %p", fn);
+        return;
+    }
+    struct {
+        unsigned char bytes[0xf0];
+    } __attribute__((aligned(16))) call;
+    memset(&call, 0, sizeof(call));
+    g_guest_call_add_arg64(&call, (uint64_t)(uintptr_t)native_ptr);
+    g_guest_call_run_void(&call, (uint64_t)(uintptr_t)free_function);
+}
+
+JNIEXPORT jint JNICALL Java_dev_acos_art_RenderNat_installGuestFreeFunction(
+        JNIEnv* env, jclass klass) {
+    (void)klass;
+    jclass registry = (*env)->FindClass(env, "libcore/util/NativeAllocationRegistry");
+    if (registry == NULL) {
+        LOG("installGuestFreeFunction: NativeAllocationRegistry not found");
+        return 0;
+    }
+    JNINativeMethod method = {"applyFreeFunction", "(JJ)V", (void*)acos_apply_free_function};
+    if ((*env)->RegisterNatives(env, registry, &method, 1) != JNI_OK) {
+        LOG("installGuestFreeFunction: RegisterNatives failed");
+        return 0;
+    }
     return 1;
 }
 
@@ -1259,7 +1688,8 @@ enum { ACOS_MEDIA_QUIET = 0, ACOS_MEDIA_USE = 1 };
     X(13, ACOS_MEDIA_USE, "libcodec2_client.so", ACOS_CODEC2("21CreateComponentByNameEPKcRKNSt3__110shared_ptrINS0_8ListenerEEEPNS4_INS0_9ComponentEEEPNS4_IS0_EEm")) \
     X(14, ACOS_MEDIA_USE, "libcodec2_client.so", ACOS_CODEC2("21CreateInterfaceByNameEPKcPNSt3__110shared_ptrIS0_EEm")) \
     X(15, ACOS_MEDIA_USE, "libcodec2_client.so", ACOS_CODEC2("18CreateInputSurfaceEPKc")) \
-    X(16, ACOS_MEDIA_QUIET, "libcodec2_client.so", "_ZNK7android12Codec2Client14getServiceNameEv")
+    X(16, ACOS_MEDIA_QUIET, "libcodec2_client.so", "_ZNK7android12Codec2Client14getServiceNameEv") \
+    X(17, ACOS_MEDIA_QUIET, "libandroid_runtime.so", "_ZN7android14AndroidRuntime9getJNIEnvEv")
 
 struct acos_media_stub {
     const char* symbol;
@@ -1298,7 +1728,7 @@ static void* acos_media_bridge(int use) {
                      ACOS_SWCODEC_LIBS);
             set_paths(paths);
         }
-        __system_property_set("debug.stagefright.c2-poolmask", "655360");
+        __system_property_set("debug.stagefright.c2-poolmask", "917504");
         __system_property_set("media.stagefright.extractremote", "false");
         bridge = dlopen(ACOS_MEDIA_BRIDGE, RTLD_NOW | RTLD_GLOBAL);
         if (!bridge) LOG("media bridge: %s", dlerror());

@@ -21,7 +21,7 @@
 use std::path::Path;
 
 use acos_protocol::commands::{KeyName, ResetScope};
-use acos_protocol::ui::{Bounds, UiNode, UiTree};
+use acos_protocol::ui::{Bounds, TextLayoutBox, UiNode, UiTree};
 use acos_protocol::{Backend as ProtocolBackend, ErrorCode, Fidelity, FrameMeta, Selector};
 use acos_verify::backend::{Capabilities, LaunchRequest};
 use acos_verify::{
@@ -1168,6 +1168,16 @@ impl Backend for EngineBackend {
         }
     }
 
+    fn abi_policy(&self) -> acos_apk::AbiPolicy {
+        match self {
+            EngineBackend::Native(_) => crate::root::abi_policy(),
+            EngineBackend::Session { session, .. } => match session.engine() {
+                Engine::Art => crate::root::abi_policy(),
+                Engine::RustVm => acos_apk::AbiPolicy::x86_64_only(),
+            },
+        }
+    }
+
     fn last_input_delivery(&self) -> Option<acos_verify::backend::InputDelivery> {
         match self {
             EngineBackend::Native(backend) => backend.last_input_delivery(),
@@ -1176,13 +1186,26 @@ impl Backend for EngineBackend {
     }
 
     fn manifest(&mut self, apk: &Path) -> Result<ManifestInfo, BackendError> {
+        self.manifest_with_splits(apk, &[])
+    }
+
+    fn manifest_with_splits(
+        &mut self,
+        apk: &Path,
+        splits: &[std::path::PathBuf],
+    ) -> Result<ManifestInfo, BackendError> {
+        let policy = self.abi_policy();
         match self {
-            EngineBackend::Native(backend) => backend.manifest(apk),
+            EngineBackend::Native(backend) => backend.manifest_with_splits(apk, splits),
             EngineBackend::Session {
                 manifest, package, ..
             } => {
                 if manifest.is_none() {
-                    let info = acos_verify::manifest::load_manifest(apk)?;
+                    let info = acos_verify::manifest::load_manifest_with_splits_and_policy(
+                        apk,
+                        splits,
+                        &policy,
+                    )?;
                     *package = Some(info.package.clone());
                     *manifest = Some(info);
                 }
@@ -2179,6 +2202,11 @@ fn ui_node_from_json(value: &serde_json::Value, depth: usize) -> UiNode {
     let mut node = UiNode::new(id, class, bounds)
         .with_resource_id(resource_id)
         .with_text(value.get("text").and_then(|v| v.as_str()).unwrap_or(""));
+    node.test_id = value
+        .get("test_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     node.hint = value
         .get("hint")
         .and_then(|v| v.as_str())
@@ -2226,6 +2254,69 @@ fn ui_node_from_json(value: &serde_json::Value, depth: usize) -> UiNode {
         .get("occluded")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    if !node.password {
+        if let Some(boxes) = value.get("text_boxes").and_then(|v| v.as_array()) {
+            let mut paragraphs = 0usize;
+            let mut links = 0usize;
+            for item in boxes {
+                let Some(kind) = item.get("kind").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if kind != "paragraph" && kind != "link" {
+                    continue;
+                }
+                if kind == "paragraph" {
+                    if paragraphs >= 64 {
+                        continue;
+                    }
+                } else if links >= 64 {
+                    continue;
+                }
+                let Some(bounds) = item
+                    .get("bounds")
+                    .and_then(|v| {
+                        v.as_str()
+                            .and_then(parse_bounds)
+                            .or_else(|| {
+                                v.as_array().and_then(|raw| {
+                                    let nums: Vec<i32> = raw
+                                        .iter()
+                                        .filter_map(|n| n.as_i64().and_then(|n| i32::try_from(n).ok()))
+                                        .collect();
+                                    (nums.len() == 4).then(|| Bounds::new(
+                                        nums[0], nums[1], nums[2], nums[3],
+                                    ))
+                                })
+                            })
+                    })
+                    .filter(|b| b.is_valid() && b.width() > 0 && b.height() > 0)
+                else {
+                    continue;
+                };
+                let text = item
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let url = item
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if kind == "paragraph" {
+                    paragraphs += 1;
+                } else {
+                    links += 1;
+                }
+                node.text_boxes.push(TextLayoutBox {
+                    kind: kind.to_string(),
+                    bounds,
+                    text,
+                    url,
+                });
+            }
+        }
+    }
     node.visible_bounds = visible_bounds;
     node.enabled = value
         .get("enabled")
@@ -2426,6 +2517,83 @@ mod tests {
         assert_eq!(wire["nodes"][0]["children"][0]["virtual"], serde_json::json!(true));
         assert!(wire["nodes"][0]["children"][1].get("virtual").is_none());
         assert!(wire["nodes"][0]["children"][1].get("webview").is_none());
+    }
+
+    #[test]
+    fn ui_tree_parses_text_boxes_caps_them_and_drops_password_boxes() {
+        let boxes: Vec<serde_json::Value> = (0..70)
+            .flat_map(|i| {
+                [
+                    serde_json::json!({
+                        "kind": "paragraph",
+                        "bounds": format!("[0,{i}][100,{}]", i + 10),
+                        "text": format!("paragraph {i}")
+                    }),
+                    serde_json::json!({
+                        "kind": "link",
+                        "bounds": format!("[0,{i}][100,{}]", i + 10),
+                        "text": format!("link {i}"),
+                        "url": "https://example.com"
+                    }),
+                ]
+            })
+            .collect();
+        let value = serde_json::json!({
+            "nodes": [{
+                "class": "android.widget.TextView",
+                "text": "Long",
+                "bounds": "[0,0][100,2000]",
+                "visibility": 0,
+                "text_boxes": boxes,
+                "children": []
+            }, {
+                "class": "android.widget.EditText",
+                "text": "secret",
+                "password": true,
+                "bounds": "[0,2000][100,2100]",
+                "visibility": 0,
+                "text_boxes": [{
+                    "kind": "paragraph",
+                    "bounds": "[0,2000][100,2100]",
+                    "text": "secret"
+                }],
+                "children": []
+            }]
+        });
+        let frame = FrameMeta::new(1, "2026-11-11T00:00:00Z", "req", 1080, 2400, 420, "h", true);
+        let tree = ui_tree_from_json("app", frame, &value).unwrap();
+        let boxes = &tree.nodes[0].text_boxes;
+        assert_eq!(boxes.len(), 128);
+        assert_eq!(boxes[0].kind, "paragraph");
+        assert_eq!(boxes[1].kind, "link");
+        assert_eq!(boxes[1].url, "https://example.com");
+        assert_eq!(boxes[1].bounds, Bounds::new(0, 0, 100, 10));
+        assert!(tree.nodes[1].text_boxes.is_empty());
+    }
+
+    #[test]
+    fn ui_tree_parses_react_test_id_only_when_present() {
+        let value = serde_json::json!({
+            "nodes": [{
+                "class": "android.widget.Button",
+                "test_id": "hello-button",
+                "text": "Increment",
+                "bounds": "[0,0][100,100]",
+                "visibility": 0
+            }, {
+                "class": "android.widget.TextView",
+                "text": "Plain",
+                "bounds": "[0,100][100,200]",
+                "visibility": 0
+            }]
+        });
+        let frame = FrameMeta::new(1, "2026-11-11T00:00:00Z", "req", 1080, 2400, 420, "h", true);
+        let tree = ui_tree_from_json("app", frame, &value).unwrap();
+        assert_eq!(tree.nodes[0].test_id, "hello-button");
+        assert!(tree.nodes[1].test_id.is_empty());
+        let wire = serde_json::to_value(&tree).unwrap();
+        assert_eq!(wire["nodes"][0]["test_id"], serde_json::json!("hello-button"));
+        assert!(wire["nodes"][1].get("test_id").is_none());
     }
 
     #[test]
@@ -2800,6 +2968,7 @@ mod engine_tests {
                     .display()
                     .to_string(),
             ),
+            splits: None,
             scenario: repo().join(scenario).display().to_string(),
             artifacts: artifacts.display().to_string(),
             overwrite: false,
@@ -2822,6 +2991,7 @@ mod engine_tests {
             scenario: Some(repo().join(scenario)),
             scenario_flag: None,
             apk: Some(repo().join("fixtures/build/apps/counter.apk")),
+            splits: Vec::new(),
             artifacts: Some(artifacts.to_path_buf()),
             reference: None,
             required_fidelity: None,
@@ -3523,6 +3693,7 @@ mod engine_tests {
     fn launch_request(artifacts: &std::path::Path) -> LaunchRequest {
         LaunchRequest {
             apk: artifacts.join("counter.apk"),
+            splits: Vec::new(),
             activity: Some("dev.acos.fixtures.counter/.MainActivity".to_string()),
             intent_action: None,
             data: None,

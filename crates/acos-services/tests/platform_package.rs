@@ -89,6 +89,23 @@ fn installed_packages(pms: &mut PmsService) -> Vec<String> {
         .collect()
 }
 
+fn installed_applications(pms: &mut PmsService) -> Vec<String> {
+    let args = [Value::Long(0), Value::Int(0)];
+    let Value::TypedObject(slice) = call(pms, "getInstalledApplications", &args) else {
+        panic!("ParceledListSlice expected");
+    };
+    parcelable::parceled_list_items(&slice)
+        .expect("ParceledListSlice")
+        .iter()
+        .map(|item| {
+            let Value::Parcelable(info) = item else {
+                panic!("ApplicationInfo expected, got {item:?}");
+            };
+            info.field(2).and_then(Value::as_str).unwrap().to_string()
+        })
+        .collect()
+}
+
 fn signer_digests(info: &Parcelable) -> Vec<String> {
     let Some(Value::List(Some(signatures))) = info.field(21) else {
         panic!("PackageInfo.signatures expected, got {:?}", info.field(21));
@@ -156,6 +173,7 @@ fn the_platform_package_is_the_images_own_and_is_read_on_the_first_query() {
     assert_eq!(check_signatures(&mut pms, "android", "android"), SIGNATURE_MATCH);
     assert_eq!(check_signatures(&mut pms, "android", OWN), SIGNATURE_NO_MATCH);
     assert_eq!(installed_packages(&mut pms), [OWN, "android"]);
+    assert_eq!(installed_applications(&mut pms), [OWN, "android"]);
     assert_eq!(open_count(), before + 1, "later queries use the cached record");
 }
 
@@ -173,5 +191,6 @@ fn a_missing_or_foreign_image_file_leaves_the_platform_package_unknown() {
             SIGNATURE_UNKNOWN_PACKAGE
         );
         assert_eq!(installed_packages(&mut pms), [OWN]);
+        assert_eq!(installed_applications(&mut pms), [OWN]);
     }
 }

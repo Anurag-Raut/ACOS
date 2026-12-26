@@ -1,0 +1,38 @@
+version: 1
+name: webview-timers-wrong
+description: >-
+  Wrong twin of webview-timers: a paused page must not keep its timers running, so the wrong expectation that pausing did not hold must fail.
+app: fixtures/build/apps/webview-api-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 768
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webviewapi/.MainActivity
+      extras: {arm: timers}
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "timers pause held true"}}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "timers pause held false"}
+      timeout_ms: 8000

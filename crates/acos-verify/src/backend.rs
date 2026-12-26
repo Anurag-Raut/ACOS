@@ -530,6 +530,8 @@ pub fn unhandled_without_focus_error(
 pub struct LaunchRequest {
     /// APK to launch.
     pub apk: PathBuf,
+    /// Optional split APKs installed alongside `apk`.
+    pub splits: Vec<PathBuf>,
     /// Explicit component, when the scenario named one.
     pub activity: Option<String>,
     /// Intent action, when the scenario named one.
@@ -1200,8 +1202,30 @@ pub trait Backend {
     /// What this backend can do right now.
     fn capabilities(&self) -> Capabilities;
 
+    #[allow(missing_docs)]
+    fn abi_policy(&self) -> acos_apk::AbiPolicy {
+        acos_apk::AbiPolicy::x86_64_only()
+    }
+
     /// Static APK identity. Required by every backend.
     fn manifest(&mut self, apk: &Path) -> Result<ManifestInfo, BackendError>;
+
+    /// Static APK identity for a base APK plus optional split APKs.
+    fn manifest_with_splits(
+        &mut self,
+        apk: &Path,
+        splits: &[PathBuf],
+    ) -> Result<ManifestInfo, BackendError> {
+        if splits.is_empty() {
+            self.manifest(apk)
+        } else {
+            crate::manifest::load_manifest_with_splits_and_policy(
+                apk,
+                splits,
+                &self.abi_policy(),
+            )
+        }
+    }
 
     /// REL3E: the most recent action's delivery evidence (`handled`, acks and
     /// the resolved target), when this backend records one.

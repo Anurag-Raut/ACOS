@@ -1,9 +1,13 @@
 package dev.acos.fixtures.webviewapi;
 
 import android.app.Activity;
+import android.content.ClipData;
 import android.content.Context;
+import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
+import android.net.Uri;
+import android.net.http.SslError;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -13,10 +17,16 @@ import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.ConsoleMessage;
+import android.webkit.GeolocationPermissions;
+import android.webkit.HttpAuthHandler;
 import android.webkit.JavascriptInterface;
 import android.webkit.JsResult;
+import android.webkit.PermissionRequest;
+import android.webkit.SslErrorHandler;
+import android.webkit.ValueCallback;
 import android.webkit.WebBackForwardList;
 import android.webkit.WebChromeClient;
+import android.webkit.WebIconDatabase;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
@@ -29,8 +39,10 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import java.io.ByteArrayInputStream;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
+import java.util.Arrays;
 
 /** WebView calls and callbacks that apps depend on, one arm per scenario. */
 public final class MainActivity extends Activity {
@@ -65,6 +77,42 @@ public final class MainActivity extends Activity {
                 break;
             case "keys":
                 keys();
+                break;
+            case "filechooser":
+                fileChooser();
+                break;
+            case "geolocation":
+                geolocation();
+                break;
+            case "permissions":
+                permissions();
+                break;
+            case "fullscreen":
+                fullscreen(true);
+                break;
+            case "fullscreen_off":
+                fullscreen(false);
+                break;
+            case "httpauth":
+                httpAuth(false);
+                break;
+            case "httpauth_cancel":
+                httpAuth(true);
+                break;
+            case "ssl":
+                sslError(false);
+                break;
+            case "ssl_cancel":
+                sslError(true);
+                break;
+            case "icons":
+                icons(true);
+                break;
+            case "icons_none":
+                icons(false);
+                break;
+            case "timers":
+                timers();
                 break;
             default:
                 api();
@@ -275,6 +323,540 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private void fileChooser() {
+        File local = new File(getFilesDir(), "local.json");
+        try (FileOutputStream out = new FileOutputStream(local)) {
+            out.write("{\"ok\":true}".getBytes(StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            say("file write failed " + e);
+        }
+        Uri contentUri = Uri.parse("content://" + ProbeFileProvider.AUTHORITY + "/doc");
+        Uri fileUri = Uri.fromFile(local);
+
+        WebView view = page(900);
+        final int[] stage = {0};
+        view.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onShowFileChooser(
+                    WebView page,
+                    ValueCallback<Uri[]> filePathCallback,
+                    FileChooserParams params) {
+                int step = ++stage[0];
+                Intent intent = params.createIntent();
+                String[] extraMimes = intent.getStringArrayExtra(Intent.EXTRA_MIME_TYPES);
+                say("chooser " + step
+                        + " mode=" + params.getMode()
+                        + " accept=" + Arrays.toString(params.getAcceptTypes())
+                        + " capture=" + params.isCaptureEnabled()
+                        + " title=" + params.getTitle()
+                        + " hint=" + params.getFilenameHint()
+                        + " action=" + intent.getAction()
+                        + " type=" + intent.getType()
+                        + " extraMimes=" + (extraMimes == null ? "none" : Arrays.toString(extraMimes))
+                        + " multi=" + intent.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false));
+                if (step == 1) {
+                    Intent okIntent = new Intent().setData(contentUri);
+                    Uri[] parsedOk = FileChooserParams.parseResult(Activity.RESULT_OK, okIntent);
+                    Uri[] parsedCancel = FileChooserParams.parseResult(Activity.RESULT_CANCELED, okIntent);
+                    say("parse ok=" + (parsedOk == null ? 0 : parsedOk.length)
+                            + " cancel=" + (parsedCancel == null ? "null" : parsedCancel.length));
+                    filePathCallback.onReceiveValue(parsedOk);
+                    return true;
+                }
+                if (step == 2) {
+                    Intent multiIntent = new Intent();
+                    ClipData clip = ClipData.newRawUri("f1", contentUri);
+                    clip.addItem(new ClipData.Item(fileUri));
+                    multiIntent.setClipData(clip);
+                    Uri[] parsed = FileChooserParams.parseResult(Activity.RESULT_OK, multiIntent);
+                    filePathCallback.onReceiveValue(parsed);
+                    return true;
+                }
+                if (step == 3) {
+                    filePathCallback.onReceiveValue(null);
+                    return true;
+                }
+                return false;
+            }
+        });
+        view.loadDataWithBaseURL(BASE, "<!doctype html><body>"
+                + "<button onclick='f1.click()'>Pick Single</button><br>"
+                + "<button onclick='f2.click()'>Pick Multi</button><br>"
+                + "<button onclick='f3.click()'>Pick Cancel</button><br>"
+                + "<button onclick='f4.click()'>Pick Reject</button><br>"
+                + "<input id=f1 type=file accept='text/plain,.json' capture title='Pick doc' style='display:none'>"
+                + "<input id=f2 type=file multiple accept='text/plain' style='display:none'>"
+                + "<input id=f3 type=file style='display:none'>"
+                + "<input id=f4 type=file style='display:none'>"
+                + "<div id=out>chooser ready</div>"
+                + "<script>"
+                + "async function show(el, tag){"
+                + "  const list=[];"
+                + "  for(const f of el.files){ list.push(f.name+'|'+f.type+'|'+(await f.text())); }"
+                + "  out.textContent=tag+' '+list.join(';');"
+                + "}"
+                + "f1.addEventListener('change',()=>show(f1,'single'));"
+                + "f2.addEventListener('change',()=>show(f2,'multi'));"
+                + "f3.addEventListener('cancel',()=>{out.textContent='cancel '+f3.files.length;});"
+                + "f3.addEventListener('change',()=>show(f3,'cancel-changed'));"
+                + "f4.addEventListener('cancel',()=>{out.textContent='reject '+f4.files.length;});"
+                + "f4.addEventListener('change',()=>show(f4,'reject-changed'));"
+                + "</script></body>", "text/html", "utf-8", null);
+    }
+
+    private void geolocation() {
+        WebView view = page(900);
+        final int[] promptCount = {0};
+        final int[] mode = {0};
+        GeolocationPermissions perms = GeolocationPermissions.getInstance();
+        perms.clearAll();
+        view.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onGeolocationPermissionsShowPrompt(
+                    String origin, GeolocationPermissions.Callback callback) {
+                int n = ++promptCount[0];
+                say("geo prompt " + n + " " + origin);
+                if (mode[0] == 1) {
+                    callback.invoke(origin, false, false);
+                } else if (mode[0] == 2) {
+                    callback.invoke(origin, true, true);
+                    perms.getOrigins(set -> say("geo origins " + set.size() + " has=" + set.contains(origin)));
+                    perms.getAllowed(origin, allowed -> say("geo allowed " + allowed));
+                } else if (mode[0] == 4) {
+                    ui.postDelayed(() -> view.loadDataWithBaseURL(
+                            BASE + "after", "<body>left</body>", "text/html", "utf-8", null), 100);
+                }
+            }
+
+            @Override
+            public void onGeolocationPermissionsHidePrompt() {
+                say("geo hide prompt");
+            }
+        });
+        view.addJavascriptInterface(new Object() {
+            @JavascriptInterface
+            public void setMode(int nextMode) {
+                ui.post(() -> {
+                    mode[0] = nextMode;
+                    if (nextMode == 0) {
+                        view.getSettings().setGeolocationEnabled(false);
+                    } else if (nextMode == 1) {
+                        view.getSettings().setGeolocationEnabled(true);
+                    } else if (nextMode == 3) {
+                        perms.clear("https://cards.example.invalid");
+                        perms.getAllowed("https://cards.example.invalid",
+                                allowed -> say("geo cleared allowed=" + allowed));
+                        perms.allow("https://cards.example.invalid");
+                        perms.getAllowed("https://cards.example.invalid",
+                                allowed -> say("geo preallowed=" + allowed));
+                    } else if (nextMode == 4) {
+                        perms.clear("https://cards.example.invalid");
+                    }
+                    say("geo mode " + nextMode);
+                });
+            }
+
+            @JavascriptInterface
+            public void leavePage() {
+                ui.post(() -> view.loadDataWithBaseURL(
+                        BASE + "after", "<body>left</body>", "text/html", "utf-8", null));
+            }
+        }, "geoCtl");
+        view.loadDataWithBaseURL(BASE, "<!doctype html><body>"
+                + "<button onclick=\"geoCtl.setMode(0);ask('off')\">Geo Off</button><br>"
+                + "<button onclick=\"geoCtl.setMode(1);ask('deny')\">Geo Deny</button><br>"
+                + "<button onclick=\"geoCtl.setMode(2);ask('allow')\">Geo Allow</button><br>"
+                + "<button onclick=\"geoCtl.setMode(3);ask('pre')\">Geo Preallow</button><br>"
+                + "<button onclick=\"geoCtl.setMode(4);ask('hold')\">Geo Hide</button><br>"
+                + "<div id=out>geo ready</div>"
+                + "<script>"
+                + "function ask(tag){"
+                + "  setTimeout(()=>navigator.geolocation.getCurrentPosition("
+                + "    p=>{out.textContent=tag+' ok '+p.coords.latitude.toFixed(4)+','+p.coords.longitude.toFixed(4);},"
+                + "    e=>{out.textContent=tag+' err '+e.code;}"
+                + "  ),150);"
+                + "}"
+                + "</script></body>", "text/html", "utf-8", null);
+    }
+
+    private void permissions() {
+        WebView view = page(900);
+        final int[] step = {0};
+        final PermissionRequest[] held = {null};
+        view.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onPermissionRequest(PermissionRequest request) {
+                int n = ++step[0];
+                say("perm " + n + " origin=" + request.getOrigin()
+                        + " res=" + Arrays.toString(request.getResources()));
+                if (n == 1) {
+                    request.deny();
+                } else if (n == 2) {
+                    request.grant(new String[] {PermissionRequest.RESOURCE_VIDEO_CAPTURE});
+                } else if (n == 3) {
+                    request.grant(new String[] {PermissionRequest.RESOURCE_AUDIO_CAPTURE});
+                } else if (n == 4) {
+                    held[0] = request;
+                    ui.postDelayed(() -> view.loadDataWithBaseURL(
+                            BASE + "perm-after", "<body>perm left</body>", "text/html", "utf-8", null), 100);
+                }
+            }
+
+            @Override
+            public void onPermissionRequestCanceled(PermissionRequest request) {
+                say("perm canceled same=" + (request == held[0]));
+            }
+        });
+        view.loadDataWithBaseURL(BASE, "<!doctype html><body>"
+                + "<button onclick=\"ask('deny',{audio:true,video:true})\">Perm Deny</button><br>"
+                + "<button onclick=\"ask('grant',{video:true})\">Perm Grant</button><br>"
+                + "<button onclick=\"ask('partial',{audio:true,video:true})\">Perm Partial</button><br>"
+                + "<button onclick=\"ask('cancel',{audio:true})\">Perm Cancel</button><br>"
+                + "<div id=out>perm ready</div>"
+                + "<script>"
+                + "function ask(tag,c){"
+                + "  navigator.mediaDevices.getUserMedia(c).then("
+                + "    ()=>{out.textContent=tag+' stream';},"
+                + "    e=>{out.textContent=tag+' '+e.name;}"
+                + "  );"
+                + "}"
+                + "</script></body>", "text/html", "utf-8", null);
+    }
+
+    private void fullscreen(boolean overrideCallbacks) {
+        FrameLayout customContainer = new FrameLayout(this);
+        customContainer.setVisibility(View.GONE);
+        root.addView(customContainer, new LinearLayout.LayoutParams(-1, 600));
+
+        android.widget.Button exitBtn = new android.widget.Button(this);
+        exitBtn.setText("App Exit Fullscreen");
+        root.addView(exitBtn, new LinearLayout.LayoutParams(-1, -2));
+
+        WebView view = page(700);
+        final WebChromeClient.CustomViewCallback[] activeCb = {null};
+        final View[] activeView = {null};
+        exitBtn.setOnClickListener(v -> {
+            if (activeCb[0] != null) {
+                activeCb[0].onCustomViewHidden();
+            }
+        });
+        if (overrideCallbacks) {
+            view.setWebChromeClient(new WebChromeClient() {
+                @Override
+                public void onShowCustomView(View customView, CustomViewCallback callback) {
+                    activeView[0] = customView;
+                    activeCb[0] = callback;
+                    view.setVisibility(View.GONE);
+                    customContainer.removeAllViews();
+                    customContainer.addView(customView, new FrameLayout.LayoutParams(-1, -1));
+                    customContainer.setVisibility(View.VISIBLE);
+                    say("fs show view=" + (customView != null));
+                }
+
+                @Override
+                public void onHideCustomView() {
+                    customContainer.removeAllViews();
+                    customContainer.setVisibility(View.GONE);
+                    view.setVisibility(View.VISIBLE);
+                    activeView[0] = null;
+                    activeCb[0] = null;
+                    say("fs hide");
+                }
+            });
+        } else {
+            view.setWebChromeClient(new WebChromeClient());
+        }
+        view.loadDataWithBaseURL(BASE, "<!doctype html><body>"
+                + "<div id=player>"
+                + "<button onclick=\"player.requestFullscreen().then(()=>{out.textContent='fs entered'},e=>{out.textContent='fs rejected '+e.name})\">Enter Fullscreen</button><br>"
+                + "<button onclick=\"document.exitFullscreen().then(()=>{out.textContent='fs page-exited'})\">Page Exit Fullscreen</button>"
+                + "<div id=out>fs ready</div>"
+                + "</div>"
+                + "<script>"
+                + "document.addEventListener('fullscreenchange',()=>{"
+                + "  out.textContent='fs state '+(document.fullscreenElement?document.fullscreenElement.id:'none');"
+                + "});"
+                + "</script></body>", "text/html", "utf-8", null);
+    }
+
+    @SuppressWarnings("deprecation")
+    private void httpAuth(boolean alwaysCancel) {
+        WebView view = page(900);
+        String visitor = "ada";
+        view.setHttpAuthUsernamePassword("127.0.0.1", "Vault", visitor, visitor);
+        final int[] count = {0};
+        view.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onReceivedHttpAuthRequest(
+                    WebView page, HttpAuthHandler handler, String host, String realm) {
+                int n = ++count[0];
+                boolean useStored = handler.useHttpAuthUsernamePassword();
+                say("auth " + n + " host=" + host + " realm=" + realm + " useStored=" + useStored);
+                if (alwaysCancel || "Locked".equals(realm)) {
+                    handler.cancel();
+                    return;
+                }
+                if (n == 1) {
+                    handler.proceed("ada", "wrong");
+                    return;
+                }
+                String[] creds = page.getHttpAuthUsernamePassword(host, realm);
+                if (creds != null && creds.length == 2) {
+                    handler.proceed(creds[0], creds[1]);
+                } else {
+                    handler.cancel();
+                }
+            }
+
+            @Override
+            public void onPageFinished(WebView page, String url) {
+                say("auth finished " + url);
+                if (!alwaysCancel && url != null && url.endsWith("/auth-secret")) {
+                    page.evaluateJavascript("document.body.innerText", text -> {
+                        say("auth body " + text);
+                        page.loadUrl("http://127.0.0.1:18081/auth-cancel");
+                    });
+                }
+            }
+        });
+        view.loadUrl("http://127.0.0.1:18081/auth-secret");
+    }
+
+    private void sslError(boolean alwaysCancel) {
+        WebView view = page(900);
+        final int[] count = {0};
+        view.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onReceivedSslError(
+                    WebView page, SslErrorHandler handler, SslError error) {
+                int n = ++count[0];
+                String cn = error.getCertificate() == null || error.getCertificate().getIssuedTo() == null
+                        ? "none"
+                        : error.getCertificate().getIssuedTo().getCName();
+                boolean hasX509 = error.getCertificate() != null
+                        && error.getCertificate().getX509Certificate() != null;
+                say("ssl " + n
+                        + " primary=" + error.getPrimaryError()
+                        + " url=" + error.getUrl()
+                        + " cn=" + cn
+                        + " x509=" + hasX509);
+                if (alwaysCancel || n == 1) {
+                    handler.cancel();
+                    if (!alwaysCancel) {
+                        ui.postDelayed(() -> page.evaluateJavascript(
+                                "document.body ? document.body.innerText : ''", text -> {
+                                    say("ssl afterCancel " + text);
+                                    page.loadUrl("https://127.0.0.1:18082/tls-ok");
+                                }), 400);
+                    } else {
+                        ui.postDelayed(() -> page.evaluateJavascript(
+                                "document.body ? document.body.innerText : ''",
+                                text -> say("ssl canceledBody " + text)), 400);
+                    }
+                } else {
+                    handler.proceed();
+                }
+            }
+
+            @Override
+            public void onPageFinished(WebView page, String url) {
+                if (url != null && url.endsWith("/tls-ok") && !alwaysCancel) {
+                    page.evaluateJavascript("document.body.innerText", text -> say("ssl body " + text));
+                }
+            }
+        });
+        view.loadUrl(alwaysCancel
+                ? "https://127.0.0.1:18082/tls-ok"
+                : "https://127.0.0.1:18082/tls-cancel");
+    }
+
+    @SuppressWarnings("deprecation")
+    private void icons(boolean withIcon) {
+        WebView view = page(900);
+        if (withIcon) {
+            final boolean[] opened = {false};
+            final boolean[] closedIcon = {false};
+            final boolean[] movedOn = {false};
+            view.setWebChromeClient(new WebChromeClient() {
+                @Override
+                public void onReceivedIcon(WebView page, Bitmap icon) {
+                    if (!opened[0]) {
+                        closedIcon[0] = true;
+                        return;
+                    }
+                    Bitmap got = page.getFavicon();
+                    say("icon received w=" + (icon == null ? 0 : icon.getWidth())
+                            + " h=" + (icon == null ? 0 : icon.getHeight())
+                            + " getFavicon=" + (got != null && got.getWidth() == 16 && got.getHeight() == 16));
+                    if (!movedOn[0]) {
+                        movedOn[0] = true;
+                        ui.postDelayed(() -> page.loadUrl("http://127.0.0.1:18081/no-icon"), 200);
+                    }
+                }
+
+                @Override
+                public void onReceivedTouchIconUrl(WebView page, String url, boolean precomposed) {
+                    say((opened[0] ? "touchIcon" : "closed touchIcon")
+                            + " url=" + url + " pre=" + precomposed);
+                }
+            });
+            view.setWebViewClient(new WebViewClient() {
+                @Override
+                public void onPageFinished(WebView page, String url) {
+                    if (url == null) {
+                        return;
+                    }
+                    if (url.contains("/icon-page") && !opened[0]) {
+                        ui.postDelayed(() -> page.evaluateJavascript(
+                                "(async function(){try{var r=await fetch('/__counts',{cache:'no-store'});"
+                                + "var c=await r.json();return String(c['/probe-icon.png']||0);}"
+                                + "catch(e){return 'error';}})()",
+                                value -> {
+                                    String shown = value == null ? "null" : value;
+                                    if (shown.length() >= 2 && shown.startsWith("\"")
+                                            && shown.endsWith("\"")) {
+                                        shown = shown.substring(1, shown.length() - 1);
+                                    }
+                                    say("closed icons requests=" + shown
+                                            + " received=" + closedIcon[0]);
+                                    opened[0] = true;
+                                    WebIconDatabase.getInstance().open(
+                                            new File(getFilesDir(), "icons").getPath());
+                                    page.loadUrl("http://127.0.0.1:18081/icon-page?open=1");
+                                }), 800);
+                    } else if (url.endsWith("/no-icon")) {
+                        ui.postDelayed(() -> say("plain favicon="
+                                + (page.getFavicon() == null ? "null" : "present")), 300);
+                    }
+                }
+            });
+            view.loadUrl("http://127.0.0.1:18081/icon-page?closed=1");
+            return;
+        }
+        view.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onReceivedIcon(WebView page, Bitmap icon) {
+                Bitmap got = page.getFavicon();
+                say("icon received w=" + (icon == null ? 0 : icon.getWidth())
+                        + " h=" + (icon == null ? 0 : icon.getHeight())
+                        + " getFavicon=" + (got != null && got.getWidth() == 16 && got.getHeight() == 16));
+            }
+
+            @Override
+            public void onReceivedTouchIconUrl(WebView page, String url, boolean precomposed) {
+                say("touchIcon url=" + url + " pre=" + precomposed);
+            }
+        });
+        view.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView page, String url) {
+                if (url != null && url.endsWith("/no-icon")) {
+                    ui.postDelayed(() -> say("plain favicon=" + (page.getFavicon() == null ? "null" : "present")), 300);
+                }
+            }
+        });
+        view.loadUrl("http://127.0.0.1:18081/no-icon");
+    }
+
+    private static String timersHtml(int timeoutMs) {
+        return "<!doctype html><body><div id=out>timers</div><script>"
+                + "window.ready = 1; window.ticks = 0; window.one = 0;"
+                + "setInterval(()=>{window.ticks++;}, 20);"
+                + "setTimeout(()=>{window.one = 1;}, " + timeoutMs + ");"
+                + "</script></body>";
+    }
+
+    private void timersWait(WebView web, String script, int tries,
+            java.util.function.Consumer<Boolean> then) {
+        web.evaluateJavascript(script, value -> {
+            if ("true".equals(value)) {
+                then.accept(true);
+            } else if (tries <= 0) {
+                then.accept(false);
+            } else {
+                ui.postDelayed(() -> timersWait(web, script, tries - 1, then), 50);
+            }
+        });
+    }
+
+    private void timers() {
+        WebView view = page(700);
+        final boolean[] started = {false};
+        view.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView page, String url) {
+                if (!started[0]) {
+                    started[0] = true;
+                    timersStart(view);
+                }
+            }
+        });
+        view.loadDataWithBaseURL(BASE + "timers", timersHtml(400), "text/html", "utf-8", null);
+    }
+
+    private void timersStart(WebView view) {
+        timersWait(view, "window.ready === 1 && window.ticks > 0", 80, ready -> {
+            view.evaluateJavascript("(window.__mark = window.ticks, true)", ok ->
+                    ui.postDelayed(() -> view.evaluateJavascript("window.ticks > window.__mark",
+                            started -> {
+                                say("timers start " + "true".equals(started));
+                                view.pauseTimers();
+                                ui.postDelayed(() -> timersPauseHeld(view), 250);
+                            }), 100));
+        });
+    }
+
+    private void timersPauseHeld(WebView view) {
+        view.evaluateJavascript("(window.__mark = window.ticks, true)", ok ->
+                ui.postDelayed(() -> view.evaluateJavascript(
+                        "window.ticks === window.__mark && window.one === 0",
+                        held -> {
+                            say("timers pause held " + "true".equals(held));
+                            timersNewPage(view);
+                        }), 180));
+    }
+
+    private void timersNewPage(WebView view) {
+        view.loadDataWithBaseURL(BASE + "timers-next", timersHtml(250),
+                "text/html", "utf-8", null);
+        timersWait(view,
+                "window.ready === 1 && window.ticks === 0 && document.getElementById('out') !== null",
+                80, ready -> view.evaluateJavascript("(window.__mark = window.ticks, true)", ok ->
+                        ui.postDelayed(() -> view.evaluateJavascript(
+                                "window.ticks === 0 && window.one === 0",
+                                held -> {
+                                    say("timers new page held " + "true".equals(held));
+                                    timersNewView(view);
+                                }), 420)));
+    }
+
+    private void timersNewView(WebView view) {
+        WebView extra = page(400);
+        extra.loadDataWithBaseURL(BASE + "timers-extra", timersHtml(250),
+                "text/html", "utf-8", null);
+        timersWait(extra, "window.ready === 1 && window.ticks === 0", 120, ready ->
+                extra.evaluateJavascript("(window.__mark = window.ticks, true)", ok ->
+                        ui.postDelayed(() -> extra.evaluateJavascript(
+                                "window.ticks === 0 && window.one === 0",
+                                held -> {
+                                    say("timers new view held " + "true".equals(held));
+                                    timersResume(view, extra);
+                                }), 420)));
+    }
+
+    private void timersResume(WebView view, WebView extra) {
+        view.resumeTimers();
+        view.evaluateJavascript("(window.__mark = window.ticks, true)", ok ->
+                extra.evaluateJavascript("(window.__mark = window.ticks, true)", ok2 ->
+                        timersWait(view, "window.ticks > window.__mark", 80, main ->
+                                timersWait(extra,
+                                        "window.ticks > window.__mark && window.one === 1",
+                                        80, more -> {
+                                            say("timers resumed " + (main && more));
+                                            say("timers done");
+                                        }))));
+    }
+
     // -- api ------------------------------------------------------------------
 
     private final class Bridge {
@@ -341,6 +923,7 @@ public final class MainActivity extends Activity {
 
     private void api() {
         api = page(1200);
+        api.getSettings().setDomStorageEnabled(true);
         api.addJavascriptInterface(new Bridge(), "host");
         api.setWebChromeClient(new WebChromeClient() {
             private int last = -1;

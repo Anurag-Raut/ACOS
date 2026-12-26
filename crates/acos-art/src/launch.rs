@@ -96,6 +96,8 @@ impl Animations {
 pub struct LaunchOpts {
     /// Host path of the APK.
     pub apk: PathBuf,
+    /// Host paths of split APKs belonging to the primary package.
+    pub split_apks: Vec<PathBuf>,
     /// Stop point: `application-created`, `activity-resumed`, or
     /// `instrumentation` (with [`Self::instrumentation`]).
     pub until: String,
@@ -163,6 +165,7 @@ impl Default for LaunchOpts {
     fn default() -> Self {
         Self {
             apk: PathBuf::new(),
+            split_apks: Vec::new(),
             until: "application-created".into(),
             out: None,
             timeout: Duration::from_secs(120),
@@ -277,6 +280,8 @@ pub struct LaunchResult {
     /// every launch that reached the guest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abi: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translated: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_apk: Option<serde_json::Value>,
     pub marker: Option<String>,
@@ -438,6 +443,7 @@ pub struct SessionShims {
     pub substrate: PathBuf,
     pub art_shim: PathBuf,
     pub driver: PathBuf,
+    pub guest_dex: PathBuf,
     /// The software gralloc interposer this binary was built with
     /// ([`crate::gralloc_shim`]): the sysroot's copy when it matches the
     /// embedded source, else a cached build of it.
@@ -515,6 +521,59 @@ fn network_real_requested(specs: &[acos_services::module::ModuleSpec]) -> bool {
     }) || acos_services::network::spike_override()
 }
 
+/// The `network` module of a launch whose request does not name it: `real` when
+/// the app declares `INTERNET`, as on a phone. When this Host cannot give a
+/// network, the module stays `off` with the reason, and the app still starts.
+fn auto_network_spec(
+    permissions: &[acos_apk::manifest::UsesPermission],
+    existing: &[acos_services::module::ModuleSpec],
+    unavailable: impl FnOnce() -> Option<String>,
+) -> Option<acos_services::module::ModuleSpec> {
+    use acos_services::module::{ModuleSpec, Profile};
+    use acos_services::modules::{gms, network};
+    if existing.iter().any(|spec| spec.id == network::MODULE_ID)
+        || !permissions.iter().any(|used| {
+            used.name == "android.permission.INTERNET" && used.max_sdk.is_none_or(|max| max >= 34)
+        })
+    {
+        return None;
+    }
+    let microg = existing
+        .iter()
+        .any(|spec| spec.id == gms::MODULE_ID && spec.profile == Profile::Microg);
+    let blocked = if microg {
+        Some("gms:microg needs an offline Session".to_string())
+    } else {
+        unavailable()
+    };
+    let reason = "manifest declares android.permission.INTERNET";
+    let mut spec = ModuleSpec::new(
+        network::MODULE_ID,
+        if blocked.is_some() { Profile::Off } else { Profile::Real },
+    );
+    spec.auto = Some(match blocked {
+        Some(why) => format!("{reason}; auto-attach skipped: {why}"),
+        None => reason.to_string(),
+    });
+    Some(spec)
+}
+
+fn network_unavailable_reason(zygote: bool) -> Option<String> {
+    if zygote {
+        return Some("the persistent Host Zygote has no network".to_string());
+    }
+    if std::env::var_os(crate::spike_net::SESSION_ID_ENV).is_none_or(|id| id.is_empty()) {
+        return Some("a launch without a session id has no network".to_string());
+    }
+    if let Err(error) = crate::spike_net::netd_bin_resolved() {
+        return Some(error);
+    }
+    if acos_netd::pasta::resolved_path().is_none() {
+        return Some("`pasta` is not installed on the Host".to_string());
+    }
+    (!Path::new("/dev/net/tun").exists()).then(|| "the Host has no /dev/net/tun".to_string())
+}
+
 /// Run the real `ActivityThread.main`-style startup until `Application.onCreate`.
 pub fn launch(root: &ArtRoot, opts: &LaunchOpts) -> Result<LaunchResult> {
     // W7: the in-process peer's `WmsState` is built from this process's env, so
@@ -542,6 +601,14 @@ pub fn launch(root: &ArtRoot, opts: &LaunchOpts) -> Result<LaunchResult> {
     if !opts.apk.is_file() {
         return Err(Error::Layout(format!("no APK at {}", opts.apk.display())));
     }
+    for split in &opts.split_apks {
+        if !split.is_file() {
+            return Err(Error::Layout(format!(
+                "no split APK at {}",
+                split.display()
+            )));
+        }
+    }
     let instrumented = opts.until == "instrumentation";
     if instrumented != opts.instrumentation.is_some() {
         return Err(Error::Layout(
@@ -566,7 +633,7 @@ pub fn launch(root: &ArtRoot, opts: &LaunchOpts) -> Result<LaunchResult> {
     crate::stage("classpath");
     // Guest dex (contains AppMain and LaunchMain), the
     // substrate JNI shim and the mini-root shim.
-    let _guest = build_launch_guest(root)?;
+    let guest_dex = build_launch_guest(root)?;
     crate::stage("guest-dex");
     let substrate = crate::app::build_render_shim(root)?;
     crate::stage("render-shim");
@@ -580,6 +647,7 @@ pub fn launch(root: &ArtRoot, opts: &LaunchOpts) -> Result<LaunchResult> {
         substrate,
         art_shim,
         driver,
+        guest_dex,
         gralloc,
     };
     // ZM2 prototype C (research seam, off by default): with a plan, this
@@ -589,6 +657,88 @@ pub fn launch(root: &ArtRoot, opts: &LaunchOpts) -> Result<LaunchResult> {
         return crate::host_zygote::run_template(root, Path::new(&plan), shims);
     }
     launch_session(root, opts, None, &shims)
+}
+
+fn arm64_hwcaps(sysroot: &Path) -> Result<(u64, u64)> {
+    let text = fs::read_to_string(sysroot.join("system/etc/cpuinfo.arm64.txt"))?;
+    let mut hwcap = 0u64;
+    let mut hwcap2 = 0u64;
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        if key.trim() != "Features" {
+            continue;
+        }
+        for feature in value.split_whitespace() {
+            match feature {
+                "fp" => hwcap |= 1 << 0,
+                "asimd" => hwcap |= 1 << 1,
+                "evtstrm" => hwcap |= 1 << 2,
+                "aes" => hwcap |= 1 << 3,
+                "pmull" => hwcap |= 1 << 4,
+                "sha1" => hwcap |= 1 << 5,
+                "sha2" => hwcap |= 1 << 6,
+                "crc32" => hwcap |= 1 << 7,
+                "atomics" => hwcap |= 1 << 8,
+                "fphp" => hwcap |= 1 << 9,
+                "asimdhp" => hwcap |= 1 << 10,
+                "cpuid" => hwcap |= 1 << 11,
+                "asimdrdm" => hwcap |= 1 << 12,
+                "jscvt" => hwcap |= 1 << 13,
+                "fcma" => hwcap |= 1 << 14,
+                "lrcpc" => hwcap |= 1 << 15,
+                "dcpop" => hwcap |= 1 << 16,
+                "sha3" => hwcap |= 1 << 17,
+                "sm3" => hwcap |= 1 << 18,
+                "sm4" => hwcap |= 1 << 19,
+                "asimddp" => hwcap |= 1 << 20,
+                "sha512" => hwcap |= 1 << 21,
+                "sve" => hwcap |= 1 << 22,
+                "asimdfhm" => hwcap |= 1 << 23,
+                "dit" => hwcap |= 1 << 24,
+                "uscat" => hwcap |= 1 << 25,
+                "ilrcpc" => hwcap |= 1 << 26,
+                "flagm" => hwcap |= 1 << 27,
+                "ssbs" => hwcap |= 1 << 28,
+                "sb" => hwcap |= 1 << 29,
+                "paca" => hwcap |= 1 << 30,
+                "pacg" => hwcap |= 1 << 31,
+                "dcpd" => hwcap2 |= 1 << 0,
+                "sve2" => hwcap2 |= 1 << 1,
+                "sveaes" => hwcap2 |= 1 << 2,
+                "svepmull" => hwcap2 |= 1 << 3,
+                "svebitperm" => hwcap2 |= 1 << 4,
+                "svesha3" => hwcap2 |= 1 << 5,
+                "svesm4" => hwcap2 |= 1 << 6,
+                "flagm2" => hwcap2 |= 1 << 7,
+                "frint" => hwcap2 |= 1 << 8,
+                "svei8mm" => hwcap2 |= 1 << 9,
+                "svef32mm" => hwcap2 |= 1 << 10,
+                "svef64mm" => hwcap2 |= 1 << 11,
+                "svebf16" => hwcap2 |= 1 << 12,
+                "i8mm" => hwcap2 |= 1 << 13,
+                "bf16" => hwcap2 |= 1 << 14,
+                _ => {}
+            }
+        }
+    }
+    Ok((hwcap, hwcap2))
+}
+
+fn write_arm64_auxv(sysroot: &Path, dir: &Path) -> Result<PathBuf> {
+    let (hwcap, hwcap2) = arm64_hwcaps(sysroot)?;
+    fs::create_dir_all(dir)?;
+    let path = dir.join("arm64.auxv");
+    let mut data = Vec::with_capacity(5 * 16);
+    for (kind, value) in [(6u64, 4096u64), (16, hwcap), (17, 100), (26, hwcap2), (0, 0)] {
+        data.extend_from_slice(&kind.to_ne_bytes());
+        data.extend_from_slice(&value.to_ne_bytes());
+    }
+    let tmp = dir.join(format!(".arm64.auxv-{}", std::process::id()));
+    fs::write(&tmp, &data)?;
+    fs::rename(&tmp, &path)?;
+    Ok(path)
 }
 
 /// MPROC1: one extra APK staged and installed into a launch session beside the
@@ -607,12 +757,12 @@ struct ExtraApk {
     package: String,
     /// Host root of this package's extracted native libraries.
     lib_root: PathBuf,
-    /// Guest directory `lib_root` is bound at (`/data/app-lib-extra/<pkg>`).
-    guest_lib_root: String,
-    /// Guest `ApplicationInfo.nativeLibraryDir` for the package.
-    guest_lib_dir: String,
+    /// Guest native-library layout (`PackageAbiHelperImpl`).
+    layout: acos_services::native_libs::NativeLibLayout,
     /// The uid the package manager assigned at install time.
     uid: Option<i32>,
+    /// Staged split APKs `(host_staged_path, guest_path)` for this extra package.
+    splits: Vec<(PathBuf, String)>,
 }
 
 /// MPROC8: what a lazily spawned process was started for.
@@ -655,16 +805,16 @@ struct SecondarySpec {
     instance: u64,
     /// Package this process runs.
     package: String,
+    process_name: String,
+    isolated: bool,
     /// Host path of the staged APK (this run's private copy).
     staged: PathBuf,
     /// Guest path the APK is bound at (`/data/app/<name>`).
     guest_apk: String,
     /// Host root of the package's extracted native libraries.
     lib_root: PathBuf,
-    /// Guest directory the library root is bound at.
-    guest_lib_root: String,
-    /// Guest `ApplicationInfo.nativeLibraryDir`.
-    guest_lib_dir: String,
+    /// Guest native-library layout (`PackageAbiHelperImpl`).
+    layout: acos_services::native_libs::NativeLibLayout,
     /// `ApplicationInfo.uid` the package manager assigned.
     uid: Option<i32>,
     internet: bool,
@@ -681,6 +831,7 @@ struct SecondarySpec {
     app_class: String,
     /// Declared `<application android:theme>`.
     theme: i32,
+    target_sdk: i32,
     /// Manifest-derived `ApplicationInfo.flags` (`-1` = none).
     app_flags: i64,
     /// The `<activity android:configChanges>` bitmask.
@@ -737,13 +888,13 @@ struct SecondaryShared {
     root: ArtRoot,
     /// Boot image directory (bound at `/data/img`), when the session has one.
     image: Option<PathBuf>,
+    art_boot: Option<PathBuf>,
     substrate: PathBuf,
     art_shim: PathBuf,
     driver: PathBuf,
+    guest_dex: PathBuf,
     /// The software gralloc interposer (see [`SessionShims::gralloc`]).
     gralloc: PathBuf,
-    /// The session's extracted native-library root (`/data/app-lib`).
-    native_lib_root: PathBuf,
     /// Session socket directory (bound at `/dev/socket`; both guests share it,
     /// so both write to the same logd).
     sockets: PathBuf,
@@ -874,6 +1025,12 @@ impl SecondaryShared {
         if let Some(image) = &self.image {
             sb.with_image(Some(image.clone()));
         }
+        let translated = spec.layout.abi == acos_apk::ARM64_ABI;
+        if translated {
+            if let Some(art_boot) = &self.art_boot {
+                sb.with_art_boot(Some(art_boot.clone()));
+            }
+        }
         sb.run_root(&spec.run_root);
         let relay_dir = self.relay_dir(spec.tag);
         crate::secure_private_dir(&relay_dir).map_err(Error::Io)?;
@@ -899,18 +1056,28 @@ impl SecondaryShared {
         sb.inet_allowed(spec.internet);
         sb.with_shim(false);
         sb.ro_bind(&self.art_shim, "/data/shim/libartshim.so");
-        sb.ro_bind(
-            &self.native_lib_root,
-            acos_services::native_libs::GUEST_NATIVE_LIB_ROOT,
-        );
         sb.ro_bind(&self.substrate, "/data/app/libacosart.so");
+        sb.ro_bind(&self.guest_dex, "/data/app/launch-guest/classes.dex");
+        if translated {
+            sb.ro_bind(
+                &self.root.sysroot.join("system/etc/cpuinfo.arm64.txt"),
+                "/proc/cpuinfo",
+            );
+            sb.ro_bind(
+                &self.root.sysroot.join("system/etc/cpuinfo.arm64.txt"),
+                "/data/cpuinfo.arm64",
+            );
+            let auxv = write_arm64_auxv(&self.root.sysroot, &spec.run_root)?;
+            sb.ro_bind(&auxv, "/proc/self/auxv");
+            sb.ro_bind(&auxv, "/data/arm64.auxv");
+        }
         sb.ro_bind(&spec.staged, &spec.guest_apk);
         for (host_apk, guest_apk) in &self.session_apks {
             if guest_apk != &spec.guest_apk {
                 sb.ro_bind(host_apk, guest_apk);
             }
         }
-        sb.ro_bind(&spec.lib_root, &spec.guest_lib_root);
+        sb.ro_bind(&spec.lib_root, &spec.layout.root_dir);
         sb.ro_bind(&self.gralloc, "/data/libacoshw.so");
         sb.ro_bind(&self.driver, "/data/lib/libacos_binder_driver.so");
         sb.ro_bind(&self.root.data.join("seccomp"), "/data/seccomp");
@@ -935,6 +1102,22 @@ impl SecondaryShared {
         // delivery to it (and only to it).
         sb.env("ACOS_PROCESS_TAG", &spec.tag.to_string());
         sb.env("ACOS_PROCESS_NAME", &spec.package);
+        if let Some(primary_abi) = spec.layout.primary_cpu_abi.as_deref() {
+            sb.env("ACOSLAUNCH_PRIMARY_ABI", primary_abi);
+        }
+        sb.env("ACOSLAUNCH_NATIVE_LIB_DIR", &spec.layout.native_dir);
+        sb.env("ACOSLAUNCH_NATIVE_LIB_ROOT_DIR", &spec.layout.root_dir);
+        sb.env(
+            "ACOSLAUNCH_NATIVE_LIB_REQUIRES_ISA",
+            if spec.layout.requires_isa() { "1" } else { "0" },
+        );
+        sb.env(
+            "ACOSLAUNCH_TRANSLATED",
+            if translated { "1" } else { "0" },
+        );
+        if translated {
+            sb.env("ACOSLAUNCH_INSTRUCTION_SET", "arm64");
+        }
         sb.env("ACOS_CONTROL_SESSION", &self.control_session);
         sb.env("ACOS_CONTROL_GENERATION", &spec.instance.to_string());
         // CR1FIX2 #3: test-only seam, a splash-style fixture waits this long between
@@ -973,6 +1156,7 @@ impl SecondaryShared {
         sb.env("ACOSLAUNCH_ACTIVITY_THEMES", &spec.activity_themes);
         sb.env("ACOS_ANIMATIONS", self.animations);
         sb.env("ACOSLAUNCH_THEME", self.theme);
+        sb.env("ACOSLAUNCH_TARGET_SDK", &spec.target_sdk.to_string());
         if !app_meta.is_empty() {
             sb.env("ACOSLAUNCH_APP_META", app_meta);
         }
@@ -987,8 +1171,17 @@ impl SecondaryShared {
         }
         let mut argv: Vec<String> = Vec::new();
         if self.image.is_some() {
-            argv.push("-Ximage:/data/img/boot.art".into());
+            if translated {
+                argv.push("-Ximage:/apex/com.android.art/bootimg/boot.art".into());
+            } else {
+                argv.push("-Ximage:/data/img/boot.art".into());
+            }
             argv.push("-Xnorelocate".into());
+        }
+        if translated {
+            argv.push("-Xzygote".into());
+            argv.push("-Xhidden-api-policy:disabled".into());
+            argv.push("-XX:NativeBridge=libndk_translation.so".into());
         }
         argv.push("-cp".into());
         argv.push("/data/app/launch-guest/classes.dex".into());
@@ -1111,7 +1304,10 @@ fn spawn_secondary(
     for sub in ["out", "out/launch", "dalvik-cache", "misc", "tmp"] {
         fs::create_dir_all(spec.run_root.join(sub))?;
     }
-    crate::session_data::create_dir_nofollow(&shared.app_data, &spec.package)?;
+    let app_dir = crate::session_data::create_dir_nofollow(&shared.app_data, &spec.package)?;
+    if spec.layout.abi == acos_apk::ARM64_ABI {
+        fs::create_dir_all(app_dir.join("code_cache"))?;
+    }
     // A respawn reuses the tag's tree: a result left for the dead instance must
     // never reach the new one.
     remove_stale_results(&secondary_staging(&spec.run_root))?;
@@ -1324,11 +1520,12 @@ fn build_secondary_spec(
         tag,
         instance: 0,
         package: extra.package.clone(),
+        process_name: extra.package.clone(),
+        isolated: false,
         staged: extra.staged.clone(),
         guest_apk: extra.guest_path.clone(),
         lib_root: extra.lib_root.clone(),
-        guest_lib_root: extra.guest_lib_root.clone(),
-        guest_lib_dir: extra.guest_lib_dir.clone(),
+        layout: extra.layout.clone(),
         uid: extra.uid,
         internet: facts.as_ref().is_some_and(|state| {
             state.check_permission_for(Some(&extra.package), "android.permission.INTERNET")
@@ -1346,6 +1543,7 @@ fn build_secondary_spec(
             .filter(|name| !name.is_empty())
             .unwrap_or_default(),
         theme: facts.as_ref().map_or(0, |state| state.app().theme),
+        target_sdk: facts.as_ref().map_or(34, |state| state.app().target_sdk),
         app_flags: facts
             .as_ref()
             .map(|state| ((state.app().flags & !(1 << 29)) | (1 << 23)) as i64)
@@ -1389,6 +1587,38 @@ fn build_secondary_spec(
         out_dir,
         run_root,
     }
+}
+
+fn isolated_service_specs(
+    base: &SecondarySpec,
+    services: &[acos_services::pms::ServiceInfo],
+    next_tag: &mut u32,
+    run_root_base: &Path,
+    out_base: &Path,
+) -> Vec<SecondarySpec> {
+    let mut specs = Vec::new();
+    for service in services {
+        if service.flags & acos_services::pms::FLAG_ISOLATED_PROCESS == 0 {
+            continue;
+        }
+        let tag = *next_tag;
+        *next_tag += 1;
+        let mut spec = base.clone();
+        spec.tag = tag;
+        spec.instance = 0;
+        spec.process_name = format!("{}:{}", service.process_name, service.name);
+        spec.isolated = true;
+        spec.uid = Some(99000 + tag as i32);
+        spec.internet = false;
+        spec.kind = SpawnKind::Service;
+        spec.service = service.name.clone();
+        spec.activity = String::new();
+        spec.run_root = run_root_base.join("secondary").join(format!("tag-{tag}"));
+        spec.out_dir = out_base.join(format!("process-{tag}"));
+        let _ = fs::create_dir_all(&spec.out_dir);
+        specs.push(spec);
+    }
+    specs
 }
 
 impl SecondaryPool {
@@ -1449,17 +1679,16 @@ impl SecondaryPool {
         let staged = app_dir.join(&name);
         crate::app::stage_apk(apk, &staged)?;
         crate::app::ensure_apk_mountpoint(&self.shared.root.data, &name, apk)?;
-        let guest_lib_root = format!("/data/app-lib-extra/{extra_package}");
         let lib_root = self.run_root.join("app-lib-extra").join(&extra_package);
         fs::create_dir_all(&lib_root)?;
         Ok(ExtraApk {
             staged,
             guest_path: format!("/data/app/{name}"),
-            guest_lib_dir: format!("{guest_lib_root}/{}", acos_services::native_libs::HOST_ABI),
-            guest_lib_root,
+            layout: acos_services::native_libs::NativeLibLayout::extra_no_native(&extra_package),
             lib_root,
             package: extra_package,
             uid: None,
+            splits: Vec::new(),
         })
     }
 
@@ -1486,7 +1715,7 @@ impl SecondaryPool {
         Some(serde_json::json!({
             "staged": spec.staged.to_string_lossy(),
             "guest_path": spec.guest_apk,
-            "guest_lib_dir": spec.guest_lib_dir,
+            "guest_lib_dir": spec.layout.native_dir,
             "package": spec.package,
             "reinstall_if_missing": true,
         }))
@@ -1499,10 +1728,16 @@ impl SecondaryPool {
         let changed = self
             .specs
             .iter()
-            .find(|s| s.package == package)
+            .find(|s| s.package == package && !s.isolated)
             .is_some_and(|s| s.uid != Some(uid));
         if changed {
-            if let Some(tag) = self.running_tag(package) {
+            let tags: Vec<u32> = self
+                .guests
+                .iter()
+                .filter(|(_, guest)| guest.spec.package == package)
+                .map(|(tag, _)| *tag)
+                .collect();
+            for tag in tags {
                 if let Some(mut guest) = self.guests.remove(&tag) {
                     guest.cgroup.kill();
                     let _ = guest.child.kill();
@@ -1516,7 +1751,7 @@ impl SecondaryPool {
             }
         }
         for spec in &mut self.specs {
-            if spec.package == package {
+            if spec.package == package && !spec.isolated {
                 spec.uid = Some(uid);
             }
         }
@@ -1525,7 +1760,13 @@ impl SecondaryPool {
     /// Tear down a hot-detached system package: kill any running secondary
     /// process and remove its spec from the pool.
     fn remove_package(&mut self, package: &str) {
-        if let Some(tag) = self.running_tag(package) {
+        let tags: Vec<u32> = self
+            .guests
+            .iter()
+            .filter(|(_, guest)| guest.spec.package == package)
+            .map(|(tag, _)| *tag)
+            .collect();
+        for tag in tags {
             if let Some(mut guest) = self.guests.remove(&tag) {
                 guest.cgroup.kill();
                 let _ = guest.child.kill();
@@ -1551,11 +1792,10 @@ impl SecondaryPool {
         }
     }
 
-    /// The tag a package already runs under, if any.
-    fn running_tag(&self, package: &str) -> Option<u32> {
+    fn running_tag(&self, package: &str, process_name: &str) -> Option<u32> {
         self.guests
             .iter()
-            .find(|(_, g)| g.spec.package == package)
+            .find(|(_, g)| g.spec.package == package && g.spec.process_name == process_name)
             .map(|(tag, _)| *tag)
     }
 
@@ -1628,7 +1868,11 @@ impl SecondaryPool {
         // app's own second Activity) records the launch and the peer delivers it
         // to that process (`Peer::take_host_transactions`); the launcher must not
         // try to start a package it never installed as a secondary.
-        if !self.primary_package.is_empty() && request.package == self.primary_package {
+        if !request.isolated
+            && !self.primary_package.is_empty()
+            && request.package == self.primary_package
+            && request.process_name == request.package
+        {
             self.records.push(serde_json::json!({
                 "package": request.package,
                 "component": request.component,
@@ -1639,9 +1883,10 @@ impl SecondaryPool {
             }));
             return;
         }
-        if let Some(tag) = self.running_tag(&request.package) {
+        if let Some(tag) = self.running_tag(&request.package, &request.process_name) {
             self.records.push(serde_json::json!({
                 "package": request.package,
+                "process_name": request.process_name,
                 "component": request.component,
                 "reason": request.reason,
                 "tag": tag,
@@ -1653,7 +1898,7 @@ impl SecondaryPool {
         let spec = self
             .specs
             .iter()
-            .find(|s| s.package == request.package)
+            .find(|s| s.package == request.package && s.process_name == request.process_name)
             .cloned();
         let Some(mut spec) = spec else {
             // A component of a package this session never installed cannot be
@@ -1743,6 +1988,10 @@ impl SecondaryPool {
             .unwrap_or_else(|e| e.into_inner())
             .orphan_process(spec.tag);
         let stderr = Arc::new(std::sync::Mutex::new(TailBuffer::with_cap(1 << 16)));
+        self.atms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .note_process_name(spec.tag, &spec.process_name);
         match spawn_secondary(
             &self.shared,
             &spec,
@@ -1756,6 +2005,8 @@ impl SecondaryPool {
                 let pid = guest.pid;
                 self.records.push(serde_json::json!({
                     "package": spec.package,
+                    "process_name": spec.process_name,
+                    "isolated": spec.isolated,
                     "component": request.component,
                     "reason": request.reason,
                     "tag": spec.tag,
@@ -2003,6 +2254,8 @@ impl SecondaryPool {
                 serde_json::json!({
                     "tag": tag,
                     "package": guest.spec.package,
+                    "process_name": guest.spec.process_name,
+                    "isolated": guest.spec.isolated,
                     "pid": guest.pid,
                     "uid": guest.spec.uid,
                     "kind": match guest.spec.kind {
@@ -2175,7 +2428,66 @@ pub(crate) fn launch_session(
     reconcile_inherited_keystore_module(&mut module_specs, inherited_keystore.as_deref());
     let source_apk = acos_services::apk_facts::open_shared(&opts.apk)
         .map_err(|e| Error::Layout(format!("app APK: open {}: {e}", opts.apk.display())))?;
+    let source_manifest = source_apk
+        .manifest()
+        .map_err(|e| Error::Layout(format!("app APK: manifest {}: {e}", opts.apk.display())))?;
+    let abi_policy = acos_apk::AbiPolicy::detect(&root.sysroot);
+    let mut opened_splits: Vec<(PathBuf, Arc<acos_apk::Apk>, acos_apk::Manifest)> =
+        Vec::with_capacity(opts.split_apks.len());
+    for split_path in &opts.split_apks {
+        let split_apk = acos_services::apk_facts::open_shared(split_path)
+            .map_err(|e| Error::Layout(format!("split APK: open {}: {e}", split_path.display())))?;
+        let split_manifest = split_apk.manifest().map_err(|e| {
+            Error::Layout(format!(
+                "split APK: manifest {}: {e}",
+                split_path.display()
+            ))
+        })?;
+        opened_splits.push((split_path.clone(), split_apk, split_manifest));
+    }
+    let needs_split_validation = !opened_splits.is_empty()
+        || source_manifest.is_split_required
+        || !source_manifest.required_split_types.is_empty()
+        || source_manifest.split.is_some();
+    if needs_split_validation {
+        let mut items: Vec<(PathBuf, &acos_apk::Apk, acos_apk::Manifest)> =
+            Vec::with_capacity(1 + opened_splits.len());
+        items.push((opts.apk.clone(), source_apk.as_ref(), source_manifest.clone()));
+        for (p, a, m) in &opened_splits {
+            items.push((p.clone(), a.as_ref(), m.clone()));
+        }
+        match acos_apk::splits::validate_opened_apks_with_policy(&items, &abi_policy) {
+            Ok(resolved) => {
+                let order: Vec<PathBuf> = resolved.apks.splits;
+                opened_splits.sort_by_key(|(p, _, _)| {
+                    order.iter().position(|o| o == p).unwrap_or(usize::MAX)
+                });
+            }
+            Err(err) => {
+                let code = err.code();
+                let message = err.message().to_string();
+                let result = split_refusal_result(opts, &source_manifest.package, code, &message);
+                write_session_exit(&out, &result, None, None, None, None);
+                if std::env::var_os("ACOSLAUNCH_INTERACTIVE").is_some() {
+                    protocol_write(&serde_json::json!({
+                        "ok": false,
+                        "cmd": "ready",
+                        "code": code,
+                        "retryable": false,
+                        "error": message,
+                        "package": source_manifest.package,
+                    }));
+                }
+                return Ok(result);
+            }
+        }
+    }
     acos_services::modules::auto_attach::auto_attach_specs(&source_apk, &mut module_specs);
+    if !acos_services::network::spike_override() {
+        module_specs.extend(auto_network_spec(&source_manifest.uses_permissions, &module_specs, || {
+            network_unavailable_reason(session_dir.is_some() || zygote_app.is_some())
+        }));
+    }
     // K2A/K4: `security.keystore:real` (and the omitted default's first-use
     // hook) gets a Session-private host vault outside every guest bind mount.
     // A Session-managed app-data path owns its vault through `SessionData`; a
@@ -2230,7 +2542,11 @@ pub(crate) fn launch_session(
     // (`results/handoff/WV5b/REPORT.md` §3). WV8: and a session without the
     // module pays nothing at all: the gate is the module's.
     let webview_gate = if webview_real {
-        crate::webview_socket::start_gate(&webview_socket_dir, run.path())?
+        crate::webview_socket::start_gate(
+            &webview_socket_dir,
+            run.path(),
+            Some(out.join("unsupported.jsonl")),
+        )?
     } else {
         None
     };
@@ -2254,7 +2570,23 @@ pub(crate) fn launch_session(
     // The same file as the guest sees it (H17 binds the per-run copy
     // read-only at `/data/app/<name>`).
     let guest_apk = format!("/data/app/{apk_name}");
-    let package = crate::app::apk_package(&opts.apk)?;
+    let package = source_manifest.package.clone();
+    let mut used_guest_apk_names: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    used_guest_apk_names.insert(apk_name.clone());
+    let mut staged_splits: Vec<(PathBuf, String)> = Vec::with_capacity(opened_splits.len());
+    for (idx, (split_path, _, split_manifest)) in opened_splits.iter().enumerate() {
+        let split_guest_name = unique_guest_apk_name(
+            split_path,
+            split_manifest.split.as_deref(),
+            idx,
+            &mut used_guest_apk_names,
+        );
+        let staged_split = run.dir("app").join(&split_guest_name);
+        crate::app::stage_apk(split_path, &staged_split)?;
+        crate::app::ensure_apk_mountpoint(&root.data, &split_guest_name, split_path)?;
+        staged_splits.push((staged_split, format!("/data/app/{split_guest_name}")));
+    }
     crate::stage("apk-stage");
     if let Some(missing) = acos_services::module::missing_system_apk(&module_specs) {
         let result = system_apk_missing_result(opts, &package, &missing);
@@ -2309,6 +2641,13 @@ pub(crate) fn launch_session(
     // (`system_apps`) and `module::system_apks` resolves the host file, so a
     // scenario needs `services: [{id: webview, profile: real}]` and not a second
     // `extra_apks:` line that could drift from the attached set.
+    let extra_splits_map: std::collections::BTreeMap<String, Vec<PathBuf>> =
+        match std::env::var("ACOS_EXTRA_PACKAGE_SPLITS") {
+            Ok(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw).map_err(|e| {
+                Error::Layout(format!("ACOS_EXTRA_PACKAGE_SPLITS is not valid JSON: {e}"))
+            })?,
+            _ => std::collections::BTreeMap::new(),
+        };
     let extra_apk_paths: Vec<PathBuf> = opts
         .extra_apks
         .iter()
@@ -2326,16 +2665,7 @@ pub(crate) fn launch_session(
                     extra.display()
                 ))
             })?;
-        if name == apk_name {
-            return Err(Error::Layout(format!(
-                "extra APK {}: the launched APK is already staged as {name}",
-                extra.display()
-            )));
-        }
-        if extras
-            .iter()
-            .any(|e| e.guest_path == format!("/data/app/{name}"))
-        {
+        if used_guest_apk_names.contains(&name) {
             return Err(Error::Layout(format!(
                 "extra APK {}: another APK is already staged as {name}",
                 extra.display()
@@ -2354,23 +2684,30 @@ pub(crate) fn launch_session(
                 extra.display()
             )));
         }
+        used_guest_apk_names.insert(name.clone());
         let staged = run.dir("app").join(&name);
         crate::app::stage_apk(extra, &staged)?;
         crate::app::ensure_apk_mountpoint(&root.data, &name, extra)?;
-        let guest_lib_root = format!("/data/app-lib-extra/{extra_package}");
-        // An APK without native code still needs its `nativeLibraryDir` to
-        // exist (the primary's tree is created by the native-lib install for
-        // the same reason); bwrap refuses a bind whose source is missing.
+        let mut extra_staged_splits = Vec::new();
+        if let Some(split_list) = extra_splits_map.get(&extra.display().to_string()) {
+            for (idx, sp) in split_list.iter().enumerate() {
+                let sname = unique_guest_apk_name(sp, None, idx, &mut used_guest_apk_names);
+                let staged_sp = run.dir("app").join(&sname);
+                crate::app::stage_apk(sp, &staged_sp)?;
+                crate::app::ensure_apk_mountpoint(&root.data, &sname, sp)?;
+                extra_staged_splits.push((staged_sp, format!("/data/app/{sname}")));
+            }
+        }
         let lib_root = run.dir("app-lib-extra").join(&extra_package);
         fs::create_dir_all(&lib_root)?;
         extras.push(ExtraApk {
             staged,
             guest_path: format!("/data/app/{name}"),
-            guest_lib_dir: format!("{guest_lib_root}/{}", acos_services::native_libs::HOST_ABI),
-            guest_lib_root,
+            layout: acos_services::native_libs::NativeLibLayout::extra_no_native(&extra_package),
             lib_root,
             package: extra_package,
             uid: None,
+            splits: extra_staged_splits,
         });
     }
     crate::stage("extra-apk-stage");
@@ -2387,21 +2724,57 @@ pub(crate) fn launch_session(
     // labels, config changes) all read that one open. The facts are cached
     // (`prime_from`). The open stays alive until the peer setup below has given
     // the same bytes to the package and activity managers, then it is dropped.
-    let (native_libs, installed) = {
-        let native_libs =
-            acos_services::native_libs::install_from(&source_apk, &opts.apk, &native_lib_root)
-                .map_err(|e| Error::Layout(format!("native libs: {e}")))?;
+    let (native_libs, installed, primary_layout) = {
+        let split_refs: Vec<(PathBuf, &acos_apk::Apk)> = opened_splits
+            .iter()
+            .map(|(p, a, _)| (p.clone(), a.as_ref()))
+            .collect();
+        let native_libs = acos_services::native_libs::install_package_with_policy(
+            &source_apk,
+            &opts.apk,
+            &split_refs,
+            &native_lib_root,
+            &abi_policy,
+        )
+        .map_err(|e| Error::Layout(format!("native libs: {e}")))?;
+        let layout = match &native_libs {
+            acos_services::native_libs::NativeLibInstall::Installed { abi, .. } => {
+                acos_services::native_libs::NativeLibLayout::primary(abi)
+            }
+            _ => acos_services::native_libs::NativeLibLayout::primary_x86_64(),
+        };
         acos_services::apk_facts::prime_from(&opts.apk, &source_apk);
-        let installed = acos_services::pms::PmsState::from_opened(&opts.apk, &source_apk).ok();
-        (native_libs, installed)
+        let installed = if staged_splits.is_empty() {
+            acos_services::pms::PmsState::from_opened_with_uid_policy(
+                &opts.apk,
+                &source_apk,
+                acos_services::pms::FIXTURE_UID,
+                &abi_policy,
+            )
+            .ok()
+        } else {
+            let pairs: Vec<(PathBuf, String)> = opened_splits
+                .iter()
+                .zip(staged_splits.iter())
+                .map(|((orig, _, _), (_, guest))| (orig.clone(), guest.clone()))
+                .collect();
+            acos_services::pms::PmsState::from_apks_with_policy(&opts.apk, &pairs, &abi_policy).ok()
+        };
+        let mut installed = installed;
+        if let Some(state) = installed.as_mut() {
+            state.primary_mut().set_guest_native_layout(&layout);
+        }
+        (native_libs, installed, layout)
     };
+    let primary_translated = primary_layout.abi == acos_apk::ARM64_ABI;
     match &native_libs {
         acos_services::native_libs::NativeLibInstall::Installed { libs, .. } => {
             eprintln!(
-                "acos-art: launch: native libs installed={} dir={} guest={}",
+                "acos-art: launch: native libs installed={} abi={} dir={} guest={}",
                 libs.len(),
+                primary_layout.abi,
                 native_lib_root.display(),
-                acos_services::native_libs::GUEST_NATIVE_LIB_DIR
+                primary_layout.native_dir
             );
         }
         acos_services::native_libs::NativeLibInstall::UnsupportedAbi {
@@ -2418,7 +2791,7 @@ pub(crate) fn launch_session(
             // documented `UNSUPPORTED_ABI`. The gate is package-level, decided
             // before the image, the props, logd or any guest process exists.
             eprintln!("acos-art: launch: UNSUPPORTED_ABI available={available:?}: {message}");
-            let result = abi_gate_result(opts, &package, available, sample);
+            let result = abi_gate_result(opts, &package, available, sample, &abi_policy);
             write_session_exit(&out, &result, None, None, None, None);
             // An interactive caller waits for a *ready line*: refusing without
             // one would look like a dead session (`INTERNAL`) to it, and the
@@ -2432,6 +2805,8 @@ pub(crate) fn launch_session(
                     "error": message,
                     "apk_abis": available,
                     "host_abi": acos_services::native_libs::HOST_ABI,
+                    "supported_abis": abi_policy.supported_abis(),
+                    "arm64_missing": abi_policy.arm64_missing_component(),
                     "libs_sample": sample,
                 }));
             }
@@ -2445,15 +2820,28 @@ pub(crate) fn launch_session(
     // so two packages that ship a library of the same name can never shadow
     // each other, and the package's own `nativeLibraryDir` names it below.
     for extra in &mut extras {
-        let install = acos_services::native_libs::install(&extra.staged, &extra.lib_root)
-            .map_err(|e| Error::Layout(format!("native libs for {}: {e}", extra.package)))?;
+        let extra_split_paths: Vec<PathBuf> = extra.splits.iter().map(|(p, _)| p.clone()).collect();
+        let install = acos_services::native_libs::install_package_paths_with_policy(
+            &extra.staged,
+            &extra_split_paths,
+            &extra.lib_root,
+            &abi_policy,
+        )
+        .map_err(|e| Error::Layout(format!("native libs for {}: {e}", extra.package)))?;
+        extra.layout = match &install {
+            acos_services::native_libs::NativeLibInstall::Installed { abi, .. } => {
+                acos_services::native_libs::NativeLibLayout::extra(&extra.package, abi)
+            }
+            _ => acos_services::native_libs::NativeLibLayout::extra_no_native(&extra.package),
+        };
         match install {
             acos_services::native_libs::NativeLibInstall::Installed { libs, .. } => {
                 eprintln!(
-                    "acos-art: launch: extra {} native libs installed={} guest={}",
+                    "acos-art: launch: extra {} native libs installed={} abi={} guest={}",
                     extra.package,
                     libs.len(),
-                    extra.guest_lib_dir
+                    extra.layout.abi,
+                    extra.layout.native_dir
                 );
             }
             acos_services::native_libs::NativeLibInstall::UnsupportedAbi {
@@ -2468,7 +2856,7 @@ pub(crate) fn launch_session(
                     "acos-art: launch: UNSUPPORTED_ABI ({}): {message}",
                     extra.package
                 );
-                let result = abi_gate_result(opts, &extra.package, &available, &sample);
+                let result = abi_gate_result(opts, &extra.package, &available, &sample, &abi_policy);
                 write_session_exit(&out, &result, None, None, None, None);
                 if std::env::var_os("ACOSLAUNCH_INTERACTIVE").is_some() {
                     protocol_write(&serde_json::json!({
@@ -2480,6 +2868,8 @@ pub(crate) fn launch_session(
                         "extra_apk": extra.package,
                         "apk_abis": available,
                         "host_abi": acos_services::native_libs::HOST_ABI,
+                        "supported_abis": abi_policy.supported_abis(),
+                        "arm64_missing": abi_policy.arm64_missing_component(),
                         "libs_sample": sample,
                     }));
                 }
@@ -2503,6 +2893,9 @@ pub(crate) fn launch_session(
         .map(|state| state.app().class_name.clone())
         .filter(|name| !name.is_empty());
     let application_theme = installed.as_ref().map_or(0, |state| state.app().theme);
+    let target_sdk = installed
+        .as_ref()
+        .map_or(34, |state| state.app().target_sdk);
 
     // W24: the image's **static RROs** for `framework-res`, applied through the
     // same stock path `render-app`/the session already use (P2c/W18 #2). The
@@ -2532,6 +2925,9 @@ pub(crate) fn launch_session(
         let _ = fs::remove_file(staging.join(stale));
     }
     let package_dir = crate::session_data::create_dir_nofollow(&app_data, &package)?;
+    if primary_translated {
+        fs::create_dir_all(package_dir.join("code_cache"))?;
+    }
     // METRO5: `ACOS_RN_DEBUG_HTTP_HOST=localhost:<port>` points a debug React
     // Native app at its dev server through RN's own `debug_http_host`
     // preference, before the guest's `Application.onCreate` reads it. Unset is
@@ -2544,7 +2940,10 @@ pub(crate) fn launch_session(
     // MPROC1: every extra package gets the same private data root the launched
     // package gets, so its own `dataDir` exists before it runs.
     for extra in &extras {
-        crate::session_data::create_dir_nofollow(&app_data, &extra.package)?;
+        let extra_dir = crate::session_data::create_dir_nofollow(&app_data, &extra.package)?;
+        if extra.layout.abi == acos_apk::ARM64_ABI {
+            fs::create_dir_all(extra_dir.join("code_cache"))?;
+        }
     }
     fs::create_dir_all(&out)?;
     let _ = fs::remove_file(out.join("unsupported.jsonl"));
@@ -2595,7 +2994,7 @@ pub(crate) fn launch_session(
     }
     install_session_panic_hook(&out);
 
-    crate::Props::for_launch()?.write(&root.data.join(crate::props::PROPS_FILE))?;
+    crate::Props::for_launch_with_policy(&abi_policy)?.write(&root.data.join(crate::props::PROPS_FILE))?;
     // W-JDWP: opt-in only. A host caller sets ACOS_JDWP_CONTROL to the JDWP
     // control socket; only a debuggable package may enable the stock ART
     // adbconnection provider. Without the variable, no JDWP flag, thread or
@@ -2642,7 +3041,7 @@ pub(crate) fn launch_session(
         Some(dir)
     };
     let session_props = if jdwp_enabled {
-        let mut props = crate::Props::for_launch()?;
+        let mut props = crate::Props::for_launch_with_policy(&abi_policy)?;
         props.set("init.svc.adbd", "running");
         let props_path = run.path().join(crate::props::PROPS_FILE);
         props.write(&props_path)?;
@@ -2826,7 +3225,11 @@ pub(crate) fn launch_session(
         }
         // An instrumented process starts with no activity: the test launches it.
         if opts.instrumentation.is_none() {
-            if let Ok(l) = acos_services::manifest_resolve::launch_activity(&opts.apk, &opts.intent) {
+            if let Ok(l) = acos_services::manifest_resolve::launch_activity_from_apks(
+                &opts.apk,
+                &opts.split_apks,
+                &opts.intent,
+            ) {
                 let cls = l.target.unwrap_or(l.component);
                 let _ = host.seed_primary_activity(&package, &cls);
                 if let (Some(state), Ok(intent)) = (
@@ -2849,22 +3252,26 @@ pub(crate) fn launch_session(
         // `PackageItemInfo.loadXmlMetaData` fail with
         // `ApkAssets.nativeLoad: Failed to load asset path <host path>` —
         // which is how FileProvider's `FILE_PROVIDER_PATHS` XML lookup died.
-        if let Err(e) = host.install_package_from_apk_as(&apk_for_peer, Some(&guest_apk)) {
-            eprintln!("acos-art: launch: install_package_from_apk failed: {e}");
+        if let Err(e) = host.install_package_from_apks_as_with_layout(
+            &apk_for_peer,
+            Some(&guest_apk),
+            &staged_splits,
+            &abi_policy,
+            Some(&primary_layout),
+        ) {
+            eprintln!("acos-art: launch: install_package_from_apks failed: {e}");
         }
-        // MPROC1: each extra APK is installed into the same package manager
-        // (its own uid, its own `sourceDir`/`nativeLibraryDir`) and into the
-        // activity manager's manifest table under that same uid. A failure here
-        // fails the launch: a session that silently lacks a package the caller
-        // asked for is exactly the fake success the rules forbid.
         for extra in &mut extras {
             let _extra_open = acos_services::apk_facts::open_shared(&extra.staged)
                 .map_err(|e| Error::Layout(format!("extra APK {}: open: {e}", extra.package)))?;
             let uid = host
-                .install_extra_package_from_apk_as(
+                .install_extra_package_from_apks_as_with_layout(
                     &extra.staged,
                     Some(&extra.guest_path),
-                    Some(&extra.guest_lib_dir),
+                    Some(&extra.layout.native_dir),
+                    &extra.splits,
+                    &abi_policy,
+                    Some(&extra.layout),
                 )
                 .map_err(|e| {
                     Error::Layout(format!(
@@ -2878,9 +3285,15 @@ pub(crate) fn launch_session(
                     .as_any_mut()
                     .and_then(|any| any.downcast_mut::<acos_services::atms::AtmsService>())
                 {
-                    if let Err(e) = atms.seed_manifest_from_apk_with_uid(&extra.staged, uid) {
+                    let extra_split_paths: Vec<PathBuf> =
+                        extra.splits.iter().map(|(p, _)| p.clone()).collect();
+                    if let Err(e) = atms.seed_manifest_from_apks_with_uid(
+                        &extra.staged,
+                        &extra_split_paths,
+                        uid,
+                    ) {
                         return Err(Error::Layout(format!(
-                            "extra APK {}: seed_manifest_from_apk: {e}",
+                            "extra APK {}: seed_manifest_from_apks: {e}",
                             extra.package
                         )));
                     }
@@ -2888,23 +3301,36 @@ pub(crate) fn launch_session(
             }
             eprintln!(
                 "acos-art: launch: extra package installed {} uid={uid} apk={} native={}",
-                extra.package, extra.guest_path, extra.guest_lib_dir
+                extra.package, extra.guest_path, extra.layout.native_dir
             );
         }
-        // W38 (flagged, minimal): the guest's `startActivity` is resolved by the
-        // host ATMS before it records a `PendingLaunch`; seed the same APK's
-        // component table the PMS just got, so an explicit-component launch is
-        // `START_SUCCESS` instead of `START_NOT_FOUND`.
+        let gles = crate::gles::selected(root).ok().flatten();
+        let gles_active = gles.is_some();
+        let vulkan_active = gles
+            .as_ref()
+            .is_some_and(|provider| provider.vulkan_tag().is_some());
         if let Ok(object) = host.ensure("android.app.IActivityTaskManager") {
             if let Some(atms) = object
                 .as_any_mut()
                 .and_then(|any| any.downcast_mut::<acos_services::atms::AtmsService>())
             {
-                if let Err(e) = atms.seed_manifest_from_apk(&apk_for_peer) {
-                    eprintln!("acos-art: launch: seed_manifest_from_apk failed: {e}");
+                let staged_split_paths: Vec<PathBuf> =
+                    staged_splits.iter().map(|(p, _)| p.clone()).collect();
+                if let Err(e) = atms.seed_manifest_from_apks(&apk_for_peer, &staged_split_paths) {
+                    eprintln!("acos-art: launch: seed_manifest_from_apks failed: {e}");
                 }
+                atms.set_gl_es_version(if gles_active { 0x0003_0000 } else { 0 });
             }
         }
+        for feature in [
+            "android.hardware.vulkan.level",
+            "android.hardware.vulkan.version",
+        ] {
+            if let Err(e) = host.set_system_feature(feature, vulkan_active) {
+                eprintln!("acos-art: launch: publish {feature} failed: {e}");
+            }
+        }
+        drop(opened_splits);
         drop(source_apk);
         // UID: the uid the package manager allocated for the launched package.
         // AOSP allocates one uid per installed package, and this process must
@@ -2931,6 +3357,18 @@ pub(crate) fn launch_session(
                 .attach_state_file(app_data.join(acos_services::permissions::STATE_FILE_NAME))
                 .map_err(Error::Io)?;
         }
+    }
+    if app_data_from_env.is_some() {
+        live.picker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .attach_state_file(app_data.join(".acos-picker-trees.json"))
+            .map_err(Error::Io)?;
+        live.uri_grants
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .attach_state_file(app_data.join(".acos-uri-grants.json"))
+            .map_err(Error::Io)?;
     }
     let shared_mounts = match (crate::shared_mount::helper(), permission_store.as_ref()) {
         (Some(helper), Some(permissions)) => Some((
@@ -3235,7 +3673,11 @@ pub(crate) fn launch_session(
 
     // --- guest -------------------------------------------------------------
     let launcher = if opts.until == "activity-resumed" {
-        Some(apk_launcher_activity(&opts.apk, &opts.intent)?)
+        Some(apk_launcher_activity_with_splits(
+            &opts.apk,
+            &opts.split_apks,
+            &opts.intent,
+        )?)
     } else {
         None
     };
@@ -3378,14 +3820,30 @@ pub(crate) fn launch_session(
     let boot_image = resolution.image.clone();
     let boot_image_report = resolution.report.clone();
     eprintln!("acos-art: launch: {}", boot_image_report.line());
+    let any_translated = primary_translated
+        || extras
+            .iter()
+            .any(|extra| extra.layout.abi == acos_apk::ARM64_ABI);
+    let trusted_art_boot = any_translated.then(|| {
+        boot_image
+            .as_ref()
+            .map(|image| image.dir.clone())
+            .unwrap_or_else(|| root.sysroot.join("bootimg"))
+    });
     let mut argv: Vec<String> = Vec::new();
     if let Some(image) = &boot_image {
         // `with_image` below ro-binds the prepared directory to /data/img.
         // `-Xnorelocate` keeps the file pages file-backed and shared; for
         // `shared-aslr` the recorded base was chosen per serve cohort.
-        argv.push("-Ximage:/data/img/boot.art".into());
+        if primary_translated {
+            argv.push("-Ximage:/apex/com.android.art/bootimg/boot.art".into());
+        } else {
+            argv.push("-Ximage:/data/img/boot.art".into());
+        }
         argv.push("-Xnorelocate".into());
         eprintln!("acos-art: launch: {}", image.note());
+    } else if primary_translated {
+        argv.push("-Ximage:/apex/com.android.art/bootimg/boot.art".into());
     }
     // Z7: real ART heap options (OFF by default; empty unless a knob is set).
     let heap_argv = resolve_heap_argv()?;
@@ -3401,6 +3859,11 @@ pub(crate) fn launch_session(
         argv.push("-XjdwpProvider:adbconnection".into());
         argv.push("-Xcompiler-option".into());
         argv.push("--debuggable".into());
+    }
+    if primary_translated {
+        argv.push("-Xzygote".into());
+        argv.push("-Xhidden-api-policy:disabled".into());
+        argv.push("-XX:NativeBridge=libndk_translation.so".into());
     }
     let image_prefix = argv.len();
     argv.extend(vec![
@@ -3513,10 +3976,49 @@ pub(crate) fn launch_session(
     // are the *same* session inputs the primary got (this run's staged APK, the
     // same package manager facts), so a secondary process is a second guest of
     // this session, not a second launch.
+    let primary_extra = ExtraApk {
+        staged: apk.clone(),
+        guest_path: guest_apk.clone(),
+        package: package.clone(),
+        lib_root: native_lib_root.clone(),
+        layout: primary_layout.clone(),
+        uid: primary_uid.map(|uid| uid as i32),
+        splits: staged_splits.clone(),
+    };
+    let primary_base = build_secondary_spec(0, &primary_extra, run.path(), &out);
     let mut secondary_specs: Vec<SecondarySpec> = Vec::new();
+    let mut extra_bases: Vec<SecondarySpec> = Vec::new();
     for (index, extra) in extras.iter().enumerate() {
         let tag = (index as u32) + 1;
-        secondary_specs.push(build_secondary_spec(tag, extra, run.path(), &out));
+        let spec = build_secondary_spec(tag, extra, run.path(), &out);
+        extra_bases.push(spec.clone());
+        secondary_specs.push(spec);
+    }
+    let mut next_isolated_tag = extras.len() as u32 + 1;
+    if let Some(state) = &installed {
+        secondary_specs.extend(isolated_service_specs(
+            &primary_base,
+            &state.primary().services,
+            &mut next_isolated_tag,
+            run.path(),
+            &out,
+        ));
+    }
+    for (index, extra) in extras.iter().enumerate() {
+        let facts = match extra.uid {
+            Some(uid) => acos_services::pms::PmsState::from_apk_with_uid(&extra.staged, uid).ok(),
+            None => acos_services::pms::PmsState::from_apk(&extra.staged).ok(),
+        };
+        if let Some(state) = facts {
+            let base = &extra_bases[index];
+            secondary_specs.extend(isolated_service_specs(
+                base,
+                &state.primary().services,
+                &mut next_isolated_tag,
+                run.path(),
+                &out,
+            ));
+        }
     }
     let keystore_env = resolve_keystore_env(&module_specs, inherited_keystore.as_deref());
     let net_join_token_file = net_session_id
@@ -3525,11 +4027,12 @@ pub(crate) fn launch_session(
     let secondary_shared = SecondaryShared {
         root: root.clone(),
         image: boot_image.as_ref().map(|image| image.dir.clone()),
+        art_boot: trusted_art_boot.clone(),
         substrate: shims.substrate.clone(),
         art_shim: shims.art_shim.clone(),
         driver: shims.driver.clone(),
+        guest_dex: shims.guest_dex.clone(),
         gralloc: shims.gralloc.clone(),
-        native_lib_root: native_lib_root.clone(),
         sockets: sockets.0.clone(),
         listeners: authorized_listeners.clone(),
         overlays: overlays.guest_arg(),
@@ -3546,7 +4049,11 @@ pub(crate) fn launch_session(
         theme,
         live_probe: interactive || opts.instrumentation.is_some(),
         session_apks: std::iter::once((apk.clone(), guest_apk.clone()))
-            .chain(extras.iter().map(|e| (e.staged.clone(), e.guest_path.clone())))
+            .chain(staged_splits.iter().cloned())
+            .chain(extras.iter().flat_map(|e| {
+                std::iter::once((e.staged.clone(), e.guest_path.clone()))
+                    .chain(e.splits.iter().cloned())
+            }))
             .collect(),
         keystore_env: keystore_env.clone(),
         control_session: control_session.clone(),
@@ -3583,6 +4090,11 @@ pub(crate) fn launch_session(
         sb.with_image(Some(image.dir.clone()));
     }
     sb.run_root(run.path());
+    if primary_translated {
+        if let Some(art_boot) = &trusted_art_boot {
+            sb.with_art_boot(Some(art_boot.clone()));
+        }
+    }
     sb.net_pid_file(Some(&crate::spike_net::guest_pid_file(run.relay_dir())));
     sb.app_data(&app_data);
     // UID: this guest runs as the launched package's uid (AOSP: one uid per
@@ -3632,19 +4144,36 @@ pub(crate) fn launch_session(
     sb.inet_allowed(primary_internet);
     sb.with_shim(false);
     sb.ro_bind(&shims.art_shim, "/data/shim/libartshim.so");
-    // The per-run extracted native libraries (installd's `nativeLibraryDir`).
-    sb.ro_bind(
-        &native_lib_root,
-        acos_services::native_libs::GUEST_NATIVE_LIB_ROOT,
-    );
+    // The per-run extracted native libraries (`ApplicationInfo.nativeLibraryDir`).
+    sb.ro_bind(&native_lib_root, &primary_layout.root_dir);
+    if primary_translated {
+        if zygote_app.is_none() {
+            sb.ro_bind(
+                &root.sysroot.join("system/etc/cpuinfo.arm64.txt"),
+                "/proc/cpuinfo",
+            );
+        }
+        sb.ro_bind(
+            &root.sysroot.join("system/etc/cpuinfo.arm64.txt"),
+            "/data/cpuinfo.arm64",
+        );
+        let auxv = write_arm64_auxv(&root.sysroot, run.path())?;
+        sb.ro_bind(&auxv, "/proc/self/auxv");
+        sb.ro_bind(&auxv, "/data/arm64.auxv");
+    }
     sb.ro_bind(&shims.substrate, "/data/app/libacosart.so");
+    sb.ro_bind(&shims.guest_dex, "/data/app/launch-guest/classes.dex");
     // H17: this session's own APK shadows the shared `/data/app` entry.
     sb.ro_bind(&apk, &format!("/data/app/{apk_name}"));
-    // MPROC1: each extra package's APK and native-library tree, at the guest
-    // paths the package manager publishes for it.
+    for (staged_split, guest_split) in &staged_splits {
+        sb.ro_bind(staged_split, guest_split);
+    }
     for extra in &extras {
         sb.ro_bind(&extra.staged, &extra.guest_path);
-        sb.ro_bind(&extra.lib_root, &extra.guest_lib_root);
+        for (staged_split, guest_split) in &extra.splits {
+            sb.ro_bind(staged_split, guest_split);
+        }
+        sb.ro_bind(&extra.lib_root, &extra.layout.root_dir);
     }
     sb.ro_bind(&shims.gralloc, "/data/libacoshw.so");
     sb.ro_bind(&shims.driver, "/data/lib/libacos_binder_driver.so");
@@ -3714,6 +4243,19 @@ pub(crate) fn launch_session(
     // it imports. Secondary processes get their own tag from the spawn path
     // (`spawn <tag>`), never from this env.
     sb.env("ACOS_PROCESS_TAG", "0");
+    if let Some(primary_abi) = primary_layout.primary_cpu_abi.as_deref() {
+        sb.env("ACOSLAUNCH_PRIMARY_ABI", primary_abi);
+    }
+    sb.env("ACOSLAUNCH_NATIVE_LIB_DIR", &primary_layout.native_dir);
+    sb.env("ACOSLAUNCH_NATIVE_LIB_ROOT_DIR", &primary_layout.root_dir);
+    sb.env(
+        "ACOSLAUNCH_NATIVE_LIB_REQUIRES_ISA",
+        if primary_layout.requires_isa() { "1" } else { "0" },
+    );
+    if primary_translated {
+        sb.env("ACOSLAUNCH_TRANSLATED", "1");
+        sb.env("ACOSLAUNCH_INSTRUCTION_SET", &primary_layout.isa);
+    }
     sb.env("ACOS_PROCESS_NAME", &package);
     sb.env("ACOS_CONTROL_SESSION", &control_session);
     sb.env("ACOS_CONTROL_GENERATION", "0");
@@ -3898,6 +4440,52 @@ pub(crate) fn launch_session(
             );
             sb.env("ACOSLAUNCH_APP_META", &meta_spec(&state.app().meta_data));
         }
+        if !state.app().split_names.is_empty() {
+            sb.env("ACOSLAUNCH_SPLIT_NAMES", &state.app().split_names.join(","));
+            sb.env(
+                "ACOSLAUNCH_SPLIT_DIRS",
+                &state.app().split_source_dirs.join(":"),
+            );
+            if let Some(loaders) = &state.app().split_class_loader_names {
+                let encoded: Vec<&str> = loaders
+                    .iter()
+                    .map(|l| l.as_deref().unwrap_or(""))
+                    .collect();
+                sb.env("ACOSLAUNCH_SPLIT_CLASSLOADERS", &encoded.join(","));
+            }
+            if state.app().private_flags
+                & acos_apk::manifest::PRIVATE_FLAG_ISOLATED_SPLIT_LOADING
+                != 0
+            {
+                sb.env("ACOSLAUNCH_ISOLATED_SPLITS", "1");
+                if let Some(deps) = &state.app().split_dependencies {
+                    let encoded = deps
+                        .iter()
+                        .map(|(k, vals)| {
+                            let rhs = vals
+                                .iter()
+                                .map(i32::to_string)
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            format!("{k}={rhs}")
+                        })
+                        .collect::<Vec<_>>()
+                        .join(";");
+                    sb.env("ACOSLAUNCH_SPLIT_DEPS", &encoded);
+                }
+            }
+            let comp_splits = state
+                .primary()
+                .manifest
+                .component_splits
+                .iter()
+                .map(|(cls, split)| format!("{cls}={split}"))
+                .collect::<Vec<_>>()
+                .join(";");
+            if !comp_splits.is_empty() {
+                sb.env("ACOSLAUNCH_COMPONENT_SPLITS", &comp_splits);
+            }
+        }
     }
     if std::env::var_os("ACOSLAUNCH_PROBE").is_some() {
         sb.env("ACOSLAUNCH_PROBE", "1");
@@ -4008,6 +4596,7 @@ pub(crate) fn launch_session(
         sb.env("ACOSLAUNCH_INSTRUMENTATION_ARGS", &args.join(";"));
     }
     sb.env("ACOSLAUNCH_THEME", theme);
+    sb.env("ACOSLAUNCH_TARGET_SDK", &target_sdk.to_string());
     // K5 / K4 / ADR-0029 `security.keystore`: `real` enables the software
     // AndroidKeyStore JCA provider eagerly (`ACOS_ART_KEYSTORE=on`); explicit
     // `off` forwards `off` (diagnostic-off provider) and suppresses inherited
@@ -4238,11 +4827,16 @@ pub(crate) fn launch_session(
     });
     let err_pipe = child.stderr.take().expect("piped stderr");
     let err_tee = std::env::var_os("ACOSLAUNCH_GUEST_STDERR_FILE").map(PathBuf::from);
+    let probe_for_err = Arc::clone(&probe_state);
+    let stderr_eof = Arc::clone(
+        &probe_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stderr_eof,
+    );
     let err_thread = std::thread::spawn(move || {
-        let buf = match err_tee {
-            Some(path) => drain_tee(err_pipe, cap, &path),
-            None => crate::capture::drain_to_tail(err_pipe, cap),
-        };
+        let buf = drain_stderr_lines(err_pipe, cap, err_tee.as_deref(), probe_for_err);
+        stderr_eof.store(true, std::sync::atomic::Ordering::Release);
         let _ = otx.send((1, buf));
     });
 
@@ -4301,6 +4895,14 @@ pub(crate) fn launch_session(
             orientation_rx,
             // MPROC5c: the idle kill's timeout (`0` disables it).
             Duration::from_secs(opts.idle_kill_secs),
+            &primary_layout.abi,
+            primary_translated,
+            &mut crate::hot_reload::Reloader::new(
+                root.clone(),
+                apk.clone(),
+                package_dir.clone(),
+                package.clone(),
+            ),
         );
         // The session is over however it ended: nothing serves the viewer's
         // staged uploads any more.
@@ -4641,7 +5243,8 @@ pub(crate) fn launch_session(
         boot_image: Some(boot_image_report),
         // ABI gate: `None` on every launch that reached the guest (the gate
         // returns before this builder).
-        abi: None,
+        abi: Some(serde_json::json!(primary_layout.abi)),
+        translated: Some(primary_translated),
         system_apk: None,
         apk: opts.apk.display().to_string(),
         package,
@@ -4685,7 +5288,7 @@ pub(crate) fn launch_session(
                         "package": extra.package,
                         "uid": extra.uid,
                         "apk": extra.guest_path,
-                        "native_library_dir": extra.guest_lib_dir,
+                        "native_library_dir": extra.layout.native_dir,
                     })
                 })
                 .collect(),
@@ -4749,6 +5352,17 @@ pub(crate) fn launch_session(
     } else {
         None
     };
+    if let Some(sig) = native_crash
+        .as_ref()
+        .and_then(|c| c.signal)
+        .and_then(|s| i32::try_from(s).ok())
+    {
+        if crate::is_guest_crash_signal(sig)
+            && !result.guest_signal.is_some_and(crate::is_guest_crash_signal)
+        {
+            result.guest_signal = Some(sig);
+        }
+    }
     let crash_path = native_crash
         .as_ref()
         .map(|crash| write_native_crash(&out, crash))
@@ -5014,6 +5628,7 @@ struct ClearTextOutcome {
 struct ProbeSample {
     seq: u64,
     tree: serde_json::Value,
+    text_layouts: bool,
     /// The resumed Activity class name reported by the guest process, when non-empty.
     activity: Option<String>,
     /// Host wall clock when the line was parsed.
@@ -5056,6 +5671,9 @@ struct ProbeSample {
     /// The guest's finished/failed LOCALE, DENSITY and THEME command counters.
     locale_cmd: Option<GuestCmdCounters>,
     density_cmd: Option<GuestCmdCounters>,
+    /// The RELOAD command counters and what the last one did.
+    reload_cmd: Option<GuestCmdCounters>,
+    reload: serde_json::Value,
     theme_cmd: Option<GuestCmdCounters>,
     /// U3: the rotation the guest had applied when it walked this sample.
     rotation: Option<u8>,
@@ -5213,6 +5831,94 @@ fn config_refusal(cmd: &str, code: &str, error: &str) -> serde_json::Value {
         "ok": false, "cmd": cmd, "code": code, "error": error,
         "rollback": {"session_controller": "restored", "guest": "unknown"},
     })
+}
+
+/// `reload`: put the APK `apk` into the running guest. A reply with
+/// `mode: "restart"` changed nothing that a new process would keep: the caller
+/// must start the app again with the new APK, for the given `reason`.
+#[allow(clippy::too_many_arguments)]
+fn reload_guest(
+    request: &serde_json::Value,
+    reloader: &mut crate::hot_reload::Reloader,
+    writer: Option<&mut GuestProbeChannel>,
+    sent: &mut u64,
+    probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+    live: &acos_services::registry::LiveHandles,
+    exited: impl FnMut() -> Option<std::process::ExitStatus>,
+    wait: Duration,
+) -> serde_json::Value {
+    let refuse = |code: &str, error: String| {
+        serde_json::json!({"ok": false, "cmd": "reload", "code": code, "error": error})
+    };
+    let Some(apk) = request.get("apk").and_then(|v| v.as_str()).map(Path::new) else {
+        return refuse("BAD_REQUEST", "reload needs the path of the new `apk`".into());
+    };
+    let started = Instant::now();
+    let changes = match reloader.compare(apk) {
+        Ok(changes) => changes,
+        Err((code, error)) => return refuse(code, error),
+    };
+    let compare_ms = started.elapsed().as_millis() as u64;
+    let mut reply = serde_json::json!({
+        "ok": true, "cmd": "reload", "mode": "no_change",
+        "classes_changed": changes.classes.len(),
+        "classes_added": changes.classes_added,
+        "resources_changed": changes.resources_changed,
+        "activity_recreated": false,
+        "timing_ms": {"compare": compare_ms},
+    });
+    if changes.is_empty() {
+        return reply;
+    }
+    let restart = |mut reply: serde_json::Value, reason: String| {
+        reply["mode"] = "restart".into();
+        reply["reason"] = reason.into();
+        reply
+    };
+    if let Some(reason) = &changes.restart {
+        return restart(reply, reason.clone());
+    }
+    if live.top_process.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+        return restart(reply, "another process of the session is in the foreground".into());
+    }
+    let Some(writer) = writer else {
+        return restart(reply, "the guest has no control pipe".into());
+    };
+    let staging = Instant::now();
+    let dir = match reloader.stage(apk, &changes) {
+        Ok(dir) => dir,
+        Err(error) => return restart(reply, format!("staging the new APK failed: {error}")),
+    };
+    reply["timing_ms"]["stage"] = (staging.elapsed().as_millis() as u64).into();
+    let swapping = Instant::now();
+    let outcome = send_config_command(
+        writer,
+        &format!("RELOAD {dir}"),
+        sent,
+        probe_state,
+        |sample| sample.reload_cmd.as_ref(),
+        exited,
+        wait,
+    );
+    reply["timing_ms"]["swap"] = (swapping.elapsed().as_millis() as u64).into();
+    let sample = match outcome {
+        Ok(sample) => sample,
+        Err((_, error)) => {
+            let reason = error.rsplit_once("java.lang.IllegalStateException: ").map(|(_, why)| why);
+            return restart(reply, reason.unwrap_or(&error).to_string());
+        }
+    };
+    if let Err(error) = reloader.commit(&changes) {
+        eprintln!("acos-art: launch: reload: removing the previous files failed: {error}");
+    }
+    reply["mode"] = "swapped".into();
+    reply["classes_redefined"] = sample.reload["classes_redefined"].clone();
+    reply["activity_recreated"] = (sample.reload["activities"].as_u64() > Some(0)).into();
+    reply["probe_seq"] = sample.seq.into();
+    reply["frame_seq"] = latest_generation(live).into();
+    attach_probe_activity(&mut reply, sample.activity.as_deref());
+    reply["tree"] = sample.tree;
+    reply
 }
 
 /// Carry the sampled process's resumed Activity on a reply so the CLI session
@@ -5422,6 +6128,8 @@ struct ProbeState {
     prompts: Option<
         Arc<std::sync::Mutex<acos_services::capability_prompts::CapabilityPromptState>>,
     >,
+    stderr_eof: Arc<std::sync::atomic::AtomicBool>,
+    native_crash_lines: Vec<String>,
 }
 
 impl ProbeState {
@@ -5503,6 +6211,20 @@ fn host_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Tell the agent that the on-screen keyboard took this touch and the app got no event.
+fn note_keyboard_touch(settle: &mut serde_json::Value) {
+    if let Some(settle) = settle.as_object_mut() {
+        settle.insert("handled_by".into(), serde_json::json!("keyboard"));
+        settle.insert(
+            "warning".into(),
+            serde_json::json!(
+                "the touch is on the on-screen keyboard, so the app got no event; hide the \
+                 keyboard with the back key or scroll the target above it, and use `text` to type"
+            ),
+        );
+    }
 }
 
 /// SETTLE5: the demand-probe channel's own health, attached to a settle
@@ -5677,7 +6399,7 @@ fn guest_exit_reply_for(
     extra: serde_json::Value,
 ) -> serde_json::Value {
     let deadline = Instant::now() + Duration::from_millis(500);
-    let crash = loop {
+    let (crash, native_crash) = loop {
         let state = probe_state.lock().unwrap_or_else(|e| e.into_inner());
         let crash = state
             .guest_launch
@@ -5687,14 +6409,34 @@ fn guest_exit_reply_for(
         let eof = stdout_eof
             .map(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
             .unwrap_or_else(|| state.stdout_eof.load(std::sync::atomic::Ordering::Acquire));
-        if crash.is_some() || eof || Instant::now() >= deadline {
-            break crash;
+        let err_eof = tag != 0 || state.stderr_eof.load(std::sync::atomic::Ordering::Acquire);
+        let native_lines = if tag == 0 && !state.native_crash_lines.is_empty() {
+            Some(state.native_crash_lines.join("\n"))
+        } else {
+            None
+        };
+        if (crash.is_some() || eof) && (native_lines.is_some() || err_eof)
+            || Instant::now() >= deadline
+        {
+            let nc = native_lines
+                .as_deref()
+                .and_then(|s| crate::crash::analyze("", s, &[]));
+            break (crash, nc);
         }
         drop(state);
         std::thread::sleep(Duration::from_millis(2));
     };
     let detail = guest_crash_detail(crash.as_deref());
-    let (exit, signal) = split_exit_status(status);
+    let (exit, mut signal) = split_exit_status(status);
+    if let Some(sig) = native_crash
+        .as_ref()
+        .and_then(|c| c.signal)
+        .and_then(|s| i32::try_from(s).ok())
+    {
+        if crate::is_guest_crash_signal(sig) && !signal.is_some_and(crate::is_guest_crash_signal) {
+            signal = Some(sig);
+        }
+    }
     let mut reply = serde_json::json!({
         "ok": false,
         "cmd": cmd,
@@ -5704,6 +6446,7 @@ fn guest_exit_reply_for(
         "guest_signal": signal,
         "guest_crash": crash,
         "guest_crash_detail": detail,
+        "native_crash": native_crash.as_ref().map(crate::crash::NativeCrash::to_json),
     });
     if let (Some(map), serde_json::Value::Object(extra)) =
         (reply.as_object_mut(), extra)
@@ -6194,9 +6937,16 @@ fn wait_guest_pid(child: &mut std::process::Child, path: &Path) -> Result<i32> {
         }
         match child.try_wait() {
             Ok(Some(status)) => {
+                let mut reason = String::new();
+                if let Some(stderr) = child.stderr.take() {
+                    let _ = std::io::Read::read_to_string(
+                        &mut std::io::Read::take(stderr, 2048),
+                        &mut reason,
+                    );
+                }
                 return Err(Error::Layout(format!(
-                    "relay proxy exited before publishing guest pid {}: {status}",
-                    path.display()
+                    "the network of the session did not start ({status}): {}",
+                    reason.trim()
                 )));
             }
             Ok(None) => {}
@@ -6281,12 +7031,31 @@ fn abi_gate_result(
     package: &str,
     apk_abis: &[String],
     libs_sample: &[String],
+    policy: &acos_apk::AbiPolicy,
 ) -> LaunchResult {
     let host_abi = acos_services::native_libs::HOST_ABI;
+    let supported = policy.supported_abis().join(", ");
+    let mut note = format!(
+        "UNSUPPORTED_ABI: the APK ships native code only for [{}], and supported ABIs are \
+         [{supported}]; no guest was started (AOSP PackageManager refuses the same \
+         package with INSTALL_FAILED_NO_MATCHING_ABIS)",
+        apk_abis.join(", ")
+    );
+    if let Some(missing) = policy.arm64_missing_component() {
+        note.push_str(&format!("; arm64 translation unavailable: missing {missing}"));
+    }
+    let mut abi = serde_json::json!({
+        "apk_abis": apk_abis,
+        "host_abi": host_abi,
+        "supported_abis": policy.supported_abis(),
+        "libs_sample": libs_sample,
+    });
+    if let Some(missing) = policy.arm64_missing_component() {
+        abi["arm64_missing"] = serde_json::json!(missing);
+    }
     LaunchResult {
         outcome: Outcome::Unsupported,
         code: Some("UNSUPPORTED_ABI".to_string()),
-        // Decided from the APK index alone, before the image is resolved.
         boot_image: None,
         apk: opts.apk.display().to_string(),
         package: package.to_string(),
@@ -6316,17 +7085,9 @@ fn abi_gate_result(
         heap: Some(crate::props::effective_heap_json()),
         extra_packages: None,
         processes: None,
-        notes: vec![format!(
-            "UNSUPPORTED_ABI: the APK ships native code only for [{}], and this engine is \
-             {host_abi}-only; no guest was started (AOSP PackageManager refuses the same \
-             package with INSTALL_FAILED_NO_MATCHING_ABIS)",
-            apk_abis.join(", ")
-        )],
-        abi: Some(serde_json::json!({
-            "apk_abis": apk_abis,
-            "host_abi": host_abi,
-            "libs_sample": libs_sample,
-        })),
+        notes: vec![note],
+        abi: Some(abi),
+        translated: None,
         system_apk: None,
         marker: None,
     }
@@ -6373,6 +7134,7 @@ fn disk_full_result(opts: &LaunchOpts, package: &str, free: u64, min: u64) -> La
             min / 1024 / 1024
         )],
         abi: None,
+        translated: None,
         system_apk: None,
         marker: None,
     }
@@ -6417,6 +7179,7 @@ fn webview_engine_unavailable_result(
         processes: None,
         notes: vec![format!("WEBVIEW_ENGINE_UNAVAILABLE: {message}")],
         abi: None,
+        translated: None,
         system_apk: None,
         marker: None,
     }
@@ -6467,6 +7230,7 @@ fn system_apk_missing_result(
             missing.staging
         )],
         abi: None,
+        translated: None,
         system_apk: Some(serde_json::json!({
             "module": missing.module,
             "package": missing.app,
@@ -6514,6 +7278,7 @@ fn unsupported_configuration_result(opts: &LaunchOpts, package: &str) -> LaunchR
             "UNSUPPORTED_CONFIGURATION: {ZYGOTE_NETWORK_REFUSAL_MESSAGE}"
         )],
         abi: None,
+        translated: None,
         system_apk: None,
         marker: None,
     }
@@ -6713,6 +7478,59 @@ fn latest_unsupported(
 
 /// Diagnostic (`ACOSLAUNCH_GUEST_STDERR_FILE`): drain a guest stream into the
 /// bounded tail **and** a host file, so a large ART thread dump survives the
+fn drain_stderr_lines<R: std::io::Read>(
+    mut reader: R,
+    cap: usize,
+    tee_path: Option<&Path>,
+    state: Arc<std::sync::Mutex<ProbeState>>,
+) -> TailBuffer {
+    let mut tail = TailBuffer::with_cap(cap);
+    let mut file = tee_path.and_then(|p| fs::File::create(p).ok());
+    let mut written = 0usize;
+    let mut chunk = [0u8; 64 * 1024];
+    let mut pending = Vec::new();
+    let mut push_line = |line: &[u8]| {
+        if let Ok(text) = std::str::from_utf8(line) {
+            let trimmed = text.trim_end_matches(['\r', '\n']);
+            if trimmed.starts_with(crate::crash::CRASH_MARKER)
+                || trimmed.starts_with(crate::crash::ABORT_MARKER)
+            {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.native_crash_lines.len() < 8 {
+                    guard.native_crash_lines.push(trimmed.to_string());
+                }
+            }
+        }
+    };
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                tail.push(&chunk[..n]);
+                if let Some(f) = file.as_mut() {
+                    if written < 32 * 1024 * 1024 {
+                        let take = n.min(32 * 1024 * 1024 - written);
+                        let _ = f.write_all(&chunk[..take]);
+                        written += take;
+                    }
+                }
+                for &b in &chunk[..n] {
+                    if b == b'\n' {
+                        push_line(&pending);
+                        pending.clear();
+                    } else if pending.len() < 4096 {
+                        pending.push(b);
+                    }
+                }
+            }
+        }
+    }
+    if !pending.is_empty() {
+        push_line(&pending);
+    }
+    tail
+}
+
 /// launcher's 4 KiB result tail. The file is capped at 32 MiB.
 fn drain_tee<R: std::io::Read>(mut reader: R, cap: usize, path: &Path) -> TailBuffer {
     let mut tail = TailBuffer::with_cap(cap);
@@ -6926,6 +7744,10 @@ fn drain_tee_lines<R: std::io::Read>(
                             object.insert("windows".into(), windows.clone());
                         }
                     }
+                    let text_layouts = value
+                        .get("text_layouts")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     if p3_enabled() {
                         // Guest traversal + tree JSON build (`emit_us`), guest
                         // stamp at JSON build (`time`), and host receipt after
@@ -7043,6 +7865,8 @@ fn drain_tee_lines<R: std::io::Read>(
                     let time_cmd = value.get("time_cmd").and_then(GuestCmdCounters::parse);
                     let locale_cmd = value.get("locale_cmd").and_then(GuestCmdCounters::parse);
                     let density_cmd = value.get("density_cmd").and_then(GuestCmdCounters::parse);
+                    let reload_cmd = value.get("reload_cmd").and_then(GuestCmdCounters::parse);
+                    let reload = value.get("reload").cloned().unwrap_or_default();
                     let theme_cmd = value.get("theme_cmd").and_then(GuestCmdCounters::parse);
                     let rotation = value
                         .get("rotation")
@@ -7121,6 +7945,7 @@ fn drain_tee_lines<R: std::io::Read>(
                         let sample = ProbeSample {
                             seq,
                             tree,
+                            text_layouts,
                             activity,
                             at_ms,
                             generation,
@@ -7141,6 +7966,8 @@ fn drain_tee_lines<R: std::io::Read>(
                             time_cmd,
                             locale_cmd,
                             density_cmd,
+                            reload_cmd,
+                            reload,
                             theme_cmd,
                             rotation,
                             rotation_cmd,
@@ -8138,7 +8965,7 @@ fn session_ctl(
         };
     }
 
-    if matches!(op, "result" | "pick_file") {
+    if matches!(op, "result" | "pick_file" | "pick_tree") {
         // Forget exited processes first. The activity manager is locked before
         // the capture table (a `startActivity` captures under it), never after.
         let exited = secondary.reap(probe_state);
@@ -8270,6 +9097,13 @@ fn session_ctl(
                     })
                 }
             };
+            if target.is_tree_document() {
+                return serde_json::json!({
+                    "ok": false, "cmd": "ctl", "module": module, "op": op,
+                    "code": "BAD_REQUEST",
+                    "error": format!("capture {} is a directory tree request; use `pick_tree`", target.seq),
+                });
+            }
             record_late_ack(&mut state, Some(target.seq), staging, &live.picker, |tag| {
                 secondary.result_staging(tag)
             });
@@ -8419,11 +9253,208 @@ fn session_ctl(
                 "error": write_error,
             })
         }
+        "pick_tree" => {
+            let capture_seq = match parse_capture_seq(args.get("capture_seq")) {
+                Ok(seq) => seq,
+                Err(error) => {
+                    return serde_json::json!({
+                        "ok": false, "cmd": "ctl", "module": module, "op": op,
+                        "code": "BAD_REQUEST", "error": error,
+                    });
+                }
+            };
+            let cancel = args
+                .get("cancel")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let target = match state.picker_target(capture_seq) {
+                Ok(target) => target.clone(),
+                Err(error) => {
+                    return serde_json::json!({
+                        "ok": false, "cmd": "ctl", "module": module, "op": op,
+                        "code": "BAD_REQUEST", "error": error,
+                    })
+                }
+            };
+            if !target.is_tree_document() {
+                return serde_json::json!({
+                    "ok": false, "cmd": "ctl", "module": module, "op": op,
+                    "code": "BAD_REQUEST",
+                    "error": format!(
+                        "capture {} is {}; pick_tree answers only ACTION_OPEN_DOCUMENT_TREE",
+                        target.seq,
+                        target.effective_action()
+                    ),
+                });
+            }
+            record_late_ack(&mut state, Some(target.seq), staging, &live.picker, |tag| {
+                secondary.result_staging(tag)
+            });
+            let destination = match result_destination(&state, Some(target.seq), staging, |tag| {
+                secondary.result_staging(tag)
+            }) {
+                Ok(destination) => destination,
+                Err((code, error)) => {
+                    return serde_json::json!({
+                        "ok": false, "cmd": "ctl", "module": module, "op": op,
+                        "code": code, "error": error,
+                    })
+                }
+            };
+            if cancel {
+                let scripted = match state.script_result_with_flags(
+                    Some(target.seq),
+                    Some(0),
+                    None,
+                    None,
+                    None,
+                    0,
+                    std::collections::BTreeMap::new(),
+                ) {
+                    Ok(scripted) => scripted,
+                    Err(error) => {
+                        return serde_json::json!({
+                            "ok": false, "cmd": "ctl", "module": module, "op": op,
+                            "code": "BAD_REQUEST", "error": error.to_string(),
+                        })
+                    }
+                };
+                let (result, delivered, path, write_error) =
+                    match deliver_scripted_result(
+                        &mut state,
+                        scripted,
+                        &destination,
+                        &live.picker,
+                    ) {
+                        Ok(sent) => sent,
+                        Err((code, error)) => {
+                            return serde_json::json!({
+                                "ok": false, "cmd": "ctl", "module": module, "op": op,
+                                "code": code, "error": error,
+                            })
+                        }
+                    };
+                return serde_json::json!({
+                    "ok": true, "cmd": "ctl", "module": module, "op": op,
+                    "canceled": true,
+                    "capture_seq": target.seq,
+                    "result": result,
+                    "delivered": delivered,
+                    "control_file": path.display().to_string(),
+                    "error": write_error,
+                });
+            }
+            let relative = match tree_pick_relative(args.get("path")) {
+                Ok(relative) => relative,
+                Err(error) => {
+                    return serde_json::json!({
+                        "ok": false, "cmd": "ctl", "module": module, "op": op,
+                        "code": "BAD_REQUEST", "error": error,
+                    })
+                }
+            };
+            {
+                let caller = acos_services::shared_storage::StorageCaller::shell();
+                let mut shared = live.shared.lock().unwrap_or_else(|e| e.into_inner());
+                match shared.stat(&caller, &relative) {
+                    Ok(stat) if stat.is_dir => {}
+                    Ok(_) => {
+                        return serde_json::json!({
+                            "ok": false, "cmd": "ctl", "module": module, "op": op,
+                            "code": "BAD_REQUEST",
+                            "error": format!("shared-storage path {relative:?} is not a directory"),
+                        })
+                    }
+                    Err(code) => {
+                        return serde_json::json!({
+                            "ok": false, "cmd": "ctl", "module": module, "op": op,
+                            "code": "BAD_REQUEST",
+                            "error": format!(
+                                "shared-storage directory {relative:?} is not available: {}",
+                                std::io::Error::from_raw_os_error(code)
+                            ),
+                        })
+                    }
+                }
+            }
+            let entry = {
+                let mut picker = live.picker.lock().unwrap_or_else(|e| e.into_inner());
+                match picker.register_tree(&relative) {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        return serde_json::json!({
+                            "ok": false, "cmd": "ctl", "module": module, "op": op,
+                            "code": "BAD_REQUEST", "error": error.to_string(),
+                        })
+                    }
+                }
+            };
+            let flags = acos_services::intents::FLAG_GRANT_READ_URI_PERMISSION
+                | acos_services::intents::FLAG_GRANT_WRITE_URI_PERMISSION
+                | acos_services::intents::FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                | acos_services::intents::FLAG_GRANT_PREFIX_URI_PERMISSION;
+            let scripted = match state.script_result_with_flags(
+                Some(target.seq),
+                Some(-1),
+                Some(entry.uri.clone()),
+                None,
+                None,
+                flags,
+                std::collections::BTreeMap::new(),
+            ) {
+                Ok(scripted) => scripted,
+                Err(error) => {
+                    return serde_json::json!({
+                        "ok": false, "cmd": "ctl", "module": module, "op": op,
+                        "code": "BAD_REQUEST", "error": error.to_string(),
+                    })
+                }
+            };
+            let granted_package = capture_requester_package(live, &target.origin);
+            if let Some(package) = granted_package.as_deref() {
+                live.uri_grants
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .grant(
+                        entry.uri.clone(),
+                        package.to_string(),
+                        acos_services::external_storage::EXTERNAL_STORAGE_PACKAGE.to_string(),
+                        0,
+                        acos_services::intents::FLAG_GRANT_READ_URI_PERMISSION
+                            | acos_services::intents::FLAG_GRANT_WRITE_URI_PERMISSION
+                            | acos_services::intents::FLAG_GRANT_PERSISTABLE_URI_PERMISSION,
+                    );
+            }
+            let (result, delivered, path, write_error) =
+                match deliver_scripted_result(&mut state, scripted, &destination, &live.picker) {
+                    Ok(sent) => sent,
+                    Err((code, error)) => {
+                        return serde_json::json!({
+                            "ok": false, "cmd": "ctl", "module": module, "op": op,
+                            "code": code, "error": error,
+                        });
+                    }
+                };
+            serde_json::json!({
+                "ok": true, "cmd": "ctl", "module": module, "op": op,
+                "canceled": false,
+                "capture_seq": target.seq,
+                "uri": entry.uri,
+                "document_id": entry.doc_id,
+                "path": entry.relative,
+                "package": granted_package,
+                "flags": flags,
+                "result": result,
+                "delivered": delivered,
+                "control_file": path.display().to_string(),
+                "error": write_error,
+            })
+        }
         other => serde_json::json!({
             "ok": false, "cmd": "ctl", "module": module, "op": other,
             "code": "BAD_REQUEST",
             "error": format!(
-                "intents control op {other:?} does not exist (ops: last, list, clear, result, open_url, pick_file)"
+                "intents control op {other:?} does not exist (ops: last, list, clear, result, open_url, pick_file, pick_tree)"
             ),
         }),
     }
@@ -8443,6 +9474,51 @@ fn pick_file_host_path(args: &serde_json::Value) -> Option<&str> {
     args.get("path")
         .and_then(serde_json::Value::as_str)
         .filter(|p| !p.trim().is_empty())
+}
+
+fn tree_pick_relative(
+    value: Option<&serde_json::Value>,
+) -> std::result::Result<String, String> {
+    let Some(value) = value else {
+        return Ok(String::new());
+    };
+    let Some(raw) = value.as_str() else {
+        return Err("intents.pick_tree `path` must be a string".into());
+    };
+    if raw.trim().is_empty() {
+        return Ok(String::new());
+    }
+    if raw.starts_with('/') {
+        return acos_services::shared_storage::relative(raw)
+            .ok_or_else(|| format!("path {raw:?} is outside /storage/emulated/0"));
+    }
+    let mut parts = Vec::new();
+    for part in raw.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                return Err(format!("path {raw:?} contains `..`"));
+            }
+            other if other.contains('\\') || other.contains('\0') => {
+                return Err(format!("path {raw:?} contains forbidden characters"));
+            }
+            other => parts.push(other),
+        }
+    }
+    Ok(parts.join("/"))
+}
+
+fn capture_requester_package(
+    live: &acos_services::registry::LiveHandles,
+    origin: &acos_services::intents::CaptureOrigin,
+) -> Option<String> {
+    let atms = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+    atms.processes
+        .iter()
+        .find(|process| process.tag == origin.process_tag)
+        .map(|process| process.package_name.clone())
+        .filter(|package| !package.is_empty())
+        .or_else(|| atms.primary_package.clone().filter(|package| !package.is_empty()))
 }
 
 /// Add the pinned PiP snapshot to a tree or screenshot reply. No key is added
@@ -11263,6 +12339,39 @@ fn select_orientation_target(
     Some(effective)
 }
 
+fn drain_app_night_mode(
+    live: &acos_services::registry::LiveHandles,
+    guest_stdin: &mut Option<GuestProbeChannel>,
+    current_theme: &mut &'static str,
+    theme_cmds_sent: &mut u64,
+) {
+    let pending = live
+        .uimode
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take_pending_app_ui_mode();
+    let Some((_uid, ui_mode)) = pending else {
+        return;
+    };
+    let next_theme = if ui_mode & acos_services::declared::UI_MODE_NIGHT_MASK
+        == acos_services::declared::UI_MODE_NIGHT_YES
+    {
+        "dark"
+    } else {
+        "light"
+    };
+    if *current_theme == next_theme {
+        return;
+    }
+    if let Some(writer) = guest_stdin.as_mut() {
+        let cmd = format!("THEME {next_theme}\n");
+        if writer.write_all(cmd.as_bytes()).is_ok() && writer.flush().is_ok() {
+            *theme_cmds_sent += 1;
+            *current_theme = next_theme;
+        }
+    }
+}
+
 /// U3: drain app-originated orientation requests and apply the effective
 /// (highest-generation) one to every active process. Requests for a secondary
 /// process that has not spawned yet are deferred up to 10 s and reported when
@@ -11492,10 +12601,20 @@ impl SettleContext<'_> {
         probe_state: &Arc<std::sync::Mutex<ProbeState>>,
         reset: bool,
     ) -> bool {
+        self.request_probe_with_layouts(live, probe_state, reset, false)
+    }
+
+    fn request_probe_with_layouts(
+        &mut self,
+        live: &acos_services::registry::LiveHandles,
+        probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+        reset: bool,
+        layouts: bool,
+    ) -> bool {
         let foreground = live
             .top_process
             .load(std::sync::atomic::Ordering::Relaxed);
-        self.request_probe_of(foreground, probe_state, reset)
+        self.request_probe_of(foreground, probe_state, reset, layouts)
     }
 
     fn request_probe_of(
@@ -11503,11 +12622,13 @@ impl SettleContext<'_> {
         process: u32,
         probe_state: &Arc<std::sync::Mutex<ProbeState>>,
         reset: bool,
+        layouts: bool,
     ) -> bool {
-        let line: &[u8] = if reset {
-            b"PROBE RESET\n"
-        } else {
-            b"PROBE\n"
+        let line: &[u8] = match (reset, layouts) {
+            (true, true) => b"PROBE RESET LAYOUTS\n",
+            (false, true) => b"PROBE LAYOUTS\n",
+            (true, false) => b"PROBE RESET\n",
+            (false, false) => b"PROBE\n",
         };
         if process == 0 {
             return write_guest_probe(self.guest_stdin, probe_state, line);
@@ -11978,12 +13099,14 @@ fn wait_for_fast_tree(
     deadline: Instant,
     min_probe_seq: u64,
     await_frame: bool,
+    want_text_boxes: bool,
 ) -> FastTreeEnd {
     let entry_generation = latest_generation(live);
     let (unsupported_baseline, _) = latest_unsupported(probe_state);
     let base_seq = latest_probe(probe_state).map(|p| p.seq).unwrap_or(0);
     let mut requested = false;
     let mut blocked_ask = Instant::now();
+    let mut layout_ask = Instant::now();
     let wake = settle_wake(probe_state);
     let mut seen = 0u64;
     loop {
@@ -12000,13 +13123,19 @@ fn wait_for_fast_tree(
         if let Some(ref probe) = probe {
             if probe_usable_for_fast_tree(probe, entry_generation, min_probe_seq)
                 && (!requested || probe.seq > base_seq)
+                && (!want_text_boxes || probe.text_layouts)
             {
                 let read = await_frame
                     .then(|| read_bound(live, probe, |state| state.latest_frame_metadata()));
                 let block = read.as_ref().and_then(|(block, _)| *block);
                 if block.is_some() && Instant::now() < deadline {
                     if blocked_ask.elapsed() >= Duration::from_millis(20) {
-                        ctx.request_probe(live, probe_state, false);
+                        ctx.request_probe_with_layouts(
+                            live,
+                            probe_state,
+                            false,
+                            want_text_boxes,
+                        );
                         blocked_ask = Instant::now();
                     }
                     cgroup.sample();
@@ -12029,8 +13158,15 @@ fn wait_for_fast_tree(
         }
         if !requested {
             requested = true;
-            ctx.request_probe(live, probe_state, true);
+            ctx.request_probe_with_layouts(live, probe_state, true, want_text_boxes);
             trace_host(probe_state, "fast-tree requested an immediate guest probe");
+        }
+        if want_text_boxes
+            && probe.as_ref().is_none_or(|p| !p.text_layouts)
+            && layout_ask.elapsed() >= Duration::from_millis(20)
+        {
+            ctx.request_probe_with_layouts(live, probe_state, false, true);
+            layout_ask = Instant::now();
         }
         if Instant::now() >= deadline {
             return FastTreeEnd::Timeout {
@@ -12043,20 +13179,25 @@ fn wait_for_fast_tree(
 }
 
 /// S3PERF: how long the startup loop waits for a live C1 frame after the guest's
-/// `activity-resumed` marker reported a **skipped first traversal**.
+/// `activity-resumed` marker reported a first traversal skipped its draw for a
+/// visibility reason (`view_not_visible`).
 ///
-/// A skipped first traversal is the *normal* path: ACOS does not set
-/// `ADD_FLAG_APP_VISIBLE`, so `ViewRootImpl`'s first traversal sees
-/// `mAppVisible=false` and skips the draw; the host's oneway
-/// `dispatchAppVisibility(true)` arrives afterwards and the app draws on the
-/// next frame (F+1). The guest therefore publishes readiness exactly as main
-/// does (no draw wait, no forced traversal) and reports the skip as evidence
-/// (`draw_skip=`, `first_traversal=`) in its marker. Only a skip that never
-/// produces a frame is the S3a failure, and it is bounded here instead of by
-/// the 60 s no-frame budget: two 60 Hz frames plus slack, and never longer
-/// than the guest's own `sResumeReadyMs` (2000 ms). A launch still requires
-/// `c1_generation > 0`, so a skipped draw is never certified ready.
+/// The add reply now carries `ADD_FLAG_APP_VISIBLE`, so a visible window draws
+/// on its first traversal and `view_not_visible` is no longer the normal path.
+/// If it still appears (a window that is not visible to the host), fail fast
+/// instead of waiting out the no-frame budget: two 60 Hz frames plus slack, and
+/// never longer than the guest's own `sResumeReadyMs` (2000 ms). App-postponed
+/// draws (`traversal:predraw_*`, `traversal:cancel_*`) are startup work such as
+/// a splash screen; they wait for the normal no-frame startup deadline. A
+/// launch still requires `c1_generation > 0`, so a skipped draw is never
+/// certified ready.
 const SKIPPED_TRAVERSAL_NO_FRAME_BUDGET: Duration = Duration::from_millis(2000);
+
+/// Whether a skipped-draw reason is a visibility failure the short budget
+/// bounds, not app startup work that must be allowed to finish.
+fn skipped_traversal_fails_fast(skip: &str) -> bool {
+    matches!(skip, "traversal:view_not_visible" | "traversal:not_visible")
+}
 
 /// S3PERF: the bounded no-frame budget for a marker that reported a skipped
 /// first traversal. Factored out of the startup loop so the decision is
@@ -12076,11 +13217,12 @@ impl SkippedTraversalFrameBudget {
     }
 
     /// Has the budget expired? A live C1 frame (`generation > 0`) always wins:
-    /// the marker's skip is then just the normal pre-visibility traversal and
-    /// the launch is ready. Without a frame, the clock starts at the first
-    /// observation of the skip and expires `budget` later.
+    /// the launch is ready. A skip that is app startup work (a pre-draw listener
+    /// postponing the draw) never starts the short clock. Otherwise the clock
+    /// starts at the first observation of the visibility skip and expires
+    /// `budget` later.
     fn expired(&mut self, at: Instant, skip: Option<&str>, generation: u64) -> bool {
-        if skip.is_none() || generation > 0 {
+        if generation > 0 || !skip.is_some_and(skipped_traversal_fails_fast) {
             self.since = None;
             return false;
         }
@@ -12913,7 +14055,7 @@ fn settle_host_pip(
             }
             Some((tag, _, at)) if tag == process && at.elapsed() < Duration::from_millis(50) => {}
             _ => {
-                ctx.request_probe_of(process, probe_state, false);
+                ctx.request_probe_of(process, probe_state, false, false);
                 asked = Some((process, seq, Instant::now()));
             }
         }
@@ -13531,6 +14673,9 @@ fn interactive_serve(
     // MPROC5c: how long a lazily spawned process may hold nothing before it is
     // killed (stock cached-process policy); `0` disables the kill.
     idle_kill: Duration,
+    run_abi: &str,
+    translated: bool,
+    reloader: &mut crate::hot_reload::Reloader,
 ) -> std::io::Result<SessionEnd> {
     let mut evidence: Vec<serde_json::Value> = Vec::new();
     let mut captures = 0u64;
@@ -13553,6 +14698,7 @@ fn interactive_serve(
     let mut time_failed_seen: u64 = 0;
     let mut locale_cmds_sent: u64 = 0;
     let mut density_cmds_sent: u64 = 0;
+    let mut reload_cmds_sent: u64 = 0;
     let mut theme_cmds_sent: u64 = 0;
     let mut pending_split_focus: Option<(String, String)> = None;
     let startup_deadline = started + startup_budget;
@@ -13618,6 +14764,7 @@ fn interactive_serve(
             &mut evidence,
             frame_wait,
         );
+        drain_app_night_mode(live, &mut guest_stdin, &mut current_theme, &mut theme_cmds_sent);
         let _ = drain_pip_commands(live, &mut guest_stdin, secondary);
         let marker_path = staging.join("activity-resumed.marker");
         let marker = marker_path.is_file();
@@ -13641,9 +14788,9 @@ fn interactive_serve(
             break;
         }
         // S3a/S3PERF: the guest reported a skipped first traversal and no live
-        // frame has arrived. Two frames is generous for the host's oneway
-        // `dispatchAppVisibility(true)`; past it, fail fast and loudly with the
-        // guest's own reason instead of waiting out the 60 s no-frame budget.
+        // frame has arrived. A visibility skip gets the short budget and fails
+        // fast with the guest's own reason; an app-postponed pre-draw (splash
+        // screen, async startup) waits for the normal startup deadline instead.
         let skip = marker_text
             .as_deref()
             .and_then(|text| resumed_marker_draw_skip(text));
@@ -13679,9 +14826,10 @@ fn interactive_serve(
             // S3a evidence: the old line named only `c1_generation=0`. A
             // timeout now carries the C1 layer/transaction state and the
             // newest probe age, so the next occurrence says which side never
-            // produced a frame. A *reported skipped draw* never reaches this
-            // 60 s budget: it fails earlier with `POST_RESUME_NOT_READY` and
-            // `draw_skip=` (SKIPPED_TRAVERSAL_NO_FRAME_BUDGET).
+            // produced a frame. A visibility skip fails earlier with
+            // `POST_RESUME_NOT_READY` and `draw_skip=`
+            // (SKIPPED_TRAVERSAL_NO_FRAME_BUDGET); an app-postponed pre-draw
+            // reaches this deadline with its skip in the marker.
             let c1 = c1_state_summary(live);
             let probe_facts = match probe.as_ref() {
                 Some(p) => format!(
@@ -13764,6 +14912,8 @@ fn interactive_serve(
         "modules": modules,
         "has_home": has_home,
         "package": package,
+        "abi": run_abi,
+        "translated": translated,
         "activity": activity.unwrap_or(""),
         // VIEW1a: the live-view stream socket (`docs/LIVE_VIEW.md`), null when
         // it could not be bound.
@@ -13916,6 +15066,7 @@ fn interactive_serve(
             &mut evidence,
             frame_wait,
         );
+        drain_app_night_mode(live, &mut guest_stdin, &mut current_theme, &mut theme_cmds_sent);
         let _ = drain_pip_commands(live, &mut guest_stdin, secondary);
         // MPROC5c: the idle kill runs before every wait, and the wait itself is
         // bounded by the next idle deadline, so an idle process is killed on
@@ -14113,6 +15264,11 @@ fn interactive_serve(
                     .get("await_frame")
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(false);
+                let want_text_boxes = request
+                    .get("text_boxes")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+                    && mode == SettleMode::Fast;
                 let mut fast_read: Option<FrameRead> = None;
                 let mut tree_timeout: Option<SettleTiming> = None;
                 // G3f1: how a successful strict settle bound the reply (a fully
@@ -14143,6 +15299,7 @@ fn interactive_serve(
                         deadline,
                         min_probe_seq,
                         await_frame,
+                        want_text_boxes,
                     ) {
                         FastTreeEnd::Ready(probe, read) => {
                             fast_read = read;
@@ -15220,6 +16377,20 @@ fn interactive_serve(
                     }
                 }
             }
+            "reload" => {
+                let reply = reload_guest(
+                    &request,
+                    reloader,
+                    guest_stdin.as_mut(),
+                    &mut reload_cmds_sent,
+                    probe_state,
+                    live,
+                    || child.try_wait().ok().flatten(),
+                    frame_wait,
+                );
+                protocol_write(&reply);
+                evidence.push(reply);
+            }
             "set_density" => {
                 let Some(dpi) = request
                     .get("density_dpi")
@@ -15298,6 +16469,38 @@ fn interactive_serve(
                     }
                     Err((code, error)) => {
                         let reply = config_refusal(cmd, code, &error);
+                        protocol_write(&reply);
+                        evidence.push(reply);
+                    }
+                }
+            }
+            "set_ime_mode" => {
+                let Some(mode) = request.get("mode").and_then(|v| v.as_str()) else {
+                    let reply = serde_json::json!({
+                        "ok": false, "cmd": cmd, "code": "BAD_REQUEST",
+                        "error": "set_ime_mode needs `mode` full or toolbar",
+                    });
+                    protocol_write(&reply);
+                    evidence.push(reply);
+                    continue;
+                };
+                let result = live
+                    .wms
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .set_ime_mode(mode);
+                match result {
+                    Ok(display) => {
+                        let reply = serde_json::json!({
+                            "ok": true, "cmd": cmd,
+                            "mode": mode,
+                            "ime_height": display.bars.ime_visible.height(),
+                        });
+                        protocol_write(&reply);
+                        evidence.push(reply);
+                    }
+                    Err(error) => {
+                        let reply = config_refusal(cmd, "BAD_REQUEST", &error);
                         protocol_write(&reply);
                         evidence.push(reply);
                     }
@@ -15518,7 +16721,7 @@ fn interactive_serve(
                                                 serde_json::json!({
                                                     "staged": extra.staged.to_string_lossy(),
                                                     "guest_path": extra.guest_path,
-                                                    "guest_lib_dir": extra.guest_lib_dir,
+                                                    "guest_lib_dir": extra.layout.native_dir,
                                                     "package": extra.package,
                                                 }),
                                             );
@@ -16176,6 +17379,15 @@ fn interactive_serve(
                     is_shade_pull_down(&wms.wm.display, swipe_from, swipe_to)
                 };
                 let mut no_focused_editor = false;
+                let on_keyboard = matches!(cmd, "tap" | "long_press" | "swipe")
+                    && !shade_pull
+                    && {
+                        let (at_x, at_y) = if cmd == "swipe" { swipe_from } else { (x, y) };
+                        live.wms
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .ime_consumes_point(at_x, at_y)
+                    };
                 let injected = if is_home_key {
                     match control.submit(
                         serde_json::json!({"cmd": "services", "op": "launch_home"}),
@@ -16772,6 +17984,9 @@ fn interactive_serve(
                     let mut settle_json = settle_timing.to_json(false, ack_ms);
                     let health = probe_health_json(probe_state);
                     insert_settle_diagnostics(&mut settle_json, &latest);
+                    if on_keyboard {
+                        note_keyboard_touch(&mut settle_json);
+                    }
                     if let Some(set) = settle_json.as_object_mut() {
                         set.insert("probe".into(), health.clone());
                     }
@@ -16924,7 +18139,11 @@ fn interactive_serve(
                         "new_probe_seq": p1,
                     }),
                 );
-                map.insert("settle".into(), settle_timing.to_json(true, ack_ms));
+                let mut settle_json = settle_timing.to_json(true, ack_ms);
+                if on_keyboard {
+                    note_keyboard_touch(&mut settle_json);
+                }
+                map.insert("settle".into(), settle_json);
                 let new_prompts: Vec<serde_json::Value> = live
                     .prompts
                     .lock()
@@ -18379,7 +19598,6 @@ fn build_driver(root: &ArtRoot) -> Result<PathBuf> {
     ));
     let dir = root.data.join("lib");
     fs::create_dir_all(&dir)?;
-    let out = dir.join("libacos_binder_driver.so");
     let src = dir.join("binder_driver.c");
     let heap_src = dir.join("txn_heap.c");
     let heap_hdr = dir.join("txn_heap.h");
@@ -18394,22 +19612,10 @@ fn build_driver(root: &ArtRoot) -> Result<PathBuf> {
         hash = hash.wrapping_mul(0x100_0000_01b3);
     }
     let stamp = dir.join("binder_driver.hash");
-    if out.is_file()
-        && heap_src.is_file()
-        && heap_hdr.is_file()
-        && fs::read_to_string(&stamp)
-            .map(|s| s.trim() == hash.to_string())
-            .unwrap_or(false)
-    {
-        return Ok(out);
-    }
     fs::write(&src, SOURCE)?;
     fs::write(&heap_src, HEAP_SOURCE)?;
     fs::write(&heap_hdr, HEAP_HEADER)?;
     let clang = ndk_clang()?;
-    // W37 (flagged call-site edit in the W36-owned launch.rs): compile once into
-    // the shared content-addressed cache; a cold cohort serialises on the build
-    // lock and every later launch only installs the verified `.so`.
     let cache_key = crate::build_cache::digest(&[
         b"acos-art/binder-driver/v3",
         SOURCE.as_bytes(),
@@ -18417,39 +19623,45 @@ fn build_driver(root: &ArtRoot) -> Result<PathBuf> {
         HEAP_HEADER.as_bytes(),
         crate::build_cache::file_id(&clang).as_bytes(),
     ]);
-    let _build_lock = crate::build_cache::lock(&cache_key)?;
-    if let Some(hit) =
-        crate::build_cache::reuse_to(&cache_key, &["libacos_binder_driver.so"], &dir)?
-    {
-        fs::write(&stamp, format!("{hash}\n"))?;
-        return Ok(hit[0].clone());
-    }
-    let st = Command::new(&clang)
-        .args([
-            "-O2",
-            "-fPIC",
-            "-shared",
-            "-Wall",
-            "-Wno-unused-parameter",
-            "-Wno-unused-function",
-            "-o",
-        ])
-        .arg(&out)
-        .arg(&src)
-        .arg(&heap_src)
-        .arg("-I")
-        .arg(&dir)
-        .args(["-llog", "-ldl"])
-        .status()?;
-    if !st.success() {
-        return Err(Error::Tool(format!(
-            "{} failed to build the binder driver",
-            clang.display()
-        )));
-    }
+    let built = crate::build_cache::ensure(&cache_key, &["libacos_binder_driver.so"], |stage| {
+        let stage_src = stage.join("binder_driver.c");
+        let stage_heap = stage.join("txn_heap.c");
+        let stage_hdr = stage.join("txn_heap.h");
+        fs::write(&stage_src, SOURCE)?;
+        fs::write(&stage_heap, HEAP_SOURCE)?;
+        fs::write(&stage_hdr, HEAP_HEADER)?;
+        let st = Command::new(&clang)
+            .args([
+                "-O2",
+                "-fPIC",
+                "-shared",
+                "-Wall",
+                "-Wno-unused-parameter",
+                "-Wno-unused-function",
+                "-o",
+            ])
+            .arg(stage.join("libacos_binder_driver.so"))
+            .arg(&stage_src)
+            .arg(&stage_heap)
+            .arg("-I")
+            .arg(stage)
+            .args(["-llog", "-ldl"])
+            .status()
+            .map_err(|e| Error::Tool(format!("running {}: {e}", clang.display())))?;
+        if !st.success() {
+            return Err(Error::Tool(format!(
+                "{} failed to build the binder driver",
+                clang.display()
+            )));
+        }
+        fs::remove_file(&stage_src)?;
+        fs::remove_file(&stage_heap)?;
+        fs::remove_file(&stage_hdr)?;
+        Ok(())
+    })?;
+    crate::build_cache::install(&built, &["libacos_binder_driver.so"], &dir)?;
     fs::write(&stamp, format!("{hash}\n"))?;
-    crate::build_cache::publish_locked(&cache_key, &dir, &["libacos_binder_driver.so"])?;
-    Ok(out)
+    Ok(built.path("libacos_binder_driver.so"))
 }
 
 /// Compile only the launch guest (`LaunchMain` + `RenderNat`) so unrelated
@@ -18460,6 +19672,7 @@ fn build_launch_guest(root: &ArtRoot) -> Result<PathBuf> {
     fs::create_dir_all(&out_dir)?;
     let sources = [
         src_dir.join("dev/acos/art/LaunchMain.java"),
+        src_dir.join("dev/acos/art/HotReload.java"),
         // The software AndroidKeyStore provider (installed by LaunchMain.main,
         // the way the zygote installs the real one before app code).
         src_dir.join("dev/acos/art/SoftwareKeyStore.java"),
@@ -18479,14 +19692,6 @@ fn build_launch_guest(root: &ArtRoot) -> Result<PathBuf> {
         }
     }
     let stamp = out_dir.join(".hash");
-    let dex = out_dir.join("classes.dex");
-    if dex.is_file()
-        && fs::read_to_string(&stamp)
-            .map(|s| s.trim() == hash.to_string())
-            .unwrap_or(false)
-    {
-        return Ok(dex);
-    }
     let sdk = android_sdk()?;
     let android_jar = sdk.join("platforms/android-34/android.jar");
     let d8 = find_tool(&sdk, "d8")?;
@@ -18515,53 +19720,58 @@ fn build_launch_guest(root: &ArtRoot) -> Result<PathBuf> {
         parts.push(b"--min-api 34".to_vec());
         crate::build_cache::digest_owned(&parts)
     };
-    let _build_lock = crate::build_cache::lock(&cache_key)?;
-    if let Some(hit) = crate::build_cache::reuse_to(&cache_key, &["classes.dex"], &out_dir)? {
-        fs::write(&stamp, format!("{hash}\n"))?;
-        return Ok(hit[0].clone());
-    }
-    let classes = out_dir.join("classes");
-    let _ = fs::remove_dir_all(&classes);
-    fs::create_dir_all(&classes)?;
-    let out = Command::new(&javac)
-        // JVM dumps go to ACOS scratch, never the caller's cwd (`crate::jvm`).
-        .args(crate::jvm::dump_args())
-        .args(["-nowarn", "-source", "11", "-target", "11", "-encoding", "UTF-8"])
-        .arg("-cp")
-        .arg(&android_jar)
-        .arg("-d")
-        .arg(&classes)
-        .args(&sources)
-        .output()?;
-    if !out.status.success() {
-        return Err(Error::Tool(format!(
-            "javac failed for the launch guest:\n{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        )));
-    }
-    let mut class_files = Vec::new();
-    walk_classes(&classes, &mut class_files)?;
-    class_files.sort();
-    let out = Command::new(&d8)
-        .args(crate::jvm::d8_dump_args())
-        .arg("--lib")
-        .arg(&android_jar)
-        .args(["--min-api", "34", "--output"])
-        .arg(&out_dir)
-        .args(&class_files)
-        .output()?;
-    if !out.status.success() || !dex.is_file() {
-        return Err(Error::Tool(format!(
-            "d8 failed for the launch guest:\n{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        )));
-    }
+    let built = crate::build_cache::ensure(&cache_key, &["classes.dex"], |stage| {
+        let classes = stage.join("classes");
+        let _ = fs::remove_dir_all(&classes);
+        fs::create_dir_all(&classes)?;
+        let out = Command::new(&javac)
+            .args(crate::jvm::dump_args())
+            .args([
+                "-nowarn",
+                "-source",
+                "11",
+                "-target",
+                "11",
+                "-encoding",
+                "UTF-8",
+            ])
+            .arg("-cp")
+            .arg(&android_jar)
+            .arg("-d")
+            .arg(&classes)
+            .args(&sources)
+            .output()?;
+        if !out.status.success() {
+            return Err(Error::Tool(format!(
+                "javac failed for the launch guest:\n{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+        let mut class_files = Vec::new();
+        walk_classes(&classes, &mut class_files)?;
+        class_files.sort();
+        let out = Command::new(&d8)
+            .args(crate::jvm::d8_dump_args())
+            .arg("--lib")
+            .arg(&android_jar)
+            .args(["--min-api", "34", "--output"])
+            .arg(stage)
+            .args(&class_files)
+            .output()?;
+        if !out.status.success() || !stage.join("classes.dex").is_file() {
+            return Err(Error::Tool(format!(
+                "d8 failed for the launch guest:\n{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+        let _ = fs::remove_dir_all(&classes);
+        Ok(())
+    })?;
+    crate::build_cache::install(&built, &["classes.dex"], &out_dir)?;
     fs::write(&stamp, format!("{hash}\n"))?;
-    crate::build_cache::publish_locked(&cache_key, &out_dir, &["classes.dex"])?;
-    let _ = fs::remove_dir_all(&classes);
-    Ok(dex)
+    Ok(built.path("classes.dex"))
 }
 
 fn walk_classes(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
@@ -18654,7 +19864,15 @@ fn apk_launcher_activity(
     apk: &Path,
     intent: &acos_protocol::LaunchIntent,
 ) -> Result<acos_services::manifest_resolve::LauncherActivity> {
-    acos_services::manifest_resolve::launch_activity(apk, intent).map_err(|e| {
+    apk_launcher_activity_with_splits(apk, &[], intent)
+}
+
+fn apk_launcher_activity_with_splits(
+    apk: &Path,
+    splits: &[PathBuf],
+    intent: &acos_protocol::LaunchIntent,
+) -> Result<acos_services::manifest_resolve::LauncherActivity> {
+    acos_services::manifest_resolve::launch_activity_from_apks(apk, splits, intent).map_err(|e| {
         Error::Tool(format!(
             "{}: {} ({}; resolved from AndroidManifest.xml, not aapt2 badging)",
             apk.display(),
@@ -18662,6 +19880,81 @@ fn apk_launcher_activity(
             e.code()
         ))
     })
+}
+
+fn unique_guest_apk_name(
+    path: &Path,
+    split_name: Option<&str>,
+    index: usize,
+    used: &mut std::collections::BTreeSet<String>,
+) -> String {
+    let orig = path
+        .file_name()
+        .map(|f| f.to_string_lossy().to_string())
+        .filter(|n| !n.is_empty() && !n.contains('/') && !n.contains(':'))
+        .unwrap_or_else(|| format!("split_{index}.apk"));
+    if used.insert(orig.clone()) {
+        return orig;
+    }
+    let stem: String = split_name
+        .unwrap_or("split")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    let mut n = index;
+    loop {
+        let candidate = format!("split_{n}_{stem}.apk");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn split_refusal_result(
+    opts: &LaunchOpts,
+    package: &str,
+    code: &str,
+    message: &str,
+) -> LaunchResult {
+    LaunchResult {
+        outcome: Outcome::Unsupported,
+        code: Some(code.to_string()),
+        boot_image: None,
+        apk: opts.apk.display().to_string(),
+        package: package.to_string(),
+        until: opts.until.clone(),
+        application_created: false,
+        activity_launched: false,
+        guest_exit: None,
+        guest_signal: None,
+        wall_ms: 0,
+        activity: None,
+        activity_target: None,
+        timeout_ms: None,
+        application_marker: None,
+        activity_marker: None,
+        looper_trace: Vec::new(),
+        bind_application: BindDelivery {
+            request_bytes: None,
+            delivered: false,
+            app_thread_wire: None,
+            code: acos_binder_peer::peer::BIND_APPLICATION_CODE,
+        },
+        service_calls: Vec::new(),
+        unsupported: Vec::new(),
+        stdout: String::new(),
+        stderr: String::new(),
+        logs: Vec::new(),
+        heap: Some(crate::props::effective_heap_json()),
+        extra_packages: None,
+        processes: None,
+        notes: vec![format!("{code}: {message}")],
+        abi: None,
+        translated: None,
+        system_apk: None,
+        marker: None,
+    }
 }
 
 /// Lowercase hex of `bytes`: the `ACOSLAUNCH_INTENT_BYTES` spelling (the guest
@@ -18769,10 +20062,11 @@ mod probe_channel_tests;
 
 /// S3PERF (E2.17): the skipped-draw evidence is never a readiness gate.
 ///
-/// The guest publishes readiness exactly as main does; a skipped first
-/// traversal is the normal pre-visibility traversal. Only a skip that never
-/// produces a live C1 frame is a failure, and it is bounded (not the 60 s
-/// no-frame budget) and named (`POST_RESUME_NOT_READY` + `draw_skip=`).
+/// The guest publishes readiness exactly as main does, and reports a skipped
+/// first traversal only as evidence. A visibility skip that never produces a
+/// live C1 frame fails early on the short budget (`POST_RESUME_NOT_READY` +
+/// `draw_skip=`); an app-postponed pre-draw waits for the normal startup
+/// deadline.
 #[cfg(test)]
 #[path = "skipped_traversal_tests.rs"]
 mod skipped_traversal_tests;
@@ -18888,3 +20182,15 @@ mod orientation_deferred_tests;
 #[cfg(test)]
 #[path = "seccomp_bind_tests.rs"]
 mod seccomp_bind_tests;
+
+#[cfg(test)]
+#[path = "arm64_auxv_tests.rs"]
+mod arm64_auxv_tests;
+
+#[cfg(test)]
+#[path = "isolated_spec_tests.rs"]
+mod isolated_spec_tests;
+
+#[cfg(test)]
+#[path = "auto_network_tests.rs"]
+mod auto_network_tests;

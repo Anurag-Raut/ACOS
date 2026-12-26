@@ -52,6 +52,12 @@ public class MainActivity extends Activity {
                 launchSettings(new Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS));
             }
         });
+        ((Button) findViewById(R.id.btn_accessibility)).setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                launchSettings(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+            }
+        });
     }
 
     @Override

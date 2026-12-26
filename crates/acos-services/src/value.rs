@@ -328,6 +328,8 @@ pub enum Value {
     StringArray(Option<Vec<Option<String>>>),
     /// `int[]`.
     IntArray(Option<Vec<i32>>),
+    /// `SparseArray<int[]>` (`ApplicationInfo.splitDependencies`).
+    SparseIntArray(Option<Vec<(i32, Vec<i32>)>>),
     /// `long[]`.
     LongArray(Option<Vec<i64>>),
     /// `float[]`.

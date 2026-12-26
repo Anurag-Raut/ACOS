@@ -1636,3 +1636,23 @@ Modules live in `acos-services` and run on the binder peer thread (`Module::cont
 - **D4 (separate `system.battery` module):** Charging, battery level/low, device-idle, and storage-low state live in `system.battery` (`off`/`scripted`, `hot`), which serves `batteryproperties`/`batterystats`, the sticky `ACTION_BATTERY_CHANGED` store, and power/battery/storage transition broadcasts. When `system.battery` is `off`, those constraints are reported as `unknown` (treated as unsatisfied, never silently satisfied).
 - **D5 (Rust AOSP-derived semantics, not `services.jar`):** `JobSchedulerService`/`AlarmManagerService` from `services.jar` are not booted in a `system_server` process; ACOS implements AOSP-derived binder codecs and execution callbacks (`IJobService`/`IJobCallback`, `IIntentSender`, `IAlarmListener`/`IAlarmCompleteListener`) in Rust with explicit constraint and `force` labels.
 - **D6 (`canScheduleExactAlarms` stays `true`):** `canScheduleExactAlarms()` remains `true` for now and is explicitly reported in `system.jobs` `status`.
+
+---
+
+## ADR-0035 — Hot reload through an on-demand JVMTI agent (V012-HOT-RELOAD, 2026-12-26)
+
+**Context.** An agent that edits a Java, Kotlin or Compose app had to launch the new APK again, which loses the screen and the process state. Android Studio's "Apply Changes" swaps classes with JVMTI. ART 14 allows that only in a Java-debuggable runtime, and such a runtime is slower and does not use the shared compiled code. A launch flag would make every Session pay.
+
+**Decision.**
+
+1. **No launch flag.** `HotReload.java` starts a method trace for some milliseconds at the first reload. ART itself then drops its compiled code and changes to the debuggable state. During the trace the guest loads `libacos_hot_reload.so`, which keeps that state (`Runtime::SetRuntimeDebugState`) and takes the JVMTI environment.
+2. **The Session Controller compares** (`crates/acos-art/src/hot_reload.rs`). It compares the classes by content, not by DEX index, and writes one single-class DEX file per changed class. ART redefines the loaded classes in one call, so all of them change or none does. A class that is not loaded comes from the new APK, which goes first on the class path.
+3. **Added members use structural redefinition.** ART needs index-based JNI ids for this. The agent finds the id field through the code of `Runtime::SetJniIdType` in the user's own `libart.so`; if it does not find the expected instruction, it refuses, and the app starts again. Ids that native code already holds would become invalid, so a changed class whose name or member names occur in a native library of the app starts the app again.
+4. **Resources follow `ActivityThread`'s `PACKAGE_REPLACED` code.** The visible activities are recreated at once, stopped ones when they come back.
+5. **Honest fallback.** Each change that ART cannot take, and each error of ART, ends in `mode: app_restarted` with the reason. `swapped` means that ART accepted every change.
+
+**Consequences.**
+- A Session that never reloads has the same start time and memory. The agent is compiled with the NDK at the first reload and then comes from the build cache.
+- After the first swap the process runs in debuggable mode: the interpreter and the JIT compiler run its code. Do not measure app performance in such a process.
+- ART keeps the DEX data of each redefined class. After 256 MiB of it, the next reload starts the app again.
+- The sandbox does not change. The files go into the app's own `code_cache`, read-only.

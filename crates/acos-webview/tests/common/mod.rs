@@ -131,25 +131,48 @@ impl WireGuest {
                                 let id = msg["id"].as_str().unwrap_or("").to_string();
                                 if msg.get("op").is_some() && id.starts_with('h') {
                                     seen.lock().unwrap().push((id.clone(), msg.clone()));
-                                    let answer = match msg["op"].as_str().unwrap_or("") {
-                                        "req.intercept" if fail_intercepts.load(Ordering::SeqCst) => {
-                                            json!({"action": "fail", "reason": "net::ERR_ACCESS_DENIED"})
-                                        }
-                                        "req.intercept" => {
-                                            let url = msg["url"].as_str().unwrap_or("").to_string();
-                                            intercept_files
-                                                .lock()
-                                                .unwrap()
-                                                .get(&url)
-                                                .cloned()
-                                                .unwrap_or(json!({"action": "continue"}))
-                                        }
-                                        "nav.shouldOverride" => {
-                                            let url = msg["url"].as_str().unwrap_or("");
-                                            let guard = override_responder.lock().unwrap();
-                                            let allow = guard.as_ref().is_none_or(|allow| allow(url));
-                                            json!({"allow": allow})
-                                        }
+                                    let op = msg["op"].as_str().unwrap_or("").to_string();
+                                    // The provider answers host requests off its
+                                    // reader thread, each on its own worker.
+                                    if op == "req.intercept" || op == "nav.shouldOverride" {
+                                        let writer = Arc::clone(&writer);
+                                        let intercept_files = Arc::clone(&intercept_files);
+                                        let fail_intercepts = Arc::clone(&fail_intercepts);
+                                        let override_responder = Arc::clone(&override_responder);
+                                        let id = id.clone();
+                                        let msg = msg.clone();
+                                        std::thread::spawn(move || {
+                                            let answer = match op.as_str() {
+                                                "req.intercept"
+                                                    if fail_intercepts.load(Ordering::SeqCst) =>
+                                                {
+                                                    json!({"action": "fail", "reason": "net::ERR_ACCESS_DENIED"})
+                                                }
+                                                "req.intercept" => {
+                                                    let url = msg["url"].as_str().unwrap_or("").to_string();
+                                                    intercept_files
+                                                        .lock()
+                                                        .unwrap()
+                                                        .get(&url)
+                                                        .cloned()
+                                                        .unwrap_or(json!({"action": "continue"}))
+                                                }
+                                                _ => {
+                                                    let url = msg["url"].as_str().unwrap_or("");
+                                                    let guard = override_responder.lock().unwrap();
+                                                    let allow = guard.as_ref().is_none_or(|allow| allow(url));
+                                                    json!({"allow": allow})
+                                                }
+                                            };
+                                            let out = json!({"id": id, "ok": true, "result": answer});
+                                            if let Ok(bytes) = acos_webview::wire::encode_json(&out) {
+                                                let mut w = writer.lock().unwrap();
+                                                let _ = write_frame(&mut *w, &bytes);
+                                            }
+                                        });
+                                        continue;
+                                    }
+                                    let answer = match op.as_str() {
                                         "js.call" if ignore_js_calls.load(Ordering::SeqCst) => {
                                             continue;
                                         }

@@ -122,6 +122,24 @@ struct peer {
 
 static struct peer g_peer;
 
+struct looper_signal_arg {
+    int state;
+    int delay_ms;
+};
+
+static void* looper_signal_thread(void* p) {
+    struct looper_signal_arg* s = p;
+    usleep((useconds_t)s->delay_ms * 1000);
+    looper_finish(&looper_state, s->state);
+    return NULL;
+}
+
+static long elapsed_ms_since(struct timespec start) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (now.tv_sec - start.tv_sec) * 1000L + (now.tv_nsec - start.tv_nsec) / 1000000L;
+}
+
 static int peer_read_full(int fd, void* buf, size_t n) {
     uint8_t* p = buf;
     while (n) {
@@ -1477,6 +1495,37 @@ int main(void) {
               "a parcel that names an unknown local node fails", detail);
         free_all_txn_buffers();
         seen_flush(0);
+    }
+
+    {
+        char detail[160];
+        struct looper_signal_arg sig = { .state = 1, .delay_ms = 60 };
+        pthread_mutex_lock(&looper_state.lock);
+        looper_state.state = 0;
+        pthread_t t;
+        int created = pthread_create(&t, NULL, looper_signal_thread, &sig) == 0;
+        struct timespec start;
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        int state = looper_wait(&looper_state);
+        long elapsed = elapsed_ms_since(start);
+        if (created) pthread_join(t, NULL);
+        snprintf(detail, sizeof(detail), "state=%d elapsed_ms=%ld", state, elapsed);
+        check(created && state == 1 && elapsed >= 50 && elapsed < 5000,
+              "looper wait blocks until the looper thread reports ready", detail);
+    }
+
+    {
+        char detail[160];
+        struct looper_signal_arg sig = { .state = -1, .delay_ms = 20 };
+        pthread_mutex_lock(&looper_state.lock);
+        looper_state.state = 0;
+        pthread_t t;
+        int created = pthread_create(&t, NULL, looper_signal_thread, &sig) == 0;
+        int state = looper_wait(&looper_state);
+        if (created) pthread_join(t, NULL);
+        snprintf(detail, sizeof(detail), "state=%d", state);
+        check(created && state == -1,
+              "looper wait reports the failure state of the looper thread", detail);
     }
 
     // ---- teardown ----------------------------------------------------------

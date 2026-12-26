@@ -1331,10 +1331,16 @@ fn package_info_reply_reads_back_in_the_framework_order() {
     let package = "dev.acos.fixtures.pmsprobe";
     let info = PackageInfo {
         package_name: package.into(),
+        split_names: Vec::new(),
         version_code: 7,
         version_name: "1.0".into(),
+        base_revision_code: 0,
+        split_revision_codes: Vec::new(),
         application: AppInfo::hello_views_fallback(std::path::Path::new("probe.apk")),
         activities: Vec::new(),
+        receivers: Vec::new(),
+        services: Vec::new(),
+        providers: Vec::new(),
         requested_permissions: vec![
             "android.permission.INTERNET".into(),
             "android.permission.VIBRATE".into(),
@@ -1530,10 +1536,16 @@ fn typed_array_elements_round_trip_with_their_presence_marker() {
 
     let info = PackageInfo {
         package_name: "dev.acos.fixtures.pmsprobe".into(),
+        split_names: Vec::new(),
         version_code: 1,
         version_name: "1.0".into(),
+        base_revision_code: 0,
+        split_revision_codes: Vec::new(),
         application: AppInfo::hello_views_fallback(std::path::Path::new("probe.apk")),
         activities: Vec::new(),
+        receivers: Vec::new(),
+        services: Vec::new(),
+        providers: Vec::new(),
         requested_permissions: vec!["android.permission.INTERNET".into()],
         first_install_time: 0,
         last_update_time: 0,
@@ -2260,10 +2272,16 @@ fn package_info_activities_follow_get_activities_flag() {
     };
     let info = PackageInfo {
         package_name: app.package_name.clone(),
+        split_names: Vec::new(),
         version_code: 1,
         version_name: "1.0".into(),
+        base_revision_code: 0,
+        split_revision_codes: Vec::new(),
         application: app,
         activities: vec![activity],
+        receivers: Vec::new(),
+        services: Vec::new(),
+        providers: Vec::new(),
         requested_permissions: Vec::new(),
         first_install_time: 0,
         last_update_time: 0,

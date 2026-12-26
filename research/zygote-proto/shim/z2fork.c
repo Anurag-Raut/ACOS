@@ -1138,6 +1138,8 @@ EXPORT jint Java_dev_acos_z1_Nat_spawnSession(void *env, void *cls, jint tag) {
   z2_rc[6] = z2_sys5(SYS_mount, (long)"proc", (long)"/proc", (long)"proc",
                      MS_NOSUID | MS_NODEV | MS_NOEXEC, 0);
   if (z2_rc[6] != 0) z4_b_fail(pfd, 1);
+  long cpuinfo = z4_bind_one("/data/cpuinfo.arm64", "/proc/cpuinfo", 1);
+  if (cpuinfo < 0 && cpuinfo != -ENOENT) z4_b_fail(pfd, 1);
 
   long c = z2_sys0(SYS_fork);
   if (c == 0) {

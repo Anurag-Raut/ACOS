@@ -158,8 +158,17 @@ struct RunDexArgs {
 
 #[derive(Debug, clap::Args)]
 struct InspectArgs {
-    /// Path to the APK to inspect.
-    apk: PathBuf,
+    /// Path(s) to the APK(s), `.apks`/`.xapk`/`.apkm` archive, or APK directory to inspect.
+    #[arg(required = true, value_name = "APK")]
+    apks: Vec<PathBuf>,
+
+    /// Target display density (dpi) for selecting config splits from an archive or directory.
+    #[arg(long, default_value_t = 420)]
+    density: u32,
+
+    /// Target locale for selecting config splits from an archive or directory.
+    #[arg(long, default_value = "en")]
+    locale: String,
 
     /// Emit the standard ACOS JSON response envelope instead of text.
     #[arg(long)]
@@ -248,7 +257,7 @@ fn inspect(args: InspectArgs) -> ExitCode {
     let request_id = new_request_id();
     let started = Instant::now();
 
-    match load_and_build(&args.apk) {
+    match load_and_build(&args.apks, args.density, &args.locale) {
         Ok(result) => {
             let metrics = Metrics {
                 wall_ms: started.elapsed().as_millis(),
@@ -300,29 +309,109 @@ fn inspect(args: InspectArgs) -> ExitCode {
     }
 }
 
-fn load_and_build(path: &PathBuf) -> Result<Value, ApkError> {
-    let apk = Apk::open(path)?;
+fn load_and_build(paths: &[PathBuf], density_dpi: u32, locale: &str) -> Result<Value, ApkError> {
+    struct InspectExtractDir(PathBuf);
+    impl Drop for InspectExtractDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let is_single_plain = paths.len() == 1
+        && paths[0].is_file()
+        && !acos_apk::is_archive_path(&paths[0]);
+    let mut _extract_guard: Option<InspectExtractDir> = None;
+    let (base_path, split_paths, selected_splits, skipped_splits) = if is_single_plain {
+        (paths[0].clone(), Vec::new(), Vec::new(), Vec::new())
+    } else {
+        let needs_extract = paths.iter().any(|p| acos_apk::is_archive_path(p));
+        let extract_dir = if needs_extract {
+            let root = std::env::var_os("ACOS_RUNTIME_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    paths[0]
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(std::path::Path::to_path_buf)
+                })
+                .unwrap_or_else(std::env::temp_dir);
+            let dir = root.join(format!(
+                ".acos-inspect-splits-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            std::fs::create_dir_all(&dir).map_err(|e| {
+                ApkError::new(
+                    acos_apk::error::APK_IO,
+                    format!("cannot create {}: {e}", dir.display()),
+                )
+            })?;
+            Some(InspectExtractDir(dir))
+        } else {
+            None
+        };
+        let abi_policy = crate::root::abi_policy();
+        let selector = acos_apk::SplitSelector::from_policy(&abi_policy, density_dpi, locale);
+        let resolved = acos_apk::resolve_package_inputs(
+            paths,
+            &selector,
+            extract_dir.as_ref().map(|d| d.0.as_path()),
+        )?;
+        _extract_guard = extract_dir;
+        (
+            resolved.apks.base,
+            resolved.apks.splits,
+            resolved.apks.selected,
+            resolved.apks.skipped,
+        )
+    };
+
+    let apk = Apk::open(&base_path)?;
     let manifest = apk.manifest()?;
+    let mut opened_splits: Vec<(PathBuf, Apk, acos_apk::manifest::Manifest)> =
+        Vec::with_capacity(split_paths.len());
+    for split_path in &split_paths {
+        let split_apk = Apk::open(split_path)?;
+        let split_manifest = split_apk.manifest()?;
+        opened_splits.push((split_path.clone(), split_apk, split_manifest));
+    }
+    let abi_policy = crate::root::abi_policy();
+    if !opened_splits.is_empty()
+        || manifest.is_split_required
+        || !manifest.required_split_types.is_empty()
+    {
+        let mut all_opened = Vec::with_capacity(1 + opened_splits.len());
+        all_opened.push((base_path.clone(), &apk, manifest.clone()));
+        for (path, split_apk, split_manifest) in &opened_splits {
+            all_opened.push((path.clone(), split_apk, split_manifest.clone()));
+        }
+        acos_apk::splits::validate_opened_apks_with_policy(&all_opened, &abi_policy)?;
+    }
+
     let resources = apk.resources()?;
     let res_ref: Option<&ResourceTable> = resources.as_ref();
 
     let label = manifest.app_label(res_ref);
-    let launcher = manifest.launcher_activity().map(|c| c.name.clone());
+    let mut launcher = manifest.launcher_activity().map(|c| c.name.clone());
 
-    let components = json!({
-        "activities": components_json(&manifest.activities, res_ref),
-        "services": components_json(&manifest.services, res_ref),
-        "receivers": components_json(&manifest.receivers, res_ref),
-        "providers": components_json(&manifest.providers, res_ref),
-    });
+    let mut activities = components_json(&manifest.activities, res_ref, None);
+    let mut services = components_json(&manifest.services, res_ref, None);
+    let mut receivers = components_json(&manifest.receivers, res_ref, None);
+    let mut providers = components_json(&manifest.providers, res_ref, None);
 
-    let dex_files: Vec<Value> = apk
+    let mut dex_files: Vec<Value> = apk
         .dex_files
         .iter()
         .map(|d| json!({"name": d.name, "size": d.size}))
         .collect();
 
-    let native_libs: Vec<Value> = apk
+    let mut native_abis_set: std::collections::BTreeSet<String> =
+        apk.native_abis().into_iter().collect();
+    let mut native_libs: Vec<Value> = apk
         .native_libs
         .iter()
         .flat_map(|(abi, libs)| {
@@ -331,12 +420,88 @@ fn load_and_build(path: &PathBuf) -> Result<Value, ApkError> {
                 .map(move |l| json!({"abi": abi, "name": l.name, "size": l.size}))
         })
         .collect();
+    let mut provided_host_libs: std::collections::BTreeSet<String> = apk
+        .native_libs
+        .get(acos_apk::HOST_ABI)
+        .into_iter()
+        .flatten()
+        .map(|l| l.name.rsplit('/').next().unwrap_or(&l.name).to_string())
+        .collect();
 
-    let assets: Vec<Value> = apk
+    let mut assets: Vec<Value> = apk
         .assets
         .iter()
         .map(|a| json!({"name": a.name, "size": a.size}))
         .collect();
+
+    let mut total_size = apk.raw_bytes().len();
+    let mut total_entries = apk.entries.len();
+    let mut split_summaries: Vec<Value> = Vec::with_capacity(opened_splits.len());
+
+    for (_, split_apk, split_manifest) in &opened_splits {
+        total_size += split_apk.raw_bytes().len();
+        total_entries += split_apk.entries.len();
+        let split_res = split_apk.resources().ok().flatten();
+        let split_res_ref = split_res.as_ref().or(res_ref);
+        let split_name = split_manifest.split.as_deref();
+        if launcher.is_none() {
+            launcher = split_manifest.launcher_activity().map(|c| c.name.clone());
+        }
+        activities.extend(components_json(
+            &split_manifest.activities,
+            split_res_ref,
+            split_name,
+        ));
+        services.extend(components_json(
+            &split_manifest.services,
+            split_res_ref,
+            split_name,
+        ));
+        receivers.extend(components_json(
+            &split_manifest.receivers,
+            split_res_ref,
+            split_name,
+        ));
+        providers.extend(components_json(
+            &split_manifest.providers,
+            split_res_ref,
+            split_name,
+        ));
+        for d in &split_apk.dex_files {
+            dex_files.push(json!({"name": d.name, "size": d.size, "split": split_name}));
+        }
+        native_abis_set.extend(split_apk.native_abis());
+        for (abi, libs) in &split_apk.native_libs {
+            for l in libs {
+                if abi == acos_apk::HOST_ABI {
+                    provided_host_libs
+                        .insert(l.name.rsplit('/').next().unwrap_or(&l.name).to_string());
+                }
+                native_libs.push(json!({"abi": abi, "name": l.name, "size": l.size, "split": split_name}));
+            }
+        }
+        for a in &split_apk.assets {
+            assets.push(json!({"name": a.name, "size": a.size, "split": split_name}));
+        }
+        split_summaries.push(json!({
+            "name": split_manifest.split,
+            "path": split_apk.source,
+            "size_bytes": split_apk.raw_bytes().len(),
+            "revision_code": split_manifest.revision_code,
+            "is_feature_split": split_manifest.is_feature_split,
+            "config_for_split": split_manifest.config_for_split,
+            "uses_splits": split_manifest.uses_split_names,
+            "native_abis": split_apk.native_abis(),
+            "dex_count": split_apk.dex_files.len(),
+        }));
+    }
+
+    let components = json!({
+        "activities": activities,
+        "services": services,
+        "receivers": receivers,
+        "providers": providers,
+    });
 
     let resource_summary = match res_ref {
         Some(res) => json!({
@@ -359,9 +524,7 @@ fn load_and_build(path: &PathBuf) -> Result<Value, ApkError> {
         }),
     };
 
-    // W137-A: structural Flutter detection (engine `.so` / `flutter_assets`),
-    // so an agent can tell a Flutter APK from a framework one before launch.
-    let flutter = acos_jni::flutter::detect(path).ok().flatten();
+    let flutter = acos_jni::flutter::detect(&base_path).ok().flatten();
     let flutter_json = match &flutter {
         Some(info) => json!({
             "detected": true,
@@ -372,16 +535,35 @@ fn load_and_build(path: &PathBuf) -> Result<Value, ApkError> {
         None => json!({"detected": false}),
     };
 
-    // FB2: the static half of "why did the launch never mount?". `acos launch`
-    // reports a launch that never mounts as `blocked` / PLACEHOLDER_CONTENT; this
-    // says which native library the APK asks for and does not ship, before
-    // anything runs. Two sources, both read from the APK's own bytes: the ELF
-    // `DT_NEEDED` of every bundled library, and the string arguments of the
-    // app's own `loadLibrary` call sites (see `acos_apk::native`).
-    let host_abi = string_abis_first(apk.native_abis(), acos_apk::HOST_ABI);
-    let (native_lib_abi, native_lib_warnings) = match host_abi {
+    let merged_abis: Vec<String> = native_abis_set.into_iter().collect();
+    let selected_abi = abi_policy
+        .select(&merged_abis)
+        .or_else(|| string_abis_first(merged_abis.clone(), acos_apk::HOST_ABI));
+    let mut provided_selected_libs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    if let Some(ref abi) = selected_abi {
+        if let Some(libs) = apk.native_libs.get(abi) {
+            for l in libs {
+                provided_selected_libs.insert(l.name.rsplit('/').next().unwrap_or(&l.name).to_string());
+            }
+        }
+        for (_, split_apk, _) in &opened_splits {
+            if let Some(libs) = split_apk.native_libs.get(abi) {
+                for l in libs {
+                    provided_selected_libs.insert(l.name.rsplit('/').next().unwrap_or(&l.name).to_string());
+                }
+            }
+        }
+    }
+    let _ = provided_host_libs;
+    let (native_lib_abi, native_lib_warnings) = match selected_abi.clone() {
         Some(abi) => {
-            let warnings = acos_apk::missing_native_libs(&apk, &abi);
+            let mut warnings = acos_apk::missing_native_libs(&apk, &abi);
+            for (_, split_apk, _) in &opened_splits {
+                warnings.extend(acos_apk::missing_native_libs(split_apk, &abi));
+            }
+            if !opened_splits.is_empty() {
+                warnings.retain(|w| !provided_selected_libs.contains(&w.lib));
+            }
             let json: Vec<Value> = warnings
                 .iter()
                 .map(|w| {
@@ -398,17 +580,24 @@ fn load_and_build(path: &PathBuf) -> Result<Value, ApkError> {
         }
         None => (None, Vec::new()),
     };
+    let run_abi = selected_abi
+        .clone()
+        .unwrap_or_else(|| acos_apk::HOST_ABI.to_string());
+    let run_translated = run_abi == acos_apk::ARM64_ABI;
 
-    let result = json!({
+    let mut result = json!({
         "apk_path": apk.source,
+        "abi": run_abi,
+        "translated": run_translated,
+        "supported_abis": abi_policy.supported_abis(),
         "flutter": flutter_json,
         "native_lib_check": {
             "abi": native_lib_abi,
             "warnings": native_lib_warnings,
             "platform_libs_ignored": acos_apk::SYSTEM_LIBS.len(),
         },
-        "apk_size_bytes": apk.raw_bytes().len(),
-        "zip_entries": apk.entries.len(),
+        "apk_size_bytes": total_size,
+        "zip_entries": total_entries,
         "package": manifest.package,
         "version_code": manifest.version_code,
         "version_code_major": manifest.version_code_major,
@@ -438,16 +627,30 @@ fn load_and_build(path: &PathBuf) -> Result<Value, ApkError> {
         })).collect::<Vec<_>>(),
         "components": components,
         "dex_files": dex_files,
-        "native_abis": apk.native_abis(),
+        "native_abis": merged_abis,
         "native_libs": native_libs,
         "assets": assets,
         "signing": apk.signing,
         "resources": resource_summary,
     });
+    if !split_summaries.is_empty() || !selected_splits.is_empty() || !skipped_splits.is_empty() {
+        result["splits"] = json!(split_summaries);
+        result["isolated_splits"] = json!(manifest.isolated_splits);
+        if !selected_splits.is_empty() {
+            result["selected_splits"] = json!(selected_splits);
+        }
+        if !skipped_splits.is_empty() {
+            result["skipped_splits"] = json!(skipped_splits);
+        }
+    }
     Ok(result)
 }
 
-fn components_json(components: &[Component], res: Option<&ResourceTable>) -> Vec<Value> {
+fn components_json(
+    components: &[Component],
+    res: Option<&ResourceTable>,
+    split_name: Option<&str>,
+) -> Vec<Value> {
     components
         .iter()
         .map(|c| {
@@ -455,7 +658,7 @@ fn components_json(components: &[Component], res: Option<&ResourceTable>) -> Vec
                 c.label_ref
                     .and_then(|id| res.and_then(|r| r.resolve_string(id)))
             });
-            json!({
+            let mut item = json!({
                 "kind": kind_name(c.kind),
                 "name": c.name,
                 "exported": c.exported,
@@ -478,7 +681,11 @@ fn components_json(components: &[Component], res: Option<&ResourceTable>) -> Vec
                         "mime_type": d.mime_type,
                     })).collect::<Vec<_>>(),
                 })).collect::<Vec<_>>(),
-            })
+            });
+            if let Some(split) = split_name.or(c.split_name.as_deref()) {
+                item["split_name"] = json!(split);
+            }
+            item
         })
         .collect()
 }
@@ -988,6 +1195,15 @@ fn print_text(result: &Value) {
     let launcher = s("launcher_activity");
     if !launcher.is_empty() {
         println!("  launcher activity: {launcher}");
+    }
+    if let Some(splits) = result.get("splits").and_then(Value::as_array) {
+        if !splits.is_empty() {
+            let names: Vec<&str> = splits
+                .iter()
+                .filter_map(|sp| sp.get("name").and_then(Value::as_str))
+                .collect();
+            println!("  splits ({}): {}", splits.len(), names.join(", "));
+        }
     }
     if result
         .pointer("/flutter/detected")

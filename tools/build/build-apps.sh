@@ -28,9 +28,14 @@
 #   fixtures/build/apps/launcher.apk   (LAUNCHER2: minimal HOME launcher system app)
 #   fixtures/build/apps/settings.apk   (LAUNCHER2: minimal Settings stub system app)
 #   fixtures/build/apps/settings-probe.apk (LAUNCHER2: Settings intent probe)
+#   fixtures/build/apps/hot-reload-*.apk (one app in several builds for `acos session reload`)
 #   fixtures/build/apps/jobs-probe.apk (JOBS: JobScheduler/AlarmManager state, framework-only)
 #   fixtures/build/apps/storage-probe.apk / storage-second.apk (W-STORAGE: MediaStore, shared storage, all-files)
-#   fixtures/build/apps/picker-probe.apk (W-STORAGE: PICK_IMAGES capture, tree picker refusal)
+#   fixtures/build/apps/picker-probe.apk (W-STORAGE: PICK_IMAGES capture, tree picker select)
+#   fixtures/build/apps/device-id-probe.apk (V012-LAST-GAPS item 6: Build.getSerial unprivileged)
+#   fixtures/build/apps/traversal-probe.apk (V012-LAST-GAPS items 3/4: first traversal visibility, surface replacement)
+#   fixtures/build/apps/delayed-draw-probe.apk (V012-LAST-GAPS item 3: app-postponed pre-draw)
+#   fixtures/build/apps/guest-free-probe.apk (V012-LAST-GAPS item 2: translated guest free callback)
 #
 #
 # `tools/verify/run-matrix.sh` calls this script with ACOS_APP_ONLY for any scenario
@@ -102,7 +107,7 @@ build_apk() {
     # ROT8b: ACOS_BUILD_ONLY=<app> rebuilds a single fixture (other APKs keep
     # their bytes).
     if [ -n "${ACOS_BUILD_ONLY:-}" ] && [ "$name" != "$ACOS_BUILD_ONLY" ]; then return 0; fi
-    local app_dir="$APPS_DIR/$name"
+    local app_dir="$APPS_DIR/${APP_SRC_NAME:-$name}"
     local work="$BUILD_DIR/$name"
     local out="$BUILD_DIR/$name.apk"
     # W7: a fixture may need a different SDK. `insets-probe` is targetSdk 35
@@ -215,6 +220,307 @@ build_time_probe() {
     build_apk time-probe "$jni_work:lib"
 }
 
+# hot-reload: one app in several builds for `acos session reload`. `base` is
+# what a session starts with; each other build is `base` with some files
+# replaced, `all` is `members` and `resources` together.
+build_hot_reload() {
+    local apps="$APPS_DIR" sources="$BUILD_DIR/hot-reload-src" build
+    rm -rf "$sources"
+    for build in base body members resources all manifest; do
+        mkdir -p "$sources/hot-reload-$build"
+        cp -r "$apps/hot-reload/base/." "$sources/hot-reload-$build/"
+        case "$build" in
+            base) ;;
+            all)
+                cp -r "$apps/hot-reload/members/." "$apps/hot-reload/resources/." \
+                    "$sources/hot-reload-$build/"
+                ;;
+            *) cp -r "$apps/hot-reload/$build/." "$sources/hot-reload-$build/" ;;
+        esac
+        APPS_DIR="$sources" build_apk "hot-reload-$build"
+    done
+    if [ -n "${ACOS_BUILD_ONLY:-}" ]; then return 0; fi
+    local other="$BUILD_DIR/hot-reload-other.p12"
+    [ -f "$other" ] || keytool -genkeypair -keystore "$other" -storetype PKCS12 \
+        -alias "$KEY_ALIAS" -storepass "$KEY_PASS" -keyalg RSA -keysize 2048 \
+        -validity 3650 -dname "CN=Other Debug" || die "failed to create $other"
+    "$APKSIGNER" sign \
+        --ks "$other" \
+        --ks-pass "pass:$KEY_PASS" --ks-key-alias "$KEY_ALIAS" \
+        --out "$BUILD_DIR/hot-reload-other-signer.apk" "$BUILD_DIR/hot-reload-body.apk"
+}
+
+build_split_lab() {
+    if [ -n "${ACOS_BUILD_ONLY:-}" ] && [ "split-lab" != "$ACOS_BUILD_ONLY" ]; then return 0; fi
+    local app_dir="$APPS_DIR/split-lab"
+    local work="$BUILD_DIR/split-lab-work"
+    local out_dir="$BUILD_DIR/split-lab"
+    local other_ks="$BUILD_DIR/debug-other.p12"
+
+    rm -rf "$work" "$out_dir"
+    mkdir -p "$work/base/gen" "$work/base/classes" "$work/base/dex" \
+        "$work/feature/gen" "$work/feature/classes" "$work/feature/dex" \
+        "$work/jni_x86_64/x86_64" "$work/jni_arm64/arm64-v8a" \
+        "$out_dir/dir"
+
+    if [ ! -f "$other_ks" ]; then
+        openssl req -new -x509 -newkey rsa:2048 -nodes \
+            -keyout "$work/other.key" -out "$work/other.crt" \
+            -subj "/CN=Other Debug/O=Android/C=US" -set_serial 2 -days 3650 \
+            -sha256 >/dev/null 2>&1 \
+            || die "failed to generate other key"
+        openssl pkcs12 -export \
+            -inkey "$work/other.key" -in "$work/other.crt" \
+            -name "otherkey" -passout "pass:$KEY_PASS" \
+            -out "$other_ks" >/dev/null 2>&1 \
+            || die "failed to create $other_ks"
+    fi
+
+    sign_split_apk() {
+        local in_apk="$1"
+        local out_apk="$2"
+        local ks="${3:-$KEYSTORE}"
+        local alias="${4:-$KEY_ALIAS}"
+        local aligned="${in_apk%.apk}.aligned.apk"
+        "$ZIPALIGN" -f 4 "$in_apk" "$aligned"
+        "$APKSIGNER" sign \
+            --ks "$ks" \
+            --ks-pass "pass:$KEY_PASS" \
+            --key-pass "pass:$KEY_PASS" \
+            --ks-key-alias "$alias" \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "$out_apk" \
+            "$aligned"
+    }
+
+    echo "build-apps: [split-lab] building base APK"
+    "$AAPT2" compile --dir "$app_dir/base/res" -o "$work/base/res.zip"
+    "$AAPT2" link \
+        -o "$work/base/unsigned.apk" \
+        -I "$ANDROID_JAR" \
+        --manifest "$app_dir/base/AndroidManifest.xml" \
+        -R "$work/base/res.zip" \
+        --emit-ids "$work/base/ids.txt" \
+        --java "$work/base/gen" \
+        --min-sdk-version 26 \
+        --target-sdk-version 34 \
+        --auto-add-overlay
+
+    javac --release 11 -encoding UTF-8 -cp "$ANDROID_JAR" \
+        -d "$work/base/classes" \
+        $(find "$app_dir/base/src" "$work/base/gen" -name '*.java')
+    "$D8" --lib "$ANDROID_JAR" --min-api 26 --output "$work/base/dex" \
+        $(find "$work/base/classes" -name '*.class')
+    python3 "$APPEND_PY" "$work/base/unsigned.apk" "$work/base/dex/classes.dex"
+    sign_split_apk "$work/base/unsigned.apk" "$out_dir/base.apk"
+
+    echo "build-apps: [split-lab] building isolatedSplits base APK"
+    "$AAPT2" link \
+        -o "$work/base/unsigned-isolated.apk" \
+        -I "$ANDROID_JAR" \
+        --manifest "$app_dir/base/AndroidManifest.isolated.xml" \
+        -R "$work/base/res.zip" \
+        --stable-ids "$work/base/ids.txt" \
+        --min-sdk-version 26 \
+        --target-sdk-version 34 \
+        --auto-add-overlay
+    python3 "$APPEND_PY" "$work/base/unsigned-isolated.apk" "$work/base/dex/classes.dex"
+    sign_split_apk "$work/base/unsigned-isolated.apk" "$out_dir/base_isolated.apk"
+
+    echo "build-apps: [split-lab] building resource splits"
+    for spec in \
+        "split_res:split_config.res.apk:$app_dir/split_res/assets" \
+        "split_res_v2:split_config.alt_res.apk:$app_dir/split_res_v2/assets" \
+        "split_xxhdpi:split_config.xxhdpi.apk:" \
+        "split_xhdpi:split_config.xhdpi.apk:" \
+        "split_en:split_config.en.apk:" \
+        "split_fr:split_config.fr.apk:"; do
+        IFS=':' read -r subdir apk_name assets_dir <<< "$spec"
+        "$AAPT2" compile --dir "$app_dir/$subdir/res" -o "$work/$subdir.res.zip"
+        local aapt_args=(
+            -o "$work/$subdir.unsigned.apk"
+            -I "$ANDROID_JAR"
+            -I "$out_dir/base.apk"
+            --manifest "$app_dir/$subdir/AndroidManifest.xml"
+            -R "$work/$subdir.res.zip"
+            --stable-ids "$work/base/ids.txt"
+            --no-resource-removal
+            --min-sdk-version 26
+            --target-sdk-version 34
+            --auto-add-overlay
+        )
+        if [ -n "$assets_dir" ]; then
+            aapt_args+=(-A "$assets_dir")
+        fi
+        "$AAPT2" link "${aapt_args[@]}"
+        sign_split_apk "$work/$subdir.unsigned.apk" "$out_dir/$apk_name"
+    done
+
+    echo "build-apps: [split-lab] building native splits (x86_64 + arm64-v8a + armeabi-v7a)"
+    mkdir -p "$work/jni_arm32/armeabi-v7a"
+    "$NDK_BIN/x86_64-linux-android26-clang" -shared -fPIC -O2 \
+        -o "$work/jni_x86_64/x86_64/libsplitjni.so" "$app_dir/jni/splitjni.c"
+    "$NDK_BIN/aarch64-linux-android26-clang" -shared -fPIC -O2 \
+        -o "$work/jni_arm64/arm64-v8a/libsplitjni.so" "$app_dir/jni/splitjni.c"
+    "$NDK_BIN/armv7a-linux-androideabi26-clang" -shared -fPIC -O2 \
+        -o "$work/jni_arm32/armeabi-v7a/libsplitjni.so" "$app_dir/jni/splitjni.c"
+
+    "$AAPT2" link \
+        -o "$work/abi_x86_64.unsigned.apk" \
+        -I "$ANDROID_JAR" \
+        --manifest "$app_dir/split_abi_x86_64/AndroidManifest.xml" \
+        --min-sdk-version 26 \
+        --target-sdk-version 34
+    python3 "$APPEND_PY" "$work/abi_x86_64.unsigned.apk" "$work/jni_x86_64:lib"
+    sign_split_apk "$work/abi_x86_64.unsigned.apk" "$out_dir/split_config.x86_64.apk"
+
+    "$AAPT2" link \
+        -o "$work/abi_arm64.unsigned.apk" \
+        -I "$ANDROID_JAR" \
+        --manifest "$app_dir/split_abi_arm64/AndroidManifest.xml" \
+        --min-sdk-version 26 \
+        --target-sdk-version 34
+    python3 "$APPEND_PY" "$work/abi_arm64.unsigned.apk" "$work/jni_arm64:lib"
+    sign_split_apk "$work/abi_arm64.unsigned.apk" "$out_dir/split_config.arm64_v8a.apk"
+
+    sed 's/config.arm64_v8a/config.armeabi_v7a/g' \
+        "$app_dir/split_abi_arm64/AndroidManifest.xml" > "$work/abi_arm32.AndroidManifest.xml"
+    "$AAPT2" link \
+        -o "$work/abi_arm32.unsigned.apk" \
+        -I "$ANDROID_JAR" \
+        --manifest "$work/abi_arm32.AndroidManifest.xml" \
+        --min-sdk-version 26 \
+        --target-sdk-version 34
+    python3 "$APPEND_PY" "$work/abi_arm32.unsigned.apk" "$work/jni_arm32:lib"
+    sign_split_apk "$work/abi_arm32.unsigned.apk" "$out_dir/split_config.armeabi_v7a.apk"
+
+    echo "build-apps: [split-lab] building feature split with Activity + DEX"
+    "$AAPT2" compile --dir "$app_dir/split_feature/res" -o "$work/feature/res.zip"
+    "$AAPT2" link \
+        -o "$work/feature/unsigned.apk" \
+        -I "$ANDROID_JAR" \
+        -I "$out_dir/base.apk" \
+        --manifest "$app_dir/split_feature/AndroidManifest.xml" \
+        -R "$work/feature/res.zip" \
+        --package-id 0x80 \
+        --custom-package dev.acos.fixtures.splitlab.feature \
+        --java "$work/feature/gen" \
+        --min-sdk-version 26 \
+        --target-sdk-version 34 \
+        --auto-add-overlay
+    javac --release 11 -encoding UTF-8 -cp "$ANDROID_JAR:$work/base/classes" \
+        -d "$work/feature/classes" \
+        $(find "$app_dir/split_feature/src" "$work/feature/gen" -name '*.java')
+    "$D8" --lib "$ANDROID_JAR" --classpath "$work/base/classes" \
+        --min-api 26 --output "$work/feature/dex" \
+        $(find "$work/feature/classes" -name '*.class')
+    python3 "$APPEND_PY" "$work/feature/unsigned.apk" "$work/feature/dex/classes.dex"
+    sign_split_apk "$work/feature/unsigned.apk" "$out_dir/split_feature.apk"
+
+    echo "build-apps: [split-lab] building negative test artifacts and .apks bundle"
+    sign_split_apk "$work/split_res.unsigned.apk" "$out_dir/split_wrong_signer.apk" "$other_ks" "otherkey"
+    "$AAPT2" link \
+        -o "$work/wrong_version.unsigned.apk" \
+        -I "$ANDROID_JAR" \
+        -I "$out_dir/base.apk" \
+        --manifest "$app_dir/split_wrong_version/AndroidManifest.xml" \
+        -R "$work/split_res.res.zip" \
+        --stable-ids "$work/base/ids.txt" \
+        --min-sdk-version 26 \
+        --target-sdk-version 34 \
+        --auto-add-overlay
+    sign_split_apk "$work/wrong_version.unsigned.apk" "$out_dir/split_wrong_version.apk"
+    cp "$out_dir/split_config.res.apk" "$out_dir/split_dup_res.apk"
+
+    cp "$out_dir/base.apk" \
+       "$out_dir/split_config.res.apk" \
+       "$out_dir/split_config.x86_64.apk" \
+       "$out_dir/split_feature.apk" \
+       "$out_dir/dir/"
+
+    python3 - "$out_dir" <<'PY'
+import os, sys, zipfile
+
+out_dir = sys.argv[1]
+bundle = os.path.join(out_dir, "split-lab.apks")
+entries = [
+    ("splits/base-master.apk", "base.apk"),
+    ("splits/base-config.res.apk", "split_config.res.apk"),
+    ("splits/base-config.x86_64.apk", "split_config.x86_64.apk"),
+    ("splits/base-config.arm64_v8a.apk", "split_config.arm64_v8a.apk"),
+    ("splits/base-config.xxhdpi.apk", "split_config.xxhdpi.apk"),
+    ("splits/base-config.xhdpi.apk", "split_config.xhdpi.apk"),
+    ("splits/base-config.en.apk", "split_config.en.apk"),
+    ("splits/base-config.fr.apk", "split_config.fr.apk"),
+    ("splits/feature-master.apk", "split_feature.apk"),
+]
+with zipfile.ZipFile(bundle, "w", compression=zipfile.ZIP_STORED) as zf:
+    for arc, fname in entries:
+        zf.write(os.path.join(out_dir, fname), arc)
+
+bad = os.path.join(out_dir, "malicious-traversal.apks")
+with zipfile.ZipFile(bad, "w", compression=zipfile.ZIP_STORED) as zf:
+    zf.writestr("../escape.apk", b"not-an-apk")
+PY
+    echo "build-apps: [split-lab] -> $out_dir"
+}
+
+build_hello_jni() {
+    local jni_work="$BUILD_DIR/hello-jni-jni"
+    local jni_arm64="$BUILD_DIR/hello-jni-arm64-jni"
+    local jni_arm32="$BUILD_DIR/hello-jni-arm32-jni"
+    rm -rf "$jni_work" "$jni_arm64" "$jni_arm32"
+    mkdir -p "$jni_work/x86_64" "$jni_work/arm64-v8a" "$jni_arm64/arm64-v8a" "$jni_arm32/armeabi-v7a"
+    echo "build-apps: [hello-jni] compiling native libs"
+    "$NDK_BIN/x86_64-linux-android26-clang" -shared -fPIC -O2 \
+        -o "$jni_work/x86_64/libhellojni.so" "$APPS_DIR/hello-jni/jni/hello-jni.c"
+    "$NDK_BIN/aarch64-linux-android26-clang" -shared -fPIC -O2 \
+        -o "$jni_work/arm64-v8a/libhellojni.so" "$APPS_DIR/hello-jni/jni/hello-jni.c"
+    cp "$jni_work/arm64-v8a/libhellojni.so" "$jni_arm64/arm64-v8a/libhellojni.so"
+    "$NDK_BIN/armv7a-linux-androideabi26-clang" -shared -fPIC -O2 \
+        -o "$jni_arm32/armeabi-v7a/libhellojni.so" "$APPS_DIR/hello-jni/jni/hello-jni.c"
+    build_apk hello-jni "$jni_work:lib"
+    APP_SRC_NAME=hello-jni build_apk hello-jni-arm64 "$jni_arm64:lib"
+    APP_SRC_NAME=hello-jni build_apk hello-jni-arm32 "$jni_arm32:lib"
+}
+
+build_arm64_probe() {
+    local work="$BUILD_DIR/arm64-probe-jni"
+    rm -rf "$work"
+    mkdir -p "$work/arm64-v8a"
+    echo "build-apps: [arm64-probe] compiling native libs"
+    "$NDK_BIN/aarch64-linux-android26-clang" -shared -fPIC -O2 \
+        -lEGL -lGLESv2 -lOpenSLES -laaudio -lcamera2ndk -lmediandk -llog -landroid -lnativewindow -lm \
+        -o "$work/arm64-v8a/libarm64probe.so" "$APPS_DIR/arm64-probe/jni/arm64probe.c"
+    build_apk arm64-probe "$work:lib"
+}
+
+build_guest_free_probe() {
+    local work="$BUILD_DIR/guest-free-probe-jni"
+    rm -rf "$work"
+    mkdir -p "$work/arm64-v8a"
+    echo "build-apps: [guest-free-probe] compiling native libs"
+    "$NDK_BIN/aarch64-linux-android26-clang" -shared -fPIC -O2 \
+        -o "$work/arm64-v8a/libguestfree.so" "$APPS_DIR/guest-free-probe/jni/guestfree.c"
+    build_apk guest-free-probe "$work:lib"
+}
+
+build_proc_b() {
+    local jni_x86="$BUILD_DIR/proc-b-jni"
+    local jni_arm="$BUILD_DIR/proc-b-arm64-jni"
+    rm -rf "$jni_x86" "$jni_arm"
+    mkdir -p "$jni_x86/x86_64" "$jni_arm/arm64-v8a"
+    echo "build-apps: [proc-b] compiling native libs"
+    "$NDK_BIN/x86_64-linux-android26-clang" -shared -fPIC -O2 \
+        -o "$jni_x86/x86_64/libprocb.so" "$APPS_DIR/proc-b/jni/procb.c"
+    "$NDK_BIN/aarch64-linux-android26-clang" -shared -fPIC -O2 \
+        -o "$jni_arm/arm64-v8a/libprocb.so" "$APPS_DIR/proc-b/jni/procb.c"
+    build_apk proc-b "$jni_x86:lib"
+    APP_SRC_NAME=proc-b build_apk proc-b-arm64 "$jni_arm:lib"
+}
+
 # K5b: `ACOS_APP_ONLY="a b"` builds just the named fixtures, so one app can be
 # iterated without rebuilding the whole corpus.
 if [ -n "${ACOS_APP_ONLY:-}" ]; then
@@ -231,6 +537,18 @@ if [ -n "${ACOS_APP_ONLY:-}" ]; then
             "$ROOT/tools/build/build-camerax-probe.sh"
         elif [ "$app" = "time-probe" ]; then
             build_time_probe
+        elif [ "$app" = "split-lab" ]; then
+            build_split_lab
+        elif [[ "$app" == hot-reload* ]]; then
+            build_hot_reload
+        elif [ "$app" = "hello-jni" ] || [ "$app" = "hello-jni-arm64" ] || [ "$app" = "hello-jni-arm32" ]; then
+            build_hello_jni
+        elif [ "$app" = "arm64-probe" ]; then
+            build_arm64_probe
+        elif [ "$app" = "guest-free-probe" ]; then
+            build_guest_free_probe
+        elif [ "$app" = "proc-b" ] || [ "$app" = "proc-b-arm64" ]; then
+            build_proc_b
         else
             build_apk "$app"
         fi
@@ -246,15 +564,7 @@ build_provider_apk webview-provider
 build_apk hello-views
 
 # --- hello-jni ---------------------------------------------------------------
-JNI_WORK="$BUILD_DIR/hello-jni-jni"
-rm -rf "$JNI_WORK"
-mkdir -p "$JNI_WORK/x86_64" "$JNI_WORK/arm64-v8a"
-echo "build-apps: [hello-jni] compiling native libs"
-"$NDK_BIN/x86_64-linux-android26-clang" -shared -fPIC -O2 \
-    -o "$JNI_WORK/x86_64/libhellojni.so" "$APPS_DIR/hello-jni/jni/hello-jni.c"
-"$NDK_BIN/aarch64-linux-android26-clang" -shared -fPIC -O2 \
-    -o "$JNI_WORK/arm64-v8a/libhellojni.so" "$APPS_DIR/hello-jni/jni/hello-jni.c"
-build_apk hello-jni "$JNI_WORK:lib"
+build_hello_jni
 
 # --- time-probe --------------------------------------------------------------
 build_time_probe
@@ -273,6 +583,12 @@ echo "build-apps: [native-hello] compiling native libs"
 "$NDK_BIN/aarch64-linux-android26-clang" -shared -fPIC -O2 $NATIVE_PUBLIC_LIBS \
     -o "$NATIVE_JNI_WORK/arm64-v8a/libnativehello.so" "$APPS_DIR/native-hello/jni/nativehello.c"
 build_apk native-hello "$NATIVE_JNI_WORK:lib" "$APPS_DIR/native-hello/assets:assets"
+
+# --- arm64-probe -------------------------------------------------------------
+build_arm64_probe
+
+# --- guest-free-probe --------------------------------------------------------
+build_guest_free_probe
 
 # --- native-hostile ----------------------------------------------------------
 # Bundled library that attempts denied syscalls; used to assert the ADR-0022
@@ -322,7 +638,7 @@ for app in counter tree-cap widget-gallery todo-list multi-activity two-activity
            notif-perm-probe permissioncontroller perm-probe systemui \
            launcher settings settings-probe launch-extras-probe opaque-extras-probe jobs-probe crash-button \
            theme-probe theme-config-probe emu-config-probe prefs-seed storage-probe storage-second \
-           storage-bench picker-probe; do
+           storage-bench picker-probe device-id-probe traversal-probe delayed-draw-probe; do
     build_apk "$app"
 done
 
@@ -390,6 +706,9 @@ build_media_playback_probe
 # audio-effect-probe uses audio effects on the session of a playing AudioTrack.
 build_apk audio-effect-probe
 
+# audio-record-probe records from the ACOS microphone source and shows level and frequency.
+build_apk audio-record-probe
+
 # location-probe is the MODLOC fixture: it shows `getLastKnownLocation`, live
 # updates from a scripted track and the geocoder state on screen, so a scenario
 # can assert what the app really received (fixtures/apps/location-probe).
@@ -410,7 +729,7 @@ elif [ -z "${ACOS_BUILD_ONLY:-}" ]; then
 fi
 # MPROC4: the two-process pair (proc-a starts/binds components of proc-b).
 build_apk proc-a
-build_apk proc-b
+build_proc_b
 # scroll-list is the REL3S swipe/scroll fixture: a ListView of 100 rows
 # ("Row 0".."Row 99"). A real swipe on it moves the list, so a test can prove
 # row 0 left the viewport and a later row arrived, and `until` can search for
@@ -486,6 +805,10 @@ build_apk widget-probe
 # prints the frame and the reported system-bar insets. It is the only fixture
 # built at targetSdk 35, the Android 15 edge-to-edge default.
 APP_TARGET_SDK=35 build_apk insets-probe
+
+build_split_lab
+
+build_hot_reload
 
 # --- optional device smoke test ---------------------------------------------
 # Opt-in only (2026-11-12): a physical phone may be attached (the owner's own

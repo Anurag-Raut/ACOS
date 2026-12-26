@@ -30,8 +30,8 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> ver
 ```
 
 1. `acos_doctor` — host preflight; fix every failing check's `fix:` first.
-2. `acos_inspect {"apk": ...}` — static: package, launcher, SDK, DEX/native.
-3. `acos_launch {"apk": ...}` — boot it (**absolute** paths only), read
+2. `acos_inspect {"apk": ...}` — static: package, launcher, SDK, DEX/native/splits.
+3. `acos_launch {"apk": ...}` — boot it (**absolute** paths; accepts splits/`.apks`), read
    `reached_stage`; the first non-ok rung carries the blocker. The launch reply
    is compact (`tree_path` = full tree). Idle sessions expire after 600 s.
 4. `acos_observe_tree` — text/desc and interactive nodes with
@@ -483,6 +483,39 @@ search flow no longer has to become a scenario. In four calls:
   newline. `acos_action` with `kind: "type"` accepts the same `clear` and
   `from_file` arguments.
 
+### Recipe: see a code change in the running app (`reload`)
+
+After a build, put the new APK into the live session. Do not launch it again:
+
+```
+acos session reload --session s_cli --apk app/build/outputs/apk/debug/app-debug.apk --json
+acos_service_ctl {"module": "app", "op": "reload", "args": {"apk": "fixtures/build/apps/hot-reload-body.apk"}}
+```
+
+Read `mode` in the reply:
+
+| `mode` | What it means |
+|---|---|
+| `swapped` | The same process runs the new code and resources. Static fields, saved instance state and app data stay. The visible activity is recreated. |
+| `app_restarted` | The process could not take the change; `reason` says why. The app starts again with the new APK and the old app data. Its last activity opens again if it is exported. |
+| `no_change` | The code and the files of the two APKs are equal. |
+
+* **Swapped:** changed method bodies, added methods, fields and classes, changed
+  strings, layouts and assets. Java, Kotlin and Compose apps work the same way.
+* **Restarted:** a changed manifest or native library, and for a class that is
+  already loaded: a removed member, new modifiers, another superclass, or a
+  changed static initializer (also a new value of a constant). An app that is
+  not `debuggable` always restarts.
+* A swap does not run `Application.onCreate` or a static initializer again. State
+  that the app does not save (a plain activity field, a `remember` value) is new,
+  as after a rotation.
+* Another package (`PACKAGE_MISMATCH`) or signer (`SIGNATURE_MISMATCH`) is
+  refused with `INVALID_ARGUMENT`; `error.details.art_code` has the code and the
+  app does not change. A session with split APKs cannot reload.
+* Scenario step: `service_ctl: {module: app, op: reload, args: {apk: …},
+  expect: {mode: swapped}}` (example: `scenarios/hot-reload-body.yaml`).
+* For the JavaScript of a React Native app, use Metro and `module: react_native`.
+
 ### Recipe: seed app data (SharedPreferences, databases, files)
 
 An app that only shows state built over time (a tally, a saved list, a database
@@ -558,7 +591,11 @@ acos guide workflow                           # one topic: workflow|cli|scenario
 acos guide all                                # the whole guide
 acos doctor --json                            # includes `gles`: angle-swiftshader | none
 acos inspect fixtures/build/apps/counter.apk --json
+acos inspect fixtures/build/apps/split-lab/base.apk fixtures/build/apps/split-lab/split_config.res.apk fixtures/build/apps/split-lab/split_config.x86_64.apk fixtures/build/apps/split-lab/split_feature.apk --json
+acos inspect fixtures/build/apps/split-lab/split-lab.apks --json
 acos launch fixtures/build/apps/counter.apk --engine art --json
+acos launch fixtures/build/apps/split-lab/base.apk fixtures/build/apps/split-lab/split_config.res.apk fixtures/build/apps/split-lab/split_config.x86_64.apk fixtures/build/apps/split-lab/split_feature.apk --engine art --json
+acos launch fixtures/build/apps/split-lab/split-lab.apks --engine art --json
 acos launch fixtures/build/apps/counter.apk --engine art --keep --json   # session survives in the daemon
 acos launch fixtures/build/apps/counter.apk --engine art --service feedback.vibrator:stub --json
 acos launch fixtures/build/apps/counter.apk --engine art --keep --label counter --device-name "Counter Lab" --json
@@ -602,11 +639,14 @@ acos session files shared-put Download/report.txt --host-path /abs/report.txt --
 acos session files shared-ls Download --json
 acos session files shared-read Download/report.txt --json
 acos session files shared-rm Download/report.txt --json
+acos session reload --session s_cli --apk fixtures/build/apps/hot-reload-body.apk --json   # new build, same process
 acos session reset --json
 acos session destroy --json
 acos verify scenarios/counter.yaml --artifacts out/counter --json
 acos verify scenarios/counter.yaml --artifacts out/counter --overwrite --json  # replace a prior run's evidence
 acos verify scenarios/form-validation.yaml --engine art --json
+acos verify scenarios/split-lab.yaml --engine art --json
+acos verify scenarios/split-lab.yaml --split fixtures/build/apps/split-lab/split_config.alt_res.apk --engine art --json
 acos serve                                       # unix-socket session daemon; stop it when done
 acos serve --detach --json                       # new session, log in the runtime dir, prints pid + socket
 acos view                                        # local interactive browser hub (127.0.0.1 + token)
@@ -634,7 +674,10 @@ Notes that save a run:
 * `acos launch --engine art` uses real ART. Without `--engine art` the **CLI's**
   default route is the frozen Rust VM, which verifies far less. The **MCP**
   session tools are not like that: they run real ART by default (see Limits).
-  Use `--engine art` on the CLI for anything you intend to trust.
+  Use `--engine art` on the CLI for anything you intend to trust. Passing
+  multiple APKs, a `.apks`/`.xapk`/`.apkm` archive, or an APK folder to
+  `acos launch` selects `--engine art` automatically; `--engine rust-vm`
+  refuses splits with `UNSUPPORTED_BACKEND`.
 * `--stable-for <seconds>` / `acos_launch {stable_for_ms}` waits after the first frame and fails `APP_CRASHED` if the app dies in that window (off by default). After the wait it reads the screen again, so `tree`, `frame` and `settle` describe the end of the wait; check `acos session status` again before you report a pass.
 * `--service id[:profile][,config]` attaches a service module to the session
   (repeatable; `core` is always attached first at `real`). It needs a session
@@ -678,6 +721,11 @@ A scenario is YAML with `version: 1`. Minimal, runnable shape:
 version: 1
 name: counter-increment
 app: fixtures/build/apps/counter.apk
+# Optional split APKs (or point `app:` at a `.apks`/`.xapk`/`.apkm` archive or APK directory):
+# splits:
+#   - fixtures/build/apps/split-lab/split_config.res.apk
+#   - fixtures/build/apps/split-lab/split_config.x86_64.apk
+#   - fixtures/build/apps/split-lab/split_feature.apk
 engine: rust-vm                 # art | rust-vm (the same names --engine takes)
 fallback: report-and-escalate   # report-and-escalate | report-only | forbid
 api_level: 34
@@ -866,14 +914,18 @@ must see the sensors.
 
 ### Media playback (`media.playback`)
 
-`media.playback` lets an app play real audio and video. You do not have to name
-it: a default Session starts with it `off` (0 ms, 0 MiB, nothing loaded), and the
-first call that needs audio output, audio focus, a codec, an extractor or a media
-player attaches it once as `real`. The verdict and `acos_services` then show
-`media.playback` with `auto: first media.playback transaction`, and a scenario can
-use `service_ctl media.playback` without a `services:` entry. Volume keys, stream
+`media.playback` lets an app play real audio and record microphone input. You do
+not have to name it: a default Session starts with it `off` (0 ms, 0 MiB, nothing
+loaded), and the first call that needs audio output, audio input, audio focus, a
+codec, an extractor or a media player attaches it once as `real`. The verdict and
+`acos_services` then show `media.playback` with
+`auto: first media.playback transaction`, and a scenario can use
+`service_ctl media.playback` without a `services:` entry. Volume keys, stream
 volume and audio mode never attach it; `core` and the module share one volume,
-mute and mode state, so a value set before the attach stays after it.
+mute and mode state, so a value set before the attach stays after it. To choose
+the microphone source before an app starts recording, attach the module at launch
+with `services: [{id: media.playback, profile: real}]` or
+`acos_launch {"services": [{"id": "media.playback", "profile": "real"}]}`.
 
 Set `media.playback: "off"` to test an app without playback: nothing attaches,
 `MediaCodecList` is empty, and `AudioTrack`, `MediaPlayer` and `MediaExtractor`
@@ -883,12 +935,33 @@ launch (`--service media.playback:real`, or `services:` in a scenario); a live
 `ACOS_ZYGOTE_SESSION` / `ACOS_ZYGOTE_APP`. The codec bridge `libacos_media.so` is
 built once per Host with NDK `clang++` and cached by content hash.
 
-A Session has no speaker and no microphone. `AudioRecord.getMinBufferSize`
-answers `ERROR_BAD_VALUE`. The sink plays in **real time**: it takes samples at
-the sample rate and speed of the track, so a clip of 40 s needs 40 s. As on
-Android, a stream starts when its buffer is full or on `stop()`, an underrun
-holds the position, and frames that the app flushes or releases before they
-play are in no level and no capture.
+A Session has no real speaker and no real microphone. `AudioRecord` and
+`IAudioFlinger.createRecord` return a real `IAudioRecord` with a shared ring
+buffer. The default microphone source is **silence** (a quiet room). Use
+`set_microphone` to play a generated WAV file as the microphone. The module
+converts sample rate, channel count and PCM format as the app asks, sends frames
+at real-time speed, and plays the file once followed by silence or repeats it
+with `loop: true`. The status reports `microphone.source`, `recording`,
+`active_records`, `frames_read` (frames the app has read), `frames_produced` and
+`records`; `AudioManager.getActiveRecordingConfigurations` lists active records
+with the session, source, format, package and port. `RECORD_AUDIO` follows API 34:
+without it, `AudioRecord.Builder` throws `UnsupportedOperationException`, the
+direct constructor stays uninitialized and `startRecording()` throws
+`IllegalStateException`. The permission checker service answers
+`IPermissionChecker.checkPermission` from the same runtime permission store.
+`AudioRecord.getMinBufferSize` uses the API 34 formula (`16000` mono `PCM_16BIT`
+answers `1024`). `MediaRecorder` with `AudioSource.MIC` prepares, starts,
+pauses, resumes, stops and reports `getMaxAmplitude` from the same microphone
+source. It encodes 3GP with AMR-NB, MP4 with AAC and OGG with Opus through the
+stock software encoders; the stock software decoders decode each file to the
+source tone and duration. A recorded file needs no Host audio device.
+Without `RECORD_AUDIO`, `MediaRecorder.setAudioSource` throws
+`RuntimeException: setAudioSource failed.` and creates no recording.
+The audio sink plays in **real time**: it takes samples at the
+sample rate and speed of the track, so a clip of 40 s needs 40 s. As on Android, a
+stream starts when its buffer is full or on `stop()`, an underrun holds the
+position, and frames that the app flushes or releases before they play are in no
+level and no capture.
 
 `DynamicsProcessing` is the only audio effect, and it is control-only. It keeps
 its parameters, its enabled state and the priority of its handles, but it
@@ -916,7 +989,7 @@ agent script focus, volume and errors (`fidelity` says which one you got).
 
 | control op | arguments | effect |
 |---|---|---|
-| `status` | none | fidelity, audio frames and non-silence, `has_video_frames`, `video_frames_rendered`, active codecs |
+| `status` | none | fidelity, audio frames and non-silence, `has_video_frames`, `video_frames_rendered`, active codecs, `microphone` source and record counters |
 | `codecs` | none | the codec instances apps created (observed through the resource manager), never a declared catalogue |
 | `audio` | `{drain?}` | per-track PCM accounting of the samples played until now (`drain` first takes the samples that are due): frames, non-silent frames, head position, RMS, SHA-256 |
 | `focus` | `{action}` or `{change}` | send an audio-focus change to the current owner |
@@ -924,20 +997,50 @@ agent script focus, volume and errors (`fidelity` says which one you got).
 | `inject_error` | `{target, code?, clear?}` | make the next `create_track`, `get_output`, `focus` or `start` call fail; `codec`, `player`, `extractor` and `audio_service` are rejected because they run inside the guest |
 | `set_frame` | `{source, count?}` | `scripted` only: count synthetic video frames |
 | `capture_audio` | `{path, track_id?}` | `real` only: write the captured PCM as a WAV (IEEE-float WAV for float tracks); without `track_id` it is refused when the captured tracks differ in sample rate, channels or sample type, so pass `track_id` then |
+| `set_microphone` | `{source?: "silence"\|"wav", path?, loop?}` | `real` only: choose silence or a WAV file as the microphone source; `path` is required for `wav`; `loop` defaults to `false`; WAV accepts PCM 8/16/24/32-bit or float 32-bit, 1 to 8 channels, 8 to 192 kHz, up to 64 MiB |
 | `events` / `reset` | `{limit?}` / none | the ordered event log / clear the counters |
 
 ```
 acos verify scenarios/media-first-use-video.yaml --engine art --json       # default modules, attach on first use
 acos verify scenarios/media-player-av-real.yaml --engine art --json        # MediaPlayer + VideoView + extractor
 acos verify scenarios/media-codec-video-surface-real.yaml --engine art --json   # H.264 -> SurfaceView pixels
-acos verify scenarios/negative/media-corrupt-bitstream-wrong.yaml --engine art --json   # must fail
+acos verify scenarios/audio-record-tone.yaml --engine art --json           # AudioRecord hears the 440 Hz WAV
+acos verify scenarios/audio-record-mediarecorder-3gp.yaml --engine art --json   # MediaRecorder 3GP/AMR-NB decodes to the WAV tone
+acos verify scenarios/audio-record-mediarecorder-aac.yaml --engine art --json   # MediaRecorder MP4/AAC decodes to the WAV tone
+acos verify scenarios/negative/audio-record-tone-wrong.yaml --engine art --json   # must fail
 ```
+
+Choose the microphone source through the same typed service control path:
+
+```yaml
+services:
+  - id: media.playback
+    profile: real
+steps:
+  - launch: {activity: dev.acos.fixtures.audiorecordprobe/.MainActivity}
+  - service_ctl:
+      module: media.playback
+      op: set_microphone
+      args:
+        source: wav
+        path: fixtures/build/media/media-playback-probe/sample.wav
+        loop: false
+      expect: {ok: true, value: {source: wav}}
+```
+
+The MCP call is `acos_service_ctl {"module": "media.playback", "op": "set_microphone", "args": {"source": "wav", "path": "fixtures/build/media/media-playback-probe/sample.wav", "loop": false}}`.
+The CLI call is `acos session ctl --module media.playback --op set_microphone --args '{"source":"wav","path":"fixtures/build/media/media-playback-probe/sample.wav","loop":false}'`.
 
 Honest limits: software decoders only (no hardware codecs, no `MediaDrm` /
 Widevine: `new MediaDrm` throws `UnsupportedSchemeException` and
 `MediaDrm.isCryptoSchemeSupported` throws `IllegalArgumentException` because the
 DRM HAL lookup fails, never fake frames);
-no microphone capture or `AudioRecord`; no real speaker, so audio is judged by
+the microphone never opens the Host microphone and has no speech recognizer;
+`AAudio` input keeps `UNSUPPORTED_ANDROID_API` (`media.aaudio` has no service;
+no tested recorder app needs it, because the tested apps use `AudioRecord` or
+`MediaRecorder`), and OpenSL ES input is not a separate path;
+`MediaRecorder` output formats are 3GP/AMR-NB, MP4/AAC and OGG/Opus only;
+no real speaker, so audio is judged by
 the PCM counters, not by listening; a `TextureView` shows its video, camera or GL
 picture through a CPU copy, `isHardwareAccelerated()` is false, and a buffer
 format other than RGBA or YUV 4:2:0 is not drawn; the first video frame
@@ -1344,6 +1447,7 @@ frame), so a `bounds` claim — an assertion's own `bounds` **or**
   (`fresh-fast` or `bound-cache`), `resolve_ms` and `resolve_age_ms` (age of the
   resolved tree sample when the input began), alongside `guest_command_ms`,
   `absorb_ms`, `input_ack_ms` and `settle_estimate_ms`.
+* **On-screen keyboard.** The software IME uses the measured phone geometry: 883 px portrait and 686 px landscape at 1080x2400 and 420 dpi, derived from dp for other display densities and sizes. The same keyboard rectangle drives IME insets, insets animation, `adjustResize`, `adjustPan`, `adjustNothing`, dialogs above the keyboard, the services IME window frame, the UI tree, a plain keyboard drawing, and `acos view`. A tap, swipe or long press inside the visible keyboard area is consumed by the IME and never reaches the app below (the reply says `settle.handled_by: "keyboard"` with a `warning`); `text` and `key` remain the typing paths, and the drawn keys do not type. The old hardware-keyboard toolbar state is a session option: `acos_service_ctl {module: "ui", op: "set_ime_mode", args: {"mode": "toolbar"}}` or scenario `service_ctl: {module: ui, op: set_ime_mode, args: {mode: toolbar}, expect: {ok: true, ime_height: 126}}`. `mode` is `full` (aliases `phone`, `soft`) or `toolbar` (alias `hardware`); the toolbar is 48 dp tall. Set the mode before showing the keyboard.
 
 **Assertions and `timeout_ms`.** `assert_text`, `assert_visible`,
 `assert_not_visible` and `assert_state` honour `timeout_ms`: with it they poll
@@ -1936,8 +2040,9 @@ Rules and lifecycle guarantees:
 | `JS_ERROR` | the React Native app threw (redbox / LogBox) | read `details.js_error` (name, message, frames, component_stack); frames are source positions when `symbolicated` is true, otherwise `symbolication_reason` says why. Fix the JS, reload, then `assert_js_error: {none: true, since_previous_step: true}` |
 | `BUNDLE_UNREACHABLE` | the debug app never got its JS bundle (Metro down, port not opted in, app pointed at `10.0.2.2`) — no app code ran | not a JS bug: start Metro, open its port (`acos_net {action: "hostport", port: 8081}`, the `adb reverse` equivalent), point the app at `localhost:PORT` (`debug_http_host`). `details.bundle_unreachable` has `url` and the low-level `error` |
 | `APP_CRASHED`, `APP_NOT_RESPONDING`, `JAVA_EXCEPTION` | the app crashed or hung | read `error.message` (exception class and message), one copy of the stack in `details.crash` (`exception`, `message`, `stack`, `root_cause`), `details.session_exit_path` for the full exit record, and `acos_logs` (`live: false` with the persisted logcat and `crash` after death); fix the app. A crash during `wait_for` fails fast as `APP_CRASHED`, never as a timeout |
-| `APK_*`, `AXML_MALFORMED`, `ARSC_MALFORMED`, `DEX_*`, `ELF_MALFORMED`, `NATIVE_*` | the build artifact is broken | rebuild/re-sign/repackage, then `acos inspect` again. Not an app verdict |
-| `UNSUPPORTED_ABI` | the APK ships native code but no `lib/x86_64/` | rebuild with the x86_64 ABI, or run the pure-Java path |
+| `APK_*`, `AXML_MALFORMED`, `ARSC_MALFORMED`, `DEX_*`, `ELF_MALFORMED`, `NATIVE_*` | the build artifact is broken (includes `APK_SPLIT_INVALID`, `APK_SPLIT_MISMATCH`, `APK_SPLIT_SIGNER_MISMATCH`, `APK_SPLIT_AMBIGUOUS`, `APK_ARCHIVE_UNSAFE`, `APK_ARCHIVE_LIMIT`) | rebuild/re-sign/repackage or fix the split set, then `acos inspect` again. Not an app verdict |
+| `INSTALL_FAILED_MISSING_SPLIT` | the base APK requires splits (`isSplitRequired` or `requiredSplitTypes`) that were not supplied | pass all required config/feature splits (or the `.apks`/`.xapk`/`.apkm` archive / APK directory containing them) |
+| `UNSUPPORTED_ABI` | the APK or its native splits ship native code but no `lib/x86_64/` or `lib/arm64-v8a/` entry in the device ABI list, or the sysroot lacks the stock ARM translator | rebuild with `x86_64` or `arm64-v8a`, include that ABI split, or use an SDK image whose sysroot has the stock ARM translation bridge; read `details.arm64_missing` when arm64 translation is unavailable |
 | `SYSTEM_APK_MISSING` | a `real` service module's declared system app APK (`com.android.permissioncontroller`, `com.android.webview`) is not staged | read `details.module`/`package`/`missing_apk`/`staging`, stage that APK or point the module config/env at a built APK, then relaunch. Refused before any guest starts, never a fake success |
 | `UNSUPPORTED_CONFIGURATION` | `network: real` was requested under the persistent Host Zygote (`ACOS_ART_ZYGOTE=on`) | run without the zygote (unset `ACOS_ART_ZYGOTE` and relaunch): the keeper has no session network profile, so the launch is refused before any guest starts, never run silently offline |
 | `SESSION_NOT_FOUND`, `SESSION_BUSY`, `STALE_REF` | session misuse — or the session **expired**: `details.reason=idle_ttl_expired` means the server destroyed it after `details.idle_ttl_s` seconds of idleness. On the CLI, `details.reason=daemon_not_running` means no `acos serve` is listening at `details.socket` | create/relaunch the session (`acos_launch`, or `acos serve --detach` once and then `acos launch --keep`), serialise mutations on one session, re-observe before using a node; pass a longer `idle_ttl_s` if you intend to park it |
@@ -1994,17 +2099,35 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   in the session's artifacts directory (never `./out/sessions` under the
   caller's cwd).
 
-* **API 34, x86_64.** The runtime is Google's ART from the API-34 ART APEX on
-  an x86_64 host image. An APK whose native code has no `lib/x86_64/` entry is
-  `UNSUPPORTED_ABI` on every route (that is a gate, not a silent fallback). On
-  the ART path it is decided **before any guest starts**, so you get
-  `UNSUPPORTED_ABI` (never `GUEST_EXITED`, never `INTERNAL`) with
-  `status: "unsupported"` and `details.apk_abis` / `details.host_abi` /
-  `details.libs_sample` naming exactly what the APK does ship. The decision is
-  AOSP's, per **package**: one `lib/x86_64/` directory is enough to launch, only
-  that directory is installed, and a library that exists solely under another
-  ABI fails later at its own `dlopen` (`UnsatisfiedLinkError`) — an app
-  packaging bug, not an ABI gate. A pure-Java APK (no `lib/` at all) launches.
+* **API 34, x86_64 + arm64-v8a translation.** The runtime is Google's ART from
+  the API-34 ART APEX on an x86_64 host image. The device ABI list is
+  `x86_64,arm64-v8a` when the runtime sysroot contains the stock ARM
+  translation bridge (`system/lib64/libndk_translation.so`, its
+  `libndk_translation_proxy_*.so` libraries, `system/lib64/arm64` and
+  `system/etc/cpuinfo.arm64.txt`). That translator comes from the user's own SDK
+  image and is never part of ACOS. `x86_64` always wins when the package has
+  `lib/x86_64/`; a package with only `lib/arm64-v8a/` runs translated
+  (`abi: "arm64-v8a", translated: true`). 32-bit-only packages and arm64-only
+  packages on a sysroot without the translator are `UNSUPPORTED_ABI` on every
+  route (that is a gate, not a silent fallback); when a translator component is
+  missing, `details.arm64_missing` and the hint name it. On the ART path the
+  decision is made **before any guest starts**, so you get `UNSUPPORTED_ABI`
+  (never `GUEST_EXITED`, never `INTERNAL`) with `status: "unsupported"` and
+  `details.apk_abis` / `details.host_abi` / `details.libs_sample` naming exactly
+  what the APK does ship. The decision is AOSP's, per **package**: one matching
+  ABI directory is enough to launch, only that directory is installed, and a
+  library that exists solely under another ABI fails later at its own `dlopen`
+  (`UnsatisfiedLinkError`) — an app packaging bug, not an ABI gate. A pure-Java
+  APK (no `lib/` at all) launches. Launch results, `session status`/`list`,
+  `acos inspect` and verdicts report the ABI that ran (`abi`) and whether it was
+  translated (`translated`); normal x86_64 apps do not load the translator.
+  Translated processes see only the GL extensions their proxy can call, get a
+  synthesized arm64 auxv from `cpuinfo.arm64.txt` (`HWCAP_CPUID` only when
+  `cpuid` is listed), and get versioned Vulkan features only when the selected
+  GL provider stages a Vulkan ICD. An `android:isolatedProcess` service runs in
+  its own translated process with an isolated uid and no Internet access. The
+  stock ART APEX is bound child by child with the boot image at
+  `/apex/com.android.art/bootimg`; no per-run APEX copy is created.
 * **Software GL (GL ES 3.1) is on; HARDWARE bitmaps draw in views, while
   app-owned software canvases still throw the stock error.** The guest ships
   **ANGLE on SwiftShader's CPU Vulkan ICD**, ON by default
@@ -2082,7 +2205,23 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   every request (treat the URL as a secret); frames stop the moment the last tab
   closes. `acos view --once --json` lists the sessions and exits. In **T3 Code**,
   open that URL in the built-in preview pane (paste it in the pane's address
-  bar); no patch or plugin is needed.
+  bar); no patch or plugin is needed. The page follows `#s=<session>` in its
+  address: a `hashchange` opens or switches to the named session (polling up to
+  5 s when it is not listed yet), and an empty or removed hash closes it. The
+  mirror DOM and Annotate report React Native `testID` (`data-testid` prefers
+  `testID` over the Android resource id; Annotate inherits the nearest
+  ancestor's `testID`). Long `TextView`s with two or more
+  paragraphs also get one mirror box per paragraph and one per line of each
+  `ClickableSpan`/`URLSpan`, with the link text and URL. Boxes come from the
+  real `android.text.Layout` (lines, scroll, padding, gravity, RTL), clipped to
+  the visible part, capped at 64 paragraphs and 64 links per view. Link boxes
+  sit above paragraph boxes above the `TextView`; the `TextView` stays
+  selectable where no child covers it. The extra tree work (`testID` and text
+  boxes) runs only for the live view's tree request; normal `acos observe` and
+  `acos_observe_tree` output is unchanged. Compose text semantics have no
+  `android.text.Layout`, and ACOS has no Compose-specific reading code (only
+  generic `AccessibilityNodeProvider` traversal), so Compose texts get no child
+  boxes.
 * **The MCP session tools run real ART by default.** On the first session tool
   call the server starts its **own** private `acos serve --engine art` on a
   private socket under `$XDG_RUNTIME_DIR/acos/mcp-<pid>-…/` and forwards
@@ -2111,7 +2250,7 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   first). (`rust-vm` does not support `rotate` and returns `UNSUPPORTED_BACKEND`.)
 * **Dark theme on ART.** `acos_launch {theme:"light"|"dark"}` / `acos launch --theme dark` / a scenario's top-level `theme: dark` set `Configuration.uiMode` before the first frame, so `-night` resources and day/night themes are dark from the first frame. Change it live with `acos_service_ctl {module:"ui", op:"set_theme", args:{"theme":"dark"|"light"}}` (CLI: `acos session ctl --module ui --op set_theme --args '{"theme":"dark"}'`) or scenario `set_theme` / `service_ctl: {module: ui, op: set_theme}`. `UiModeManager.getNightMode()`/`setNightMode()` answer the same state (`MODE_NIGHT_NO=1`, `MODE_NIGHT_YES=2`; auto/custom schedules are unsupported; an invalid mode raises `IllegalArgumentException`); the Binder `setNightMode()` updates manager and WMS state but does not push a live configuration change to already-running activities, so use the `ui` control op or `set_theme` for live delivery. The live control succeeds only when the guest acknowledges that same command: `ok: true` means the process configuration has the new theme, also during a launch or when no Activity is left. A refusal carries the same `rollback` field as `set_locale` (see the next entry). Activities declaring `android:configChanges="uiMode"` get `onConfigurationChanged`; others are relaunched with saved state via `ActivityRelaunchItem`, as AOSP does, and all non-finishing activities in the process are updated. Live theme is refused (`UNSUPPORTED_ANDROID_API`) when a secondary process is in the foreground. `theme: system` is `UNSUPPORTED_BACKEND`.
 * **WebView CSS color-scheme is not changed by ACOS theme control.** If the `webview` module is attached, the host-shared Chromium broker has no theme channel: `prefers-color-scheme` keeps the broker default. Theme replies and `acos verify` verdicts for a dark request carry `webview_css_color_scheme: "unchanged"` and an explicit `fidelity_note`; Android framework resources (`-night`) and `uiMode` are changed, WebView CSS is not.
-* **Locale and density on ART.** Change the live display locale with `acos_service_ctl {module:"ui", op:"set_locale", args:{"locale":"fr-FR"}}` (CLI: `acos session ctl --module ui --op set_locale --args '{"locale":"fr-FR"}'`) or scenario `set_locale` / `service_ctl: {module: ui, op: set_locale}`. The locale is BCP-47-ish (`fr-FR`, `ar-EG`, `zh-Hans-CN`; `_` normalizes to `-`). The change updates `Configuration`'s `LocaleList` and `userSetLocale` through the real `ActivityThread` configuration-change path, resolves resources by locale qualifier (e.g. `values-fr`), sets RTL layout direction for RTL languages/scripts, and broadcasts `ACTION_LOCALE_CHANGED`. The control (and `set_density`) succeeds only when the guest acknowledges that same command; a guest failure returns `GUEST_CONFIG_FAILED` (`INVALID_ARGUMENT`) at once, and no acknowledgement in time returns `NO_FRESH_TREE`. A refused `set_theme`, `set_locale` or `set_density` carries `rollback: {session_controller: "restored", guest: "unknown"}` in `error.details.reply`: the Session Controller put its own state back, but an Activity can keep part of the change, or the guest can still apply it later. Send the control again, or relaunch, before you trust the screen. If only the locale broadcast failed, the field is `{session_controller: "kept", guest: "applied"}`. Activities declaring `android:configChanges="locale|layoutDirection"` get `onConfigurationChanged`; others relaunch with saved state. The live reply carries `locale`, `layout_direction` (`0` ltr, `1` rtl), `broadcast_action` and `receivers`. Launches always start at the default locale (`en-US`); there is no launch-time locale option. Change the live display density with `acos_service_ctl {module:"ui", op:"set_density", args:{"density_dpi":320}}` (CLI: `acos session ctl --module ui --op set_density --args '{"density_dpi":320}'`) or scenario `set_density` / `service_ctl: {module: ui, op: set_density}`: `density_dpi` is `72..=1000`, updates `Configuration.densityDpi`, `DisplayMetrics`/`density`, dp resources, `screenWidthDp`/`screenHeightDp`/`smallestScreenWidthDp`, `screenLayout` and the density-derived status-bar strip. Activities declaring `android:configChanges="density|screenSize|smallestScreenSize|screenLayout"` get `onConfigurationChanged`; others relaunch with saved state. Live locale and density are refused (`UNSUPPORTED_ANDROID_API`) when a secondary process is in the foreground. `ui` also exposes `rotate` (`args: {"rotation": 0|90|180|270}`) and `set_theme` (`args: {"theme": "dark"|"light"}`).
+* **Locale and density on ART.** Change the live display locale with `acos_service_ctl {module:"ui", op:"set_locale", args:{"locale":"fr-FR"}}` (CLI: `acos session ctl --module ui --op set_locale --args '{"locale":"fr-FR"}'`) or scenario `set_locale` / `service_ctl: {module: ui, op: set_locale}`. The locale is BCP-47-ish (`fr-FR`, `ar-EG`, `zh-Hans-CN`; `_` normalizes to `-`). The change updates `Configuration`'s `LocaleList` and `userSetLocale` through the real `ActivityThread` configuration-change path, resolves resources by locale qualifier (e.g. `values-fr`), sets RTL layout direction for RTL languages/scripts, and broadcasts `ACTION_LOCALE_CHANGED`. The control (and `set_density`) succeeds only when the guest acknowledges that same command; a guest failure returns `GUEST_CONFIG_FAILED` (`INVALID_ARGUMENT`) at once, and no acknowledgement in time returns `NO_FRESH_TREE`. A refused `set_theme`, `set_locale` or `set_density` carries `rollback: {session_controller: "restored", guest: "unknown"}` in `error.details.reply`: the Session Controller put its own state back, but an Activity can keep part of the change, or the guest can still apply it later. Send the control again, or relaunch, before you trust the screen. If only the locale broadcast failed, the field is `{session_controller: "kept", guest: "applied"}`. Activities declaring `android:configChanges="locale|layoutDirection"` get `onConfigurationChanged`; others relaunch with saved state. The live reply carries `locale`, `layout_direction` (`0` ltr, `1` rtl), `broadcast_action` and `receivers`. Launches always start at the default locale (`en-US`); there is no launch-time locale option. Change the live display density with `acos_service_ctl {module:"ui", op:"set_density", args:{"density_dpi":320}}` (CLI: `acos session ctl --module ui --op set_density --args '{"density_dpi":320}'`) or scenario `set_density` / `service_ctl: {module: ui, op: set_density}`: `density_dpi` is `72..=1000`, updates `Configuration.densityDpi`, `DisplayMetrics`/`density`, dp resources, `screenWidthDp`/`screenHeightDp`/`smallestScreenWidthDp`, `screenLayout` and the density-derived status-bar strip. Activities declaring `android:configChanges="density|screenSize|smallestScreenSize|screenLayout"` get `onConfigurationChanged`; others relaunch with saved state. Live locale and density are refused (`UNSUPPORTED_ANDROID_API`) when a secondary process is in the foreground. `ui` also exposes `rotate` (`args: {"rotation": 0|90|180|270}`), `set_theme` (`args: {"theme": "dark"|"light"}`) and `set_ime_mode` (`args: {"mode": "full"|"toolbar"}`, reply `mode` and `ime_height`; see the on-screen keyboard rule above).
 * **Guest time zone and wall clock on ART (`system.time`).** The optional
   `system.time` module (`off` by default, `real`, hot attach, 0 MiB and 0 ms
   when unused) provides `status`, `set_timezone {tz}` and `set_time {timestamp_ms}
@@ -2198,7 +2337,12 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   can see no audio, and `UNSUPPORTED_ANDROID_API` after that. `FileObserver` sees
   only the changes of its own process. Two processes that map one file with
   `MAP_SHARED` do not see each other's writes. A file that the agent adds sends no
-  observer message to the app. The directory tree picker is not available.
+  observer message to the app. The directory tree picker is available: fulfill an
+  `ACTION_OPEN_DOCUMENT_TREE` capture with `intents` `pick_tree`
+  (`{path?, cancel?, capture_seq?}`) for a folder under `/storage/emulated/0`.
+  `com.android.externalstorage.documents` serves queries, opens, creates,
+  renames and deletes only inside selected trees. Selected trees and persisted
+  URI grants survive `acos_reset {"scope": "task"}`; a clearing scope drops them.
 * **When the Host allows no FUSE mount** (no `/dev/fuse`, or no unprivileged user
   namespaces, as in many containers), and with the opt-in Host Zygote
   (`ACOS_ART_ZYGOTE=on`), an app sees only a read-only `/storage/emulated/0` with
@@ -2229,12 +2373,22 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   without inlining an image preview in the MCP reply; only `screenshot: true`
   inlines a preview.
 * **Launching a live session id is idempotent**: `acos_launch` with the same APK
-  returns the existing tree with `reused_live_session:true` and
-  `relaunch:false`. Pass `replace:true` to restart the task through the reset
-  `task` path (app data preserved); the reply says `relaunch:true`,
-  `data_preserved:true`. A launch after the task has finished (`launched:false`,
-  `reason:"task_finished"`) restarts the task with app data preserved and
-  reports `restarted_finished_task:true`.
+  (and same split set) returns the existing tree with `reused_live_session:true`
+  and `relaunch:false`. Pass `replace:true` to restart the task through the
+  reset `task` path (app data preserved) — including when replacing a package
+  with a different split set for the same `package` name; the reply says
+  `relaunch:true`, `data_preserved:true`. A launch after the task has finished
+  (`launched:false`, `reason:"task_finished"`) restarts the task with app data
+  preserved and reports `restarted_finished_task:true`.
+* **Split APKs (ART only)**: `acos_inspect`, `acos_launch`, `acos_verify`, CLI
+  `acos inspect`/`launch`/`verify`, and `adb install-multiple` accept a base
+  APK plus split APKs (`splits: [...]`), a `.apks`/`.xapk`/`.apkm` archive, or
+  an unambiguous APK folder. Archives are untrusted: entry count and byte caps,
+  path-traversal checks, and symlink refusal apply; `bundletool` `toc.pb`
+  selects the highest API <= 34 variant and config splits are selected for the
+  Session ABI (`x86_64`), density, and locale (reported in `selected_splits`
+  and `skipped_splits`). The frozen `rust-vm` engine refuses splits with
+  `UNSUPPORTED_BACKEND`.
 * **`acos_status` after the last activity finishes** reports `launched:false`
   with `reason:"task_finished"` instead of claiming a live task with no window.
 * **`type` needs focus.** Type goes to the focused editor through the real
@@ -2300,7 +2454,13 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   declares a dangerous permission, `webview` (`real`) when the manifest
   declares `android.software.webview` or its DEX references WebView, and
   `accessibility` (`real`, `config: {introspection: true}`) when the APK
-  bundles `lib/x86_64/libflutter.so` (Flutter semantics); an explicit
+  bundles `lib/x86_64/libflutter.so` (Flutter semantics), and `network`
+  (`real`) when the manifest declares `android.permission.INTERNET`. The app
+  then reaches real servers, as on a phone: for an app that must not (private
+  data, telemetry, repeatable tests), launch with
+  `services: [{"id": "network", "profile": "off"}]`. `network` stays `off` with
+  the reason in `auto` when the Host has no `pasta`, under the persistent Host
+  Zygote, and with `gms: microg`. An explicit
   `services` entry for that module (including `off`) always wins, and an
   auto-attached module whose system APK is missing is skipped as `off` with
   the reason added to `auto` in the launch reply's `modules[]` row (an
@@ -2434,7 +2594,7 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   | `CookieManager` (singleton) | `setAcceptCookie(bool)`, `setAcceptThirdPartyCookies(view, bool)`, `setCookie`, `getCookie`, `removeAllCookies`, `removeAllCookie`, `removeSessionCookies`, `removeSessionCookie`, `removeExpiredCookie`, `hasCookies`, `flush` | mapped to the session's Chromium `BrowserContext` through `Storage.*Cookies` with the context id. `setAcceptThirdPartyCookies` defaults to `false` and is applied per view/target (measured isolated across two Sessions on one shared engine with `Network.setCookieControls`; `Network.enable` is called once per view only when a network/cookie setting needs it). `setCookie` parses RFC 1123/850/asctime HTTP-date `Expires=` with `Max-Age` taking precedence; `hasCookies` ignores expired cookies; `parse_cookie_url` strips ports from bracketed IPv6 hosts; cookie ops on a stale engine generation return `NO_VIEW`. `setAcceptCookie(false)` applies to every page, popup and later WebView of the Session, and never to another Session: requests carry no cookie (the engine writes an empty `Cookie:` header), `Set-Cookie` is discarded, `document.cookie` and `cookieStore` read empty and `navigator.cookieEnabled` is `false`. The app's own `setCookie`/`getCookie`/remove calls keep working on the stored cookies, as on Android, and `setAcceptCookie(true)` gives them back to open pages without a reload. While cookies are off, the features whose requests the engine cannot strip are refused: WebSocket (the page gets an `error` event), and service worker, shared worker, nested worker and speculation rules (`NotSupportedError` with `ACOS UNSUPPORTED: …`, or no request). `setAcceptCookie(false)` itself throws with `UNSUPPORTED` when a service or shared worker already started in the Session. The context is ephemeral, so `flush()` is a no-op that reports `persisted: false, ephemeral: true` |
   | `canGoBack`, `canGoForward`, `goBack`, `goForward`, `copyBackForwardList` | — | `view.history` wire op over CDP `Page.getNavigationHistory` / `navigateToHistoryEntry`; the initial `about:blank` entry is hidden when real history exists. `copyBackForwardList()` returns a read-only `WebBackForwardList` of the engine entries (URL, title, current index and item; out-of-range `getItemAtIndex` returns `null`; `getOriginalUrl` returns the entry URL and `getFavicon` returns `null`) |
   | `getProgress` | — | progress is `10` when the new page starts and `100` when it is finished, and `onProgressChanged` gets both; `loadUrl`/`loadData` before layout are queued until `view.create` (never `NO_VIEW`); navigation tickets order only the `Page.navigate` command dispatch, not the load-completion wait, so a later explicit load starts promptly behind a stalled initial popup or `view.create` URL and wins, while two app `loadUrl`/`loadData` calls stay serialised as in stock WebView |
-  | `WebViewDatabase` (singleton) | — | the provider saves no form data or passwords: `hasFormData` and `hasUsernamePassword` answer `false`. HTTP-auth credentials that the app sets are kept for the life of the process and given back; the engine does not use them |
+  | `WebViewDatabase` (singleton) | — | the provider saves no form data or passwords: `hasFormData` and `hasUsernamePassword` answer `false`. HTTP-auth credentials that the app sets are kept for the life of the process and returned to `getHttpAuthUsernamePassword` (for use in `onReceivedHttpAuthRequest`) |
   | `WebViewFactoryProvider.Statics` | — | `getDefaultUserAgent` returns the shared engine UA; `findAddress` returns `null`; `setWebContentsDebuggingEnabled` accepted; `clearClientCertPreferences` runs its callback; `parseFileChooserResult` uses stock intent parsing; safe-browsing `initSafeBrowsing`/`setSafeBrowsingWhitelist` answer `false`; `getSafeBrowsingPrivacyPolicyUrl` returns a non-null policy URL. `getWebViewClassLoader` returns the provider class loader, so `WebViewFeature.isFeatureSupported` answers `false` honestly |
 
   The rest of the `WebView` API works as on Android, with these limits:
@@ -2444,14 +2604,14 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   | Size | `getContentHeight`, `getContentWidth`, `getScale`, `wrap_content`, a WebView that is not attached yet | — |
   | Drawing | `postVisualStateCallback`, `onPageCommitVisible`, `capturePicture` | the picture is the last frame |
   | Loading | extra headers, `postUrl`, `loadDataWithBaseURL` with the base URL as the origin and the history URL in `getUrl()`, `javascript:` URLs, `saveWebArchive` | — |
-  | Callbacks | page start, progress, title, console, resources, HTTP errors, `onReceivedError`, visited history, scale, close window, alert / confirm / prompt / before-unload dialogs | no SSL error, HTTP-auth or client-certificate callbacks, no favicon |
+  | Callbacks | page start, progress, title, console, resources, HTTP errors, `onReceivedError`, visited history, scale, close window, alert / confirm / prompt / before-unload dialogs, `onShowFileChooser` (`content://` and `file://` URIs), `onGeolocationPermissionsShowPrompt` / `HidePrompt` + `GeolocationPermissions` (reads from Session `location` module), `onPermissionRequest` / `onPermissionRequestCanceled` (`getUserMedia`; grants without a capture device return `NotFoundError`, never fake media), `onShowCustomView` / `onHideCustomView` (`element.requestFullscreen`), `onReceivedHttpAuthRequest` (`HttpAuthHandler` proceed/cancel/useHttpAuthUsernamePassword), `onReceivedSslError` (`SslErrorHandler` proceed/cancel, `SslError` primary error/url/X.509 certificate), `onReceivedIcon` / `onReceivedTouchIconUrl` / `getFavicon` (favicon downloads start at the first `WebIconDatabase.open`, provider-wide; before open a page with a declared icon makes no icon request and reports only its touch icon URLs) | no client-certificate callback |
   | History | `saveState`, `restoreState`, `clearHistory`, `goBackOrForward` | restored entries load again from the network |
   | JavaScript | interface results keep their type; `evaluateJavascript` | — |
   | Input | hardware keys, mouse wheel, long press, the View's own focus | — |
   | Find | `findAllAsync`, `findNext`, `clearMatches` | a match must be inside one text node; no `showFindDialog` |
-  | Timers | `onPause` stops frames | `pauseTimers` does not stop the timers of the page |
+  | Timers | `pauseTimers` and `resumeTimers` stop and restart `setTimeout`, `setInterval` and `requestAnimationFrame` in every WebView of one Session, including existing frames, cross-origin frames, new WebViews and pages created while paused, with pending delays keeping their remaining time; another Session is unaffected; the provider queues the wire call off the UI thread in call order; the shim is invisible to pages with no enumerable globals or pause marker and keeps native timer metadata (`name`, `length`, property descriptors and `toString` text); `onPause` stops frames | layout, HTML parsing, CSS transitions and animations, media, `Worker` timers and engine-internal timers are not paused (the pinned Chromium has no page timer-pause primitive); a pause or resume on a page blocked by a JavaScript dialog, HTTP auth or TLS error returns an honest error instead of blocking |
   | Storage | `WebStorage` delete and usage | no `getOrigins` |
-  | Not available | — | file chooser, geolocation prompt, permission requests, full screen, printing, translation, tracing |
+  | Not available | — | printing, translation, tracing |
 
   The guest wire `hello` is bound to the connection's gate-assigned Session: a
   non-empty `session` that differs is rejected with `BAD_REQUEST` and a later
@@ -2459,44 +2619,76 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   same connection's greeting) still works. `view.create` accepts an optional
   `javascriptInterfaces` object (`{name: [method,…]}`) so pre-registered
   interfaces are installed on the new document before the first popup page or
-  initial navigation runs.
+  initial navigation runs. `view.create` also accepts `loopbackIntercepts: true`,
+  which the provider sends: loopback `http` requests (`127.0.0.1`, `localhost`,
+  `::1`) are paused and answered by the provider's `req.intercept` handler,
+  which fetches them inside the guest network namespace with a raw HTTP/1.1
+  socket. With `network: real` and the host port closed, the request fails with
+  `net::ERR_CONNECTION_REFUSED` (no fallback to the Host engine network). When
+  the `network` module is off (only `lo` is up), a failed guest connect returns
+  `action: continue` so the engine fetches the loopback URL directly. The
+  WebSocket handshake still uses the engine's Host network, not the guest
+  host-port path. Without this flag the broker lets the engine request loopback
+  URLs directly.
 
-  Stored-only because the engine already behaves that way (accepted value; the opposite
-  value throws): `setAllowContentAccess(false)`, `setAllowUniversalAccessFromFileURLs(false)`,
-  `setGeolocationEnabled(false)`,
-  `setSafeBrowsingEnabled(false)`,
-  `setDatabaseEnabled(false)`,
-  `setMediaPlaybackRequiresUserGesture(true)`,
-  `setLayoutAlgorithm(NORMAL)`, `setNeedInitialFocus(true)`, `setOffscreenPreRaster(false)`.
-  `setDisabledActionModeMenuItems` accepts and stores any value (there is no action-mode menu
-  to disable). The API-34 deprecated/no-op setters accept and store any value:
-  `setSavePassword`, `setSaveFormData`, `setLightTouchEnabled`, `setEnableSmoothTransition`,
-  `setRenderPriority`, `setPluginState`, `setDatabasePath`, `setGeolocationDatabasePath`,
-  `setDefaultZoom`.
+  A WebView page that changes DOM, CSS or JS without a guest frame post (for
+  example a dev-server WebSocket live reload) reports a `damage` WebAPI event
+  from an injected MutationObserver (16 ms throttle, also on load and resize).
+  The broker sends `render.invalidated`, so the provider pulls a new frame and
+  the live view and screenshots show the change without a page reload.
 
-  Rejected values (structured `UnsupportedOperationException` naming the setter and value):
-  the opposite polarity of the stored-only setters above (`setAllowContentAccess(true)`,
-  `setAllowUniversalAccessFromFileURLs(true)`,
-  `setGeolocationEnabled(true)`, `setSafeBrowsingEnabled(true)`,
-  `setDatabaseEnabled(true)`, `setMediaPlaybackRequiresUserGesture(false)`,
-  `setMixedContentMode` other than 0, 1 or 2,
-  `setLayoutAlgorithm` other than `NORMAL`, `setNeedInitialFocus(false)`,
-  `setOffscreenPreRaster(true)`); `setCacheMode` other than -1 or 2;
-  `setTextZoom(<= 0)`; `setMinimumFontSize`, `setMinimumLogicalFontSize`,
-  `setDefaultTextEncodingName` (always); `CookieManager.setAcceptCookie(false)` after a service or
-  shared worker started; and a second,
-  different font-family change after `Page.setFontFamilies` was applied to that WebView.
+  Main-frame document requests in a served view are paused by `Fetch` until
+  `nav.shouldOverride` answers: a denied navigation fails with `net::ERR_ABORTED`
+  without committing or entering history, and an allowed navigation continues
+  before `shouldInterceptRequest`. Explicit app loads skip the override
+  callback, and `view.history` back/forward stops pausing documents for that
+  navigation.
 
-  Engine-default getters: `getDefaultTextEncodingName() == "windows-1252"`,
-  `getMinimumFontSize() == 0`, `getMinimumLogicalFontSize() == 0`,
-  `getLayoutAlgorithm() == NORMAL`, `getDefaultFixedFontSize() == 13`. The provider's
-  `getDomStorageEnabled()` defaults to `true` (the engine has DOM storage enabled; AOSP's
-  `WebSettings` API default is `false`), and `setDomStorageEnabled(false)` replays after
-  `view.create` when set before create. DOM-storage caveats: disabling takes effect
-  immediately and on every new document/iframe via the injected getters; `delete window.localStorage`
-  cannot restore it; another same-origin WebView with DOM storage enabled is unaffected, but
-  cross-window `storage` events from it are not suppressed; re-enabling takes effect only on
-  the next navigation.
+  `WebSettings` parity: a `WebSettings` setter never crashes an app with
+  `UnsupportedOperationException` when the Android 14 emulator accepts the call.
+  Defaults match Chromium `AwSettings` on API 34: `getDefaultTextEncodingName() == "UTF-8"`,
+  `getMinimumFontSize() == 8`, `getMinimumLogicalFontSize() == 8`,
+  `getDefaultFontSize() == 16`, `getDefaultFixedFontSize() == 13`,
+  `getLayoutAlgorithm() == NARROW_COLUMNS`, `getDomStorageEnabled() == false`,
+  `getAllowContentAccess() == true`, `getAllowFileAccess() == false`,
+  `getMediaPlaybackRequiresUserGesture() == true`, `getMixedContentMode() == MIXED_CONTENT_NEVER_ALLOW`,
+  `getSafeBrowsingEnabled()` follows the manifest meta-data (default `true`).
+  Invalid `setLayoutAlgorithm(null)` throws `IllegalArgumentException`, and
+  `setBlockNetworkLoads(false)` without `INTERNET` permission throws `SecurityException`,
+  matching Android 14.
+
+  Real per-view engine behaviour: `setTextZoom` (> 0), `setDefaultTextEncodingName`
+  (injects `charset` when header, BOM, and `<meta charset>` omit it),
+  `setCacheMode` (`LOAD_DEFAULT`, `LOAD_NO_CACHE`, `LOAD_CACHE_ONLY`),
+  `setMixedContentMode` (0, 1, 2; out-of-range treated as never allow),
+  `setAllowContentAccess` (`content://` via `ContentResolver`),
+  `setAllowFileAccess`, `setAllowFileAccessFromFileURLs`,
+  `setAllowUniversalAccessFromFileURLs` (per-view CORS headers for `file://` documents only),
+  `setMediaPlaybackRequiresUserGesture` (per-view user activation when `false`),
+  `setDomStorageEnabled`, `setJavaScriptEnabled`, font sizes and first font-family apply,
+  viewport and image/network blocking.
+
+  No visible effect on Android 14 (accepted and returned by getters): `setDatabaseEnabled`
+  (WebSQL removed; getter returns `false`), `setSafeBrowsingEnabled`, `setOffscreenPreRaster`,
+  `setLayoutAlgorithm(NORMAL | SINGLE_COLUMN | NARROW_COLUMNS)` (deprecated layout modes;
+  Chromium 157 only uses the value to enable text autosizing for `TEXT_AUTOSIZING`),
+  and the deprecated setters (`setSavePassword`, `setSaveFormData`, `setLightTouchEnabled`,
+  `setEnableSmoothTransition`, `setRenderPriority`, `setPluginState`, `setDatabasePath`,
+  `setGeolocationDatabasePath`, `setDefaultZoom`).
+
+  Honest per-view limitations (accepted, returned by getters, and logged once per view to
+  logcat and the Session's `unsupported.jsonl` with `kind: "webview_limitation"`):
+  `setMinimumFontSize`, `setMinimumLogicalFontSize`, `setNeedInitialFocus`,
+  `setDisabledActionModeMenuItems` (non-zero), `setTextZoom` (<= 0),
+  `setCacheMode(LOAD_CACHE_ELSE_NETWORK)` (expired entries are not served without revalidation),
+  `setBuiltInZoomControls(true)` with `setDisplayZoomControls(true)` (no on-screen zoom buttons),
+  `setLayoutAlgorithm(TEXT_AUTOSIZING)` (text autosizing is not enabled),
+  and a second different font-family change after `Page.setFontFamilies` was applied.
+  `CookieManager.setAcceptCookie(false)` after a service or shared worker started still throws.
+  DOM-storage caveats: disabling takes effect immediately and on every new document/iframe
+  via the injected getters; `delete window.localStorage` cannot restore it; another
+  same-origin WebView with DOM storage enabled is unaffected, but cross-window `storage`
+  events from it are not suppressed; re-enabling takes effect only on the next navigation.
 
   Visibility is provider-side only: hiding a WebView stops the provider pulling frames, and
   the broker's `view.setVisibility` changes no engine state. Its reply reports

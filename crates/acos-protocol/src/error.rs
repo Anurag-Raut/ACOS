@@ -97,6 +97,20 @@ pub enum ErrorCode {
     AxmlMalformed,
     /// The `resources.arsc` resource table is malformed.
     ArscMalformed,
+    /// The base APK requires splits that were not provided.
+    InstallFailedMissingSplit,
+    /// The split APK set is structurally invalid (missing/multiple base, duplicate split name, cycle, or missing dependency).
+    ApkSplitInvalid,
+    /// A split APK's package name or version code does not match the base APK.
+    ApkSplitMismatch,
+    /// A split APK's signing certificate does not match the base APK.
+    ApkSplitSignerMismatch,
+    /// A split archive exceeds the entry count, per-entry size, or total extracted size limit.
+    ApkArchiveLimit,
+    /// A split archive contains an unsafe path (path traversal, absolute path, or symlink).
+    ApkArchiveUnsafe,
+    /// A directory or archive contains an ambiguous set of APK packages.
+    ApkSplitAmbiguous,
 
     // ---- DEX --------------------------------------------------------------
     /// DEX magic is not `dex\n`.
@@ -440,6 +454,13 @@ impl ErrorCode {
             ErrorCode::ApkSigningMalformed => "APK_SIGNING_MALFORMED",
             ErrorCode::AxmlMalformed => "AXML_MALFORMED",
             ErrorCode::ArscMalformed => "ARSC_MALFORMED",
+            ErrorCode::InstallFailedMissingSplit => "INSTALL_FAILED_MISSING_SPLIT",
+            ErrorCode::ApkSplitInvalid => "APK_SPLIT_INVALID",
+            ErrorCode::ApkSplitMismatch => "APK_SPLIT_MISMATCH",
+            ErrorCode::ApkSplitSignerMismatch => "APK_SPLIT_SIGNER_MISMATCH",
+            ErrorCode::ApkArchiveLimit => "APK_ARCHIVE_LIMIT",
+            ErrorCode::ApkArchiveUnsafe => "APK_ARCHIVE_UNSAFE",
+            ErrorCode::ApkSplitAmbiguous => "APK_SPLIT_AMBIGUOUS",
             ErrorCode::DexBadMagic => "DEX_BAD_MAGIC",
             ErrorCode::DexUnsupportedVersion => "DEX_UNSUPPORTED_VERSION",
             ErrorCode::DexBadChecksum => "DEX_BAD_CHECKSUM",
@@ -615,6 +636,27 @@ impl ErrorCode {
             }
             ErrorCode::ArscMalformed => {
                 "The resource table is malformed. Rebuild resources; use --no-resources only if the scenario does not need them."
+            }
+            ErrorCode::InstallFailedMissingSplit => {
+                "The base APK requires split APKs that were not supplied. Pass all required splits together (or pass the .apks/.xapk/.apkm archive or directory)."
+            }
+            ErrorCode::ApkSplitInvalid => {
+                "The split APK set is invalid (must have exactly one base APK, unique split names, and satisfied split dependencies). Inspect the inputs and fix the set."
+            }
+            ErrorCode::ApkSplitMismatch => {
+                "Every split APK must match the base APK's package name and versionCode. Pass splits built from the same build."
+            }
+            ErrorCode::ApkSplitSignerMismatch => {
+                "Every split APK must be signed by the same certificate set as the base APK. Re-sign the split set with one key."
+            }
+            ErrorCode::ApkArchiveLimit => {
+                "The split archive exceeds ACOS safety limits (entry count or extracted size). Unpack and pass only the needed APKs, or check for a zip bomb."
+            }
+            ErrorCode::ApkArchiveUnsafe => {
+                "The split archive contains an unsafe entry (path traversal, absolute path, or symlink) and was refused. Treat the archive as hostile."
+            }
+            ErrorCode::ApkSplitAmbiguous => {
+                "The directory or archive contains multiple candidate packages or bases. Pass the explicit base and split APK paths instead."
             }
             ErrorCode::DexBadMagic => "Verify the file starts with `dex\\n`; pass a .dex/.apk, not a jar/class file.",
             ErrorCode::DexUnsupportedVersion => {
@@ -1168,6 +1210,13 @@ pub const ALL_ERROR_CODES: &[ErrorCode] = &[
     ErrorCode::ApkSigningMalformed,
     ErrorCode::AxmlMalformed,
     ErrorCode::ArscMalformed,
+    ErrorCode::InstallFailedMissingSplit,
+    ErrorCode::ApkSplitInvalid,
+    ErrorCode::ApkSplitMismatch,
+    ErrorCode::ApkSplitSignerMismatch,
+    ErrorCode::ApkArchiveLimit,
+    ErrorCode::ApkArchiveUnsafe,
+    ErrorCode::ApkSplitAmbiguous,
     ErrorCode::DexBadMagic,
     ErrorCode::DexUnsupportedVersion,
     ErrorCode::DexBadChecksum,
@@ -1263,6 +1312,13 @@ pub const EXISTING_CRATE_CODES: &[&str] = &[
     "APK_SIGNING_MALFORMED",
     "UNSUPPORTED_ABI",
     "ZIP_SLIP",
+    "INSTALL_FAILED_MISSING_SPLIT",
+    "APK_SPLIT_INVALID",
+    "APK_SPLIT_MISMATCH",
+    "APK_SPLIT_SIGNER_MISMATCH",
+    "APK_ARCHIVE_LIMIT",
+    "APK_ARCHIVE_UNSAFE",
+    "APK_SPLIT_AMBIGUOUS",
     // acos-dex
     "DEX_BAD_MAGIC",
     "DEX_UNSUPPORTED_VERSION",

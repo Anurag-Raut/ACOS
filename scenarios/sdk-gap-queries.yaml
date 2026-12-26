@@ -1,0 +1,30 @@
+version: 1
+name: sdk-gap-queries
+description: Process memory, start history, stylus availability, signing certificate, running services and no-SIM telephony queries answer true device state.
+app: fixtures/build/apps/compat-calls-probe.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.compatcalls/.MainActivity
+      intent_action: dev.acos.fixtures.compatcalls.SDK_GAP_QUERIES
+      clear_state: true
+  - wait_for:
+      selector:
+        id: tasks_report
+        text: {contains: "queries "}
+      timeout_ms: 20000
+  - assert_log:
+      tag: W2Probe
+      patterns:
+        - '^queries ok memory_self=true memory_zero=true starts_empty=true stylus=false sign_cert=true sign_wrong=true uid_cert=true uid_wrong=true services_own=true services_scoped=true sim_absent=true icc_absent=true phone_listener=true$'
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: tasks_report}
+      text: {exact: "queries ok memory_self=true memory_zero=true starts_empty=true stylus=false sign_cert=true sign_wrong=true uid_cert=true uid_wrong=true services_own=true services_scoped=true sim_absent=true icc_absent=true phone_listener=true"}
+  - assert_no_crash: {}

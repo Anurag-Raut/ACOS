@@ -1,6 +1,6 @@
 version: 1
 name: audio-record-min-buffer-playback
-description: AudioRecord.getMinBufferSize(16000, CHANNEL_IN_MONO, ENCODING_PCM_16BIT) with media.playback:real on exec launch registers and returns -2 (AudioRecord.ERROR_BAD_VALUE) without throwing UnsatisfiedLinkError.
+description: AudioRecord.getMinBufferSize(16000, CHANNEL_IN_MONO, ENCODING_PCM_16BIT) with media.playback:real on exec launch registers and returns 1024, matching the API 34 emulator, without throwing UnsatisfiedLinkError.
 app: fixtures/build/apps/compat-calls-probe.apk
 engine: art
 fallback: forbid
@@ -25,9 +25,9 @@ steps:
   - assert_log:
       tag: W2Probe
       patterns:
-        - '^audiorecord min_buf=-2$'
+        - '^audiorecord min_buf=1024$'
       timeout_ms: 20000
   - assert_text:
       selector: {id: tasks_report}
-      text: {exact: "audiorecord min_buf=-2"}
+      text: {exact: "audiorecord min_buf=1024"}
   - assert_no_crash: {}

@@ -175,6 +175,10 @@
           "description": "Whether the node is selected (`View.isSelected()`).",
           "type": "boolean"
         },
+        "test_id": {
+          "description": "React Native `testID` (empty when absent).",
+          "type": "string"
+        },
         "text": {
           "default": "",
           "description": "Visible text (empty when absent).",

@@ -61,9 +61,13 @@ pub struct VerifyArgs {
     #[arg(long = "scenario", value_name = "FILE")]
     pub scenario_flag: Option<PathBuf>,
 
-    /// APK to run (overrides the scenario `app` field).
+    /// APK to run (overrides the scenario `app` field); may also be a `.apks`/`.xapk`/`.apkm` archive or APK directory.
     #[arg(long)]
     pub apk: Option<PathBuf>,
+
+    /// Split APK to install alongside the base APK (repeatable; overrides scenario `splits`).
+    #[arg(long = "split", value_name = "APK")]
+    pub splits: Vec<PathBuf>,
 
     /// Artifacts output directory (default: `out/<scenario stem>`).
     #[arg(long)]
@@ -567,9 +571,204 @@ pub fn run(args: VerifyArgs) -> ExitCode {
         return finish_run(&envelope, &args, &artifacts, Some(trust));
     }
 
+    let resolve_path = args.apk.clone().unwrap_or_else(|| scenario.clone());
+    let resolved_apk_input = match resolve_apk(&resolve_path, &scenario) {
+        Ok(apk) => apk,
+        Err(code) => {
+            let envelope = Envelope::failure(
+                request_id,
+                ProtocolBackend::AcosNative,
+                Fidelity::StaticAnalysis,
+                code,
+                Metrics::wall_ms(0),
+            );
+            return finish_run(&envelope, &args, &artifacts, Some(trust));
+        }
+    };
+    let raw_splits: Vec<PathBuf> = if !args.splits.is_empty() {
+        args.splits.clone()
+    } else if let Some(declared) = &parsed_scenario.splits {
+        let base_dir = scenario
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+        declared
+            .iter()
+            .map(|raw| {
+                let p = PathBuf::from(raw.trim());
+                if p.is_absolute() {
+                    p
+                } else if let Some(base) = &base_dir {
+                    let cand = base.join(&p);
+                    if cand.exists() { cand } else { p }
+                } else {
+                    p
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    if !resolved_apk_input.exists() {
+        let envelope = Envelope::failure(
+            request_id,
+            ProtocolBackend::AcosNative,
+            Fidelity::StaticAnalysis,
+            ProtocolError::new(
+                ErrorCode::ApkIo,
+                format!("APK not found: {}", resolved_apk_input.display()),
+            )
+            .with_hint("Pass `--apk <path>` or fix the scenario `app` field.")
+            .with_details(serde_json::json!({"apk": resolved_apk_input.display().to_string()})),
+            Metrics::wall_ms(0),
+        );
+        return finish_run(&envelope, &args, &artifacts, Some(trust));
+    }
+    for split in &raw_splits {
+        if !split.exists() {
+            let envelope = Envelope::failure(
+                request_id,
+                ProtocolBackend::AcosNative,
+                Fidelity::StaticAnalysis,
+                ProtocolError::new(
+                    ErrorCode::ApkIo,
+                    format!("split APK not found: {}", split.display()),
+                )
+                .with_hint("Pass valid `--split <path>` values or fix the scenario `splits` field.")
+                .with_details(serde_json::json!({"split": split.display().to_string()})),
+                Metrics::wall_ms(0),
+            );
+            return finish_run(&envelope, &args, &artifacts, Some(trust));
+        }
+    }
+
+    struct VerifyExtractDir(PathBuf);
+    impl Drop for VerifyExtractDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let mut _verify_extract_guard: Option<VerifyExtractDir> = None;
+    let (resolved_apk, resolved_splits, resolved_split_report) = if raw_splits.is_empty()
+        && resolved_apk_input.is_file()
+        && !acos_apk::is_archive_path(&resolved_apk_input)
+    {
+        (resolved_apk_input.clone(), Vec::new(), None)
+    } else {
+        let mut inputs = Vec::with_capacity(1 + raw_splits.len());
+        inputs.push(resolved_apk_input.clone());
+        inputs.extend(raw_splits.iter().cloned());
+        let needs_extract = inputs.iter().any(|p| acos_apk::is_archive_path(p));
+        let extract_dir = if needs_extract {
+            let root = std::env::var_os("ACOS_RUNTIME_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    artifacts
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(Path::to_path_buf)
+                })
+                .unwrap_or_else(std::env::temp_dir);
+            let dir = root.join(format!(
+                ".acos-cli-verify-splits-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                let envelope = Envelope::failure(
+                    request_id,
+                    ProtocolBackend::AcosNative,
+                    Fidelity::StaticAnalysis,
+                    ProtocolError::new(
+                        ErrorCode::ApkIo,
+                        format!("cannot create split extraction directory: {e}"),
+                    ),
+                    Metrics::wall_ms(0),
+                );
+                return finish_run(&envelope, &args, &artifacts, Some(trust));
+            }
+            Some(VerifyExtractDir(dir))
+        } else {
+            None
+        };
+        let density_dpi = match parsed_scenario.display {
+            acos_protocol::identity::DisplaySpec::Offscreen { density_dpi, .. } => density_dpi,
+            acos_protocol::identity::DisplaySpec::None => 420,
+        };
+        let locale = parsed_scenario
+            .steps
+            .iter()
+            .find_map(|s| s.set_locale.as_ref().map(|l| l.locale.clone()))
+            .unwrap_or_else(|| "en".to_string());
+        let abi_policy = crate::root::abi_policy();
+        let selector = acos_apk::SplitSelector::from_policy(&abi_policy, density_dpi, locale);
+        match acos_apk::resolve_package_inputs(
+            &inputs,
+            &selector,
+            extract_dir.as_ref().map(|d| d.0.as_path()),
+        ) {
+            Ok(resolved) => {
+                _verify_extract_guard = extract_dir;
+                let report = serde_json::json!({
+                    "base": resolved.apks.base.display().to_string(),
+                    "selected": resolved.apks.selected,
+                    "skipped": resolved.apks.skipped,
+                });
+                (
+                    resolved.apks.base,
+                    resolved.apks.splits,
+                    Some(report),
+                )
+            }
+            Err(err) => {
+                let code = ErrorCode::from_str_opt(err.code()).unwrap_or(ErrorCode::Internal);
+                let envelope = Envelope::failure(
+                    request_id,
+                    ProtocolBackend::AcosNative,
+                    Fidelity::StaticAnalysis,
+                    ProtocolError::new(code, err.message().to_string()),
+                    Metrics::wall_ms(0),
+                );
+                return finish_run(&envelope, &args, &artifacts, Some(trust));
+            }
+        }
+    };
+    if !resolved_splits.is_empty() && engine == Engine::RustVm {
+        let envelope = Envelope::failure(
+            request_id,
+            ProtocolBackend::AcosNative,
+            Fidelity::StaticAnalysis,
+            ProtocolError::new(
+                ErrorCode::UnsupportedBackend,
+                "split APKs require the ART engine (--engine art)",
+            ),
+            Metrics::wall_ms(0),
+        );
+        return finish_run(&envelope, &args, &artifacts, Some(trust));
+    }
+
     let request = VerifyRequest {
         base: RequestBase::new(request_id.clone()),
-        apk: args.apk.as_ref().map(|path| path.display().to_string()),
+        apk: args
+            .apk
+            .as_ref()
+            .map(|path| path.display().to_string()),
+        splits: if !args.splits.is_empty() {
+            Some(
+                args.splits
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect(),
+            )
+        } else {
+            None
+        },
         scenario: scenario.display().to_string(),
         artifacts: artifacts.display().to_string(),
         overwrite,
@@ -587,20 +786,6 @@ pub fn run(args: VerifyArgs) -> ExitCode {
         native: args.native,
     };
 
-    let resolve_path = args.apk.clone().unwrap_or_else(|| scenario.clone());
-    let resolved_apk = match resolve_apk(&resolve_path, &scenario) {
-        Ok(apk) => apk,
-        Err(code) => {
-            let envelope = Envelope::failure(
-                request_id,
-                ProtocolBackend::AcosNative,
-                Fidelity::StaticAnalysis,
-                code,
-                Metrics::wall_ms(0),
-            );
-            return finish_run(&envelope, &args, &artifacts, Some(trust));
-        }
-    };
     let extra_apks = if engine == Engine::Art {
         match resolve_extra_apks(&scenario, &parsed_scenario) {
             Ok(paths) => paths,
@@ -675,22 +860,6 @@ pub fn run(args: VerifyArgs) -> ExitCode {
     } else {
         acos_protocol::LaunchIntent::default()
     };
-
-    if !resolved_apk.is_file() {
-        let envelope = Envelope::failure(
-            request_id,
-            ProtocolBackend::AcosNative,
-            Fidelity::StaticAnalysis,
-            ProtocolError::new(
-                ErrorCode::ApkIo,
-                format!("APK not found: {}", resolved_apk.display()),
-            )
-            .with_hint("Pass `--apk <path>` or fix the scenario `app` field.")
-            .with_details(serde_json::json!({"apk": resolved_apk.display().to_string()})),
-            Metrics::wall_ms(0),
-        );
-        return finish_run(&envelope, &args, &artifacts, Some(trust));
-    }
 
     let started_at = acos_verify::clock::rfc3339_from_unix_ms(
         std::time::SystemTime::now()
@@ -810,12 +979,13 @@ pub fn run(args: VerifyArgs) -> ExitCode {
             // the debug app executes `Application.onCreate`.
             let publish_verify_live = |registry: &crate::live_registry::LiveRegistry,
                                        sid_slot: &Arc<std::sync::Mutex<Option<String>>>,
-                                       session: &crate::engine::art::ArtSession| {
+                                       session: &mut crate::engine::art::ArtSession| {
                 let (client_name, client_version) = registry.client();
                 let id = session.session_id().to_string();
                 if let Ok(mut guard) = sid_slot.lock() {
                     *guard = Some(id.clone());
                 }
+                let tree_path = registry.tree_snapshot_path(&id, std::process::id());
                 let entry = crate::live_registry::LiveEntry {
                     session_id: id,
                     daemon_pid: std::process::id(),
@@ -838,23 +1008,27 @@ pub fn run(args: VerifyArgs) -> ExitCode {
                         .map(|path| path.display().to_string()),
                     has_home: session.has_home(),
                     artifacts_dir: None,
+                    tree_snapshot: Some(tree_path.display().to_string()),
                 };
                 if let Err(error) = registry.write(&entry) {
                     eprintln!(
                         "acos verify: live view: cannot publish watch-only entry to {}: {error}",
                         registry.dir().display()
                     );
+                } else {
+                    session.set_tree_snapshot_path(tree_path);
                 }
             };
             if scenario_starts_dev_server_before_launch(&parsed_scenario) {
                 let registry = verify_live_registry.clone();
                 let sid_slot = Arc::clone(&verify_live_session_id);
-                let on_started = Box::new(move |session: &crate::engine::art::ArtSession| {
+                let on_started = Box::new(move |session: &mut crate::engine::art::ArtSession| {
                     publish_verify_live(&registry, &sid_slot, session);
-                }) as Box<dyn FnOnce(&crate::engine::art::ArtSession) + Send>;
+                }) as Box<dyn FnOnce(&mut crate::engine::art::ArtSession) + Send>;
                 let (deferred, meta) = crate::engine::art::DeferredArtSession::new(
                     crate::engine::art::DeferredArtStart {
-                        apk: resolved_apk,
+                        apk: resolved_apk.clone(),
+                        split_apks: resolved_splits.clone(),
                         extra_apks,
                         artifacts: artifacts.clone(),
                         animations: animations.to_string(),
@@ -874,9 +1048,11 @@ pub fn run(args: VerifyArgs) -> ExitCode {
                 deferred_art_meta = Some(meta);
                 EngineBackend::session(Box::new(deferred))
             } else {
-                match crate::engine::art::ArtSession::start_with_apks_and_session(
+                match crate::engine::art::ArtSession::start_with_splits_session_and_rn(
                     &resolved_apk,
+                    &resolved_splits,
                     &extra_apks,
+                    &std::collections::BTreeMap::new(),
                     &artifacts,
                     animations,
                     &insets_owned,
@@ -884,16 +1060,16 @@ pub fn run(args: VerifyArgs) -> ExitCode {
                     None,
                     idle_kill_seconds,
                     Some(zygote),
-                    // NET4: one-shot runs are named by an id too (the engine
-                    // generates `verify-<pid>`): the relay session is `acos-<id>`,
-                    // so this run's network is addressable exactly like a serve
-                    // session's, and the id is reported in `engine.json`.
                     None,
                     &validated_services,
                     &launch_intent,
+                    None,
+                    None,
                     &app_files,
+                    None,
+                    false,
                 ) {
-                    Ok(session) => {
+                    Ok(mut session) => {
                         session_id = Some(session.session_id().to_string());
                         session_boot_ms = Some(session.session_start_ms());
                         session_animations = Some(session.animations());
@@ -904,7 +1080,7 @@ pub fn run(args: VerifyArgs) -> ExitCode {
                         publish_verify_live(
                             &verify_live_registry,
                             &verify_live_session_id,
-                            &session,
+                            &mut session,
                         );
                         EngineBackend::session(Box::new(session))
                     }
@@ -938,7 +1114,13 @@ pub fn run(args: VerifyArgs) -> ExitCode {
     // and read it after the teardown asked the launcher once more.
     let mut live_module_rows = backend.module_rows();
     let mut guarded = crate::trust::TrustGuard::new(Box::new(backend), trust);
-    let mut envelope = acos_verify::verify(&request, &mut guarded);
+    let resolved_inputs = acos_verify::ResolvedInputs {
+        apk: resolved_apk,
+        splits: resolved_splits,
+        split_report: resolved_split_report,
+    };
+    let mut envelope =
+        acos_verify::verify_with_resolved(&request, &mut guarded, resolved_inputs);
     // W46: tear the session down *before* annotating, so the launcher's own
     // `session-exit.json` exists when the verdict artifacts are written. The
     // record is evidence for a pass as well as for a failure (a clean run ends

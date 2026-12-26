@@ -1,0 +1,48 @@
+version: 1
+name: webview-icons-wrong
+description: >-
+  Wrong twin of webview-icons: expecting an icon callback from a page with a declared icon before WebIconDatabase.open must fail.
+app: fixtures/build/apps/webview-api-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: network
+    profile: "off"
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+expectation_reason: >-
+  Starts the fixture's local HTTP server through the dev_server step to serve /icon-page and /__counts; the database is closed, so no icon may arrive and the wrong assertion fails.
+needs_env: [metro]
+budgets:
+  memory_mib: 768
+  wall_ms: 180000
+steps:
+  - dev_server:
+      op: start
+      project: fixtures/apps/webview-probe
+      node_modules: fixtures/apps/webview-probe/devserver
+      port: 18081
+      expose_to_guest: false
+      timeout_ms: 30000
+  - launch:
+      activity: dev.acos.fixtures.webviewapi/.MainActivity
+      extras: {arm: icons}
+      clear_state: true
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "closed icons received=true"}
+      timeout_ms: 10000
+  - dev_server: {op: stop}

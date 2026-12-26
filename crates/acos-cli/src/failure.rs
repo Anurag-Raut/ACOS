@@ -63,6 +63,13 @@ pub fn map_art_code(code: &str) -> ErrorCode {
         // any guest exists, so this is not a guest death (`GUEST_EXITED`) and
         // never a pass; `details.apk_abis`/`host_abi`/`libs_sample` say why.
         "UNSUPPORTED_ABI" => ErrorCode::UnsupportedAbi,
+        "INSTALL_FAILED_MISSING_SPLIT" => ErrorCode::InstallFailedMissingSplit,
+        "APK_SPLIT_INVALID" => ErrorCode::ApkSplitInvalid,
+        "APK_SPLIT_MISMATCH" => ErrorCode::ApkSplitMismatch,
+        "APK_SPLIT_SIGNER_MISMATCH" => ErrorCode::ApkSplitSignerMismatch,
+        "APK_ARCHIVE_LIMIT" => ErrorCode::ApkArchiveLimit,
+        "APK_ARCHIVE_UNSAFE" => ErrorCode::ApkArchiveUnsafe,
+        "APK_SPLIT_AMBIGUOUS" => ErrorCode::ApkSplitAmbiguous,
         "SYSTEM_APK_MISSING" => ErrorCode::SystemApkMissing,
         "WEBVIEW_ENGINE_UNAVAILABLE" => ErrorCode::WebViewEngineUnavailable,
         "UNSUPPORTED_CONFIGURATION" => ErrorCode::UnsupportedConfiguration,
@@ -72,7 +79,8 @@ pub fn map_art_code(code: &str) -> ErrorCode {
         "RESOURCE_LIMIT" => ErrorCode::ResourceLimit,
         // Bad request shape (caller bug), or a URL/intent no installed
         // activity handles.
-        "BAD_REQUEST" | "START_NOT_FOUND" => ErrorCode::InvalidArgument,
+        "BAD_REQUEST" | "START_NOT_FOUND" | "INVALID_APK" | "PACKAGE_MISMATCH"
+        | "SIGNATURE_MISMATCH" => ErrorCode::InvalidArgument,
         // A captured request whose result can no longer reach its requester, or
         // that already has an acknowledged one.
         "PICKER_REQUESTER_GONE" | "PICKER_ALREADY_ANSWERED" => ErrorCode::InvalidArgument,
@@ -925,6 +933,23 @@ pub fn art_error_with_reply(
             "No HOME activity is installed in this session. Attach the guest launcher with `services: [{\"id\":\"system.launcher\",\"profile\":\"real\"}]` (CLI `--service system.launcher:real`), or do not press HOME: without it the app stays foreground and there is no home screen to switch to.",
         );
     }
+    if mapped == ErrorCode::UnsupportedAbi {
+        let missing = reply
+            .and_then(|reply| reply.get("arm64_missing"))
+            .and_then(Value::as_str)
+            .or_else(|| {
+                session_exit_doc
+                    .as_ref()
+                    .and_then(|doc| doc.get("abi"))
+                    .and_then(|abi| abi.get("arm64_missing"))
+                    .and_then(Value::as_str)
+            });
+        if let Some(missing) = missing {
+            error = error.with_hint(format!(
+                "arm64-v8a translation is unavailable: the runtime sysroot is missing {missing}. Use an SDK image whose sysroot contains the stock ARM translation bridge, or use an APK that ships x86_64 native libraries."
+            ));
+        }
+    }
     if mapped == ErrorCode::UnsupportedAndroidApi && message.contains("no explicit component") {
         error = error.with_hint(
             "The app started an activity through an IMPLICIT intent (action/category/data, no              component), and no other apps exist in this guest: there is no Settings, browser,              share sheet, file picker or dialer to resolve it against. Such screens are              untestable here, and that is a capability gap, not an app bug. Do not stub the              Activity: assert up to the intent instead — prove the app issued it (`assert_log` on              the app's own log line, or `assert_state` on the control that triggered it) and              report the screen beyond it as unsupported.",
@@ -1685,6 +1710,22 @@ mod tests {
         let details = error.details.as_ref().expect("details");
         assert!(details.get("session_exit").is_some());
         assert!(details["session_exit"].is_null());
+    }
+
+    #[test]
+    fn unsupported_abi_hint_names_the_missing_translator_component() {
+        let dir = std::env::temp_dir().join(format!("acos-error-arm64-{}", std::process::id()));
+        let reply = json!({
+            "ok": false,
+            "code": "UNSUPPORTED_ABI",
+            "outcome": "unsupported",
+            "arm64_missing": "system/lib64/libndk_translation.so"
+        });
+        let error = art_error_with_reply("UNSUPPORTED_ABI", "no arm64", &dir, Some(&reply));
+        assert_eq!(error.code, ErrorCode::UnsupportedAbi);
+        let hint = &error.hint;
+        assert!(hint.contains("system/lib64/libndk_translation.so"), "{hint}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

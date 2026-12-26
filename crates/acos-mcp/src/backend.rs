@@ -475,11 +475,28 @@ impl CliBackend {
             Ok(path) => path,
             Err(reason) => return unsafe_path(request_id, apk, &reason, &ctx.allowed_roots),
         };
-        let argv = vec![
+        let mut argv = vec![
             "inspect".to_string(),
             apk_path.display().to_string(),
-            "--json".to_string(),
         ];
+        if let Some(splits) = args.get("splits").and_then(Value::as_array) {
+            for (index, item) in splits.iter().enumerate() {
+                let Some(split) = item.as_str() else {
+                    return invalid_argument(
+                        request_id,
+                        &format!("splits[{index}]"),
+                        "expected string path",
+                    );
+                };
+                match safety::validate_path(split, &ctx.allowed_roots) {
+                    Ok(path) => argv.push(path.display().to_string()),
+                    Err(reason) => {
+                        return unsafe_path(request_id, split, &reason, &ctx.allowed_roots);
+                    }
+                }
+            }
+        }
+        argv.push("--json".to_string());
         let captured = match run_child(binary, &argv, &self.config.extra_env, ctx) {
             Ok(captured) => captured,
             Err(err) => return run_error_envelope(request_id, CommandName::Inspect, err, ctx),
@@ -576,6 +593,26 @@ impl CliBackend {
                     argv.push(path.display().to_string());
                 }
                 Err(reason) => return unsafe_path(request_id, apk, &reason, &ctx.allowed_roots),
+            }
+        }
+        if let Some(splits) = args.get("splits").and_then(Value::as_array) {
+            for (index, item) in splits.iter().enumerate() {
+                let Some(split) = item.as_str() else {
+                    return invalid_argument(
+                        request_id,
+                        &format!("splits[{index}]"),
+                        "expected string path",
+                    );
+                };
+                match safety::validate_path(split, &ctx.allowed_roots) {
+                    Ok(path) => {
+                        argv.push("--split".to_string());
+                        argv.push(path.display().to_string());
+                    }
+                    Err(reason) => {
+                        return unsafe_path(request_id, split, &reason, &ctx.allowed_roots);
+                    }
+                }
             }
         }
         if let Some(artifacts) = args.get("artifacts").and_then(Value::as_str) {

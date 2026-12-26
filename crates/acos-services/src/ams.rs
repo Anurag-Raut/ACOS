@@ -33,7 +33,7 @@
 //!   `UNSUPPORTED_ANDROID_API`.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 use acos_aidl::MethodInfo;
 
@@ -1001,12 +1001,29 @@ pub struct PackageRecord {
     /// together with `setComponentEnabledSetting`
     /// ([`crate::pms::PmsState::is_component_enabled`]).
     pub disabled: std::collections::BTreeSet<String>,
+    /// Component class name -> declaring split name for split-APK components.
+    pub component_splits: std::collections::BTreeMap<String, String>,
 }
 
 impl PackageRecord {
     /// Build from an `acos-apk` manifest.
     #[must_use]
     pub fn from_manifest(manifest: &acos_apk::manifest::Manifest, uid: i32) -> Self {
+        let mut component_splits = std::collections::BTreeMap::new();
+        for c in manifest
+            .activities
+            .iter()
+            .chain(&manifest.services)
+            .chain(&manifest.receivers)
+            .chain(&manifest.providers)
+        {
+            if let Some(split_name) = &c.split_name {
+                component_splits.insert(
+                    acos_apk::manifest::fq_name(&manifest.package, &c.name),
+                    split_name.clone(),
+                );
+            }
+        }
         Self {
             package: manifest.package.clone(),
             uid,
@@ -1032,8 +1049,6 @@ impl PackageRecord {
                 .map(|c| DeclaredProvider {
                     package: manifest.package.clone(),
                     class: acos_apk::manifest::fq_name(&manifest.package, &c.name),
-                    // `android:authorities` is the real key; the class name is
-                    // only a last-resort fallback for a malformed manifest.
                     authority: c
                         .authorities
                         .first()
@@ -1050,6 +1065,66 @@ impl PackageRecord {
                 .filter(|c| c.enabled == Some(false))
                 .map(|c| acos_apk::manifest::fq_name(&manifest.package, &c.name))
                 .collect(),
+            component_splits,
+        }
+    }
+
+    /// Merge components declared in a split APK manifest into this package record.
+    pub fn merge_split_manifest(&mut self, manifest: &acos_apk::manifest::Manifest) {
+        for c in &manifest.activities {
+            let dc = DeclaredComponent::from_apk(&self.package, c);
+            if let Some(split_name) = c.split_name.as_ref().or(manifest.split.as_ref()) {
+                self.component_splits.insert(dc.class.clone(), split_name.clone());
+            }
+            if c.enabled == Some(false) {
+                self.disabled.insert(dc.class.clone());
+            }
+            if !self.activities.iter().any(|existing| existing.class == dc.class) {
+                self.activities.push(dc);
+            }
+        }
+        for c in &manifest.services {
+            let dc = DeclaredComponent::from_apk(&self.package, c);
+            if let Some(split_name) = c.split_name.as_ref().or(manifest.split.as_ref()) {
+                self.component_splits.insert(dc.class.clone(), split_name.clone());
+            }
+            if c.enabled == Some(false) {
+                self.disabled.insert(dc.class.clone());
+            }
+            if !self.services.iter().any(|existing| existing.class == dc.class) {
+                self.services.push(dc);
+            }
+        }
+        for c in &manifest.receivers {
+            let dc = DeclaredComponent::from_apk(&self.package, c);
+            if let Some(split_name) = c.split_name.as_ref().or(manifest.split.as_ref()) {
+                self.component_splits.insert(dc.class.clone(), split_name.clone());
+            }
+            if c.enabled == Some(false) {
+                self.disabled.insert(dc.class.clone());
+            }
+            if !self.receivers.iter().any(|existing| existing.class == dc.class) {
+                self.receivers.push(dc);
+            }
+        }
+        for c in &manifest.providers {
+            let class = acos_apk::manifest::fq_name(&self.package, &c.name);
+            if let Some(split_name) = c.split_name.as_ref().or(manifest.split.as_ref()) {
+                self.component_splits.insert(class.clone(), split_name.clone());
+            }
+            let dp = DeclaredProvider {
+                package: self.package.clone(),
+                class: class.clone(),
+                authority: c
+                    .authorities
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| c.name.clone()),
+                exported: c.exported.unwrap_or(false),
+            };
+            if !self.providers.iter().any(|existing| existing.class == dp.class && existing.authority == dp.authority) {
+                self.providers.push(dp);
+            }
         }
     }
 }
@@ -1147,6 +1222,7 @@ pub struct ManifestDb {
     pub activity_auto_remove_from_recents: std::collections::BTreeSet<(String, String)>,
     /// Packages installed from a synthetic host manifest (not an APK).
     pub synthetic_packages: std::collections::BTreeSet<String>,
+    pub service_processes: std::collections::BTreeMap<(String, String), (String, bool)>,
 }
 
 impl ManifestDb {
@@ -1170,6 +1246,100 @@ impl ManifestDb {
         let resources = apk.resources().ok().flatten();
         self.add_manifest_dom(&manifest, &dom, resources.as_ref(), uid);
         Ok(())
+    }
+
+    /// Load a package from a base APK and zero or more split APKs.
+    pub fn add_package_apks(
+        &mut self,
+        base: impl AsRef<std::path::Path>,
+        splits: &[std::path::PathBuf],
+        uid: i32,
+    ) -> Result<()> {
+        self.add_apk(base, uid)?;
+        for split_path in splits {
+            let apk = crate::apk_facts::open_shared(split_path)
+                .map_err(|e| ServiceError::Internal(format!("open {}: {e}", split_path.display())))?;
+            let manifest = apk
+                .manifest()
+                .map_err(|e| ServiceError::Internal(format!("manifest {}: {e}", split_path.display())))?;
+            let dom = apk
+                .manifest_dom()
+                .map_err(|e| ServiceError::Internal(format!("manifest dom {}: {e}", split_path.display())))?;
+            let resources = apk.resources().ok().flatten();
+            self.merge_split_manifest_dom(&manifest, &dom, resources.as_ref());
+        }
+        Ok(())
+    }
+
+    /// Merge a split APK manifest and its DOM activity attributes into an existing package.
+    pub fn merge_split_manifest_dom(
+        &mut self,
+        manifest: &acos_apk::manifest::Manifest,
+        dom: &acos_apk::XmlDocument,
+        resources: Option<&acos_apk::arsc::ResourceTable>,
+    ) {
+        if self.synthetic_packages.contains(&manifest.package) {
+            return;
+        }
+        self.record_service_processes(manifest);
+        self.record_manifest_activity_attributes(manifest);
+        let app_default = manifest.application.resizeable_activity;
+        for activity in &manifest.activities {
+            let class = acos_apk::manifest::fq_name(&manifest.package, &activity.name);
+            if let Some(target) = activity.target_activity.as_deref() {
+                self.activity_aliases.insert(
+                    (manifest.package.clone(), class.clone()),
+                    acos_apk::manifest::fq_name(&manifest.package, target),
+                );
+            }
+            if activity.resizeable_activity.or(app_default) == Some(false) {
+                self.non_resizeable_activities
+                    .insert((manifest.package.clone(), class.clone()));
+            }
+            if activity.kind == acos_apk::manifest::ComponentKind::Activity
+                && activity.supports_picture_in_picture == Some(true)
+            {
+                self.picture_in_picture_activities
+                    .insert((manifest.package.clone(), class));
+            }
+        }
+        if let Some(existing) = self
+            .packages
+            .iter_mut()
+            .find(|p| p.package == manifest.package)
+        {
+            existing.merge_split_manifest(manifest);
+        }
+        let package = manifest.package.clone();
+        let Some(application) = dom.root.children_named("application").next() else {
+            return;
+        };
+        let affinity = |node: &acos_apk::XmlNode, inherited: &str| {
+            match manifest_string_attr(node, "taskAffinity", resources) {
+                Some(name) if name.starts_with(':') => format!("{package}{name}"),
+                Some(name) => name,
+                None => inherited.to_string(),
+            }
+        };
+        let application_affinity = affinity(application, &package);
+        for node in &application.children {
+            if node.name != "activity" {
+                continue;
+            }
+            let Some(name) = manifest_string_attr(node, "name", resources) else {
+                continue;
+            };
+            let class = acos_apk::manifest::fq_name(&package, &name);
+            let orientation = manifest_screen_orientation(node, resources)
+                .unwrap_or(crate::atms::SCREEN_ORIENTATION_UNSPECIFIED);
+            self.activity_orientations
+                .insert((package.clone(), class.clone()), orientation);
+            let task_affinity = affinity(node, &application_affinity);
+            if task_affinity != package {
+                self.activity_affinities
+                    .insert((package.clone(), class), task_affinity);
+            }
+        }
     }
 
     /// Add a parsed manifest and its DOM-backed activity orientation table.
@@ -1241,12 +1411,46 @@ impl ManifestDb {
             .retain(|(name, _)| name != package);
     }
 
+    fn record_service_processes(&mut self, manifest: &acos_apk::manifest::Manifest) {
+        for c in &manifest.services {
+            let class = acos_apk::manifest::fq_name(&manifest.package, &c.name);
+            let base = match c.process.as_deref() {
+                Some(p) if p.starts_with(':') => format!("{}{}", manifest.package, p),
+                Some(p) => p.to_string(),
+                None => manifest.package.clone(),
+            };
+            self.service_processes.insert(
+                (manifest.package.clone(), class),
+                (base, c.isolated_process.unwrap_or(false)),
+            );
+        }
+    }
+
+    #[must_use]
+    pub fn service_process_name(&self, package: &str, class: &str) -> String {
+        match self
+            .service_processes
+            .get(&(package.to_string(), class.to_string()))
+        {
+            Some((base, true)) => format!("{base}:{class}"),
+            Some((_, false)) | None => package.to_string(),
+        }
+    }
+
+    #[must_use]
+    pub fn service_isolated(&self, package: &str, class: &str) -> bool {
+        self.service_processes
+            .get(&(package.to_string(), class.to_string()))
+            .is_some_and(|(_, isolated)| *isolated)
+    }
+
     /// Add a parsed manifest.
     pub fn add_manifest(&mut self, manifest: &acos_apk::manifest::Manifest, uid: i32) {
         if self.synthetic_packages.contains(&manifest.package) {
             return;
         }
         self.clear_activity_attributes(&manifest.package);
+        self.record_service_processes(manifest);
         self.record_manifest_activity_attributes(manifest);
         let app_default = manifest.application.resizeable_activity;
         for activity in &manifest.activities {
@@ -2649,6 +2853,8 @@ pub struct ProcessSpawnRequest {
     /// Why the process is needed: `startActivity`, `startService`,
     /// `bindService`, `getContentProvider`.
     pub reason: String,
+    pub process_name: String,
+    pub isolated: bool,
 }
 
 /// The authenticated sender of one broadcast.
@@ -3980,25 +4186,6 @@ impl AmsState {
                         // S3: a launch aimed at Google Play services / the Play
                         // Store that nothing handles is a probe answered absent.
                         self.note_gms_probe_intent(intent);
-                        if crate::intents::is_unsupported_picker_action(action) {
-                            if let Some(prompts) = self.prompts.as_ref() {
-                                if let Ok(mut prompts) = prompts.lock() {
-                                    prompts.record_unsupported_picker(
-                                        action,
-                                        crate::intents::now_ms(),
-                                    );
-                                }
-                            }
-                            return Err(ServiceError::IllegalState {
-                                component: "atms",
-                                detail: format!(
-                                    "{action} (directory tree picker) is unsupported: ACOS \
-                                     serves single files through ACTION_OPEN_DOCUMENT, \
-                                     ACTION_CREATE_DOCUMENT or PICK_IMAGES; no DocumentsUI tree \
-                                     provider is installed"
-                                ),
-                            });
-                        }
                         if crate::capability_prompts::settings_action_supported(action)
                             && self
                                 .manifests
@@ -5674,10 +5861,14 @@ impl AmsState {
             return Ok(None);
         }
         // MPROC4 step 3b: the service's code runs in its package's process.
-        self.request_process(&component.package, &component.class, "startService");
-        self.host_services.record_start(
+        let process_name = self
+            .manifests
+            .service_process_name(&component.package, &component.class);
+        self.request_service_process(&component, "startService");
+        self.host_services.record_start_in_process(
             &component.package,
             &component.class,
+            &process_name,
             intent,
             fg_required,
             caller_tag,
@@ -5802,7 +5993,7 @@ impl AmsState {
         // (`ActiveServices.bindServiceLocked`).
         let auto_create = flags & crate::service_bind::BIND_AUTO_CREATE != 0;
         if auto_create {
-            self.request_process(&component.package, &component.class, "bindService");
+            self.request_service_process(&component, "bindService");
             let key = format!("{}/{}", component.package, component.class);
             self.services
                 .entry(key)
@@ -5850,6 +6041,33 @@ impl AmsState {
     /// guest must not turn into a spawn storm. The launcher dedups again against
     /// its live processes (it is the authority on what is already running).
     pub fn request_process(&mut self, package: &str, class: &str, reason: &str) {
+        self.request_process_for(package, class, reason, package, false);
+    }
+
+    pub fn request_service_process(&mut self, component: &DeclaredComponent, reason: &str) {
+        let process_name = self
+            .manifests
+            .service_process_name(&component.package, &component.class);
+        let isolated = self
+            .manifests
+            .service_isolated(&component.package, &component.class);
+        self.request_process_for(
+            &component.package,
+            &component.class,
+            reason,
+            &process_name,
+            isolated,
+        );
+    }
+
+    fn request_process_for(
+        &mut self,
+        package: &str,
+        class: &str,
+        reason: &str,
+        process_name: &str,
+        isolated: bool,
+    ) {
         if package.is_empty() || self.manifests.synthetic_packages.contains(package) {
             return;
         }
@@ -5869,6 +6087,8 @@ impl AmsState {
             package: package.to_string(),
             component,
             reason: reason.to_string(),
+            process_name: process_name.to_string(),
+            isolated,
         });
     }
 
@@ -7725,6 +7945,26 @@ pub fn dispatch_with_caller(
                 Vec::new(),
             ))]
         }
+        "getHistoricalProcessStartReasons" => {
+            vec![Value::TypedObject(crate::parcelable::parceled_list_of(
+                Vec::new(),
+            ))]
+        }
+        "getProcessMemoryInfo" => {
+            let pids = match args.first() {
+                Some(Value::IntArray(Some(items))) => items.clone(),
+                _ => Vec::new(),
+            };
+            let infos = pids
+                .into_iter()
+                .map(|pid| {
+                    Value::Parcelable(process_memory_info_parcelable(
+                        resolve_process_pid(pid),
+                    ))
+                })
+                .collect();
+            vec![Value::List(Some(infos))]
+        }
         // MODNOTIF4: `PendingIntent` senders. The argument layout is the
         // decoded table's (`tables.rs:2068` for code 62, `:2091` for 63):
         // `(type, [featureId,] packageName, activity, who, requestCode,
@@ -7924,6 +8164,90 @@ fn memory_info_parcelable() -> crate::value::Parcelable {
             Value::Long(i64::try_from(total / 3).unwrap_or(0)),
         ],
     )
+}
+
+/// Resolve a pid sent by the guest to the host pid the memory reader can open.
+fn resolve_process_pid(pid: i32) -> Option<i32> {
+    if pid <= 0 {
+        return None;
+    }
+    let calling_pid = acos_parcel::calling_pid();
+    let calling_uid = acos_parcel::calling_uid();
+    if pid == calling_pid {
+        return Some(pid);
+    }
+    if calling_pid > 0 {
+        if let Ok(status) = std::fs::read_to_string(format!("/proc/{calling_pid}/status")) {
+            if crate::declared::proc_status_has_nspid(&status, calling_pid, pid) {
+                return Some(calling_pid);
+            }
+        }
+    }
+    if matches!(calling_uid, 0 | 1000) && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+        return Some(pid);
+    }
+    None
+}
+
+/// Build `Debug.MemoryInfo` from the target process's real `/proc` counters.
+fn process_memory_info_parcelable(host_pid: Option<i32>) -> crate::value::Parcelable {
+    let mut pss = 0i64;
+    let mut pss_file = 0i64;
+    let mut rss = 0i64;
+    let mut private_dirty = 0i64;
+    let mut shared_dirty = 0i64;
+    let mut private_clean = 0i64;
+    let mut shared_clean = 0i64;
+    let mut swap = 0i64;
+    let mut swap_pss = 0i64;
+    let mut has_swap_pss = false;
+    if let Some(pid) = host_pid {
+        if let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) {
+            for line in text.lines() {
+                let Some((key, rest)) = line.split_once(':') else {
+                    continue;
+                };
+                let Some(kb) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse::<i64>().ok())
+                else {
+                    continue;
+                };
+                match key {
+                    "Pss" => pss = kb,
+                    "Pss_File" => pss_file = kb,
+                    "Rss" => rss = kb,
+                    "Private_Dirty" => private_dirty = kb,
+                    "Shared_Dirty" => shared_dirty = kb,
+                    "Private_Clean" => private_clean = kb,
+                    "Shared_Clean" => shared_clean = kb,
+                    "Swap" => swap = kb,
+                    "SwapPss" => {
+                        swap_pss = kb;
+                        has_swap_pss = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let int = |value: i64| Value::Int(i32::try_from(value).unwrap_or(i32::MAX));
+    let mut fields = vec![Value::Int(0); 18];
+    fields.extend([
+        int(pss),
+        int(pss_file),
+        int(rss),
+        int(private_dirty),
+        int(shared_dirty),
+        int(private_clean),
+        int(shared_clean),
+        int(swap),
+        Value::Int(i32::from(has_swap_pss)),
+        int(swap_pss),
+        Value::IntArray(Some(vec![0; 288])),
+    ]);
+    crate::value::Parcelable::ordered("android.os.Debug$MemoryInfo", fields)
 }
 
 fn intent_from_bundle(bundle: &Bundle) -> IntentFacts {

@@ -101,6 +101,9 @@ const DEFAULT_CONTENT_SETTLE_TIMEOUT_MS: u64 = 10_000;
 /// METRO5: the session control id of the React Native dev-loop ops.
 pub const REACT_NATIVE_CTL: &str = "react_native";
 
+/// The session control id of `reload`, `acos session reload` on MCP and in scenarios.
+pub const APP_CTL: &str = "app";
+
 /// METRO5: the `dev_menu` reply. It succeeds only when a route confirms
 /// delivery: the focused window consumed `KEYCODE_MENU` (`handled`), or Metro
 /// identified a React Native app to broadcast `devMenu` to (an incomplete probe
@@ -231,12 +234,15 @@ pub struct ArtSession {
     /// `{mode, cache: hit|built|fallback|external|none, reason}` — so a serve's
     /// launch reply and session list can say whether the shared-image cache hit.
     boot_image: Option<serde_json::Value>,
+    abi: String,
+    translated: bool,
     /// VIEW1a: the live-view stream socket the ready line reported
     /// (`docs/LIVE_VIEW.md`); `None` when the launcher could not bind one.
     stream_socket: Option<PathBuf>,
     recorder: crate::engine::record::SessionRecorder,
     /// Whether this session has an installed `CATEGORY_HOME` activity.
     has_home: Option<bool>,
+    tree_snapshot_path: Option<PathBuf>,
     /// The newest *bound* frame seen (tree and, when the reply carried one,
     /// PNG of one traversal). A tree-only reply updates the tree but never
     /// invents pixels.
@@ -459,6 +465,8 @@ pub struct ArtSession {
     /// package (the same rule `animations`/`insets` follow), and a `reset`
     /// relaunch installs exactly this list again.
     extra_apks: Vec<PathBuf>,
+    split_apks: Vec<PathBuf>,
+    extra_package_splits: std::collections::BTreeMap<String, Vec<PathBuf>>,
     /// MPROC7: the launcher's idle kill in seconds (`None` keeps the launcher
     /// default of 30; `Some(0)` disables it). Launch-time, like `extra_apks`.
     idle_kill_seconds: Option<u64>,
@@ -1612,7 +1620,7 @@ const FIRST_FRAME_PROBE_PACE_MS: u64 = 25;
 const FIRST_FRAME_PLACEHOLDER_MAX_NODES: usize = 16;
 
 /// G3c/G3f1: the launch's first-frame content budget (`ACOS_ART_FIRST_FRAME_MS`,
-/// default 5000 ms).
+/// default 10000 ms).
 ///
 /// G3f1: measured **from the end of the launch's own traversal**, because the
 /// wait it bounds is event-driven: it ends as soon as the guest commits the
@@ -1623,12 +1631,14 @@ const FIRST_FRAME_PLACEHOLDER_MAX_NODES: usize = 16;
 /// retry landed *before* the first content paint and the launch published a
 /// labelled placeholder (E13.8, 9/30 launches). Measured on RefApp in this
 /// branch, the RN bundle's first content paint lands 1–3 s after the skeleton,
-/// so a smaller budget only reproduces the placeholder.
+/// so a smaller budget only reproduces the placeholder. Native rendering apps
+/// (Godot Vulkan on SwiftShader) finish engine setup 5-7 s after the skeleton,
+/// so 5000 ms ended the wait just before their first draw.
 fn first_frame_budget_ms() -> u64 {
     std::env::var("ACOS_ART_FIRST_FRAME_MS")
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(5000)
+        .unwrap_or(10000)
 }
 
 /// G3c: is this tree the window skeleton with nothing of the app's mounted yet?
@@ -2087,14 +2097,69 @@ impl ArtSession {
         jdwp_control: Option<&Path>,
         wait_for_debugger: bool,
     ) -> Result<ArtSession, BackendError> {
+        Self::start_with_splits_session_and_rn(
+            apk,
+            &[],
+            extra_apks,
+            &std::collections::BTreeMap::new(),
+            artifacts,
+            animations,
+            insets,
+            theme,
+            display_override,
+            idle_kill_seconds,
+            zygote,
+            session_id,
+            services,
+            intent,
+            rn_debug_http_host,
+            reuse_data,
+            app_files,
+            jdwp_control,
+            wait_for_debugger,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_splits_session_and_rn(
+        apk: &Path,
+        split_apks: &[PathBuf],
+        extra_apks: &[PathBuf],
+        extra_package_splits: &std::collections::BTreeMap<String, Vec<PathBuf>>,
+        artifacts: &Path,
+        animations: &str,
+        insets: &str,
+        theme: &str,
+        display_override: Option<acos_services::display::DisplayOverride>,
+        idle_kill_seconds: Option<u64>,
+        zygote: Option<Arc<ZygoteHost>>,
+        session_id: Option<&str>,
+        services: &[serde_json::Value],
+        intent: &acos_protocol::LaunchIntent,
+        rn_debug_http_host: Option<&str>,
+        reuse_data: Option<&Path>,
+        app_files: &[acos_protocol::AppFile],
+        jdwp_control: Option<&Path>,
+        wait_for_debugger: bool,
+    ) -> Result<ArtSession, BackendError> {
         let start = zygote.map(|host| ZygoteStart {
-            key: zygote_key_of(apk, insets, animations, extra_apks, theme, display_override),
+            key: zygote_key_of(
+                apk,
+                split_apks,
+                insets,
+                animations,
+                extra_apks,
+                theme,
+                display_override,
+            ),
             host,
             reuse_tag: None,
         });
         Self::start_inner(
             apk,
+            split_apks,
             extra_apks,
+            extra_package_splits,
             artifacts,
             animations,
             insets,
@@ -2116,7 +2181,9 @@ impl ArtSession {
     #[allow(clippy::too_many_arguments)]
     fn start_inner(
         apk: &Path,
+        split_apks: &[PathBuf],
         extra_apks: &[PathBuf],
+        extra_package_splits: &std::collections::BTreeMap<String, Vec<PathBuf>>,
         artifacts: &Path,
         animations: &str,
         insets: &str,
@@ -2324,7 +2391,40 @@ impl ArtSession {
             // The relay session is named `acos-<id>` from this id (`acos_net`
             // resolves the same rule). Always set: a one-shot run publishes its
             // own id, so no session's network is unreachable by construction.
-            .env(acos_art::spike_net::SESSION_ID_ENV, &session_id);
+            .env(acos_art::spike_net::SESSION_ID_ENV, &session_id)
+            .env(acos_services::network::NET_SCOPE_ENV, std::process::id().to_string());
+        for split in split_apks {
+            command.arg("--split-apk").arg(split);
+        }
+        if !split_apks.is_empty() {
+            command.env(
+                "ACOS_SPLIT_APKS",
+                std::env::join_paths(split_apks.iter()).map_err(|error| BackendError::Failed {
+                    code: acos_protocol::ErrorCode::InvalidArgument,
+                    detail: format!(
+                        "split APK paths cannot be forwarded in one environment value: {error}"
+                    ),
+                })?,
+            );
+        }
+        if !extra_package_splits.is_empty() {
+            let encoded: std::collections::BTreeMap<&str, Vec<String>> = extra_package_splits
+                .iter()
+                .map(|(pkg, paths)| {
+                    (
+                        pkg.as_str(),
+                        paths.iter().map(|p| p.display().to_string()).collect(),
+                    )
+                })
+                .collect();
+            command.env(
+                "ACOS_EXTRA_PACKAGE_SPLITS",
+                serde_json::to_string(&encoded).map_err(|error| BackendError::Failed {
+                    code: acos_protocol::ErrorCode::InvalidArgument,
+                    detail: format!("extra package splits cannot be serialized: {error}"),
+                })?,
+            );
+        }
         // MPROC1: the extra packages this session installs. Both spellings name
         // the same list: the repeatable flags the launcher parses, and the
         // `ACOSLAUNCH_EXTRA_APKS` env a frozen host-template child reads.
@@ -2405,22 +2505,25 @@ impl ArtSession {
             None => None,
         };
         let (app_data, session_data) = if let Some(path) = reuse_data {
-            if let Some((expected, _)) = expected_zygote.as_ref() {
+            if let Some((expected, tag)) = expected_zygote.as_ref() {
                 if expected != path {
-                    return Err(BackendError::Error {
-                        code: ErrorCode::Internal,
-                        detail: format!(
-                            "session app-data {} does not match zygote data {}",
-                            path.display(),
-                            expected.display()
-                        ),
-                    });
+                    let data = SessionData::migrate_to(path, expected.clone(), tag)
+                        .map_err(|error| {
+                            session_data_error(error, "migrate session app-data", Some(path))
+                        })?;
+                    (data.path().to_path_buf(), Some(data))
+                } else {
+                    acos_art::session_data::validate_owned_private_root(path).map_err(|error| {
+                        session_data_error(error, "validate session app-data", Some(path))
+                    })?;
+                    (path.to_path_buf(), None)
                 }
+            } else {
+                acos_art::session_data::validate_owned_private_root(path).map_err(|error| {
+                    session_data_error(error, "validate session app-data", Some(path))
+                })?;
+                (path.to_path_buf(), None)
             }
-            acos_art::session_data::validate_owned_private_root(path).map_err(|error| {
-                session_data_error(error, "validate session app-data", Some(path))
-            })?;
-            (path.to_path_buf(), None)
         } else if let Some((path, tag)) = expected_zygote {
             let data = SessionData::create_at(path, &tag, true).map_err(|error| {
                 session_data_error(error, "create zygote app-data", None)
@@ -2764,9 +2867,12 @@ impl ArtSession {
             modules: Vec::new(),
             module_rows: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             boot_image: None,
+            abi: acos_apk::HOST_ABI.to_string(),
+            translated: false,
             stream_socket: None,
             recorder: Default::default(),
             has_home: None,
+            tree_snapshot_path: None,
             cached: None,
             last_pixel: None,
             seen_seq: 0,
@@ -2832,6 +2938,8 @@ impl ArtSession {
             locale: None,
             display_override,
             extra_apks: extra_apks.to_vec(),
+            split_apks: split_apks.to_vec(),
+            extra_package_splits: extra_package_splits.clone(),
             idle_kill_seconds,
             rn_debug_http_host: rn_debug_http_host.map(str::to_string),
             settle_timeout_ms: None,
@@ -2935,6 +3043,12 @@ impl ArtSession {
         if let Some(boot) = ready.get("boot_image") {
             session.boot_image = Some(boot.clone());
         }
+        if let Some(abi) = ready.get("abi").and_then(|v| v.as_str()) {
+            session.abi = abi.to_string();
+        }
+        if let Some(translated) = ready.get("translated").and_then(|v| v.as_bool()) {
+            session.translated = translated;
+        }
         if let Some(modules) = ready.get("modules").and_then(|v| v.as_array()) {
             session.modules = modules.clone();
         }
@@ -3022,6 +3136,16 @@ impl ArtSession {
         self.boot_image.as_ref()
     }
 
+    #[must_use]
+    pub fn abi(&self) -> &str {
+        &self.abi
+    }
+
+    #[must_use]
+    pub fn translated(&self) -> bool {
+        self.translated
+    }
+
     /// ADR-0029 item 4: the modules the guest's ready line reported attached.
     #[must_use]
     pub fn modules(&self) -> &[serde_json::Value] {
@@ -3045,7 +3169,7 @@ impl ArtSession {
         // own dev-loop control, not a service module.
         if request.get("op").and_then(serde_json::Value::as_str) == Some("ctl") {
             let id = request.get("id").and_then(serde_json::Value::as_str);
-            if id == Some(REACT_NATIVE_CTL) || id == Some("ui") {
+            if matches!(id, Some(REACT_NATIVE_CTL | APP_CTL | "ui" | "intents")) {
                 let op = request
                     .get("ctl_op")
                     .and_then(serde_json::Value::as_str)
@@ -3055,11 +3179,7 @@ impl ArtSession {
                     .get("args")
                     .cloned()
                     .unwrap_or(serde_json::Value::Null);
-                return if id == Some(REACT_NATIVE_CTL) {
-                    self.react_native_ctl(&op, &args)
-                } else {
-                    self.ui_ctl(&op, &args)
-                };
+                return self.ctl(id.unwrap_or_default(), &op, args);
             }
         }
         let mut request = request;
@@ -3359,6 +3479,11 @@ impl ArtSession {
         &self.extra_apks
     }
 
+    #[must_use]
+    pub fn split_apks(&self) -> &[PathBuf] {
+        &self.split_apks
+    }
+
     /// MPROC7: the idle kill this session launched with (`None` = the
     /// launcher's default 30 s, `Some(0)` = disabled).
     #[must_use]
@@ -3391,6 +3516,9 @@ impl ArtSession {
         if module == "ui" {
             return self.ui_ctl(op, &args);
         }
+        if module == APP_CTL {
+            return self.app_ctl(op, &args);
+        }
         let request = serde_json::json!({
             "cmd": "ctl",
             "module": module,
@@ -3400,6 +3528,79 @@ impl ArtSession {
         // A refusal (`ok != true`) is already an error here, classified by
         // `failure::map_art_code`.
         self.command(request)
+    }
+
+    /// `app` `reload`: run the new build `args.apk` of the session's app.
+    ///
+    /// The running process takes the change over when it can
+    /// (`mode: "swapped"`). Else the app starts again with the new APK and its
+    /// data (`mode: "app_restarted"`), and `reason` says why. A new APK of
+    /// another package or signer is an error, and the running app stays.
+    fn app_ctl(
+        &mut self,
+        op: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, BackendError> {
+        let invalid = |detail: String| BackendError::Failed {
+            code: acos_protocol::ErrorCode::InvalidArgument,
+            detail,
+        };
+        if op != "reload" {
+            return Err(invalid(format!("app control op {op:?} does not exist (ops: reload)")));
+        }
+        let apk = args
+            .get("apk")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| invalid("app.reload needs `args: {\"apk\": \"<new.apk>\"}`".into()))?;
+        if !self.split_apks.is_empty() {
+            return Err(invalid(
+                "app.reload cannot reload a session with split APKs; launch the new APK set".into(),
+            ));
+        }
+        let apk = std::path::absolute(apk).map_err(|e| invalid(format!("{apk}: {e}")))?;
+        let started = Instant::now();
+        let mut reply = self.command(serde_json::json!({"cmd": "reload", "apk": apk}))?;
+        for field in ["ok", "cmd", "tree"] {
+            reply.as_object_mut().map(|o| o.remove(field));
+        }
+        self.apk = apk;
+        match reply["mode"].as_str() {
+            Some("no_change") => {}
+            Some("swapped") => {
+                self.request_tree_with("strict", true)?;
+            }
+            _ => {
+                reply["mode"] = "app_restarted".into();
+                reply["activity_recreated"] = false.into();
+                let last = self.activity.clone();
+                self.reset(ResetScope::Task)?;
+                self.reopen_activity(last)?;
+            }
+        }
+        reply["module"] = APP_CTL.into();
+        reply["op"] = op.into();
+        reply["activity"] = self.activity.clone().into();
+        reply["guest_pid"] = self.guest_pid().into();
+        reply["settle"] = self.last_tree_settle.clone().into();
+        reply["timing_ms"]["total"] = (started.elapsed().as_millis() as u64).into();
+        Ok(reply)
+    }
+
+    /// Open `last` again after a restart. An activity that is not exported can
+    /// need extras that only the app knows, so the app then stays on its first
+    /// screen.
+    fn reopen_activity(&mut self, last: Option<String>) -> Result<(), BackendError> {
+        let Some(last) = last.filter(|last| Some(last) != self.activity.as_ref()) else {
+            return Ok(());
+        };
+        let intent = serde_json::json!({"component": format!("{}/{last}", self.package)});
+        match self.ctl("intents", "start_activity", serde_json::json!({"intent": intent})) {
+            Ok(_) => self.request_tree_with("strict", true).map(|_| ()),
+            Err(error) => {
+                eprintln!("acos: reload: {last} cannot be opened again: {error}");
+                Ok(())
+            }
+        }
     }
 
     /// METRO5: the React Native dev-loop control (`acos_service_ctl {module:
@@ -3593,10 +3794,28 @@ impl ArtSession {
                 }
                 Ok(reply)
             }
+            "set_ime_mode" => {
+                let mode = args
+                    .get("mode")
+                    .and_then(|value| value.as_str())
+                    .ok_or_else(|| BackendError::Failed {
+                        code: acos_protocol::ErrorCode::InvalidArgument,
+                        detail:
+                            "ui.set_ime_mode needs `args: {\"mode\": \"full\"|\"toolbar\"}`"
+                                .to_string(),
+                    })?;
+                let mut reply = self.set_ime_mode(mode)?;
+                if let Some(object) = reply.as_object_mut() {
+                    object.insert("module".into(), serde_json::json!("ui"));
+                    object.insert("op".into(), serde_json::json!("set_ime_mode"));
+                    object.remove("tree");
+                }
+                Ok(reply)
+            }
             other => Err(BackendError::Failed {
                 code: acos_protocol::ErrorCode::InvalidArgument,
                 detail: format!(
-                    "ui control op {other:?} does not exist (ops: set_theme, rotate, set_locale, set_density)"
+                    "ui control op {other:?} does not exist (ops: set_theme, rotate, set_locale, set_density, set_ime_mode)"
                 ),
             }),
         }
@@ -3648,6 +3867,25 @@ impl ArtSession {
         };
         self.request_tree_with(settle, true)?;
         Ok(reply)
+    }
+
+    pub fn set_ime_mode(&mut self, mode: &str) -> Result<serde_json::Value, BackendError> {
+        let normalized = match mode.trim().to_ascii_lowercase().as_str() {
+            "full" | "phone" | "soft" => "full",
+            "toolbar" | "hardware" => "toolbar",
+            other => {
+                return Err(BackendError::Failed {
+                    code: acos_protocol::ErrorCode::InvalidArgument,
+                    detail: format!(
+                        "ime mode must be full or toolbar (got {other:?})"
+                    ),
+                })
+            }
+        };
+        self.command(serde_json::json!({
+            "cmd": "set_ime_mode",
+            "mode": normalized,
+        }))
     }
 
     pub fn set_theme(&mut self, theme: &str) -> Result<serde_json::Value, BackendError> {
@@ -4975,6 +5213,7 @@ impl ArtSession {
         }
         self.cached = Some(frame);
         self.trees_bound += 1;
+        self.write_tree_snapshot();
         // FB2c: the placeholder label describes the frame it was bound to. A
         // later traversal that binds app content clears it, so a sticky report
         // can never block a launch/screenshot of an app that has since mounted.
@@ -5065,6 +5304,49 @@ impl ArtSession {
         })
     }
 
+    pub fn set_tree_snapshot_path(&mut self, path: PathBuf) {
+        self.tree_snapshot_path = Some(path);
+        self.write_tree_snapshot();
+    }
+
+    fn write_tree_snapshot(&self) {
+        let Some(path) = &self.tree_snapshot_path else {
+            return;
+        };
+        let Some(frame) = &self.cached else {
+            return;
+        };
+        fn redact_node(node: &UiNode) -> serde_json::Value {
+            serde_json::json!({
+                "id": node.id,
+                "class": node.class,
+                "resource_id": node.resource_id,
+                "text": if node.password { "" } else { node.text.as_str() },
+                "content_desc": node.content_desc,
+                "bounds": node.bounds.to_string(),
+                "visible_bounds": node.visible_bounds.map(|b| b.to_string()),
+                "visible": node.visible,
+                "clickable": node.clickable,
+                "scrollable": node.scrollable,
+                "password": node.password,
+                "window": node.window,
+                "window_id": node.window_id,
+                "package": node.package,
+                "children": node.children.iter().map(redact_node).collect::<Vec<_>>(),
+            })
+        }
+        let doc = serde_json::json!({
+            "ok": true,
+            "tree": {
+                "nodes": frame.tree.nodes.iter().map(redact_node).collect::<Vec<_>>(),
+            },
+            "activity": self.activity,
+            "package": self.package,
+            "display": {"w": self.width, "h": self.height},
+        });
+        let _ = crate::live_registry::write_atomic(path, &doc.to_string());
+    }
+
     /// Ask for the live tree. The `tree` command re-traverses, draws and
     /// publishes a new frame, so the reply's tree and PNG share one `frame_seq`.
     fn request_tree(&mut self) -> Result<(), BackendError> {
@@ -5108,6 +5390,17 @@ impl ArtSession {
         baseline_tree: Option<serde_json::Value>,
         timeout_ms: Option<u64>,
     ) -> Result<(), BackendError> {
+        self.request_tree_params_with(settle, pixels, baseline_tree, timeout_ms, false)
+    }
+
+    fn request_tree_params_with(
+        &mut self,
+        settle: &str,
+        pixels: bool,
+        baseline_tree: Option<serde_json::Value>,
+        timeout_ms: Option<u64>,
+        text_boxes: bool,
+    ) -> Result<(), BackendError> {
         let started = Instant::now();
         let t0 = m5_now_us();
         if settle == "strict" {
@@ -5120,6 +5413,9 @@ impl ArtSession {
         }
         if !pixels {
             request["pixels"] = serde_json::json!(false);
+        }
+        if text_boxes && settle == "fast" {
+            request["text_boxes"] = serde_json::json!(true);
         }
         // SE2b: one-shot sample floor. The guest's fast tree refuses to answer
         // with a sample at or below it (`NO_FRESH_TREE`), which is what proves a
@@ -6113,6 +6409,15 @@ impl ArtSession {
         settle: &'static str,
         pixels: bool,
     ) -> Result<UiTree, BackendError> {
+        self.tree_with_settle_pixels_boxes(settle, pixels, false)
+    }
+
+    pub fn tree_with_settle_pixels_boxes(
+        &mut self,
+        settle: &'static str,
+        pixels: bool,
+        text_boxes: bool,
+    ) -> Result<UiTree, BackendError> {
         let settle = match settle {
             "fast" => "fast",
             "content" => "content",
@@ -6122,7 +6427,7 @@ impl ArtSession {
             self.content_settle()?;
             return self.require_cached_tree();
         }
-        self.request_tree_with(settle, pixels)?;
+        self.request_tree_params_with(settle, pixels, None, None, text_boxes)?;
         self.require_cached_tree()
     }
 
@@ -6345,7 +6650,7 @@ impl ArtSession {
     /// settle rule only accepts a sample whose tree differs from it (one real
     /// draw, its own confirmation window, no pending framework work — the same
     /// signal the launch's own traversal uses), bounded by the
-    /// `ACOS_ART_FIRST_FRAME_MS` window (default 5000 ms, measured from the end
+    /// `ACOS_ART_FIRST_FRAME_MS` window (default 10000 ms, measured from the end
     /// of the launch's own traversal).
     ///
     /// GATEFIX (F1): the mount wait is a **change** wait for every settle rule.
@@ -7112,6 +7417,8 @@ impl SessionBackend for ArtSession {
             detail: serde_json::json!({
                 "engine": "art",
                 "mode": "live",
+                "abi": self.abi,
+                "translated": self.translated,
                 "activity": self.activity,
                 "apk": self.apk.display().to_string(),
                 "first_frame": report.to_json(),
@@ -7697,7 +8004,9 @@ impl SessionBackend for ArtSession {
         for attempt in 1..=2 {
             match ArtSession::start_inner(
                 &apk,
+                &self.split_apks.clone(),
                 &self.extra_apks.clone(),
+                &self.extra_package_splits.clone(),
                 &artifacts,
                 self.animations,
                 self.insets(),
@@ -7875,6 +8184,7 @@ impl SessionBackend for ArtSession {
 /// and executes `Application.onCreate`).
 pub struct DeferredArtStart {
     pub apk: PathBuf,
+    pub split_apks: Vec<PathBuf>,
     pub extra_apks: Vec<PathBuf>,
     pub artifacts: PathBuf,
     pub animations: String,
@@ -7887,7 +8197,7 @@ pub struct DeferredArtStart {
     pub services: Vec<serde_json::Value>,
     pub intent: acos_protocol::LaunchIntent,
     pub app_files: Vec<acos_protocol::AppFile>,
-    pub on_started: Option<Box<dyn FnOnce(&ArtSession) + Send>>,
+    pub on_started: Option<Box<dyn FnOnce(&mut ArtSession) + Send>>,
     /// METRO5: `dev_server: {op: start, debug_http_host: true}` before launch.
     pub rn_debug_http_host: Option<String>,
 }
@@ -7952,9 +8262,11 @@ impl DeferredArtSession {
                 code: ErrorCode::Internal,
                 detail: "deferred ART session start parameters already consumed".to_string(),
             })?;
-            let mut session = ArtSession::start_with_apks_session_and_rn(
+            let mut session = ArtSession::start_with_splits_session_and_rn(
                 &cfg.apk,
+                &cfg.split_apks,
                 &cfg.extra_apks,
+                &std::collections::BTreeMap::new(),
                 &cfg.artifacts,
                 &cfg.animations,
                 &cfg.insets,
@@ -7982,7 +8294,7 @@ impl DeferredArtSession {
                 meta.module_rows = Some(session.module_rows());
             }
             if let Some(on_started) = cfg.on_started {
-                on_started(&session);
+                on_started(&mut session);
             }
             if let Some(timeout) = self.pending_settle_timeout.take() {
                 SessionBackend::set_settle_timeout(&mut session, timeout);
@@ -8801,6 +9113,7 @@ pub(crate) fn resolve_binary() -> Result<PathBuf, BackendError> {
 /// new source of truth.
 fn zygote_key_of(
     apk: &Path,
+    split_apks: &[PathBuf],
     insets: &str,
     animations: &str,
     extra_apks: &[PathBuf],
@@ -8828,8 +9141,14 @@ fn zygote_key_of(
     let nav_inset = display_override
         .map(|d| d.nav_bar_bottom.max(0) as u32)
         .unwrap_or_else(|| num("ACOS_ART_NAV_INSET", 63));
+    let policy = crate::root::abi_policy();
+    let abi = selected_package_abi(apk, split_apks, &policy);
     acos_art::zygote_prod::ZygoteKey {
         apk: apk.display().to_string(),
+        split_apks: split_apks
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect(),
         boot_image: std::env::var("ACOS_ART_BOOT_IMAGE").unwrap_or_else(|_| "default".to_string()),
         width,
         height,
@@ -8839,14 +9158,29 @@ fn zygote_key_of(
         insets: insets.trim().to_ascii_lowercase(),
         animations: animations.trim().to_ascii_lowercase(),
         theme: theme.trim().to_ascii_lowercase(),
-        // MPROC1: the installed package set is part of the key. A keeper
-        // child forked for one set must never serve a session that asks for a
-        // different one.
         extra_apks: extra_apks
             .iter()
             .map(|path| path.display().to_string())
             .collect(),
+        abi,
     }
+}
+
+pub(crate) fn selected_package_abi(
+    apk: &Path,
+    split_apks: &[PathBuf],
+    policy: &acos_apk::AbiPolicy,
+) -> String {
+    let mut abis: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for path in std::iter::once(apk).chain(split_apks.iter().map(PathBuf::as_path)) {
+        if let Ok(opened) = acos_services::apk_facts::open_shared(path) {
+            abis.extend(opened.native_abis());
+        }
+    }
+    let list: Vec<String> = abis.into_iter().collect();
+    policy
+        .select(&list)
+        .unwrap_or_else(|| acos_apk::HOST_ABI.to_string())
 }
 
 fn read_png(path: &Path) -> Result<Vec<u8>, BackendError> {

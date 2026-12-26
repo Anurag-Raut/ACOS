@@ -474,6 +474,21 @@ const fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// One selectable paragraph or link box inside a long text node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TextLayoutBox {
+    /// Box kind: `paragraph` or `link`.
+    pub kind: String,
+    /// Screen bounds, clipped to the visible part.
+    pub bounds: Bounds,
+    /// Text covered by this box.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    /// Link URL for a `URLSpan` box (empty otherwise).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url: String,
+}
+
 /// One UI node.
 ///
 /// `id` is a tree-local stable node identity (for example `n7`), not the Android
@@ -487,6 +502,9 @@ pub struct UiNode {
     /// Android resource id (empty when absent).
     #[serde(default)]
     pub resource_id: String,
+    /// React Native `testID` (empty when absent).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub test_id: String,
     /// Visible text (empty when absent).
     #[serde(default)]
     pub text: String,
@@ -544,6 +562,9 @@ pub struct UiNode {
     /// Child nodes, in layout order.
     #[serde(default)]
     pub children: Vec<UiNode>,
+    /// Optional live-view paragraph and link boxes for a long text view.
+    #[serde(default, skip)]
+    pub text_boxes: Vec<TextLayoutBox>,
     /// Owning package (empty when unknown).
     #[serde(default)]
     pub package: String,
@@ -634,6 +655,7 @@ impl UiNode {
             id: id.into(),
             class: class.into(),
             resource_id: String::new(),
+            test_id: String::new(),
             text: String::new(),
             hint: String::new(),
             content_desc: String::new(),
@@ -651,6 +673,7 @@ impl UiNode {
             webview: false,
             password: false,
             children: Vec::new(),
+            text_boxes: Vec::new(),
             package: String::new(),
             window: String::new(),
             window_id: String::new(),

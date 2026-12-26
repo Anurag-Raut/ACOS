@@ -1076,7 +1076,9 @@ impl ServiceObject for ImeService {
             // surface was removed; the null IME has none.
             "removeImeSurfaceFromWindowAsync" => vec![Value::Bool(false)],
             "getImeTrackerService" => vec![Value::Binder(None)],
-            "getInputMethodList" | "getEnabledInputMethodList" => {
+            "getInputMethodList"
+            | "getEnabledInputMethodList"
+            | "getEnabledInputMethodSubtypeList" => {
                 vec![Value::List(Some(Vec::new()))]
             }
             "getCurMethod" | "getLastInputMethod" => vec![Value::Str8(None)],
@@ -1085,7 +1087,9 @@ impl ServiceObject for ImeService {
             "getCurrentInputMethodSubtype" | "getLastInputMethodSubtype" => {
                 vec![Value::TypedObject(crate::value::Parcelable::Null)]
             }
-            "isInputMethodShown" => vec![Value::Bool(false)],
+            "isInputMethodShown" | "isStylusHandwritingAvailableAsUser" => {
+                vec![Value::Bool(false)]
+            }
             _ => return Err(unsupported(interface, method)),
         };
         Ok(CallResult {

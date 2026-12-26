@@ -192,6 +192,7 @@ fn identity_sample(seq: u64, session: &str, tag: u32, generation: u64) -> ProbeS
         activity: None,
         seq,
         tree: serde_json::json!({"nodes": []}),
+        text_layouts: false,
         at_ms: 1,
         generation: 0,
         session: Some(session.to_string()),
@@ -211,6 +212,8 @@ fn identity_sample(seq: u64, session: &str, tag: u32, generation: u64) -> ProbeS
         time_cmd: None,
         locale_cmd: None,
         density_cmd: None,
+        reload_cmd: None,
+        reload: serde_json::Value::Null,
         theme_cmd: None,
         rotation: Some(0),
         rotation_cmd: Some(RotationCmdCounters {

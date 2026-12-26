@@ -21,7 +21,7 @@ MANIFEST_PATH = ROOT / "tools" / "verify" / "suites" / "tier1-workability.yaml"
 QUARANTINE_PATH = ROOT / "tools" / "verify" / "quarantine.yaml"
 REQUIRED_BINARIES = ("acos", "acos-art", "acos-mcp", "acos-netd", "acos-webview")
 RUST_IGNORED_COUNTS = {"acos-cli": 30, "acos-mcp": 2}
-WEBVIEW_SETTINGS_TESTS = 9
+WEBVIEW_SETTINGS_TESTS = 14
 SKIP_ENV_VARS = ("ACOS_ALLOW_ART_SKIP", "ACOS_ALLOW_TEST_SKIP")
 _BUDGET_DEADLINE = None
 _INTERRUPTED_SIGNAL = None
@@ -280,7 +280,7 @@ def audit_scenario_apps(root=ROOT):
         total += 1
         if os.path.isabs(raw):
             absolute += 1
-            if not os.path.isfile(raw):
+            if not (os.path.isfile(raw) or os.path.isdir(raw)):
                 errors.append(
                     {"scenario": rel, "app": raw, "error": "absolute app path does not exist"}
                 )
@@ -304,7 +304,7 @@ def audit_scenario_apps(root=ROOT):
                         "error": "relative app path escapes repo root",
                     }
                 )
-            elif not any(os.path.isfile(cand) for cand in candidates):
+            elif not any(os.path.isfile(cand) or os.path.isdir(cand) for cand in candidates):
                 errors.append(
                     {"scenario": rel, "app": raw, "error": "relative app path does not exist"}
                 )

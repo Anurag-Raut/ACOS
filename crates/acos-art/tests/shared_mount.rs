@@ -278,12 +278,12 @@ fn controller_process() {
     };
     let session = Session::new().unwrap();
     session.run_controller();
-    let _guest = session.guest(&format!(
+    let guest = session.guest(&format!(
         "cd {VOLUME}/Download; echo old > read; exec 7<read 8<>write; echo new >&8; \
          while :; do head -c 33554432 /dev/zero > big; cat big > /dev/null; done & \
          sleep 1000"
     ));
-    let held = descriptors_named(&format!("{VOLUME}/Download/"), 2);
+    let held = descriptors_named(&guest, &format!("{VOLUME}/Download/"), 2);
     let device = {
         use std::os::unix::fs::MetadataExt;
         libc::minor(held[0].metadata().unwrap().dev())
@@ -300,7 +300,7 @@ fn controller_process() {
 
 /// Copies of the descriptors 7 and 8 of the first process that has them below
 /// `prefix`, the way they arrive in a binder call: the same open file.
-fn descriptors_named(prefix: &str, count: usize) -> Vec<std::fs::File> {
+fn descriptors_named(guest: &Child, prefix: &str, count: usize) -> Vec<std::fs::File> {
     use std::os::fd::FromRawFd;
     let end = Instant::now() + Duration::from_secs(10);
     while Instant::now() < end {
@@ -312,7 +312,7 @@ fn descriptors_named(prefix: &str, count: usize) -> Vec<std::fs::File> {
                 std::fs::read_link(format!("/proc/{pid}/fd/{fd}"))
                     .is_ok_and(|path| path.starts_with(prefix))
             });
-            if !named || !is_descendant(pid) {
+            if !named || !is_descendant(pid, guest.id() as i32) {
                 continue;
             }
             // SAFETY: plain system calls; each result is checked and then owned.
@@ -334,9 +334,9 @@ fn descriptors_named(prefix: &str, count: usize) -> Vec<std::fs::File> {
     panic!("no guest process has a file below {prefix}");
 }
 
-fn is_descendant(mut pid: i32) -> bool {
+fn is_descendant(mut pid: i32, ancestor: i32) -> bool {
     while pid > 1 {
-        if pid == std::process::id() as i32 {
+        if pid == ancestor {
             return true;
         }
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
@@ -451,7 +451,7 @@ fn a_write_through_a_shared_map_is_in_the_volume_after_the_unmap() {
     let mut guest = session.guest(&format!(
         "cd {VOLUME}/Download; echo old > read; echo old > write; exec 7<read 8<>write; sleep 1000"
     ));
-    let mut held = descriptors_named(&format!("{VOLUME}/Download/"), 2);
+    let mut held = descriptors_named(&guest, &format!("{VOLUME}/Download/"), 2);
     let file = held.pop().unwrap();
     // SAFETY: one page of a file that is longer than the write below.
     unsafe {

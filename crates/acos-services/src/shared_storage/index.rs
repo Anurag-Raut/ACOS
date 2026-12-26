@@ -658,7 +658,7 @@ fn sanitize_name(name: &str) -> String {
 
 /// `FileUtils.splitFileName`: a name whose extension does not say the MIME type
 /// keeps it as a part of the name and gets the extension of the MIME type.
-fn split_file_name(mime: &str, name: &str) -> (String, String) {
+pub(crate) fn split_file_name(mime: &str, name: &str) -> (String, String) {
     let extension = extension_of_mime(mime);
     match name.rsplit_once('.').filter(|(stem, _)| !stem.is_empty()) {
         Some((stem, own))

@@ -1,0 +1,99 @@
+version: 1
+name: webview-geolocation
+description: >-
+  Geolocation: setGeolocationEnabled, onGeolocationPermissionsShowPrompt/HidePrompt, GeolocationPermissions allow/clear/getOrigins/getAllowed, and real coordinates from the Session location module.
+app: fixtures/build/apps/webview-api-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+  - id: location
+    profile: scripted
+    config:
+      permissions: fine
+      initial: "none"
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 768
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webviewapi/.MainActivity
+      extras: {arm: geolocation}
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "geo ready"}}
+      timeout_ms: 20000
+  - service_ctl:
+      module: location
+      op: set_location
+      args: {lat: 37.4220, lng: -122.0841, accuracy: 4.0, provider: gps}
+  - tap:
+      selector: {text: {exact: "Geo Off"}}
+  - wait_for:
+      selector: {text: {contains: "off err 1"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Geo Deny"}}
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "geo prompt 1 https://cards.example.invalid"}
+      timeout_ms: 20000
+  - wait_for:
+      selector: {text: {contains: "deny err 1"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Geo Allow"}}
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "geo prompt 2 https://cards.example.invalid"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "geo origins 1 has=true"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "geo allowed true"}
+      timeout_ms: 20000
+  - wait_for:
+      selector: {text: {contains: "allow ok 37.4220,-122.0841"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Geo Preallow"}}
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "geo cleared allowed=false"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "geo preallowed=true"}
+      timeout_ms: 20000
+  - wait_for:
+      selector: {text: {contains: "pre ok 37.4220,-122.0841"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Geo Hide"}}
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "geo prompt 3 https://cards.example.invalid"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "geo hide prompt"}
+      timeout_ms: 20000
+  - wait_for:
+      selector: {text: {contains: "left"}}
+      timeout_ms: 20000

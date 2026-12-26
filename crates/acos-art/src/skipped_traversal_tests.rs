@@ -41,6 +41,33 @@
         assert!(!gate.expired(t0 + Duration::from_secs(10), None, 0));
     }
 
+    /// A visible window whose own pre-draw listener postpones the draw (a
+    /// splash screen or async startup) is app work, not a visibility failure:
+    /// the short budget must not kill it; the normal startup deadline bounds it.
+    #[test]
+    fn an_app_postponed_predraw_draw_is_not_the_short_visibility_budget() {
+        let mut gate = SkippedTraversalFrameBudget::new(SKIPPED_TRAVERSAL_NO_FRAME_BUDGET);
+        let t0 = Instant::now();
+        for skip in [
+            "traversal:predraw_lg5",
+            "traversal:cancel_sync",
+            "draw:screen_off",
+        ] {
+            assert!(!gate.expired(t0, Some(skip), 0), "{skip}");
+            assert!(
+                !gate.expired(t0 + Duration::from_secs(30), Some(skip), 0),
+                "{skip} is not bounded by the short visibility budget"
+            );
+        }
+        let t1 = t0 + Duration::from_secs(31);
+        let visibility = Some("traversal:view_not_visible");
+        assert!(!gate.expired(t1, visibility, 0));
+        assert!(
+            gate.expired(t1 + SKIPPED_TRAVERSAL_NO_FRAME_BUDGET, visibility, 0),
+            "a visibility skip still expires on the short budget"
+        );
+    }
+
     /// The bound is at least two 60 Hz frames and never longer than the guest's
     /// own post-resume readiness deadline (`sResumeReadyMs` = 2 s).
     #[test]

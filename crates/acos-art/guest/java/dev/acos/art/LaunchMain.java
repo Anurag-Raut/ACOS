@@ -5,10 +5,16 @@ import android.app.Instrumentation;
 import android.content.ComponentName;
 import android.content.pm.ApplicationInfo;
 import android.content.res.Configuration;
+import android.graphics.Path;
+import android.graphics.RectF;
 import android.os.Bundle;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.Parcel;
+import android.text.Layout;
+import android.text.Spanned;
+import android.text.style.ClickableSpan;
+import android.text.style.URLSpan;
 import android.view.View;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityNodeProvider;
@@ -61,6 +67,8 @@ public final class LaunchMain {
     static String sPkg;
     static String sOut;
     static String sUntil = "application-created";
+    static boolean sSystemPropertiesRegistered;
+    static boolean sZygoteChild;
 
     /** `package/class` of the runner of an `am instrument` run, else null. */
     static String sInstrumentation;
@@ -116,6 +124,7 @@ public final class LaunchMain {
     static int sAppFlags = -1;
     /** W31: where `sAppFlags` came from (`manifest`, `env`, or `default`). */
     static String sAppFlagsSource = "default";
+    static int sTargetSdk = 34;
     /** P12: the agent's animation choice for this session (`ACOS_ANIMATIONS`). */
     static boolean sAnimationsRequested = true;
     static String sAnimationsRequestSource = "default";
@@ -247,6 +256,61 @@ public final class LaunchMain {
         }
     }
 
+    static void invokeZygoteHook(String name, Class<?>[] types, Object... args) throws Exception {
+        Class<?> hooks = Class.forName("dalvik.system.ZygoteHooks");
+        hooks.getMethod(name, types).invoke(null, args);
+    }
+
+    static void startArtDaemons() {
+        try {
+            Class<?> d = Class.forName("java.lang.Daemons");
+            java.lang.reflect.Method m = d.getDeclaredMethod("start");
+            m.setAccessible(true);
+            m.invoke(null);
+        } catch (Throwable t) {
+            System.out.println("ACOSLAUNCH WARN startArtDaemons: " + t);
+            System.out.flush();
+        }
+    }
+
+    static void maybeForkForTranslated() throws Exception {
+        if (sZygoteChild || !"1".equals(System.getenv("ACOSLAUNCH_TRANSLATED"))) return;
+        RenderNat.load();
+        invokeZygoteHook("preFork", new Class<?>[0]);
+        int pid = RenderNat.forkProcess();
+        if (pid < 0) {
+            throw new IllegalStateException("forkProcess -> " + pid);
+        }
+        if (pid > 0) {
+            try {
+                invokeZygoteHook("postForkCommon", new Class<?>[0]);
+            } catch (Throwable t) {
+                System.out.println("ACOSLAUNCH WARN parent postForkCommon: " + t);
+                System.out.flush();
+            }
+            int status = RenderNat.waitForChild(pid);
+            Runtime.getRuntime().halt(status);
+        }
+        int sysProps = RenderNat.register("register_android_os_SystemProperties");
+        if (sysProps != 1) {
+            throw new IllegalStateException("register_android_os_SystemProperties -> " + sysProps);
+        }
+        sSystemPropertiesRegistered = true;
+        int pre = RenderNat.armPreInitializeBridge("/data/app-data/" + sPkg);
+        if (pre != 1) {
+            throw new IllegalStateException("PreInitializeNativeBridge -> " + pre);
+        }
+        String isa = System.getenv("ACOSLAUNCH_INSTRUCTION_SET");
+        if (isa == null || isa.isEmpty()) isa = "arm64";
+        invokeZygoteHook("postForkChild",
+                new Class<?>[] {int.class, boolean.class, boolean.class, String.class},
+                0, Boolean.FALSE, Boolean.FALSE, isa);
+        invokeZygoteHook("postForkCommon", new Class<?>[0]);
+        startArtDaemons();
+        System.out.println("ACOSLAUNCH MARK arm-zygote-child isa=" + isa);
+        System.out.flush();
+    }
+
     public static void main(String[] args) {
         long t0 = System.currentTimeMillis();
         // Before any app code or app library, and after a Host Zygote fork: the
@@ -313,6 +377,13 @@ public final class LaunchMain {
         // default from the APK shape and forwards it; an explicit value from
         // the environment is clammped to a sane deadline.
         try {
+            String targetSdk = System.getenv("ACOSLAUNCH_TARGET_SDK");
+            if (targetSdk != null && targetSdk.trim().length() > 0) {
+                try {
+                    sTargetSdk = Integer.parseInt(targetSdk.trim());
+                } catch (NumberFormatException ignored) {
+                }
+            }
             String resume = System.getenv("ACOSLAUNCH_RESUME_MS");
             if (resume != null && resume.trim().length() > 0) {
                 long ms = Long.parseLong(resume.trim());
@@ -345,6 +416,23 @@ public final class LaunchMain {
                 }
             }
         } catch (Throwable ignored) {
+        }
+        try {
+            maybeForkForTranslated();
+            if ("1".equals(System.getenv("ACOSLAUNCH_TRANSLATED"))) {
+                int installed = RenderNat.installGuestFreeFunction();
+                if (installed != 1) {
+                    throw new IllegalStateException("installGuestFreeFunction -> " + installed);
+                }
+                System.out.println("ACOSLAUNCH MARK guest-free-function installed");
+                System.out.flush();
+            }
+        } catch (Throwable t) {
+            Throwable u = unwrap(t);
+            System.out.println("ACOSLAUNCH WARN arm-zygote failed: " + u);
+            u.printStackTrace(System.out);
+            System.out.flush();
+            Runtime.getRuntime().halt(1);
         }
         System.out.println("ACOSLAUNCH MARK resume-budget ms=" + sResumeMs
                 + " ready_ms=" + sResumeReadyMs);
@@ -1187,6 +1275,7 @@ public final class LaunchMain {
     /** P3b: wakeup for the probe thread, so a host request is not a 50 ms wait. */
     static final Object sProbeWake = new Object();
     static boolean sProbeRequested = false;
+    static boolean sProbeTextLayouts = false;
     /**
      * CR1FIX #20: count of host WINDOW commands the guest has finished
      * processing, and how many of those failed. Bumped only AFTER the new bounds
@@ -1301,6 +1390,9 @@ public final class LaunchMain {
 
     static final ConfigCmd sLocaleCmd = new ConfigCmd();
     static final ConfigCmd sDensityCmd = new ConfigCmd();
+    /** Null until the first `RELOAD`, so that other sessions report nothing about it. */
+    static volatile ConfigCmd sReloadCmd;
+    static volatile String sReloadResult = "null";
     static final ConfigCmd sThemeCmd = new ConfigCmd();
 
     static void timeCmdFinished(boolean failed, String error) {
@@ -2227,7 +2319,10 @@ public final class LaunchMain {
      * is not used: it is false between the first traversal and the first draw of
      * every new window, and the Session Controller never hides an app. When the current `Surface` is empty
      * and no draw is due, the screen still shows the last draw to an earlier
-     * `Surface`: the entry then names that frame and counts the replacements. A
+     * `Surface`: the entry then names that frame and counts the replacements. If
+     * this root has no recorded draw (the listeners missed the draw, or the
+     * current `Surface` never queued one), the entry leaves `surface_ns` at 0 and
+     * the controller binds the newest drawn UI layer of the window. A
      * window that this method cannot read
      * throws, so the sample carries no entries and never binds.
      */
@@ -2272,8 +2367,6 @@ public final class LaunchMain {
             replaced = surface - last.surface;
             queued = last.frame;
             since = last.sinceNs;
-        } else if (queued == 0) {
-            since = System.nanoTime();
         }
         return "{\"layer\":" + layer + ",\"content\":\"" + content + "\",\"queued\":" + queued
                 + ",\"pending\":" + pending + ",\"replaced\":" + replaced + ",\"surface_ns\":" + since + "}";
@@ -3169,6 +3262,24 @@ public final class LaunchMain {
                 + " handled=0x" + Integer.toHexString(handled)
                 + " activity=" + (activity == null ? "<none>" : activity.getClass().getName()));
         sDensityCmd.finish("density", "density_dpi=" + dpi, null);
+    }
+
+    /** `RELOAD`: swap a new build in, then acknowledge after the activities were recreated. */
+    static void applyReload(final java.io.File dir) {
+        if (sReloadCmd == null) sReloadCmd = new ConfigCmd();
+        try {
+            final HotReload.Result result = HotReload.apply(sThread, dir);
+            new android.os.Handler(Looper.getMainLooper()).post(new Runnable() {
+                @Override
+                public void run() {
+                    sReloadResult = result.json();
+                    sReloadCmd.finish("reload", sReloadResult, null);
+                }
+            });
+        } catch (Throwable t) {
+            t.printStackTrace(System.out);
+            sReloadCmd.finish("reload", "dir=" + dir, String.valueOf(unwrap(t)));
+        }
     }
 
     static void applyLocale(String want) {
@@ -4444,10 +4555,15 @@ public final class LaunchMain {
                     while ((line = reader.readLine()) != null) {
                         String word = line.trim();
                         if (word.equalsIgnoreCase("PROBE")
-                                || word.equalsIgnoreCase("PROBE RESET")) {
+                                || word.equalsIgnoreCase("PROBE RESET")
+                                || word.equalsIgnoreCase("PROBE LAYOUTS")
+                                || word.equalsIgnoreCase("PROBE RESET LAYOUTS")) {
                             synchronized (sProbeWake) {
-                                if (word.equalsIgnoreCase("PROBE RESET")) {
+                                if (word.toUpperCase().startsWith("PROBE RESET")) {
                                     sDirtyWindowReset = true;
+                                }
+                                if (word.toUpperCase().endsWith("LAYOUTS")) {
+                                    sProbeTextLayouts = true;
                                 }
                                 sProbeRequested = true;
                                 sProbeWake.notifyAll();
@@ -4500,6 +4616,14 @@ public final class LaunchMain {
                                 @Override
                                 public void run() {
                                     applyTheme(want);
+                                }
+                            });
+                        } else if (word.startsWith("RELOAD ")) {
+                            final java.io.File dir = new java.io.File(word.substring(7));
+                            main.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    applyReload(dir);
                                 }
                             });
                         } else if (word.toUpperCase().startsWith("LOCALE")) {
@@ -5017,6 +5141,11 @@ public final class LaunchMain {
 
     static void emitProbe(Object activity, long seq, String cause) throws Throwable {
         long probeStart = System.nanoTime();
+        final boolean includeTextLayouts;
+        synchronized (sProbeWake) {
+            includeTextLayouts = sProbeTextLayouts;
+            sProbeTextLayouts = false;
+        }
         if (sDirtyWindowReset) {
             sDirtyWindowReset = false;
             sRecentDirtyRegions.clear();
@@ -5034,6 +5163,8 @@ public final class LaunchMain {
         final int rotationAtSample = sRotation;
         final String localeCmd = sLocaleCmd.json();
         final String densityCmd = sDensityCmd.json();
+        final String reloadCmd = sReloadCmd == null ? ""
+                : ",\"reload_cmd\":" + sReloadCmd.json() + ",\"reload\":" + sReloadResult;
         final String themeCmd = sThemeCmd.json();
         Object window = activity.getClass().getMethod("getWindow").invoke(activity);
         Object decor = window.getClass().getMethod("getDecorView").invoke(window);
@@ -5112,7 +5243,8 @@ public final class LaunchMain {
                 walk.prepareOccluded(walk.layout.size());
                 markOcclusionTree(root, 0, origin, java.util.Collections.<int[]>emptyList(),
                         true, walk);
-                appendViewJson(root, one, budget, truncated, label, origin, walk);
+                appendViewJson(root, one, budget, truncated, label, origin, walk,
+                        includeTextLayouts);
             } catch (Throwable t) {
                 // A probe must never disturb the app; skip one bad window, but
                 // say which window failed and why (W36).
@@ -5137,7 +5269,8 @@ public final class LaunchMain {
                 walk.prepareOccluded(walk.layout.size());
                 markOcclusionTree((View) decor, 0, origin, java.util.Collections.<int[]>emptyList(),
                         true, walk);
-                appendViewJson((View) decor, one, budget, truncated, "main", origin, walk);
+                appendViewJson((View) decor, one, budget, truncated, "main", origin, walk,
+                        includeTextLayouts);
             } catch (Throwable t) {
                 probeError("decor-fallback", seq, "main", t);
                 return;
@@ -5174,6 +5307,9 @@ public final class LaunchMain {
         } catch (Throwable ignored) {
         }
         j.append(",\"activity\":\"").append(jesc(activityName)).append('"');
+        if (includeTextLayouts) {
+            j.append(",\"text_layouts\":true");
+        }
         if (sControlSession != null && !sControlSession.isEmpty()) {
             j.append(",\"session\":\"").append(jesc(sControlSession)).append('"');
         }
@@ -5187,6 +5323,7 @@ public final class LaunchMain {
                 .append(",\"error\":\"").append(jesc(timeCmdError)).append("\"}")
                 .append(",\"locale_cmd\":").append(localeCmd)
                 .append(",\"density_cmd\":").append(densityCmd)
+                .append(reloadCmd)
                 .append(",\"theme_cmd\":").append(themeCmd)
                 .append(",\"rotation\":").append(rotationAtSample)
                 .append(",\"rotation_cmd\":{\"done\":").append(rotationCmdDone)
@@ -6395,8 +6532,222 @@ public final class LaunchMain {
                 ? java.util.Collections.<int[]>emptyList() : covers.subtree;
     }
 
+    static boolean appendTextLayoutBox(StringBuilder boxes, boolean[] first, String kind,
+            float l, float t, float r, float b, float baseX, float baseY,
+            int clipL, int clipT, int clipR, int clipB, String text, String url) {
+        int left = (int) Math.floor(baseX + l);
+        int top = (int) Math.floor(baseY + t);
+        int right = (int) Math.ceil(baseX + r);
+        int bottom = (int) Math.ceil(baseY + b);
+        if (left < clipL) left = clipL;
+        if (top < clipT) top = clipT;
+        if (right > clipR) right = clipR;
+        if (bottom > clipB) bottom = clipB;
+        if (right <= left || bottom <= top) return false;
+        if (!first[0]) boxes.append(',');
+        first[0] = false;
+        boxes.append("{\"kind\":\"").append(kind).append('"')
+                .append(",\"bounds\":\"[").append(left).append(',').append(top).append("][")
+                .append(right).append(',').append(bottom).append("]\"")
+                .append(",\"text\":\"").append(jesc(text == null ? "" : text)).append('"');
+        if (url != null && !url.isEmpty()) {
+            boxes.append(",\"url\":\"").append(jesc(url)).append('"');
+        }
+        boxes.append('}');
+        return true;
+    }
+
+    static void appendTextLayoutBoxes(TextView tv, StringBuilder out, int[] screen,
+            int[] visibleRect) {
+        Layout layout = tv.getLayout();
+        if (layout == null) return;
+        CharSequence raw = layout.getText();
+        if (raw == null) raw = tv.getText();
+        if (raw == null) return;
+        int len = raw.length();
+        if (len == 0) return;
+        int cpLeft = tv.getCompoundPaddingLeft();
+        int cpTop = tv.getCompoundPaddingTop();
+        int cpRight = tv.getCompoundPaddingRight();
+        int cpBottom = tv.getCompoundPaddingBottom();
+        int extTop = tv.getExtendedPaddingTop();
+        int extBottom = tv.getExtendedPaddingBottom();
+        int scrollX = tv.getScrollX();
+        int scrollY = tv.getScrollY();
+        int width = tv.getWidth();
+        int height = tv.getHeight();
+        int vspace = height - cpBottom - cpTop;
+        int maxScrollY = layout.getHeight() - vspace;
+        int drawL = screen[0] + cpLeft;
+        int drawR = screen[0] + width - cpRight;
+        int drawT = screen[1] + (scrollY == 0 ? 0 : extTop);
+        int drawB = screen[1] + height - (scrollY == maxScrollY ? 0 : extBottom);
+        int clipL = Math.max(drawL, visibleRect[0]);
+        int clipT = Math.max(drawT, visibleRect[1]);
+        int clipR = Math.min(drawR, visibleRect[2]);
+        int clipB = Math.min(drawB, visibleRect[3]);
+        if (clipR <= clipL || clipB <= clipT) return;
+        float baseX = screen[0] + cpLeft - scrollX;
+        float baseY = screen[1] + tv.getTotalPaddingTop() - scrollY;
+        int[] starts = new int[64];
+        int[] ends = new int[64];
+        int stored = 0;
+        int total = 0;
+        int pStart = 0;
+        for (int i = 0; i <= len; i++) {
+            if (i == len || raw.charAt(i) == '\n') {
+                int end = i;
+                while (end > pStart && raw.charAt(end - 1) == '\r') end--;
+                if (end > pStart) {
+                    total++;
+                    if (stored < 64) {
+                        starts[stored] = pStart;
+                        ends[stored] = end;
+                        stored++;
+                    }
+                }
+                pStart = i + 1;
+            }
+        }
+        StringBuilder boxes = new StringBuilder();
+        boolean[] first = new boolean[]{true};
+        int lineCount = layout.getLineCount();
+        if (total >= 2) {
+            for (int i = 0; i < stored; i++) {
+                int start = starts[i];
+                int end = ends[i];
+                int firstLine = layout.getLineForOffset(start);
+                int lastLine = layout.getLineForOffset(end - 1);
+                if (firstLine < 0) firstLine = 0;
+                if (lastLine >= lineCount) lastLine = lineCount - 1;
+                float l = Float.MAX_VALUE;
+                float t = Float.MAX_VALUE;
+                float r = -Float.MAX_VALUE;
+                float b = -Float.MAX_VALUE;
+                boolean any = false;
+                for (int line = firstLine; line <= lastLine; line++) {
+                    float ll = layout.getLineLeft(line);
+                    float lr = layout.getLineRight(line);
+                    if (lr < ll) {
+                        float swap = ll;
+                        ll = lr;
+                        lr = swap;
+                    }
+                    float lt = layout.getLineTop(line);
+                    float lb = layout.getLineBottom(line);
+                    if (lr > ll && lb > lt) {
+                        if (ll < l) l = ll;
+                        if (lr > r) r = lr;
+                        if (lt < t) t = lt;
+                        if (lb > b) b = lb;
+                        any = true;
+                    }
+                }
+                if (any) {
+                    String text = raw.subSequence(start, end).toString();
+                    appendTextLayoutBox(boxes, first, "paragraph", l, t, r, b,
+                            baseX, baseY, clipL, clipT, clipR, clipB, text, "");
+                }
+            }
+        }
+        if (raw instanceof Spanned) {
+            Spanned spanned = (Spanned) raw;
+            ClickableSpan[] spans = null;
+            try {
+                spans = spanned.getSpans(0, len, ClickableSpan.class);
+            } catch (Throwable ignored) {
+            }
+            int links = 0;
+            if (spans != null) {
+                for (int si = 0; si < spans.length && links < 64; si++) {
+                    ClickableSpan span = spans[si];
+                    if (span == null) continue;
+                    int s = spanned.getSpanStart(span);
+                    int e = spanned.getSpanEnd(span);
+                    if (s < 0) s = 0;
+                    if (e > len) e = len;
+                    if (s >= len || e <= s) continue;
+                    String linkText = raw.subSequence(s, e).toString();
+                    String url = "";
+                    if (span instanceof URLSpan) {
+                        try {
+                            String u = ((URLSpan) span).getURL();
+                            if (u != null) url = u;
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    int firstLine = layout.getLineForOffset(s);
+                    int lastLine = layout.getLineForOffset(e - 1);
+                    if (firstLine < 0) firstLine = 0;
+                    if (lastLine >= lineCount) lastLine = lineCount - 1;
+                    for (int line = firstLine; line <= lastLine && links < 64; line++) {
+                        int lineStart = layout.getLineStart(line);
+                        int lineEnd = layout.getLineEnd(line);
+                        int visibleEnd = layout.getLineVisibleEnd(line);
+                        int segStart = Math.max(s, lineStart);
+                        int segEnd = Math.min(e, lineEnd);
+                        if (visibleEnd < segEnd) segEnd = visibleEnd;
+                        if (segEnd <= segStart) continue;
+                        float lineL = layout.getLineLeft(line);
+                        float lineR = layout.getLineRight(line);
+                        if (lineR < lineL) {
+                            float swap = lineL;
+                            lineL = lineR;
+                            lineR = swap;
+                        }
+                        float lineT = layout.getLineTop(line);
+                        float lineB = layout.getLineBottom(line);
+                        float l = 0f;
+                        float t = 0f;
+                        float r = 0f;
+                        float b = 0f;
+                        boolean hasPath = false;
+                        try {
+                            Path path = new Path();
+                            layout.getSelectionPath(segStart, segEnd, path);
+                            RectF rf = new RectF();
+                            path.computeBounds(rf, true);
+                            if (rf.right > rf.left && rf.bottom > rf.top) {
+                                l = rf.left;
+                                t = rf.top;
+                                r = rf.right;
+                                b = rf.bottom;
+                                hasPath = true;
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        if (!hasPath) {
+                            float x1 = layout.getPrimaryHorizontal(segStart);
+                            float x2 = layout.getPrimaryHorizontal(segEnd);
+                            l = Math.min(x1, x2);
+                            r = Math.max(x1, x2);
+                            t = lineT;
+                            b = lineB;
+                            if (r <= l) {
+                                l = lineL;
+                                r = lineR;
+                            }
+                        }
+                        if (l < lineL) l = lineL;
+                        if (r > lineR) r = lineR;
+                        if (t < lineT) t = lineT;
+                        if (b > lineB) b = lineB;
+                        if (r <= l || b <= t) continue;
+                        if (appendTextLayoutBox(boxes, first, "link", l, t, r, b,
+                                baseX, baseY, clipL, clipT, clipR, clipB, linkText, url)) {
+                            links++;
+                        }
+                    }
+                }
+            }
+        }
+        if (boxes.length() > 0) {
+            out.append(",\"text_boxes\":[").append(boxes).append(']');
+        }
+    }
+
     static void appendViewJson(View v, StringBuilder out, int[] budget, boolean[] truncated,
-            String window, int[] rootOrigin, OcclusionWalk occluded) {
+            String window, int[] rootOrigin, OcclusionWalk occluded, boolean textLayouts) {
         if (budget[0]-- <= 0) {
             truncated[0] = true;
             return;
@@ -6443,8 +6794,10 @@ public final class LaunchMain {
         boolean password = false;
         boolean fromNode = false;
         boolean passwordUnknown = false;
+        AccessibilityNodeInfo accessibilityNode = null;
         try {
             AccessibilityNodeInfo info = v.createAccessibilityNodeInfo();
+            accessibilityNode = info;
             if (info != null) {
                 CharSequence cs = info.getText();
                 text = cs == null ? "" : cs.toString();
@@ -6593,8 +6946,20 @@ public final class LaunchMain {
                 .append(",\"focused\":").append(focused)
                 .append(",\"checked\":").append(checked)
                 .append(",\"selected\":").append(selected);
+        if (textLayouts) {
+            String testId = reactTestId(v, accessibilityNode);
+            if (!testId.isEmpty()) {
+                out.append(",\"test_id\":\"").append(jesc(testId)).append('"');
+            }
+        }
         if (v instanceof android.webkit.WebView) {
             out.append(",\"webview\":true");
+        }
+        if (textLayouts && v instanceof TextView && !password && hasVisibleRect && visible) {
+            try {
+                appendTextLayoutBoxes((TextView) v, out, screen, visibleRect);
+            } catch (Throwable ignored) {
+            }
         }
         StringBuilder kids = new StringBuilder();
         boolean first = true;
@@ -6610,7 +6975,8 @@ public final class LaunchMain {
                     break;
                 }
                 StringBuilder one = new StringBuilder();
-                appendViewJson(child, one, budget, truncated, window, rootOrigin, occluded);
+                appendViewJson(child, one, budget, truncated, window, rootOrigin, occluded,
+                        textLayouts);
                 if (one.length() == 0) continue;
                 if (!first) kids.append(',');
                 kids.append(one);
@@ -6797,6 +7163,37 @@ public final class LaunchMain {
             out.append(",\"virtual\":true");
         }
         out.append('}');
+    }
+
+    static String reactTestId(View v, AccessibilityNodeInfo info) {
+        if (v == null) return "";
+        int reactId = 0;
+        try {
+            android.content.res.Resources res = v.getResources();
+            android.content.Context ctx = v.getContext();
+            if (res != null && ctx != null) {
+                reactId = res.getIdentifier("react_test_id", "id", ctx.getPackageName());
+            }
+        } catch (Throwable ignored) {
+        }
+        if (reactId != 0) {
+            try {
+                Object tag = v.getTag(reactId);
+                if (tag instanceof String) {
+                    String text = (String) tag;
+                    if (text != null && !text.isEmpty()) return text;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        try {
+            if (info != null) {
+                String name = info.getViewIdResourceName();
+                if (name != null && !name.isEmpty() && !name.contains(":id/")) return name;
+            }
+        } catch (Throwable ignored) {
+        }
+        return "";
     }
 
     static String jesc(String s) {
@@ -8157,6 +8554,7 @@ public final class LaunchMain {
                 "register_com_android_internal_os_ClassLoaderFactory",
                 "register_android_util_Log",
                 "register_android_util_EventLog",
+                "register_android_os_Debug",
                 "register_android_os_SystemProperties",
                 "register_android_os_SystemClock",
                 "register_android_os_Trace",
@@ -8328,6 +8726,10 @@ public final class LaunchMain {
                 "register_android_view_TextureView"};
         StringBuilder missing = new StringBuilder();
         for (String n : names) {
+            if (sSystemPropertiesRegistered
+                    && n.equals("register_android_os_SystemProperties")) {
+                continue;
+            }
             int rc;
             try {
                 rc = RenderNat.register(n);
@@ -8365,7 +8767,9 @@ public final class LaunchMain {
             for (String n : new String[] {
                     "register_android_opengl_jni_EGL14",
                     "register_android_opengl_jni_EGL15",
-                    "register_android_opengl_jni_GLES20"}) {
+                    "register_android_opengl_jni_GLES20",
+                    "register_com_google_android_gles_jni_EGLImpl",
+                    "register_com_google_android_gles_jni_GLImpl"}) {
                 int rc;
                 try {
                     rc = RenderNat.register(n);
@@ -8480,7 +8884,24 @@ public final class LaunchMain {
         // `nativeLibraryDir`); `LoadedApk` adds it to the class loader's
         // native search path. An empty directory is bound too, so the path
         // always exists for apps without native code.
-        ai.nativeLibraryDir = "/data/app-lib/x86_64";
+        String nativeLibraryDir = System.getenv("ACOSLAUNCH_NATIVE_LIB_DIR");
+        if (nativeLibraryDir == null || nativeLibraryDir.isEmpty()) {
+            nativeLibraryDir = "/data/app-lib/x86_64";
+        }
+        String nativeLibraryRootDir = System.getenv("ACOSLAUNCH_NATIVE_LIB_ROOT_DIR");
+        if (nativeLibraryRootDir == null || nativeLibraryRootDir.isEmpty()) {
+            nativeLibraryRootDir = "/data/app-lib";
+        }
+        String requiresIsa = System.getenv("ACOSLAUNCH_NATIVE_LIB_REQUIRES_ISA");
+        String primaryAbi = System.getenv("ACOSLAUNCH_PRIMARY_ABI");
+        if (primaryAbi != null && primaryAbi.isEmpty()) {
+            primaryAbi = null;
+        }
+        ai.nativeLibraryDir = nativeLibraryDir;
+        set(ai, "nativeLibraryRootDir", nativeLibraryRootDir);
+        set(ai, "nativeLibraryRootRequiresIsa", Boolean.valueOf(!"0".equals(requiresIsa)));
+        set(ai, "primaryCpuAbi", primaryAbi);
+        set(ai, "secondaryCpuAbi", null);
         // W17: the APK's own Application class. Empty here means the base
         // `android.app.Application` (the platform default), which is what the
         // guest ran for every APK before this line existed.
@@ -8497,7 +8918,7 @@ public final class LaunchMain {
         ai.processName = sPkg;
         ai.uid = android.os.Process.myUid();
         ai.minSdkVersion = 26;
-        ai.targetSdkVersion = 34;
+        ai.targetSdkVersion = sTargetSdk;
         // W31: the flags `PackageParser.parseBaseApplication` derives from the
         // manifest (`acos-apk::manifest::Manifest::application_flags`), plus
         // PMS's post-install `FLAG_INSTALLED`. The host supplies them; before
@@ -8534,11 +8955,73 @@ public final class LaunchMain {
         // `getApplicationInfo(GET_META_DATA)` from.
         String appMeta = System.getenv("ACOSLAUNCH_APP_META");
         if (appMeta != null) ai.metaData = metaBundle(appMeta);
+        applySplitAppInfo(ai);
         set(ai, "compileSdkVersion", 34);
         set(ai, "appComponentFactory", "android.app.AppComponentFactory");
         set(ai, "enabled", Boolean.TRUE);
         set(ai, "enabledSetting", 0);
         return ai;
+    }
+
+    static void applySplitAppInfo(ApplicationInfo ai) throws Throwable {
+        String rawNames = System.getenv("ACOSLAUNCH_SPLIT_NAMES");
+        String rawDirs = System.getenv("ACOSLAUNCH_SPLIT_DIRS");
+        if (rawNames == null || rawNames.length() == 0 || rawDirs == null || rawDirs.length() == 0) {
+            return;
+        }
+        String[] splitNames = rawNames.split(",", -1);
+        String[] splitDirs = rawDirs.split(":", -1);
+        if (splitNames.length == 0 || splitNames.length != splitDirs.length) {
+            return;
+        }
+        ai.splitNames = splitNames;
+        ai.splitSourceDirs = splitDirs;
+        ai.splitPublicSourceDirs = splitDirs;
+        String[] splitLoaders = new String[splitNames.length];
+        String rawLoaders = System.getenv("ACOSLAUNCH_SPLIT_CLASSLOADERS");
+        if (rawLoaders != null) {
+            String[] parts = rawLoaders.split(",", -1);
+            for (int i = 0; i < splitLoaders.length && i < parts.length; i++) {
+                splitLoaders[i] = parts[i].length() == 0 ? null : parts[i];
+            }
+        }
+        set(ai, "splitClassLoaderNames", splitLoaders);
+        if ("1".equals(System.getenv("ACOSLAUNCH_ISOLATED_SPLITS"))) {
+            int pf = ((Integer) get(ai, "privateFlags")).intValue();
+            set(ai, "privateFlags", pf | (1 << 15));
+            String rawDeps = System.getenv("ACOSLAUNCH_SPLIT_DEPS");
+            android.util.SparseArray<int[]> deps = new android.util.SparseArray<int[]>();
+            if (rawDeps != null && rawDeps.length() > 0) {
+                for (String entry : rawDeps.split(";")) {
+                    int eq = entry.indexOf('=');
+                    if (eq <= 0) continue;
+                    int key = Integer.parseInt(entry.substring(0, eq));
+                    String rhs = entry.substring(eq + 1);
+                    String[] nums = rhs.length() == 0 ? new String[0] : rhs.split(",");
+                    int[] arr = new int[nums.length];
+                    for (int i = 0; i < nums.length; i++) {
+                        arr[i] = Integer.parseInt(nums[i]);
+                    }
+                    deps.put(key, arr);
+                }
+            }
+            set(ai, "splitDependencies", deps);
+        }
+    }
+
+    static String componentSplitName(String className) {
+        if (className == null || className.length() == 0) return null;
+        String table = System.getenv("ACOSLAUNCH_COMPONENT_SPLITS");
+        if (table == null || table.length() == 0) return null;
+        for (String entry : table.split(";")) {
+            int eq = entry.lastIndexOf('=');
+            if (eq <= 0) continue;
+            if (entry.substring(0, eq).equals(className)) {
+                String value = entry.substring(eq + 1);
+                return value.length() == 0 ? null : value;
+            }
+        }
+        return null;
     }
 
     /**
@@ -8901,6 +9384,7 @@ public final class LaunchMain {
                 pi.exported = "1".equals(f[3]);
                 pi.grantUriPermissions = f.length > 4 && "1".equals(f[4]);
                 pi.processName = sPkg;
+                pi.splitName = componentSplitName(pi.name);
                 pi.applicationInfo = providerAi;
                 pi.enabled = true;
                 int initOrder = 0;
@@ -9223,6 +9707,10 @@ public final class LaunchMain {
         Object ai = cls.getDeclaredConstructor().newInstance();
         setFieldForce(cls, ai, "applicationInfo", appInfo);
         setFieldForce(cls, ai, "name", activity);
+        String splitName = componentSplitName(activity);
+        if (splitName != null) {
+            setFieldForce(cls, ai, "splitName", splitName);
+        }
         setFieldForce(cls, ai, "packageName", sPkg);
         setFieldForce(cls, ai, "taskAffinity", sPkg);
         boolean first = activity.equals(sActivity);

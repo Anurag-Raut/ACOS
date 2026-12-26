@@ -1,0 +1,59 @@
+version: 1
+name: keyboard-landscape
+description: >-
+  In landscape at 1080x2400 and 420 dpi, the IME is 686 px tall, starts to the
+  right of the side status bar, moves the bottom field above it, and blocks
+  taps in the keyboard area.
+app: fixtures/build/apps/text-input.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 180000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.textinput/.MainActivity
+      intent_action: dev.acos.fixtures.textinput.ACTION_KEYBOARD_RESIZE
+      clear_state: true
+  - rotate: {orientation: landscape}
+  - tap:
+      selector: {id: kb_field}
+  - wait_for:
+      selector:
+        id: kb_status
+        text:
+          exact: "mode=resize ime=true ime_bottom=686 field_y=337 field_moved=true button_y=455 button_moved=true decor_y=0 decor_resized=false pan_moved=false visible_bottom=394 ime_top=394 covered=true clicks=0"
+      timeout_ms: 10000
+  - assert_visible:
+      selector: {id: kb_field}
+      bounds: [170, 337, 2358, 455]
+  - assert_text:
+      selector: {id: kb_button, include_invisible: true}
+      text: {exact: "Bottom button"}
+      bounds: [170, 455, 2358, 576]
+  - assert_not_visible:
+      selector: {id: kb_button}
+  - assert_region:
+      x: 128
+      y: 394
+      w: 952
+      h: 686
+      min_distinct_colors: 4
+      max_distinct_colors: 4
+  - tap:
+      x: 1200
+      y: 800
+      settle: content
+      settle_timeout_ms: 8000
+      expect_change: false
+  - assert_text:
+      selector: {id: kb_status}
+      text: {contains: "covered=true clicks=0"}
+  - assert_log:
+      tag: AcosKeyboard
+      since_previous_step: false
+      patterns:
+        - "mode=resize ime=true ime_bottom=686"
+  - assert_no_crash: {}

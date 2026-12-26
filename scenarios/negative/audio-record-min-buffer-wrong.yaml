@@ -1,6 +1,6 @@
 version: 1
 name: audio-record-min-buffer-wrong
-description: "NEGATIVE: expecting a positive AudioRecord.getMinBufferSize result on the default path must fail with ASSERTION_FAILED."
+description: "NEGATIVE: expecting AudioRecord.getMinBufferSize to return -2 on the default path must fail with ASSERTION_FAILED."
 app: fixtures/build/apps/compat-calls-probe.apk
 engine: art
 fallback: forbid
@@ -22,4 +22,4 @@ steps:
       timeout_ms: 20000
   - assert_text:
       selector: {id: tasks_report}
-      text: {exact: "audiorecord min_buf=1280"}
+      text: {exact: "audiorecord min_buf=-2"}

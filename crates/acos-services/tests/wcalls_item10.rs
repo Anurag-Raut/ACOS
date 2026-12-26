@@ -74,6 +74,7 @@ fn setup() -> (ServiceHost, Arc<Mutex<AtmsState>>, BinderId) {
             providers: Vec::new(),
             disabled: Default::default(),
             target_sdk: None,
+            component_splits: Default::default(),
         });
         db.packages.push(PackageRecord {
             package: PACKAGE_B.into(),
@@ -84,6 +85,7 @@ fn setup() -> (ServiceHost, Arc<Mutex<AtmsState>>, BinderId) {
             providers: Vec::new(),
             disabled: Default::default(),
             target_sdk: None,
+            component_splits: Default::default(),
         });
         s.ams.manifests = db;
         s.process_started(0, PACKAGE_A, UID_A as i32, PID_A);

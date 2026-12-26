@@ -1,0 +1,57 @@
+version: 1
+name: split-lab
+description: >-
+  Run a split APK package (base + resource/asset split + x86_64 native split +
+  feature split with its own Activity and DEX) and verify resources, assets,
+  JNI, PackageInfo/ApplicationInfo split metadata, and launching the feature
+  Activity.
+app: fixtures/build/apps/split-lab/base.apk
+splits:
+  - fixtures/build/apps/split-lab/split_config.res.apk
+  - fixtures/build/apps/split-lab/split_config.x86_64.apk
+  - fixtures/build/apps/split-lab/split_feature.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+animations: off
+expectation: pass
+budgets:
+  memory_mib: 1536
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.splitlab/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: status_res}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status_res}
+      text: {contains: "res=RES_FROM_SPLIT_OK"}
+  - assert_text:
+      selector: {id: status_asset}
+      text: {exact: "asset=ASSET_FROM_SPLIT_OK"}
+  - assert_text:
+      selector: {id: status_jni}
+      text: {exact: "jni=JNI_OK_X86_64"}
+  - assert_text:
+      selector: {id: status_splits}
+      text: {contains: "dirs=3"}
+  - assert_text:
+      selector: {id: status_comp}
+      text: {exact: "feature_split=feature"}
+  - tap:
+      selector: {id: open_feature}
+  - wait_for:
+      selector: {text: {contains: "FEATURE_ACTIVITY_OK"}}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {text: {contains: "FEATURE_ACTIVITY_OK"}}
+      text: {exact: "FEATURE_ACTIVITY_OK res=FEATURE_RES_OK split=feature isolated=false"}
+  - assert_no_crash: {}

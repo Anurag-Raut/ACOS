@@ -21,7 +21,7 @@ steps:
       intent_action: dev.acos.fixtures.textinput.ACTION_IME_VISIBILITY_PROBE
       clear_state: true
   - wait_for:
-      selector: {id: ime_status, text: {exact: "phase=visible_editor ime=true bottom=126"}}
+      selector: {id: ime_status, text: {exact: "phase=visible_editor ime=true bottom=820"}}
       timeout_ms: 15000
   - tap:
       selector: {id: ime_next}
@@ -31,7 +31,7 @@ steps:
   - tap:
       selector: {id: ime_next}
   - wait_for:
-      selector: {id: ime_status, text: {exact: "phase=resize_auto ime=true bottom=126"}}
+      selector: {id: ime_status, text: {exact: "phase=resize_auto ime=true bottom=820"}}
       timeout_ms: 15000
   - tap:
       selector: {id: ime_next}
@@ -41,16 +41,16 @@ steps:
   - tap:
       selector: {id: edit}
   - wait_for:
-      selector: {id: message, text: {exact: "phase=dialog ime=true bottom=2274 moved=true"}}
+      selector: {id: message, text: {exact: "phase=dialog ime=true bottom=1517 moved=true"}}
       timeout_ms: 15000
   - assert_log:
       tag: AcosImeVis
       since_previous_step: false
       ordered: true
       patterns:
-        - "phase=visible_editor ime=true bottom=126"
+        - "phase=visible_editor ime=true bottom=820"
         - "phase=visible_no_editor ime=false bottom=0"
-        - "phase=resize_auto ime=true bottom=126"
+        - "phase=resize_auto ime=true bottom=820"
         - "phase=dialog ime=false bottom=2337 moved=false"
-        - "phase=dialog ime=true bottom=2274 moved=true"
+        - "phase=dialog ime=true bottom=1517 moved=true"
   - assert_no_crash: {}

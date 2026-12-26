@@ -805,6 +805,7 @@ pub struct ProcessRecord {
     pub uid: i32,
     /// Package name.
     pub package_name: String,
+    pub process_name: String,
     /// `IApplicationThread` binder.
     pub app_thread: Option<u64>,
     /// `attachApplication` seq.
@@ -910,6 +911,7 @@ impl std::fmt::Debug for ProcessDeathHook {
 pub struct AtmsState {
     /// Process records, one per app process tag (MPROC4 step 3b).
     pub processes: Vec<ProcessRecord>,
+    pub process_names: std::collections::BTreeMap<u32, String>,
     /// Activity records (V1: one).
     pub activities: Vec<ActivityRecord>,
     /// Saved state reported by `activityStopped`, keyed by activity token.
@@ -1060,8 +1062,8 @@ pub struct AtmsState {
     /// (`mSupportsPictureInPicture`); the `multiwindow` module toggles it at
     /// attach/detach.
     pub supports_picture_in_picture: bool,
-    /// Picture-in-picture params, pinned task and queued window commands.
     pub pip: PipState,
+    pub gl_es_version: i32,
 }
 
 impl AtmsState {
@@ -1070,6 +1072,7 @@ impl AtmsState {
     pub fn new() -> Self {
         Self {
             processes: Vec::new(),
+            process_names: std::collections::BTreeMap::new(),
             activities: Vec::new(),
             saved_instance_states: std::collections::BTreeMap::new(),
             events: Vec::new(),
@@ -1117,6 +1120,7 @@ impl AtmsState {
             wms: None,
             supports_picture_in_picture: false,
             pip: PipState::default(),
+            gl_es_version: 0x0003_0000,
         }
     }
 
@@ -1384,7 +1388,15 @@ impl AtmsState {
     /// pending launch of an Activity started in the running process). A name
     /// the record already carries is the record's: a second seed never
     /// contradicts it.
+    pub fn note_process_name(&mut self, tag: u32, name: &str) {
+        self.process_names.insert(tag, name.to_string());
+        if let Some(process) = self.processes.iter_mut().find(|p| p.tag == tag) {
+            process.process_name = name.to_string();
+        }
+    }
+
     pub fn process_started(&mut self, tag: u32, package: &str, uid: i32, pid: i32) {
+        let mapped_name = self.process_names.get(&tag).cloned();
         if let Some(existing) = self.process_mut(tag) {
             if pid != 0 {
                 existing.pid = pid;
@@ -1395,13 +1407,22 @@ impl AtmsState {
             if existing.package_name.is_empty() && !package.is_empty() {
                 existing.package_name = package.to_string();
             }
+            if existing.process_name.is_empty() {
+                existing.process_name = mapped_name.unwrap_or_else(|| package.to_string());
+            }
             return;
         }
+        let process_name = self
+            .process_names
+            .get(&tag)
+            .cloned()
+            .unwrap_or_else(|| package.to_string());
         self.processes.push(ProcessRecord {
             tag,
             pid,
             uid,
             package_name: package.to_string(),
+            process_name,
             app_thread: None,
             attach_seq: 0,
             attached: false,
@@ -1644,6 +1665,143 @@ impl AtmsState {
         )
     }
 
+    /// AOSP `ActiveServices.getRunningServiceInfoLocked`: the caller's own
+    /// running services unless it holds `REAL_GET_TASKS` (or `GET_TASKS` on a
+    /// privileged uid) or `INTERACT_ACROSS_USERS_FULL`.
+    pub fn running_services(&self, max_num: i32, calling_uid: u32) -> Vec<Value> {
+        if max_num <= 0 {
+            return Vec::new();
+        }
+        let uid_i32 = i32::try_from(calling_uid).unwrap_or(-1);
+        let privileged = matches!(
+            calling_uid % 100_000,
+            0 | crate::permissions::SYSTEM_UID
+        );
+        let granted = |permission: &str| {
+            privileged || self.check_permission_for_uid(permission, uid_i32) == 0
+        };
+        let can_interact_across_users =
+            granted("android.permission.INTERACT_ACROSS_USERS_FULL");
+        let allowed = granted("android.permission.REAL_GET_TASKS")
+            || (granted("android.permission.GET_TASKS") && privileged);
+
+        #[derive(Default)]
+        struct Entry {
+            package: String,
+            class: String,
+            started: bool,
+            foreground: bool,
+            client_count: u32,
+            owner_tag: Option<u32>,
+        }
+
+        let mut entries: std::collections::BTreeMap<(String, String), Entry> =
+            std::collections::BTreeMap::new();
+        let entry = |package: &str, class: &str| Entry {
+            package: package.to_string(),
+            class: class.to_string(),
+            ..Entry::default()
+        };
+        for service in self.ams.services.values() {
+            if !service.started && service.bind_count == 0 {
+                continue;
+            }
+            let item = entries
+                .entry((service.package.clone(), service.class.clone()))
+                .or_insert_with(|| entry(&service.package, &service.class));
+            item.started |= service.started;
+            item.client_count = item.client_count.max(service.bind_count);
+        }
+        for record in self.ams.host_services.starts.records() {
+            if !record.start_requested && !record.foreground.active {
+                continue;
+            }
+            let item = entries
+                .entry((record.package.clone(), record.class.clone()))
+                .or_insert_with(|| entry(&record.package, &record.class));
+            item.started |= record.start_requested;
+            item.foreground |= record.foreground.active;
+            item.owner_tag = item.owner_tag.or(record.owner_tag);
+        }
+        for bound in &self.ams.host_services.services {
+            let item = entries
+                .entry((bound.package.clone(), bound.class.clone()))
+                .or_insert_with(|| entry(&bound.package, &bound.class));
+            let clients: std::collections::BTreeSet<u64> = bound
+                .connections
+                .iter()
+                .map(|connection| connection.binder)
+                .collect();
+            item.client_count = item
+                .client_count
+                .max(u32::try_from(clients.len()).unwrap_or(u32::MAX));
+            item.owner_tag = item.owner_tag.or(bound.owner_tag);
+        }
+
+        let mut out = Vec::new();
+        for item in entries.into_values() {
+            if out.len() >= max_num as usize {
+                break;
+            }
+            let owner_uid = self
+                .ams
+                .manifests
+                .package(&item.package)
+                .map(|record| record.uid)
+                .or_else(|| {
+                    self.processes
+                        .iter()
+                        .find(|process| process.package_name == item.package)
+                        .map(|process| process.uid)
+                })
+                .unwrap_or(-1);
+            if !(can_interact_across_users
+                || allowed
+                || (uid_i32 >= 0 && owner_uid == uid_i32))
+            {
+                continue;
+            }
+            let process = item
+                .owner_tag
+                .and_then(|tag| self.processes.iter().find(|process| process.tag == tag))
+                .or_else(|| {
+                    self.processes
+                        .iter()
+                        .find(|process| process.package_name == item.package)
+                });
+            let pid = process.map_or(0, |process| process.pid);
+            let now = crate::misc::A11yState::uptime_ms();
+            let flags = i32::from(item.started) | (i32::from(item.foreground) << 1);
+            let component = Parcelable::ordered(
+                "android.content.ComponentName",
+                vec![
+                    Value::Str(Some(item.package.clone())),
+                    Value::Str(Some(item.class.clone())),
+                ],
+            );
+            out.push(Value::Parcelable(Parcelable::ordered(
+                "android.app.ActivityManager$RunningServiceInfo",
+                vec![
+                    Value::Parcelable(component),
+                    Value::Int(pid),
+                    Value::Int(owner_uid.max(0)),
+                    Value::Str(Some(item.package)),
+                    Value::Int(i32::from(item.foreground)),
+                    Value::Long(now),
+                    Value::Int(i32::from(item.started)),
+                    Value::Int(i32::try_from(item.client_count).unwrap_or(i32::MAX)),
+                    Value::Int(0),
+                    Value::Long(now),
+                    Value::Long(0),
+                    Value::Int(flags),
+                    Value::Str(None),
+                    Value::Int(0),
+                ],
+            )));
+        }
+        out
+    }
+
     /// MPROC5c: mark `tag` as having just held the foreground.
     pub fn mark_process_active(&mut self, tag: u32) {
         if let Some(record) = self.processes.iter_mut().find(|p| p.tag == tag) {
@@ -1756,6 +1914,11 @@ impl AtmsState {
             self.emit(LifecycleState::ProcessStarted, None);
             return;
         }
+        let process_name = self
+            .process_names
+            .get(&tag)
+            .cloned()
+            .unwrap_or_else(|| package.clone());
         self.processes.push(ProcessRecord {
             tag,
             // No `ProcessRecord` for this tag existed (the branch above), so
@@ -1770,6 +1933,7 @@ impl AtmsState {
             // an unknown (`0`) uid in place.
             uid: 0,
             package_name: package,
+            process_name,
             app_thread: Some(app_thread),
             attach_seq: seq,
             attached: false,
@@ -6447,6 +6611,12 @@ impl AtmsService {
     ///
     /// The uid is the uid already recorded for that package, else `0` (never a
     /// guessed uid).
+    pub fn note_process_name(&mut self, tag: u32, name: &str) {
+        if let Ok(mut state) = self.state.lock() {
+            state.note_process_name(tag, name);
+        }
+    }
+
     pub fn note_process_started(&mut self, tag: u32, package: &str, uid: i32, pid: i32) {
         let Ok(mut state) = self.state.lock() else {
             return;
@@ -6705,6 +6875,30 @@ impl AtmsService {
     ) -> Result<()> {
         let mut state = self.state.lock().unwrap();
         state.ams.manifests.add_apk(apk, uid)
+    }
+
+    /// Seed the component table from a base APK and its split APKs.
+    pub fn set_gl_es_version(&self, version: i32) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).gl_es_version = version;
+    }
+
+    pub fn seed_manifest_from_apks(
+        &mut self,
+        base: &std::path::Path,
+        splits: &[std::path::PathBuf],
+    ) -> Result<()> {
+        self.seed_manifest_from_apks_with_uid(base, splits, crate::pms::FIXTURE_UID)
+    }
+
+    /// Seed the component table from a base APK and its split APKs under `uid`.
+    pub fn seed_manifest_from_apks_with_uid(
+        &mut self,
+        base: &std::path::Path,
+        splits: &[std::path::PathBuf],
+        uid: i32,
+    ) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        state.ams.manifests.add_package_apks(base, splits, uid)
     }
 
     /// Remove a hot-detached extra package's manifest entries from ATMS.
@@ -7649,6 +7843,18 @@ impl AtmsService {
                 )))]
             }
             (AtmsInterface::ActivityTaskManager, "reportAssistContextExtras") => Vec::new(),
+            (AtmsInterface::ActivityTaskManager, "getDeviceConfigurationInfo") => {
+                vec![Value::TypedObject(Parcelable::Ordered {
+                    class: "android.content.pm.ConfigurationInfo".to_string(),
+                    values: vec![
+                        Value::Int(3),
+                        Value::Int(1),
+                        Value::Int(1),
+                        Value::Int(0),
+                        Value::Int(state.gl_es_version),
+                    ],
+                })]
+            }
             (AtmsInterface::ClientController, "getDisplayId") => {
                 let token = binder_u64(args.first());
                 if token != 0 && !state.activities.iter().any(|a| a.token == token) {
@@ -7757,6 +7963,36 @@ impl AtmsService {
             // caller is found by its kernel pid; a caller the host has no record of
             // leaves `outState` as the framework constructed it (AOSP
             // `if (proc != null)`), which is the default-constructed info below.
+            (AtmsInterface::ActivityManager, "isBackgroundRestricted") => {
+                let package = args.first().and_then(Value::as_str).unwrap_or_default();
+                let calling_uid = acos_parcel::calling_uid();
+                let package_uid = state
+                    .ams
+                    .manifests
+                    .package(package)
+                    .map(|record| record.uid)
+                    .or_else(|| {
+                        (package == crate::pms::PLATFORM_PACKAGE)
+                            .then_some(crate::permissions::SYSTEM_UID as i32)
+                    });
+                if package_uid != i32::try_from(calling_uid).ok() {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        format!(
+                            "Uid {calling_uid} cannot query restriction state for package {package}"
+                        ),
+                    ));
+                }
+                vec![Value::Bool(false)]
+            }
+            (AtmsInterface::ActivityManager, "getServices") => {
+                let max_num = args.first().and_then(Value::as_int).unwrap_or(0);
+                let calling_uid = acos_parcel::calling_uid();
+                vec![Value::List(Some(state.running_services(max_num, calling_uid)))]
+            }
+            (AtmsInterface::ActivityManager, "getProcessesInErrorState") => {
+                vec![Value::List(None)]
+            }
             (AtmsInterface::ActivityManager, "getMyMemoryState") => {
                 let pid = acos_parcel::calling_pid();
                 let process = if pid == 0 {
@@ -8310,9 +8546,10 @@ fn cond_strings(value: Option<&Value>) -> Vec<String> {
     }
 }
 
-/// `Value::Cond { present, values: [List] }` -> its elements.
+/// `Value::Cond { present, values: [List] }` or a plain `Value::List` -> its elements.
 fn cond_list(value: Option<&Value>) -> Vec<&Value> {
     match value {
+        Some(Value::List(Some(items))) => items.iter().collect(),
         Some(Value::Cond {
             present: true,
             values,

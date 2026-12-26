@@ -22,6 +22,8 @@ acos-gles-provider = { path = "../acos-gles-provider" }
 acos-binder-peer = { path = "../acos-binder-peer" }
 acos-render = { path = "../acos-render" }
 acos-services = { path = "../acos-services" }
+acos-apk = { path = "../acos-apk" }
+acos-dex = { path = "../acos-dex" }
 # LAUNCHEXTRAS: the typed launch `Intent` (action/data/extras) the host encodes.
 acos-protocol = { path = "../acos-protocol" }
 # WV5b: the lazy WebView gate + the shared broker endpoint contract.

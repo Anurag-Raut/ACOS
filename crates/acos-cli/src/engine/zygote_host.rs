@@ -665,6 +665,7 @@ mod tests {
     fn key() -> ZygoteKey {
         ZygoteKey {
             apk: "/apks/counter.apk".into(),
+            split_apks: Vec::new(),
             boot_image: "default".into(),
             width: 1080,
             height: 2400,
@@ -675,6 +676,7 @@ mod tests {
             animations: "on".into(),
             theme: "light".into(),
             extra_apks: Vec::new(),
+            abi: acos_apk::HOST_ABI.into(),
         }
     }
 

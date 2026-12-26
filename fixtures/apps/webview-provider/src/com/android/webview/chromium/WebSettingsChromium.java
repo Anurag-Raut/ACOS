@@ -8,30 +8,6 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     WebSettingsChromium(WebViewChromiumCore core) {
         mCore = core;
     }
-    private volatile boolean mMediaPlaybackRequiresUserGesture = true;
-    private volatile boolean mAllowContentAccess = false;
-    private volatile boolean mAllowUniversalAccessFromFileURLs = false;
-    private volatile boolean mDatabaseEnabled = false;
-    private volatile boolean mSafeBrowsingEnabled = false;
-    private volatile boolean mEnableSmoothTransition = false;
-    private volatile boolean mSaveFormData = false;
-    private volatile boolean mSavePassword = true;
-    private volatile boolean mLightTouchEnabled = false;
-    private volatile android.webkit.WebSettings.LayoutAlgorithm mLayoutAlgorithm =
-            android.webkit.WebSettings.LayoutAlgorithm.NORMAL;
-    private volatile int mMinimumFontSize = 0;
-    private volatile int mMinimumLogicalFontSize = 0;
-    private volatile android.webkit.WebSettings.PluginState mPluginState =
-            android.webkit.WebSettings.PluginState.OFF;
-    private volatile String mDatabasePath = "";
-    private volatile String mGeolocationDatabasePath = "";
-    private volatile String mDefaultTextEncodingName = "windows-1252";
-    private volatile android.webkit.WebSettings.RenderPriority mRenderPriority =
-            android.webkit.WebSettings.RenderPriority.NORMAL;
-    private volatile int mDisabledActionModeMenuItems = 0;
-    private volatile android.webkit.WebSettings.ZoomDensity mDefaultZoom =
-            android.webkit.WebSettings.ZoomDensity.MEDIUM;
-    private volatile boolean mOffscreenPreRaster = false;
     @Override
     public void setSupportZoom(boolean p0) {
         mCore.setSupportZoom(p0);
@@ -42,15 +18,11 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     }
     @Override
     public void setMediaPlaybackRequiresUserGesture(boolean p0) {
-        if (!p0) {
-            throw new UnsupportedOperationException(
-                    "ACOS WebView provider: WebSettings.setMediaPlaybackRequiresUserGesture(" + p0 + ") cannot be honoured: the pinned engine has no per-view autoplay policy and always requires a user gesture");
-        }
-        this.mMediaPlaybackRequiresUserGesture = p0;
+        mCore.setMediaPlaybackRequiresUserGesture(p0);
     }
     @Override
     public boolean getMediaPlaybackRequiresUserGesture() {
-        return this.mMediaPlaybackRequiresUserGesture;
+        return mCore.getMediaPlaybackRequiresUserGesture();
     }
     @Override
     public void setBuiltInZoomControls(boolean p0) {
@@ -58,7 +30,7 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     }
     @Override
     public boolean getBuiltInZoomControls() {
-        return mCore.builtInZoomControls();
+        return mCore.getBuiltInZoomControls();
     }
     @Override
     public void setDisplayZoomControls(boolean p0) {
@@ -66,7 +38,7 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     }
     @Override
     public boolean getDisplayZoomControls() {
-        return mCore.displayZoomControls();
+        return mCore.getDisplayZoomControls();
     }
     @Override
     public void setAllowFileAccess(boolean p0) {
@@ -74,19 +46,15 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     }
     @Override
     public boolean getAllowFileAccess() {
-        return mCore.allowFileAccess();
+        return mCore.getAllowFileAccess();
     }
     @Override
     public void setAllowContentAccess(boolean p0) {
-        if (p0) {
-            throw new UnsupportedOperationException(
-                    "ACOS WebView provider: WebSettings.setAllowContentAccess(" + p0 + ") cannot be honoured: content:// URLs are not served");
-        }
-        this.mAllowContentAccess = p0;
+        mCore.setAllowContentAccess(p0);
     }
     @Override
     public boolean getAllowContentAccess() {
-        return this.mAllowContentAccess;
+        return mCore.getAllowContentAccess();
     }
     @Override
     public void setLoadWithOverviewMode(boolean p0) {
@@ -94,59 +62,55 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     }
     @Override
     public boolean getLoadWithOverviewMode() {
-        return mCore.loadWithOverviewMode();
+        return mCore.getLoadWithOverviewMode();
     }
     @Override
     public void setEnableSmoothTransition(boolean p0) {
-        this.mEnableSmoothTransition = p0;
+        mCore.setEnableSmoothTransition(p0);
     }
     @Override
     public boolean enableSmoothTransition() {
-        return this.mEnableSmoothTransition;
+        return mCore.enableSmoothTransition();
     }
     @Override
     public void setSaveFormData(boolean p0) {
-        this.mSaveFormData = p0;
+        mCore.setSaveFormData(p0);
     }
     @Override
     public boolean getSaveFormData() {
-        return this.mSaveFormData;
+        return mCore.getSaveFormData();
     }
     @Override
     public void setSavePassword(boolean p0) {
-        this.mSavePassword = p0;
+        mCore.setSavePassword(p0);
     }
     @Override
     public boolean getSavePassword() {
-        return this.mSavePassword;
+        return mCore.getSavePassword();
     }
     @Override
     public void setTextZoom(int p0) {
-        if (p0 <= 0) {
-            throw new UnsupportedOperationException(
-                    "ACOS WebView provider: WebSettings.setTextZoom(" + p0 + ") cannot be honoured: text zoom must be a positive percentage");
-        }
         mCore.setTextZoom(p0);
     }
     @Override
     public int getTextZoom() {
-        return mCore.textZoom();
+        return mCore.getTextZoom();
     }
     @Override
     public void setDefaultZoom(android.webkit.WebSettings.ZoomDensity p0) {
-        this.mDefaultZoom = p0;
+        mCore.setDefaultZoom(p0);
     }
     @Override
     public android.webkit.WebSettings.ZoomDensity getDefaultZoom() {
-        return this.mDefaultZoom;
+        return mCore.getDefaultZoom();
     }
     @Override
     public void setLightTouchEnabled(boolean p0) {
-        this.mLightTouchEnabled = p0;
+        mCore.setLightTouchEnabled(p0);
     }
     @Override
     public boolean getLightTouchEnabled() {
-        return this.mLightTouchEnabled;
+        return mCore.getLightTouchEnabled();
     }
     @Override
     public void setUseWideViewPort(boolean p0) {
@@ -154,7 +118,7 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     }
     @Override
     public boolean getUseWideViewPort() {
-        return mCore.useWideViewPort();
+        return mCore.getUseWideViewPort();
     }
     @Override
     public void setSupportMultipleWindows(boolean p0) {
@@ -166,15 +130,11 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     }
     @Override
     public void setLayoutAlgorithm(android.webkit.WebSettings.LayoutAlgorithm p0) {
-        if (p0 != android.webkit.WebSettings.LayoutAlgorithm.NORMAL) {
-            throw new UnsupportedOperationException(
-                    "ACOS WebView provider: WebSettings.setLayoutAlgorithm(" + p0 + ") cannot be honoured: modern Blink has no equivalent layout algorithm; only NORMAL is accepted");
-        }
-        this.mLayoutAlgorithm = p0;
+        mCore.setLayoutAlgorithm(p0);
     }
     @Override
     public android.webkit.WebSettings.LayoutAlgorithm getLayoutAlgorithm() {
-        return this.mLayoutAlgorithm;
+        return mCore.getLayoutAlgorithm();
     }
     @Override
     public void setStandardFontFamily(java.lang.String p0) {
@@ -182,7 +142,7 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     }
     @Override
     public java.lang.String getStandardFontFamily() {
-        return mCore.standardFontFamily();
+        return mCore.getStandardFontFamily();
     }
     @Override
     public void setFixedFontFamily(java.lang.String p0) {
@@ -190,7 +150,7 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     }
     @Override
     public java.lang.String getFixedFontFamily() {
-        return mCore.fixedFontFamily();
+        return mCore.getFixedFontFamily();
     }
     @Override
     public void setSansSerifFontFamily(java.lang.String p0) {
@@ -198,7 +158,7 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     }
     @Override
     public java.lang.String getSansSerifFontFamily() {
-        return mCore.sansSerifFontFamily();
+        return mCore.getSansSerifFontFamily();
     }
     @Override
     public void setSerifFontFamily(java.lang.String p0) {
@@ -206,7 +166,7 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     }
     @Override
     public java.lang.String getSerifFontFamily() {
-        return mCore.serifFontFamily();
+        return mCore.getSerifFontFamily();
     }
     @Override
     public void setCursiveFontFamily(java.lang.String p0) {
@@ -214,7 +174,7 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     }
     @Override
     public java.lang.String getCursiveFontFamily() {
-        return mCore.cursiveFontFamily();
+        return mCore.getCursiveFontFamily();
     }
     @Override
     public void setFantasyFontFamily(java.lang.String p0) {
@@ -222,25 +182,23 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     }
     @Override
     public java.lang.String getFantasyFontFamily() {
-        return mCore.fantasyFontFamily();
+        return mCore.getFantasyFontFamily();
     }
     @Override
     public void setMinimumFontSize(int p0) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: WebSettings.setMinimumFontSize(" + p0 + ") cannot be honoured: the pinned engine has no per-view minimum font size control");
+        mCore.setMinimumFontSize(p0);
     }
     @Override
     public int getMinimumFontSize() {
-        return this.mMinimumFontSize;
+        return mCore.getMinimumFontSize();
     }
     @Override
     public void setMinimumLogicalFontSize(int p0) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: WebSettings.setMinimumLogicalFontSize(" + p0 + ") cannot be honoured: the pinned engine has no per-view minimum logical font size control");
+        mCore.setMinimumLogicalFontSize(p0);
     }
     @Override
     public int getMinimumLogicalFontSize() {
-        return this.mMinimumLogicalFontSize;
+        return mCore.getMinimumLogicalFontSize();
     }
     @Override
     public void setDefaultFontSize(int p0) {
@@ -248,7 +206,7 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     }
     @Override
     public int getDefaultFontSize() {
-        return mCore.defaultFontSize();
+        return mCore.getDefaultFontSize();
     }
     @Override
     public void setDefaultFixedFontSize(int p0) {
@@ -256,7 +214,7 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     }
     @Override
     public int getDefaultFixedFontSize() {
-        return mCore.defaultFixedFontSize();
+        return mCore.getDefaultFixedFontSize();
     }
     @Override
     public void setLoadsImagesAutomatically(boolean p0) {
@@ -264,7 +222,7 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     }
     @Override
     public boolean getLoadsImagesAutomatically() {
-        return mCore.loadsImagesAutomatically();
+        return mCore.getLoadsImagesAutomatically();
     }
     @Override
     public void setBlockNetworkImage(boolean p0) {
@@ -272,7 +230,7 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     }
     @Override
     public boolean getBlockNetworkImage() {
-        return mCore.blockNetworkImage();
+        return mCore.getBlockNetworkImage();
     }
     @Override
     public void setBlockNetworkLoads(boolean p0) {
@@ -280,19 +238,15 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     }
     @Override
     public boolean getBlockNetworkLoads() {
-        return mCore.blockNetworkLoads();
+        return mCore.getBlockNetworkLoads();
     }
     @Override
     public void setJavaScriptEnabled(boolean p0) {
-        mCore.setJavascriptEnabled(p0);
+        mCore.setJavaScriptEnabled(p0);
     }
     @Override
     public void setAllowUniversalAccessFromFileURLs(boolean p0) {
-        if (p0) {
-            throw new UnsupportedOperationException(
-                    "ACOS WebView provider: WebSettings.setAllowUniversalAccessFromFileURLs(" + p0 + ") cannot be honoured: file-URL universal access is not served");
-        }
-        this.mAllowUniversalAccessFromFileURLs = p0;
+        mCore.setAllowUniversalAccessFromFileURLs(p0);
     }
     @Override
     public void setAllowFileAccessFromFileURLs(boolean p0) {
@@ -300,23 +254,19 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     }
     @Override
     public void setPluginState(android.webkit.WebSettings.PluginState p0) {
-        this.mPluginState = p0;
+        mCore.setPluginState(p0);
     }
     @Override
     public void setDatabasePath(java.lang.String p0) {
-        this.mDatabasePath = p0;
+        mCore.setDatabasePath(p0);
     }
     @Override
     public void setGeolocationDatabasePath(java.lang.String p0) {
-        this.mGeolocationDatabasePath = p0;
+        mCore.setGeolocationDatabasePath(p0);
     }
     @Override
     public void setDatabaseEnabled(boolean p0) {
-        if (p0) {
-            throw new UnsupportedOperationException(
-                    "ACOS WebView provider: WebSettings.setDatabaseEnabled(" + p0 + ") cannot be honoured: the pinned engine has no WebSQL database storage");
-        }
-        this.mDatabaseEnabled = p0;
+        mCore.setDatabaseEnabled(p0);
     }
     @Override
     public void setDomStorageEnabled(boolean p0) {
@@ -324,38 +274,35 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     }
     @Override
     public boolean getDomStorageEnabled() {
-        return mCore.domStorageEnabled();
+        return mCore.getDomStorageEnabled();
     }
     @Override
     public java.lang.String getDatabasePath() {
-        return this.mDatabasePath;
+        return mCore.getDatabasePath();
     }
     @Override
     public boolean getDatabaseEnabled() {
-        return this.mDatabaseEnabled;
+        return mCore.getDatabaseEnabled();
     }
     @Override
     public void setGeolocationEnabled(boolean p0) {
-        if (p0) {
-            throw new UnsupportedOperationException(
-                    "ACOS WebView provider: WebSettings.setGeolocationEnabled(" + p0 + ") cannot be honoured: WebView geolocation is not implemented");
-        }
+        mCore.setGeolocationEnabled(p0);
     }
     @Override
     public boolean getJavaScriptEnabled() {
-        return mCore.javascriptEnabled();
+        return mCore.getJavaScriptEnabled();
     }
     @Override
     public boolean getAllowUniversalAccessFromFileURLs() {
-        return this.mAllowUniversalAccessFromFileURLs;
+        return mCore.getAllowUniversalAccessFromFileURLs();
     }
     @Override
     public boolean getAllowFileAccessFromFileURLs() {
-        return mCore.fileAccessFromFileURLs();
+        return mCore.getAllowFileAccessFromFileURLs();
     }
     @Override
     public android.webkit.WebSettings.PluginState getPluginState() {
-        return this.mPluginState;
+        return mCore.getPluginState();
     }
     @Override
     public void setJavaScriptCanOpenWindowsAutomatically(boolean p0) {
@@ -363,90 +310,70 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     }
     @Override
     public boolean getJavaScriptCanOpenWindowsAutomatically() {
-        return mCore.javaScriptCanOpenWindowsAutomatically();
+        return mCore.getJavaScriptCanOpenWindowsAutomatically();
     }
     @Override
     public void setDefaultTextEncodingName(java.lang.String p0) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: WebSettings.setDefaultTextEncodingName(" + p0 + ") cannot be honoured: the pinned engine has no per-view default charset control");
+        mCore.setDefaultTextEncodingName(p0);
     }
     @Override
     public java.lang.String getDefaultTextEncodingName() {
-        return this.mDefaultTextEncodingName;
+        return mCore.getDefaultTextEncodingName();
     }
     @Override
     public void setUserAgentString(java.lang.String p0) {
-        mCore.setUserAgent(p0);
+        mCore.setUserAgentString(p0);
     }
     @Override
     public java.lang.String getUserAgentString() {
-        return mCore.userAgent();
+        return mCore.getUserAgentString();
     }
     @Override
     public void setNeedInitialFocus(boolean p0) {
-        if (!p0) {
-            throw new UnsupportedOperationException(
-                    "ACOS WebView provider: WebSettings.setNeedInitialFocus(" + p0 + ") cannot be honoured: the provider always focuses the page node on requestFocus");
-        }
+        mCore.setNeedInitialFocus(p0);
     }
     @Override
     public void setRenderPriority(android.webkit.WebSettings.RenderPriority p0) {
-        this.mRenderPriority = p0;
+        mCore.setRenderPriority(p0);
     }
     @Override
     public void setCacheMode(int p0) {
-        if (p0 != -1 && p0 != 2) {
-            throw new UnsupportedOperationException(
-                    "ACOS WebView provider: WebSettings.setCacheMode(" + p0 + ") cannot be honoured: only LOAD_DEFAULT (-1) and LOAD_NO_CACHE (2) map to the engine");
-        }
         mCore.setCacheMode(p0);
     }
     @Override
     public int getCacheMode() {
-        return mCore.cacheMode();
+        return mCore.getCacheMode();
     }
     @Override
     public void setMixedContentMode(int p0) {
-        if (p0 != android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW && p0 != android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW && p0 != android.webkit.WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE) {
-            throw new UnsupportedOperationException(
-                    "ACOS WebView provider: WebSettings.setMixedContentMode(" + p0 + ") cannot be honoured: only MIXED_CONTENT_ALWAYS_ALLOW (0), MIXED_CONTENT_NEVER_ALLOW (1) and MIXED_CONTENT_COMPATIBILITY_MODE (2) are supported");
-        }
         mCore.setMixedContentMode(p0);
     }
     @Override
     public int getMixedContentMode() {
-        return mCore.mixedContentMode();
+        return mCore.getMixedContentMode();
     }
     @Override
     public void setOffscreenPreRaster(boolean p0) {
-        if (p0) {
-            throw new UnsupportedOperationException(
-                    "ACOS WebView provider: WebSettings.setOffscreenPreRaster(" + p0 + ") cannot be honoured: offscreen pre-raster is not implemented; only false is accepted");
-        }
-        this.mOffscreenPreRaster = p0;
+        mCore.setOffscreenPreRaster(p0);
     }
     @Override
     public boolean getOffscreenPreRaster() {
-        return this.mOffscreenPreRaster;
+        return mCore.getOffscreenPreRaster();
     }
     @Override
     public void setSafeBrowsingEnabled(boolean p0) {
-        if (p0) {
-            throw new UnsupportedOperationException(
-                    "ACOS WebView provider: WebSettings.setSafeBrowsingEnabled(" + p0 + ") cannot be honoured: the pinned engine has no Safe Browsing integration");
-        }
-        this.mSafeBrowsingEnabled = p0;
+        mCore.setSafeBrowsingEnabled(p0);
     }
     @Override
     public boolean getSafeBrowsingEnabled() {
-        return this.mSafeBrowsingEnabled;
+        return mCore.getSafeBrowsingEnabled();
     }
     @Override
     public void setDisabledActionModeMenuItems(int p0) {
-        this.mDisabledActionModeMenuItems = p0;
+        mCore.setDisabledActionModeMenuItems(p0);
     }
     @Override
     public int getDisabledActionModeMenuItems() {
-        return this.mDisabledActionModeMenuItems;
+        return mCore.getDisabledActionModeMenuItems();
     }
 }

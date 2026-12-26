@@ -78,6 +78,7 @@ pub struct LiveEntry {
     /// Host-local session artifacts directory (`None` for watch-only verify runs).
     /// Stays internal to `acos view` (never exposed to browser JSON).
     pub artifacts_dir: Option<String>,
+    pub tree_snapshot: Option<String>,
 }
 
 impl LiveEntry {
@@ -108,6 +109,9 @@ impl LiveEntry {
         }
         if let Some(dir) = &self.artifacts_dir {
             doc["artifacts_dir"] = serde_json::json!(dir);
+        }
+        if let Some(tree_snapshot) = &self.tree_snapshot {
+            doc["tree_snapshot"] = serde_json::json!(tree_snapshot);
         }
         doc
     }
@@ -180,6 +184,12 @@ impl LiveRegistry {
     #[must_use]
     pub fn file_name(&self, session_id: &str, daemon_pid: u32) -> String {
         format!("{}-{daemon_pid}.json", sanitize(session_id))
+    }
+
+    #[must_use]
+    pub fn tree_snapshot_path(&self, session_id: &str, daemon_pid: u32) -> PathBuf {
+        self.dir
+            .join(format!("{}-{daemon_pid}.tree", sanitize(session_id)))
     }
 
     /// Publish (or refresh) a session's entry, atomically.
@@ -351,6 +361,8 @@ impl LiveRegistry {
                 return Ok(false);
             }
         }
+        let tree_path = self.tree_snapshot_path(session_id, std::process::id());
+        let _ = std::fs::remove_file(tree_path);
         match std::fs::remove_file(path) {
             Ok(()) => Ok(true),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -366,10 +378,11 @@ impl LiveRegistry {
             return;
         };
         let suffix = format!("-{pid}.json");
+        let tree_suffix = format!("-{pid}.tree");
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            if name.ends_with(&suffix) {
+            if name.ends_with(&suffix) || name.ends_with(&tree_suffix) {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
@@ -455,7 +468,7 @@ pub fn verify_private_dir(dir: &Path, create: bool) -> io::Result<()> {
 
 /// Write `text` to `path` atomically: a fresh tmp file with mode 0600, then a
 /// rename. A reader never sees a half-written entry.
-fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
+pub fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     use std::io::Write;
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
     {
@@ -571,6 +584,7 @@ pub fn sweep(dir: &Path) -> usize {
     let mut removed = 0;
     for entry in read_entries(dir) {
         if entry.stale && std::fs::remove_file(&entry.path).is_ok() {
+            let _ = std::fs::remove_file(entry.path.with_extension("tree"));
             removed += 1;
         }
     }
@@ -769,6 +783,7 @@ mod tests {
             has_home: Some(false),
             launch_token: None,
             artifacts_dir: None,
+            tree_snapshot: None,
         }
     }
 

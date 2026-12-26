@@ -38,7 +38,11 @@ use crate::value::{Bundle, Parcelable, Value};
 /// into the reply only when this flag is set (`PackageParser.copyNeeded`).
 /// `PackageManager.GET_ACTIVITIES`: include `PackageInfo.activities`.
 pub const GET_ACTIVITIES: i64 = 0x0000_0001;
+pub const GET_RECEIVERS: i64 = 0x0000_0002;
+pub const GET_SERVICES: i64 = 0x0000_0004;
+pub const GET_PROVIDERS: i64 = 0x0000_0008;
 pub const GET_META_DATA: i64 = 0x0000_0080;
+pub const GET_RESOLVED_FILTER: i64 = 0x0000_0040;
 pub const MATCH_DISABLED_COMPONENTS: i64 = 0x0000_0200;
 
 /// The typed PMS description most recently produced by the service.
@@ -191,6 +195,12 @@ pub struct AppInfo {
     pub credential_protected_data_dir: String,
     /// `nativeLibraryDir`.
     pub native_library_dir: String,
+    /// `ApplicationInfo.secondaryNativeLibraryDir`.
+    pub secondary_native_library_dir: Option<String>,
+    /// `ApplicationInfo.nativeLibraryRootDir`.
+    pub native_library_root_dir: Option<String>,
+    /// `ApplicationInfo.nativeLibraryRootRequiresIsa`.
+    pub native_library_root_requires_isa: bool,
     /// uid.
     pub uid: i32,
     /// flags.
@@ -216,6 +226,18 @@ pub struct AppInfo {
     pub resource_dirs: Vec<String>,
     /// `ApplicationInfo.splitNames`.
     pub split_names: Vec<String>,
+    /// `ApplicationInfo.splitSourceDirs`.
+    pub split_source_dirs: Vec<String>,
+    /// `ApplicationInfo.splitPublicSourceDirs`.
+    pub split_public_source_dirs: Vec<String>,
+    /// `ApplicationInfo.splitDependencies` (`SparseArray<int[]>`).
+    pub split_dependencies: Option<Vec<(i32, Vec<i32>)>>,
+    /// `ApplicationInfo.splitClassLoaderNames`.
+    pub split_class_loader_names: Option<Vec<Option<String>>>,
+    /// `ApplicationInfo.primaryCpuAbi`.
+    pub primary_cpu_abi: Option<String>,
+    /// `ApplicationInfo.secondaryCpuAbi`.
+    pub secondary_cpu_abi: Option<String>,
     /// `ApplicationInfo.sharedLibraryFiles`.
     pub shared_library_files: Vec<String>,
     /// `targetSandboxVersion`.
@@ -281,12 +303,20 @@ impl AppInfo {
             device_protected_data_dir: format!("/data/user_de/{FIXTURE_USER}/{package}"),
             credential_protected_data_dir: format!("/data/user/{FIXTURE_USER}/{package}"),
             native_library_dir,
+            secondary_native_library_dir: None,
+            native_library_root_dir: None,
+            native_library_root_requires_isa: false,
             uid,
             flags,
-            private_flags: if manifest.application.request_legacy_external_storage == Some(true) {
-                PRIVATE_FLAG_REQUEST_LEGACY_EXTERNAL_STORAGE
-            } else {
-                0
+            private_flags: {
+                let mut pf = 0;
+                if manifest.application.request_legacy_external_storage == Some(true) {
+                    pf |= PRIVATE_FLAG_REQUEST_LEGACY_EXTERNAL_STORAGE;
+                }
+                if manifest.isolated_splits {
+                    pf |= acos_apk::manifest::PRIVATE_FLAG_ISOLATED_SPLIT_LOADING;
+                }
+                pf
             },
             target_sdk,
             min_sdk: manifest.min_sdk.unwrap_or(26) as i32,
@@ -297,6 +327,12 @@ impl AppInfo {
             icon: 0,
             resource_dirs: Vec::new(),
             split_names: Vec::new(),
+            split_source_dirs: Vec::new(),
+            split_public_source_dirs: Vec::new(),
+            split_dependencies: None,
+            split_class_loader_names: None,
+            primary_cpu_abi: None,
+            secondary_cpu_abi: None,
             shared_library_files: Vec::new(),
             target_sandbox_version: 2,
             meta_data: manifest.application.meta_data.clone(),
@@ -317,6 +353,9 @@ impl AppInfo {
             device_protected_data_dir: "/data/user_de/0/dev.acos.fixtures.helloviews".into(),
             credential_protected_data_dir: "/data/user/0/dev.acos.fixtures.helloviews".into(),
             native_library_dir: "/data/app/lib/x86_64".into(),
+            secondary_native_library_dir: None,
+            native_library_root_dir: None,
+            native_library_root_requires_isa: false,
             uid: FIXTURE_UID,
             flags: 0,
             private_flags: 0,
@@ -329,6 +368,12 @@ impl AppInfo {
             icon: 0,
             resource_dirs: Vec::new(),
             split_names: Vec::new(),
+            split_source_dirs: Vec::new(),
+            split_public_source_dirs: Vec::new(),
+            split_dependencies: None,
+            split_class_loader_names: None,
+            primary_cpu_abi: None,
+            secondary_cpu_abi: None,
             shared_library_files: Vec::new(),
             target_sandbox_version: 2,
             meta_data: Vec::new(),
@@ -382,15 +427,18 @@ impl AppInfo {
                 Value::Str8(Some(self.source_dir.clone())),
                 Value::Str8(Some(self.public_source_dir.clone())),
                 Value::StringArray(strings(&self.split_names)),
-                Value::StringArray(None), // splitSourceDirs
-                Value::StringArray(None), // splitPublicSourceDirs
-                Value::Skipped,           // splitDependencies (SparseArray)
+                Value::StringArray(strings(&self.split_source_dirs)),
+                Value::StringArray(strings(&self.split_public_source_dirs)),
+                match &self.split_dependencies {
+                    Some(deps) => Value::SparseIntArray(Some(deps.clone())),
+                    None => Value::Skipped,
+                },
                 Value::Str8(Some(self.native_library_dir.clone())),
-                Value::Str8(None), // secondaryNativeLibraryDir
-                Value::Str8(None), // nativeLibraryRootDir
-                Value::Int(0),     // nativeLibraryRootRequiresIsa
-                Value::Str8(None), // primaryCpuAbi
-                Value::Str8(None), // secondaryCpuAbi
+                Value::Str8(self.secondary_native_library_dir.clone()),
+                Value::Str8(self.native_library_root_dir.clone()),
+                Value::Int(i32::from(self.native_library_root_requires_isa)),
+                Value::Str8(self.primary_cpu_abi.clone()),
+                Value::Str8(self.secondary_cpu_abi.clone()),
                 Value::StringArray(strings(&self.resource_dirs)),
                 Value::StringArray(None), // overlayPaths
                 Value::Str8(None),        // seInfo
@@ -417,8 +465,8 @@ impl AppInfo {
                 Value::Int(0),      // networkSecurityConfigRes
                 Value::Int(0),      // category
                 Value::Int(self.target_sandbox_version),
-                Value::Str8(None),        // classLoaderName
-                Value::StringArray(None), // splitClassLoaderNames
+                Value::Str8(None), // classLoaderName
+                Value::StringArray(self.split_class_loader_names.clone()),
                 Value::Int(0),            // compileSdkVersion
                 Value::Str8(None),        // compileSdkVersionCodename
                 Value::Str8(None),        // appComponentFactory
@@ -466,7 +514,21 @@ impl AppInfo {
             source_dir: f.get(24)?.as_str()?.to_string(),
             public_source_dir: f.get(25)?.as_str()?.to_string(),
             split_names: string_array(f.get(26)),
+            split_source_dirs: string_array(f.get(27)),
+            split_public_source_dirs: string_array(f.get(28)),
+            split_dependencies: match f.get(29) {
+                Some(Value::SparseIntArray(Some(deps))) => Some(deps.clone()),
+                _ => None,
+            },
             native_library_dir: f.get(30)?.as_str()?.to_string(),
+            secondary_native_library_dir: f
+                .get(31)
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            native_library_root_dir: f.get(32).and_then(Value::as_str).map(str::to_string),
+            native_library_root_requires_isa: f.get(33)?.as_int()? != 0,
+            primary_cpu_abi: f.get(34).and_then(Value::as_str).map(str::to_string),
+            secondary_cpu_abi: f.get(35).and_then(Value::as_str).map(str::to_string),
             resource_dirs: string_array(f.get(36)),
             shared_library_files: string_array(f.get(40)),
             data_dir: f.get(42)?.as_str()?.to_string(),
@@ -476,6 +538,10 @@ impl AppInfo {
             min_sdk: f.get(46)?.as_int()?,
             target_sdk: f.get(47)?.as_int()?,
             target_sandbox_version: f.get(61)?.as_int()?,
+            split_class_loader_names: match f.get(63) {
+                Some(Value::StringArray(v)) => v.clone(),
+                _ => None,
+            },
             meta_data: Vec::new(),
         })
     }
@@ -528,6 +594,8 @@ pub struct ActivityDeclaration {
     pub task_affinity: Option<String>,
     /// The activity that an `<activity-alias>` stands for.
     pub target_activity: Option<String>,
+    /// `ComponentInfo.splitName` when declared in a split APK.
+    pub split_name: Option<String>,
 }
 
 impl Default for ActivityDeclaration {
@@ -539,6 +607,7 @@ impl Default for ActivityDeclaration {
             permission: None,
             task_affinity: None,
             target_activity: None,
+            split_name: None,
         }
     }
 }
@@ -569,6 +638,7 @@ impl ActivityDeclaration {
             permission: component.permission.clone(),
             task_affinity: (!affinity.is_empty()).then_some(affinity),
             target_activity: component.target_activity.clone(),
+            split_name: component.split_name.clone().or_else(|| manifest.split.clone()),
         }
     }
 }
@@ -602,9 +672,9 @@ impl ActivityInfo {
                 Value::Int(0),                                          // banner
                 Value::Int(0),                                          // showUser
                 Value::Parcelable(app.to_parcelable_with_flags(flags)), // ComponentInfo.applicationInfo
-                Value::Str8(Some(self.package_name.clone())),           // processName
-                Value::Str8(None),                                      // splitName
-                Value::StringArray(None),                               // attributionTags
+                Value::Str8(Some(self.package_name.clone())),
+                Value::Str8(self.declared.split_name.clone()),
+                Value::StringArray(None),
                 Value::Int(0),                                          // descriptionRes
                 Value::Int(i32::from(enabled)),                         // enabled
                 Value::Int(i32::from(self.exported)),
@@ -689,6 +759,17 @@ impl ProviderInfo {
     /// from it the same way.
     #[must_use]
     pub fn to_parcelable_with_flags(&self, app: &AppInfo, flags: i64) -> Parcelable {
+        self.to_parcelable_with_flags_and_split(app, flags, None)
+    }
+
+    /// Encode with an explicit `ComponentInfo.splitName`.
+    #[must_use]
+    pub fn to_parcelable_with_flags_and_split(
+        &self,
+        app: &AppInfo,
+        flags: i64,
+        split_name: Option<&str>,
+    ) -> Parcelable {
         Parcelable::ordered(
             "android.content.pm.ProviderInfo",
             vec![
@@ -703,7 +784,7 @@ impl ProviderInfo {
                 Value::Int(0),                                          // showBadge
                 Value::Parcelable(app.to_parcelable_with_flags(flags)), // ComponentInfo.applicationInfo
                 Value::Str8(Some(self.process_name.clone())),
-                Value::Str8(None),        // splitName
+                Value::Str8(split_name.map(str::to_string)),
                 Value::StringArray(None), // attributionTags
                 Value::Int(0),            // descriptionRes
                 Value::Int(1),
@@ -756,6 +837,8 @@ impl ProviderInfo {
 }
 
 /// Typed `ServiceInfo` values (the subset the framework and the fixtures read).
+pub const FLAG_ISOLATED_PROCESS: i32 = 0x0002;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServiceInfo {
     /// Fully-qualified service class name.
@@ -794,10 +877,21 @@ impl ServiceInfo {
         flags: i64,
         enabled: bool,
     ) -> Parcelable {
+        self.to_parcelable_with_flags_enabled_and_split(app, flags, enabled, None)
+    }
+
+    /// Encode with explicit enabled state and `ComponentInfo.splitName`.
+    #[must_use]
+    pub fn to_parcelable_with_flags_enabled_and_split(
+        &self,
+        app: &AppInfo,
+        flags: i64,
+        enabled: bool,
+        split_name: Option<&str>,
+    ) -> Parcelable {
         Parcelable::ordered(
             "android.content.pm.ServiceInfo",
             vec![
-                // ComponentInfo prefix
                 Value::Str8(Some(self.name.clone())),
                 Value::Str8(Some(self.package_name.clone())),
                 Value::Int(0),    // banner
@@ -809,7 +903,7 @@ impl ServiceInfo {
                 Value::Int(0), // showBadge
                 Value::Parcelable(app.to_parcelable_with_flags(flags)),
                 Value::Str8(Some(self.process_name.clone())),
-                Value::Str8(None),        // splitName
+                Value::Str8(split_name.map(str::to_string)),
                 Value::StringArray(None), // attributionTags
                 Value::Int(0),            // descriptionRes
                 Value::Int(i32::from(enabled)),
@@ -851,6 +945,25 @@ impl ServiceInfo {
 /// the `ResolveInfo.writeToParcel` order, with no intent filter and the
 /// default match metadata a query result has.
 fn resolve_info_parcelable(component: Parcelable, system: i32) -> Parcelable {
+    resolve_info_parcelable_with(component, system, None, -1)
+}
+
+fn resolve_info_parcelable_with(
+    component: Parcelable,
+    system: i32,
+    filter: Option<&crate::ams::Filter>,
+    specific_index: i32,
+) -> Parcelable {
+    let filter_value = match filter {
+        Some(filter) => Value::Cond {
+            present: true,
+            values: vec![Value::Parcelable(filter_parcelable(filter))],
+        },
+        None => Value::Cond {
+            present: false,
+            values: Vec::new(),
+        },
+    };
     Parcelable::ordered(
         "android.content.pm.ResolveInfo",
         vec![
@@ -858,14 +971,11 @@ fn resolve_info_parcelable(component: Parcelable, system: i32) -> Parcelable {
                 present: true,
                 values: vec![Value::Parcelable(component)],
             },
-            Value::Cond {
-                present: false,
-                values: Vec::new(),
-            },
+            filter_value,
             Value::Int(0),         // priority
             Value::Int(0),         // preferredOrder
             Value::Int(0x10_0000), // match (MATCH_CATEGORY_EMPTY)
-            Value::Int(-1),        // specificIndex
+            Value::Int(specific_index),
             Value::Int(0),         // labelRes (defer to the component / application)
             Value::Str(None),      // nonLocalizedLabel
             Value::Int(0),         // icon
@@ -880,6 +990,124 @@ fn resolve_info_parcelable(component: Parcelable, system: i32) -> Parcelable {
             Value::Int(-2),        // userHandle (USER_CURRENT)
         ],
     )
+}
+
+fn filter_parcelable(filter: &crate::ams::Filter) -> Parcelable {
+    let string_list = |values: &[String]| -> Value {
+        if values.is_empty() {
+            Value::Cond {
+                present: false,
+                values: Vec::new(),
+            }
+        } else {
+            Value::Cond {
+                present: true,
+                values: vec![Value::StringList(Some(
+                    values.iter().cloned().map(Some).collect(),
+                ))],
+            }
+        }
+    };
+    let authorities: Vec<Value> = filter
+        .authorities
+        .iter()
+        .map(|authority| {
+            let original = authority.host.clone().unwrap_or_default();
+            let host = if authority.wild {
+                original.trim_start_matches('*').to_string()
+            } else {
+                original.clone()
+            };
+            Value::Parcelable(Parcelable::ordered(
+                "android.content.IntentFilter$AuthorityEntry",
+                vec![
+                    Value::Str(Some(original)),
+                    Value::Str(Some(host)),
+                    Value::Int(i32::from(authority.wild)),
+                    Value::Int(authority.port),
+                ],
+            ))
+        })
+        .collect();
+    let paths: Vec<Value> = filter
+        .paths
+        .iter()
+        .map(|path| {
+            Value::Parcelable(Parcelable::ordered(
+                "android.os.PatternMatcher",
+                vec![
+                    Value::Str(path.pattern.clone()),
+                    Value::Int(path.kind),
+                    Value::IntArray(None),
+                ],
+            ))
+        })
+        .collect();
+    let types = string_list(&filter.mime_types);
+    let has_partial_types = i32::from(filter.mime_types.iter().any(|t| t.contains('*')));
+    Parcelable::ordered(
+        "android.content.IntentFilter",
+        vec![
+            Value::StringArray(Some(
+                filter.actions.iter().cloned().map(Some).collect(),
+            )),
+            string_list(&filter.categories),
+            string_list(&filter.schemes),
+            types.clone(),
+            types,
+            string_list(&[]),
+            Value::List(Some(Vec::new())),
+            Value::List(Some(authorities)),
+            Value::List(Some(paths)),
+            Value::Int(filter.priority),
+            Value::Int(has_partial_types),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Cond {
+                present: false,
+                values: Vec::new(),
+            },
+        ],
+    )
+}
+
+fn matching_activity_records(
+    state: &PmsState,
+    intent: &crate::ams::IntentFacts,
+    flags: i64,
+) -> Vec<ResolvedActivity> {
+    let db = crate::ams::ManifestDb {
+        packages: state.packages.iter().map(|r| r.manifest.clone()).collect(),
+        ..Default::default()
+    };
+    let mut resolved = Vec::new();
+    for declared in db.matching_activities(intent) {
+        if flags & MATCH_DISABLED_COMPONENTS == 0
+            && !state.is_component_enabled(&declared.package, &declared.class)
+        {
+            continue;
+        }
+        let Some(record) = state.lookup(Some(&declared.package)) else {
+            continue;
+        };
+        let Some(activity) = record
+            .package
+            .activities
+            .iter()
+            .find(|a| a.name == declared.class)
+            .cloned()
+        else {
+            continue;
+        };
+        resolved.push(ResolvedActivity {
+            app: record.app.clone(),
+            activity,
+            declared,
+        });
+    }
+    resolved
 }
 
 fn opt(empty: bool, value: String) -> Option<String> {
@@ -984,14 +1212,26 @@ fn string_array(value: Option<&Value>) -> Vec<String> {
 pub struct PackageInfo {
     /// Package name.
     pub package_name: String,
+    /// `PackageInfo.splitNames`.
+    pub split_names: Vec<String>,
     /// versionCode.
     pub version_code: i32,
     /// versionName.
     pub version_name: String,
+    /// `PackageInfo.baseRevisionCode`.
+    pub base_revision_code: i32,
+    /// `PackageInfo.splitRevisionCodes`.
+    pub split_revision_codes: Vec<i32>,
     /// The application info.
     pub application: AppInfo,
     /// Declared activities.
     pub activities: Vec<ActivityInfo>,
+    /// Declared receivers.
+    pub receivers: Vec<ActivityInfo>,
+    /// Declared services.
+    pub services: Vec<ServiceInfo>,
+    /// Declared providers.
+    pub providers: Vec<ProviderInfo>,
     /// Requested permissions.
     pub requested_permissions: Vec<String>,
     /// firstInstallTime.
@@ -1054,16 +1294,30 @@ impl PackageInfo {
     /// with the same request flags, so the metadata `Bundle` follows them.
     #[must_use]
     pub fn to_parcelable_with_flags(&self, flags: i64) -> Parcelable {
+        let empty = std::collections::BTreeMap::new();
+        self.to_parcelable_with_flags_and_splits(flags, &empty)
+    }
+
+    /// Encode `PackageInfo` using `component_splits` for `ServiceInfo`/`ProviderInfo` `splitName`.
+    #[must_use]
+    pub fn to_parcelable_with_flags_and_splits(
+        &self,
+        flags: i64,
+        component_splits: &std::collections::BTreeMap<String, String>,
+    ) -> Parcelable {
         Parcelable::ordered(
             "android.content.pm.PackageInfo",
             vec![
                 Value::Str8(Some(self.package_name.clone())),
-                Value::StringArray(None), // splitNames
+                Value::StringArray(strings(&self.split_names)),
                 Value::Int(self.version_code),
                 Value::Int(0), // versionCodeMajor
                 Value::Str8(Some(self.version_name.clone())),
-                Value::Int(0),         // baseRevisionCode
-                Value::IntArray(None), // splitRevisionCodes
+                Value::Int(self.base_revision_code),
+                Value::IntArray(
+                    (!self.split_revision_codes.is_empty())
+                        .then(|| self.split_revision_codes.clone()),
+                ),
                 Value::Str8(None),     // sharedUserId
                 Value::Int(0),         // sharedUserLabel
                 Value::Cond {
@@ -1088,10 +1342,58 @@ impl PackageInfo {
                     )
                 } else {
                     None
-                }), // activities
-                Value::List(None), // receivers
-                Value::List(None),     // services
-                Value::List(None),     // providers
+                }),
+                Value::List(if flags & GET_RECEIVERS != 0 {
+                    Some(
+                        self.receivers
+                            .iter()
+                            .map(|receiver| {
+                                Value::Parcelable(
+                                    receiver.to_parcelable_with_flags(&self.application, flags),
+                                )
+                            })
+                            .collect(),
+                    )
+                } else {
+                    None
+                }),
+                Value::List(if flags & GET_SERVICES != 0 {
+                    Some(
+                        self.services
+                            .iter()
+                            .map(|service| {
+                                let split = component_splits.get(&service.name).map(String::as_str);
+                                Value::Parcelable(
+                                    service.to_parcelable_with_flags_enabled_and_split(
+                                        &self.application,
+                                        flags,
+                                        service.enabled,
+                                        split,
+                                    ),
+                                )
+                            })
+                            .collect(),
+                    )
+                } else {
+                    None
+                }),
+                Value::List(if flags & GET_PROVIDERS != 0 {
+                    Some(
+                        self.providers
+                            .iter()
+                            .map(|provider| {
+                                let split = component_splits.get(&provider.name).map(String::as_str);
+                                Value::Parcelable(provider.to_parcelable_with_flags_and_split(
+                                    &self.application,
+                                    flags,
+                                    split,
+                                ))
+                            })
+                            .collect(),
+                    )
+                } else {
+                    None
+                }),
                 Value::List(None),     // instrumentation
                 Value::List(None),     // permissions
                 Value::StringArray(Some(
@@ -1187,10 +1489,13 @@ impl PackageInfo {
     }
 }
 
+const VULKAN_HARDWARE_LEVEL: i32 = 1;
+const VULKAN_HARDWARE_VERSION: i32 = 0x0040_3000;
+
 /// Typed feature answer.
 #[derive(Debug, Clone)]
 pub struct FeatureTable {
-    features: Vec<(String, bool)>,
+    features: Vec<(String, bool, i32)>,
 }
 
 impl Default for FeatureTable {
@@ -1205,19 +1510,28 @@ impl Default for FeatureTable {
         // table: it is not a device constant but follows from whether the
         // session has a WebView provider package installed (`PmsState::
         // has_system_feature`, ADR-0031).
-        for (name, enabled) in [
-            ("android.hardware.touchscreen", true),
-            ("android.hardware.touchscreen.multitouch", true),
-            ("android.hardware.touchscreen.multitouch.distinct", true),
-            ("android.hardware.faketouch", true),
-            ("android.hardware.type.watch", false),
-            ("android.hardware.vulkan.version", false),
-            ("android.software.companion_device_setup", false),
-            ("android.software.picture_in_picture", false),
-            ("android.software.app_widgets", false),
-            ("android.software.input_methods", false),
+        for (name, enabled, version) in [
+            ("android.hardware.touchscreen", true, 0),
+            ("android.hardware.touchscreen.multitouch", true, 0),
+            ("android.hardware.touchscreen.multitouch.distinct", true, 0),
+            ("android.hardware.faketouch", true, 0),
+            ("android.hardware.type.watch", false, 0),
+            (
+                "android.hardware.vulkan.level",
+                false,
+                VULKAN_HARDWARE_LEVEL,
+            ),
+            (
+                "android.hardware.vulkan.version",
+                false,
+                VULKAN_HARDWARE_VERSION,
+            ),
+            ("android.software.companion_device_setup", false, 0),
+            ("android.software.picture_in_picture", false, 0),
+            ("android.software.app_widgets", false, 0),
+            ("android.software.input_methods", false, 0),
         ] {
-            t.features.push((name.into(), enabled));
+            t.features.push((name.into(), enabled, version));
         }
         t
     }
@@ -1227,11 +1541,15 @@ impl FeatureTable {
     /// Answer `hasSystemFeature`.
     #[must_use]
     pub fn has(&self, name: &str) -> bool {
+        self.has_version(name, 0)
+    }
+
+    #[must_use]
+    pub fn has_version(&self, name: &str, version: i32) -> bool {
         self.features
             .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, v)| *v)
-            .unwrap_or(false)
+            .find(|(n, _, _)| n == name)
+            .is_some_and(|(_, enabled, feature_version)| *enabled && *feature_version >= version)
     }
 
     /// Every feature the table declares, in declaration order.
@@ -1239,26 +1557,26 @@ impl FeatureTable {
     /// `android.software.webview` is not in the table: its answer is a package
     /// fact ([`PmsState::has_system_feature`]), so it never appears here.
     #[must_use]
-    pub fn declared(&self) -> Vec<(&str, bool)> {
+    pub fn declared(&self) -> Vec<(&str, bool, i32)> {
         self.features
             .iter()
-            .map(|(name, enabled)| (name.as_str(), *enabled))
+            .map(|(name, enabled, version)| (name.as_str(), *enabled, *version))
             .collect()
     }
 
     /// Override a feature (test/scenario hook).
     pub fn set(&mut self, name: impl Into<String>, enabled: bool) {
         let name = name.into();
-        if let Some(slot) = self.features.iter_mut().find(|(n, _)| *n == name) {
+        if let Some(slot) = self.features.iter_mut().find(|(n, _, _)| *n == name) {
             slot.1 = enabled;
         } else {
-            self.features.push((name, enabled));
+            self.features.push((name, enabled, 0));
         }
     }
 
     /// All names and answers.
     #[must_use]
-    pub fn entries(&self) -> &[(String, bool)] {
+    pub fn entries(&self) -> &[(String, bool, i32)] {
         &self.features
     }
 }
@@ -1425,6 +1743,8 @@ pub struct InstalledPackage {
     pub installer_package: Option<String>,
     /// `sourceDir` the state was built from.
     pub apk_path: PathBuf,
+    /// Host paths of installed split APKs in AOSP sorted order.
+    pub split_apk_paths: Vec<PathBuf>,
     /// SHA-256 of the exact APK bytes used to build this record. Set only for
     /// the microG package names ([`crate::modules::gms::is_microg_package`]),
     /// whose identity checks are the only consumer: hashing every APK slows
@@ -1469,10 +1789,13 @@ impl InstalledPackage {
                 Value::Str8(declared.target_processes.clone()),
                 text(&app.source_dir),
                 text(&app.public_source_dir),
-                Value::StringArray(None),
-                Value::StringArray(None),
-                Value::StringArray(None),
-                Value::Skipped, // splitDependencies
+                Value::StringArray(strings(&app.split_names)),
+                Value::StringArray(strings(&app.split_source_dirs)),
+                Value::StringArray(strings(&app.split_public_source_dirs)),
+                match &app.split_dependencies {
+                    Some(deps) => Value::SparseIntArray(Some(deps.clone())),
+                    None => Value::Skipped,
+                },
                 text(&app.data_dir),
                 text(&app.data_dir),
                 text(&app.data_dir),
@@ -1489,45 +1812,213 @@ impl InstalledPackage {
     /// Build one package record from an APK that is already open. `uid` is the
     /// package's own uid (`PackageManagerService` allocates one per package).
     pub fn from_opened(path: impl AsRef<Path>, apk: &acos_apk::Apk, uid: i32) -> Result<Self> {
+        Self::from_opened_with_splits(path, apk, &[], uid)
+    }
+
+    /// Build one package record from a base APK and zero or more split APKs.
+    pub fn from_opened_with_splits(
+        path: impl AsRef<Path>,
+        apk: &acos_apk::Apk,
+        splits: &[(PathBuf, &acos_apk::Apk, Option<String>)],
+        uid: i32,
+    ) -> Result<Self> {
+        Self::from_opened_with_splits_policy(
+            path,
+            apk,
+            splits,
+            uid,
+            &acos_apk::AbiPolicy::x86_64_only(),
+        )
+    }
+
+    /// [`Self::from_opened_with_splits`] under the session's resolved ABI policy.
+    pub fn from_opened_with_splits_policy(
+        path: impl AsRef<Path>,
+        apk: &acos_apk::Apk,
+        splits: &[(PathBuf, &acos_apk::Apk, Option<String>)],
+        uid: i32,
+        policy: &acos_apk::AbiPolicy,
+    ) -> Result<Self> {
         let path = path.as_ref();
         let manifest = apk
             .manifest()
             .map_err(|e| ServiceError::Internal(format!("manifest: {e}")))?;
-        // Hash the held bytes now. A later re-read of `path` could see a
-        // replaced file.
         let file_sha256 = crate::modules::gms::is_microg_package(&manifest.package)
             .then(|| Sha256::digest(apk.raw_bytes()).into());
-        let app = AppInfo::from_manifest(&manifest, path, uid);
-        let widget_providers =
+        let mut app = AppInfo::from_manifest(&manifest, path, uid);
+        let mut package_abis: std::collections::BTreeSet<String> = apk
+            .native_libs
+            .iter()
+            .filter(|(_, libs)| !libs.is_empty())
+            .map(|(abi, _)| abi.clone())
+            .collect();
+
+        let mut split_entries: Vec<(PathBuf, &acos_apk::Apk, Option<String>, acos_apk::Manifest)> =
+            Vec::with_capacity(splits.len());
+        for (split_path, split_apk, guest_override) in splits {
+            let split_manifest = split_apk
+                .manifest()
+                .map_err(|e| ServiceError::Internal(format!("split manifest {}: {e}", split_path.display())))?;
+            package_abis.extend(
+                split_apk
+                    .native_libs
+                    .iter()
+                    .filter(|(_, libs)| !libs.is_empty())
+                    .map(|(abi, _)| abi.clone()),
+            );
+            split_entries.push((
+                split_path.clone(),
+                *split_apk,
+                guest_override.clone(),
+                split_manifest,
+            ));
+        }
+        split_entries.sort_by(|a, b| {
+            let an = a.3.split.as_deref().unwrap_or("");
+            let bn = b.3.split.as_deref().unwrap_or("");
+            an.encode_utf16().cmp(bn.encode_utf16())
+        });
+
+        let package_abi_list: Vec<String> = package_abis.into_iter().collect();
+        if let Some(selected_abi) = policy.select(&package_abi_list) {
+            app.primary_cpu_abi = Some(selected_abi);
+        }
+
+        let mut split_names = Vec::with_capacity(split_entries.len());
+        let mut split_source_dirs = Vec::with_capacity(split_entries.len());
+        let mut split_revision_codes = Vec::with_capacity(split_entries.len());
+        let mut split_class_loader_names: Vec<Option<String>> =
+            Vec::with_capacity(split_entries.len());
+        let mut split_infos_for_deps = Vec::with_capacity(split_entries.len());
+        let mut split_apk_paths = Vec::with_capacity(split_entries.len());
+
+        for (split_path, _, guest_override, split_manifest) in &split_entries {
+            let sname = split_manifest.split.clone().unwrap_or_default();
+            let dir = guest_override
+                .clone()
+                .unwrap_or_else(|| split_path.to_string_lossy().into_owned());
+            split_names.push(sname.clone());
+            split_source_dirs.push(dir);
+            split_revision_codes.push(split_manifest.revision_code);
+            split_class_loader_names.push(split_manifest.application.class_loader_name.clone());
+            split_infos_for_deps.push(acos_apk::SplitInfo {
+                path: split_path.clone(),
+                split_name: sname,
+                revision_code: split_manifest.revision_code,
+                is_feature_split: split_manifest.is_feature_split,
+                config_for_split: split_manifest.config_for_split.clone(),
+                uses_split_names: split_manifest.uses_split_names.clone(),
+                class_loader_name: split_manifest.application.class_loader_name.clone(),
+            });
+            split_apk_paths.push(split_path.clone());
+        }
+
+        if !split_names.is_empty() {
+            app.split_names = split_names.clone();
+            app.split_public_source_dirs = split_source_dirs.clone();
+            app.split_source_dirs = split_source_dirs;
+            app.split_class_loader_names = Some(split_class_loader_names);
+            if manifest.isolated_splits {
+                let deps = acos_apk::build_split_dependencies(&split_infos_for_deps)
+                    .map_err(|e| ServiceError::Internal(format!("split dependencies: {e}")))?;
+                app.split_dependencies = Some(deps);
+            }
+        }
+
+        let mut merged_manifest = manifest.clone();
+        for (_, _, _, split_manifest) in &split_entries {
+            for p in &split_manifest.uses_permissions {
+                if !merged_manifest
+                    .uses_permissions
+                    .iter()
+                    .any(|existing| existing.name == p.name)
+                {
+                    merged_manifest.uses_permissions.push(p.clone());
+                }
+            }
+            for p in &split_manifest.permissions {
+                if !merged_manifest
+                    .permissions
+                    .iter()
+                    .any(|existing| existing.name == p.name)
+                {
+                    merged_manifest.permissions.push(p.clone());
+                }
+            }
+            for md in &split_manifest.application.meta_data {
+                if !merged_manifest
+                    .application
+                    .meta_data
+                    .iter()
+                    .any(|existing| existing.name == md.name)
+                {
+                    merged_manifest.application.meta_data.push(md.clone());
+                }
+            }
+            for c in &split_manifest.activities {
+                if !merged_manifest.activities.iter().any(|e| e.name == c.name) {
+                    merged_manifest.activities.push(c.clone());
+                }
+            }
+            for c in &split_manifest.services {
+                if !merged_manifest.services.iter().any(|e| e.name == c.name) {
+                    merged_manifest.services.push(c.clone());
+                }
+            }
+            for c in &split_manifest.receivers {
+                if !merged_manifest.receivers.iter().any(|e| e.name == c.name) {
+                    merged_manifest.receivers.push(c.clone());
+                }
+            }
+            for c in &split_manifest.providers {
+                if !merged_manifest.providers.iter().any(|e| e.name == c.name) {
+                    merged_manifest.providers.push(c.clone());
+                }
+            }
+        }
+        app.meta_data = merged_manifest.application.meta_data.clone();
+
+        let mut widget_providers =
             crate::extras::app_widget_providers_from_apk(&manifest, apk, &app);
-        let pip_activities: std::collections::BTreeSet<String> = manifest
+        for (_, split_apk, _, split_manifest) in &split_entries {
+            widget_providers.extend(crate::extras::app_widget_providers_from_apk(
+                split_manifest,
+                split_apk,
+                &app,
+            ));
+        }
+
+        let pip_activities: std::collections::BTreeSet<String> = merged_manifest
             .activities
             .iter()
             .filter(|c| c.supports_picture_in_picture == Some(true))
-            .map(|c| acos_apk::manifest::fq_name(&manifest.package, &c.name))
+            .map(|c| acos_apk::manifest::fq_name(&merged_manifest.package, &c.name))
             .collect();
-        let activities = manifest
+        let activities: Vec<ActivityInfo> = merged_manifest
             .activities
             .iter()
             .map(|c| {
                 let label = LabelSpec::from_parts(c.label.as_ref(), c.label_ref);
-                let mut info_flags = 0x200; // ActivityInfo.FLAG_HARDWARE_ACCELERATED
+                let mut info_flags = 0x200;
                 if c.exclude_from_recents == Some(true) {
-                    info_flags |= 0x0020; // ActivityInfo.FLAG_EXCLUDE_FROM_RECENTS
+                    info_flags |= 0x0020;
                 }
                 if c.no_history == Some(true) {
-                    info_flags |= 0x0080; // ActivityInfo.FLAG_NO_HISTORY
+                    info_flags |= 0x0080;
                 }
                 let supports_pip = c.supports_picture_in_picture == Some(true)
                     || c.target_activity.as_deref().is_some_and(|target| {
-                        pip_activities.contains(&acos_apk::manifest::fq_name(&manifest.package, target))
+                        pip_activities.contains(&acos_apk::manifest::fq_name(
+                            &merged_manifest.package,
+                            target,
+                        ))
                     });
                 if supports_pip {
-                    info_flags |= 0x0040_0000; // ActivityInfo.FLAG_SUPPORTS_PICTURE_IN_PICTURE
+                    info_flags |= 0x0040_0000;
                 }
                 ActivityInfo {
-                    name: acos_apk::manifest::fq_name(&manifest.package, &c.name),
-                    package_name: manifest.package.clone(),
+                    name: acos_apk::manifest::fq_name(&merged_manifest.package, &c.name),
+                    package_name: merged_manifest.package.clone(),
                     launch_mode: launch_mode_code(c.launch_mode.as_deref()),
                     document_launch_mode: c.document_launch_mode.unwrap_or(0),
                     max_recents: c.max_recents.unwrap_or(0),
@@ -1538,18 +2029,41 @@ impl InstalledPackage {
                     exported: c.exported.unwrap_or(false),
                     parent_activity_name: c.parent_activity_name.clone().unwrap_or_default(),
                     meta_data: c.meta_data.clone(),
-                    declared: ActivityDeclaration::from_manifest(c, &manifest),
+                    declared: ActivityDeclaration::from_manifest(c, &merged_manifest),
                 }
             })
             .collect();
-        let requested_permissions: Vec<String> = manifest
+        let receivers: Vec<ActivityInfo> = merged_manifest
+            .receivers
+            .iter()
+            .map(|c| ActivityInfo {
+                name: acos_apk::manifest::fq_name(&merged_manifest.package, &c.name),
+                package_name: merged_manifest.package.clone(),
+                launch_mode: 0,
+                document_launch_mode: 0,
+                max_recents: 0,
+                flags: 0,
+                theme: 0,
+                label_res: 0,
+                non_localized_label: None,
+                exported: c.exported.unwrap_or(false),
+                parent_activity_name: String::new(),
+                meta_data: c.meta_data.clone(),
+                declared: ActivityDeclaration {
+                    permission: c.permission.clone(),
+                    split_name: c.split_name.clone(),
+                    ..Default::default()
+                },
+            })
+            .collect();
+        let requested_permissions: Vec<String> = merged_manifest
             .uses_permissions
             .iter()
             .map(|p| p.name.clone())
             .collect();
-        let provider_package = manifest.package.clone();
+        let provider_package = merged_manifest.package.clone();
         let mut providers: Vec<ProviderInfo> = Vec::new();
-        for c in &manifest.providers {
+        for c in &merged_manifest.providers {
             let name = acos_apk::manifest::fq_name(&provider_package, &c.name);
             let process = c
                 .process
@@ -1566,37 +2080,32 @@ impl InstalledPackage {
                     read_permission: permission.clone(),
                     write_permission: permission.clone(),
                     exported,
-                    // `androidx.core.content.FileProvider.attachInfo` throws
-                    // `SecurityException("Provider must grant uri permissions")`
-                    // when the provider is exported and this manifest bit is
-                    // absent; it is `android:grantUriPermissions`, default false.
                     grant_uri_permissions: c.grant_uri_permissions.unwrap_or(false),
                     init_order: c.init_order.unwrap_or(0),
                     meta_data: c.meta_data.clone(),
                 });
             }
         }
-        // Android orders ContentProvider initialization by descending
-        // `android:initOrder` (preserving manifest order on ties).
         providers.sort_by(|a, b| b.init_order.cmp(&a.init_order));
-        let app_enabled = manifest.application.enabled.unwrap_or(true);
-        let services: Vec<ServiceInfo> = manifest
+        let app_enabled = merged_manifest.application.enabled.unwrap_or(true);
+        let services: Vec<ServiceInfo> = merged_manifest
             .services
             .iter()
             .map(|c| {
-                let name = acos_apk::manifest::fq_name(&manifest.package, &c.name);
-                let process = c
-                    .process
-                    .clone()
-                    .unwrap_or_else(|| manifest.package.clone());
+                let name = acos_apk::manifest::fq_name(&merged_manifest.package, &c.name);
+                let process = resolve_process_name(&merged_manifest.package, c.process.as_deref());
                 ServiceInfo {
                     name,
-                    package_name: manifest.package.clone(),
+                    package_name: merged_manifest.package.clone(),
                     process_name: process,
                     permission: c.permission.clone().unwrap_or_default(),
                     exported: c.exported.unwrap_or(false),
                     enabled: c.enabled.unwrap_or(true),
-                    flags: 0,
+                    flags: if c.isolated_process.unwrap_or(false) {
+                        FLAG_ISOLATED_PROCESS
+                    } else {
+                        0
+                    },
                     foreground_service_type: c.foreground_service_type.unwrap_or(0),
                     meta_data: c.meta_data.clone(),
                 }
@@ -1608,7 +2117,7 @@ impl InstalledPackage {
                 .filter(|p| {
                     crate::permissions::PermissionStore::is_install_time_grantable_with_declared(
                         p,
-                        &manifest.permissions,
+                        &merged_manifest.permissions,
                     )
                 })
                 .cloned()
@@ -1620,23 +2129,33 @@ impl InstalledPackage {
                 .cloned()
                 .collect()
         };
-        let version_code = manifest.version_code.unwrap_or(1) as i32;
-        let version_name = manifest
+        let version_code = merged_manifest.version_code.unwrap_or(1) as i32;
+        let version_name = merged_manifest
             .version_name
             .clone()
             .unwrap_or_else(|| "1.0".into());
         let package = PackageInfo {
             package_name: app.package_name.clone(),
+            split_names,
             version_code,
             version_name,
+            base_revision_code: manifest.revision_code,
+            split_revision_codes,
             application: app.clone(),
             activities,
+            receivers,
+            services: services.clone(),
+            providers: providers.clone(),
             requested_permissions: requested_permissions.clone(),
             first_install_time: 0,
             last_update_time: 0,
             signatures: apk.signing_certificates.clone(),
             signature_scheme: signature_scheme_version(&apk.signing),
         };
+        let mut ams_record = crate::ams::PackageRecord::from_manifest(&manifest, uid);
+        for (_, _, _, split_manifest) in &split_entries {
+            ams_record.merge_split_manifest(split_manifest);
+        }
         Ok(Self {
             app,
             package,
@@ -1644,12 +2163,13 @@ impl InstalledPackage {
             services,
             app_enabled,
             granted_permissions,
-            declared_permissions: manifest.permissions.clone(),
+            declared_permissions: merged_manifest.permissions.clone(),
             installer_package: None,
             apk_path: path.to_path_buf(),
+            split_apk_paths,
             file_sha256,
-            manifest: crate::ams::PackageRecord::from_manifest(&manifest, uid),
-            instrumentations: manifest.instrumentations.clone(),
+            manifest: ams_record,
+            instrumentations: merged_manifest.instrumentations.clone(),
             widget_providers,
         })
     }
@@ -1674,10 +2194,7 @@ impl InstalledPackage {
             .iter()
             .map(|c| {
                 let name = acos_apk::manifest::fq_name(&manifest.package, &c.name);
-                let process = c
-                    .process
-                    .clone()
-                    .unwrap_or_else(|| manifest.package.clone());
+                let process = resolve_process_name(&manifest.package, c.process.as_deref());
                 ServiceInfo {
                     name,
                     package_name: manifest.package.clone(),
@@ -1685,7 +2202,11 @@ impl InstalledPackage {
                     permission: c.permission.clone().unwrap_or_default(),
                     exported: c.exported.unwrap_or(false),
                     enabled: c.enabled.unwrap_or(true),
-                    flags: 0,
+                    flags: if c.isolated_process.unwrap_or(false) {
+                        FLAG_ISOLATED_PROCESS
+                    } else {
+                        0
+                    },
                     foreground_service_type: c.foreground_service_type.unwrap_or(0),
                     meta_data: c.meta_data.clone(),
                 }
@@ -1698,10 +2219,16 @@ impl InstalledPackage {
             .unwrap_or_else(|| "1.0".into());
         let package = PackageInfo {
             package_name: app.package_name.clone(),
+            split_names: Vec::new(),
             version_code,
             version_name,
+            base_revision_code: 0,
+            split_revision_codes: Vec::new(),
             application: app.clone(),
             activities: Vec::new(),
+            receivers: Vec::new(),
+            services: services.clone(),
+            providers: Vec::new(),
             requested_permissions: requested_permissions.clone(),
             first_install_time: 0,
             last_update_time: 0,
@@ -1718,6 +2245,7 @@ impl InstalledPackage {
             declared_permissions: manifest.permissions.clone(),
             installer_package: None,
             apk_path: PathBuf::new(),
+            split_apk_paths: Vec::new(),
             file_sha256: None,
             manifest: crate::ams::PackageRecord::from_manifest(manifest, uid),
             instrumentations: Vec::new(),
@@ -1738,7 +2266,7 @@ impl InstalledPackage {
             app.public_source_dir = guest.to_string();
         }
         for provider in &mut self.widget_providers {
-            rewrite_widget_provider_app_paths(&mut provider.info, Some(guest), None);
+            rewrite_widget_provider_app_paths(&mut provider.info, Some(guest), None, None);
         }
     }
 
@@ -1754,7 +2282,29 @@ impl InstalledPackage {
             app.native_library_dir = guest.to_string();
         }
         for provider in &mut self.widget_providers {
-            rewrite_widget_provider_app_paths(&mut provider.info, None, Some(guest));
+            rewrite_widget_provider_app_paths(&mut provider.info, None, Some(guest), None);
+        }
+    }
+
+    pub fn set_guest_native_layout(&mut self, layout: &crate::native_libs::NativeLibLayout) {
+        for app in [&mut self.app, &mut self.package.application] {
+            app.primary_cpu_abi = layout.primary_cpu_abi.clone();
+            app.secondary_cpu_abi = None;
+            app.native_library_dir = layout.native_dir.clone();
+            app.secondary_native_library_dir = None;
+            app.native_library_root_dir = Some(layout.root_dir.clone());
+            app.native_library_root_requires_isa = layout.requires_isa();
+        }
+        for provider in &mut self.widget_providers {
+            rewrite_widget_provider_app_paths(&mut provider.info, None, None, Some(layout));
+        }
+    }
+
+    /// Publish guest paths for every split APK on both `app` and `package.application`.
+    pub fn set_guest_split_apk_paths(&mut self, guest_splits: &[String]) {
+        for app in [&mut self.app, &mut self.package.application] {
+            app.split_source_dirs = guest_splits.to_vec();
+            app.split_public_source_dirs = guest_splits.to_vec();
         }
     }
 }
@@ -1763,6 +2313,7 @@ fn rewrite_widget_provider_app_paths(
     info: &mut Parcelable,
     guest_source: Option<&str>,
     guest_native: Option<&str>,
+    layout: Option<&crate::native_libs::NativeLibLayout>,
 ) {
     let Parcelable::Ordered { values, .. } = info else {
         return;
@@ -1800,6 +2351,26 @@ fn rewrite_widget_provider_app_paths(
     if let Some(native) = guest_native {
         if let Some(Value::Str8(slot)) = app_values.get_mut(30) {
             *slot = Some(native.to_string());
+        }
+    }
+    if let Some(layout) = layout {
+        if let Some(slot) = app_values.get_mut(30) {
+            *slot = Value::Str8(Some(layout.native_dir.clone()));
+        }
+        if let Some(slot) = app_values.get_mut(31) {
+            *slot = Value::Str8(None);
+        }
+        if let Some(slot) = app_values.get_mut(32) {
+            *slot = Value::Str8(Some(layout.root_dir.clone()));
+        }
+        if let Some(slot) = app_values.get_mut(33) {
+            *slot = Value::Int(i32::from(layout.requires_isa()));
+        }
+        if let Some(slot) = app_values.get_mut(34) {
+            *slot = Value::Str8(layout.primary_cpu_abi.clone());
+        }
+        if let Some(slot) = app_values.get_mut(35) {
+            *slot = Value::Str8(None);
         }
     }
 }
@@ -1954,6 +2525,14 @@ impl PlatformPackage {
     }
 }
 
+fn resolve_process_name(package: &str, process: Option<&str>) -> String {
+    match process {
+        Some(p) if p.starts_with(':') => format!("{package}{p}"),
+        Some(p) => p.to_string(),
+        None => package.to_string(),
+    }
+}
+
 /// The installed-package table of one session.
 #[derive(Debug, Clone)]
 pub struct PmsState {
@@ -2009,8 +2588,11 @@ impl PmsState {
         let app = AppInfo::hello_views_fallback(&apk);
         let package = PackageInfo {
             package_name: app.package_name.clone(),
+            split_names: Vec::new(),
             version_code: 1,
             version_name: "1.0".into(),
+            base_revision_code: 0,
+            split_revision_codes: Vec::new(),
             application: app.clone(),
             activities: vec![ActivityInfo {
                 name: app.class_name.clone(),
@@ -2027,6 +2609,9 @@ impl PmsState {
                 parent_activity_name: String::new(),
                 meta_data: Vec::new(),
             }],
+            receivers: Vec::new(),
+            services: Vec::new(),
+            providers: Vec::new(),
             requested_permissions: Vec::new(),
             first_install_time: 0,
             last_update_time: 0,
@@ -2058,6 +2643,7 @@ impl PmsState {
                 declared_permissions: Vec::new(),
                 installer_package: None,
                 apk_path: apk,
+                split_apk_paths: Vec::new(),
                 file_sha256: None,
                 manifest,
                 instrumentations: Vec::new(),
@@ -2121,12 +2707,62 @@ impl PmsState {
 
     /// Build from an APK on disk.
     pub fn from_apk(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        // PERF-REL3c: the shared open, so a launch already holding it does not read
-        // the file again.
-        let apk = crate::apk_facts::open_shared(path)
-            .map_err(|e| ServiceError::Internal(format!("open {}: {e}", path.display())))?;
-        Self::from_opened(path, &apk)
+        Self::from_apks(path, &[])
+    }
+
+    /// Build from a base APK and zero or more `(host_path, guest_path)` split APKs.
+    pub fn from_apks(
+        base: impl AsRef<Path>,
+        splits: &[(PathBuf, String)],
+    ) -> Result<Self> {
+        Self::from_apks_with_policy(base, splits, &acos_apk::AbiPolicy::x86_64_only())
+    }
+
+    /// [`Self::from_apks`] under the session's resolved ABI policy.
+    pub fn from_apks_with_policy(
+        base: impl AsRef<Path>,
+        splits: &[(PathBuf, String)],
+        policy: &acos_apk::AbiPolicy,
+    ) -> Result<Self> {
+        let base_path = base.as_ref();
+        let base_apk = crate::apk_facts::open_shared(base_path)
+            .map_err(|e| ServiceError::Internal(format!("open {}: {e}", base_path.display())))?;
+        if splits.is_empty() {
+            return Self::from_opened_with_uid_policy(base_path, &base_apk, FIXTURE_UID, policy);
+        }
+        let mut opened = Vec::with_capacity(splits.len());
+        for (p, guest) in splits {
+            let apk = crate::apk_facts::open_shared(p)
+                .map_err(|e| ServiceError::Internal(format!("open {}: {e}", p.display())))?;
+            opened.push((p.clone(), apk, Some(guest.clone())));
+        }
+        let split_refs: Vec<(PathBuf, &acos_apk::Apk, Option<String>)> = opened
+            .iter()
+            .map(|(p, a, g)| (p.clone(), a.as_ref(), g.clone()))
+            .collect();
+        let record = InstalledPackage::from_opened_with_splits_policy(
+            base_path,
+            &base_apk,
+            &split_refs,
+            FIXTURE_UID,
+            policy,
+        )?;
+        let uid_packages = vec![(record.app.uid, record.app.package_name.clone())];
+        Ok(Self {
+            packages: vec![record],
+            primary: 0,
+            features: FeatureTable::default(),
+            runtime_permissions: None,
+            uid_packages,
+            dex_loads: Vec::new(),
+            component_settings: Vec::new(),
+            application_settings: Vec::new(),
+            package_uses: Vec::new(),
+            prompts: None,
+            microg_pending: None,
+            microg_active: None,
+            platform: PlatformPackage::default(),
+        })
     }
 
     /// [`PmsState::from_apk`] for a package whose uid the package manager has
@@ -2145,7 +2781,19 @@ impl PmsState {
     /// [`PmsState::from_opened`] for an APK that is already open and a package
     /// uid the caller owns (see [`PmsState::from_apk_with_uid`]).
     pub fn from_opened_with_uid(path: impl AsRef<Path>, apk: &acos_apk::Apk, uid: i32) -> Result<Self> {
-        let record = InstalledPackage::from_opened(path, apk, uid)?;
+        Self::from_opened_with_uid_policy(path, apk, uid, &acos_apk::AbiPolicy::x86_64_only())
+    }
+
+    /// [`Self::from_opened_with_uid`] under `policy`.
+    pub fn from_opened_with_uid_policy(
+        path: impl AsRef<Path>,
+        apk: &acos_apk::Apk,
+        uid: i32,
+        policy: &acos_apk::AbiPolicy,
+    ) -> Result<Self> {
+        let record = InstalledPackage::from_opened_with_splits_policy(
+            path, apk, &[], uid, policy,
+        )?;
         let uid_packages = vec![(record.app.uid, record.app.package_name.clone())];
         Ok(Self {
             packages: vec![record],
@@ -2246,7 +2894,7 @@ impl PmsState {
         if let Some(fake) = self.microg_reply_signature(record, flags) {
             package.signatures = vec![fake.to_vec()];
         }
-        package.to_parcelable_with_flags(flags)
+        package.to_parcelable_with_flags_and_splits(flags, &record.manifest.component_splits)
     }
 
     /// Inspect the verified microG pair for this session. Installed packages
@@ -2488,16 +3136,61 @@ impl PmsState {
         guest_source_dir: Option<&str>,
         guest_native_lib_dir: Option<&str>,
     ) -> Result<i32> {
+        self.install_extra_with_splits(path, guest_source_dir, guest_native_lib_dir, &[])
+    }
+
+    /// Install an extra package from a base APK plus split APKs.
+    pub fn install_extra_with_splits(
+        &mut self,
+        path: impl AsRef<Path>,
+        guest_source_dir: Option<&str>,
+        guest_native_lib_dir: Option<&str>,
+        splits: &[(PathBuf, String)],
+    ) -> Result<i32> {
+        self.install_extra_with_splits_layout(
+            path,
+            guest_source_dir,
+            guest_native_lib_dir,
+            splits,
+            &acos_apk::AbiPolicy::x86_64_only(),
+            None,
+        )
+    }
+
+    /// [`Self::install_extra_with_splits`] under the session ABI policy and layout.
+    pub fn install_extra_with_splits_layout(
+        &mut self,
+        path: impl AsRef<Path>,
+        guest_source_dir: Option<&str>,
+        guest_native_lib_dir: Option<&str>,
+        splits: &[(PathBuf, String)],
+        policy: &acos_apk::AbiPolicy,
+        layout: Option<&crate::native_libs::NativeLibLayout>,
+    ) -> Result<i32> {
         let path = path.as_ref();
         let apk = crate::apk_facts::open_shared(path)
             .map_err(|e| ServiceError::Internal(format!("open {}: {e}", path.display())))?;
         let uid = self.next_uid()?;
-        let mut record = InstalledPackage::from_opened(path, &apk, uid)?;
+        let mut opened = Vec::with_capacity(splits.len());
+        for (p, guest) in splits {
+            let split_apk = crate::apk_facts::open_shared(p)
+                .map_err(|e| ServiceError::Internal(format!("open {}: {e}", p.display())))?;
+            opened.push((p.clone(), split_apk, Some(guest.clone())));
+        }
+        let split_refs: Vec<(PathBuf, &acos_apk::Apk, Option<String>)> = opened
+            .iter()
+            .map(|(p, a, g)| (p.clone(), a.as_ref(), g.clone()))
+            .collect();
+        let mut record =
+            InstalledPackage::from_opened_with_splits_policy(path, &apk, &split_refs, uid, policy)?;
         if let Some(guest) = guest_source_dir {
             record.set_guest_apk_path(guest);
         }
         if let Some(guest) = guest_native_lib_dir {
             record.set_guest_native_lib_dir(guest);
+        }
+        if let Some(layout) = layout {
+            record.set_guest_native_layout(layout);
         }
         let package = record.package.package_name.clone();
         if self
@@ -2910,10 +3603,15 @@ impl PmsState {
     /// when this is false, exactly as on a phone without a provider.
     #[must_use]
     pub fn has_system_feature(&self, name: &str) -> bool {
+        self.has_system_feature_version(name, 0)
+    }
+
+    #[must_use]
+    pub fn has_system_feature_version(&self, name: &str, version: i32) -> bool {
         if name == crate::webview::WEBVIEW_FEATURE {
-            return self.has_webview_provider();
+            return version <= 0 && self.has_webview_provider();
         }
-        self.features.has(name)
+        self.features.has_version(name, version)
     }
 
     /// Is a WebView provider package installed in this session?
@@ -3417,9 +4115,42 @@ impl PmsService {
         apk_path: &Path,
         guest_source_dir: Option<&str>,
     ) -> Result<()> {
-        let mut state = PmsState::from_apk(apk_path)?;
+        self.set_package_from_apks_as(apk_path, guest_source_dir, &[])
+    }
+
+    /// Replace the primary installed package with a base APK plus split APKs.
+    pub fn set_package_from_apks_as(
+        &mut self,
+        apk_path: &Path,
+        guest_source_dir: Option<&str>,
+        splits: &[(PathBuf, String)],
+    ) -> Result<()> {
+        self.set_package_from_apks_as_with_layout(
+            apk_path,
+            guest_source_dir,
+            splits,
+            &acos_apk::AbiPolicy::x86_64_only(),
+            None,
+        )
+    }
+
+    /// Replace the primary installed package with the session's ABI policy and native layout.
+    pub fn set_package_from_apks_as_with_layout(
+        &mut self,
+        apk_path: &Path,
+        guest_source_dir: Option<&str>,
+        splits: &[(PathBuf, String)],
+        policy: &acos_apk::AbiPolicy,
+        layout: Option<&crate::native_libs::NativeLibLayout>,
+    ) -> Result<()> {
+        let mut state = PmsState::from_apks_with_policy(apk_path, splits, policy)?;
         if let Some(guest) = guest_source_dir {
             state.set_guest_apk_path(guest);
+        }
+        if let Some(layout) = layout {
+            if let Some(record) = state.packages.get_mut(0) {
+                record.set_guest_native_layout(layout);
+            }
         }
         let mut guard = self.state.lock().unwrap();
         let old_primary = guard.primary;
@@ -3570,6 +4301,44 @@ impl PmsService {
         )
     }
 
+    /// Install one extra package with split APKs into this session.
+    pub fn install_extra_package_from_apks_as(
+        &mut self,
+        apk_path: &Path,
+        guest_source_dir: Option<&str>,
+        guest_native_lib_dir: Option<&str>,
+        splits: &[(PathBuf, String)],
+    ) -> Result<i32> {
+        self.install_extra_package_from_apks_as_with_layout(
+            apk_path,
+            guest_source_dir,
+            guest_native_lib_dir,
+            splits,
+            &acos_apk::AbiPolicy::x86_64_only(),
+            None,
+        )
+    }
+
+    /// Install an extra package with the session ABI policy and native layout.
+    pub fn install_extra_package_from_apks_as_with_layout(
+        &mut self,
+        apk_path: &Path,
+        guest_source_dir: Option<&str>,
+        guest_native_lib_dir: Option<&str>,
+        splits: &[(PathBuf, String)],
+        policy: &acos_apk::AbiPolicy,
+        layout: Option<&crate::native_libs::NativeLibLayout>,
+    ) -> Result<i32> {
+        self.state.lock().unwrap().install_extra_with_splits_layout(
+            apk_path,
+            guest_source_dir,
+            guest_native_lib_dir,
+            splits,
+            policy,
+            layout,
+        )
+    }
+
     /// Remove a non-primary installed package from PMS.
     pub fn remove_package(&mut self, package: &str) -> bool {
         self.state.lock().unwrap().remove_package(package)
@@ -3648,8 +4417,15 @@ impl ServiceObject for PmsService {
                 };
                 vec![Value::TypedObject(info)]
             }
-            "getPackageInfo" => {
-                let package = args.first().and_then(Value::as_str);
+            "getPackageInfo" | "getPackageInfoVersioned" => {
+                let package = if method.name == "getPackageInfoVersioned" {
+                    args.first()
+                        .and_then(Value::as_parcelable)
+                        .and_then(|p| p.field(0))
+                        .and_then(Value::as_str)
+                } else {
+                    args.first().and_then(Value::as_str)
+                };
                 let flags = flags_arg(args, 1);
                 trace_query(
                     "getPackageInfo",
@@ -3713,13 +4489,15 @@ impl ServiceObject for PmsService {
                 vec![match (service, record) {
                     (Some(s), Some(r)) => {
                         Self::cache(r);
-                        Value::TypedObject(s.to_parcelable_with_flags(&r.app, flags))
+                        let split = r.manifest.component_splits.get(&s.name).map(String::as_str);
+                        Value::TypedObject(s.to_parcelable_with_flags_enabled_and_split(
+                            &r.app, flags, s.enabled, split,
+                        ))
                     }
                     _ => Value::TypedObject(Parcelable::Null),
                 }]
             }
             "getProviderInfo" => {
-                // `getProviderInfo(ComponentName, long flags, int userId)`.
                 let component = args.first().and_then(Value::as_parcelable);
                 let (component_package, name) = component_parts(component);
                 let record = state.lookup(Some(&component_package));
@@ -3735,7 +4513,8 @@ impl ServiceObject for PmsService {
                 vec![match (provider, record) {
                     (Some(p), Some(r)) => {
                         Self::cache(r);
-                        Value::TypedObject(p.to_parcelable_with_flags(&r.app, flags))
+                        let split = r.manifest.component_splits.get(&p.name).map(String::as_str);
+                        Value::TypedObject(p.to_parcelable_with_flags_and_split(&r.app, flags, split))
                     }
                     _ => Value::TypedObject(Parcelable::Null),
                 }]
@@ -3753,12 +4532,16 @@ impl ServiceObject for PmsService {
                     if !enabled && flags & MATCH_DISABLED_COMPONENTS == 0 {
                         return None;
                     }
+                    let split = r.manifest.component_splits.get(&declared.class).cloned();
                     let info = ActivityInfo {
                         name: declared.class.clone(),
                         package_name: declared.package.clone(),
                         launch_mode: 0,
                         document_launch_mode: 0,
-                        declared: Default::default(),
+                        declared: ActivityDeclaration {
+                            split_name: split,
+                            ..Default::default()
+                        },
                         max_recents: 0,
                         flags: 0,
                         theme: 0,
@@ -3886,7 +4669,8 @@ impl ServiceObject for PmsService {
             }
             "hasSystemFeature" => {
                 let name = args.first().and_then(Value::as_str).unwrap_or_default();
-                vec![Value::Bool(state.has_system_feature(name))]
+                let version = args.get(1).and_then(Value::as_int).unwrap_or(0);
+                vec![Value::Bool(state.has_system_feature_version(name, version))]
             }
             // `getSystemAvailableFeatures() : ParceledListSlice<FeatureInfo>`.
             // The answer is the declared feature table, so
@@ -3899,21 +4683,21 @@ impl ServiceObject for PmsService {
                 // when the provider package is installed (ADR-0031).
                 let webview = state
                     .has_webview_provider()
-                    .then_some((crate::webview::WEBVIEW_FEATURE, true));
+                    .then_some((crate::webview::WEBVIEW_FEATURE, true, 0));
                 let items = state
                     .features
                     .declared()
                     .into_iter()
                     .chain(webview)
-                    .filter(|(_, enabled)| *enabled)
-                    .map(|(name, _)| {
+                    .filter(|(_, enabled, _)| *enabled)
+                    .map(|(name, _, version)| {
                         Value::Parcelable(Parcelable::ordered(
                             "android.content.pm.FeatureInfo",
                             vec![
                                 Value::Str(Some(name.to_string())),
-                                Value::Int(0), // version
-                                Value::Int(0), // reqGlEsVersion
-                                Value::Int(0), // flags
+                                Value::Int(version),
+                                Value::Int(0),
+                                Value::Int(0),
                             ],
                         ))
                     })
@@ -4197,7 +4981,8 @@ impl ServiceObject for PmsService {
                 vec![match found {
                     Some((r, p)) => {
                         Self::cache(r);
-                        Value::TypedObject(p.to_parcelable_with_flags(&r.app, flags))
+                        let split = r.manifest.component_splits.get(&p.name).map(String::as_str);
+                        Value::TypedObject(p.to_parcelable_with_flags_and_split(&r.app, flags, split))
                     }
                     None => Value::TypedObject(Parcelable::Null),
                 }]
@@ -4301,6 +5086,233 @@ impl ServiceObject for PmsService {
                     vec![Value::TypedObject(parcelable::parceled_list_of(items))]
                 }
             }
+            "queryIntentActivityOptions" => {
+                let caller = args
+                    .first()
+                    .and_then(Value::as_parcelable)
+                    .and_then(Parcelable::fields)
+                    .and_then(|fields| {
+                        Some((
+                            fields.first()?.as_str()?.to_string(),
+                            fields.get(1)?.as_str()?.to_string(),
+                        ))
+                    });
+                let specifics: Vec<Option<crate::ams::IntentFacts>> = match args.get(1) {
+                    Some(Value::List(Some(items))) => items
+                        .iter()
+                        .map(|item| {
+                            item.as_parcelable()
+                                .filter(|p| !matches!(p, Parcelable::Null))
+                                .map(crate::ams::IntentFacts::from_parcelable)
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let specific_types: Vec<Option<String>> = match args.get(2) {
+                    Some(Value::StringArray(Some(items))) => items.clone(),
+                    _ => Vec::new(),
+                };
+                let mut intent = args
+                    .get(3)
+                    .and_then(Value::as_parcelable)
+                    .map(crate::ams::IntentFacts::from_parcelable)
+                    .unwrap_or_default();
+                if intent.mime_type.is_none() {
+                    intent.mime_type = args
+                        .get(4)
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                }
+                let flags = flags_arg(args, 5);
+                let include_filter = flags & GET_RESOLVED_FILTER != 0;
+                let results_action = intent.action.clone();
+                let mut results: Vec<(
+                    ResolvedActivity,
+                    Option<crate::ams::Filter>,
+                    i32,
+                )> = matching_activity_records(&state, &intent, flags | GET_RESOLVED_FILTER)
+                    .into_iter()
+                    .map(|record| {
+                        let filter = record
+                            .declared
+                            .filters
+                            .iter()
+                            .filter(|f| f.matches(&intent))
+                            .max_by_key(|f| (f.priority, f.specificity(&intent)))
+                            .cloned();
+                        (record, filter, -1)
+                    })
+                    .collect();
+                let mut specifics_pos = 0usize;
+                for (index, specific) in specifics.iter().enumerate() {
+                    let Some(mut specific) = specific.clone() else {
+                        continue;
+                    };
+                    if specific.mime_type.is_none() {
+                        specific.mime_type = specific_types
+                            .get(index)
+                            .and_then(|t| t.as_deref())
+                            .filter(|t| !t.is_empty())
+                            .map(str::to_string);
+                    }
+                    let explicit = specific.component.is_some();
+                    let (resolved, mut filter, component) =
+                        if let Some((package, class)) = specific.component.clone() {
+                            if flags & MATCH_DISABLED_COMPONENTS == 0
+                                && !state.is_component_enabled(&package, &class)
+                            {
+                                continue;
+                            }
+                            let Some(record) = state.lookup(Some(&package)) else {
+                                continue;
+                            };
+                            let Some(activity) = record
+                                .package
+                                .activities
+                                .iter()
+                                .find(|a| a.name == class)
+                                .cloned()
+                            else {
+                                continue;
+                            };
+                            let declared = record
+                                .manifest
+                                .activities
+                                .iter()
+                                .find(|c| c.class == class)
+                                .cloned()
+                                .unwrap_or_else(|| crate::ams::DeclaredComponent {
+                                    package: package.clone(),
+                                    class: class.clone(),
+                                    exported: true,
+                                    permission: None,
+                                    launch_mode: 0,
+                                    filters: Vec::new(),
+                                });
+                            (
+                                ResolvedActivity {
+                                    app: record.app.clone(),
+                                    activity,
+                                    declared,
+                                },
+                                None,
+                                (package, class),
+                            )
+                        } else {
+                            let matches =
+                                matching_activity_records(&state, &specific, flags);
+                            let best = matches.iter().enumerate().max_by_key(|(i, m)| {
+                                let score = m
+                                    .declared
+                                    .filters
+                                    .iter()
+                                    .filter(|f| f.matches(&specific))
+                                    .map(|f| (f.priority, f.specificity(&specific)))
+                                    .max()
+                                    .unwrap_or((0, 0));
+                                (score, std::cmp::Reverse(*i))
+                            });
+                            let Some((_, matched)) = best else {
+                                continue;
+                            };
+                            let best_filter = matched
+                                .declared
+                                .filters
+                                .iter()
+                                .filter(|f| f.matches(&specific))
+                                .max_by_key(|f| (f.priority, f.specificity(&specific)))
+                                .cloned();
+                            (
+                                matched.clone(),
+                                best_filter,
+                                (
+                                    matched.declared.package.clone(),
+                                    matched.declared.class.clone(),
+                                ),
+                            )
+                        };
+                    let mut action = specific.action.clone();
+                    if results_action.is_some() && results_action == action {
+                        action = None;
+                    }
+                    let mut duplicate = specifics_pos;
+                    while duplicate < results.len() {
+                        let same_component = results[duplicate].0.declared.package == component.0
+                            && results[duplicate].0.declared.class == component.1;
+                        let same_action = action.as_deref().is_some_and(|wanted| {
+                            results[duplicate].1.as_ref().is_some_and(|f| {
+                                f.actions.iter().any(|candidate| candidate == wanted)
+                            })
+                        });
+                        if same_component || same_action {
+                            let removed = results.remove(duplicate);
+                            if explicit && filter.is_none() {
+                                filter = removed.1;
+                            }
+                        } else {
+                            duplicate += 1;
+                        }
+                    }
+                    results.insert(specifics_pos, (resolved, filter, index as i32));
+                    specifics_pos += 1;
+                }
+                let mut i = specifics_pos;
+                while i + 1 < results.len() {
+                    let actions = results[i]
+                        .1
+                        .as_ref()
+                        .map(|f| f.actions.clone())
+                        .unwrap_or_default();
+                    for action in actions {
+                        if results_action.as_deref() == Some(action.as_str()) {
+                            continue;
+                        }
+                        let mut j = i + 1;
+                        while j < results.len() {
+                            let has_action = results[j].1.as_ref().is_some_and(|f| {
+                                f.actions.iter().any(|candidate| candidate == &action)
+                            });
+                            if has_action {
+                                results.remove(j);
+                            } else {
+                                j += 1;
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+                if let Some((caller_package, caller_class)) = caller {
+                    if let Some(position) = results.iter().position(|(r, _, _)| {
+                        r.declared.package == caller_package && r.declared.class == caller_class
+                    }) {
+                        results.remove(position);
+                    }
+                }
+                let items: Vec<Value> = results
+                    .iter()
+                    .map(|(matched, filter, specific_index)| {
+                        let enabled = state.is_component_enabled(
+                            &matched.declared.package,
+                            &matched.declared.class,
+                        );
+                        let component = matched.activity.to_parcelable_with_flags_and_enabled(
+                            &matched.app,
+                            flags,
+                            enabled,
+                        );
+                        let resolve_info = resolve_info_parcelable_with(
+                            component,
+                            i32::from((matched.app.flags & 1) != 0),
+                            if include_filter { filter.as_ref() } else { None },
+                            *specific_index,
+                        );
+                        Value::Parcelable(resolve_info)
+                    })
+                    .collect();
+                cache_intent_activities(results.iter().map(|(r, _, _)| r.clone()).collect());
+                vec![Value::TypedObject(parcelable::parceled_list_of(items))]
+            }
             // `resolveService(Intent, String, long, int) -> ResolveInfo`,
             // `queryIntentServices` / `queryIntentReceivers(Intent, String,
             // long, int) -> ParceledListSlice<ResolveInfo>`, computed from the
@@ -4345,12 +5357,16 @@ impl ServiceObject for PmsService {
                     };
                     let system = i32::from((record.app.flags & 1) != 0);
                     let component = if receivers {
+                        let split = record.manifest.component_splits.get(&declared.class).cloned();
                         ActivityInfo {
                             name: declared.class.clone(),
                             package_name: declared.package.clone(),
                             launch_mode: 0,
                             document_launch_mode: 0,
-                            declared: Default::default(),
+                            declared: ActivityDeclaration {
+                                split_name: split,
+                                ..Default::default()
+                            },
                             max_recents: 0,
                             flags: 0,
                             theme: 0,
@@ -4369,7 +5385,13 @@ impl ServiceObject for PmsService {
                         else {
                             continue;
                         };
-                        service.to_parcelable_with_flags_and_enabled(&record.app, flags, enabled)
+                        let split = record.manifest.component_splits.get(&service.name).map(String::as_str);
+                        service.to_parcelable_with_flags_enabled_and_split(
+                            &record.app,
+                            flags,
+                            enabled,
+                            split,
+                        )
                     };
                     infos.push(resolve_info_parcelable(component, system));
                 }
@@ -4408,6 +5430,29 @@ impl ServiceObject for PmsService {
                     .collect();
                 vec![Value::TypedObject(parcelable::parceled_list_of(items))]
             }
+            "getInstalledApplications" => {
+                let flags = args.first().and_then(Value::as_long).unwrap_or(0);
+                trace_query(
+                    "getInstalledApplications",
+                    "",
+                    flags,
+                    state.packages.len(),
+                );
+                let platform = state
+                    .lookup(Some(PLATFORM_PACKAGE))
+                    .is_none()
+                    .then(|| state.platform.record())
+                    .flatten();
+                let items: Vec<Value> = state
+                    .packages
+                    .iter()
+                    .chain(platform)
+                    .map(|r| Value::Parcelable(r.app.to_parcelable_with_flags(flags)))
+                    .collect();
+                vec![Value::TypedObject(parcelable::parceled_list_of(items))]
+            }
+            "isAutoRevokeWhitelisted" => vec![Value::Bool(false)],
+            "canRequestPackageInstalls" => vec![Value::Bool(false)],
             // `checkSignatures(String, String, int) -> int`
             // (`ComputerEngine.checkSignatures`): `SIGNATURE_UNKNOWN_PACKAGE`
             // when either name is not an installed package, else the
@@ -4435,6 +5480,39 @@ impl ServiceObject for PmsService {
                     }
                     _ => SIGNATURE_UNKNOWN_PACKAGE,
                 })]
+            }
+            "hasSigningCertificate" | "hasUidSigningCertificate" => {
+                let certificate = match args.get(1) {
+                    Some(Value::ByteArray(Some(bytes))) => bytes.as_slice(),
+                    _ => &[],
+                };
+                let input_type = args.get(2).and_then(Value::as_int).unwrap_or(0);
+                let matches = |signatures: &[Vec<u8>]| {
+                    let [stored] = signatures else {
+                        return false;
+                    };
+                    match input_type {
+                        0 => stored.as_slice() == certificate,
+                        1 => Sha256::digest(stored).as_slice() == certificate,
+                        _ => false,
+                    }
+                };
+                let result = if method.name == "hasUidSigningCertificate" {
+                    let uid = args.first().and_then(Value::as_int).unwrap_or(-1);
+                    state
+                        .packages_for_uid(uid)
+                        .into_iter()
+                        .filter_map(|package| state.query_package(Some(&package)))
+                        .max_by_key(|record| record.package.last_update_time)
+                        .is_some_and(|record| matches(&record.package.signatures))
+                } else {
+                    args.first()
+                        .and_then(Value::as_str)
+                        .filter(|name| !name.is_empty())
+                        .and_then(|name| state.query_package(Some(name)))
+                        .is_some_and(|record| matches(&record.package.signatures))
+                };
+                vec![Value::Bool(result)]
             }
             // K2/R3: read-only package queries. The permission controller is
             // the AOSP module package (a device with the module has it); an
@@ -4754,7 +5832,7 @@ mod tests {
                 .features
                 .declared()
                 .iter()
-                .any(|(n, _)| *n == crate::webview::WEBVIEW_FEATURE),
+                .any(|(n, _, _)| *n == crate::webview::WEBVIEW_FEATURE),
             "the static table must not claim the feature"
         );
 
@@ -4767,6 +5845,22 @@ mod tests {
             state.has_system_feature(crate::webview::WEBVIEW_FEATURE),
             "the installed provider package is the feature"
         );
+    }
+
+    #[test]
+    fn vulkan_features_carry_versions_when_enabled() {
+        let mut state = PmsState::hello_views();
+        assert!(!state.has_system_feature("android.hardware.vulkan.level"));
+        assert!(!state.has_system_feature_version("android.hardware.vulkan.version", 0));
+        state.features.set("android.hardware.vulkan.level", true);
+        state.features.set("android.hardware.vulkan.version", true);
+        assert!(state.has_system_feature_version("android.hardware.vulkan.level", 1));
+        assert!(!state.has_system_feature_version("android.hardware.vulkan.level", 2));
+        assert!(state.has_system_feature_version("android.hardware.vulkan.version", 0x0040_3000));
+        assert!(!state.has_system_feature_version(
+            "android.hardware.vulkan.version",
+            0x0040_3001
+        ));
     }
 
     /// AOSP `parseBaseApplication` sets `FLAG_HAS_CODE` from
@@ -4809,6 +5903,15 @@ mod tests {
             instrumentations: Vec::new(),
             providers: Vec::new(),
             protected_broadcasts: Vec::new(),
+            split: None,
+            revision_code: 0,
+            is_feature_split: false,
+            config_for_split: None,
+            uses_split_names: Vec::new(),
+            is_split_required: false,
+            required_split_types: Vec::new(),
+            split_types: Vec::new(),
+            isolated_splits: false,
         };
         let app = AppInfo::from_manifest(&manifest, Path::new("/tmp/app.apk"), FIXTURE_UID);
         const FLAG_HAS_CODE: i32 = 0x0000_0004;
