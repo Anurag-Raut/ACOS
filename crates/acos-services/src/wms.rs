@@ -596,6 +596,10 @@ impl WmsState {
         self.wm.set_focused_task(task_id);
     }
 
+    pub fn set_top_activity(&mut self, token: Option<u64>) {
+        self.wm.set_top_activity(token);
+    }
+
     #[must_use]
     pub fn focused_task(&self) -> Option<i32> {
         self.wm.focused_task()

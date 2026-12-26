@@ -19,6 +19,24 @@ pub const BATTERY_PROPERTIES_SERVICE: &str = "batteryproperties";
 pub const BATTERY_PROPERTIES_DESCRIPTOR: &str = "android.os.IBatteryPropertiesRegistrar";
 pub const BATTERY_STATS_SERVICE: &str = "batterystats";
 pub const BATTERY_STATS_DESCRIPTOR: &str = "com.android.internal.app.IBatteryStats";
+const PERMISSION_UPDATE_DEVICE_STATS: &str = "android.permission.UPDATE_DEVICE_STATS";
+const PERMISSION_BATTERY_STATS: &str = "android.permission.BATTERY_STATS";
+const BATTERY_STATS_NOTE_METHODS: &[&str] = &[
+    "noteStartSensor",
+    "noteStopSensor",
+    "noteStartVideo",
+    "noteStopVideo",
+    "noteStartAudio",
+    "noteStopAudio",
+    "noteResetVideo",
+    "noteResetAudio",
+    "noteFlashlightOn",
+    "noteFlashlightOff",
+    "noteStartCamera",
+    "noteStopCamera",
+    "noteResetCamera",
+    "noteResetFlashlight",
+];
 
 pub const ACTION_BATTERY_CHANGED: &str = "android.intent.action.BATTERY_CHANGED";
 pub const ACTION_BATTERY_LOW: &str = "android.intent.action.BATTERY_LOW";
@@ -739,6 +757,38 @@ impl ServiceObject for BatteryPropertiesOffService {
     }
 }
 
+fn stats_permission_granted(
+    permissions: Option<&Arc<Mutex<crate::permissions::PermissionStore>>>,
+    uid: u32,
+    permission: &str,
+) -> bool {
+    match permissions {
+        Some(store) => {
+            store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .check_uid_permission(uid, permission)
+                == crate::permissions::PERMISSION_GRANTED
+        }
+        None => matches!(uid % 100_000, 0 | 1000),
+    }
+}
+
+fn require_stats_permission(
+    permissions: Option<&Arc<Mutex<crate::permissions::PermissionStore>>>,
+    permission: &str,
+) -> Result<()> {
+    let uid = acos_parcel::calling_uid();
+    if stats_permission_granted(permissions, uid, permission) {
+        Ok(())
+    } else {
+        Err(ServiceError::android(
+            crate::exception::EX_SECURITY,
+            format!("enforcing {permission}"),
+        ))
+    }
+}
+
 struct BatteryStatsService {
     state: Arc<Mutex<BatteryState>>,
     permissions: Option<Arc<Mutex<crate::permissions::PermissionStore>>>,
@@ -758,28 +808,25 @@ impl ServiceObject for BatteryStatsService {
                 method: method.name.clone(),
             });
         }
-        let state = state_of(&self.state);
-        let reply = match method.name.as_str() {
-            "isCharging" => vec![WireValue::Bool(state.charging)],
-            "computeChargeTimeRemaining" => vec![WireValue::Long(-1)],
-            "noteResetVideo" => {
-                let uid = acos_parcel::calling_uid();
-                let granted = match &self.permissions {
-                    Some(store) => store
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .check_uid_permission(uid, "android.permission.UPDATE_DEVICE_STATS")
-                        == crate::permissions::PERMISSION_GRANTED,
-                    None => matches!(uid % 100_000, 0 | 1000),
-                };
-                if !granted {
-                    return Err(ServiceError::android(
-                        crate::exception::EX_SECURITY,
-                        "enforcing android.permission.UPDATE_DEVICE_STATS",
-                    ));
-                }
-                Vec::new()
+        let name = method.name.as_str();
+        if BATTERY_STATS_NOTE_METHODS.contains(&name) {
+            require_stats_permission(self.permissions.as_ref(), PERMISSION_UPDATE_DEVICE_STATS)?;
+        }
+        if matches!(
+            name,
+            "getBatteryUsageStats"
+                | "computeBatteryScreenOffRealtimeMs"
+                | "getScreenOffDischargeMah"
+        ) {
+            require_stats_permission(self.permissions.as_ref(), PERMISSION_BATTERY_STATS)?;
+        }
+        let reply = match name {
+            "isCharging" => vec![WireValue::Bool(state_of(&self.state).charging)],
+            "computeBatteryTimeRemaining" | "computeChargeTimeRemaining" => {
+                vec![WireValue::Long(-1)]
             }
+            "noteWakeupSensorEvent" => Vec::new(),
+            _ if BATTERY_STATS_NOTE_METHODS.contains(&name) => Vec::new(),
             _ => {
                 return Err(ServiceError::UnsupportedAndroidApi {
                     interface: interface.to_string(),
@@ -792,6 +839,97 @@ impl ServiceObject for BatteryStatsService {
             reply,
             deliveries: Vec::new(),
         })
+    }
+}
+
+struct BatteryStatsOffService;
+
+impl ServiceObject for BatteryStatsOffService {
+    fn call(
+        &mut self,
+        interface: &str,
+        method: &MethodInfo,
+        _args: &[WireValue],
+    ) -> Result<CallResult> {
+        Err(ServiceError::UnsupportedAndroidApi {
+            interface: interface.to_string(),
+            code: method.code,
+            method: format!("{MODULE_ID}: {} is handled via raw_transact", method.name),
+        })
+    }
+
+    /// Answers the no-battery `IBatteryStats` surface: native accounting
+    /// no-ops only with `UPDATE_DEVICE_STATS`, disabled-device queries with no
+    /// permission, and statistics-only calls denied to ordinary apps.
+    fn raw_transact(
+        &mut self,
+        interface: &str,
+        code: u32,
+        data: &mut Parcel,
+        reply: &mut Parcel,
+    ) -> Result<bool> {
+        if interface != BATTERY_STATS_DESCRIPTOR {
+            return Ok(false);
+        }
+        match code {
+            1..=14 => {
+                let ints = match code {
+                    1 | 2 => 2,
+                    3..=6 | 9..=12 => 1,
+                    _ => 0,
+                };
+                for _ in 0..ints {
+                    data.read_int32().map_err(|error| ServiceError::BadRequest {
+                        interface: BATTERY_STATS_DESCRIPTOR.to_string(),
+                        method: format!("code {code}"),
+                        detail: error.to_string(),
+                    })?;
+                }
+                require_stats_permission(None, PERMISSION_UPDATE_DEVICE_STATS)?;
+                write_no_exception(reply);
+                Ok(true)
+            }
+            15 => {
+                data.read_int64().map_err(|error| ServiceError::BadRequest {
+                    interface: BATTERY_STATS_DESCRIPTOR.to_string(),
+                    method: "noteWakeupSensorEvent".to_string(),
+                    detail: error.to_string(),
+                })?;
+                for _ in 0..2 {
+                    data.read_int32().map_err(|error| ServiceError::BadRequest {
+                        interface: BATTERY_STATS_DESCRIPTOR.to_string(),
+                        method: "noteWakeupSensorEvent".to_string(),
+                        detail: error.to_string(),
+                    })?;
+                }
+                write_no_exception(reply);
+                Ok(true)
+            }
+            16 | 20 | 21 => {
+                require_stats_permission(None, PERMISSION_BATTERY_STATS)?;
+                Err(ServiceError::UnsupportedAndroidApi {
+                    interface: BATTERY_STATS_DESCRIPTOR.to_string(),
+                    code,
+                    method: match code {
+                        16 => "getBatteryUsageStats",
+                        20 => "computeBatteryScreenOffRealtimeMs",
+                        _ => "getScreenOffDischargeMah",
+                    }
+                    .to_string(),
+                })
+            }
+            17 => {
+                write_no_exception(reply);
+                reply.write_int32(0);
+                Ok(true)
+            }
+            18 | 19 => {
+                write_no_exception(reply);
+                reply.write_int64(-1);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 }
 
@@ -960,11 +1098,18 @@ impl Module for BatteryModule {
     }
 
     fn off_nodes(&self) -> Vec<crate::module::OffNode> {
-        vec![crate::module::OffNode {
-            service: BATTERY_PROPERTIES_SERVICE,
-            descriptor: BATTERY_PROPERTIES_DESCRIPTOR,
-            node: Box::new(BatteryPropertiesOffService),
-        }]
+        vec![
+            crate::module::OffNode {
+                service: BATTERY_PROPERTIES_SERVICE,
+                descriptor: BATTERY_PROPERTIES_DESCRIPTOR,
+                node: Box::new(BatteryPropertiesOffService),
+            },
+            crate::module::OffNode {
+                service: BATTERY_STATS_SERVICE,
+                descriptor: BATTERY_STATS_DESCRIPTOR,
+                node: Box::new(BatteryStatsOffService),
+            },
+        ]
     }
 
     fn on_off(&mut self, host: &mut ServiceHost) {
@@ -981,8 +1126,10 @@ impl Module for BatteryModule {
                 "module is off; no battery hardware: batteryproperties answers AOSP unsupported \
                  properties (status -22, BatteryManager getIntProperty/getLongProperty return \
                  MIN_VALUE), AOSP's no-battery sticky ACTION_BATTERY_CHANGED is published with \
-                 present=false, and batterystats is a tombstone; attach \
-                 `system.battery:scripted` for scripted battery state"
+                 present=false, and batterystats is an off node answering the no-battery state \
+                 (isCharging false, time-remaining -1, accounting no-ops only with \
+                 UPDATE_DEVICE_STATS); attach `system.battery:scripted` for scripted battery \
+                 state"
                     .to_string(),
             );
         }

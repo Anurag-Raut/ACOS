@@ -5206,22 +5206,29 @@ public final class LaunchMain {
             View r = roots.get(i);
             labels[i] = r == decor ? "main" : (r == null ? "" : windowLabel(r, i));
         }
-        int z = 0;
+        java.util.List<View> activeRoots = new java.util.ArrayList<View>();
+        java.util.List<String> activeLabels = new java.util.ArrayList<String>();
+        StringBuilder[] windowRows = new StringBuilder[roots.size()];
+        int windowCount = 0;
         boolean sawMain = false;
-        for (View root : roots) {
+        for (int i = 0; i < roots.size(); i++) {
+            View root = roots.get(i);
             if (root == null) continue;
             String label;
             if (root == decor) {
                 label = "main";
                 sawMain = true;
             } else {
-                label = labels[z];
+                label = labels[i];
             }
-            if (windows.length() > 0) windows.append(',');
-            windows.append("{\"z\":").append(z)
+            activeRoots.add(root);
+            activeLabels.add(label);
+            StringBuilder row = new StringBuilder(256);
+            row.append("{\"z\":").append(windowCount)
                     .append(",\"window\":\"").append(jesc(label)).append("\"")
                     .append(windowMeta(root, roots, labels));
-            windows.append('}');
+            windowRows[windowCount] = row;
+            windowCount++;
             try {
                 if (draws.length() > 0) draws.append(',');
                 draws.append(windowDrawJson(root));
@@ -5229,32 +5236,56 @@ public final class LaunchMain {
                 drawsKnown = false;
                 probeError("window-draw", seq, label, t);
             }
+        }
+        StringBuilder[] windowNodes = new StringBuilder[activeRoots.size()];
+        OcclusionWalk windowWalk = probeOcclusionWalk();
+        java.util.List<int[]> noCovers = java.util.Collections.emptyList();
+        for (int idx = activeRoots.size() - 1; idx >= 0; idx--) {
+            View root = activeRoots.get(idx);
+            String label = activeLabels.get(idx);
             int[] budget = new int[]{PROBE_NODE_BUDGET};
             // Each root is built in its own buffer: a throw can never leave a
             // half-written object in the shared `nodes` array (W36: the missing
             // comma/partial root made every two-window sample invalid JSON, so
             // the host silently kept the last single-window sample).
             StringBuilder one = new StringBuilder(4096);
+            java.util.List<int[]> ownCovers = noCovers;
             try {
                 int[] origin = rootOrigin(root);
-                OcclusionWalk walk = probeOcclusionWalk();
-                walk.reset();
-                collectLayoutSizes(root, walk.layout);
-                walk.prepareOccluded(walk.layout.size());
-                markOcclusionTree(root, 0, origin, java.util.Collections.<int[]>emptyList(),
-                        true, walk);
-                appendViewJson(root, one, budget, truncated, label, origin, walk,
+                windowWalk.reset();
+                collectLayoutSizes(root, windowWalk.layout);
+                windowWalk.prepareOccluded(windowWalk.layout.size());
+                ownCovers = markOcclusionTree(root, 0, origin, noCovers, true, windowWalk);
+                appendViewJson(root, one, budget, truncated, label, origin, windowWalk,
                         includeTextLayouts);
             } catch (Throwable t) {
                 // A probe must never disturb the app; skip one bad window, but
                 // say which window failed and why (W36).
                 probeError("window", seq, label, t);
             }
+            StringBuilder row = windowRows[idx];
+            row.append(",\"covers\":[");
+            for (int i = 0; i < ownCovers.size(); i++) {
+                int[] rect = ownCovers.get(i);
+                if (i > 0) row.append(',');
+                row.append("\"[").append(rect[0]).append(',').append(rect[1])
+                        .append("][").append(rect[2]).append(',').append(rect[3])
+                        .append("]\"");
+            }
+            row.append("]}");
+            windowNodes[idx] = one;
+        }
+        for (int i = 0; i < windowCount; i++) {
+            if (windows.length() > 0) windows.append(',');
+            windows.append(windowRows[i]);
+        }
+        int z = windowCount;
+        for (StringBuilder one : windowNodes) {
+            if (one == null) continue;
             if (one.length() > 0) {
                 if (nodes.length() > 0) nodes.append(',');
                 nodes.append(one);
             }
-            z++;
         }
         if (!sawMain && !gone) {
             // The Activity decor was not in mViews (window not attached yet):

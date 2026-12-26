@@ -100,6 +100,28 @@ pub mod codes {
     pub const GET_DISPLAY_STATS: u32 = 10;
     /// `getDisplayState(IBinder display)` → `DisplayState`.
     pub const GET_DISPLAY_STATE: u32 = 11;
+    /// `getStaticDisplayInfo(long displayId)` → `StaticDisplayInfo`.
+    pub const GET_STATIC_DISPLAY_INFO: u32 = 12;
+    /// `getDynamicDisplayInfoFromId(long displayId)` → `DynamicDisplayInfo`.
+    pub const GET_DYNAMIC_DISPLAY_INFO_FROM_ID: u32 = 13;
+    /// `getDynamicDisplayInfoFromToken(IBinder display)` → `DynamicDisplayInfo`.
+    pub const GET_DYNAMIC_DISPLAY_INFO_FROM_TOKEN: u32 = 14;
+    /// `getDisplayNativePrimaries(IBinder display)` → `DisplayPrimaries`.
+    pub const GET_DISPLAY_NATIVE_PRIMARIES: u32 = 15;
+    /// `getBootDisplayModeSupport()` → `boolean`.
+    pub const GET_BOOT_DISPLAY_MODE_SUPPORT: u32 = 19;
+    /// `getHdrOutputConversionSupport()` → `boolean`.
+    pub const GET_HDR_OUTPUT_CONVERSION_SUPPORT: u32 = 22;
+    /// `getColorManagement()` → `boolean`.
+    pub const GET_COLOR_MANAGEMENT: u32 = 33;
+    /// `getCompositionPreference()` → `CompositionPreference`.
+    pub const GET_COMPOSITION_PREFERENCE: u32 = 34;
+    /// `getProtectedContentSupport()` → `boolean`.
+    pub const GET_PROTECTED_CONTENT_SUPPORT: u32 = 38;
+    /// `isWideColorDisplay(IBinder token)` → `boolean`.
+    pub const IS_WIDE_COLOR_DISPLAY: u32 = 39;
+    /// `getDisplayBrightnessSupport(IBinder displayToken)` → `boolean`.
+    pub const GET_DISPLAY_BRIGHTNESS_SUPPORT: u32 = 48;
     /// `getMaxAcquiredBufferCount()` → `int`.
     ///
     /// The image's value. The `android-14.0.0_r75` AIDL order gives 65 (see the
@@ -370,6 +392,49 @@ impl ServiceObject for SurfaceComposerService {
                 reply.write_int32(display.height);
                 Ok(true)
             }
+            codes::GET_STATIC_DISPLAY_INFO => {
+                let _display_id = data.read_int64().map_err(perr)?;
+                exception::write_no_exception(reply);
+                write_static_display_info(reply)?;
+                Ok(true)
+            }
+            codes::GET_DYNAMIC_DISPLAY_INFO_FROM_ID => {
+                let _display_id = data.read_int64().map_err(perr)?;
+                exception::write_no_exception(reply);
+                write_dynamic_display_info(reply)?;
+                Ok(true)
+            }
+            codes::GET_DYNAMIC_DISPLAY_INFO_FROM_TOKEN => {
+                let _display = data.read_strong_binder().map_err(perr)?;
+                exception::write_no_exception(reply);
+                write_dynamic_display_info(reply)?;
+                Ok(true)
+            }
+            codes::GET_DISPLAY_NATIVE_PRIMARIES => {
+                let _display = data.read_strong_binder().map_err(perr)?;
+                exception::write_no_exception(reply);
+                write_display_native_primaries(reply);
+                Ok(true)
+            }
+            codes::GET_BOOT_DISPLAY_MODE_SUPPORT
+            | codes::GET_HDR_OUTPUT_CONVERSION_SUPPORT
+            | codes::GET_COLOR_MANAGEMENT
+            | codes::GET_PROTECTED_CONTENT_SUPPORT => {
+                exception::write_no_exception(reply);
+                reply.write_bool(false);
+                Ok(true)
+            }
+            codes::GET_COMPOSITION_PREFERENCE => {
+                exception::write_no_exception(reply);
+                write_composition_preference(reply);
+                Ok(true)
+            }
+            codes::IS_WIDE_COLOR_DISPLAY | codes::GET_DISPLAY_BRIGHTNESS_SUPPORT => {
+                let _display = data.read_strong_binder().map_err(perr)?;
+                exception::write_no_exception(reply);
+                reply.write_bool(false);
+                Ok(true)
+            }
             codes::GET_MAX_ACQUIRED_BUFFER_COUNT => {
                 exception::write_no_exception(reply);
                 // The stock answer is small; the release contract (not the
@@ -412,6 +477,17 @@ pub fn method_name(code: u32) -> Option<&'static str> {
         codes::GET_SUPPORTED_FRAME_TIMESTAMPS => "getSupportedFrameTimestamps",
         codes::GET_DISPLAY_STATS => "getDisplayStats",
         codes::GET_DISPLAY_STATE => "getDisplayState",
+        codes::GET_STATIC_DISPLAY_INFO => "getStaticDisplayInfo",
+        codes::GET_DYNAMIC_DISPLAY_INFO_FROM_ID => "getDynamicDisplayInfoFromId",
+        codes::GET_DYNAMIC_DISPLAY_INFO_FROM_TOKEN => "getDynamicDisplayInfoFromToken",
+        codes::GET_DISPLAY_NATIVE_PRIMARIES => "getDisplayNativePrimaries",
+        codes::GET_BOOT_DISPLAY_MODE_SUPPORT => "getBootDisplayModeSupport",
+        codes::GET_HDR_OUTPUT_CONVERSION_SUPPORT => "getHdrOutputConversionSupport",
+        codes::GET_COLOR_MANAGEMENT => "getColorManagement",
+        codes::GET_COMPOSITION_PREFERENCE => "getCompositionPreference",
+        codes::GET_PROTECTED_CONTENT_SUPPORT => "getProtectedContentSupport",
+        codes::IS_WIDE_COLOR_DISPLAY => "isWideColorDisplay",
+        codes::GET_DISPLAY_BRIGHTNESS_SUPPORT => "getDisplayBrightnessSupport",
         codes::GET_MAX_ACQUIRED_BUFFER_COUNT => "getMaxAcquiredBufferCount",
         _ => return None,
     })
@@ -419,6 +495,121 @@ pub fn method_name(code: u32) -> Option<&'static str> {
 
 fn perr(e: impl std::fmt::Display) -> ServiceError {
     ServiceError::Internal(format!("{DESCRIPTOR}: parcel: {e}"))
+}
+
+const DISPLAY_CONNECTION_INTERNAL: i32 = 0;
+const DATASPACE_V0_SRGB: i32 = 142_671_872;
+const PIXEL_FORMAT_RGBA_8888: i32 = 1;
+const PREFERRED_BOOT_DISPLAY_MODE_NONE: i32 = -1;
+const DISPLAY_MODE_GROUP_NONE: i32 = -1;
+const SRGB_PRIMARIES: [[f32; 3]; 4] = [
+    [0.4123, 0.2126, 0.0193],
+    [0.3576, 0.7152, 0.1192],
+    [0.1805, 0.0722, 0.9506],
+    [0.9505, 1.0, 1.0891],
+];
+
+/// Write the `gui::StaticDisplayInfo` parcelable of the single internal display.
+fn write_static_display_info(reply: &mut Parcel) -> SResult<()> {
+    let info = crate::display::DisplayInfo::hello_views();
+    reply.write_parcelable_marker(true);
+    reply.write_int32(24);
+    reply.write_int32(DISPLAY_CONNECTION_INTERNAL);
+    reply.write_float(info.density_dpi as f32 / 160.0);
+    reply.write_bool(false);
+    reply.write_parcelable_marker(false);
+    reply.write_int32(info.install_orientation);
+    Ok(())
+}
+
+/// Body size of the image's `gui::DisplayMode` wire form, which has no
+/// `vsyncRate` field (`libgui` writes `peakRefreshRate` then `appVsyncOffset`).
+fn display_mode_body_size(mode: &crate::display::DisplayMode) -> i32 {
+    68 + 4 * mode.supported_hdr_types.len() as i32
+}
+
+/// Write one `gui::DisplayMode` entry of the supported display mode list.
+fn write_display_mode_parcelable(
+    reply: &mut Parcel,
+    mode: &crate::display::DisplayMode,
+    info: &crate::display::DisplayInfo,
+) -> SResult<()> {
+    reply.write_parcelable_marker(true);
+    reply.write_int32(display_mode_body_size(mode));
+    reply.write_int32(mode.mode_id);
+    reply.write_parcelable_marker(true);
+    reply.write_int32(12);
+    reply.write_int32(mode.width);
+    reply.write_int32(mode.height);
+    reply.write_float(info.physical_x_dpi);
+    reply.write_float(info.physical_y_dpi);
+    reply.write_int32_array(Some(&mode.supported_hdr_types))
+        .map_err(perr)?;
+    reply.write_float(mode.refresh_rate);
+    reply.write_int64(info.app_vsync_offset_nanos);
+    reply.write_int64(0);
+    reply.write_int64(info.presentation_deadline_nanos);
+    reply.write_int32(DISPLAY_MODE_GROUP_NONE);
+    Ok(())
+}
+
+/// Write the `gui::DynamicDisplayInfo` parcelable of the single internal display.
+fn write_dynamic_display_info(reply: &mut Parcel) -> SResult<()> {
+    let info = crate::display::DisplayInfo::hello_views();
+    let hdr_types: [i32; 0] = [];
+    let hdr_body = 20 + 4 * hdr_types.len() as i32;
+    let mut modes_bytes = 4;
+    for mode in &info.supported_modes {
+        modes_bytes += 4 + display_mode_body_size(mode);
+    }
+    let colors_bytes = 4 + 4 * info.supported_color_modes.len() as i32;
+    let body =
+        4 + modes_bytes + 4 + 4 + colors_bytes + 4 + 4 + hdr_body + 4 + 4 + 4;
+    reply.write_parcelable_marker(true);
+    reply.write_int32(body);
+    reply.write_int32(info.supported_modes.len() as i32);
+    for mode in &info.supported_modes {
+        write_display_mode_parcelable(reply, mode, &info)?;
+    }
+    reply.write_int32(info.mode_id);
+    reply.write_float(info.refresh_rate);
+    reply
+        .write_int32_array(Some(&info.supported_color_modes))
+        .map_err(perr)?;
+    reply.write_int32(info.color_mode);
+    reply.write_parcelable_marker(true);
+    reply.write_int32(hdr_body);
+    reply.write_int32_array(Some(&hdr_types)).map_err(perr)?;
+    reply.write_float(0.0);
+    reply.write_float(0.0);
+    reply.write_float(0.0);
+    reply.write_bool(false);
+    reply.write_bool(false);
+    reply.write_int32(PREFERRED_BOOT_DISPLAY_MODE_NONE);
+    Ok(())
+}
+
+/// Write the sRGB `gui::DisplayPrimaries` parcelable of the internal display.
+fn write_display_native_primaries(reply: &mut Parcel) {
+    reply.write_parcelable_marker(true);
+    reply.write_int32(84);
+    for primary in SRGB_PRIMARIES {
+        reply.write_parcelable_marker(true);
+        reply.write_int32(16);
+        reply.write_float(primary[0]);
+        reply.write_float(primary[1]);
+        reply.write_float(primary[2]);
+    }
+}
+
+/// Write the `gui::CompositionPreference` of the sRGB RGBA_8888 display.
+fn write_composition_preference(reply: &mut Parcel) {
+    reply.write_parcelable_marker(true);
+    reply.write_int32(20);
+    reply.write_int32(DATASPACE_V0_SRGB);
+    reply.write_int32(PIXEL_FORMAT_RGBA_8888);
+    reply.write_int32(DATASPACE_V0_SRGB);
+    reply.write_int32(PIXEL_FORMAT_RGBA_8888);
 }
 
 /// The auxiliary binder descriptor `getPhysicalDisplayToken` answers with.
@@ -480,6 +671,17 @@ mod tests {
         assert_eq!(codes::GET_SUPPORTED_FRAME_TIMESTAMPS, 8);
         assert_eq!(codes::GET_DISPLAY_STATS, 10);
         assert_eq!(codes::GET_DISPLAY_STATE, 11);
+        assert_eq!(codes::GET_STATIC_DISPLAY_INFO, 12);
+        assert_eq!(codes::GET_DYNAMIC_DISPLAY_INFO_FROM_ID, 13);
+        assert_eq!(codes::GET_DYNAMIC_DISPLAY_INFO_FROM_TOKEN, 14);
+        assert_eq!(codes::GET_DISPLAY_NATIVE_PRIMARIES, 15);
+        assert_eq!(codes::GET_BOOT_DISPLAY_MODE_SUPPORT, 19);
+        assert_eq!(codes::GET_HDR_OUTPUT_CONVERSION_SUPPORT, 22);
+        assert_eq!(codes::GET_COLOR_MANAGEMENT, 33);
+        assert_eq!(codes::GET_COMPOSITION_PREFERENCE, 34);
+        assert_eq!(codes::GET_PROTECTED_CONTENT_SUPPORT, 38);
+        assert_eq!(codes::IS_WIDE_COLOR_DISPLAY, 39);
+        assert_eq!(codes::GET_DISPLAY_BRIGHTNESS_SUPPORT, 48);
         // The image, not the r75 tag (the tag's declaration order gives 65).
         assert_eq!(codes::GET_MAX_ACQUIRED_BUFFER_COUNT, 57);
     }
@@ -494,6 +696,17 @@ mod tests {
             codes::GET_SUPPORTED_FRAME_TIMESTAMPS,
             codes::GET_DISPLAY_STATS,
             codes::GET_DISPLAY_STATE,
+            codes::GET_STATIC_DISPLAY_INFO,
+            codes::GET_DYNAMIC_DISPLAY_INFO_FROM_ID,
+            codes::GET_DYNAMIC_DISPLAY_INFO_FROM_TOKEN,
+            codes::GET_DISPLAY_NATIVE_PRIMARIES,
+            codes::GET_BOOT_DISPLAY_MODE_SUPPORT,
+            codes::GET_HDR_OUTPUT_CONVERSION_SUPPORT,
+            codes::GET_COLOR_MANAGEMENT,
+            codes::GET_COMPOSITION_PREFERENCE,
+            codes::GET_PROTECTED_CONTENT_SUPPORT,
+            codes::IS_WIDE_COLOR_DISPLAY,
+            codes::GET_DISPLAY_BRIGHTNESS_SUPPORT,
             codes::GET_MAX_ACQUIRED_BUFFER_COUNT,
         ] {
             assert!(method_name(code).is_some(), "code {code} has no name");
@@ -501,7 +714,7 @@ mod tests {
         assert!(method_name(9999).is_none());
     }
 
-    fn display_reply(code: u32) -> Parcel {
+    fn reply_with(code: u32, write_args: impl FnOnce(&mut Parcel)) -> Parcel {
         let mut host = crate::host::ServiceHost::standard();
         let sf = host
             .check_service(SERVICE_NAME)
@@ -509,13 +722,17 @@ mod tests {
             .expect("SurfaceFlinger");
         let mut data = Parcel::new();
         data.write_interface_token(DESCRIPTOR).unwrap();
-        data.write_strong_binder_opt(None);
+        write_args(&mut data);
         data.set_data_position(0);
         let mut reply = Parcel::new();
         host.transact(sf, code, &mut data, &mut reply, 0).unwrap();
         reply.set_data_position(0);
         assert_eq!(reply.read_int32().unwrap(), crate::exception::NO_EXCEPTION);
         reply
+    }
+
+    fn display_reply(code: u32) -> Parcel {
+        reply_with(code, |data| data.write_strong_binder_opt(None))
     }
 
     #[test]
@@ -543,6 +760,131 @@ mod tests {
         assert_eq!(reply.read_int32().unwrap(), reference.width);
         assert_eq!(reply.read_int32().unwrap(), reference.height);
         assert_eq!(reply.data_avail(), 0);
+    }
+
+    #[test]
+    fn static_display_info_reply_has_parcelable_layout() {
+        let mut reply = reply_with(codes::GET_STATIC_DISPLAY_INFO, |data| {
+            data.write_int64(0);
+        });
+        assert_eq!(reply.data_size(), 4 + 4 + 24);
+        assert_eq!(reply.read_int32().unwrap(), 1);
+        assert_eq!(reply.read_int32().unwrap(), 24);
+        assert_eq!(reply.read_int32().unwrap(), 0);
+        assert_eq!(reply.read_float().unwrap(), 420.0 / 160.0);
+        assert_eq!(reply.read_bool().unwrap(), false);
+        assert_eq!(reply.read_int32().unwrap(), 0);
+        assert_eq!(reply.read_int32().unwrap(), 0);
+        assert_eq!(reply.data_avail(), 0);
+    }
+
+    #[test]
+    fn dynamic_display_info_reply_has_mode_and_hdr_layout() {
+        let mut reply = reply_with(codes::GET_DYNAMIC_DISPLAY_INFO_FROM_ID, |data| {
+            data.write_int64(0);
+        });
+        assert_eq!(reply.data_size(), 4 + 4 + 136);
+        assert_eq!(reply.read_int32().unwrap(), 1);
+        assert_eq!(reply.read_int32().unwrap(), 136);
+        assert_eq!(reply.read_int32().unwrap(), 1);
+        assert_eq!(reply.read_int32().unwrap(), 1);
+        assert_eq!(reply.read_int32().unwrap(), 68);
+        assert_eq!(reply.read_int32().unwrap(), 1);
+        assert_eq!(reply.read_int32().unwrap(), 1);
+        assert_eq!(reply.read_int32().unwrap(), 12);
+        assert_eq!(reply.read_int32().unwrap(), 1080);
+        assert_eq!(reply.read_int32().unwrap(), 2400);
+        assert_eq!(reply.read_float().unwrap(), 420.0);
+        assert_eq!(reply.read_float().unwrap(), 420.0);
+        assert_eq!(reply.read_int32().unwrap(), 0);
+        assert_eq!(reply.read_float().unwrap(), 60.000004);
+        assert_eq!(reply.read_int64().unwrap(), 0);
+        assert_eq!(reply.read_int64().unwrap(), 0);
+        assert_eq!(reply.read_int64().unwrap(), 0);
+        assert_eq!(reply.read_int32().unwrap(), -1);
+        assert_eq!(reply.read_int32().unwrap(), 1);
+        assert_eq!(reply.read_float().unwrap(), 60.000004);
+        assert_eq!(reply.read_int32().unwrap(), 1);
+        assert_eq!(reply.read_int32().unwrap(), 0);
+        assert_eq!(reply.read_int32().unwrap(), 0);
+        assert_eq!(reply.read_int32().unwrap(), 1);
+        assert_eq!(reply.read_int32().unwrap(), 20);
+        assert_eq!(reply.read_int32().unwrap(), 0);
+        assert_eq!(reply.read_float().unwrap(), 0.0);
+        assert_eq!(reply.read_float().unwrap(), 0.0);
+        assert_eq!(reply.read_float().unwrap(), 0.0);
+        assert_eq!(reply.read_bool().unwrap(), false);
+        assert_eq!(reply.read_bool().unwrap(), false);
+        assert_eq!(reply.read_int32().unwrap(), -1);
+        assert_eq!(reply.data_avail(), 0);
+
+        let mut from_token = reply_with(codes::GET_DYNAMIC_DISPLAY_INFO_FROM_TOKEN, |data| {
+            data.write_strong_binder_opt(None);
+        });
+        assert_eq!(from_token.data_size(), 4 + 4 + 136);
+        assert_eq!(from_token.read_int32().unwrap(), 1);
+        assert_eq!(from_token.read_int32().unwrap(), 136);
+        assert_eq!(from_token.read_int32().unwrap(), 1);
+    }
+
+    #[test]
+    fn display_native_primaries_reply_has_cie_xyz_layout() {
+        let mut reply = reply_with(codes::GET_DISPLAY_NATIVE_PRIMARIES, |data| {
+            data.write_strong_binder_opt(None);
+        });
+        assert_eq!(reply.data_size(), 4 + 4 + 84);
+        assert_eq!(reply.read_int32().unwrap(), 1);
+        assert_eq!(reply.read_int32().unwrap(), 84);
+        for (x, y, z) in [
+            (0.4123, 0.2126, 0.0193),
+            (0.3576, 0.7152, 0.1192),
+            (0.1805, 0.0722, 0.9506),
+            (0.9505, 1.0, 1.0891),
+        ] {
+            assert_eq!(reply.read_int32().unwrap(), 1);
+            assert_eq!(reply.read_int32().unwrap(), 16);
+            assert_eq!(reply.read_float().unwrap(), x);
+            assert_eq!(reply.read_float().unwrap(), y);
+            assert_eq!(reply.read_float().unwrap(), z);
+        }
+        assert_eq!(reply.data_avail(), 0);
+    }
+
+    #[test]
+    fn composition_preference_reply_has_parcelable_layout() {
+        let mut reply = reply_with(codes::GET_COMPOSITION_PREFERENCE, |_data| {});
+        assert_eq!(reply.data_size(), 4 + 4 + 20);
+        assert_eq!(reply.read_int32().unwrap(), 1);
+        assert_eq!(reply.read_int32().unwrap(), 20);
+        assert_eq!(reply.read_int32().unwrap(), DATASPACE_V0_SRGB);
+        assert_eq!(reply.read_int32().unwrap(), PIXEL_FORMAT_RGBA_8888);
+        assert_eq!(reply.read_int32().unwrap(), DATASPACE_V0_SRGB);
+        assert_eq!(reply.read_int32().unwrap(), PIXEL_FORMAT_RGBA_8888);
+        assert_eq!(reply.data_avail(), 0);
+    }
+
+    #[test]
+    fn display_capability_replies_are_false() {
+        for code in [
+            codes::GET_BOOT_DISPLAY_MODE_SUPPORT,
+            codes::GET_HDR_OUTPUT_CONVERSION_SUPPORT,
+            codes::GET_COLOR_MANAGEMENT,
+            codes::GET_PROTECTED_CONTENT_SUPPORT,
+        ] {
+            let mut reply = reply_with(code, |_data| {});
+            assert_eq!(reply.data_size(), 4 + 4);
+            assert_eq!(reply.read_int32().unwrap(), 0);
+            assert_eq!(reply.data_avail(), 0);
+        }
+        for code in [
+            codes::IS_WIDE_COLOR_DISPLAY,
+            codes::GET_DISPLAY_BRIGHTNESS_SUPPORT,
+        ] {
+            let mut reply = reply_with(code, |data| data.write_strong_binder_opt(None));
+            assert_eq!(reply.data_size(), 4 + 4);
+            assert_eq!(reply.read_int32().unwrap(), 0);
+            assert_eq!(reply.data_avail(), 0);
+        }
     }
 
     #[test]

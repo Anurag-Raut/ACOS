@@ -16,9 +16,47 @@
 | Long-use tasks passed on fresh install (emulator) | 30 / 30 |
 | ACOS long-use first run | 15 / 30 pass (214.8 s) |
 | ACOS long-use retry run | 0 / 15 pass (83.9 s) |
-| ACOS long-use final | 15 / 30 pass |
-| ACOS code changes | 0 |
+| ACOS long-use final (baseline run 4) | 15 / 30 pass |
+| ACOS long-use final (after set 2 fixes) | 27 / 30 pass |
+| Run 4 failed apps after set 2 fixes | 10 / 21 works |
+| Sample of 15 run 4 working apps after set 2 fixes | 15 / 15 works |
+| ACOS code changes | 12 root-cause fixes and long-use target fixes (see Set 2 fix pass) |
 | Emulator stopped and AVD deleted | yes (PID 3631469, `.cache/set2-avd`) |
+
+## Set 2 fix pass (`v0120/set2-fixes`)
+
+The 12 root-cause items and the long-use target corrections ran on the committed release binaries. Evidence: `.cache/wn-rerun-failed.json`, `.cache/wn-rerun-sample15.json`, and `.cache/long-use-rerun/results.json`.
+
+| Measure | Before | After |
+|---|---:|---:|
+| Run 4 failed apps (21) | 0 / 21 works | 10 / 21 works |
+| Sample of run 4 working apps (15) | 15 / 15 works | 15 / 15 works |
+| ACOS long-use first run | 15 / 30 | 27 / 30 (261.5 s) |
+| ACOS long-use retry / final | retry 0 / 15, final 15 / 30 | retry 0 / 3, final 27 / 30 |
+| Remaining long-use failures | 15 | 3 (Fcitx5, Poop Log, Track Work Time) |
+
+| # | Cause | Fix (commit) | Apps before -> after |
+|---:|---|---|---|
+| 1 | `IRoleManager` codes 2 and 19 missing | Off-node stub answers the role query group (`799dfd1e3`) | Fokus Launcher crash -> works; Messages crash -> crash (next gap: permissioncontroller fixture has no `REQUEST_ROLE` activity); Fast Draw crash -> `GUEST_EXITED` exit 0 before first frame |
+| 2 | `IDevicePolicyManager` codes 64 and 65; `isAdminActive` with `system.dpm` unattached | Off-node stub answers no-admin/no-owner queries (`fe5624c3a`) | Screen Off Timer crash -> works; Komi Store crash -> crash (next gap: `String.split` NPE) |
+| 3 | `IStatusBarService` code 60 and neighbour noop codes missing | Tile listening state and neighbour answers (`8c40b5f95`) | Better Internet Tiles crash -> works |
+| 4 | `ILocationManager` code 38 and neighbour queries on the location-off node | Location-off provider answers (`4a9016095`) | SmsLoc crash -> works |
+| 5 | `IActivityClientController` code 12 and navigation query group | `shouldUpRecreateTask` and navigation answers (`a5f1e0ced`) | GPN 2026 Schedule crash -> works |
+| 6 | Settings had no activity for `INPUT_METHOD_SETTINGS` | Settings fixture handles the input-method screen (`c89767be1`) | Fcitx5 long-use fail -> fail (next gap: native SIGSEGV in `libFcitx5Core.so`, `fcitx::AddonInstance::findCall`, after `Couldn't find keyboard-us`) |
+| 7 | `IBatteryStats` code 7 `noteResetVideo`; MediaPlayer client notify was synchronous | Battery no-battery/accounting group and asynchronous client notify (`52417632d`, `0b16ac0ca`) | Whisper Noise app fail -> works; long-use fail -> pass |
+| 8 | Permission dialog used old texts and buttons | API 34 PermissionController texts and button rules (`b31471add`) | SoundTree, aFreeRDP, Bote, Transportr, Closet-Archive long-use fail -> pass; Track Work Time app fail -> works (long-use still blocked by folder picker) |
+| 9 | Node of a dialog in a covered lower activity stayed visible | Guest marks lower-window dialog nodes; host applies cross-window occlusion by policy z (`84136d9f1`, `9af1518d1`) | Fcitx5 lower dialog node is `occluded=true`; no new pass (native crash remains) |
+| 10 | `Canvas.drawRenderNode` throws on the AOSP software canvas | Cause and options recorded; no rendering redesign (`1fb434785`) | Poop Log long-use fail -> fail (documented rendering limitation) |
+| 11 | `ISurfaceComposer` code 12 and display/capability queries missing | Display info and capability answers (`031ccd40f`) | Kinetic Kids crash -> works |
+| 12 | Frame/settle/no-JSON causes | Drain startup spawn requests (`983163ef7`); RGB_565 conversion (`c06206ef8`); hyphen-leading selector values (`c7d9e65f9`) | Zabb fail -> works; Mobapp Game degraded -> launched (still no tappable targets); Rtl-sdr `NO_JSON` -> works; Chess Clock still `OBSERVATION_UNSETTLED`; Track Work Time long-use still folder picker |
+| Extra | Late resume of a lower activity added its window above the top activity after permission reset | Track top activity in WMS and ignore stale lower resumes (`3fce091ae`) | aFreeRDP long-use fail -> pass (with the reset wait step below) |
+| Extra | Long-use fixed coordinates missed the 128 px cutout layout; form label mismatch | Cross-device relative targets (`f16ab7f59`); permission/button text and Closet form target (`2b3e2250c`) | Quits, Sopa de Letras, Freies Radio, Rune, Whisper Noise, ssrDroid, Closet-Archive fail -> pass; Bote and Transportr permission steps fixed; aFreeRDP reset waits 2 s |
+
+Open points after the fix pass:
+
+- Long-use failures (3): Fcitx5 native SIGSEGV; Poop Log software-canvas `drawRenderNode`; Track Work Time `ACTION_OPEN_DOCUMENT_TREE` folder picker (excluded by task rule).
+- Failed apps still failing (11): Messages (`REQUEST_ROLE` activity absent), Fast Draw (exit 0 before first frame; `IActivityManager.getMimeTypeFilterAsync` code 111), Komi Store (`String.split` NPE), Fcitx5 (native SIGSEGV), Chess Clock (`OBSERVATION_UNSETTLED`), Mobapp Game (no tappable targets), Quest Log (`LocaleManager.getApplicationLocales()` NPE), Komelia (`GUEST_EXITED` exit 0), TextTL (excluded folder picker), 2048 Open Fun Game (`GLThread 13` SIGSEGV), OssWallet (`BLANK_WEBVIEW`).
+- Full test suite: `acos-services` 1869 passed, 3 ignored; `acos-wm` 129 passed; `acos-art` 472 passed, 1 ignored; `acos-cli` 648 passed, 33 ignored; `acos-mcp` 204 passed, 2 ignored. All had 0 failures. `cccb9aded`, `ca03fd66c`, and `42cf3a354` are test-only fixes for existing expectations exposed by the full suite.
 
 ## Picker and manifest
 
@@ -222,6 +260,15 @@ All 30 launches succeeded on the merged build. The retry run passed 0 tasks and 
 ### Runner fix
 
 The first ACOS runner attempt called `acos session tap --text/--content-desc/--id` with no index. The CLI rejects multiple visible matches with `AMBIGUOUS_SELECTOR`, which failed tasks 10 NerdCalci, 15 L5RCM Companion, and 21 Tirailleur. The runner now resolves selector matches from the saved full tree like the emulator runner: visible nodes only, topmost window first, exact field matching (`text` matches text or hint; `id` matches full id or suffix after `/`), default index 0, and a center tap. After this fix, tasks 10, 15, and 21 pass.
+
+### Documented cause without a rendering redesign: `Canvas.drawRenderNode` (Poop Log, task 8)
+
+- **Cause.** ACOS runs `LaunchMain.disableWindowRenderer()`: it sets `ThreadedRenderer.sRendererEnabled = false`, so `ViewRootImpl` takes the `drawSoftware` path with a software `Canvas` (`ViewRootImpl.java:5358-5365`). AOSP's software `Canvas.drawRenderNode` always throws `IllegalArgumentException: Software rendering doesn't support drawRenderNode` (`base/graphics/java/android/graphics/Canvas.java:2389`); only accelerated windows use `RecordingCanvas.drawRenderNode`, which records the child RenderNode through native hwui (`RecordingCanvas.java:178`; `SkiaRecordingCanvas.cpp:164`). Poop Log's Compose graphics layer calls `Canvas.drawRenderNode` during the `ADD DETAILS` screen, so the main looper throws. AOSP behaves the same on a software canvas, so this is a rendering-mode limitation, not an app fault.
+- **Why ACOS disables window acceleration.** With acceleration on, `ThreadedRenderer.create` starts RenderThread, whose `ProcessInitializer` aborts because the host has no SurfaceFlinger physical display (`LaunchMain.java:554-567`).
+- **Options, not implemented here because each changes the rendering design.**
+  1. Make RenderThread initialize without a physical display and add the RenderNode/RecordingCanvas drawing path and hardware draw recording to the compositor. This needs real display/SurfaceFlinger state and Skia render-node replay in `acos-wm`.
+  2. Keep software windows and rasterize `RenderNode` display lists into the software `Canvas` through hwui's software Skia path. This needs a guest-visible display-list snapshot on `RenderNode` and a Skia rasterizer bridge; ACOS currently has no such bridge.
+  3. Ignore the RenderNode call and draw nothing for that layer. This loses the layer's content and can produce false passes, so it is not acceptable.
 
 ## Limits and notes
 

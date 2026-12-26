@@ -6,10 +6,13 @@
 # `com.android.permissioncontroller` for a result. The host resolves the intent to
 # the installed system app, spawns its process lazily (multi-process launcher),
 # launches `GrantPermissionsActivity` with a host-built `ClientTransaction`, and
-# the served tree is that system app's window: the requested permissions' rows and
-# the Allow/Deny answers.
+# the served tree is that system app's window: API 34 shows one permission group
+# per page.
 #
-# Tap Allow: the dialog sets the AOSP result shape
+# Page 1 is CAMERA: the AOSP title, the platform label, and the one-time buttons
+# While using the app / Only this time / Don’t allow. Tap While using the app;
+# page 2 is LOCATION with the same one-time buttons. Tap While using the app
+# again; the dialog sets the AOSP result shape
 # (`EXTRA_REQUEST_PERMISSIONS_NAMES` + `EXTRA_REQUEST_PERMISSIONS_RESULTS`) and
 # finishes; the host delivers it as `ActivityResultItem` + `ResumeActivityItem`
 # (`resultWho = "@android:requestPermissions:"`), so the probe's
@@ -22,10 +25,10 @@
 version: 1
 name: sysui1-permission-allow
 description: >-
-  requestPermissions -> the com.android.permissioncontroller system app's dialog
-  (allow/deny, both permissions in one request) -> tap Allow -> onRequestPermissionsResult
-  granted and the permission store updated; a second request short-circuits without a
-  dialog because both are already granted.
+  requestPermissions -> the com.android.permissioncontroller system app's API 34
+  group pages (CAMERA then LOCATION) -> tap While using the app on both ->
+  onRequestPermissionsResult granted and the permission store updated; a second
+  request short-circuits without a dialog because both are already granted.
 app: fixtures/build/apps/perm-probe.apk
 engine: art
 fallback: report-and-escalate
@@ -78,34 +81,65 @@ steps:
 
   - assert_text:
       selector: {id: title}
-      text: {exact: "Allow dev.acos.fixtures.permprobe to access?"}
+      text: {exact: "Allow Permission probe to take pictures and record video?"}
 
-  # Both permissions of the one request are listed with AOSP's own labels:
+  # The page lists the group's requested permission with AOSP's own label:
   # the dialog calls `getPermissionInfo(...).loadLabel(...)`, which answers the
-  # reply's `nonLocalizedLabel` (`permlab_camera`, `permlab_accessFineLocation`)
-  # instead of falling back to the permission name's last segment (SYSUI3B).
+  # reply's `nonLocalizedLabel` (`permlab_camera`) instead of falling back to the
+  # permission name's last segment (SYSUI3B).
   - assert_text:
       selector: {id: permission_0}
       text: {exact: "take pictures and videos"}
       timeout_ms: 10000
 
-  - assert_text:
+  - assert_not_visible:
       selector: {id: permission_1}
+      timeout_ms: 5000
+
+  - assert_text:
+      selector: {id: allow_button}
+      text: {exact: "While using the app"}
+
+  - assert_text:
+      selector: {id: allow_one_time_button}
+      text: {exact: "Only this time"}
+
+  - assert_text:
+      selector: {id: deny_button}
+      text: {exact: "Don’t allow"}
+
+  - assert_region:
+      x: 63
+      y: 338
+      w: 954
+      h: 537
+      min_distinct_colors: 3
+
+  # Allow CAMERA for foreground use; the dialog advances to LOCATION.
+  - tap:
+      selector: {id: allow_button}
+
+  - wait_for:
+      selector: {id: title, text: {exact: "Allow Permission probe to access this device’s location?"}}
+      timeout_ms: 10000
+
+  - assert_text:
+      selector: {id: permission_0}
       text: {exact: "access precise location only in the foreground"}
       timeout_ms: 10000
 
   - assert_text:
       selector: {id: allow_button}
-      text: {exact: "Allow"}
+      text: {exact: "While using the app"}
 
   - assert_text:
       selector: {id: deny_button}
-      text: {exact: "Deny"}
+      text: {exact: "Don’t allow"}
 
-  # Allow: the AOSP result shape reaches the app's own callback.
   - tap:
       selector: {id: allow_button}
 
+  # Allow: the AOSP result shape reaches the app's own callback.
   - wait_for:
       selector: {id: state}
       timeout_ms: 30000

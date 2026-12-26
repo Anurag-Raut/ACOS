@@ -84,3 +84,8 @@ fn gralloc0_hw_module_interposer_locks_and_unlocks_memfd_buffers() {
 fn gralloc0_lock_ycbcr_returns_planar_layout() {
     run_case("gralloc0_ycbcr");
 }
+
+#[test]
+fn rgb565_uses_two_bytes_per_pixel() {
+    run_case("rgb565_layout");
+}

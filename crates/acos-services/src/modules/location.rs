@@ -201,6 +201,8 @@ pub mod codes {
     pub const GET_ALL_PROVIDERS: u32 = 37;
     /// `List<String> getProviders(Criteria, boolean)`.
     pub const GET_PROVIDERS: u32 = 38;
+    /// `String getBestProvider(Criteria, boolean)`.
+    pub const GET_BEST_PROVIDER: u32 = 39;
     /// `ProviderProperties getProviderProperties(String)`.
     pub const GET_PROVIDER_PROPERTIES: u32 = 40;
     /// `boolean isProviderEnabledForUser(String, int)`.
@@ -295,6 +297,16 @@ struct ProviderProperties {
     has_bearing_support: bool,
     power_usage: i32,
     accuracy: i32,
+}
+
+fn read_criteria_enabled_only(data: &mut Parcel) -> Result<bool> {
+    let criteria_present = data.read_int32()?;
+    if criteria_present != 0 {
+        for _ in 0..9 {
+            let _ = data.read_int32()?;
+        }
+    }
+    Ok(data.read_int32()? != 0)
 }
 
 fn provider_properties(provider: &str) -> Option<ProviderProperties> {
@@ -1785,9 +1797,10 @@ impl LocationService {
     }
 
     /// The off node's answer: the framework's disabled-device truth. A phone
-    /// with location off still answers the enabled-status queries false and
-    /// the static provider metadata (`getProviderProperties`); every provider
-    /// data call stays `UNSUPPORTED_ANDROID_API`.
+    /// with location off still answers the enabled-status queries false, the
+    /// static provider metadata (`getProviderProperties`, `hasProvider`,
+    /// `getAllProviders`) and the empty provider selection queries; every
+    /// provider data call stays `UNSUPPORTED_ANDROID_API`.
     fn off_transact(code: u32, data: &mut Parcel, reply: &mut Parcel) -> Result<bool> {
         match code {
             codes::IS_GEOCODE_AVAILABLE => {
@@ -1795,6 +1808,46 @@ impl LocationService {
                 // device with no geocoder provider answers false.
                 write_no_exception(reply);
                 reply.write_int32(0);
+                Ok(true)
+            }
+            codes::GET_GNSS_YEAR_OF_HARDWARE => {
+                write_no_exception(reply);
+                reply.write_int32(0);
+                Ok(true)
+            }
+            codes::GET_GNSS_HARDWARE_MODEL_NAME => {
+                write_no_exception(reply);
+                reply.write_string16("")?;
+                Ok(true)
+            }
+            codes::GET_GNSS_ANTENNA_INFOS => {
+                write_no_exception(reply);
+                reply.write_int32(-1);
+                Ok(true)
+            }
+            codes::HAS_PROVIDER => {
+                let provider = data.read_string16()?.unwrap_or_default();
+                write_no_exception(reply);
+                reply.write_int32(i32::from(PROVIDERS.contains(&provider.as_str())));
+                Ok(true)
+            }
+            codes::GET_ALL_PROVIDERS => {
+                let names = ["fused", "gps", "network", "passive"];
+                write_no_exception(reply);
+                reply.write_string16_array(Some(&names))?;
+                Ok(true)
+            }
+            codes::GET_PROVIDERS => {
+                let _enabled_only = read_criteria_enabled_only(data)?;
+                let names: [&str; 0] = [];
+                write_no_exception(reply);
+                reply.write_string16_array(Some(&names))?;
+                Ok(true)
+            }
+            codes::GET_BEST_PROVIDER => {
+                let _enabled_only = read_criteria_enabled_only(data)?;
+                write_no_exception(reply);
+                reply.write_string16_opt(None)?;
                 Ok(true)
             }
             codes::IS_PROVIDER_ENABLED_FOR_USER => {
@@ -1834,6 +1887,19 @@ impl LocationService {
                 ),
             }),
         }
+    }
+
+    fn provider_names(&self, enabled_only: bool) -> Vec<&'static str> {
+        let state = self.lock();
+        if state.permission() == PermissionLevel::None {
+            return Vec::new();
+        }
+        state
+            .providers
+            .keys()
+            .copied()
+            .filter(|name| !enabled_only || state.provider_enabled(name))
+            .collect()
     }
 
     fn lock(&self) -> MutexGuard<'_, LocationState> {
@@ -2397,30 +2463,29 @@ impl ServiceObject for LocationService {
             }
             // List<String> getProviders(Criteria, boolean)
             codes::GET_PROVIDERS => {
-                // Criteria: a typed object (0 when null), then `enabledOnly`.
-                let criteria_present = data.read_int32_lenient();
-                if criteria_present != 0 {
-                    // The criteria body is not needed: KitKat and later always
-                    // resolve criteria requests to the fused provider, and this
-                    // module does not filter by accuracy/power.
-                }
-                let enabled_only = data.read_int32_lenient() != 0;
-                let level = self.lock().permission();
-                let names: Vec<&str> = if level == PermissionLevel::None {
-                    // `LocationManagerService.getProviders` answers an empty list
-                    // without a location permission.
-                    Vec::new()
-                } else {
-                    let state = self.lock();
-                    state
-                        .providers
-                        .keys()
-                        .copied()
-                        .filter(|name| !enabled_only || state.provider_enabled(name))
-                        .collect()
-                };
+                let enabled_only = read_criteria_enabled_only(data)?;
+                let names = self.provider_names(enabled_only);
                 write_no_exception(reply);
                 reply.write_string16_array(Some(&names))?;
+            }
+            // String getBestProvider(Criteria, boolean)
+            codes::GET_BEST_PROVIDER => {
+                let enabled_only = read_criteria_enabled_only(data)?;
+                let names = self.provider_names(enabled_only);
+                let best = if names.contains(&"fused") {
+                    Some("fused")
+                } else if names.contains(&"gps") {
+                    Some("gps")
+                } else if names.contains(&"network") {
+                    Some("network")
+                } else {
+                    names.first().copied()
+                };
+                write_no_exception(reply);
+                match best {
+                    Some(name) => reply.write_string16(name)?,
+                    None => reply.write_string16_opt(None)?,
+                }
             }
             codes::GET_PROVIDER_PROPERTIES => {
                 let provider = data.read_string16()?.unwrap_or_else(|| "null".to_string());

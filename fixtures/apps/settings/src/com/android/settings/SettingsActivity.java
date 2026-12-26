@@ -110,6 +110,9 @@ public class SettingsActivity extends Activity {
         } else if ("android.settings.MANAGE_DEFAULT_APPS_SETTINGS".equals(action)) {
             title = "Default apps";
             detail = renderDefaultHome();
+        } else if (Settings.ACTION_INPUT_METHOD_SETTINGS.equals(action)) {
+            title = "Input Method Settings";
+            detail = "Input method settings";
         } else {
             title = "Settings";
             detail = "System settings";

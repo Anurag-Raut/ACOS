@@ -224,6 +224,49 @@ fn a_same_process_resume_queues_nothing() {
 }
 
 #[test]
+fn a_late_resume_from_an_activity_below_a_live_one_in_its_task_is_stale() {
+    let mut atms = state();
+    let top = Arc::new(AtomicU32::new(0));
+    atms.top_process = Some(Arc::clone(&top));
+    let a = token(0, 0x301);
+    let b = token(1, 0x302);
+    create_and_start(&mut atms, a, "dev.acos.fixtures.proca/.ProcAActivity");
+    create_and_start(&mut atms, b, "dev.acos.fixtures.procb/.ProcBActivity");
+    atms.ams.tasks.push(Task {
+        id: 10,
+        activities: vec![a, b],
+        ..Task::default()
+    });
+    for (token, class, package) in [
+        (a, "ProcAActivity", "dev.acos.fixtures.proca"),
+        (b, "ProcBActivity", "dev.acos.fixtures.procb"),
+    ] {
+        atms.ams
+            .activities
+            .push(acos_services::ams::ActivityEntry {
+                token,
+                package: package.into(),
+                class: class.into(),
+                task_id: 10,
+                finished: false,
+                reused: false,
+            });
+    }
+    atms.activity_resumed(b, true).expect("B resumes");
+    atms.pending_lifecycle_calls.clear();
+
+    atms.activity_resumed(a, true).expect("late A resume");
+
+    assert!(
+        atms.pending_lifecycle_calls.is_empty(),
+        "the covered activity must not pause or stop the live activity above it"
+    );
+    assert_eq!(atms.tops.get(&1), Some(&b));
+    assert_eq!(atms.tops.get(&0), None);
+    assert_eq!(top.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn a_shade_overlay_takes_the_top_without_pausing_the_app() {
     let mut atms = state();
     let top = Arc::new(AtomicU32::new(0));

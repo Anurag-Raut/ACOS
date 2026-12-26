@@ -229,8 +229,7 @@ fn off_by_default_publishes_missing_battery_sticky_intent() {
         (-22, None)
     );
     assert_eq!(query_battery_property(&mut host, 999), (-22, None));
-    let err = query_battery_stats_is_charging(&mut host).expect_err("batterystats is tombstoned");
-    assert_eq!(err.code(), "UNSUPPORTED_ANDROID_API");
+    assert_eq!(query_battery_stats_is_charging(&mut host).expect("off batterystats is an off node"), false);
     let ctl_err = registry
         .control(&mut host, MODULE_ID, "status", &serde_json::Value::Null)
         .expect_err("control when off must fail");
@@ -490,8 +489,7 @@ fn scripted_battery_publishes_sticky_intent_properties_and_transitions() {
         query_battery_property(&mut host, BATTERY_PROPERTY_CAPACITY),
         (-22, None)
     );
-    let err = query_battery_stats_is_charging(&mut host).expect_err("batterystats tombstone back");
-    assert_eq!(err.code(), "UNSUPPORTED_ANDROID_API");
+    assert_eq!(query_battery_stats_is_charging(&mut host).expect("off batterystats off node restored"), false);
 }
 
 #[test]
@@ -790,4 +788,84 @@ fn note_reset_video_requires_update_device_stats() {
     pop_calling_identity();
     reply.set_data_position(0);
     assert_eq!(reply.read_int32().expect("exception header"), 0);
+}
+
+#[test]
+fn off_batterystats_answers_no_battery_state_and_permission_group() {
+    use acos_services::exception::EX_SECURITY;
+
+    let mut session = SessionModules::new();
+    session.attach(&[]).expect("attach core");
+    let (mut host, _) = session.into_parts();
+    let binder = host
+        .check_service(BATTERY_STATS_SERVICE)
+        .expect("lookup")
+        .expect("batterystats off node");
+
+    fn transact(
+        host: &mut ServiceHost,
+        binder: BinderId,
+        code: u32,
+        write: impl FnOnce(&mut Parcel),
+        uid: (u32, i32),
+    ) -> acos_services::Result<Parcel> {
+        use acos_parcel::registry::{pop_calling_identity, push_calling_identity};
+        let mut data = Parcel::new();
+        data.write_interface_token(BATTERY_STATS_DESCRIPTOR)
+            .expect("token");
+        write(&mut data);
+        data.set_data_position(0);
+        let mut reply = Parcel::new();
+        push_calling_identity(uid.0, uid.1);
+        let result = host.transact(binder, code, &mut data, &mut reply, 0);
+        pop_calling_identity();
+        result?;
+        reply.set_data_position(0);
+        Ok(reply)
+    }
+
+    let app = (10_042, 2000);
+    let system = (1000, 2000);
+
+    let err = transact(&mut host, binder, 7, |_| {}, app)
+        .expect_err("app lacks UPDATE_DEVICE_STATS");
+    match err {
+        ServiceError::Android { code, .. } => assert_eq!(code, EX_SECURITY),
+        other => panic!("expected SecurityException, got {other:?}"),
+    }
+    let mut reply = transact(&mut host, binder, 7, |_| {}, system)
+        .expect("system uid answers noteResetVideo");
+    assert_eq!(reply.read_int32().expect("exception header"), 0);
+
+    let mut reply = transact(
+        &mut host,
+        binder,
+        15,
+        |data| {
+            data.write_int64(123);
+            data.write_int32(10_042);
+            data.write_int32(1);
+        },
+        app,
+    )
+    .expect("noteWakeupSensorEvent needs no permission");
+    assert_eq!(reply.read_int32().expect("exception header"), 0);
+
+    let mut reply = transact(&mut host, binder, 18, |_| {}, app).expect("computeBatteryTimeRemaining");
+    assert_eq!(reply.read_int32().expect("exception header"), 0);
+    assert_eq!(reply.read_int64().expect("time remaining"), -1);
+
+    let mut reply = transact(&mut host, binder, 19, |_| {}, app).expect("computeChargeTimeRemaining");
+    assert_eq!(reply.read_int32().expect("exception header"), 0);
+    assert_eq!(reply.read_int64().expect("charge remaining"), -1);
+
+    let err = transact(&mut host, binder, 16, |_| {}, app)
+        .expect_err("app lacks BATTERY_STATS");
+    match err {
+        ServiceError::Android { code, .. } => assert_eq!(code, EX_SECURITY),
+        other => panic!("expected SecurityException, got {other:?}"),
+    }
+    let err = transact(&mut host, binder, 20, |_| {}, system)
+        .expect_err("no tracked statistics exist off");
+    assert_eq!(err.code(), "UNSUPPORTED_ANDROID_API");
 }

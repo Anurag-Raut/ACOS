@@ -2832,7 +2832,7 @@ impl AtmsState {
                 // A repeated report (the framework sends one per resume): the
                 // record is already where it belongs.
                 self.activities[index].resumed = true;
-                if !self.activities[index].finished {
+                if !self.activities[index].finished && !self.has_live_activity_above_in_task(token) {
                     self.top_of_task(token);
                 }
                 self.enqueue_pending_finishes();
@@ -2847,7 +2847,7 @@ impl AtmsState {
         self.transition(token, Transition::Resume)?;
         // A finishing activity (one cleared while its launch was still running)
         // can report a late resume; it never takes the top from its successor.
-        if !self.activities[index].finished {
+        if !self.activities[index].finished && !self.has_live_activity_above_in_task(token) {
             self.top_of_task(token);
         }
         // A launch that a task clear overtook is only destroyable now that its
@@ -3005,6 +3005,7 @@ impl AtmsState {
         }
         self.tops.insert(tag, token);
         self.publish_top(tag);
+        self.publish_top_activity_to_wms(token);
         // MPROC5c: the foreground transition is what starts (and restarts) every
         // process's idle clock: the winner is active now, and the losers became
         // background now.
@@ -3034,6 +3035,44 @@ impl AtmsState {
                     .find(|a| a.token == token)
                     .map(|a| a.task_id)
             })
+    }
+
+    /// Whether `token` is covered by a live activity above it in its task.
+    fn has_live_activity_above_in_task(&self, token: u64) -> bool {
+        let Some(task_id) = self.token_task_id(token) else {
+            return false;
+        };
+        let Some(task) = self.ams.tasks.iter().find(|task| task.id == task_id) else {
+            return false;
+        };
+        let Some(index) = task.activities.iter().position(|other| *other == token) else {
+            return false;
+        };
+        task.activities[index + 1..].iter().any(|other| {
+            *other != token
+                && self
+                    .ams
+                    .activities
+                    .iter()
+                    .find(|activity| activity.token == *other)
+                    .is_some_and(|activity| !activity.finished)
+                && !self
+                    .activities
+                    .iter()
+                    .find(|activity| activity.token == *other)
+                    .is_some_and(|activity| {
+                        activity.finished
+                            || matches!(activity.lifecycle, ActivityLifecycle::Destroyed)
+                    })
+        })
+    }
+
+    fn publish_top_activity_to_wms(&mut self, token: u64) {
+        if let Some(wms) = &self.wms {
+            wms.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_top_activity(Some(token));
+        }
     }
 
     /// Whether the activity at `index` may auto-enter PiP when its task loses
@@ -3556,6 +3595,7 @@ impl AtmsState {
         }
         self.tops.insert(next_tag, next);
         self.publish_top(next_tag);
+        self.publish_top_activity_to_wms(next);
         // MPROC5c: the finished process just went to the background, so its idle
         // clock starts now (the resumed one is active).
         self.mark_process_active(next_tag);
@@ -3634,6 +3674,7 @@ impl AtmsState {
         self.queue_lifecycle(next_tag, next, ClientTransactionItem::ResumeActivity);
         self.tops.insert(next_tag, next);
         self.publish_top(next_tag);
+        self.publish_top_activity_to_wms(next);
         self.mark_process_active(next_tag);
     }
 
@@ -4106,6 +4147,263 @@ impl AtmsState {
         Ok(true)
     }
 
+    fn activity_live(&self, token: u64) -> bool {
+        if let Some(record) = self.activities.iter().find(|a| a.token == token) {
+            !record.finished && record.lifecycle != ActivityLifecycle::Destroyed
+        } else {
+            self.ams
+                .activities
+                .iter()
+                .any(|a| a.token == token && !a.finished)
+        }
+    }
+
+    fn task_live_tokens(&self, task_id: i32) -> Vec<u64> {
+        self.task_tokens(task_id)
+            .into_iter()
+            .filter(|token| self.activity_live(*token))
+            .collect()
+    }
+
+    /// `IActivityClientController.shouldUpRecreateTask`.
+    #[must_use]
+    pub fn should_up_recreate_task(&self, token: u64, dest_affinity: Option<&str>) -> bool {
+        if !self.activities.iter().any(|a| a.token == token) {
+            return false;
+        }
+        let Some(task_id) = self.token_task_id(token) else {
+            return false;
+        };
+        let Some(task) = self.ams.task_by_id(task_id) else {
+            return false;
+        };
+        let Some(task_affinity) = task.root.as_ref().and_then(|root| root.affinity.as_deref())
+        else {
+            return true;
+        };
+        if dest_affinity != Some(task_affinity) {
+            return true;
+        }
+        let is_root = self.task_live_tokens(task_id).first().copied() == Some(token);
+        let is_document = task
+            .base_intent
+            .as_ref()
+            .is_some_and(|intent| intent.flags & crate::ams::NEW_DOCUMENT == crate::ams::NEW_DOCUMENT);
+        if !is_root || !is_document {
+            return false;
+        }
+        let Some(position) = self.ams.tasks.iter().position(|t| t.id == task_id) else {
+            return true;
+        };
+        if position == 0 {
+            return true;
+        }
+        let prev_affinity = self.ams.tasks[position - 1]
+            .root
+            .as_ref()
+            .and_then(|root| root.affinity.as_deref());
+        prev_affinity != Some(task_affinity)
+    }
+
+    /// `IActivityClientController.moveActivityTaskToBack`.
+    pub fn move_activity_task_to_back(&mut self, token: u64, non_root: bool) -> bool {
+        let Some(task_id) = self.token_task_id(token) else {
+            return false;
+        };
+        let live = self.task_live_tokens(task_id);
+        if !live.contains(&token) {
+            return false;
+        }
+        if !non_root && live.first().copied() != Some(token) {
+            return false;
+        }
+        let Some(position) = self.ams.tasks.iter().position(|task| task.id == task_id) else {
+            return false;
+        };
+        let was_foreground = self
+            .focused_live_token()
+            .is_some_and(|top| self.token_task_id(top) == Some(task_id));
+        let task = self.ams.tasks.remove(position);
+        self.ams.tasks.insert(0, task);
+        if was_foreground {
+            let next = self
+                .ams
+                .tasks
+                .iter()
+                .rev()
+                .filter(|task| task.id != task_id)
+                .find_map(|task| {
+                    task.activities
+                        .iter()
+                        .rev()
+                        .copied()
+                        .find(|token| self.activity_live(*token))
+                });
+            if let Some(next) = next.filter(|next| *next != token) {
+                self.ams.pending_resumes.push(next);
+                self.enqueue_pending_resumes();
+            }
+        }
+        true
+    }
+
+    /// `IActivityClientController.navigateUpTo`.
+    pub fn navigate_up_to(
+        &mut self,
+        token: u64,
+        dest_intent: Option<&crate::ams::IntentFacts>,
+        result_code: i32,
+        result_data: Option<&crate::ams::IntentFacts>,
+    ) -> Result<bool> {
+        let Some(index) = self.activities.iter().position(|a| a.token == token) else {
+            return Ok(false);
+        };
+        let tag = process_tag_of(token);
+        if self.activities[index].finished
+            || self.activities[index].lifecycle == ActivityLifecycle::Destroyed
+            || !self
+                .processes
+                .iter()
+                .any(|process| process.tag == tag && process.attached)
+        {
+            return Ok(false);
+        }
+        let Some(task_id) = self.token_task_id(token) else {
+            return Ok(false);
+        };
+        let Some(tokens) = self
+            .ams
+            .tasks
+            .iter()
+            .find(|task| task.id == task_id)
+            .map(|task| task.activities.clone())
+        else {
+            return Ok(false);
+        };
+        let live: Vec<u64> = tokens
+            .into_iter()
+            .filter(|token| self.activity_live(*token))
+            .collect();
+        let Some(position) = live.iter().position(|t| *t == token) else {
+            return Ok(false);
+        };
+        let mut parent = position.checked_sub(1).map(|i| live[i]);
+        let mut found_parent_in_task = false;
+        if position > 0 {
+            if let Some((dest_package, dest_class)) =
+                dest_intent.and_then(|intent| intent.component.clone())
+            {
+                for candidate in live[..position].iter().rev() {
+                    if self
+                        .activity_component(*candidate)
+                        .is_some_and(|(package, class)| {
+                            package == dest_package && class == dest_class
+                        })
+                    {
+                        parent = Some(*candidate);
+                        found_parent_in_task = true;
+                        break;
+                    }
+                }
+            }
+        }
+        let stop = parent
+            .and_then(|parent| live.iter().position(|t| *t == parent))
+            .map_or(0, |index| index + 1);
+        let mut to_finish = Vec::new();
+        for position in (stop..=position).rev() {
+            to_finish.push(live[position]);
+        }
+        let mut first = true;
+        for tkn in to_finish {
+            let code = if first { result_code } else { 0 };
+            let data = if first { result_data.cloned() } else { None };
+            self.finish_activity(tkn, code, data)?;
+            first = false;
+        }
+        if found_parent_in_task {
+            let Some(dest_intent) = dest_intent else {
+                return Ok(false);
+            };
+            let result = self.start_activity_in_task(task_id, dest_intent)?;
+            if result == crate::ams::START_SUCCESS {
+                if let Some(parent) = parent {
+                    self.finish_activity(parent, 0, None)?;
+                }
+            }
+            return Ok((0..=99).contains(&result));
+        }
+        Ok(false)
+    }
+
+    /// `IActivityClientController.releaseActivityInstance`.
+    pub fn release_activity_instance(&mut self, token: u64) -> bool {
+        let Some(index) = self.activities.iter().position(|a| a.token == token) else {
+            return false;
+        };
+        let tag = process_tag_of(token);
+        let record = &self.activities[index];
+        if record.finished
+            || record.lifecycle != ActivityLifecycle::Stopped
+            || self.token_task_id(token).is_none()
+            || !self
+                .processes
+                .iter()
+                .any(|process| process.tag == tag && process.attached)
+        {
+            return false;
+        }
+        if !self.pending_lifecycle_calls.iter().any(|call| {
+            call.token == token
+                && matches!(
+                    call.item,
+                    ClientTransactionItem::DestroyActivity { .. }
+                )
+        }) {
+            self.queue_lifecycle(
+                tag,
+                token,
+                ClientTransactionItem::DestroyActivity { finished: false },
+            );
+        }
+        true
+    }
+
+    /// `IActivityClientController.isTopOfTask`.
+    #[must_use]
+    pub fn is_top_of_task(&self, token: u64) -> bool {
+        if !self.activity_live(token) {
+            return false;
+        }
+        let Some(task_id) = self.token_task_id(token) else {
+            return false;
+        };
+        let Some(task) = self.ams.tasks.iter().find(|task| task.id == task_id) else {
+            return false;
+        };
+        let top = task
+            .activities
+            .iter()
+            .rev()
+            .copied()
+            .find(|token| self.activity_live(*token));
+        top == Some(token)
+    }
+
+    /// `IActivityClientController.willActivityBeVisible`.
+    #[must_use]
+    pub fn will_activity_be_visible(&self, token: u64) -> bool {
+        let Some(record) = self.activities.iter().find(|a| a.token == token) else {
+            return false;
+        };
+        if record.finished || record.lifecycle == ActivityLifecycle::Destroyed {
+            return false;
+        }
+        self.token_task_id(token)
+            .and_then(|task_id| self.ams.task_by_id(task_id))
+            .is_some()
+    }
+
     /// Whether the host recorded `token` as finished.
     #[must_use]
     pub fn is_activity_finished(&self, token: u64) -> bool {
@@ -4272,6 +4570,7 @@ impl AtmsState {
         // transaction resumes it).
         self.tops.insert(tag, caller);
         self.publish_top(tag);
+        self.publish_top_activity_to_wms(caller);
         self.mark_process_active(tag);
         self.recompute_orientation_for_top();
     }
@@ -4800,6 +5099,7 @@ impl AtmsState {
                     self.queue_lifecycle(next_tag, next, ClientTransactionItem::ResumeActivity);
                     self.tops.insert(next_tag, next);
                     self.publish_top(next_tag);
+                    self.publish_top_activity_to_wms(next);
                     self.mark_process_active(next_tag);
                 }
             }
@@ -7930,6 +8230,43 @@ impl AtmsService {
                 state.on_back_pressed(token, callback)?;
                 Vec::new()
             }
+            (AtmsInterface::ClientController, "moveActivityTaskToBack") => {
+                let token = binder_u64(args.first());
+                let non_root = args.get(1).and_then(Value::as_bool).unwrap_or(false);
+                vec![Value::Bool(state.move_activity_task_to_back(token, non_root))]
+            }
+            (AtmsInterface::ClientController, "shouldUpRecreateTask") => {
+                let token = binder_u64(args.first());
+                let dest_affinity = args.get(1).and_then(Value::as_str);
+                vec![Value::Bool(
+                    state.should_up_recreate_task(token, dest_affinity),
+                )]
+            }
+            (AtmsInterface::ClientController, "navigateUpTo") => {
+                let token = binder_u64(args.first());
+                let dest_intent = args.get(1).and_then(crate::ams::intent_from_value);
+                let result_code = args.get(3).and_then(Value::as_int).unwrap_or(0);
+                let result_data = args
+                    .get(4)
+                    .and_then(Value::as_parcelable)
+                    .filter(|parcelable| !matches!(parcelable, Parcelable::Null))
+                    .map(crate::ams::IntentFacts::from_parcelable);
+                let answer = state.navigate_up_to(
+                    token,
+                    dest_intent.as_ref(),
+                    result_code,
+                    result_data.as_ref(),
+                )?;
+                vec![Value::Bool(answer)]
+            }
+            (AtmsInterface::ClientController, "releaseActivityInstance") => {
+                let token = binder_u64(args.first());
+                vec![Value::Bool(state.release_activity_instance(token))]
+            }
+            (AtmsInterface::ClientController, "isTopOfTask") => {
+                let token = binder_u64(args.first());
+                vec![Value::Bool(state.is_top_of_task(token))]
+            }
             (AtmsInterface::ClientController, "finishActivity") => {
                 // `finishActivity(IBinder token, int resultCode, Intent
                 // resultData, int finishTask)`: the `setResult` answer travels
@@ -8086,7 +8423,8 @@ impl AtmsService {
                 vec![Value::Bool(entered)]
             }
             (AtmsInterface::ClientController, "willActivityBeVisible") => {
-                vec![Value::Bool(true)]
+                let token = binder_u64(args.first());
+                vec![Value::Bool(state.will_activity_be_visible(token))]
             }
             _ => {
                 let caller_tag = args

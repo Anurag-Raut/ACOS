@@ -292,6 +292,67 @@ fn get_all_providers_lists_the_four_phone_providers() {
 }
 
 #[test]
+fn provider_selection_queries_follow_the_location_setting() {
+    let (mut host, binder) = host_with(json!({
+        "permissions": "fine",
+        "location_enabled": false
+    }));
+    let mut reply = transact(&mut host, binder, 38, |data| {
+        data.write_int32(1);
+        for _ in 0..9 {
+            data.write_int32(1);
+        }
+        data.write_int32(0);
+    })
+    .expect("getProviders");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    let names = reply
+        .read_string16_array()
+        .expect("list")
+        .expect("non-null list");
+    let names: Vec<String> = names.into_iter().flatten().collect();
+    assert_eq!(names, vec!["fused", "gps", "network", "passive"]);
+
+    let mut reply = transact(&mut host, binder, 38, |data| {
+        data.write_int32(0);
+        data.write_int32(1);
+    })
+    .expect("getProviders enabledOnly");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    let names = reply
+        .read_string16_array()
+        .expect("list")
+        .expect("non-null list");
+    let names: Vec<String> = names.into_iter().flatten().collect();
+    assert_eq!(names, vec!["passive"]);
+
+    let mut reply = transact(&mut host, binder, 39, |data| {
+        data.write_int32(1);
+        for _ in 0..9 {
+            data.write_int32(1);
+        }
+        data.write_int32(0);
+    })
+    .expect("getBestProvider");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    assert_eq!(
+        reply.read_string16().expect("provider"),
+        Some("fused".to_string())
+    );
+
+    let mut reply = transact(&mut host, binder, 39, |data| {
+        data.write_int32(0);
+        data.write_int32(1);
+    })
+    .expect("getBestProvider enabledOnly");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    assert_eq!(
+        reply.read_string16().expect("provider"),
+        Some("passive".to_string())
+    );
+}
+
+#[test]
 fn the_geocoder_answers_the_scripted_addresses_and_the_no_geocoder_path_sends_on_error() {
     let (mut host, binder) = host_with(json!({
         "geocoder": {
@@ -666,20 +727,83 @@ fn off_transact_answers_disabled_location_status_and_keeps_data_apis_unsupported
     assert_eq!(reply.read_int32().expect("header"), 0);
     assert_eq!(reply.read_int32().expect("enabled"), 0);
 
-    // Provider data APIs stay honest: `getLastLocation` (1) and
-    // `getAllProviders` (37) are not fabricated on the disabled node.
     let err = transact(&mut host, off_binder, 1, write_last_location_request)
         .expect_err("getLastLocation must stay unsupported");
     assert_eq!(err.code(), "UNSUPPORTED_ANDROID_API");
-    let err = transact(&mut host, off_binder, 37, |_| {})
-        .expect_err("getAllProviders must stay unsupported");
-    assert_eq!(err.code(), "UNSUPPORTED_ANDROID_API");
 
-    // `isGeocodeAvailable` (12) keeps its disabled-device answer.
     let mut reply = transact(&mut host, off_binder, 12, |_| {})
         .expect("isGeocodeAvailable answers on the off node");
     assert_eq!(reply.read_int32().expect("header"), 0);
     assert_eq!(reply.read_int32().expect("present"), 0);
+
+    for (provider, expected) in [("gps", 1), ("passive", 1), ("nonesuch", 0)] {
+        let mut reply = transact(&mut host, off_binder, 36, |data| {
+            data.write_string16(provider).expect("provider");
+        })
+        .expect("hasProvider answers on the off node");
+        assert_eq!(reply.read_int32().expect("header"), 0);
+        assert_eq!(reply.read_int32().expect("hasProvider"), expected);
+    }
+
+    let mut reply = transact(&mut host, off_binder, 37, |_| {})
+        .expect("getAllProviders answers on the off node");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    let names = reply
+        .read_string16_array()
+        .expect("list")
+        .expect("non-null list");
+    let names: Vec<String> = names.into_iter().flatten().collect();
+    assert_eq!(names, vec!["fused", "gps", "network", "passive"]);
+
+    let mut reply = transact(&mut host, off_binder, 38, |data| {
+        data.write_int32(0);
+        data.write_int32(1);
+    })
+    .expect("getProviders answers on the off node");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    let names = reply
+        .read_string16_array()
+        .expect("list")
+        .expect("non-null list");
+    assert!(names.is_empty());
+
+    let mut reply = transact(&mut host, off_binder, 38, |data| {
+        data.write_int32(1);
+        for _ in 0..9 {
+            data.write_int32(1);
+        }
+        data.write_int32(0);
+    })
+    .expect("getProviders with criteria answers on the off node");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    let names = reply
+        .read_string16_array()
+        .expect("list")
+        .expect("non-null list");
+    assert!(names.is_empty());
+
+    let mut reply = transact(&mut host, off_binder, 39, |data| {
+        data.write_int32(0);
+        data.write_int32(1);
+    })
+    .expect("getBestProvider answers on the off node");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    assert_eq!(reply.read_string16().expect("provider"), None);
+
+    let mut reply = transact(&mut host, off_binder, 16, |_| {})
+        .expect("getGnssYearOfHardware answers on the off node");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    assert_eq!(reply.read_int32().expect("year"), 0);
+
+    let mut reply = transact(&mut host, off_binder, 17, |_| {})
+        .expect("getGnssHardwareModelName answers on the off node");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    assert_eq!(reply.read_string16().expect("model"), Some(String::new()));
+
+    let mut reply = transact(&mut host, off_binder, 18, |_| {})
+        .expect("getGnssAntennaInfos answers on the off node");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    assert_eq!(reply.read_int32().expect("antenna infos"), -1);
 }
 
 /// PIFILLIN: `requestLocationUpdates(PendingIntent)` (transaction 5) keeps the

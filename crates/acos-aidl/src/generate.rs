@@ -314,6 +314,8 @@ pub const DECLARED_INTERFACES: &[&str] = &[
     // sets `config_enableWallpaperService`); apps dereference both.
     "com.android.internal.appwidget.IAppWidgetService",
     "android.app.IWallpaperManager",
+    "android.app.role.IRoleManager",
+    "android.app.admin.IDevicePolicyManager",
 ];
 
 /// `(interface -> AIDL method names)` referenced by the measured work-lists.

@@ -2597,7 +2597,15 @@ impl ServiceObject for StatusBarService {
             | "disable"
             | "disableForUser"
             | "disable2"
-            | "disable2ForUser" => {
+            | "disable2ForUser"
+            | "showInattentiveSleepWarning"
+            | "dismissInattentiveSleepWarning"
+            | "startTracing"
+            | "stopTracing"
+            | "suppressAmbientDisplay"
+            | "requestTileServiceListeningState"
+            | "cancelRequestAddTile"
+            | "setNavBarMode" => {
                 self.state.lock().unwrap().calls.push(method.name.clone());
                 Vec::new()
             }

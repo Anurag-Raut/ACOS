@@ -396,3 +396,204 @@ fn detached_usb_off_node_answers_boolean_and_void_codes_with_the_right_wire_shap
         "void setUsbDeviceConnectionHandler writes no int32"
     );
 }
+
+#[test]
+fn detached_role_serves_the_no_role_holder_state() {
+    let mut host = host_with_off_nodes();
+    let mut data = empty_request(&mut host, "role");
+    data.write_string16("android.app.role.ROLE_SMS").unwrap();
+    data.write_string16("dev.acos.fixtures.roleprobe").unwrap();
+    let mut reply = transact(&mut host, "role", 2, data);
+    assert_eq!(reply.read_int32().unwrap(), 0, "isRoleHeld false");
+
+    let mut data = empty_request(&mut host, "role");
+    data.write_string16("android.app.role.ROLE_SMS").unwrap();
+    let mut reply = transact(&mut host, "role", 1, data);
+    assert_eq!(reply.read_int32().unwrap(), 0, "isRoleAvailable false");
+
+    let mut data = empty_request(&mut host, "role");
+    data.write_string16("android.app.role.ROLE_SMS").unwrap();
+    data.write_int32(0);
+    let mut reply = transact(&mut host, "role", 3, data);
+    assert_eq!(reply.read_int32().unwrap(), 0, "getRoleHoldersAsUser empty");
+
+    let mut data = empty_request(&mut host, "role");
+    data.write_int32(0);
+    let mut reply = transact(&mut host, "role", 19, data);
+    assert_eq!(reply.read_string16().unwrap(), None, "getSmsRoleHolder null");
+
+    let mut data = empty_request(&mut host, "role");
+    data.write_int32(0);
+    let mut reply = transact(&mut host, "role", 17, data);
+    assert_eq!(reply.read_string16().unwrap(), None, "getBrowserRoleHolder null");
+
+    let mut data = empty_request(&mut host, "role");
+    data.write_string16("android.app.role.ROLE_DIALER").unwrap();
+    data.write_int32(0);
+    let mut reply = transact(&mut host, "role", 7, data);
+    assert_eq!(reply.read_string16().unwrap(), None, "getDefaultApplicationAsUser null");
+
+    let mut data = empty_request(&mut host, "role");
+    data.write_string16("dev.acos.fixtures.roleprobe").unwrap();
+    let mut reply = transact(&mut host, "role", 16, data);
+    assert_eq!(reply.read_int32().unwrap(), 0, "getHeldRolesFromController empty");
+
+    let data = empty_request(&mut host, "role");
+    let mut reply = transact(&mut host, "role", 11, data);
+    assert_eq!(reply.read_int32().unwrap(), 0, "isBypassingRoleQualification false");
+
+    let mut data = empty_request(&mut host, "role");
+    data.write_strong_binder(BinderId((1u64 << 32) | 97));
+    data.write_int32(0);
+    let mut reply = transact(&mut host, "role", 9, data);
+    assert!(reply.read_int32().is_err(), "listener registration is void");
+
+    let binder = host.check_service("role").unwrap().unwrap();
+    let mut data = empty_request(&mut host, "role");
+    data.write_bool(true);
+    data.set_data_position(0);
+    let mut reply = Parcel::new();
+    let error = host
+        .transact(binder, 12, &mut data, &mut reply, 0)
+        .expect_err("setBypassingRoleQualification is refused");
+    assert!(matches!(error, ServiceError::UnsupportedAndroidApi { .. }));
+}
+
+#[test]
+fn detached_dpm_serves_the_no_admin_no_owner_state() {
+    let mut host = host_with_off_nodes();
+
+    let mut data = empty_request(&mut host, "device_policy");
+    data.write_int32(0);
+    data.write_int32(0);
+    let mut reply = transact(&mut host, "device_policy", 64, data);
+    assert_eq!(reply.read_int32().unwrap(), 0, "isAdminActive false");
+
+    let mut data = empty_request(&mut host, "device_policy");
+    data.write_int32(0);
+    let mut reply = transact(&mut host, "device_policy", 65, data);
+    assert_eq!(reply.read_int32().unwrap(), -1, "getActiveAdmins null");
+
+    let mut data = empty_request(&mut host, "device_policy");
+    data.write_string16("dev.acos.fixtures.dpmprobe").unwrap();
+    data.write_int32(0);
+    let mut reply = transact(&mut host, "device_policy", 51, data);
+    assert_eq!(reply.read_int32().unwrap(), 0, "getStorageEncryptionStatus unsupported");
+
+    let mut data = empty_request(&mut host, "device_policy");
+    data.write_string16("dev.acos.fixtures.dpmprobe").unwrap();
+    data.write_int32(0);
+    let mut reply = transact(&mut host, "device_policy", 66, data);
+    assert_eq!(reply.read_int32().unwrap(), 0, "packageHasActiveAdmins false");
+
+    let mut data = empty_request(&mut host, "device_policy");
+    data.write_int32(0);
+    data.write_int32(0);
+    data.write_int32(0);
+    let mut reply = transact(&mut host, "device_policy", 70, data);
+    assert_eq!(reply.read_int32().unwrap(), 0, "hasGrantedPolicy false");
+
+    let data = empty_request(&mut host, "device_policy");
+    let mut reply = transact(&mut host, "device_policy", 80, data);
+    assert_eq!(reply.read_int32().unwrap(), 0, "hasDeviceOwner false");
+
+    let mut data = empty_request(&mut host, "device_policy");
+    data.write_bool(false);
+    let mut reply = transact(&mut host, "device_policy", 79, data);
+    assert_eq!(reply.read_int32().unwrap(), 0, "getDeviceOwnerComponent null");
+
+    let data = empty_request(&mut host, "device_policy");
+    let mut reply = transact(&mut host, "device_policy", 83, data);
+    assert_eq!(reply.read_int32().unwrap(), -10000, "getDeviceOwnerUserId USER_NULL");
+
+    let mut data = empty_request(&mut host, "device_policy");
+    data.write_int32(0);
+    let mut reply = transact(&mut host, "device_policy", 85, data);
+    assert_eq!(reply.read_int32().unwrap(), 0, "getProfileOwnerAsUser null");
+
+    let data = empty_request(&mut host, "device_policy");
+    let mut reply = transact(&mut host, "device_policy", 92, data);
+    assert_eq!(reply.read_int32().unwrap(), 1, "hasUserSetupCompleted true");
+
+    let data = empty_request(&mut host, "device_policy");
+    let mut reply = transact(&mut host, "device_policy", 275, data);
+    assert_eq!(reply.read_int32().unwrap(), 1, "isDeviceProvisioned true");
+
+    let mut data = empty_request(&mut host, "device_policy");
+    data.write_int32(0);
+    let mut reply = transact(&mut host, "device_policy", 47, data);
+    assert_eq!(reply.read_int32().unwrap(), 0, "getGlobalProxyAdmin null");
+
+    let mut data = empty_request(&mut host, "device_policy");
+    data.write_int32(0);
+    data.write_int32(0);
+    data.write_bool(false);
+    let mut reply = transact(&mut host, "device_policy", 22, data);
+    assert_eq!(reply.read_int64().unwrap(), 0, "getPasswordExpiration 0");
+
+    let mut data = empty_request(&mut host, "device_policy");
+    data.write_int32(0);
+    data.write_int32(0);
+    data.write_bool(false);
+    let mut reply = transact(&mut host, "device_policy", 62, data);
+    assert_eq!(reply.read_int32().unwrap(), 0, "getKeyguardDisabledFeatures 0");
+
+    let mut data = empty_request(&mut host, "device_policy");
+    data.write_int32(0);
+    data.write_string16("dev.acos.fixtures.dpmprobe").unwrap();
+    let mut reply = transact(&mut host, "device_policy", 176, data);
+    assert_eq!(reply.read_int32().unwrap(), 0, "getLockTaskPackages empty");
+
+    let mut data = empty_request(&mut host, "device_policy");
+    data.write_string16("dev.acos.fixtures.dpmprobe").unwrap();
+    let mut reply = transact(&mut host, "device_policy", 177, data);
+    assert_eq!(reply.read_int32().unwrap(), 0, "isLockTaskPermitted false");
+
+    let mut data = empty_request(&mut host, "device_policy");
+    data.write_int32(0);
+    data.write_string16("dev.acos.fixtures.dpmprobe").unwrap();
+    let mut reply = transact(&mut host, "device_policy", 179, data);
+    assert_eq!(reply.read_int32().unwrap(), 16, "getLockTaskFeatures default global actions");
+
+    let mut data = empty_request(&mut host, "device_policy");
+    data.write_int32(0);
+    let mut reply = transact(&mut host, "device_policy", 255, data);
+    assert_eq!(reply.read_int32().unwrap(), -16746133, "getOrganizationColor default");
+
+    let mut data = empty_request(&mut host, "device_policy");
+    data.write_int32(0);
+    let mut reply = transact(&mut host, "device_policy", 261, data);
+    assert_eq!(reply.read_int32().unwrap(), 0, "getUserProvisioningState unmanaged");
+
+    let mut data = empty_request(&mut host, "device_policy");
+    data.write_int32(0);
+    data.write_string16("dev.acos.fixtures.dpmprobe").unwrap();
+    data.write_string16("dev.acos.fixtures.dpmprobe").unwrap();
+    let mut reply = transact(&mut host, "device_policy", 127, data);
+    assert_eq!(reply.read_int32().unwrap(), 1, "getApplicationRestrictions bundle present");
+    let bundle = acos_services::parcelable::read_bundle(&mut reply)
+        .expect("bundle parse")
+        .expect("non-null bundle");
+    assert!(bundle.is_empty(), "empty restrictions");
+
+    let mut data = empty_request(&mut host, "device_policy");
+    data.write_int32(0);
+    let mut reply = transact(&mut host, "device_policy", 140, data);
+    assert_eq!(reply.read_int32().unwrap(), -1, "getPermittedAccessibilityServices null");
+
+    let mut data = empty_request(&mut host, "device_policy");
+    data.write_int32(0);
+    data.write_string16("dev.acos.fixtures.dpmprobe").unwrap();
+    data.write_int32(0);
+    let mut reply = transact(&mut host, "device_policy", 142, data);
+    assert_eq!(reply.read_int32().unwrap(), 0, "isAccessibilityServicePermittedByAdmin false");
+
+    let binder = host.check_service("device_policy").unwrap().unwrap();
+    let mut data = empty_request(&mut host, "device_policy");
+    data.set_data_position(0);
+    let mut reply = Parcel::new();
+    let error = host
+        .transact(binder, 63, &mut data, &mut reply, 0)
+        .expect_err("setActiveAdmin is refused");
+    assert!(matches!(error, ServiceError::UnsupportedAndroidApi { .. }));
+}

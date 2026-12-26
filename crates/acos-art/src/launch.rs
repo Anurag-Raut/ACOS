@@ -14766,6 +14766,9 @@ fn interactive_serve(
         );
         drain_app_night_mode(live, &mut guest_stdin, &mut current_theme, &mut theme_cmds_sent);
         let _ = drain_pip_commands(live, &mut guest_stdin, secondary);
+        while let Ok(request) = spawn_rx.try_recv() {
+            secondary.spawn(&request, probe_state, Arc::clone(&live.compositor));
+        }
         let marker_path = staging.join("activity-resumed.marker");
         let marker = marker_path.is_file();
         // Read the marker once it carries the evidence field (a partial read is

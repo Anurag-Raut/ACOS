@@ -31,7 +31,7 @@ At launch the session also auto-attaches `system.permissions` (`real`) when the 
 | `system.launcher` | `off`, `real` | `at-launch` | `in-process` | 1 | 1 | guest Launcher system app (`com.acos.launcher`) answering ACTION_MAIN / CATEGORY_HOME and listing MAIN/LAUNCHER apps from PackageManager | app `com.acos.launcher` | `status` |
 | `system.launcherapps` | `off`, `real` | `hot` | `in-process` | 2 | 5 | launcher apps: installed launcher activities and package state from the session package table | `launcherapps` | — |
 | `system.widgets` | `off`, `real` | `at-launch` | `in-process` | 2 | 5 | home screen widgets: real IAppWidgetService records, package provider discovery, bind/unbind lifecycle broadcasts, RemoteViews and options, the guest launcher AppWidgetHost, tap PendingIntents and collections | `appwidget`, feature `android.software.app_widgets`, app `com.acos.launcher` | `state`, `list`, `providers`, `open`, `add`, `resize`, `update`, `remove`, `tap`, `configure`, `pin`, `period` |
-| `system.settings` | `off`, `real` | `hot` | `in-process` | 1 | 1 | guest Settings system app (`com.android.settings`) answering SETTINGS, APPLICATION_DETAILS_SETTINGS, WIFI_SETTINGS, ACCESSIBILITY_SETTINGS, MANAGE_OVERLAY_PERMISSION, APP_NOTIFICATION_SETTINGS, the all-files access actions, and MANAGE_DEFAULT_APPS_SETTINGS | app `com.android.settings` | `status` |
+| `system.settings` | `off`, `real` | `hot` | `in-process` | 1 | 1 | guest Settings system app (`com.android.settings`) answering SETTINGS, APPLICATION_DETAILS_SETTINGS, WIFI_SETTINGS, ACCESSIBILITY_SETTINGS, MANAGE_OVERLAY_PERMISSION, APP_NOTIFICATION_SETTINGS, the all-files access actions, MANAGE_DEFAULT_APPS_SETTINGS, and INPUT_METHOD_SETTINGS | app `com.android.settings` | `status` |
 | `security.keystore` | `off`, `real` | `at-launch` | `in-process` | 1 | 2 | software-backed AndroidKeyStore JCA provider (SECURITY_LEVEL_SOFTWARE, non-hardware-backed): AES-256-GCM/CBC/CTR/ECB, HmacSHA1/256/384/512, RSA/EC keys and self-signed X.509 chains with typed key lifecycle and metadata owned by the Session-private host vault outside guest mounts (no /data/app-data/<pkg>/acos-keystore key files when acos.keystore is bound); when omitted, a lightweight first-use hook waits with zero vault work and attaches real on the first authenticated acos.keystore transaction (auto: first security.keystore transaction); explicit off fails honestly with AndroidKeyStore not found + diagnostic log breadcrumb; no TEE/StrongBox, no attestation, no user-auth/biometric-bound keys | provider `AndroidKeyStore` | `status` |
 | `system.jobs` | `off`, `scripted` | `hot` | `in-process` | 2 | 5 | scripted JobScheduler and AlarmManager control surface: lists pending jobs/alarms, binds and runs/stops JobService jobs on demand via IJobService/IJobCallback, fires PendingIntent, alarm-clock, and listener alarms on demand with early_by_ms and repeating re-arm; never auto-runs or shifts the guest clock | `jobscheduler`, `alarm` | `status`, `list`, `run`, `stop`, `fire`, `cancel_all`, `events`, `reset` |
 | `system.battery` | `off`, `scripted` | `hot` | `in-process` | 1 | 5 | scripted battery, charging, device-idle and storage-low state with sticky ACTION_BATTERY_CHANGED, transition broadcasts, batteryproperties and batterystats; no real hardware | `batteryproperties`, `batterystats`, broadcast `android.intent.action.BATTERY_CHANGED`, broadcast `android.intent.action.ACTION_POWER_CONNECTED`, broadcast `android.intent.action.ACTION_POWER_DISCONNECTED`, broadcast `android.intent.action.BATTERY_LOW`, broadcast `android.intent.action.BATTERY_OKAY`, broadcast `android.intent.action.DEVICE_STORAGE_LOW`, broadcast `android.intent.action.DEVICE_STORAGE_OK` | `status`, `set`, `reset` |
@@ -45,8 +45,8 @@ At launch the session also auto-attaches `system.permissions` (`real`) when the 
 | `system.print` | `off` | `hot` | `in-process` | 1 | 1 | print: off (no print service; the client is feature-gated) | `print` | — |
 | `system.search` | `off` | `hot` | `in-process` | 1 | 1 | search: off (no search service and no searchable index) | `search` | — |
 | `system.usage` | `off` | `hot` | `in-process` | 1 | 1 | usage stats: off (nothing records app usage) | `usagestats` | — |
-| `system.dpm` | `off` | `hot` | `in-process` | 1 | 1 | device policy: off (no managed device or profile) | `device_policy` | — |
-| `system.role` | `off` | `hot` | `in-process` | 1 | 1 | role manager: off (no role manager; the AIDL table is outside this image's framework dex) | `role` | — |
+| `system.dpm` | `off`, `stub` | `hot` | `in-process` | 1 | 2 | device policy: stub (no admin or owner), default no-admin/no-owner state; mutators unsupported | `device_policy` | — |
+| `system.role` | `off`, `stub` | `hot` | `in-process` | 1 | 2 | role manager: stub (no role service), no role holders; queries answer false, empty or null | `role` | — |
 | `geo.country` | `off` | `hot` | `in-process` | 1 | 1 | country detector: off (no location/country service) | `country_detector` | — |
 
 `RAM` is the manifest's declared attach budget.
@@ -210,8 +210,8 @@ A name a phone publishes that this build does not. Each row says what the app ob
 | `midi` | `hw.midi` | Android's no-hardware answer (off node: manager reports no hardware) | no MIDI device model |
 | `usagestats` | `system.usage` | structured `UNSUPPORTED_ANDROID_API` | no usage-stats service (nothing records app usage) |
 | `dropbox` | `system.dropbox` | structured `UNSUPPORTED_ANDROID_API` | no DropBox service |
-| `device_policy` | `system.dpm` | structured `UNSUPPORTED_ANDROID_API` | no device-policy manager (no managed device/profile) |
-| `batterystats` | `system.battery` | structured `UNSUPPORTED_ANDROID_API` | no battery-stats service |
+| `device_policy` | `system.dpm` | Android's no-hardware answer (off node: manager reports no hardware) | no device admin or owner (no managed device/profile) |
+| `batterystats` | `system.battery` | Android's no-hardware answer (off node: manager reports no hardware) | no battery-stats service |
 | `batteryproperties` | `system.battery` | Android's no-hardware answer (off node: manager reports no hardware) | no battery hardware |
 | `fingerprint` | `hw.biometric` | Android's no-hardware answer (off node: manager reports no hardware) | no fingerprint/biometric HAL |
 | `auth` | `hw.biometric` | Android's no-hardware answer (off node: manager reports no hardware) | no biometric authentication service |
@@ -227,7 +227,7 @@ A name a phone publishes that this build does not. Each row says what the app ob
 | `media.camera` | `hw.camera` | Android's no-hardware answer (off node: manager reports no hardware) | no camera attached (module `hw.camera` is off; getCameraIdList returns [], openCamera/connectDevice answers UNSUPPORTED_ANDROID_API) |
 | `media_session` | `media.session` | structured `UNSUPPORTED_ANDROID_API` | no media-session service |
 | `search` | `system.search` | structured `UNSUPPORTED_ANDROID_API` | no search service |
-| `role` | `system.role` | structured `UNSUPPORTED_ANDROID_API` | no role manager |
+| `role` | `system.role` | Android's no-hardware answer (off node: manager reports no hardware) | no role service (no role holders or default role applications) |
 | `carrier_config` | `net.telephony` | Android's missing path (`null`) | no telephony stack |
 | `webviewupdate` | `webview` | Android's missing path (`null`) | no WebView provider package installed (module `webview` is off; ADR-0031) |
 | `media.player` | `media.playback` | structured `UNSUPPORTED_ANDROID_API` | no media-playback service |

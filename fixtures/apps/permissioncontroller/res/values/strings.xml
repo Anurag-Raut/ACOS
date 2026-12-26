@@ -1,8 +1,26 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Permission controller</string>
-    <string name="request_title">Allow this app to access?</string>
+    <string name="request_title">Allow %1$s to access?</string>
     <string name="allow">Allow</string>
-    <string name="deny">Deny</string>
-    <string name="dont_ask_again">Don\'t ask again</string>
+    <string name="allow_foreground">While using the app</string>
+    <string name="allow_one_time">Only this time</string>
+    <string name="deny">Don’t allow</string>
+    <string name="deny_and_dont_ask_again">Don’t allow &amp; don’t ask again</string>
+    <string name="permgrouprequest_activityRecognition">Allow %1$s to access your physical activity?</string>
+    <string name="permgrouprequest_calendar">Allow %1$s to access your calendar?</string>
+    <string name="permgrouprequest_calllog">Allow %1$s to access your phone call logs?</string>
+    <string name="permgrouprequest_camera">Allow %1$s to take pictures and record video?</string>
+    <string name="permgrouprequest_contacts">Allow %1$s to access your contacts?</string>
+    <string name="permgrouprequest_coarselocation">Allow %1$s to access this device’s approximate location?</string>
+    <string name="permgrouprequest_location">Allow %1$s to access this device’s location?</string>
+    <string name="permgrouprequest_microphone">Allow %1$s to record audio?</string>
+    <string name="permgrouprequest_nearby_devices">Allow %1$s to find, connect to, and determine the relative position of nearby devices?</string>
+    <string name="permgrouprequest_notifications">Allow %1$s to send you notifications?</string>
+    <string name="permgrouprequest_phone">Allow %1$s to make and manage phone calls?</string>
+    <string name="permgrouprequest_read_media_aural">Allow %1$s to access music and audio on this device?</string>
+    <string name="permgrouprequest_read_media_visual">Allow %1$s to access photos and videos on this device?</string>
+    <string name="permgrouprequest_sensors">Allow %1$s to access sensor data about your vital signs?</string>
+    <string name="permgrouprequest_sms">Allow %1$s to send and view SMS messages?</string>
+    <string name="permgrouprequest_storage">Allow %1$s to access photos, media, and files on your device?</string>
 </resources>

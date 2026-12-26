@@ -1960,9 +1960,41 @@ pub fn ui_tree_from_json(
     // `LayoutParams.type`/flags; the host owns the one layer table
     // (`acos_wm::layers::policy_layer`), so the reply's z order, the tree order
     // and C1's placement cannot drift (D1/D3).
+    let covers = window_covers_from_json(value);
     tree.windows = windows_from_json(value);
     apply_window_tags(&mut tree);
+    apply_window_occlusion(&mut tree, &covers);
     Ok(tree)
+}
+
+fn window_covers_from_json(
+    value: &serde_json::Value,
+) -> std::collections::HashMap<String, Vec<Bounds>> {
+    let mut out = std::collections::HashMap::new();
+    let Some(rows) = value.get("windows").and_then(|v| v.as_array()) else {
+        return out;
+    };
+    for row in rows {
+        let Some(label) = row.get("window").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(list) = row.get("covers").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let covers: Vec<Bounds> = list
+            .iter()
+            .filter_map(|v| {
+                let text = v.as_str()?;
+                parse_bounds(text).filter(|b| b.width() > 0 && b.height() > 0)
+            })
+            .collect();
+        if !covers.is_empty() {
+            out.entry(label.to_string())
+                .or_insert_with(Vec::new)
+                .extend(covers);
+        }
+    }
+    out
 }
 
 /// Parse the probe's `windows:[{z,window,id,type,focus,touch,bounds,parent}]`
@@ -2154,6 +2186,50 @@ fn apply_window_tags(tree: &mut UiTree) {
                 .unwrap_or(i64::MAX)
         }
     });
+}
+
+fn apply_window_occlusion(
+    tree: &mut UiTree,
+    covers: &std::collections::HashMap<String, Vec<Bounds>>,
+) {
+    if covers.is_empty() || tree.windows.len() < 2 {
+        return;
+    }
+    let mut covers_by_z: std::collections::HashMap<i64, Vec<Bounds>> =
+        std::collections::HashMap::new();
+    for window in &tree.windows {
+        if let Some(list) = covers.get(&window.label) {
+            covers_by_z
+                .entry(window.z)
+                .or_insert_with(Vec::new)
+                .extend(list.iter().copied());
+        }
+    }
+    fn contains(outer: Bounds, inner: Bounds) -> bool {
+        outer.left() <= inner.left()
+            && outer.top() <= inner.top()
+            && outer.right() >= inner.right()
+            && outer.bottom() >= inner.bottom()
+    }
+    fn mark(node: &mut UiNode, covers_by_z: &std::collections::HashMap<i64, Vec<Bounds>>) {
+        if node.visible && !node.occluded {
+            if let Some(z) = node.window_z {
+                let target = node.visible_bounds.unwrap_or(node.bounds);
+                let covered = covers_by_z.iter().any(|(other_z, rects)| {
+                    *other_z > z && rects.iter().any(|rect| contains(*rect, target))
+                });
+                if covered {
+                    node.occluded = true;
+                }
+            }
+        }
+        for child in &mut node.children {
+            mark(child, covers_by_z);
+        }
+    }
+    for node in &mut tree.nodes {
+        mark(node, &covers_by_z);
+    }
 }
 
 fn ui_node_from_json(value: &serde_json::Value, depth: usize) -> UiNode {
@@ -4089,6 +4165,51 @@ mod engine_tests {
             order,
             vec![("main".into(), 0), ("Dialog#0".into(), 1), ("Second#2".into(), 2)]
         );
+    }
+
+    #[test]
+    fn cross_window_occlusion_uses_policy_z_order() {
+        let probe = serde_json::json!({
+            "windows": [
+                {"z":0,"window":"Dialog#0","id":"aa","type":2,"token":"t1",
+                 "bounds":"[100,100][900,900]","covers":["[100,100][900,900]"]},
+                {"z":1,"window":"main","id":"bb","type":1,"token":"t1",
+                 "bounds":"[0,0][1080,2400]","covers":["[0,0][1080,2400]"]},
+            ],
+            "nodes": [
+                {"class":"android.widget.TextView","id":"dialog_text","window":"Dialog#0",
+                 "bounds":"[200,200][800,800]","bounds_on_screen":"[200,200][800,800]",
+                 "visible_bounds":"[200,200][800,800]","visible":true},
+                {"class":"android.widget.TextView","id":"covered_main","window":"main",
+                 "bounds":"[300,300][500,500]","bounds_on_screen":"[300,300][500,500]",
+                 "visible_bounds":"[300,300][500,500]","visible":true},
+                {"class":"android.widget.TextView","id":"free_main","window":"main",
+                 "bounds":"[10,10][90,90]","bounds_on_screen":"[10,10][90,90]",
+                 "visible_bounds":"[10,10][90,90]","visible":true},
+            ],
+            "truncated": false,
+        });
+        let tree = ui_tree_from_json(
+            "p",
+            FrameMeta::new(1, "t", "c", 1080, 2400, 420, "h", true),
+            &probe,
+        )
+        .expect("tree");
+        let order: Vec<(&str, i64)> = tree
+            .windows
+            .iter()
+            .map(|w| (w.label.as_str(), w.z))
+            .collect();
+        assert_eq!(order, vec![("main", 0), ("Dialog#0", 1)]);
+        let by_id = |id: &str| {
+            tree.nodes
+                .iter()
+                .find(|n| n.resource_id == id)
+                .expect("node")
+        };
+        assert!(!by_id("dialog_text").occluded);
+        assert!(by_id("covered_main").occluded);
+        assert!(!by_id("free_main").occluded);
     }
 
     /// A probe that predates the window block keeps its old shape: no window

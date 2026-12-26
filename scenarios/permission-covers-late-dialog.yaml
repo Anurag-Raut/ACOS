@@ -1,12 +1,13 @@
 # An app asks for a permission at its first start and then shows a welcome
 # dialog. As in AOSP, the dialog is a window of the covered activity, so the
-# permission request stays on top and keeps the focus. After the answer, the
-# dialog has the focus.
+# permission request stays on top and keeps the focus. After both API 34 group
+# pages are answered, the welcome dialog has the focus.
 version: 1
 name: permission-covers-late-dialog
 description: >-
   A dialog that a covered activity shows late stays below the permission request;
-  the request keeps the focus, and the dialog gets it after the answer.
+  the request keeps the focus through both group pages, and the dialog gets it
+  after the answer.
 app: fixtures/build/apps/perm-probe.apk
 engine: art
 api_level: 34
@@ -47,6 +48,13 @@ steps:
       focus: application
       focus_type: TYPE_BASE_APPLICATION
       types: [TYPE_BASE_APPLICATION]
+
+  - tap:
+      selector: {id: allow_button}
+
+  - wait_for:
+      selector: {id: title, text: {exact: "Allow Permission probe to access this device’s location?"}}
+      timeout_ms: 10000
 
   - tap:
       selector: {id: allow_button}
