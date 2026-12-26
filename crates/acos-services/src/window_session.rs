@@ -562,6 +562,11 @@ fn add_result_code(state: &WmsState, result: i32) -> i32 {
     if result == acos_wm::wms::ADD_OKAY {
         result
             | acos_wm::wms::ADD_FLAG_APP_VISIBLE
+            | if state.use_blast() {
+                acos_wm::wms::ADD_FLAG_USE_BLAST
+            } else {
+                0
+            }
             | if state.is_in_touch_mode(0) {
                 acos_wm::wms::ADD_FLAG_IN_TOUCH_MODE
             } else {

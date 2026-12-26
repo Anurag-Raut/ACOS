@@ -18,7 +18,7 @@ use acos_parcel::{BinderId, Parcel};
 use acos_services::exception::NO_EXCEPTION;
 use acos_services::ServiceHost;
 use acos_wm::wms::{
-    ADD_BAD_APP_TOKEN, ADD_FLAG_APP_VISIBLE, ADD_FLAG_IN_TOUCH_MODE, ADD_OKAY,
+    ADD_BAD_APP_TOKEN, ADD_FLAG_APP_VISIBLE, ADD_FLAG_IN_TOUCH_MODE, ADD_FLAG_USE_BLAST, ADD_OKAY,
 };
 use acos_wm::codec::{LayoutParams, ParcelCodec};
 
@@ -106,7 +106,7 @@ fn add_result_marks_a_visible_window_and_a_refused_add_carries_no_visibility_fla
     assert_eq!(reply.read_int32().expect("exception"), NO_EXCEPTION);
     assert_eq!(
         reply.read_int32().expect("result"),
-        ADD_OKAY | ADD_FLAG_APP_VISIBLE | ADD_FLAG_IN_TOUCH_MODE,
+        ADD_OKAY | ADD_FLAG_APP_VISIBLE | ADD_FLAG_IN_TOUCH_MODE | ADD_FLAG_USE_BLAST,
         "an added window is visible on its first traversal (AOSP ADD_FLAG_APP_VISIBLE)"
     );
 
