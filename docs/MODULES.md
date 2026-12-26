@@ -46,7 +46,7 @@ At launch the session also auto-attaches `system.permissions` (`real`) when the 
 | `system.search` | `off` | `hot` | `in-process` | 1 | 1 | search: off (no search service and no searchable index) | `search` | — |
 | `system.usage` | `off` | `hot` | `in-process` | 1 | 1 | usage stats: off (nothing records app usage) | `usagestats` | — |
 | `system.dpm` | `off` | `hot` | `in-process` | 1 | 1 | device policy: off (no managed device or profile) | `device_policy` | — |
-| `system.role` | `off` | `hot` | `in-process` | 1 | 1 | role manager: off (no role manager; the AIDL table is outside this image's framework dex) | `role` | — |
+| `system.role` | `off`, `stub` | `hot` | `in-process` | 1 | 2 | role manager: stub (no role service), no role holders; queries answer false, empty or null | `role` | — |
 | `geo.country` | `off` | `hot` | `in-process` | 1 | 1 | country detector: off (no location/country service) | `country_detector` | — |
 
 `RAM` is the manifest's declared attach budget.
@@ -227,7 +227,7 @@ A name a phone publishes that this build does not. Each row says what the app ob
 | `media.camera` | `hw.camera` | Android's no-hardware answer (off node: manager reports no hardware) | no camera attached (module `hw.camera` is off; getCameraIdList returns [], openCamera/connectDevice answers UNSUPPORTED_ANDROID_API) |
 | `media_session` | `media.session` | structured `UNSUPPORTED_ANDROID_API` | no media-session service |
 | `search` | `system.search` | structured `UNSUPPORTED_ANDROID_API` | no search service |
-| `role` | `system.role` | structured `UNSUPPORTED_ANDROID_API` | no role manager |
+| `role` | `system.role` | Android's no-hardware answer (off node: manager reports no hardware) | no role service (no role holders or default role applications) |
 | `carrier_config` | `net.telephony` | Android's missing path (`null`) | no telephony stack |
 | `webviewupdate` | `webview` | Android's missing path (`null`) | no WebView provider package installed (module `webview` is off; ADR-0031) |
 | `media.player` | `media.playback` | structured `UNSUPPORTED_ANDROID_API` | no media-playback service |

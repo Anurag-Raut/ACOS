@@ -396,3 +396,65 @@ fn detached_usb_off_node_answers_boolean_and_void_codes_with_the_right_wire_shap
         "void setUsbDeviceConnectionHandler writes no int32"
     );
 }
+
+#[test]
+fn detached_role_serves_the_no_role_holder_state() {
+    let mut host = host_with_off_nodes();
+    let mut data = empty_request(&mut host, "role");
+    data.write_string16("android.app.role.ROLE_SMS").unwrap();
+    data.write_string16("dev.acos.fixtures.roleprobe").unwrap();
+    let mut reply = transact(&mut host, "role", 2, data);
+    assert_eq!(reply.read_int32().unwrap(), 0, "isRoleHeld false");
+
+    let mut data = empty_request(&mut host, "role");
+    data.write_string16("android.app.role.ROLE_SMS").unwrap();
+    let mut reply = transact(&mut host, "role", 1, data);
+    assert_eq!(reply.read_int32().unwrap(), 0, "isRoleAvailable false");
+
+    let mut data = empty_request(&mut host, "role");
+    data.write_string16("android.app.role.ROLE_SMS").unwrap();
+    data.write_int32(0);
+    let mut reply = transact(&mut host, "role", 3, data);
+    assert_eq!(reply.read_int32().unwrap(), 0, "getRoleHoldersAsUser empty");
+
+    let mut data = empty_request(&mut host, "role");
+    data.write_int32(0);
+    let mut reply = transact(&mut host, "role", 19, data);
+    assert_eq!(reply.read_string16().unwrap(), None, "getSmsRoleHolder null");
+
+    let mut data = empty_request(&mut host, "role");
+    data.write_int32(0);
+    let mut reply = transact(&mut host, "role", 17, data);
+    assert_eq!(reply.read_string16().unwrap(), None, "getBrowserRoleHolder null");
+
+    let mut data = empty_request(&mut host, "role");
+    data.write_string16("android.app.role.ROLE_DIALER").unwrap();
+    data.write_int32(0);
+    let mut reply = transact(&mut host, "role", 7, data);
+    assert_eq!(reply.read_string16().unwrap(), None, "getDefaultApplicationAsUser null");
+
+    let mut data = empty_request(&mut host, "role");
+    data.write_string16("dev.acos.fixtures.roleprobe").unwrap();
+    let mut reply = transact(&mut host, "role", 16, data);
+    assert_eq!(reply.read_int32().unwrap(), 0, "getHeldRolesFromController empty");
+
+    let data = empty_request(&mut host, "role");
+    let mut reply = transact(&mut host, "role", 11, data);
+    assert_eq!(reply.read_int32().unwrap(), 0, "isBypassingRoleQualification false");
+
+    let mut data = empty_request(&mut host, "role");
+    data.write_strong_binder(BinderId((1u64 << 32) | 97));
+    data.write_int32(0);
+    let mut reply = transact(&mut host, "role", 9, data);
+    assert!(reply.read_int32().is_err(), "listener registration is void");
+
+    let binder = host.check_service("role").unwrap().unwrap();
+    let mut data = empty_request(&mut host, "role");
+    data.write_bool(true);
+    data.set_data_position(0);
+    let mut reply = Parcel::new();
+    let error = host
+        .transact(binder, 12, &mut data, &mut reply, 0)
+        .expect_err("setBypassingRoleQualification is refused");
+    assert!(matches!(error, ServiceError::UnsupportedAndroidApi { .. }));
+}

@@ -20,10 +20,12 @@
 //! | `system.search` | `search` | off | `SearchManager` builds nothing useful from the binder without a searchable index |
 //! | `system.usage` | `usagestats` | off | the queries return `ParceledListSlice<UsageStats>`; a fabricated slice would look like recorded usage |
 //! | `system.dpm` | `device_policy` | off | there is no managed device/profile to describe |
-//! | `system.role` | `role` | off | `IRoleManager` lives in the Permission APEX, whose transaction table is not in this image's framework dex; a stub would be guessed codes |
+//! | `system.role` | `role` | stub | off node: `isRoleAvailable`/`isRoleHeld` → false, role-holder lists → empty, default/browser/sms holder → null; mutators unsupported |
 //! | `geo.country` | `country_detector` | off | a country answer would be a location claim ACOS cannot back |
 
 use serde_json::Value;
+
+use crate::value::Value as WireValue;
 
 use crate::error::{Result, ServiceError};
 use crate::exception::write_no_exception;
@@ -46,6 +48,8 @@ pub enum StubAnswer {
     DropBox,
     /// `IWallpaperManager`: off node for a device with no wallpaper configured.
     Wallpaper,
+    /// `IRoleManager`: no role holders and no default role applications.
+    Role,
 }
 
 /// The generic tail module.
@@ -215,13 +219,13 @@ off_module!(
     "android.app.admin.IDevicePolicyManager",
     "there is no managed device or work profile to describe; every answer (isDeviceManaged, owners, admins) would be invented policy state"
 );
-off_module!(
+stub_module!(
     ROLE,
     "system.role",
-    "role manager: off (no role manager; the AIDL table is outside this image's framework dex)",
+    "role manager: stub (no role service), no role holders; queries answer false, empty or null",
     "role",
     "android.app.role.IRoleManager",
-    "IRoleManager lives in the Permission APEX (framework-permission), whose transaction table is not in the framework dex this build reads; a stub would have to guess transaction codes"
+    StubAnswer::Role
 );
 off_module!(
     COUNTRY,
@@ -307,10 +311,8 @@ pub fn modules() -> Vec<Box<dyn Module>> {
         Box::new(TailStubModule {
             manifest: &ROLE,
             profile: Profile::Off,
-            off_reason: Some(
-                "IRoleManager lives in the Permission APEX; its transaction table is not in the framework dex this build reads, so a stub would guess codes",
-            ),
-            answer: None,
+            off_reason: None,
+            answer: Some(StubAnswer::Role),
         }),
         Box::new(TailStubModule {
             manifest: &COUNTRY,
@@ -482,6 +484,35 @@ impl ServiceObject for StubService {
                 reply.write_int32(0);
                 Ok(true)
             }
+            (StubAnswer::Role, _) => {
+                let Some(method) = acos_aidl::lookup(interface, code) else {
+                    return Ok(false);
+                };
+                let values: Vec<WireValue> = match method.name.as_str() {
+                    "isRoleAvailable" | "isRoleHeld" | "isBypassingRoleQualification" => {
+                        vec![WireValue::Bool(false)]
+                    }
+                    "getRoleHoldersAsUser" | "getHeldRolesFromController" => {
+                        vec![WireValue::StringList(Some(Vec::new()))]
+                    }
+                    "getDefaultApplicationAsUser"
+                    | "getBrowserRoleHolder"
+                    | "getSmsRoleHolder" => vec![WireValue::Str(None)],
+                    "addOnRoleHoldersChangedListenerAsUser"
+                    | "removeOnRoleHoldersChangedListenerAsUser" => Vec::new(),
+                    name => {
+                        return Err(ServiceError::UnsupportedAndroidApi {
+                            interface: interface.to_string(),
+                            code,
+                            method: name.to_string(),
+                        })
+                    }
+                };
+                crate::codec::read_args(data, &method.args, interface, &method.name)?;
+                write_no_exception(reply);
+                crate::codec::write_reply(reply, &method.reply, &values, interface, &method.name)?;
+                Ok(true)
+            }
             // Matched by the name the image's own transaction table gives the
             // code. Colours never change, so a colours callback has nothing to
             // deliver and accepting it holds no reference. Every setter is
@@ -549,6 +580,14 @@ impl Module for TailStubModule {
                 node: Box::new(StubService {
                     manifest: self.manifest,
                     answer: StubAnswer::Wallpaper,
+                }),
+            }],
+            Some(StubAnswer::Role) => vec![OffNode {
+                service: service.name,
+                descriptor: service.descriptor,
+                node: Box::new(StubService {
+                    manifest: self.manifest,
+                    answer: StubAnswer::Role,
                 }),
             }],
             _ => Vec::new(),
@@ -620,6 +659,11 @@ impl Module for TailStubModule {
                      supported/allowed false, setters unsupported"
                         .to_string()
                 }
+                (Some(StubAnswer::Role), _) => {
+                    "off node: no role service; role availability and holding false, \
+                     role-holder lists empty, default/browser/sms holder null, mutators unsupported"
+                        .to_string()
+                }
                 (_, Some(reason)) => format!("off: {reason}"),
                 _ => format!(
                     "module is off; attach it: {}",
@@ -642,6 +686,10 @@ impl Module for TailStubModule {
                 }
                 Some(StubAnswer::DropBox) => {
                     "stub profile: no system DropBox; isTagEnabled is false and every getNextEntry is null"
+                        .to_string()
+                }
+                Some(StubAnswer::Role) => {
+                    "stub profile: no role service; role queries answer false, empty or null; role mutators unsupported"
                         .to_string()
                 }
                 // `system.wallpaper` has no attachable profile.

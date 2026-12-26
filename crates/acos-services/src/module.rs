@@ -1400,9 +1400,9 @@ pub const TOMBSTONES: &[Tombstone] = &[
         name: "role",
         descriptor: "android.app.role.IRoleManager",
         module: "system.role",
-        reason: "no role manager",
-        reaction: AospReaction::Tombstone,
-        evidence: "packages/modules/Permission framework-s/java/android/app/role/RoleFrameworkInitializer.java:44-46 registers `new RoleManager(context, IRoleManager.Stub.asInterface(serviceBinder))` with no null check (a null binder builds a RoleManager that NPEs on every call), and RoleManager.java:282-285 only stores the proxy; a tombstone answers a structured error at first use instead",
+        reason: "no role service (no role holders or default role applications)",
+        reaction: AospReaction::OffNode,
+        evidence: "packages/modules/Permission framework-s/java/android/app/role/RoleFrameworkInitializer.java:44-46 registers `new RoleManager(context, IRoleManager.Stub.asInterface(serviceBinder))` with no null check (a null binder builds a RoleManager that NPEs on every call); the image's IRoleManager AIDL table answers role queries as a device with no holders (isRoleAvailable/isRoleHeld false, holder lists empty, default/browser/sms holder null) and keeps role mutators UNSUPPORTED_ANDROID_API, so the system.role off node serves that state instead of a crash",
     },
     Tombstone {
         name: "carrier_config",
