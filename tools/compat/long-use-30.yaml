@@ -69,13 +69,20 @@ tasks:
 
   - app: Fcitx5 0.1.3-0-g048f581c
     framework: Views
+    # The emulator task launched MainActivity with a null intent action, so
+    # MainActivity.processIntent skipped SetupActivity. ACOS sends the launcher
+    # MAIN action, so the first-run setup screen appears and must be skipped.
+    # The first launch step is dropped because the runner already launched the
+    # app; SKIP after the later relaunch returns to MainActivity too.
+    setup:
+      - tap text "SKIP"
     steps:
-      - launch
       - tap text "I DON'T NEED IT"
       - tap text "Global Options"
       - tap text "Reset state on Focus In"
       - tap text "Program"
       - launch
+      - tap text "SKIP"
       - tap text "Global Options"
     final_text: "Program"
 
