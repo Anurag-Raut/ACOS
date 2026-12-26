@@ -132,14 +132,14 @@ fn first_audio_flinger_call_attaches_real_and_keeps_every_cached_binder() {
 }
 
 #[test]
-fn a_session_has_one_effect_and_no_microphone_and_says_so() {
+fn a_session_has_two_control_only_effects_and_no_microphone_and_says_so() {
     let (mut session, _) = session(&[], Ok(()));
     let flinger = binder(&mut session, AUDIO_FLINGER_NAME);
     let effects = call(&mut session, flinger, AUDIO_FLINGER_DESCRIPTOR, 38, |_| {})
         .expect("queryNumberEffects")
         .read_int32()
         .expect("count");
-    assert_eq!(effects, 1);
+    assert_eq!(effects, 2);
     let bytes = call(&mut session, flinger, AUDIO_FLINGER_DESCRIPTOR, 24, |_| {})
         .expect("getInputBufferSize")
         .read_int64()
