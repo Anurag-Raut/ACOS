@@ -1118,6 +1118,10 @@ impl ServiceObject for ContentServiceService {
                 Vec::new()
             }
             "notifyChange" => Vec::new(),
+            "getMasterSyncAutomatically" | "getMasterSyncAutomaticallyAsUser" => {
+                vec![Value::Bool(false)]
+            }
+            "getIsSyncable" | "getIsSyncableAsUser" => vec![Value::Int(0)],
             _ => {
                 return Err(ServiceError::UnsupportedAndroidApi {
                     interface: interface.to_string(),

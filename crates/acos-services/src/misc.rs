@@ -3638,6 +3638,8 @@ impl ServiceObject for AudioService {
                 require_audio_attributes(args)?;
                 vec![Value::List(Some(Vec::new()))]
             }
+            "getRingerModeExternal" => vec![Value::Int(2)],
+            "isMicrophoneMuted" => vec![Value::Bool(false)],
             _ => {
                 return Err(ServiceError::UnsupportedAndroidApi {
                     interface: interface.to_string(),

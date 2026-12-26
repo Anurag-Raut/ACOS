@@ -7799,6 +7799,12 @@ impl AtmsService {
                 }
                 vec![Value::Bool(false)]
             }
+            (AtmsInterface::ActivityManager, "getServices") => {
+                vec![Value::List(Some(Vec::new()))]
+            }
+            (AtmsInterface::ActivityManager, "getProcessesInErrorState") => {
+                vec![Value::List(Some(Vec::new()))]
+            }
             (AtmsInterface::ActivityManager, "getMyMemoryState") => {
                 let pid = acos_parcel::calling_pid();
                 let process = if pid == 0 {
