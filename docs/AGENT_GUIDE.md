@@ -2154,7 +2154,16 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   every request (treat the URL as a secret); frames stop the moment the last tab
   closes. `acos view --once --json` lists the sessions and exits. In **T3 Code**,
   open that URL in the built-in preview pane (paste it in the pane's address
-  bar); no patch or plugin is needed.
+  bar); no patch or plugin is needed. Long `TextView`s with two or more
+  paragraphs also get one mirror box per paragraph and one per line of each
+  `ClickableSpan`/`URLSpan`, with the link text and URL. Boxes come from the
+  real `android.text.Layout` (lines, scroll, padding, gravity, RTL), clipped to
+  the visible part, capped at 64 paragraphs and 64 links per view. Link boxes
+  sit above paragraph boxes above the `TextView`; the `TextView` stays
+  selectable where no child covers it. The extra tree work runs only for the
+  live view's tree request; normal `acos observe` and `acos_observe_tree`
+  output is unchanged. Compose text semantics have no `Layout`, so they get no
+  child boxes.
 * **The MCP session tools run real ART by default.** On the first session tool
   call the server starts its **own** private `acos serve --engine art` on a
   private socket under `$XDG_RUNTIME_DIR/acos/mcp-<pid>-…/` and forwards

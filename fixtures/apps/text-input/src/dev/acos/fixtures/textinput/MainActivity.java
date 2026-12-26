@@ -34,6 +34,11 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         Intent launch = getIntent();
+        if (launch != null && LongTextActivity.ACTION_LONG_TEXT.equals(launch.getAction())) {
+            startActivity(new Intent(this, LongTextActivity.class));
+            finish();
+            return;
+        }
         if (launch != null && ImeProbeActivity.ACTION_PROBE.equals(launch.getAction())) {
             startActivity(new Intent(this, VisibleEditorActivity.class));
             finish();

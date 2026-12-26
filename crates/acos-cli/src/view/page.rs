@@ -2547,6 +2547,7 @@ function formatMirrorAriaLabel(n) {
   const safeText = n.password ? "" : trimSnippet(n.text, 60);
   const labelText = safeText || trimSnippet(n.content_desc, 60) || n.name || "";
   if (labelText) parts.push('"' + labelText + '"');
+  if (n.url) parts.push(n.url);
   if (n.resource_id) parts.push("(id: " + shortResourceId(n.resource_id) + ")");
   if (n.bounds) parts.push("[" + n.bounds.join(",") + "]");
   if (n.activity) parts.push("@ " + n.activity);
@@ -2559,6 +2560,7 @@ function formatNodeSummary(n) {
   if (n.resource_id) parts.push("#" + shortResourceId(n.resource_id));
   const txt = trimSnippet(n.text, 44) || trimSnippet(n.content_desc, 44) || trimSnippet(n.name, 44);
   if (txt) parts.push('"' + txt + '"');
+  if (n.url) parts.push(n.url);
   const b = parseBounds(n.bounds);
   if (b) parts.push("[" + b.join(",") + "]");
   return parts.join(" · ");
@@ -2573,6 +2575,8 @@ function snapshotNode(n) {
   if (n.resource_id) out.resource_id = n.resource_id;
   if (n.text) out.text = trimSnippet(n.text, 200);
   if (n.content_desc) out.content_desc = trimSnippet(n.content_desc, 200);
+  if (n.kind) out.kind = n.kind;
+  if (n.url) out.url = n.url;
   if (n.window) out.window = n.window;
   return out;
 }
@@ -2680,6 +2684,49 @@ function flattenTreeNodes(tree, activity, pkg, disp) {
         isLeaf: true,
       };
       out.push(rec);
+      if (!isPassword && Array.isArray(node.text_boxes)) {
+        let paragraphIdx = 0;
+        let linkIdx = 0;
+        for (const box of node.text_boxes) {
+          if (!box || typeof box !== "object") continue;
+          const kind = box.kind === "paragraph" ? "paragraph" : (box.kind === "link" ? "link" : "");
+          if (!kind) continue;
+          if (kind === "paragraph" && paragraphIdx >= 64) continue;
+          if (kind === "link" && linkIdx >= 64) continue;
+          const rawBox = parseBounds(box.bounds);
+          if (!rawBox) continue;
+          const left = Math.max(rec.bounds[0], Math.max(0, Math.min(dw, rawBox[0])));
+          const top = Math.max(rec.bounds[1], Math.max(0, Math.min(dh, rawBox[1])));
+          const right = Math.min(rec.bounds[2], Math.min(dw, rawBox[2]));
+          const bottom = Math.min(rec.bounds[3], Math.min(dh, rawBox[3]));
+          if (!(right > left && bottom > top)) continue;
+          if (out.length >= MAX_MIRROR_NODES) break;
+          const boxRec = {
+            root: windowZ,
+            key: rec.key + "/~" + kind + "/" + (kind === "paragraph" ? paragraphIdx : linkIdx),
+            class: cls,
+            resource_id: rid,
+            text: typeof box.text === "string" ? box.text.trim() : "",
+            password: false,
+            content_desc: "",
+            bounds: [left, top, right, bottom],
+            clickable: kind === "link",
+            scrollable: false,
+            window: rec.window,
+            activity: rec.activity,
+            package: rec.package,
+            depth: depth + (kind === "link" ? 2 : 1),
+            order: out.length,
+            isLeaf: true,
+            kind,
+          };
+          if (typeof box.url === "string" && box.url.trim()) boxRec.url = box.url.trim();
+          out.push(boxRec);
+          if (kind === "paragraph") paragraphIdx += 1;
+          else linkIdx += 1;
+          rec.isLeaf = false;
+        }
+      }
     }
     let anyVisibleChild = false;
     if (Array.isArray(node.children)) {
@@ -2757,7 +2804,7 @@ function tidyMirrorNodes(nodes) {
   const shown = nodes.filter((n, i) => n.bounds[3] > n.bounds[1] && !behindWindow(n) &&
     !covers.some((c) => c.i > i && c.root === n.root && !c.above.has(i) && boundsInside(n.bounds, c.bounds)));
   const isButton = (n) => androidRoleForClass(n.class) === "button";
-  const labels = shown.filter((n) => n.text || n.content_desc);
+  const labels = shown.filter((n) => (n.text || n.content_desc) && !n.kind);
   for (const n of shown) {
     if (n.password || n.text || n.content_desc || !(n.clickable || isButton(n))) continue;
     if (n.scrollable || boundsArea(n.bounds) > 400000) continue;
@@ -2872,7 +2919,10 @@ function renderMirrorDom() {
     setAttrIfChanged(div, "data-android-class", n.class);
     setAttrIfChanged(div, "data-resource-id", n.resource_id);
     setAttrIfChanged(div, "data-testid", n.resource_id);
-    setAttrIfChanged(div, "role", androidRoleForClass(n.class));
+    const role = n.kind === "link" ? "link" : (n.kind === "paragraph" ? "paragraph" : androidRoleForClass(n.class));
+    setAttrIfChanged(div, "role", role);
+    setAttrIfChanged(div, "data-kind", n.kind || "");
+    setAttrIfChanged(div, "data-url", n.url || "");
     setAttrIfChanged(div, "data-text", n.password ? "" : trimSnippet(n.text, 120));
     setAttrIfChanged(div, "data-content-desc", trimSnippet(n.content_desc, 120));
     setAttrIfChanged(div, "data-bounds", "[" + n.bounds.join(",") + "]");
@@ -7420,6 +7470,177 @@ assert.equal(both.some((l) => l.startsWith("Behind")), false);
 assert.equal(both.includes("Content 0,100,900,200"), true);
 assert.equal(both.includes("Long 200,650,800,1100"), true);
 assert.deepEqual(both.filter((l) => l.startsWith("Done")), ["Done 200,1200,800,1300"]);
+"#,
+        );
+    }
+
+    #[test]
+    fn mirror_text_boxes_flatten_hit_test_dom_and_annotate() {
+        run_page_js_scenario(
+            r#"
+const h = createHarness();
+h.eval(`
+  openSession({
+    session_id: "sess-boxes",
+    guest_gen: 1,
+    stream: false,
+    watch_only: false,
+    can_annotate: true,
+    package: "dev.acos.fixtures.textinput",
+    activity: "dev.acos.fixtures.textinput/.LongTextActivity",
+    display: { w: 1000, h: 2000 },
+  });
+  frame.width = 1000;
+  frame.height = 2000;
+  frameSize = { w: 1000, h: 2000 };
+  display = { w: 1000, h: 2000 };
+  mirrorMeta = {
+    activity: "dev.acos.fixtures.textinput/.LongTextActivity",
+    package: "dev.acos.fixtures.textinput",
+    display: { w: 1000, h: 2000 },
+  };
+  mirrorNodes = flattenTreeNodes(
+    {
+      nodes: [
+        {
+          class: "android.widget.FrameLayout",
+          bounds: "[0,0][1000,2000]",
+          visible: true,
+          children: [
+            {
+              class: "android.widget.TextView",
+              resource_id: "dev.acos.fixtures.textinput:id/long_text",
+              text: "Paragraph one two three",
+              bounds: "[100,200][900,1000]",
+              visible: true,
+              clickable: false,
+              text_boxes: [
+                { kind: "paragraph", bounds: "[120,220][880,400]", text: "Paragraph one" },
+                { kind: "paragraph", bounds: "[120,420][880,600]", text: "RTL paragraph" },
+                { kind: "paragraph", bounds: "[120,650][120,700]", text: "zero width" },
+                { kind: "link", bounds: "[120,300][400,340]", text: "https://example.com/a", url: "https://example.com/a" },
+                { kind: "link", bounds: "[410,300][600,340]", text: "Live view docs", url: "https://example.com/live-view" },
+              ],
+              children: [],
+            },
+          ],
+        },
+      ],
+    },
+    "dev.acos.fixtures.textinput/.LongTextActivity",
+    "dev.acos.fixtures.textinput",
+    { w: 1000, h: 2000 }
+  );
+  mirrorTreeValid = true;
+  renderMirrorDom();
+`);
+
+assert.deepEqual(
+  JSON.parse(h.eval(`JSON.stringify(mirrorNodes.map((n) => n.kind || ""))`)),
+  ["", "", "paragraph", "paragraph", "link", "link"]
+);
+assert.equal(h.eval(`mirrorNodes[2].depth`), 2);
+assert.equal(h.eval(`mirrorNodes[2].clickable`), false);
+assert.equal(h.eval(`mirrorNodes[2].key.endsWith("/~paragraph/0")`), true);
+assert.equal(h.eval(`mirrorNodes[3].key.endsWith("/~paragraph/1")`), true);
+assert.equal(h.eval(`mirrorNodes[4].depth`), 3);
+assert.equal(h.eval(`mirrorNodes[4].clickable`), true);
+assert.equal(h.eval(`mirrorNodes[4].key.endsWith("/~link/0")`), true);
+assert.equal(h.eval(`mirrorNodes[4].url`), "https://example.com/a");
+assert.equal(h.eval(`mirrorNodes[5].url`), "https://example.com/live-view");
+assert.deepEqual(JSON.parse(h.eval(`JSON.stringify(mirrorNodes[4].bounds)`)), [120, 300, 400, 340]);
+
+const linkHit = JSON.parse(h.eval(`JSON.stringify(findDeepestNodeAt({ x: 200, y: 320 }))`));
+assert.equal(linkHit.kind, "link");
+assert.equal(linkHit.url, "https://example.com/a");
+assert.equal(linkHit.clickable, true);
+
+const paragraphHit = JSON.parse(h.eval(`JSON.stringify(findDeepestNodeAt({ x: 700, y: 450 }))`));
+assert.equal(paragraphHit.kind, "paragraph");
+assert.equal(paragraphHit.text, "RTL paragraph");
+assert.equal(paragraphHit.url, undefined);
+
+const parentHit = JSON.parse(h.eval(`JSON.stringify(findDeepestNodeAt({ x: 300, y: 800 }))`));
+assert.equal(parentHit.class, "android.widget.TextView");
+assert.equal(parentHit.kind, undefined);
+assert.equal(h.eval(`findDeepestNodeAt({ x: -1, y: -1 })`) === null, true);
+
+const snap = JSON.parse(h.eval(`JSON.stringify(snapshotNode(findDeepestNodeAt({ x: 200, y: 320 })))`));
+assert.equal(snap.kind, "link");
+assert.equal(snap.url, "https://example.com/a");
+assert.match(h.eval(`formatNodeSummary(findDeepestNodeAt({ x: 200, y: 320 }))`), /https:\/\/example\.com\/a/);
+assert.match(h.eval(`formatMirrorAriaLabel(findDeepestNodeAt({ x: 200, y: 320 }))`), /https:\/\/example\.com\/a/);
+
+assert.equal(h.eval(`mirrorDom.children.length`), 6);
+assert.equal(h.eval(`mirrorDom.children[2].attrs.get("role")`), "paragraph");
+assert.equal(h.eval(`mirrorDom.children[2].attrs.get("data-kind")`), "paragraph");
+assert.equal(h.eval(`mirrorDom.children[4].attrs.get("role")`), "link");
+assert.equal(h.eval(`mirrorDom.children[4].attrs.get("data-kind")`), "link");
+assert.equal(h.eval(`mirrorDom.children[4].attrs.get("data-url")`), "https://example.com/a");
+assert.equal(h.eval(`mirrorDom.children[4].attrs.get("data-clickable")`), "true");
+assert.equal(h.eval(`mirrorDom.children[4].attrs.get("aria-label").includes("https://example.com/a")`), true);
+assert.equal(
+  h.eval(`Number(mirrorDom.children[4].style.zIndex) > Number(mirrorDom.children[2].style.zIndex) && Number(mirrorDom.children[2].style.zIndex) > Number(mirrorDom.children[1].style.zIndex)`),
+  true
+);
+
+h.eval(`
+  setAnnotMode(true);
+  handleAnnotPointerDown({ pointerId: 1, clientX: 0, clientY: 0, preventDefault() {} }, { x: 200, y: 320 });
+`);
+assert.equal(h.eval(`annotPending.kind`), "element");
+assert.equal(h.eval(`annotPending.nodes.length`), 1);
+assert.equal(h.eval(`annotPending.nodes[0].kind`), "link");
+assert.equal(h.eval(`annotPending.nodes[0].url`), "https://example.com/a");
+assert.deepEqual(JSON.parse(h.eval(`JSON.stringify(annotPending.bounds)`)), [120, 300, 400, 340]);
+
+h.eval(`
+  closeAnnotPopover();
+  handleAnnotPointerDown({ pointerId: 2, clientX: 0, clientY: 0, preventDefault() {} }, { x: 300, y: 800 });
+`);
+assert.equal(h.eval(`annotPending.nodes[0].class`), "android.widget.TextView");
+assert.equal(h.eval(`annotPending.nodes[0].kind`), undefined);
+
+const caps = h.eval(`
+  (() => {
+    const many = [];
+    for (let i = 0; i < 70; i++) many.push({ kind: "paragraph", bounds: "[10,10][20,20]", text: "p" + i });
+    for (let i = 0; i < 70; i++) many.push({ kind: "link", bounds: "[10,10][20,20]", text: "l" + i, url: "https://example.com/" + i });
+    const nodes = flattenTreeNodes(
+      { nodes: [{ class: "android.widget.TextView", bounds: "[0,0][100,100]", text: "many", visible: true, text_boxes: many, children: [] }] },
+      ".Main",
+      "p",
+      { w: 1000, h: 2000 }
+    );
+    return {
+      paragraphs: nodes.filter((n) => n.kind === "paragraph").length,
+      links: nodes.filter((n) => n.kind === "link").length,
+    };
+  })()
+`);
+assert.equal(caps.paragraphs, 64);
+assert.equal(caps.links, 64);
+
+const hidden = h.eval(`
+  flattenTreeNodes(
+    {
+      nodes: [{
+        class: "android.widget.EditText",
+        resource_id: "p:id/pass",
+        text: "secret",
+        password: true,
+        bounds: "[0,0][500,100]",
+        visible: true,
+        text_boxes: [{ kind: "paragraph", bounds: "[0,0][500,100]", text: "secret" }],
+        children: [],
+      }],
+    },
+    ".Main",
+    "p",
+    { w: 1000, h: 2000 }
+  ).filter((n) => n.kind || n.text).length
+`);
+assert.equal(hidden, 0);
 "#,
         );
     }

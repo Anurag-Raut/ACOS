@@ -4155,6 +4155,7 @@ mod tests {
         let sent = observed_req.lock().expect("lock").clone().expect("req sent");
         assert_eq!(sent["tool"], "acos_observe_tree");
         assert_eq!(sent["args"]["full"], true);
+        assert_eq!(sent["args"]["text_boxes"], true);
         assert_eq!(sent["args"]["expected_launch_token"], "tok-tree-1");
         assert!(
             sent["args"].get("screenshot").is_none(),

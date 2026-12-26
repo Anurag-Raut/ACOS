@@ -667,6 +667,7 @@
             activity: None,
             seq,
             tree: serde_json::json!({"nodes": []}),
+            text_layouts: false,
             at_ms: 1_000,
             generation,
             session: None,

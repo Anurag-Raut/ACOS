@@ -60,6 +60,7 @@ fn redact_password_text(value: &mut Value) {
         Value::Object(map) => {
             if map.get("password").and_then(Value::as_bool) == Some(true) {
                 map.insert("text".to_string(), json!(""));
+                map.remove("text_boxes");
             }
             for child in map.values_mut() {
                 redact_password_text(child);
@@ -964,6 +965,7 @@ impl Hub {
             "full": true,
             "settle": "fast",
             "max_nodes": 2000,
+            "text_boxes": true,
         });
         if let (Some(token), Some(obj)) = (entry.launch_token.as_deref(), args.as_object_mut()) {
             obj.insert("expected_launch_token".to_string(), json!(token));
@@ -4387,6 +4389,111 @@ mod tests {
         );
         let _ = std::fs::remove_file(entry_path);
         let _ = std::fs::remove_dir_all(&registry);
+    }
+
+    #[test]
+    fn observe_tree_requests_text_boxes_and_redacts_password_nodes() {
+        let root = scratch("tbox-d");
+        let socket = root.join("serve.sock");
+        let listener = UnixListener::bind(&socket).expect("bind text-box daemon");
+        let seen = Arc::new(Mutex::new(None::<Value>));
+        let seen_t = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    let req: Value = serde_json::from_str(&line).expect("req json");
+                    *seen_t.lock().unwrap() = Some(req.clone());
+                    let id = req["id"].clone();
+                    let resp = json!({
+                        "id": id,
+                        "envelope": {
+                            "ok": true,
+                            "result": {
+                                "package": "dev.acos.fixtures.textinput",
+                                "activity": "dev.acos.fixtures.textinput/.LongTextActivity",
+                                "display": {"w": 1080, "h": 2400},
+                                "tree": {
+                                    "nodes": [{
+                                        "class": "android.widget.TextView",
+                                        "resource_id": "dev.acos.fixtures.textinput:id/long_text",
+                                        "text": "Long text",
+                                        "bounds": "[0,0][1080,2000]",
+                                        "visible": true,
+                                        "text_boxes": [
+                                            {"kind": "paragraph", "bounds": "[20,20][1060,400]", "text": "Paragraph"},
+                                            {"kind": "link", "bounds": "[20,300][500,340]", "text": "Docs", "url": "https://example.com/docs"}
+                                        ],
+                                        "children": []
+                                    }, {
+                                        "class": "android.widget.EditText",
+                                        "resource_id": "dev.acos.fixtures.textinput:id/pass",
+                                        "text": "secret-password",
+                                        "password": true,
+                                        "bounds": "[0,2000][1080,2100]",
+                                        "visible": true,
+                                        "text_boxes": [
+                                            {"kind": "paragraph", "bounds": "[0,2000][1080,2100]", "text": "secret-password"}
+                                        ],
+                                        "children": []
+                                    }]
+                                }
+                            }
+                        }
+                    });
+                    let _ = std::io::Write::write_all(
+                        &mut stream,
+                        (resp.to_string() + "\n").as_bytes(),
+                    );
+                    let _ = std::io::Write::flush(&mut stream);
+                }
+            }
+        });
+
+        let registry = scratch("tbox-reg");
+        let entry = crate::live_registry::LiveEntry {
+            session_id: "s_tbox".to_string(),
+            daemon_pid: std::process::id(),
+            launcher_pid: Some(std::process::id()),
+            started_ms: live_registry::now_ms(),
+            client_name: "hub-test".to_string(),
+            client_version: "1".to_string(),
+            project_dir: "/home/user/acos".to_string(),
+            apk: "fixtures/build/apps/text-input.apk".to_string(),
+            package: "dev.acos.fixtures.textinput".to_string(),
+            app_label: Some("Text Input".to_string()),
+            device_name: None,
+            watch_only: false,
+            serve_socket: Some(socket.display().to_string()),
+            activity: Some("dev.acos.fixtures.textinput/.LongTextActivity".to_string()),
+            display: (1080, 2400),
+            stream_socket: None,
+            has_home: Some(false),
+            launch_token: Some("tok-tbox".to_string()),
+            artifacts_dir: None,
+            tree_snapshot: None,
+        };
+        crate::live_registry::LiveRegistry::at(registry.clone())
+            .write(&entry)
+            .expect("write entry");
+        let hub = Hub::new(registry.clone());
+        let reply = hub.observe_tree("s_tbox", None).expect("observe tree");
+
+        let sent = seen.lock().unwrap().clone().expect("request seen");
+        assert_eq!(sent["tool"], "acos_observe_tree");
+        assert_eq!(sent["args"]["text_boxes"], true);
+        assert_eq!(sent["args"]["settle"], "fast");
+        assert_eq!(sent["args"]["expected_launch_token"], "tok-tbox");
+
+        let nodes = reply["tree"]["nodes"].as_array().expect("nodes");
+        assert_eq!(nodes[0]["text_boxes"].as_array().expect("boxes").len(), 2);
+        assert_eq!(nodes[0]["text_boxes"][1]["url"], "https://example.com/docs");
+        assert_eq!(nodes[1]["text"], "");
+        assert!(nodes[1].get("text_boxes").is_none());
+
+        let _ = std::fs::remove_dir_all(&registry);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
