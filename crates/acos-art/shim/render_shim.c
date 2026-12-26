@@ -33,6 +33,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -635,13 +636,29 @@ static int acos_pointer_mapping_is_executable(uintptr_t addr) {
     return executable;
 }
 
+/**
+ * Whether a free function is host code. An app frees many objects through a few
+ * functions, so the answer is kept by address; bit 63, unused in a user address,
+ * holds it.
+ */
+static int acos_free_function_is_host(uintptr_t addr) {
+    static _Atomic uint64_t known[256];
+    const uint64_t host_bit = 1ULL << 63;
+    _Atomic uint64_t* slot = &known[(addr >> 2) % 256];
+    uint64_t seen = atomic_load_explicit(slot, memory_order_relaxed);
+    if ((seen & ~host_bit) == (uint64_t)addr) return (seen & host_bit) != 0;
+    int host = acos_pointer_mapping_is_executable(addr);
+    atomic_store_explicit(slot, (uint64_t)addr | (host ? host_bit : 0), memory_order_relaxed);
+    return host;
+}
+
 static void JNICALL acos_apply_free_function(
         JNIEnv* env, jclass klass, jlong free_function, jlong native_ptr) {
     (void)env;
     (void)klass;
     if (free_function == 0) return;
     void* fn = (void*)(uintptr_t)free_function;
-    if (acos_pointer_mapping_is_executable((uintptr_t)free_function)) {
+    if (acos_free_function_is_host((uintptr_t)free_function)) {
         ((void (*)(void*))fn)((void*)(uintptr_t)native_ptr);
         return;
     }

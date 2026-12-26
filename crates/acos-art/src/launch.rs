@@ -19533,7 +19533,6 @@ fn build_driver(root: &ArtRoot) -> Result<PathBuf> {
     ));
     let dir = root.data.join("lib");
     fs::create_dir_all(&dir)?;
-    let out = dir.join("libacos_binder_driver.so");
     let src = dir.join("binder_driver.c");
     let heap_src = dir.join("txn_heap.c");
     let heap_hdr = dir.join("txn_heap.h");
@@ -19597,7 +19596,6 @@ fn build_driver(root: &ArtRoot) -> Result<PathBuf> {
     })?;
     crate::build_cache::install(&built, &["libacos_binder_driver.so"], &dir)?;
     fs::write(&stamp, format!("{hash}\n"))?;
-    let _ = out;
     Ok(built.path("libacos_binder_driver.so"))
 }
 
@@ -19629,7 +19627,6 @@ fn build_launch_guest(root: &ArtRoot) -> Result<PathBuf> {
         }
     }
     let stamp = out_dir.join(".hash");
-    let dex = out_dir.join("classes.dex");
     let sdk = android_sdk()?;
     let android_jar = sdk.join("platforms/android-34/android.jar");
     let d8 = find_tool(&sdk, "d8")?;
@@ -19709,7 +19706,6 @@ fn build_launch_guest(root: &ArtRoot) -> Result<PathBuf> {
     })?;
     crate::build_cache::install(&built, &["classes.dex"], &out_dir)?;
     fs::write(&stamp, format!("{hash}\n"))?;
-    let _ = dex;
     Ok(built.path("classes.dex"))
 }
 

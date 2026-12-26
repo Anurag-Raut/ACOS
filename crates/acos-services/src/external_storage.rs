@@ -21,7 +21,7 @@ use crate::parcelable;
 use crate::picker_provider::{
     percent_encode_segment, PickerRegistry, CONTENT_PROVIDER_DESCRIPTOR, EXTERNAL_STORAGE_AUTHORITY,
 };
-use crate::shared_storage::{mime_of_name, PathStat, SharedStorage, StorageCaller};
+use crate::shared_storage::{mime_of_name, split_file_name, PathStat, SharedStorage, StorageCaller};
 use crate::value::{Bundle, Value};
 
 /// Provider package reported in `ProviderInfo`.
@@ -436,7 +436,13 @@ impl ExternalStorageProviderService {
         if !parent_stat.is_dir {
             return Err(bad_call("createDocument", "parent is not a directory"));
         }
-        let child_rel = unique_child(&mut shared, &parent_rel, &display_name)?;
+        let name = valid_fat_name(&display_name);
+        let (stem, extension) = if mime == MIME_TYPE_DIR {
+            (name, String::new())
+        } else {
+            split_file_name(&mime, &name)
+        };
+        let child_rel = unique_named_child(&mut shared, &parent_rel, &stem, &extension)?;
         if mime == MIME_TYPE_DIR {
             shared.mkdir(&caller, &child_rel).map_err(|code| {
                 bad_call(
@@ -533,7 +539,8 @@ impl ExternalStorageProviderService {
         let target_rel = if sanitized == current_name {
             rel.clone()
         } else {
-            unique_named_child(&mut shared, parent, &sanitized)?
+            let (stem, extension) = split_name(&sanitized);
+            unique_named_child(&mut shared, parent, stem, extension)?
         };
         if target_rel != rel {
             shared.rename(&caller, &rel, &target_rel).map_err(|code| {
@@ -1082,10 +1089,10 @@ fn path_exists(shared: &mut SharedStorage, caller: &StorageCaller, rel: &str) ->
 fn unique_named_child(
     shared: &mut SharedStorage,
     parent: &str,
-    display_name: &str,
+    name: &str,
+    ext: &str,
 ) -> Result<String> {
     let caller = StorageCaller::shell();
-    let (name, ext) = split_name(display_name);
     let first = child_rel(parent, &join_name(name, ext));
     if !path_exists(shared, &caller, &first)? {
         return Ok(first);
@@ -1099,17 +1106,8 @@ fn unique_named_child(
     }
     Err(bad_call(
         "createDocument",
-        &format!("too many files named {display_name:?}"),
+        &format!("too many files named {name:?}"),
     ))
-}
-
-fn unique_child(
-    shared: &mut SharedStorage,
-    parent: &str,
-    display_name: &str,
-) -> Result<String> {
-    let sanitized = valid_fat_name(display_name);
-    unique_named_child(shared, parent, &sanitized)
 }
 
 fn remove_directory(shared: &mut SharedStorage, caller: &StorageCaller, rel: &str) -> Result<()> {

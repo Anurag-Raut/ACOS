@@ -3155,8 +3155,7 @@ pub fn build_shim(dest_dir: &Path) -> Result<PathBuf> {
         fs::remove_file(&src)?;
         Ok(())
     })?;
-    let installed = crate::build_cache::install(&built, &["libartshim.so"], dest_dir)?;
-    let _ = installed;
+    crate::build_cache::install(&built, &["libartshim.so"], dest_dir)?;
     Ok(built.path("libartshim.so"))
 }
 
