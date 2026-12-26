@@ -886,11 +886,50 @@ def covered_text_strip(node, full_nodes, image):
     return False
 
 
+def covered_text_by_later_painted_view(node, full_nodes, image):
+    strip = node_bounds(node)
+    if strip is None or strip[3] - strip[1] >= MIN_GLYPH_LINE_PX:
+        return False
+    matches = [
+        i for i, other in enumerate(full_nodes)
+        if _node_visible(other) and _node_text(other) == _node_text(node)
+        and node_bounds(other) == strip
+    ]
+    if len(matches) != 1:
+        return False
+    index = matches[0]
+    window = full_nodes[index].get("window_id")
+    ancestors = _ancestors(full_nodes, index)
+    x1, y1, x2, y2 = strip
+    for i in range(index + 1, len(full_nodes)):
+        other = full_nodes[i]
+        if other.get("window_id") != window or i in ancestors:
+            continue
+        if is_webview_node(other) or other.get("virtual") is True:
+            continue
+        if _webview_owner(full_nodes, i) is not None:
+            continue
+        rect = node_bounds(other)
+        if rect is None or _descendants(full_nodes, i):
+            continue
+        if rect[0] > x1 or rect[2] < x2 or rect[1] != y1:
+            continue
+        if rect[3] < y2 + MIN_GLYPH_LINE_PX:
+            continue
+        stats = pixel_region_stats(image, rect)
+        if stats is None:
+            continue
+        if stats[1] >= TEXT_MIN_DISTINCT_COLORS and stats[2] >= MIN_NON_DOMINANT_FRACTION:
+            return True
+    return False
+
+
 # Check native text and WebViews for paint. Return None or a (code, reason) pair.
 # `full_nodes` is the complete tree when `nodes` is a compact list. Text that
 # `covered_text_strip` skips is appended to `unchecked`. The tree cannot prove that
 # the cover is opaque, so such text yields TEXT_UNVERIFIED when all else passes.
-def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_window=None):
+def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_window=None,
+                    ignored_uniform=None):
     unchecked = [] if unchecked is None else unchecked
     other_window = [] if other_window is None else other_window
     image = _png_rows(shot_path)
@@ -1039,6 +1078,9 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_win
                 other_window.append("%s rect %s" % (label, node.get("bounds")))
                 continue
             if covered_text_strip(node, full_nodes or nodes, image):
+                if covered_text_by_later_painted_view(
+                        node, full_nodes or nodes, image):
+                    continue
                 unchecked.append("%s rect %s" % (label, node.get("bounds")))
                 continue
             _total, distinct, fraction, ink, edges = stats
@@ -1054,6 +1096,10 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_win
         if painted >= 5 and len(uniform_indices) * 4 < total_texts:
             for idx in uniform_indices:
                 native_failures.pop(idx, None)
+                if ignored_uniform is not None:
+                    node = nodes[idx]
+                    label = "text %r" % _node_text(node)[:24]
+                    ignored_uniform.append("%s rect %s" % (label, node.get("bounds")))
 
     for index, node in enumerate(nodes):
         if isinstance(node, dict) and index in native_failures:
@@ -1162,7 +1208,8 @@ def chromium_error_page(nodes):
                 return found
     return None
 
-def blank_webview_outcome(nodes, shot_path, full_nodes=None, unchecked=None, other_window=None):
+def blank_webview_outcome(nodes, shot_path, full_nodes=None, unchecked=None, other_window=None,
+                          ignored_uniform=None):
     if _old_tree_webview_uncertain(nodes):
         return "degraded", "WEBVIEW_UNVERIFIED", (
             "tree has WebView-like classes without the webview marker")
@@ -1170,7 +1217,8 @@ def blank_webview_outcome(nodes, shot_path, full_nodes=None, unchecked=None, oth
     if error_text is not None:
         return "degraded", "CHROMIUM_ERROR_PAGE", "Chromium error page text %r" % error_text
     try:
-        result = uniform_regions(nodes, shot_path, full_nodes, unchecked, other_window)
+        result = uniform_regions(nodes, shot_path, full_nodes, unchecked, other_window,
+                                 ignored_uniform)
     except (OSError, ValueError, zlib.error, struct.error) as exc:
         return "degraded", "SCREENSHOT_FAILED", "%s: %s" % (type(exc).__name__, exc)
     if result is not None:
@@ -1288,15 +1336,17 @@ def last_observation_problem(envelope):
     return settle_unsettled_problem(result, "the last observation")
 
 
-def normalized_tree_nodes(nodes):
+def normalized_tree_nodes(nodes, ignored_bounds=None):
     normalized = []
-    for node in nodes:
+    for index, node in enumerate(nodes):
         if not isinstance(node, dict):
             continue
         cls = node.get("class")
         text = node.get("text")
         desc = node.get("content_desc")
         bounds = node.get("bounds")
+        if ignored_bounds and index in ignored_bounds:
+            bounds = ""
         normalized.append((
             cls if isinstance(cls, str) else "",
             text.strip() if isinstance(text, str) else "",
@@ -1385,23 +1435,36 @@ def _has_visible_content(nodes):
 def prove_endless_animation(samples):
     if len(samples) != ENDLESS_ANIMATION_FRAME_COUNT:
         return None
-    trees = [normalized_tree_nodes(nodes) for nodes, _path, _env in samples]
-    if any(tree != trees[0] for tree in trees[1:]):
-        return None
     try:
         images = [_png_rows(path) for _nodes, path, _env in samples]
     except (OSError, ValueError, zlib.error, struct.error):
+        return None
+    width, height = images[0][0], images[0][1]
+    eligible_sets = []
+    for nodes, _path, _env in samples:
+        indices = set()
+        for index in range(len(nodes)):
+            if _endless_animation_node(nodes, index, width, height) is not None:
+                indices.add(index)
+        eligible_sets.append(indices)
+    ignored_bounds = set.intersection(*eligible_sets) if eligible_sets else set()
+    trees = [
+        normalized_tree_nodes(nodes, ignored_bounds)
+        for nodes, _path, _env in samples
+    ]
+    if any(tree != trees[0] for tree in trees[1:]):
         return None
     bbox = changed_pixel_bbox(images)
     if bbox is None:
         return None
     if any(changed_pixel_bbox(pair) is None for pair in zip(images, images[1:])):
         return None
-    width, height = images[0][0], images[0][1]
     nodes = samples[-1][0]
     has_content = _has_visible_content(nodes)
     candidates = []
     for index, _node in enumerate(nodes):
+        if index not in ignored_bounds:
+            continue
         eligible = _endless_animation_node(nodes, index, width, height)
         if eligible is None:
             continue
@@ -2455,9 +2518,10 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
                 return bad
             unchecked = []
             other_window = []
+            ignored_uniform = []
             paint_nodes, problem = paint_check_tree(shot_env)
             bad = blank_webview_outcome(
-                paint_nodes, shot_path, None, unchecked, other_window)
+                paint_nodes, shot_path, None, unchecked, other_window, ignored_uniform)
             if unchecked:
                 evidence["native_text_unchecked"] = unchecked
             else:
@@ -2466,6 +2530,10 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
                 evidence["native_text_in_covered_window"] = other_window
             else:
                 evidence.pop("native_text_in_covered_window", None)
+            if ignored_uniform:
+                evidence["native_uniform_ignored"] = ignored_uniform
+            else:
+                evidence.pop("native_uniform_ignored", None)
             if bad is None and problem:
                 bad = "degraded", "TEXT_UNVERIFIED", problem
             if bad is not None:
