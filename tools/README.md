@@ -138,6 +138,7 @@ python3 tools/tests/test-workability.py
 | `tools/compat/apps-new-100.tsv` | Frozen 100-app manifest from `tools/compat/pick-apps.py` (name, framework, F-Droid URL, sha256, license). |
 | `tools/compat/apps-new-100-set2.tsv` | Frozen second 100-app manifest from `tools/compat/pick-apps.py` (seed 20261228), excluding apps from `apps.tsv`, `apps-new-100.tsv`, `apps-arm-30.tsv` and `apps-arm-30-set2.tsv`. |
 | `tools/compat/long-use-30.yaml` | 30 long-use tasks for `apps-new-100-set2.tsv`, tested on the API 34 emulator: 5 to 8 steps each, optional first-run setup, and required final text. Format documented at the top of the file. |
+| `tools/compat/run-long-use.py` | Runs the long-use tasks of `long-use-30.yaml` on ACOS with one new `acos` CLI session per app, setup and steps with `launch` as task reset with app data, saves the tree and screenshot after each step in `.cache`, checks visible `final_text` after the last step, and retries a failed task once. |
 | `tools/compat/scan-sdk-gaps.py` | Scans local APK DEX files (`python3 -I`) and ranks public API 34 SDK manager methods that reach unsupported or tombstoned ACOS Binder APIs by APK count. |
 
 ```bash
