@@ -164,7 +164,7 @@ def collect_acos_implemented(repo_root):
     src_dir = repo_root / "crates" / "acos-services" / "src"
     handled_methods = set()
     arm_re = re.compile(r'"([a-z][A-Za-z0-9_]{2,})"')
-    for path in src_dir.glob("*.rs"):
+    for path in src_dir.rglob("*.rs"):
         text = path.read_text(errors="replace")
         for line in text.splitlines():
             if "UnsupportedAndroidApi" in line or "unsupported(" in line:
