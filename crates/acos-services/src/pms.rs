@@ -4879,6 +4879,8 @@ impl ServiceObject for PmsService {
                     .collect();
                 vec![Value::TypedObject(parcelable::parceled_list_of(items))]
             }
+            "isAutoRevokeWhitelisted" => vec![Value::Bool(false)],
+            "canRequestPackageInstalls" => vec![Value::Bool(false)],
             // `checkSignatures(String, String, int) -> int`
             // (`ComputerEngine.checkSignatures`): `SIGNATURE_UNKNOWN_PACKAGE`
             // when either name is not an installed package, else the

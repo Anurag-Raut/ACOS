@@ -136,6 +136,7 @@ python3 tools/tests/test-workability.py
 | `tools/compat/apps.tsv` | Text manifest (name, framework, F-Droid version URL, sha256) of the 9 real F-Droid apps and one local control app. |
 | `tools/compat/pick-apps.py` | Builds a seeded random sample of 100 unseen F-Droid apps from `index-v2.json` (seed 20261225). It selects the suggested preferred-signer version, filters minSdk <= 34, last update within 24 months of 2024-12-25, APK <= 150 MB, old-manifest exclusion, and no native code or x86_64 native code. It counts dropped ARM-only candidates, checks the launcher activity with aapt2, verifies sha256, detects the framework from APK content, and writes a manifest. Run it with `python3 -I` because downloaded APKs are untrusted. |
 | `tools/compat/apps-new-100.tsv` | Frozen 100-app manifest from `tools/compat/pick-apps.py` (name, framework, F-Droid URL, sha256, license). |
+| `tools/compat/scan-sdk-gaps.py` | Scans local APK DEX files (`python3 -I`) and ranks public API 34 SDK manager methods that reach unsupported or tombstoned ACOS Binder APIs by APK count. |
 
 ```bash
 python3 tools/bench/agent_efficiency.py --out .cache/metrics/agent-eff.json
