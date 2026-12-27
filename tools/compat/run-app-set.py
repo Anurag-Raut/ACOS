@@ -886,6 +886,57 @@ def covered_text_strip(node, full_nodes, image):
     return False
 
 
+VIEWPORT_CLASS_RE = re.compile(r"(ScrollView|RecyclerView|ListView|GridView|ViewPager\w*)$")
+
+
+# Return True when `node` is only the strip of a text cut by a scrolling
+# viewport edge and the viewport holds another labelled node with ink. Compose
+# clips the bounds it reports, so the strip can be shorter than one line and
+# hold no glyph pixels.
+def clipped_text_by_viewport(node, full_nodes, image):
+    strip = node_bounds(node)
+    if strip is None or strip[3] - strip[1] >= MIN_GLYPH_LINE_PX:
+        return False
+    window = node.get("window_id")
+    x1, y1, x2, y2 = strip
+    viewport = None
+    for other in full_nodes:
+        if other is node or other.get("window_id") != window:
+            continue
+        if not _node_visible(other):
+            continue
+        if not VIEWPORT_CLASS_RE.search(str(other.get("class") or "")):
+            continue
+        rect = node_bounds(other)
+        if rect is None or rect[0] > x1 or rect[2] < x2:
+            continue
+        if ((rect[3] == y2 and rect[1] <= y1 - MIN_GLYPH_LINE_PX)
+                or (rect[1] == y1 and rect[3] >= y2 + MIN_GLYPH_LINE_PX)):
+            viewport = rect
+            break
+    if viewport is None:
+        return False
+    for other in full_nodes:
+        if other is node or other.get("window_id") != window:
+            continue
+        if not _node_visible(other):
+            continue
+        if is_webview_node(other) or other.get("virtual") is True:
+            continue
+        desc = other.get("content_desc")
+        if not _node_text(other) and not (isinstance(desc, str) and desc.strip()):
+            continue
+        rect = node_bounds(other)
+        if rect is None or rect[3] - rect[1] < MIN_GLYPH_LINE_PX:
+            continue
+        if not _contains(viewport, rect):
+            continue
+        stats = pixel_region_stats(image, rect)
+        if stats is not None and _box_has_ink(stats):
+            return True
+    return False
+
+
 def covered_text_by_later_painted_view(node, full_nodes, image):
     strip = node_bounds(node)
     if strip is None or strip[3] - strip[1] >= MIN_GLYPH_LINE_PX:
@@ -1076,6 +1127,8 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_win
         if _text_is_uniform(stats):
             if covered_by_window(node, full_nodes or nodes, image):
                 other_window.append("%s rect %s" % (label, node.get("bounds")))
+                continue
+            if clipped_text_by_viewport(node, full_nodes or nodes, image):
                 continue
             if covered_text_strip(node, full_nodes or nodes, image):
                 if covered_text_by_later_painted_view(

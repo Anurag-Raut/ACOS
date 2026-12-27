@@ -2454,6 +2454,41 @@ class CoveredTextStripTest(unittest.TestCase):
             tree[0]["children"][0], text="Other", bounds="[30,210][60,221]")
         self._assert_blank(tree)
 
+    def test_text_clipped_by_scroll_viewport_with_painted_content_is_ignored(self):
+        def node(cls, bounds, **fields):
+            return dict({"class": cls, "bounds": bounds, "visible": True,
+                         "window_id": "w1"}, **fields)
+        tree = [node("DecorView", "[0,0][300,400]", children=[
+            node("android.widget.ScrollView", "[0,20][300,61]"),
+            node("android.widget.TextView", "[20,20][100,50]", text="Title"),
+            node("android.widget.TextView", "[120,53][180,61]", text="Days"),
+            node("android.view.View", "[200,200][260,260]", content_desc="Pi"),
+        ])]
+        nodes = []
+        mod.collect_nodes(tree, nodes)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "clipped.png"
+            write_png(path, 300, 400, rect=(20, 25, 100, 45))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertIsNone(result)
+
+    def test_text_clipped_by_scroll_viewport_without_painted_content_is_blank(self):
+        def node(cls, bounds, **fields):
+            return dict({"class": cls, "bounds": bounds, "visible": True,
+                         "window_id": "w1"}, **fields)
+        tree = [node("DecorView", "[0,0][300,400]", children=[
+            node("android.widget.ScrollView", "[0,20][300,61]"),
+            node("android.widget.TextView", "[120,53][180,61]", text="Days"),
+            node("android.view.View", "[200,200][260,260]", content_desc="Pi"),
+        ])]
+        nodes = []
+        mod.collect_nodes(tree, nodes)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "clipped-blank.png"
+            write_png(path, 300, 400, rect=(30, 210, 60, 240))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertEqual(result[:2], ("degraded", "BLANK_WEBVIEW"))
+
     def test_full_height_blank_text_is_degraded(self):
         self._assert_blank(self._tree(text_bounds="[120,30][180,61]"))
 
