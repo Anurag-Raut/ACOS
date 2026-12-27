@@ -1,0 +1,90 @@
+version: 1
+name: media-projection-capture
+description: MediaProjection consent dialog, single foreground-service token, callback before capture and 8x8 session frame delivery to the app Surface
+app: fixtures/build/apps/media-projection-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities: [ui.offscreen, ui.text, input]
+services:
+  - id: core
+    profile: real
+  - id: system.media-projection
+    profile: real
+expectation: pass
+budgets: {memory_mib: 1536, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.mediaprojectionprobe/.MainActivity
+      extras:
+        fgs: true
+      clear_state: true
+  - assert_log:
+      tag: AcosMpFgs
+      patterns: ['^started type=32$']
+      timeout_ms: 20000
+  - service_ctl:
+      module: core
+      op: started_services
+      expect:
+        value:
+          components:
+            - component: dev.acos.fixtures.mediaprojectionprobe/dev.acos.fixtures.mediaprojectionprobe.CaptureService
+              started: true
+              foreground:
+                active: true
+                service_type: 32
+  - tap:
+      selector: {id: request}
+      settle: content
+      settle_timeout_ms: 10000
+  - wait_for:
+      selector: {id: media_projection_start}
+      timeout_ms: 20000
+      settle: content
+  - assert_text:
+      selector: {id: media_projection_title}
+      text: {exact: "Start recording or casting with Media Projection Probe?"}
+  - assert_text:
+      selector: {id: media_projection_warning}
+      text: {exact: "Media Projection Probe will have access to all of the information that is visible on your screen or played from your device while recording or casting. This includes information such as passwords, payment details, photos, messages, and audio that you play."}
+  - assert_text:
+      selector: {id: media_projection_start}
+      text: {exact: "Start now"}
+  - assert_text:
+      selector: {id: media_projection_cancel}
+      text: {exact: "Cancel"}
+  - assert_text:
+      selector: {id: media_projection_entire_screen}
+      text: {exact: "Entire screen"}
+  - assert_text:
+      selector: {id: media_projection_single_app}
+      text: {exact: "A single app"}
+  - tap:
+      selector: {id: media_projection_start}
+      settle: content
+      settle_timeout_ms: 15000
+  - wait_for:
+      selector: {id: status, text: {contains: "FRAME w=8 h=8 px=#ff336699"}}
+      timeout_ms: 30000
+      settle: content
+  - assert_log:
+      tag: AcosMpProbe
+      patterns:
+        - '^fgs request$'
+        - '^request component=ComponentInfo\{com\.android\.systemui/com\.android\.systemui\.media\.MediaProjectionPermissionActivity\} action=null$'
+        - '^consent result=-1 data=true$'
+        - '^projection started$'
+        - '^callback registered$'
+        - '^display created=true$'
+        - '^FRAME w=8 h=8 px=#ff336699 frame=\d+$'
+      timeout_ms: 10000
+  - assert_log:
+      tag: AcosMediaProjection
+      patterns:
+        - '^ACOSMP consent package=dev\.acos\.fixtures\.mediaprojectionprobe uid=\d+$'
+        - '^ACOSMP consent result=RESULT_OK package=dev\.acos\.fixtures\.mediaprojectionprobe uid=\d+$'
+      timeout_ms: 10000
+  - assert_no_crash: {}

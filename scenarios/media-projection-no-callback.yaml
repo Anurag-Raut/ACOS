@@ -1,0 +1,49 @@
+version: 1
+name: media-projection-no-callback
+description: MediaProjection createVirtualDisplay without registerCallback fails with the Android 14 IllegalStateException
+app: fixtures/build/apps/media-projection-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities: [ui.offscreen, ui.text, input]
+services:
+  - id: system.media-projection
+    profile: real
+expectation: pass
+budgets: {memory_mib: 1536, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.mediaprojectionprobe/.MainActivity
+      extras:
+        fgs: true
+        nocallback: true
+      clear_state: true
+  - assert_log:
+      tag: AcosMpFgs
+      patterns: ['^started type=32$']
+      timeout_ms: 20000
+  - tap:
+      selector: {id: request}
+      settle: content
+      settle_timeout_ms: 10000
+  - wait_for:
+      selector: {id: media_projection_start}
+      timeout_ms: 20000
+      settle: content
+  - tap:
+      selector: {id: media_projection_start}
+      settle: content
+      settle_timeout_ms: 15000
+  - wait_for:
+      selector: {id: status, text: {contains: "NOCALLBACK err=IllegalStateException"}}
+      timeout_ms: 15000
+      settle: content
+  - assert_log:
+      tag: AcosMpProbe
+      patterns:
+        - '^projection started$'
+        - '^NOCALLBACK err=java\.lang\.IllegalStateException: Must register a callback before starting capture, to manage resources in response to MediaProjection states\.$'
+      timeout_ms: 10000
+  - assert_no_crash: {}

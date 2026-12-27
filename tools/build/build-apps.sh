@@ -671,7 +671,7 @@ for app in counter tree-cap widget-gallery todo-list multi-activity two-activity
            launcher settings settings-probe launch-extras-probe opaque-extras-probe jobs-probe crash-button \
            theme-probe theme-config-probe emu-config-probe prefs-seed storage-probe storage-second \
            storage-bench picker-probe device-id-probe traversal-probe delayed-draw-probe app-language \
-           drag-views wallpaper-probe; do
+           drag-views wallpaper-probe media-projection-probe; do
     build_apk "$app"
 done
 build_drag_recyclerview
