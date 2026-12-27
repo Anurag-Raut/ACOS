@@ -943,6 +943,8 @@ pub struct AtmsState {
     /// target binder. Kept typed as well as encoded so a superseded pause/stop
     /// can be withdrawn before it is sent (SYSUI4).
     pub pending_lifecycle_calls: Vec<PendingLifecycleCall>,
+    /// Resumed activities that still need `IApplicationThread.scheduleEnterAnimationComplete`.
+    pub pending_enter_animation_complete: Vec<(u32, u64)>,
     /// Current display rotation (`Surface.ROTATION_*`, `0..=3`).
     pub display_rotation: u8,
     /// User rotation preference (`0..=3`).
@@ -1090,6 +1092,7 @@ impl AtmsState {
             home_leave_target: None,
             home_leave_paused: None,
             pending_lifecycle_calls: Vec::new(),
+            pending_enter_animation_complete: Vec::new(),
             display_rotation: 0,
             user_rotation: 0,
             accelerometer_rotation: true,
@@ -2844,6 +2847,7 @@ impl AtmsState {
                 self.enqueue_pending_finishes();
                 if !self.activities[index].finished {
                     self.after_activity_resumed(token);
+                    self.queue_enter_animation_complete(token);
                 }
                 self.recompute_orientation_for_top();
                 return Ok(());
@@ -2861,9 +2865,15 @@ impl AtmsState {
         self.enqueue_pending_finishes();
         if !self.activities[index].finished {
             self.after_activity_resumed(token);
+            self.queue_enter_animation_complete(token);
         }
         self.recompute_orientation_for_top();
         Ok(())
+    }
+
+    fn queue_enter_animation_complete(&mut self, token: u64) {
+        let tag = self.activity_tag(token);
+        self.pending_enter_animation_complete.push((tag, token));
     }
 
     /// Publish a process tag as the session's foreground process.
@@ -7550,15 +7560,21 @@ impl AtmsService {
 /// deliveries, logging the ones that cannot be delivered.
 fn drain_lifecycle_deliveries(state: &mut AtmsState) -> Vec<crate::host::PendingDelivery> {
     let lifecycle = std::mem::take(&mut state.pending_lifecycle_calls);
+    let enters = std::mem::take(&mut state.pending_enter_animation_complete);
     let trace_lifecycle = std::env::var_os("ACOS_ATMS_TRACE").is_some();
     let mut deliveries = Vec::new();
-    for PendingLifecycleCall {
-        tag,
-        method: name,
-        args: values,
-        ..
-    } in lifecycle
-    {
+    let mut calls: Vec<(u32, String, Vec<Value>)> = lifecycle
+        .into_iter()
+        .map(|call| (call.tag, call.method, call.args))
+        .collect();
+    for (tag, token) in enters {
+        calls.push((
+            tag,
+            "scheduleEnterAnimationComplete".into(),
+            vec![Value::Binder(Some(acos_parcel::BinderId(token)))],
+        ));
+    }
+    for (tag, name, values) in calls {
         if trace_lifecycle {
             eprintln!(
                 "ACOSATMS deliver tag={tag} method={name} app_thread={:?}",
