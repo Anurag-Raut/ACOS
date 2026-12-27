@@ -387,6 +387,9 @@ fn a_controller_that_holds_a_file_of_its_mount_ends() {
             ended = controller.try_wait().unwrap().is_some() && !process_with(root);
             std::thread::sleep(Duration::from_millis(5));
         }
+        while ended && connection.exists() && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let waiting = std::fs::read_to_string(connection.join("waiting")).unwrap_or_default();
         let _ = std::fs::write(connection.join("abort"), "1");
         let _ = controller.wait();
