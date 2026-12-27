@@ -533,6 +533,14 @@ public final class WebViewChromiumCore {
         return mClient;
     }
 
+    Handler uiHandler() {
+        return mUi;
+    }
+
+    boolean httpAuthEnabled() {
+        return mHttpAuthEnabled;
+    }
+
     void setWebChromeClient(WebChromeClient client) {
         mChromeClient = client;
         if (mCreated) {
@@ -4972,7 +4980,7 @@ public final class WebViewChromiumCore {
                     }
                 }
                 if (isLoopbackHttpUrl(url)) {
-                    return fetchLoopback(params, url, result);
+                    return fetchLoopback(params, url);
                 }
                 String prefix = "file:///android_asset/";
                 if (url.startsWith(prefix)) {
@@ -5240,14 +5248,14 @@ public final class WebViewChromiumCore {
             return "127.0.0.1".equals(host) || "localhost".equals(host) || "::1".equals(host);
         }
 
-        private JSONObject fetchLoopback(JSONObject params, String url, JSONObject result)
-                throws Exception {
+        private JSONObject fetchLoopback(JSONObject params, String url) throws Exception {
             String method = params.optString("method", "GET");
             if (method == null || method.isEmpty()) {
                 method = "GET";
             }
             URL parsed = new URL(url);
-            String host = parsed.getHost();
+            String authHost = parsed.getHost();
+            String host = authHost;
             int port = parsed.getPort();
             if (port < 0) {
                 port = 80;
@@ -5264,208 +5272,241 @@ public final class WebViewChromiumCore {
                     && !"GET".equals(method)
                     && !"HEAD".equals(method);
             byte[] bodyBytes = hasBody ? postData.getBytes(StandardCharsets.UTF_8) : new byte[0];
-            StringBuilder wire = new StringBuilder();
-            wire.append(method).append(' ').append(target).append(" HTTP/1.1\r\n");
-            JSONObject requestHeaders = params.optJSONObject("headers");
-            boolean hostHeader = false;
-            if (requestHeaders != null) {
-                java.util.Iterator<String> keys = requestHeaders.keys();
-                while (keys.hasNext()) {
-                    String name = keys.next();
-                    String lower = name.toLowerCase(java.util.Locale.ROOT);
-                    if ("host".equals(lower)) {
-                        hostHeader = true;
-                    }
-                    if ("host".equals(lower)
-                            || "connection".equals(lower)
-                            || "content-length".equals(lower)
-                            || "transfer-encoding".equals(lower)
-                            || "accept-encoding".equals(lower)
-                            || "expect".equals(lower)
-                            || "upgrade".equals(lower)) {
-                        continue;
-                    }
-                    String value = requestHeaders.optString(name, null);
-                    if (value != null) {
-                        wire.append(name).append(": ").append(value).append("\r\n");
-                    }
-                }
-            }
-            if (!hostHeader) {
-                wire.append("Host: ").append(host);
-                if (port != 80) {
-                    wire.append(':').append(port);
-                }
-                wire.append("\r\n");
-            }
-            wire.append("Accept-Encoding: identity\r\n");
-            if (hasBody) {
-                wire.append("Content-Length: ").append(bodyBytes.length).append("\r\n");
-            }
-            wire.append("Connection: close\r\n\r\n");
-            Socket socket = new Socket();
-            try {
-                try {
-                    socket.connect(new InetSocketAddress(host, port), 5000);
-                } catch (IOException connectFailure) {
-                    if (guestHasNetwork()) {
-                        Log.i(TAG, "req.intercept loopback " + host + ":" + port
-                                + " refused in guest");
-                        return denied(result, "net::ERR_CONNECTION_REFUSED");
-                    }
-                    Log.i(TAG, "req.intercept loopback " + host + ":" + port
-                            + " not reachable in guest; continuing in engine");
-                    result.put("action", "continue");
-                    return result;
-                }
-                socket.setSoTimeout(10000);
-                OutputStream out = socket.getOutputStream();
-                out.write(wire.toString().getBytes(StandardCharsets.UTF_8));
-                if (hasBody) {
-                    out.write(bodyBytes);
-                }
-                out.flush();
-                InputStream in = new BufferedInputStream(socket.getInputStream());
-                String statusLine = readHttpLine(in);
-                if (statusLine == null || statusLine.isEmpty()) {
-                    return denied(result, "net::ERR_FAILED");
-                }
-                String[] statusParts = statusLine.split(" ", 3);
-                if (statusParts.length < 2) {
-                    return denied(result, "net::ERR_FAILED");
-                }
-                int status;
-                try {
-                    status = Integer.parseInt(statusParts[1].trim());
-                } catch (NumberFormatException e) {
-                    return denied(result, "net::ERR_FAILED");
-                }
-                if (status < 100 || status > 999) {
-                    return denied(result, "net::ERR_FAILED");
-                }
-                Map<String, List<String>> grouped = new java.util.LinkedHashMap<>();
-                Map<String, String> originalNames = new HashMap<>();
-                String contentType = null;
-                String contentLength = null;
-                boolean chunked = false;
-                while (true) {
-                    String line = readHttpLine(in);
-                    if (line == null || line.isEmpty()) {
-                        break;
-                    }
-                    int colon = line.indexOf(':');
-                    if (colon <= 0) {
-                        continue;
-                    }
-                    String name = line.substring(0, colon).trim();
-                    String value = line.substring(colon + 1).trim();
-                    String lower = name.toLowerCase(java.util.Locale.ROOT);
-                    if ("content-type".equals(lower)) {
-                        contentType = value;
-                    } else if ("content-length".equals(lower)) {
-                        contentLength = value;
-                    } else if ("transfer-encoding".equals(lower)) {
-                        if (value.toLowerCase(java.util.Locale.ROOT).contains("chunked")) {
-                            chunked = true;
+            String authHeader = null;
+            int authAttempts = 0;
+            while (true) {
+                JSONObject result = new JSONObject();
+                StringBuilder wire = new StringBuilder();
+                wire.append(method).append(' ').append(target).append(" HTTP/1.1\r\n");
+                JSONObject requestHeaders = params.optJSONObject("headers");
+                boolean hostHeader = false;
+                if (requestHeaders != null) {
+                    java.util.Iterator<String> keys = requestHeaders.keys();
+                    while (keys.hasNext()) {
+                        String name = keys.next();
+                        String lower = name.toLowerCase(java.util.Locale.ROOT);
+                        if ("host".equals(lower)) {
+                            hostHeader = true;
                         }
-                    }
-                    originalNames.putIfAbsent(lower, name);
-                    List<String> values = grouped.get(lower);
-                    if (values == null) {
-                        values = new ArrayList<>();
-                        grouped.put(lower, values);
-                    }
-                    values.add(value);
-                }
-                result.put("action", "fulfill");
-                result.put("status", status);
-                if (statusParts.length > 2 && !statusParts[2].trim().isEmpty()) {
-                    result.put("reason", statusParts[2].trim());
-                }
-                if (contentType != null && !contentType.isEmpty()) {
-                    String[] parts = contentType.split(";");
-                    result.put("mime", parts[0].trim());
-                    for (int i = 1; i < parts.length; i++) {
-                        String part = parts[i].trim();
-                        if (part.toLowerCase(java.util.Locale.ROOT).startsWith("charset=")) {
-                            result.put("encoding", part.substring("charset=".length()).trim());
-                        }
-                    }
-                }
-                JSONObject headers = new JSONObject();
-                for (Map.Entry<String, List<String>> entry : grouped.entrySet()) {
-                    String lower = entry.getKey();
-                    if ("connection".equals(lower)
-                            || "keep-alive".equals(lower)
-                            || "transfer-encoding".equals(lower)
-                            || "content-length".equals(lower)
-                            || "content-type".equals(lower)) {
-                        continue;
-                    }
-                    StringBuilder joined = new StringBuilder();
-                    for (String value : entry.getValue()) {
-                        if (value == null) {
+                        if ("host".equals(lower)
+                                || "connection".equals(lower)
+                                || "content-length".equals(lower)
+                                || "transfer-encoding".equals(lower)
+                                || "accept-encoding".equals(lower)
+                                || "expect".equals(lower)
+                                || "upgrade".equals(lower)
+                                || ("authorization".equals(lower) && authHeader != null)) {
                             continue;
                         }
-                        if (joined.length() > 0) {
-                            joined.append(", ");
+                        String value = requestHeaders.optString(name, null);
+                        if (value != null) {
+                            wire.append(name).append(": ").append(value).append("\r\n");
                         }
-                        joined.append(value);
-                    }
-                    if (joined.length() > 0) {
-                        headers.put(originalNames.get(lower), joined.toString());
                     }
                 }
-                result.put("headers", headers);
-                if ("HEAD".equals(method) || status == 204 || status == 304) {
-                    result.put("bodyB64", "");
-                    Log.i(TAG, "req.intercept loopback " + method + " " + url + " status=" + status);
-                    return result;
-                }
-                ByteArrayOutputStream body = new ByteArrayOutputStream();
-                if (chunked) {
-                    if (!readChunked(in, body)) {
-                        return denied(result, "net::ERR_TOO_LARGE");
+                if (!hostHeader) {
+                    wire.append("Host: ").append(host);
+                    if (port != 80) {
+                        wire.append(':').append(port);
                     }
-                } else if (contentLength != null) {
-                    long length;
+                    wire.append("\r\n");
+                }
+                if (authHeader != null) {
+                    wire.append("Authorization: ").append(authHeader).append("\r\n");
+                }
+                wire.append("Accept-Encoding: identity\r\n");
+                if (hasBody) {
+                    wire.append("Content-Length: ").append(bodyBytes.length).append("\r\n");
+                }
+                wire.append("Connection: close\r\n\r\n");
+                Socket socket = new Socket();
+                try {
                     try {
-                        length = Long.parseLong(contentLength.trim());
+                        socket.connect(new InetSocketAddress(host, port), 5000);
+                    } catch (IOException connectFailure) {
+                        if (guestHasNetwork()) {
+                            Log.i(TAG, "req.intercept loopback " + host + ":" + port
+                                    + " refused in guest");
+                            return denied(result, "net::ERR_CONNECTION_REFUSED");
+                        }
+                        Log.i(TAG, "req.intercept loopback " + host + ":" + port
+                                + " not reachable in guest; continuing in engine");
+                        result.put("action", "continue");
+                        return result;
+                    }
+                    socket.setSoTimeout(10000);
+                    OutputStream out = socket.getOutputStream();
+                    out.write(wire.toString().getBytes(StandardCharsets.UTF_8));
+                    if (hasBody) {
+                        out.write(bodyBytes);
+                    }
+                    out.flush();
+                    InputStream in = new BufferedInputStream(socket.getInputStream());
+                    String statusLine = readHttpLine(in);
+                    if (statusLine == null || statusLine.isEmpty()) {
+                        return denied(result, "net::ERR_FAILED");
+                    }
+                    String[] statusParts = statusLine.split(" ", 3);
+                    if (statusParts.length < 2) {
+                        return denied(result, "net::ERR_FAILED");
+                    }
+                    int status;
+                    try {
+                        status = Integer.parseInt(statusParts[1].trim());
                     } catch (NumberFormatException e) {
                         return denied(result, "net::ERR_FAILED");
                     }
-                    if (length > MAX_INTERCEPT_BODY) {
-                        return denied(result, "net::ERR_TOO_LARGE");
+                    if (status < 100 || status > 999) {
+                        return denied(result, "net::ERR_FAILED");
                     }
-                    byte[] chunk = new byte[8192];
-                    long remaining = length;
-                    while (remaining > 0) {
-                        int n = in.read(chunk, 0, (int) Math.min(chunk.length, remaining));
-                        if (n < 0) {
-                            return denied(result, "net::ERR_FAILED");
+                    Map<String, List<String>> grouped = new java.util.LinkedHashMap<>();
+                    Map<String, String> originalNames = new HashMap<>();
+                    String contentType = null;
+                    String contentLength = null;
+                    boolean chunked = false;
+                    while (true) {
+                        String line = readHttpLine(in);
+                        if (line == null || line.isEmpty()) {
+                            break;
                         }
-                        body.write(chunk, 0, n);
-                        remaining -= n;
-                    }
-                } else {
-                    byte[] chunk = new byte[8192];
-                    int n;
-                    while ((n = in.read(chunk)) > 0) {
-                        if (body.size() + n > MAX_INTERCEPT_BODY) {
-                            return denied(result, "net::ERR_TOO_LARGE");
+                        int colon = line.indexOf(':');
+                        if (colon <= 0) {
+                            continue;
                         }
-                        body.write(chunk, 0, n);
+                        String name = line.substring(0, colon).trim();
+                        String value = line.substring(colon + 1).trim();
+                        String lower = name.toLowerCase(java.util.Locale.ROOT);
+                        if ("content-type".equals(lower)) {
+                            contentType = value;
+                        } else if ("content-length".equals(lower)) {
+                            contentLength = value;
+                        } else if ("transfer-encoding".equals(lower)) {
+                            if (value.toLowerCase(java.util.Locale.ROOT).contains("chunked")) {
+                                chunked = true;
+                            }
+                        }
+                        originalNames.putIfAbsent(lower, name);
+                        List<String> values = grouped.get(lower);
+                        if (values == null) {
+                            values = new ArrayList<>();
+                            grouped.put(lower, values);
+                        }
+                        values.add(value);
                     }
-                }
-                result.put("bodyB64", Base64.encodeToString(body.toByteArray(), Base64.NO_WRAP));
-                Log.i(TAG, "req.intercept loopback " + method + " " + url + " status=" + status);
-                return result;
-            } finally {
-                try {
-                    socket.close();
-                } catch (IOException ignored) {
+                    ByteArrayOutputStream body = new ByteArrayOutputStream();
+                    if (!"HEAD".equals(method) && status != 204 && status != 304) {
+                        if (chunked) {
+                            if (!readChunked(in, body)) {
+                                return denied(result, "net::ERR_TOO_LARGE");
+                            }
+                        } else if (contentLength != null) {
+                            long length;
+                            try {
+                                length = Long.parseLong(contentLength.trim());
+                            } catch (NumberFormatException e) {
+                                return denied(result, "net::ERR_FAILED");
+                            }
+                            if (length > MAX_INTERCEPT_BODY) {
+                                return denied(result, "net::ERR_TOO_LARGE");
+                            }
+                            byte[] chunk = new byte[8192];
+                            long remaining = length;
+                            while (remaining > 0) {
+                                int n = in.read(chunk, 0, (int) Math.min(chunk.length, remaining));
+                                if (n < 0) {
+                                    return denied(result, "net::ERR_FAILED");
+                                }
+                                body.write(chunk, 0, n);
+                                remaining -= n;
+                            }
+                        } else {
+                            byte[] chunk = new byte[8192];
+                            int n;
+                            while ((n = in.read(chunk)) > 0) {
+                                if (body.size() + n > MAX_INTERCEPT_BODY) {
+                                    return denied(result, "net::ERR_TOO_LARGE");
+                                }
+                                body.write(chunk, 0, n);
+                            }
+                        }
+                    }
+                    if (status == 401 && authAttempts < 3 && mHttpAuthEnabled) {
+                        List<String> challenges = grouped.get("www-authenticate");
+                        String challenge = challenges == null || challenges.isEmpty()
+                                ? null : challenges.get(0);
+                        String realm = AcosHttpAuth.basicRealm(challenge);
+                        if (realm != null) {
+                            AcosHttpAuth.Decision decision = AcosHttpAuth.askLoopback(
+                                    WebViewChromiumCore.this, authHost, realm,
+                                    authAttempts == 0);
+                            if (decision != null && decision.proceed) {
+                                authHeader = basicAuthorization(
+                                        decision.username, decision.password);
+                                authAttempts++;
+                                Log.i(TAG, "req.intercept loopback auth retry " + url
+                                        + " attempt=" + authAttempts);
+                                continue;
+                            }
+                        }
+                    }
+                    result.put("action", "fulfill");
+                    result.put("status", status);
+                    if (statusParts.length > 2 && !statusParts[2].trim().isEmpty()) {
+                        result.put("reason", statusParts[2].trim());
+                    }
+                    if (contentType != null && !contentType.isEmpty()) {
+                        String[] parts = contentType.split(";");
+                        result.put("mime", parts[0].trim());
+                        for (int i = 1; i < parts.length; i++) {
+                            String part = parts[i].trim();
+                            if (part.toLowerCase(java.util.Locale.ROOT).startsWith("charset=")) {
+                                result.put("encoding", part.substring("charset=".length()).trim());
+                            }
+                        }
+                    }
+                    JSONObject headers = new JSONObject();
+                    for (Map.Entry<String, List<String>> entry : grouped.entrySet()) {
+                        String lower = entry.getKey();
+                        if ("connection".equals(lower)
+                                || "keep-alive".equals(lower)
+                                || "transfer-encoding".equals(lower)
+                                || "content-length".equals(lower)
+                                || "content-type".equals(lower)) {
+                            continue;
+                        }
+                        StringBuilder joined = new StringBuilder();
+                        for (String value : entry.getValue()) {
+                            if (value == null) {
+                                continue;
+                            }
+                            if (joined.length() > 0) {
+                                joined.append(", ");
+                            }
+                            joined.append(value);
+                        }
+                        if (joined.length() > 0) {
+                            headers.put(originalNames.get(lower), joined.toString());
+                        }
+                    }
+                    result.put("headers", headers);
+                    result.put("bodyB64", Base64.encodeToString(body.toByteArray(), Base64.NO_WRAP));
+                    Log.i(TAG, "req.intercept loopback " + method + " " + url + " status=" + status);
+                    return result;
+                } finally {
+                    try {
+                        socket.close();
+                    } catch (IOException ignored) {
+                    }
                 }
             }
+        }
+
+        private String basicAuthorization(String username, String password) {
+            String user = username == null ? "" : username;
+            String pass = password == null ? "" : password;
+            String token = Base64.encodeToString((user + ":" + pass).getBytes(StandardCharsets.UTF_8),
+                    Base64.NO_WRAP);
+            return "Basic " + token;
         }
 
         private String readHttpLine(InputStream in) throws IOException {
