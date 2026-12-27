@@ -6,7 +6,7 @@
 #   framework    framework label from the manifest
 #   setup        optional first-run steps (onboarding, permission choices)
 #   steps        the 5 to 8 task steps, in order
-#   final_text   text that must be visible after the last step
+#   final_text   text that must be visible after the last step; `A|B` accepts either
 #
 # Step actions:
 #   launch                              restart the app (am start -S)
@@ -339,7 +339,8 @@ tasks:
       - wait 2
       - tap text "STOP TRACKING"
       - launch
-    final_text: "PM"
+    # The clock-out time. No time is on the screen before the tracking.
+    final_text: " AM| PM"
 
   - app: aFreeRDP 3.34.1
     framework: WebView

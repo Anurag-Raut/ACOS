@@ -393,6 +393,7 @@ EDGE_LUMA_DELTA = 48
 MIN_GLYPH_LINE_PX = 21
 
 TARGET_WAIT_SECS = 6.0
+WEBVIEW_PAINT_WAIT_SECS = 8.0
 TARGET_POLL_SECS = 0.25
 PLACEHOLDER_SETTLE_TIMEOUT_MS = 3000
 OBSERVATION_SETTLE_RETRIES = 6
@@ -1013,8 +1014,12 @@ def covered_text_by_later_painted_view(node, full_nodes, image):
 # `full_nodes` is the complete tree when `nodes` is a compact list. Text that
 # `covered_text_strip` skips is appended to `unchecked`. The tree cannot prove that
 # the cover is opaque, so such text yields TEXT_UNVERIFIED when all else passes.
+def webview_key(node):
+    return node.get("window_id"), node.get("bounds")
+
+
 def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_window=None,
-                    ignored_uniform=None):
+                    ignored_uniform=None, seen_webviews=()):
     unchecked = [] if unchecked is None else unchecked
     other_window = [] if other_window is None else other_window
     image = _png_rows(shot_path)
@@ -1216,6 +1221,9 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_win
         total = stats[0] if stats is not None else 0
         interior_area = (interior[2] - interior[0]) * (interior[3] - interior[1])
         if total < interior_area * WEBVIEW_MIN_EXPOSED_FRACTION:
+            if webview_key(node) in seen_webviews:
+                host_results.append(("WORKS", None))
+                continue
             exposed_pct = (total * 100.0 / interior_area) if interior_area else 0.0
             host_results.append((
                 "WEBVIEW_UNVERIFIED",
@@ -1307,7 +1315,12 @@ def chromium_error_page(nodes):
     return None
 
 def blank_webview_outcome(nodes, shot_path, full_nodes=None, unchecked=None, other_window=None,
-                          ignored_uniform=None):
+                          ignored_uniform=None, seen_webviews=()):
+    """Return a bad outcome, or None when every checked WebView and text is painted.
+
+    `seen_webviews` holds the `webview_key` of pages that an earlier screenshot of the
+    same Session proved. Such a page passes when the app's own views now cover it.
+    """
     if _old_tree_webview_uncertain(nodes):
         return "degraded", "WEBVIEW_UNVERIFIED", (
             "tree has WebView-like classes without the webview marker")
@@ -1316,7 +1329,7 @@ def blank_webview_outcome(nodes, shot_path, full_nodes=None, unchecked=None, oth
         return "degraded", "CHROMIUM_ERROR_PAGE", "Chromium error page text %r" % error_text
     try:
         result = uniform_regions(nodes, shot_path, full_nodes, unchecked, other_window,
-                                 ignored_uniform)
+                                 ignored_uniform, seen_webviews)
     except (OSError, ValueError, zlib.error, struct.error) as exc:
         return "degraded", "SCREENSHOT_FAILED", "%s: %s" % (type(exc).__name__, exc)
     if result is not None:
@@ -2541,6 +2554,29 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
     final_result = None
 
     # Observe the full tree. Return (bad outcome or None, tap selectors).
+    seen_webviews = set()
+
+    def note_painted_webviews():
+        shot_path = screenshot_path(env, entry.get("name"))
+        shot_path.unlink(missing_ok=True)
+        _rc, shot_env, _err, shot_to = run_cli(
+            acos, ["session", "observe", "--session", "s_cli", "--screenshot",
+                   str(shot_path), "--tree", "--full", "--json"], env, min(timeout, 120))
+        if not env_status(shot_env, shot_to)[0] or last_observation_problem(shot_env) is not None:
+            return
+        nodes, problem = paint_check_tree(shot_env)
+        if problem is None and blank_webview_outcome(nodes, shot_path) is None:
+            seen_webviews.update(webview_key(node) for node in nodes
+                                 if is_webview_node(node) and _node_visible(node))
+
+    def wait_for_painted_webviews():
+        deadline = time.monotonic() + WEBVIEW_PAINT_WAIT_SECS
+        while True:
+            note_painted_webviews()
+            if seen_webviews or time.monotonic() >= deadline:
+                return
+            time.sleep(TARGET_POLL_SECS)
+
     def observe_targets():
         nonlocal placeholder, reobserve_placeholder
         obs_args = ["session", "observe", "--session", "s_cli", "--tree", "--full",
@@ -2565,7 +2601,11 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
         bad = initial_outcome(len(nodes), placeholder)
         if bad is not None:
             return bad, []
-        return None, clickable_targets(nodes, full_tree_nodes(obs_env))
+        full_nodes = full_tree_nodes(obs_env)
+        if any(is_webview_node(node) and _node_visible(node)
+               and webview_key(node) not in seen_webviews for node in full_nodes):
+            wait_for_painted_webviews()
+        return None, clickable_targets(nodes, full_nodes)
 
     try:
         bad, targets = observe_targets()
@@ -2635,7 +2675,8 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
             ignored_uniform = []
             paint_nodes, problem = paint_check_tree(shot_env)
             bad = blank_webview_outcome(
-                paint_nodes, shot_path, None, unchecked, other_window, ignored_uniform)
+                paint_nodes, shot_path, None, unchecked, other_window, ignored_uniform,
+                seen_webviews)
             if unchecked:
                 evidence["native_text_unchecked"] = unchecked
             else:

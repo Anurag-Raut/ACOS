@@ -833,7 +833,7 @@ def run_attempt(acos, env, task, apk, attempt_dir, pids, runtime):
     for node in visible_nodes(last_obs["nodes"]):
         for field in ("text", "content_desc"):
             value = node.get(field)
-            if isinstance(value, str) and wanted in value:
+            if isinstance(value, str) and any(w in value for w in wanted.split("|")):
                 matched = value
                 break
         if matched is not None:

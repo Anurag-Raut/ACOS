@@ -18,6 +18,7 @@ SCRIPT = Path(__file__).resolve().parent / "run-app-set.py"
 spec = importlib.util.spec_from_file_location("run_app_set", SCRIPT)
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
+mod.WEBVIEW_PAINT_WAIT_SECS = 0.0
 
 
 def settled(result, width=200, height=300):
@@ -1047,6 +1048,28 @@ class WebViewPixelHonestyTest(unittest.TestCase):
             write_three_band_png(path, 300, 400, rect=(100, 100, 180, 180))
             result = mod.blank_webview_outcome(nodes, path)
         self.assertIsNone(result)
+
+    def test_covered_webview_needs_an_earlier_painted_screenshot(self):
+        def node(cls, bounds, **fields):
+            return dict({"class": cls, "bounds": bounds, "visible": True, "text": "",
+                         "window_id": "w1", "children": []}, **fields)
+        nodes = mod.tree_nodes({"result": {"tree": {"nodes": [node(
+            "android.widget.FrameLayout", "[0,0][300,400]", children=[
+                node("android.webkit.WebView", "[0,0][300,400]", webview=True),
+                node("android.view.View", "[0,0][300,400]", clickable=True),
+                node("android.widget.TextView", "[20,20][140,140]", text="Menu"),
+            ])]}}})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "drawer.png"
+            write_three_band_png(path, 300, 400, rect=(20, 20, 140, 140))
+            for seen in ((), {("w1", "[0,0][300,399]")}, {("w2", "[0,0][300,400]")}):
+                self.assertEqual(mod.blank_webview_outcome(nodes, path, seen_webviews=seen)[1],
+                                 "WEBVIEW_UNVERIFIED")
+            self.assertIsNone(mod.blank_webview_outcome(
+                nodes, path, seen_webviews={("w1", "[0,0][300,400]")}))
+            write_png(path, 300, 400, rect=(0, 0, 1, 1))
+            self.assertIsNotNone(mod.blank_webview_outcome(
+                nodes, path, seen_webviews={("w1", "[0,0][300,400]")}))
 
     def test_later_sibling_leaf_masks_webview(self):
         tree = {"result": {"tree": {"nodes": [{
