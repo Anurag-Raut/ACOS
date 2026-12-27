@@ -1112,6 +1112,7 @@ impl SecondaryShared {
         // delivery to it (and only to it).
         sb.env("ACOS_PROCESS_TAG", &spec.tag.to_string());
         sb.env("ACOS_PROCESS_NAME", &spec.package);
+        sb.env("ACOSLAUNCH_PROCESS_NAME", &spec.process_name);
         if let Some(primary_abi) = spec.layout.primary_cpu_abi.as_deref() {
             sb.env("ACOSLAUNCH_PRIMARY_ABI", primary_abi);
         }
@@ -1664,6 +1665,37 @@ fn isolated_service_specs(
     specs
 }
 
+fn provider_process_specs(
+    base: &SecondarySpec,
+    providers: &[acos_services::pms::ProviderInfo],
+    next_tag: &mut u32,
+    run_root_base: &Path,
+    out_base: &Path,
+) -> Vec<SecondarySpec> {
+    let mut specs = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for provider in providers {
+        if provider.process_name == base.package || seen.contains(&provider.process_name) {
+            continue;
+        }
+        seen.push(provider.process_name.clone());
+        let tag = *next_tag;
+        *next_tag += 1;
+        let mut spec = base.clone();
+        spec.tag = tag;
+        spec.instance = 0;
+        spec.process_name = provider.process_name.clone();
+        spec.kind = SpawnKind::Service;
+        spec.service = String::new();
+        spec.activity = String::new();
+        spec.run_root = run_root_base.join("secondary").join(format!("tag-{tag}"));
+        spec.out_dir = out_base.join(format!("process-{tag}"));
+        let _ = fs::create_dir_all(&spec.out_dir);
+        specs.push(spec);
+    }
+    specs
+}
+
 impl SecondaryPool {
     fn new(
         specs: Vec<SecondarySpec>,
@@ -2001,7 +2033,7 @@ impl SecondaryPool {
             .and_then(|uid| acos_services::pms::PmsState::from_apk_with_uid(&spec.staged, uid).ok())
             .map(|state| {
                 let app_meta = meta_spec(&state.app().meta_data);
-                let providers = provider_spec_of(&state);
+                let providers = provider_spec_of(&state, &spec.process_name);
                 (app_meta, providers)
             })
             .unwrap_or_default();
@@ -2336,10 +2368,10 @@ impl SecondaryPool {
 
 /// The `ProviderInfoList` a bind request carries for one package (K3c), from
 /// that package's own parsed manifest.
-fn provider_spec_of(state: &acos_services::pms::PmsState) -> String {
+fn provider_spec_of(state: &acos_services::pms::PmsState, process_name: &str) -> String {
     let mut seen: Vec<(&str, Vec<&str>, i32)> = Vec::new();
     for p in state.providers() {
-        if p.process_name != state.app().process_name {
+        if p.process_name != process_name {
             continue;
         }
         match seen.iter_mut().find(|(class, _, _)| *class == p.name) {
@@ -4082,6 +4114,15 @@ pub(crate) fn launch_session(
             &out,
         ));
     }
+    if let Some(state) = &installed {
+        secondary_specs.extend(provider_process_specs(
+            &primary_base,
+            &state.primary().providers,
+            &mut next_isolated_tag,
+            run.path(),
+            &out,
+        ));
+    }
     for (index, extra) in extras.iter().enumerate() {
         let facts = match extra.uid {
             Some(uid) => acos_services::pms::PmsState::from_apk_with_uid(&extra.staged, uid).ok(),
@@ -4092,6 +4133,13 @@ pub(crate) fn launch_session(
             secondary_specs.extend(isolated_service_specs(
                 base,
                 &state.primary().services,
+                &mut next_isolated_tag,
+                run.path(),
+                &out,
+            ));
+            secondary_specs.extend(provider_process_specs(
+                base,
+                &state.primary().providers,
                 &mut next_isolated_tag,
                 run.path(),
                 &out,
@@ -4491,7 +4539,9 @@ pub(crate) fn launch_session(
     // the declared entries here as well: it only ever exposes what the app's own
     // manifest says, and it keeps `ProviderInfo.metaData` truthful for a
     // provider that reads it from `attachInfo`.
-    let provider_spec = installed.as_ref().map_or_else(String::new, provider_spec_of);
+    let provider_spec = installed.as_ref().map_or_else(String::new, |state| {
+        provider_spec_of(state, &state.app().process_name)
+    });
     // K3 shipped this OFF because two gaps downstream of the delivery made it a
     // net regression. Both are fixed, so delivery is the default (K4
     // results/compat/K4.md):

@@ -65,6 +65,7 @@ import java.util.ArrayList;
 public final class LaunchMain {
     static String sApk;
     static String sPkg;
+    static String sProcessName;
     static String sOut;
     static String sUntil = "application-created";
     static boolean sSystemPropertiesRegistered;
@@ -344,6 +345,8 @@ public final class LaunchMain {
         }
         sApk = args[0];
         sPkg = args[1];
+        sProcessName = System.getenv("ACOSLAUNCH_PROCESS_NAME");
+        if (sProcessName == null || sProcessName.length() == 0) sProcessName = sPkg;
         sOut = args[2];
         if (args.length > 3 && args[3] != null && args[3].length() > 0) sUntil = args[3];
         if ("instrumentation".equals(sUntil)) {
@@ -9029,7 +9032,7 @@ public final class LaunchMain {
         // copies into the activity's `ActivityInfo.theme`; AppCompat activities
         // abort without it (`Theme.AppCompat` check in createSubDecor).
         ai.theme = sAppTheme;
-        ai.processName = sPkg;
+        ai.processName = sProcessName;
         ai.uid = android.os.Process.myUid();
         ai.minSdkVersion = 26;
         ai.targetSdkVersion = sTargetSdk;
@@ -9462,7 +9465,7 @@ public final class LaunchMain {
             p.writeInterfaceToken("android.app.IApplicationThread");
             p.writeString(sPkg);                                   // packageName
             p.writeTypedObject(ai, 0);                             // ApplicationInfo
-            p.writeString(sPkg);                                   // processName
+            p.writeString(sProcessName);                           // processName
             p.writeString(null);                                   // sdkSandbox volume
             p.writeTypedObject((android.os.Parcelable) providerList, 0); // ProviderInfoList
             // P4b: the real framework creates the Instrumentation. With a null
@@ -9563,7 +9566,7 @@ public final class LaunchMain {
                 pi.writePermission = f[2].length() == 0 ? null : f[2];
                 pi.exported = "1".equals(f[3]);
                 pi.grantUriPermissions = f.length > 4 && "1".equals(f[4]);
-                pi.processName = sPkg;
+                pi.processName = sProcessName;
                 pi.splitName = componentSplitName(pi.name);
                 pi.applicationInfo = providerAi;
                 pi.enabled = true;

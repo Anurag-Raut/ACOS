@@ -660,6 +660,37 @@ pub struct PipActionFired {
     pub start_result: i32,
 }
 
+/// A content provider published by a guest process.
+#[derive(Debug, Clone)]
+pub struct GuestProvider {
+    /// Authority key this entry answers.
+    pub authority: String,
+    /// Owning package.
+    pub package: String,
+    /// Provider class.
+    pub class: String,
+    /// Resolved provider process name.
+    pub process_name: String,
+    /// Published `IContentProvider` binder id.
+    pub binder: u64,
+    /// Full `ProviderInfo` payload from the published holder.
+    pub info: Parcelable,
+    /// Process tag that published the provider.
+    pub publisher_tag: u32,
+}
+
+/// A caller blocked in `ActivityThread.acquireProvider` waiting for a provider
+/// process to publish.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderWaiter {
+    /// Requested authority.
+    pub authority: String,
+    /// Caller's `IApplicationThread` binder id.
+    pub caller_thread: u64,
+    /// Requested user id.
+    pub user_id: i32,
+}
+
 /// MPROC5/SYSUI4: one `IApplicationThread` lifecycle call queued for a
 /// specific process's app thread.
 ///
@@ -1079,6 +1110,10 @@ pub struct AtmsState {
     /// The authorities backed by Rust providers (`settings`, …), with the
     /// reference counts `getContentProvider` maintains.
     pub provider_registry: crate::provider::ProviderRegistry,
+    /// Providers published by guest processes, keyed by authority.
+    pub guest_providers: std::collections::BTreeMap<String, GuestProvider>,
+    /// Callers waiting for a provider process to publish.
+    pub provider_waiters: Vec<ProviderWaiter>,
     /// Registered `IIntentReceiver` callbacks as host-held strong references.
     /// `registerReceiver` takes one, `unregisterReceiver` drops it, and the
     /// module detach / session teardown releases whatever is left
@@ -1179,6 +1214,8 @@ impl AtmsState {
             ams: crate::ams::AmsState::new(),
             receiver_registrations: Vec::new(),
             provider_registry: crate::provider::ProviderRegistry::new(),
+            guest_providers: std::collections::BTreeMap::new(),
+            provider_waiters: Vec::new(),
             refs: crate::refs::GuestRefs::new(),
             primary_package: None,
             primary_activity: None,
@@ -1467,6 +1504,107 @@ impl AtmsState {
         }
     }
 
+    /// Register a caller waiting for a remote provider process to publish.
+    pub fn add_provider_waiter(&mut self, authority: &str, caller_thread: u64, user_id: i32) {
+        if caller_thread == 0 {
+            return;
+        }
+        if self.provider_waiters.iter().any(|waiter| {
+            waiter.authority == authority
+                && waiter.caller_thread == caller_thread
+                && waiter.user_id == user_id
+        }) {
+            return;
+        }
+        self.provider_waiters.push(ProviderWaiter {
+            authority: authority.to_string(),
+            caller_thread,
+            user_id,
+        });
+    }
+
+    /// Record providers from `publishContentProviders` and wake waiters.
+    pub fn note_guest_provider_published(&mut self, publisher_tag: u32, holder: &Parcelable) {
+        let Some(info) = holder
+            .field(0)
+            .and_then(Value::as_parcelable)
+            .filter(|payload| !matches!(payload, Parcelable::Null))
+        else {
+            return;
+        };
+        let Some(binder) = holder
+            .field(1)
+            .and_then(Value::as_binder)
+            .map(|binder| binder.0)
+            .filter(|binder| *binder != 0)
+        else {
+            return;
+        };
+        let class = info
+            .field(0)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let package = info
+            .field(1)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let process_name = info
+            .field(10)
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .map_or_else(|| package.clone(), str::to_string);
+        let authorities: Vec<String> = info
+            .field(17)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .split(';')
+            .filter(|authority| !authority.is_empty())
+            .map(str::to_string)
+            .collect();
+        for authority in authorities {
+            let entry = GuestProvider {
+                authority: authority.clone(),
+                package: package.clone(),
+                class: class.clone(),
+                process_name: process_name.clone(),
+                binder,
+                info: info.clone(),
+                publisher_tag,
+            };
+            self.guest_providers.insert(authority.clone(), entry);
+            let waiters: Vec<ProviderWaiter> = self
+                .provider_waiters
+                .iter()
+                .filter(|waiter| waiter.authority == authority)
+                .cloned()
+                .collect();
+            self.provider_waiters
+                .retain(|waiter| waiter.authority != authority);
+            if waiters.is_empty() {
+                continue;
+            }
+            let Some(entry) = self.guest_providers.get(&authority) else {
+                continue;
+            };
+            let payload = guest_provider_holder_parcelable(entry);
+            for waiter in waiters {
+                self.pending_reverse_calls.push((
+                    waiter.caller_thread,
+                    "android.app.IApplicationThread".to_string(),
+                    "notifyContentProviderPublishStatus".to_string(),
+                    vec![
+                        Value::TypedObject(payload.clone()),
+                        Value::Str(Some(authority.clone())),
+                        Value::Int(waiter.user_id),
+                        Value::Bool(true),
+                    ],
+                ));
+            }
+        }
+    }
+
     pub fn process_started(&mut self, tag: u32, package: &str, uid: i32, pid: i32) {
         let mapped_name = self.process_names.get(&tag).cloned();
         if let Some(existing) = self.process_mut(tag) {
@@ -1547,6 +1685,8 @@ impl AtmsState {
                 .as_ref()
                 .is_some_and(|top| top.load(std::sync::atomic::Ordering::Relaxed) == tag);
         self.processes.retain(|p| p.tag != tag);
+        self.guest_providers
+            .retain(|_, provider| provider.publisher_tag != tag);
         self.tops.remove(&tag);
         self.activities.retain(|a| process_tag_of(a.token) != tag);
         let live_tokens: std::collections::BTreeSet<u64> =
@@ -7285,45 +7425,125 @@ impl AtmsService {
         method: &str,
         authority: &str,
         caller: &str,
+        caller_thread: u64,
+        user_id: i32,
         state: &mut AtmsState,
     ) -> Option<Parcelable> {
-        let entry = state.provider_registry.acquire(method, authority, caller)?;
-        let app = crate::pms::AppInfo::hello_views_fallback(std::path::Path::new(&format!(
-            "{}.apk",
-            entry.package
-        )));
-        let provider_info = crate::pms::ProviderInfo {
-            name: entry.class.clone(),
-            package_name: entry.package.clone(),
-            authority: entry.authority.clone(),
-            process_name: entry.process_name.clone(),
-            read_permission: entry.read_permission.clone(),
-            write_permission: entry.write_permission.clone(),
-            exported: entry.exported,
-            grant_uri_permissions: entry.grant_uri_permissions,
-            init_order: entry.init_order,
-            meta_data: Vec::new(),
+        if let Some(entry) = state.provider_registry.acquire(method, authority, caller) {
+            let app = crate::pms::AppInfo::hello_views_fallback(std::path::Path::new(&format!(
+                "{}.apk",
+                entry.package
+            )));
+            let provider_info = crate::pms::ProviderInfo {
+                name: entry.class.clone(),
+                package_name: entry.package.clone(),
+                authority: entry.authority.clone(),
+                process_name: entry.process_name.clone(),
+                read_permission: entry.read_permission.clone(),
+                write_permission: entry.write_permission.clone(),
+                exported: entry.exported,
+                grant_uri_permissions: entry.grant_uri_permissions,
+                init_order: entry.init_order,
+                meta_data: Vec::new(),
+            }
+            .to_parcelable(&app);
+            // `ContentProviderHolder.writeToParcel` (API 34):
+            // `info.writeToParcel` (no marker), provider `writeStrongBinder`,
+            // connection `writeStrongBinder`, `noReleaseNeeded`, `mLocal`.
+            return Some(Parcelable::ordered(
+                "android.app.ContentProviderHolder",
+                vec![
+                    Value::Parcelable(provider_info),
+                    Value::Binder(Some(acos_parcel::BinderId(entry.binder))),
+                    Value::Binder(if entry.connection != 0 {
+                        Some(acos_parcel::BinderId(entry.connection))
+                    } else {
+                        None
+                    }),
+                    Value::Int(i32::from(entry.no_release_needed)),
+                    // The provider is served in this process, so `mLocal` is true.
+                    Value::Int(1),
+                ],
+            ));
         }
-        .to_parcelable(&app);
-        // `ContentProviderHolder.writeToParcel` (API 34):
-        // `info.writeToParcel` (no marker), provider `writeStrongBinder`,
-        // connection `writeStrongBinder`, `noReleaseNeeded`, `mLocal`.
-        Some(Parcelable::ordered(
-            "android.app.ContentProviderHolder",
-            vec![
-                Value::Parcelable(provider_info),
-                Value::Binder(Some(acos_parcel::BinderId(entry.binder))),
-                Value::Binder(if entry.connection != 0 {
-                    Some(acos_parcel::BinderId(entry.connection))
-                } else {
-                    None
-                }),
-                Value::Int(i32::from(entry.no_release_needed)),
-                // The provider is served in this process, so `mLocal` is true.
-                Value::Int(1),
-            ],
-        ))
+        if let Some(entry) = state.guest_providers.get(authority) {
+            return Some(guest_provider_holder_parcelable(entry));
+        }
+        let declared = state.ams.manifests.resolve_provider(authority)?;
+        let caller_tag = process_tag_of(caller_thread);
+        let caller_process = state
+            .process(caller_tag)
+            .map(|process| process.process_name.clone())
+            .filter(|name| !name.is_empty())
+            .or_else(|| {
+                (caller_tag == 0)
+                    .then(|| state.primary_package.clone())
+                    .flatten()
+                    .filter(|package| {
+                        declared.process_name == *package || declared.process_name == declared.package
+                    })
+            })
+            .unwrap_or_default();
+        if !caller_process.is_empty() && declared.process_name == caller_process {
+            return Some(declared_provider_holder(&declared, state, true));
+        }
+        state.add_provider_waiter(authority, caller_thread, user_id);
+        state.ams.request_provider_process(
+            &declared.package,
+            &declared.class,
+            &declared.process_name,
+        );
+        Some(declared_provider_holder(&declared, state, false))
     }
+}
+
+fn guest_provider_holder_parcelable(entry: &GuestProvider) -> Parcelable {
+    Parcelable::ordered(
+        "android.app.ContentProviderHolder",
+        vec![
+            Value::Parcelable(entry.info.clone()),
+            Value::Binder(Some(acos_parcel::BinderId(entry.binder))),
+            Value::Binder(None),
+            Value::Int(1),
+            Value::Int(0),
+        ],
+    )
+}
+
+fn declared_provider_holder(
+    declared: &crate::ams::DeclaredProvider,
+    state: &AtmsState,
+    local: bool,
+) -> Parcelable {
+    let uid = state
+        .ams
+        .manifests
+        .package(&declared.package)
+        .map_or(crate::pms::FIXTURE_UID, |package| package.uid);
+    let app = crate::pms::AppInfo::for_package(&declared.package, uid, &declared.process_name);
+    let info = crate::pms::ProviderInfo {
+        name: declared.class.clone(),
+        package_name: declared.package.clone(),
+        authority: declared.authority.clone(),
+        process_name: declared.process_name.clone(),
+        read_permission: declared.read_permission.clone(),
+        write_permission: declared.write_permission.clone(),
+        exported: declared.exported,
+        grant_uri_permissions: declared.grant_uri_permissions,
+        init_order: declared.init_order,
+        meta_data: Vec::new(),
+    }
+    .to_parcelable(&app);
+    Parcelable::ordered(
+        "android.app.ContentProviderHolder",
+        vec![
+            Value::Parcelable(info),
+            Value::Binder(None),
+            Value::Binder(None),
+            Value::Int(0),
+            Value::Int(i32::from(local)),
+        ],
+    )
 }
 
 impl AtmsService {
@@ -8522,12 +8742,16 @@ impl AtmsService {
                 // `dev.acos.fixtures.counter` for the `settings` lookup,
                 // `ContentResolver.acquireProvider` got `null`, and
                 // `Settings$NameValueCache` NPE'd before `Activity.onCreate`.
+                let caller_thread = binder_u64(args.first());
                 let caller = args.get(1).and_then(Value::as_str).unwrap_or_default();
                 let authority = args.get(2).and_then(Value::as_str).unwrap_or_default();
+                let user_id = args.get(3).and_then(Value::as_int).unwrap_or(0);
                 let holder = self.content_provider_holder(
                     "getContentProvider",
                     authority,
                     caller,
+                    caller_thread,
+                    user_id,
                     state,
                 );
                 vec![match holder {
@@ -8540,16 +8764,37 @@ impl AtmsService {
                 // IBinder token, String callingPackage)`.
                 let authority = args.first().and_then(Value::as_str).unwrap_or_default();
                 let caller = args.get(3).and_then(Value::as_str).unwrap_or_default();
+                let user_id = args.get(1).and_then(Value::as_int).unwrap_or(0);
                 let holder = self.content_provider_holder(
                     "getContentProviderExternal",
                     authority,
                     caller,
+                    0,
+                    user_id,
                     state,
                 );
                 vec![match holder {
                     Some(h) => Value::TypedObject(h),
                     None => Value::TypedObject(Parcelable::Null),
                 }]
+            }
+            (AtmsInterface::ActivityManager, "publishContentProviders") => {
+                let publisher_thread = binder_u64(args.first());
+                let tag = process_tag_of(publisher_thread);
+                if let Some(Value::List(Some(items))) = args.get(1) {
+                    let mut records = Vec::new();
+                    for item in items {
+                        let Some(holder) = item.as_parcelable() else {
+                            continue;
+                        };
+                        if let Some(record) = crate::ams::provider_from_holder(holder) {
+                            records.push(record);
+                        }
+                        state.note_guest_provider_published(tag, holder);
+                    }
+                    state.ams.publish_content_providers(records);
+                }
+                Vec::new()
             }
             (AtmsInterface::ActivityManager, "getMimeTypeFilterAsync") => {
                 let uri = args

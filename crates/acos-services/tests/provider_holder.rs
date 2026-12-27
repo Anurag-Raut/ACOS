@@ -16,8 +16,10 @@
 //! `core/java/android/provider/Settings.java` (`Config.getStrings`).
 
 use acos_parcel::{BinderId, Parcel};
+use acos_services::ams::{DeclaredProvider, PackageRecord};
 use acos_services::cursor;
 use acos_services::parcelable;
+use acos_services::pms::{AppInfo, ProviderInfo};
 use acos_services::value::{Bundle, Parcelable, Value};
 use acos_services::ServiceHost;
 
@@ -30,6 +32,8 @@ const CALL: u32 = 21;
 
 /// `IActivityManager.getContentProvider` (`ActivityManager.java`).
 const GET_CONTENT_PROVIDER: u32 = 30;
+/// `IActivityManager.publishContentProviders`.
+const PUBLISH_CONTENT_PROVIDERS: u32 = 31;
 
 fn attribution(parcel: &mut Parcel) {
     let source = Parcelable::ordered(
@@ -59,10 +63,14 @@ fn uri(parcel: &mut Parcel, text: &str) {
 /// `IActivityManager$Stub$Proxy.getContentProvider(caller, callingPackage,
 /// name, userId, stable)`.
 fn get_content_provider_request(authority: &str) -> Parcel {
+    get_content_provider_request_for(None, authority)
+}
+
+fn get_content_provider_request_for(caller: Option<BinderId>, authority: &str) -> Parcel {
     let mut data = Parcel::new();
     data.write_interface_token(IACTIVITY_MANAGER)
         .expect("token");
-    data.write_strong_binder_opt(None); // caller IApplicationThread
+    data.write_strong_binder_opt(caller); // caller IApplicationThread
     data.write_string16("dev.acos.fixtures.helloviews")
         .expect("callingPackage");
     data.write_string16(authority).expect("name");
@@ -531,4 +539,243 @@ fn settings_query_answers_a_framework_cursor_window() {
         .write_query_reply(&mut expected, descriptor.cursor.expect("cursor"))
         .expect("write reply");
     assert_eq!(bytes, expected.marshall());
+}
+
+fn manifest_provider(
+    package: &str,
+    class: &str,
+    authority: &str,
+    process_name: &str,
+) -> DeclaredProvider {
+    DeclaredProvider {
+        package: package.into(),
+        class: class.into(),
+        authority: authority.into(),
+        exported: true,
+        process_name: process_name.into(),
+        read_permission: String::new(),
+        write_permission: String::new(),
+        grant_uri_permissions: false,
+        init_order: 0,
+    }
+}
+
+fn install_declared_package(
+    host: &mut ServiceHost,
+    package: &str,
+    uid: i32,
+    providers: Vec<DeclaredProvider>,
+) {
+    let atms = host.atms().expect("ams state");
+    let mut state = atms.lock().unwrap();
+    state.set_primary_package(package);
+    state.ams.manifests.packages.push(PackageRecord {
+        package: package.into(),
+        uid,
+        providers,
+        ..PackageRecord::default()
+    });
+}
+
+fn provider_holder_parcelable(
+    package: &str,
+    class: &str,
+    authority: &str,
+    process_name: &str,
+    provider: Option<BinderId>,
+) -> Parcelable {
+    let app = AppInfo::for_package(package, 10200, process_name);
+    let info = ProviderInfo {
+        name: class.into(),
+        package_name: package.into(),
+        authority: authority.into(),
+        process_name: process_name.into(),
+        read_permission: String::new(),
+        write_permission: String::new(),
+        exported: true,
+        grant_uri_permissions: false,
+        init_order: 0,
+        meta_data: Vec::new(),
+    }
+    .to_parcelable(&app);
+    Parcelable::ordered(
+        "android.app.ContentProviderHolder",
+        vec![
+            Value::Parcelable(info),
+            Value::Binder(provider),
+            Value::Binder(None),
+            Value::Int(1),
+            Value::Int(0),
+        ],
+    )
+}
+
+fn publish_content_providers_request(publisher: BinderId, holders: &[Parcelable]) -> Parcel {
+    let mut data = Parcel::new();
+    data.write_interface_token(IACTIVITY_MANAGER).expect("token");
+    data.write_strong_binder(publisher);
+    data.write_int32(holders.len() as i32);
+    for holder in holders {
+        data.write_int32(1);
+        parcelable::write_payload(&mut data, holder).expect("holder payload");
+    }
+    data.set_data_position(0);
+    data
+}
+
+#[test]
+fn declared_provider_in_the_callers_process_is_a_local_holder() {
+    let mut host = ServiceHost::standard();
+    let package = "dev.acos.fixtures.declared";
+    install_declared_package(
+        &mut host,
+        package,
+        10200,
+        vec![manifest_provider(
+            package,
+            "dev.acos.fixtures.declared.LocalProvider",
+            "dev.acos.fixtures.declared.local",
+            package,
+        )],
+    );
+    let (mut reply, _) = transact(
+        &mut host,
+        IACTIVITY_MANAGER,
+        GET_CONTENT_PROVIDER,
+        get_content_provider_request("dev.acos.fixtures.declared.local"),
+    );
+    let holder = read_holder(&mut reply).expect("declared provider resolves");
+    assert_eq!(holder.local, 1, "same process provider is mLocal");
+    assert!(holder.provider.is_none(), "framework instantiates it locally");
+    assert!(holder.connection.is_none());
+    assert_eq!(holder.no_release_needed, 0);
+    assert_eq!(
+        holder.info.field(0).and_then(Value::as_str),
+        Some("dev.acos.fixtures.declared.LocalProvider")
+    );
+    assert_eq!(
+        holder.info.field(1).and_then(Value::as_str),
+        Some(package)
+    );
+    assert_eq!(
+        holder.info.field(10).and_then(Value::as_str),
+        Some(package)
+    );
+    assert_eq!(
+        holder.info.field(17).and_then(Value::as_str),
+        Some("dev.acos.fixtures.declared.local")
+    );
+    let state = host.atms().expect("ams state");
+    assert!(state.lock().unwrap().ams.take_spawn_requests().is_empty());
+}
+
+#[test]
+fn remote_declared_provider_returns_a_pending_holder_and_spawns_its_process() {
+    let mut host = ServiceHost::standard();
+    let package = "dev.acos.fixtures.declared";
+    let process_name = "dev.acos.fixtures.declared:remote";
+    let class = "dev.acos.fixtures.declared.RemoteProvider";
+    let authority = "dev.acos.fixtures.declared.remote";
+    install_declared_package(
+        &mut host,
+        package,
+        10200,
+        vec![manifest_provider(package, class, authority, process_name)],
+    );
+    let caller = BinderId((1u64 << 32) | 0x42);
+    let (mut reply, _) = transact(
+        &mut host,
+        IACTIVITY_MANAGER,
+        GET_CONTENT_PROVIDER,
+        get_content_provider_request_for(Some(caller), authority),
+    );
+    let holder = read_holder(&mut reply).expect("remote declared provider resolves");
+    assert_eq!(holder.local, 0, "the provider runs in another process");
+    assert!(holder.provider.is_none(), "the holder is pending");
+    assert!(holder.connection.is_none());
+    assert_eq!(
+        holder.info.field(10).and_then(Value::as_str),
+        Some(process_name)
+    );
+    assert_eq!(
+        holder.info.field(17).and_then(Value::as_str),
+        Some(authority)
+    );
+
+    let other = BinderId((1u64 << 32) | 0x43);
+    let (mut second, _) = transact(
+        &mut host,
+        IACTIVITY_MANAGER,
+        GET_CONTENT_PROVIDER,
+        get_content_provider_request_for(Some(other), authority),
+    );
+    let second_holder = read_holder(&mut second).expect("second waiter");
+    assert_eq!(second_holder.local, 0);
+    let requests = host
+        .atms()
+        .expect("ams state")
+        .lock()
+        .unwrap()
+        .ams
+        .take_spawn_requests();
+    assert_eq!(requests.len(), 1, "one spawn request for both waiters");
+    assert_eq!(requests[0].package, package);
+    assert_eq!(requests[0].component, format!("{package}/{class}"));
+    assert_eq!(requests[0].reason, "getContentProvider");
+    assert_eq!(requests[0].process_name, process_name);
+    assert!(!requests[0].isolated);
+
+    let provider_binder = BinderId(0x5150);
+    let publisher = BinderId((4u64 << 34) | (1u64 << 32) | 7);
+    let holder_parcelable = provider_holder_parcelable(
+        package,
+        class,
+        authority,
+        process_name,
+        Some(provider_binder),
+    );
+    transact(
+        &mut host,
+        IACTIVITY_MANAGER,
+        PUBLISH_CONTENT_PROVIDERS,
+        publish_content_providers_request(publisher, &[holder_parcelable]),
+    );
+    let deliveries = host.take_deliveries();
+    let notifications: Vec<_> = deliveries
+        .iter()
+        .filter(|d| d.method == "notifyContentProviderPublishStatus")
+        .collect();
+    assert_eq!(notifications.len(), 2, "one notification per waiter");
+    let mut targets: Vec<u64> = notifications.iter().map(|d| d.target.0).collect();
+    targets.sort_unstable();
+    let mut expected = vec![caller.0, other.0];
+    expected.sort_unstable();
+    assert_eq!(targets, expected);
+    assert!(notifications
+        .iter()
+        .all(|d| d.interface == "android.app.IApplicationThread"));
+
+    let (mut third, _) = transact(
+        &mut host,
+        IACTIVITY_MANAGER,
+        GET_CONTENT_PROVIDER,
+        get_content_provider_request_for(Some(caller), authority),
+    );
+    let published = read_holder(&mut third).expect("published provider holder");
+    assert_eq!(published.provider, Some(provider_binder));
+    assert_eq!(published.local, 0);
+    assert!(published.connection.is_none());
+    assert_eq!(published.no_release_needed, 1);
+    assert_eq!(
+        published.info.field(10).and_then(Value::as_str),
+        Some(process_name)
+    );
+    assert!(host
+        .atms()
+        .expect("ams state")
+        .lock()
+        .unwrap()
+        .ams
+        .take_spawn_requests()
+        .is_empty());
 }
