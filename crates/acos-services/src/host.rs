@@ -476,6 +476,16 @@ impl NodeRegistrar {
             .copied()
     }
 
+    /// Look up a guest-registered service owned by exactly process `tag`.
+    #[must_use]
+    pub fn guest_service_for_tag(&self, tag: u32, name: &str) -> Option<BinderId> {
+        self.guest_services
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(tag, name.to_string()))
+            .copied()
+    }
+
     /// Look up a guest-registered service (`IServiceManager.addService`) owned
     /// by process `tag`, or any process when `tag` is `None`.
     #[must_use]

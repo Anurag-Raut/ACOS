@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Seek, SeekFrom, Write};
+use std::os::fd::AsFd;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use acos_parcel::{BinderId, Parcel};
+use acos_parcel::{BinderId, Parcel, ParcelFd};
 
 use crate::error::{Result, ServiceError};
 use crate::exception::{
@@ -10,7 +12,10 @@ use crate::exception::{
     EX_UNSUPPORTED_OPERATION,
 };
 use crate::host::{CallResult, NodeRegistrar, PendingDelivery, ServiceObject};
-use crate::modules::camera::{sink_code, FRAME_SINK_DESCRIPTOR};
+use crate::modules::camera::{
+    sink_code, ACOS_FRAME_BLOB_MAGIC, ACOS_FRAME_BLOB_VERSION, FRAME_SINK_DESCRIPTOR,
+    FRAME_SINK_SERVICE, SURFACE_PARCEL_MAGIC_BQUE,
+};
 
 pub const SERVICE_NAME: &str = "media_projection";
 pub const MANAGER_DESCRIPTOR: &str = "android.media.projection.IMediaProjectionManager";
@@ -27,6 +32,14 @@ const INVALID_DISPLAY: i32 = -1;
 const TOKEN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION: i32 = 32;
 const REUSE_ERROR: &str = "Don't re-use the resultData to retrieve the same projection instance, and don't use a token that has timed out. Don't take multiple captures by invoking MediaProjection#createVirtualDisplay multiple times on the same instance.";
+const CAPTURE_FRAME_INTERVAL: Duration = Duration::from_millis(100);
+const FRAME_BLOB_HEADER_LEN: u32 = 48;
+
+#[derive(Debug)]
+pub(crate) enum CaptureStartError {
+    Denied,
+    Android(ServiceError),
+}
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RecordingSession {
@@ -71,9 +84,11 @@ pub(crate) struct Capture {
     pub(crate) height: i32,
     pub(crate) surface_name: String,
     pub(crate) surface_igbp: Option<u64>,
+    pub(crate) owner_tag: Option<u32>,
     pub(crate) sink: Option<u64>,
     pub(crate) next_frame: Instant,
     pub(crate) frame_number: u64,
+    pub(crate) active: bool,
 }
 
 #[derive(Debug, Default)]
@@ -331,6 +346,133 @@ impl ProjectionInner {
     }
 }
 
+fn queue_register_stream(
+    deliveries: &mut Vec<PendingDelivery>,
+    sink: u64,
+    stream_id: i32,
+    surface_name: &str,
+    igbp: u64,
+    width: i32,
+    height: i32,
+) {
+    if sink == 0 || igbp == 0 {
+        return;
+    }
+    let mut data = Parcel::new();
+    let _ = data.write_interface_token(FRAME_SINK_DESCRIPTOR);
+    data.write_int32(stream_id);
+    let _ = data.write_string16(surface_name);
+    data.write_int32(0);
+    data.write_int32(SURFACE_PARCEL_MAGIC_BQUE as i32);
+    data.write_strong_binder(BinderId(igbp));
+    data.write_strong_binder(BinderId::NULL);
+    data.write_int32(width);
+    data.write_int32(height);
+    deliveries.push(PendingDelivery {
+        target: BinderId(sink),
+        interface: FRAME_SINK_DESCRIPTOR.to_string(),
+        code: sink_code::REGISTER_STREAM,
+        method: "registerStream".to_string(),
+        data,
+    });
+}
+
+fn queue_release_stream(deliveries: &mut Vec<PendingDelivery>, sink: u64, stream_id: i32) {
+    if sink == 0 {
+        return;
+    }
+    let mut data = Parcel::new();
+    let _ = data.write_interface_token(FRAME_SINK_DESCRIPTOR);
+    data.write_int32(stream_id);
+    deliveries.push(PendingDelivery {
+        target: BinderId(sink),
+        interface: FRAME_SINK_DESCRIPTOR.to_string(),
+        code: sink_code::RELEASE_STREAM,
+        method: "releaseStream".to_string(),
+        data,
+    });
+}
+
+fn build_frame_memfd(
+    rgba: &[u8],
+    width: i32,
+    height: i32,
+) -> std::result::Result<ParcelFd, ServiceError> {
+    let header_len = FRAME_BLOB_HEADER_LEN;
+    let rgba_len = u32::try_from(rgba.len()).map_err(|_| {
+        ServiceError::Internal("projection frame is too large for the blob header".into())
+    })?;
+    let total = u64::from(header_len) + u64::from(rgba_len);
+    let memfd = ParcelFd::memfd_sized("acos-projection-frame", total).map_err(|e| {
+        ServiceError::Internal(format!("projection frame memfd failed: {e}"))
+    })?;
+    let dup = memfd
+        .try_clone()
+        .map_err(|e| ServiceError::Internal(format!("projection frame memfd dup failed: {e}")))?;
+    let mut file = std::fs::File::from(dup.into_owned());
+    let mut hdr = [0u8; 48];
+    let yuv_off = header_len + rgba_len;
+    let fields: [u32; 12] = [
+        ACOS_FRAME_BLOB_MAGIC,
+        ACOS_FRAME_BLOB_VERSION,
+        width as u32,
+        height as u32,
+        0,
+        header_len,
+        rgba_len,
+        yuv_off,
+        0,
+        yuv_off,
+        0,
+        0,
+    ];
+    for (i, word) in fields.iter().enumerate() {
+        hdr[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    file.seek(SeekFrom::Start(0))
+        .and_then(|_| file.write_all(&hdr))
+        .and_then(|_| file.write_all(rgba))
+        .and_then(|_| file.flush())
+        .map_err(|e| ServiceError::Internal(format!("projection frame memfd write failed: {e}")))?;
+    Ok(memfd)
+}
+
+fn scale_frame_rgba(
+    frame: &crate::surface_client::FrameCapture,
+    width: i32,
+    height: i32,
+) -> Vec<u8> {
+    let dst_w = width.max(0) as usize;
+    let dst_h = height.max(0) as usize;
+    if dst_w == 0 || dst_h == 0 || dst_w > 8192 || dst_h > 8192 {
+        return Vec::new();
+    }
+    let src_w = frame.width as usize;
+    let src_h = frame.height as usize;
+    let row_bytes = frame.row_bytes;
+    if src_w == 0
+        || src_h == 0
+        || row_bytes < src_w * 4
+        || frame.rgba.len() < row_bytes * src_h
+    {
+        return Vec::new();
+    }
+    let Some(total) = dst_w.checked_mul(dst_h).and_then(|n| n.checked_mul(4)) else {
+        return Vec::new();
+    };
+    let mut out = vec![0u8; total];
+    for y in 0..dst_h {
+        let sy = (y * src_h / dst_h).min(src_h - 1);
+        let src_row = &frame.rgba[sy * row_bytes..sy * row_bytes + src_w * 4];
+        let dst_row = &mut out[y * dst_w * 4..(y + 1) * dst_w * 4];
+        for x in 0..dst_w {
+            let sx = (x * src_w / dst_w).min(src_w - 1);
+            dst_row[x * 4..x * 4 + 4].copy_from_slice(&src_row[sx * 4..sx * 4 + 4]);
+        }
+    }
+    out
+}
+
 #[derive(Debug)]
 pub struct ProjectionState {
     inner: Mutex<ProjectionInner>,
@@ -392,6 +534,273 @@ impl ProjectionState {
                         & FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
                         != 0
             })
+    }
+
+    pub(crate) fn start_capture(
+        &self,
+        token: BinderId,
+        callback: BinderId,
+        display_id: i32,
+        width: i32,
+        height: i32,
+        surface: Option<(String, Option<u64>)>,
+    ) -> std::result::Result<(), CaptureStartError> {
+        let mut inner = self.inner();
+        let (target_sdk, invalid) = {
+            let Some(record) = inner.tokens.get(&token.0) else {
+                return Err(CaptureStartError::Denied);
+            };
+            if inner.current != Some(token.0) {
+                return Err(CaptureStartError::Denied);
+            }
+            let timed_out = record.created.elapsed() > TOKEN_TIMEOUT;
+            let invalid = timed_out
+                || record.count_starts > 1
+                || record.virtual_display_id != INVALID_DISPLAY;
+            (record.target_sdk, invalid)
+        };
+        if invalid {
+            if target_sdk >= 34 {
+                inner.stop_current();
+                return Err(CaptureStartError::Android(ServiceError::android(
+                    EX_SECURITY,
+                    REUSE_ERROR,
+                )));
+            }
+            return Err(CaptureStartError::Denied);
+        }
+        if let Some(record) = inner.tokens.get_mut(&token.0) {
+            record.virtual_display_id = display_id;
+            if let Some(session) = record.session.as_mut() {
+                if session.virtual_display_id == INVALID_DISPLAY {
+                    session.virtual_display_id = display_id;
+                }
+            }
+        }
+        let (surface_name, surface_igbp) = match surface {
+            Some((name, igbp)) => (name, igbp.filter(|id| *id != 0)),
+            None => (String::new(), None),
+        };
+        let owner_tag = self.nodes.binder_owner(callback).or_else(|| {
+            surface_igbp.and_then(|id| self.nodes.binder_owner(BinderId(id)))
+        });
+        let sink = if surface_igbp.is_some() {
+            owner_tag.and_then(|tag| self.nodes.guest_service_for_tag(tag, FRAME_SINK_SERVICE))
+        } else {
+            None
+        }
+        .map(|binder| binder.0);
+        let capture = Capture {
+            token: token.0,
+            display_id,
+            width,
+            height,
+            surface_name,
+            surface_igbp,
+            owner_tag,
+            sink,
+            next_frame: Instant::now(),
+            frame_number: 0,
+            active: true,
+        };
+        if let (Some(sink), Some(igbp)) = (capture.sink, capture.surface_igbp) {
+            queue_register_stream(
+                &mut inner.pending_deliveries,
+                sink,
+                display_id,
+                &capture.surface_name,
+                igbp,
+                width,
+                height,
+            );
+        }
+        inner.captures.insert(display_id, capture);
+        inner.sync_refs();
+        Ok(())
+    }
+
+    pub(crate) fn update_capture_surface(
+        &self,
+        display_id: i32,
+        surface: Option<(String, Option<u64>)>,
+    ) {
+        let mut inner = self.inner();
+        let Some(existing) = inner.captures.get(&display_id) else {
+            return;
+        };
+        let old_sink = existing.sink;
+        let owner_tag = existing.owner_tag;
+        let width = existing.width;
+        let height = existing.height;
+        let (surface_name, surface_igbp) = match surface {
+            Some((name, igbp)) => (name, igbp.filter(|id| *id != 0)),
+            None => (String::new(), None),
+        };
+        let sink = if surface_igbp.is_some() {
+            owner_tag.and_then(|tag| self.nodes.guest_service_for_tag(tag, FRAME_SINK_SERVICE))
+        } else {
+            None
+        }
+        .map(|binder| binder.0);
+        if let Some(sink) = old_sink {
+            queue_release_stream(&mut inner.pending_deliveries, sink, display_id);
+        }
+        if let (Some(sink), Some(igbp)) = (sink, surface_igbp) {
+            queue_register_stream(
+                &mut inner.pending_deliveries,
+                sink,
+                display_id,
+                &surface_name,
+                igbp,
+                width,
+                height,
+            );
+        }
+        if let Some(capture) = inner.captures.get_mut(&display_id) {
+            capture.surface_name = surface_name;
+            capture.surface_igbp = surface_igbp;
+            capture.sink = sink;
+            capture.next_frame = Instant::now();
+        }
+        inner.sync_refs();
+    }
+
+    pub(crate) fn resize_capture(&self, display_id: i32, width: i32, height: i32) {
+        let mut inner = self.inner();
+        let Some(capture) = inner.captures.get_mut(&display_id) else {
+            return;
+        };
+        capture.width = width;
+        capture.height = height;
+        capture.next_frame = Instant::now();
+        inner.dispatch_resize(width, height);
+    }
+
+    pub(crate) fn release_capture(&self, display_id: i32) {
+        let mut inner = self.inner();
+        let Some(capture) = inner.captures.remove(&display_id) else {
+            return;
+        };
+        if let Some(sink) = capture.sink {
+            queue_release_stream(&mut inner.pending_deliveries, sink, display_id);
+        }
+        inner.sync_refs();
+    }
+
+    pub(crate) fn set_capture_active(&self, display_id: i32, active: bool) {
+        let mut inner = self.inner();
+        if let Some(capture) = inner.captures.get_mut(&display_id) {
+            capture.active = active;
+            if active {
+                capture.next_frame = Instant::now();
+            }
+        }
+    }
+
+    pub(crate) fn advance_captures(&self, now: Instant) {
+        let due: Vec<(i32, u64, i32, i32, u64, u64)> = {
+            let inner = self.inner();
+            inner
+                .captures
+                .values()
+                .filter(|capture| capture.active && capture.sink.is_some() && now >= capture.next_frame)
+                .map(|capture| {
+                    (
+                        capture.display_id,
+                        capture.token,
+                        capture.width,
+                        capture.height,
+                        capture.sink.unwrap_or(0),
+                        capture.frame_number,
+                    )
+                })
+                .collect()
+        };
+        if due.is_empty() {
+            return;
+        }
+        let composite = self
+            .compositor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .capture_composite();
+        let Ok(frame) = composite else {
+            let mut inner = self.inner();
+            for (display_id, ..) in &due {
+                if let Some(capture) = inner.captures.get_mut(display_id) {
+                    capture.next_frame = now + CAPTURE_FRAME_INTERVAL;
+                }
+            }
+            return;
+        };
+        for (display_id, token, width, height, sink, frame_number) in due {
+            let rgba = scale_frame_rgba(&frame, width, height);
+            if rgba.is_empty() {
+                let mut inner = self.inner();
+                if let Some(capture) = inner.captures.get_mut(&display_id) {
+                    capture.next_frame = now + CAPTURE_FRAME_INTERVAL;
+                }
+                continue;
+            }
+            let memfd = match build_frame_memfd(&rgba, width, height) {
+                Ok(fd) => fd,
+                Err(_) => {
+                    let mut inner = self.inner();
+                    if let Some(capture) = inner.captures.get_mut(&display_id) {
+                        capture.next_frame = now + CAPTURE_FRAME_INTERVAL;
+                    }
+                    continue;
+                }
+            };
+            let next_number = frame_number.saturating_add(1);
+            let timestamp_ns = crate::input_channel::monotonic_nanos();
+            let mut inner = self.inner();
+            let Some(capture) = inner.captures.get_mut(&display_id) else {
+                continue;
+            };
+            if capture.token != token
+                || capture.sink != Some(sink)
+                || capture.width != width
+                || capture.height != height
+            {
+                continue;
+            }
+            capture.frame_number = next_number;
+            capture.next_frame = now + CAPTURE_FRAME_INTERVAL;
+            let mut data = Parcel::new();
+            let _ = data.write_interface_token(FRAME_SINK_DESCRIPTOR);
+            data.write_int32(display_id);
+            data.write_int32(width);
+            data.write_int32(height);
+            data.write_int64(next_number as i64);
+            data.write_int64(timestamp_ns);
+            data.write_int32(0);
+            if data.write_file_descriptor(memfd.as_fd()).is_ok() {
+                inner.pending_deliveries.push(PendingDelivery {
+                    target: BinderId(sink),
+                    interface: FRAME_SINK_DESCRIPTOR.to_string(),
+                    code: sink_code::DELIVER_FRAME_FD,
+                    method: "deliverFrameFd".to_string(),
+                    data,
+                });
+            }
+        }
+    }
+
+    pub(crate) fn take_pending_deliveries(&self) -> Vec<PendingDelivery> {
+        std::mem::take(&mut self.inner().pending_deliveries)
+    }
+
+    pub(crate) fn drain_retained(&self) -> Vec<BinderId> {
+        self.inner().drain_retained()
+    }
+
+    pub(crate) fn drain_released(&self) -> Vec<BinderId> {
+        self.inner().drain_released()
+    }
+
+    pub(crate) fn release_all_refs(&self) -> Vec<BinderId> {
+        self.inner().release_all()
     }
 
     fn create_projection(
@@ -799,10 +1208,17 @@ impl ServiceObject for ProjectionManagerNode {
         if !inner.pending_deliveries.is_empty() {
             return Some(Instant::now());
         }
-        inner.captures.values().map(|capture| capture.next_frame).min()
+        inner
+            .captures
+            .values()
+            .filter(|capture| capture.active && capture.sink.is_some())
+            .map(|capture| capture.next_frame)
+            .min()
     }
 
-    fn advance_timed(&mut self, _now: Instant) {}
+    fn advance_timed(&mut self, now: Instant) {
+        self.state.advance_captures(now);
+    }
 }
 
 struct ProjectionTokenNode {
@@ -1103,10 +1519,17 @@ impl ServiceObject for ProjectionTokenNode {
         if !inner.pending_deliveries.is_empty() {
             return Some(Instant::now());
         }
-        inner.captures.values().map(|capture| capture.next_frame).min()
+        inner
+            .captures
+            .values()
+            .filter(|capture| capture.active && capture.sink.is_some())
+            .map(|capture| capture.next_frame)
+            .min()
     }
 
-    fn advance_timed(&mut self, _now: Instant) {}
+    fn advance_timed(&mut self, now: Instant) {
+        self.state.advance_captures(now);
+    }
 }
 
 #[cfg(test)]

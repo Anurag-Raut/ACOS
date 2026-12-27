@@ -643,12 +643,15 @@ pub fn install_with_handles_and_insets(
             &pms_shared,
         ))),
     );
+    let display_projection = Arc::clone(&projection);
     host.register(
         "display",
         "android.hardware.display.IDisplayManager",
         move |_w| {
-            Box::new(crate::display::DisplayService::new(Arc::clone(&display)))
-                as Box<dyn ServiceObject>
+            Box::new(crate::display::DisplayService::new_with_projection(
+                Arc::clone(&display),
+                Arc::clone(&display_projection),
+            )) as Box<dyn ServiceObject>
         },
     );
     host.register(
