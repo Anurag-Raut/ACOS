@@ -982,6 +982,10 @@ pub struct AtmsState {
     pub pending_lifecycle_calls: Vec<PendingLifecycleCall>,
     /// Resumed activities that still need `IApplicationThread.scheduleEnterAnimationComplete`.
     pub pending_enter_animation_complete: Vec<(u32, u64)>,
+    /// Activities whose current resume has already armed the enter-animation delivery.
+    enter_animation_reported: std::collections::BTreeSet<u64>,
+    /// Resumed activities waiting for their first window draw.
+    awaiting_enter_animation_draw: std::collections::BTreeSet<u64>,
     /// Current display rotation (`Surface.ROTATION_*`, `0..=3`).
     pub display_rotation: u8,
     /// User rotation preference (`0..=3`).
@@ -1142,6 +1146,8 @@ impl AtmsState {
             home_leave_paused: None,
             pending_lifecycle_calls: Vec::new(),
             pending_enter_animation_complete: Vec::new(),
+            enter_animation_reported: std::collections::BTreeSet::new(),
+            awaiting_enter_animation_draw: std::collections::BTreeSet::new(),
             display_rotation: 0,
             user_rotation: 0,
             accelerometer_rotation: true,
@@ -2167,15 +2173,18 @@ impl AtmsState {
                 if let Some(a) = self.activities.iter_mut().find(|a| a.token == token) {
                     a.resumed = true;
                 }
+                self.clear_enter_animation_state(token);
                 self.emit(LifecycleState::Resumed, Some(&name));
             }
             Transition::Pause => {
                 if let Some(a) = self.activities.iter_mut().find(|a| a.token == token) {
                     a.resumed = false;
                 }
+                self.clear_enter_animation_state(token);
                 self.emit(LifecycleState::Paused, Some(&name));
             }
             Transition::Stop => {
+                self.clear_enter_animation_state(token);
                 self.emit(LifecycleState::Stopped, Some(&name));
                 self.emit(LifecycleState::SaveInstanceState, Some(&name));
             }
@@ -2183,9 +2192,11 @@ impl AtmsState {
                 if let Some(a) = self.activities.iter_mut().find(|a| a.token == token) {
                     a.finished = true;
                 }
+                self.clear_enter_animation_state(token);
                 self.emit(LifecycleState::Destroyed, Some(&name));
             }
             Transition::Relaunch => {
+                self.clear_enter_animation_state(token);
                 self.emit(LifecycleState::Recreated, Some(&name));
             }
         }
@@ -2904,7 +2915,7 @@ impl AtmsState {
                 self.enqueue_pending_finishes();
                 if !self.activities[index].finished {
                     self.after_activity_resumed(token);
-                    self.queue_enter_animation_complete(token);
+                    self.arm_enter_animation_complete(token);
                 }
                 self.recompute_orientation_for_top();
                 return Ok(());
@@ -2922,10 +2933,66 @@ impl AtmsState {
         self.enqueue_pending_finishes();
         if !self.activities[index].finished {
             self.after_activity_resumed(token);
-            self.queue_enter_animation_complete(token);
+            self.arm_enter_animation_complete(token);
         }
         self.recompute_orientation_for_top();
         Ok(())
+    }
+
+    /// Arm the one enter-animation delivery for this resume.
+    ///
+    /// Without a window manager a resume delivers at once. With one, the
+    /// delivery waits until the activity's window has finished its first draw.
+    fn arm_enter_animation_complete(&mut self, token: u64) {
+        if !self.enter_animation_reported.insert(token) {
+            return;
+        }
+        let drawn = match &self.wms {
+            Some(wms) => wms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .activity_window_drawn(token),
+            None => true,
+        };
+        if drawn {
+            self.queue_enter_animation_complete(token);
+        } else {
+            self.awaiting_enter_animation_draw.insert(token);
+        }
+    }
+
+    fn clear_enter_animation_state(&mut self, token: u64) {
+        self.enter_animation_reported.remove(&token);
+        self.awaiting_enter_animation_draw.remove(&token);
+        self.pending_enter_animation_complete
+            .retain(|(_, pending)| *pending != token);
+    }
+
+    /// Report that the window owned by `token` finished its first draw.
+    ///
+    /// Returns the `scheduleEnterAnimationComplete` delivery when the activity
+    /// was waiting for that draw.
+    pub fn activity_drawn(&mut self, token: u64) -> Vec<PendingDelivery> {
+        if !self.awaiting_enter_animation_draw.remove(&token) {
+            return Vec::new();
+        }
+        let resumed = self.activities.iter().any(|activity| {
+            activity.token == token
+                && activity.lifecycle == ActivityLifecycle::Resumed
+                && !activity.finished
+        });
+        if !resumed {
+            return Vec::new();
+        }
+        let tag = self.activity_tag(token);
+        encode_lifecycle_call(
+            self,
+            tag,
+            "scheduleEnterAnimationComplete",
+            vec![Value::Binder(Some(acos_parcel::BinderId(token)))],
+        )
+        .into_iter()
+        .collect()
     }
 
     fn queue_enter_animation_complete(&mut self, token: u64) {
@@ -4066,6 +4133,7 @@ impl AtmsState {
             return Ok(());
         }
         self.activities[index].finished = true;
+        self.clear_enter_animation_state(token);
         self.activities[index].result_code = result_code;
         self.saved_instance_states.remove(&token);
         if result_data.is_some() {
@@ -7921,8 +7989,6 @@ impl AtmsService {
 fn drain_lifecycle_deliveries(state: &mut AtmsState) -> Vec<crate::host::PendingDelivery> {
     let lifecycle = std::mem::take(&mut state.pending_lifecycle_calls);
     let enters = std::mem::take(&mut state.pending_enter_animation_complete);
-    let trace_lifecycle = std::env::var_os("ACOS_ATMS_TRACE").is_some();
-    let mut deliveries = Vec::new();
     let mut calls: Vec<(u32, String, Vec<Value>)> = lifecycle
         .into_iter()
         .map(|call| (call.tag, call.method, call.args))
@@ -7934,53 +8000,57 @@ fn drain_lifecycle_deliveries(state: &mut AtmsState) -> Vec<crate::host::Pending
             vec![Value::Binder(Some(acos_parcel::BinderId(token)))],
         ));
     }
-    for (tag, name, values) in calls {
-        if trace_lifecycle {
-            eprintln!(
-                "ACOSATMS deliver tag={tag} method={name} app_thread={:?}",
-                state
-                    .processes
-                    .iter()
-                    .find(|p| p.tag == tag)
-                    .and_then(|p| p.app_thread)
-            );
-        }
-        let Some(app_thread) = state
-            .processes
-            .iter()
-            .find(|p| p.tag == tag)
-            .and_then(|p| p.app_thread)
-        else {
-            state.log_event(
-                "ActivityManagerLifecycle",
-                acos_protocol::LogLevel::Warn,
-                format!("tag={tag} has no IApplicationThread; {name} not delivered"),
-            );
-            continue;
-        };
-        let Some(info) = acos_aidl::lookup_by_name("android.app.IApplicationThread", &name)
-        else {
-            continue;
-        };
-        let Ok(data) =
-            crate::codec::build_request("android.app.IApplicationThread", info, &values)
-        else {
-            state.log_event(
-                "ActivityManagerLifecycle",
-                acos_protocol::LogLevel::Warn,
-                format!("tag={tag} {name} could not be encoded"),
-            );
-            continue;
-        };
-        deliveries.push(PendingDelivery {
-            target: acos_parcel::BinderId(app_thread),
-            interface: "android.app.IApplicationThread".into(),
-            code: info.code,
-            method: name,
-            data,
-        });
+    calls
+        .into_iter()
+        .filter_map(|(tag, name, values)| encode_lifecycle_call(state, tag, &name, values))
+        .collect()
+}
+
+fn encode_lifecycle_call(
+    state: &mut AtmsState,
+    tag: u32,
+    name: &str,
+    values: Vec<Value>,
+) -> Option<crate::host::PendingDelivery> {
+    if std::env::var_os("ACOS_ATMS_TRACE").is_some() {
+        eprintln!(
+            "ACOSATMS deliver tag={tag} method={name} app_thread={:?}",
+            state
+                .processes
+                .iter()
+                .find(|p| p.tag == tag)
+                .and_then(|p| p.app_thread)
+        );
     }
-    deliveries
+    let Some(app_thread) = state
+        .processes
+        .iter()
+        .find(|p| p.tag == tag)
+        .and_then(|p| p.app_thread)
+    else {
+        state.log_event(
+            "ActivityManagerLifecycle",
+            acos_protocol::LogLevel::Warn,
+            format!("tag={tag} has no IApplicationThread; {name} not delivered"),
+        );
+        return None;
+    };
+    let info = acos_aidl::lookup_by_name("android.app.IApplicationThread", name)?;
+    let Ok(data) = crate::codec::build_request("android.app.IApplicationThread", info, &values) else {
+        state.log_event(
+            "ActivityManagerLifecycle",
+            acos_protocol::LogLevel::Warn,
+            format!("tag={tag} {name} could not be encoded"),
+        );
+        return None;
+    };
+    Some(PendingDelivery {
+        target: acos_parcel::BinderId(app_thread),
+        interface: "android.app.IApplicationThread".into(),
+        code: info.code,
+        method: name.to_string(),
+        data,
+    })
 }
 
 fn encode_receiver_deliveries(

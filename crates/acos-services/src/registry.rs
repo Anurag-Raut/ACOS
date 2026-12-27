@@ -409,6 +409,14 @@ pub fn install_with_handles_and_insets(
     let uri_grants = Arc::new(Mutex::new(crate::uri_grants::UriGrantStore::new()));
     let pms_shared = Arc::new(Mutex::new(crate::pms::PmsState::hello_views()));
     let atms = Arc::new(Mutex::new(atms_state));
+    if let Some(sessions) = wms_install
+        .sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_mut()
+    {
+        sessions.set_atms(Arc::clone(&atms));
+    }
     // The handles a live session drives: the same input producer the window
     // sessions use, the compositor state, the window state, the intent capture
     // target, the foreground process tag and the activity manager's state.

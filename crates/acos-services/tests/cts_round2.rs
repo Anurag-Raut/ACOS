@@ -453,6 +453,47 @@ fn resume_primary(service: &mut AtmsService, token: u64) {
     .expect("activityResumed");
 }
 
+fn resume_result(service: &mut AtmsService, token: u64) -> CallResult {
+    atms_call(
+        service,
+        CLIENT_CONTROLLER,
+        "activityResumed",
+        &[binder(token), Value::Bool(true)],
+    )
+    .expect("activityResumed")
+}
+
+fn enter_animation_state() -> (
+    Arc<Mutex<AtmsState>>,
+    Arc<Mutex<acos_services::wms::WmsState>>,
+) {
+    let mut state = AtmsState::new();
+    state.top_process = Some(Arc::new(AtomicU32::new(0)));
+    state.set_primary_activity(LOCK_PKG, LOCK_CLASS);
+    state.process_started(0, LOCK_PKG, LOCK_UID as i32, LOCK_PID);
+    state.attach_application(0x1000, 7, LOCK_PKG);
+    state.finish_attach_application(7).expect("finish attach");
+    let wms = Arc::new(Mutex::new(acos_services::wms::WmsState::new_with_insets(
+        acos_services::wms::InsetsMode::Carve,
+    )));
+    state.wms = Some(Arc::clone(&wms));
+    (Arc::new(Mutex::new(state)), wms)
+}
+
+fn assert_enter_animation_delivery(delivery: &PendingDelivery, token: u64) {
+    assert_eq!(delivery.target, BinderId(0x1000));
+    assert_eq!(delivery.interface, "android.app.IApplicationThread");
+    assert_eq!(delivery.method, "scheduleEnterAnimationComplete");
+    let mut data = delivery.data.clone();
+    data.set_data_position(0);
+    data.enforce_interface("android.app.IApplicationThread")
+        .expect("delivery interface token");
+    assert_eq!(
+        data.read_strong_binder().expect("delivery token"),
+        Some(BinderId(token))
+    );
+}
+
 fn remote_callback_result(mut delivery: PendingDelivery) -> i32 {
     delivery.data.set_data_position(0);
     delivery
@@ -1134,4 +1175,105 @@ fn client_controller_noop_calls_record_soft_notes_and_checks_permissions() {
         EX_ILLEGAL_STATE,
         "You can only toggle between fullscreen and freeform.",
     );
+}
+
+#[test]
+fn enter_animation_complete_waits_for_first_draw_once_per_resume() {
+    let (state, _wms) = enter_animation_state();
+    let mut service = atms_service(AtmsInterface::ClientController, &state);
+    let token = GUEST_TAG | 0x321;
+
+    let first = resume_result(&mut service, token);
+    assert!(first.deliveries.is_empty(), "the window has not drawn yet");
+    let repeated = resume_result(&mut service, token);
+    assert!(
+        repeated.deliveries.is_empty(),
+        "a repeated report must not arm a second delivery"
+    );
+    let delivered = state.lock().unwrap().activity_drawn(token);
+    assert_eq!(delivered.len(), 1);
+    assert_enter_animation_delivery(&delivered[0], token);
+    assert!(
+        state.lock().unwrap().activity_drawn(token).is_empty(),
+        "only the first draw delivers for this resume"
+    );
+
+    atms_call(&mut service, CLIENT_CONTROLLER, "activityPaused", &[binder(token)]).expect("paused");
+    let second_resume = resume_result(&mut service, token);
+    assert!(second_resume.deliveries.is_empty(), "new resume waits for its draw");
+    atms_call(&mut service, CLIENT_CONTROLLER, "activityPaused", &[binder(token)])
+        .expect("paused before draw");
+    assert!(
+        state.lock().unwrap().activity_drawn(token).is_empty(),
+        "a draw after pause must not deliver"
+    );
+
+    let third_resume = resume_result(&mut service, token);
+    assert!(third_resume.deliveries.is_empty());
+    let delivered = state.lock().unwrap().activity_drawn(token);
+    assert_eq!(delivered.len(), 1);
+    assert_enter_animation_delivery(&delivered[0], token);
+}
+
+#[test]
+fn enter_animation_complete_delivers_at_resume_when_window_already_drawn() {
+    let (state, wms) = enter_animation_state();
+    let mut service = atms_service(AtmsInterface::ClientController, &state);
+    let token = GUEST_TAG | 0x322;
+    let mut params = acos_wm::codec::LayoutParams::application(LOCK_PKG, LOCK_CLASS);
+    params.token = Some(BinderId(token));
+    let added = wms
+        .lock()
+        .unwrap()
+        .add_to_display_as_user(BinderId(0x7001), params, 0)
+        .expect("add activity window");
+    wms.lock()
+        .unwrap()
+        .finish_drawing(added.window, 0)
+        .expect("finish drawing");
+
+    let result = resume_result(&mut service, token);
+    assert_eq!(result.deliveries.len(), 1);
+    assert_enter_animation_delivery(&result.deliveries[0], token);
+}
+
+#[test]
+fn enter_animation_complete_waits_for_a_start_that_is_still_drawing() {
+    let (state, wms) = enter_animation_state();
+    let token = GUEST_TAG | 0x323;
+    {
+        let mut guard = state.lock().unwrap();
+        guard.ensure_activity(token, LOCK_CLASS);
+        let mut transaction = acos_services::atms::ClientTransaction::default();
+        transaction.push(acos_services::atms::ClientTransactionItem::LaunchActivity {
+            activity: LOCK_CLASS.into(),
+        });
+        transaction.push(acos_services::atms::ClientTransactionItem::ResumeActivity);
+        guard.schedule(token, transaction).expect("schedule launch");
+        assert_eq!(
+            guard.lifecycle_of(token),
+            Some(acos_services::atms::ActivityLifecycle::Resumed)
+        );
+    }
+    let mut service = atms_service(AtmsInterface::ClientController, &state);
+    let reported = resume_result(&mut service, token);
+    assert!(
+        reported.deliveries.is_empty(),
+        "the start is still drawing when the resume report arrives"
+    );
+
+    let mut params = acos_wm::codec::LayoutParams::application(LOCK_PKG, LOCK_CLASS);
+    params.token = Some(BinderId(token));
+    let added = wms
+        .lock()
+        .unwrap()
+        .add_to_display_as_user(BinderId(0x7002), params, 0)
+        .expect("add activity window");
+    wms.lock()
+        .unwrap()
+        .finish_drawing(added.window, 0)
+        .expect("finish drawing");
+    let delivered = state.lock().unwrap().activity_drawn(token);
+    assert_eq!(delivered.len(), 1);
+    assert_enter_animation_delivery(&delivered[0], token);
 }

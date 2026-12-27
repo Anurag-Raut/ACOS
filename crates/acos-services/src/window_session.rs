@@ -281,6 +281,8 @@ pub struct WindowSessionService {
     /// Deliveries a window-stack change produced, waiting for
     /// [`ServiceObject::drain_raw_deliveries`].
     window_change_deliveries: Vec<PendingDelivery>,
+    /// The session's activity manager state, told when an activity window draws.
+    atms: Option<Arc<Mutex<crate::atms::AtmsState>>>,
     /// The host's binder-owner table, so the first `addToDisplayAsUser` can
     /// record which app process this session belongs to (stock
     /// `Session.mClientPid`, which AOSP reads from `Binder.getCallingPid`).
@@ -318,9 +320,17 @@ impl WindowSessionService {
             input: None,
             window_changes: None,
             window_change_deliveries: Vec::new(),
+            atms: None,
             owners: None,
             unsupported_notes: Vec::new(),
         }
+    }
+
+    /// Report activity window draws to the session's activity manager.
+    #[must_use]
+    pub fn with_atms(mut self, atms: Arc<Mutex<crate::atms::AtmsState>>) -> Self {
+        self.atms = Some(atms);
+        self
     }
 
     /// The `acos-wm` session this node serves.
@@ -879,6 +889,7 @@ impl ServiceObject for WindowSessionService {
         // released (`notify_window_change` takes the accessibility state).
         let mut stack_change: Option<WindowStackChange> = None;
         let mut performed_drag = false;
+        let mut drawn_activity: Option<u64> = None;
         match code {
             codes::ADD_TO_DISPLAY | codes::ADD_TO_DISPLAY_AS_USER => {
                 // IWindow, LayoutParams (typed), viewVisibility, layerStackId,
@@ -1307,6 +1318,7 @@ impl ServiceObject for WindowSessionService {
                     state
                         .finish_drawing_for(self.session, window.0, seq)
                         .map_err(werr)?;
+                    drawn_activity = state.activity_token_for_window(window.0);
                 }
             }
             codes::PERFORM_DRAG => {
@@ -1469,6 +1481,17 @@ impl ServiceObject for WindowSessionService {
         // window state, so holding it while the sink runs would order the two
         // the other way round (results/handoff/MODA11Y6/README.md §1).
         drop(state);
+        if let Some(token) = drawn_activity {
+            if let Some(atms) = &self.atms {
+                let deliveries = atms
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .activity_drawn(token);
+                if !deliveries.is_empty() {
+                    self.window_change_deliveries.extend(deliveries);
+                }
+            }
+        }
         if performed_drag {
             self.unsupported_notes.push(UnsupportedNote {
                 interface: DESCRIPTOR.to_string(),
@@ -1500,6 +1523,7 @@ pub struct SessionFactory {
     compositor: Option<Arc<Mutex<crate::surface_client::SurfaceState>>>,
     input: Option<input_dispatch::InputHost>,
     window_changes: Option<WindowStackSink>,
+    atms: Option<Arc<Mutex<crate::atms::AtmsState>>>,
 }
 
 impl std::fmt::Debug for SessionFactory {
@@ -1527,7 +1551,13 @@ impl SessionFactory {
             compositor: None,
             input: None,
             window_changes: None,
+            atms: None,
         }
+    }
+
+    /// Report activity window draws to the session's activity manager.
+    pub fn set_atms(&mut self, atms: Arc<Mutex<crate::atms::AtmsState>>) {
+        self.atms = Some(atms);
     }
 
     /// Serve the sessions' `relayout` with a real compositor (W5).
@@ -1576,6 +1606,9 @@ impl SessionFactory {
         }
         if let Some(sink) = &self.window_changes {
             node = node.with_window_changes(sink.clone());
+        }
+        if let Some(atms) = &self.atms {
+            node = node.with_atms(Arc::clone(atms));
         }
         let binder = self.nodes.register(DESCRIPTOR, Box::new(node));
         self.state
