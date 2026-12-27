@@ -1164,7 +1164,7 @@
         assert_eq!(
             ams.start_activity(&intent, 0, 0x2001, 7)
                 .expect("request enable is answered"),
-            START_SUCCESS
+            crate::ams::START_DECLINED_WITH_RESULT
         );
         assert_eq!(ams.pending_activity_results.len(), 1);
         let pending = &ams.pending_activity_results[0];
@@ -1174,6 +1174,13 @@
         );
         assert!(pending.data.is_none());
         assert!(ams.pending_launches.is_empty());
+
+        let mut no_requester = AmsState::new();
+        assert!(matches!(
+            no_requester.start_activity(&intent, 0, 0, -1),
+            Err(ServiceError::IllegalState { .. })
+        ));
+        assert!(no_requester.pending_activity_results.is_empty());
 
         let mut explicit = IntentFacts::explicit("com.example.app", ".Enable");
         explicit.action = Some(crate::modules::bluetooth::ACTION_REQUEST_ENABLE.into());

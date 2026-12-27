@@ -1636,11 +1636,18 @@ public final class FinishHandoffDriver {
             acos_services::ams::START_CAPTURED_BASE
         )));
         assert!(src.contains(&format!(
+            "static final int START_DECLINED_WITH_RESULT = 0x{:08x};",
+            acos_services::ams::START_DECLINED_WITH_RESULT
+        )));
+        assert!(src.contains(&format!(
             "static final int MAX_CAPTURES = {};",
             acos_services::intents::MAX_CAPTURES
         )));
         for needle in [
             "captureSeq = capturedSeq(result);",
+            "declinedWithResult = isDeclinedWithResult(result);",
+            "return unresolvedHostStartResult(false, m.getReturnType());",
+            "return unresolvedHostStartResult(true, m.getReturnType());",
             "finishPendingStart(captureSeq, requester, resultWho);",
             "rp.writeString(resultWho);",
             "ResultTarget target = resolveResultTarget(captureSeq, requestCode);",
@@ -1722,6 +1729,19 @@ public final class ResultRoutingDriver {
         for (Object other : new Object[]{0, 99, -91, base, null}) {
             check(LaunchMain.capturedSeq(other) == 0, "not a capture: " + other);
         }
+        int declined = LaunchMain.START_DECLINED_WITH_RESULT;
+        check(LaunchMain.isDeclinedWithResult(Integer.valueOf(declined)), "declined marker");
+        check(!LaunchMain.isDeclinedWithResult(Integer.valueOf(0))
+                && !LaunchMain.isDeclinedWithResult(Integer.valueOf(base + 1))
+                && !LaunchMain.isDeclinedWithResult(null), "not a declined reply");
+        check(Integer.valueOf(0).equals(
+                LaunchMain.unresolvedHostStartResult(true, int.class)),
+                "declined start must keep START_SUCCESS");
+        check(Integer.valueOf(LaunchMain.START_CANCELED).equals(
+                LaunchMain.unresolvedHostStartResult(false, int.class)),
+                "other unresolved start must be refused");
+        check(LaunchMain.unresolvedHostStartResult(false, void.class) == null,
+                "void unresolved start returns null");
 
         // 1. Two pending starts with one request code: each capture keeps its
         // own requester, whatever order the replies come back in.
