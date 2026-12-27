@@ -12,7 +12,7 @@ ACOS draws app windows with a software canvas. Stock Android throws
 | Option | What works | Speed | Memory for each app | Effort (estimate) | Risk |
 |---|---|---|---|---|---|
 | **Today** | The app crashes. Compose 1.8 and newer does not crash, but loses blur and shadow without a report. | base | base (33 MB private) | 0 | Known gap |
-| **A.** Replay one RenderNode into the software canvas | View apps and Poop Log are correct. **Compose 1.7 layers are wrong:** 5 of 7 test layers were out of view and the other 2 were at the wrong place. | same as today | +0 | 3–4 days | High: wrong pictures with a `pass` |
+| **A.** Replay one RenderNode into the software canvas | View apps and Poop Log are correct. **Compose 1.7 layers are wrong:** a test page with 7 layers showed only 2, both at the wrong place. | same as today | +0 | 3–4 days | High: wrong pictures with a `pass` |
 | **B.** Real hardware windows (RenderThread and software GL) | All pictures are correct | Start +0.25 s | **+70 to +100 MB** | 5–6 weeks | High: **ACOS reported "settled" while an animation still moved** |
 | **C.** B only for the apps that need it | As B | As B, only for these apps | As B, only for these apps | B plus some days | As B. The choice must be made before the window opens. |
 | **D1.** Record the whole window, but not each view | Test page is correct. **Poop Log is wrong:** the scroll clip is lost. | same as today | +0 | – | Rejected |
@@ -125,7 +125,7 @@ scale, blur, shadow. The test uses the real Compose libraries.
 | | Compose 1.7.8 | Compose 1.9.0 |
 |---|---|---|
 | Today | Crash | Blur and shadow missing |
-| A | **2 of 7 layers in view, both at the wrong place** | Blur and shadow missing |
+| A | **Only 2 of 7 layers seen, both at the wrong place** (upper 81 % of the screen checked) | Blur and shadow missing |
 | D2 | 7 of 7 agree with HW (checked by eye) | 7 of 7. 0.000 % above 32 against HW. |
 
 This rules out A. Compose 1.7 moves the canvas, and then the node moves the
