@@ -41,6 +41,7 @@ public class MainActivity extends Activity {
     private HandlerThread readerThread;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private int frameCount;
+    private boolean reuseTried;
     private String lastFrameLog = "";
 
     private final MediaProjection.Callback projectionCallback = new MediaProjection.Callback() {
@@ -214,7 +215,11 @@ public class MainActivity extends Activity {
                 lastFrameLog = line;
                 Log.i(TAG, line + " frame=" + frameCount);
             }
-            setStatus(line);
+            runOnUiThread(() -> {
+                if (!reuseTried) {
+                    status.setText(line);
+                }
+            });
         } catch (Throwable t) {
             Log.i(TAG, "FRAME err=" + errOf(t));
         } finally {
@@ -233,6 +238,7 @@ public class MainActivity extends Activity {
             setStatus("REUSE no-projection");
             return;
         }
+        reuseTried = true;
         ImageReader second = null;
         try {
             second = ImageReader.newInstance(8, 8, PixelFormat.RGBA_8888, 1);

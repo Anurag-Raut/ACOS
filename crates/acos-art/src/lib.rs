@@ -560,9 +560,18 @@ impl ArtRoot {
         Ok(value)
     }
 
-    /// Refuse a stock or older-overlay framework jar before a guest starts.
+    /// Refuse a stock or older-overlay framework jar, or a sysroot without the
+    /// system fonts, before a guest starts.
     pub fn validate_framework_overlay(&self) -> Result<()> {
         let jar = self.framework_overlay_jar();
+        let font = self.sysroot.join("system/fonts/Roboto-Regular.ttf");
+        if !font.is_file() {
+            return Err(Error::Layout(format!(
+                "the sysroot has no system fonts ({} is missing), so no app can start; \
+                 rebuild the sysroot with tools/fetch/art-sysroot.sh --force",
+                font.display()
+            )));
+        }
         match self.framework_overlay()? {
             FrameworkOverlay::V4 => Ok(()),
             FrameworkOverlay::Older(version) => {
@@ -4688,6 +4697,8 @@ mod tests {
         let sysroot = dir.join("sysroot");
         fs::create_dir_all(sysroot.join("system/framework")).unwrap();
         fs::write(sysroot.join("system/framework/framework.jar"), jar).unwrap();
+        fs::create_dir_all(sysroot.join("system/fonts")).unwrap();
+        fs::write(sysroot.join("system/fonts/Roboto-Regular.ttf"), b"font").unwrap();
         ArtRoot {
             repo_root: dir.clone(),
             sysroot,
@@ -4704,6 +4715,11 @@ mod tests {
         );
         assert_eq!(root.framework_overlay().unwrap(), FrameworkOverlay::V4);
         root.validate_framework_overlay().unwrap();
+        fs::remove_file(root.sysroot.join("system/fonts/Roboto-Regular.ttf")).unwrap();
+        let error = root
+            .validate_framework_overlay()
+            .expect_err("a sysroot without fonts must be refused");
+        assert!(error.to_string().contains("no system fonts"), "got {error}");
         let _ = fs::remove_dir_all(&root.repo_root);
     }
 

@@ -207,7 +207,7 @@ rm -f "$OUT" "$WORK/aligned.apk"
 "$APKSIGNER" verify --print-certs "$OUT" | sed 's/^/    /'
 
 log "[$VARIANT] badging:"
-"$AAPT2" dump badging "$OUT" | sed 's/^/    /' | head -n 20
+"$AAPT2" dump badging "$OUT" | sed -n '1,20s/^/    /p'
 log "[$VARIANT] native libs + assets in APK:"
 unzip -l "$OUT" | grep -E "lib/.*\.so|assets/flutter_assets|classes.*\.dex" | awk '{print "    "$1" "$4}'
 log "[$VARIANT] -> $OUT ($(stat -c '%s' "$OUT") bytes)"

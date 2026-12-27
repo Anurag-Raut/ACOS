@@ -146,7 +146,7 @@ log "signing"
 
 log "verifying"
 "$APKSIGNER" verify --verbose "$OUT" >/dev/null
-"$AAPT2" dump badging "$OUT" | sed 's/^/    /' | head -n 8
+"$AAPT2" dump badging "$OUT" | sed -n '1,8s/^/    /p'
 log "-> $OUT ($(stat -c '%s' "$OUT") bytes)"
 
 rm -rf "$WORK"
