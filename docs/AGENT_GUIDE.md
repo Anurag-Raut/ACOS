@@ -2791,8 +2791,16 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   the broker's `view.setVisibility` changes no engine state. Its reply reports
   `engineApplied: false` and `engineVisibility: "unchanged"` (never echoes the request as
   applied). `document.visibilityState` stays `visible`, `visibilitychange` never fires, and
-  JS timers are not throttled; page lifecycle freeze/resume is not emulated (the pinned
-  engine leaves its compositor stuck after `Page.setWebLifecycleState` frozen/active).
+  JS timers are not throttled. The pinned `chrome-headless-shell` 157.0.8103.78 has no CDP
+  command that changes page visibility: `Page.setWebLifecycleState` accepts only
+  `frozen`/`active` (`hidden` fails with `Unidentified lifecycle state`), leaves
+  `document.visibilityState` `visible`, dispatches no `visibilitychange` and did not stop
+  `setInterval`; `Emulation.setFocusEmulationEnabled` changes focus only;
+  `Target.createTarget` `hidden`/`background`/`focus` options, `Page.bringToFront` and
+  `Target.activateTarget` leave `document.visibilityState` `visible`. The engine also runs
+  with `--disable-background-timer-throttling`. Page lifecycle freeze/resume is not
+  emulated (the pinned engine leaves its compositor stuck after
+  `Page.setWebLifecycleState` frozen/active).
 
 * **Started services run like AOSP's `ActiveServices`; a few things are reported, not modelled.**
   `Context.startService` / `startForegroundService` to a service of any installed package

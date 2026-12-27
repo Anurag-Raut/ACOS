@@ -5154,9 +5154,12 @@ impl View {
     // --- v1.1: visibility, settings, engine scroll -------------------------
 
     /// `view.setVisibility`: the provider stops pulling frames while hidden.
-    /// `Page.setWebLifecycleState` frozen/active is not used because the pinned
-    /// engine leaves its compositor stuck after the transition (measured: Joplin's
-    /// startup hide/show blanked every later frame).
+    /// The pinned headless shell has no command that changes page visibility:
+    /// `Page.setWebLifecycleState` accepts only `frozen`/`active`, leaves
+    /// `document.visibilityState` `visible` and timers running, and leaves the
+    /// compositor stuck after the transition (measured: Joplin's startup
+    /// hide/show blanked every later frame); focus and target options change
+    /// focus only.
     pub fn set_visibility(&self, visible: bool, window_visible: bool) -> Result<()> {
         let _ = (visible, window_visible);
         Ok(())
