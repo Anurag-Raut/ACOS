@@ -792,7 +792,7 @@ A step is a **one-key map**. Valid keys:
 | `set_density` | `density_dpi` (72..1000) — live display density on ART: updates `Configuration.densityDpi`, `DisplayMetrics`/`density`, density-dependent dp resources, `screenWidthDp`/`screenHeightDp`/`smallestScreenWidthDp` and `screenLayout`. Activities declaring `android:configChanges="density\|screenSize\|smallestScreenSize\|screenLayout"` get `onConfigurationChanged`; others relaunch with state restored. Refused (`UNSUPPORTED_ANDROID_API`) when a secondary process is in the foreground. Also `service_ctl: {module: ui, op: set_density, args: {density_dpi: 320}}`. |
 | `set_time` | `timestamp` (RFC 3339 UTC), optional `timezone` — sets the per-session guest wall clock and/or time zone on ART through `system.time` (`real`, hot): attaches the module live when detached, applies `set_timezone {tz}` when given, then `set_time {timestamp_ms}`; guest-side failure refuses the step (`GUEST_TIME_FAILED`, `INVALID_ARGUMENT`). See the time-zone and guest-clock note below. |
 | `service_ctl` | `module`, `op` (`attach`/`detach`/a module control op), optional `profile`+`config` (attach), `args` (control arguments), `expect` (a JSON subset the reply must contain — this is what makes the op an assertion) |
-| `dev_server` | `op` (`start`\|`edit`\|`wait_serves`\|`fast_refresh`\|`reload`\|`dev_menu`\|`stop`) — drives a run-owned host Metro server for a React Native dev loop (`needs_env: [pasta, metro]`); `start` copies `project`, opens the relay host-loopback opt-in (`expose_to_guest`, default `true`), optionally writes the app's `debug_http_host = localhost:<port>` before the guest boots (`debug_http_host: true`, must precede `launch`), and waits for `/status`; `edit` edits only the copy; `fast_refresh` (default) waits for Metro to serve the edit for `/hot` delivery; `reload` sends best-effort `POST /reload`; `dev_menu` opens the RN dev menu without a shake (Metro `/message` broadcast `devMenu`; fails when no React Native app is connected, or when the peer probe could not tell); `stop` terminates Metro and deletes the copy (also enforced automatically on every exit path, failure, or timeout) |
+| `dev_server` | `op` (`start`\|`edit`\|`wait_serves`\|`fast_refresh`\|`reload`\|`dev_menu`\|`stop`) — drives a run-owned host Metro server for a React Native dev loop (`needs_env: [pasta, metro]`); `start` copies `project`, opens the relay host-loopback opt-in (`expose_to_guest`, default `true`; `expose_ports` adds more host ports to open before launch), optionally writes the app's `debug_http_host = localhost:<port>` before the guest boots (`debug_http_host: true`, must precede `launch`), and waits for `/status`; `edit` edits only the copy; `fast_refresh` (default) waits for Metro to serve the edit for `/hot` delivery; `reload` sends best-effort `POST /reload`; `dev_menu` opens the RN dev menu without a shake (Metro `/message` broadcast `devMenu`; fails when no React Native app is connected, or when the peer probe could not tell); `stop` terminates Metro and deletes the copy (also enforced automatically on every exit path, failure, or timeout) |
 | `assert_js_error` | the React Native JS error (redbox / LogBox / `ExceptionsManager`) in scope: `name` (exact), `message` (substring), `file` (frame file suffix) + `line`, `symbolicated`; or `none: true` (no error, e.g. after a fix + reload — usually with `since_previous_step: true`, or `since_last_js_assert: true` when the fix spans several steps); or `bundle_unreachable: true`. Optional `timeout_ms` (counted from the start of the step, its first log fetch included) waits until the whole assertion holds, source frame included; no read starts after it, and evidence completed later never passes the step (without it, one read). An unreachable bundle fails a JS-error assertion as `BUNDLE_UNREACHABLE` (blocked), never as a JS fail. When the screen and a log line fetched after it was read disagree on whether the bundle failure or the JS error came last, every form fails with `order unknown` (`ASSERTION_FAILED`); with `timeout_ms` the step reads again first. A blank/placeholder (non-meaningful) frame is no screen evidence: `none: true` never passes on it (`NO_FRESH_FRAME`; with `timeout_ms` the step reads again first), while log evidence is judged as usual |
 | `assert_tree` | `record: <label>` (remember the UI tree node count) or `not_grown_since: <label>` (assert node count `<=` the recorded count so a stale/doubled root fails), optional `timeout_ms`, `settle` |
 | `call_activity_method` | only for debuggable, source-owned builds with an injected hook |
@@ -1930,7 +1930,8 @@ Rules and lifecycle guarantees:
   scratch, hard-links `node_modules` (from `node_modules:`, `$ACOS_METRO_NODE_MODULES`,
   or `.cache/rn-0.81.4/jsproject/node_modules`), refuses an already-busy `port`,
   opens the relay's host-loopback opt-in (`expose_to_guest`, default `true` — the
-  `adb reverse` equivalent) before the ART guest starts, and waits until
+  `adb reverse` equivalent; `expose_ports` opens additional host ports before the
+  guest starts) before the ART guest starts, and waits until
   `GET /status` answers `packager-status:running`. `op: edit` edits only the copy
   via atomic rename and fails if `find` is absent (never a silent no-op) or if
   `file` escapes the project / touches `node_modules`.
@@ -2558,9 +2559,10 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   names; `telemetry` expands to the Crashlytics, Firebase logging,
   Google Analytics and Mixpanel hosts, and `acos_net status` reports the active
   names, their count and `lookups_refused`. It is **by name only**: direct IP
-  connections, cached answers, other DNS paths and pages in a `WebView` (the
-  Host browser resolves their names) are not blocked, and unknown config keys are
-  refused. `network: real` sends real telemetry from release builds; use this
+  connections, cached answers and other DNS paths are not blocked. Unknown
+  config keys are refused. WebView page DNS also uses the Session `dnsproxyd`
+  through the per-Session proxy. The same block list and offline fault apply
+  to pages. `network: real` sends real telemetry from release builds. Use this
   preset (or add your own names) when the app must not reach those hosts.
   With the `network` module off the session is
   an airplane-mode device: apps holding `INTERNET` get a private netns with only
@@ -2697,41 +2699,44 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   same connection's greeting) still works. `view.create` accepts an optional
   `javascriptInterfaces` object (`{name: [method,…]}`) so pre-registered
   interfaces are installed on the new document before the first popup page or
-  initial navigation runs. `view.create` also accepts `loopbackIntercepts: true`,
-  which the provider sends: loopback `http` requests (`127.0.0.1`, `localhost`,
-  `::1`) are paused and answered by the provider's `req.intercept` handler,
-  which fetches them inside the guest network namespace with a raw HTTP/1.1
-  socket. With `network: real` and the host port closed, the request fails with
-  `net::ERR_CONNECTION_REFUSED` (no fallback to the Host engine network). When
-  the `network` module is off (only `lo` is up), a failed guest connect returns
-  `action: continue` so the engine fetches the loopback URL directly. Without
-  this flag the broker lets the engine request loopback URLs directly.
+  initial navigation runs. The broker still accepts `loopbackIntercepts: true`
+  on `view.create` for older providers; the current provider does not send it
+  and does not intercept loopback page requests.
 
   A WebView page follows the Session network rules for HTTP(S), WebSocket and
   DNS: the shared broker runs a per-Session SOCKS5 proxy and gives every
-  Session Chromium context its own `proxyServer` (`Target.createBrowserContext`).
-  Loopback URLs keep Chromium's default direct bypass unless a deny-list rule
-  targets loopback (`localhost`, `127.0.0.1`/`::1`, `*.localhost`, or a matching
-  IPv4 suffix); only then does the context set `proxyBypassList: "<-loopback>"`
-  so the rule applies. With `network: off`, non-loopback connections fail
-  before connect (the page gets an `error` event) and the Session's
-  `unsupported.jsonl` gets a `kind: webview_network_block` record; loopback
-  (`localhost`, `127.0.0.0/8`, `::1`) stays allowed and uses the provider
-  loopback intercept as before. A `network` deny-list entry (exact host or
-  `*.` wildcard) blocks matching hosts before resolution with reason
-  `block_list`. With `network: real`, the proxy resolves names and connects
-  through the per-Session egress helper inside the Session network namespace;
-  a missing helper fails closed with reason `egress_unavailable`. When the
-  proxy's name resolution fails, the page sees `net::ERR_NAME_NOT_RESOLVED`
-  instead of Chromium's generic SOCKS failure code. WebRTC
-  non-proxied UDP is disabled in the engine
+  Session Chromium context its own `proxyServer` (`Target.createBrowserContext`)
+  and `proxyBypassList: "<-loopback>"`, so Chromium sends loopback requests
+  through the proxy too, never directly from the engine. With `network: off`,
+  non-loopback connections fail before connect (the page gets an `error`
+  event) and the Session's `unsupported.jsonl` gets a `kind:
+  webview_network_block` record; loopback (`localhost`, `*.localhost`,
+  `127.0.0.0/8`, `::1`, `0.0.0.0`/`::`) stays allowed but connects inside the
+  Session guest network namespace through a loopback-only egress helper, so it
+  reaches a guest server and never the Host. In `off` mode names are not
+  resolved, so a name that would resolve to loopback (`localtest.me`) is
+  refused. A `network` deny-list entry (exact host or `*.` wildcard) blocks
+  matching hosts before resolution with reason `block_list`. With `network:
+  real`, the proxy resolves names through the Session `dnsproxyd` (the same
+  resolver, block list and offline fault as app `HttpURLConnection`), so
+  `localtest.me` resolves and reaches the guest loopback; every connection
+  dials through the Session egress helper inside the Session network namespace.
+  The egress helper is requested from `acos-netd` on the first page
+  connection, not at launch. Host loopback is reachable only through an
+  explicit Host port opt-in (`hostport`, `dev_server`, Metro or `adb reverse`):
+  `off` mode connects to the opted-in Host port directly and `real` mode uses
+  the Session network forwarder; without an opt-in a Host server is never
+  reached. A missing or exited helper fails closed with reason
+  `egress_unavailable` and the page sees `net::ERR_CONNECTION_REFUSED`;
+  proxy name-resolution failures report `net::ERR_NAME_NOT_RESOLVED`, and
+  block or `off` failures keep their recorded reason. WebRTC non-proxied UDP
+  is disabled in the engine
   (`--force-webrtc-ip-handling-policy=disable_non_proxied_udp`); UDP
   association attempts are refused and recorded with reason `webrtc_udp`.
   Two Sessions on one engine keep separate proxies and rules. Broker attach
   lines without a `network` field (older callers) stay unrestricted. DNS
-  queries are never made for a blocked host; with `network: real` names resolve
-  through the Host resolver before the helper dials the address in the Session
-  namespace.
+  queries are never made for a blocked host. An attached `webview` follows
+  `network: off`, including `gms: microg`.
 
   A WebView page that changes DOM, CSS or JS without a guest frame post (for
   example a dev-server WebSocket live reload) reports a `damage` WebAPI event
@@ -2865,8 +2870,8 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   wallpaper chooser. Guest FPCR trap bits `#0x700`
   can map to host MXCSR unmasked bits and crash SwiftShader with `FPE_FLTINV`;
   an app that sets them (for example a camera light-meter preview) can fail.
-  The network module's DNS block list is by name only, and WebView page
-  WebSocket handshakes and Host-browser DNS still use the Host network.
+  The network module's DNS block list is by name only. WebView WebRTC UDP is
+  disabled rather than routed through the Session network.
   Compose text semantics have no `android.text.Layout`, so they get no
   paragraph or link boxes in the live view.
 
