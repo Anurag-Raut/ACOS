@@ -1719,8 +1719,16 @@ impl Peer {
         // with the *caller's* identity, exactly as the kernel would deliver it.
         // The relay is the peer's, but the sender is not: the caller's uid and
         // pid come from its own connection, so a guest -> guest call reports the
-        // real caller and not `system_server`.
+        // real caller and not `system_server`. Each guest has its own PID
+        // namespace, so the target must see the caller's namespace-local pid
+        // (the value its driver wrote in the request), not the host pid in the
+        // process record; `AttributionSource` compares the two inside the target.
         let (caller_euid, caller_pid) = self.caller_identity(tag, frame);
+        let delivered_pid = if frame.sender_pid != 0 {
+            frame.sender_pid
+        } else {
+            caller_pid.max(0) as u32
+        };
         let base = Frame {
             ty: F_TXN,
             seq,
@@ -1729,7 +1737,7 @@ impl Peer {
             target: u64::from(wire),
             ..Default::default()
         }
-        .sent_by(caller_pid.max(0) as u32, caller_euid);
+        .sent_by(delivered_pid, caller_euid);
         (owner, frame_from_parcel(F_TXN, &base, &exported))
     }
 
