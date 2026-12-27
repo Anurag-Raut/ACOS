@@ -1506,3 +1506,41 @@ fn two_owners_with_same_buffer_id_keep_separate_cached_buffers() {
         assert_eq!(first_pixel(&s, handle_c), yellow);
     }
 }
+
+#[test]
+fn an_empty_synchronous_transaction_delivers_its_top_level_callback() {
+    let mut host = ServiceHost::new();
+    let (_pool, state) = compositor_client::install_full(&mut host, DisplayDescriptor::reference());
+    let sf = composer(&mut host);
+    let listener = host.register_aux(ITRANSACTION_LISTENER);
+    let callback = CallbackId { id: 49, kind: 1 };
+
+    let mut parcel = transaction_parcel(
+        &[],
+        &[0, 0, 0, 0, 0, 1],
+        &[(listener, vec![callback])],
+        1,
+    );
+    transact(&mut host, sf, SET_TRANSACTION_STATE, 0, &mut parcel)
+        .expect("empty synchronous transaction");
+
+    let deliveries = host.take_deliveries();
+    assert_eq!(deliveries.len(), 1, "one completion callback for the listener");
+    let completed = find_completed(&deliveries, listener);
+    let mut stats = completed.data.clone();
+    stats
+        .enforce_interface(ITRANSACTION_LISTENER)
+        .expect("token");
+    assert_eq!(stats.read_int32().expect("ListenerStats marker"), 1);
+    assert_eq!(stats.read_int32().expect("TransactionStats count"), 1);
+    assert_eq!(stats.read_int32().expect("TransactionStats marker"), 1);
+    assert_eq!(stats.read_int32().expect("CallbackId count"), 1);
+    assert_eq!(stats.read_int32().expect("CallbackId marker"), 1);
+    assert_eq!(stats.read_int64().expect("callback id"), 49);
+    assert_eq!(stats.read_int32().expect("callback type"), 1);
+    assert_eq!(stats.read_int64().expect("latch time"), -1);
+    assert!(!stats.read_bool().expect("present fence"));
+    assert_eq!(stats.read_int32().expect("SurfaceStats count"), 0);
+    assert_eq!(stats.data_avail(), 0);
+    assert_eq!(score_state(&state).transactions_decoded, 1);
+}

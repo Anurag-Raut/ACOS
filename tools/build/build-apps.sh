@@ -682,6 +682,11 @@ build_apk a11y-target
 # delegate-composed description) so the published accessible name is pinned to
 # AccessibilityNodeInfo's.
 build_apk a11y-names-probe
+# http-legacy-probe/http-legacy-missing (CTS item 1): `<uses-library>` resolves
+# org.apache.http.legacy into ApplicationInfo.sharedLibraryInfos/Files and the
+# class loader; the negative fixture declares no library and must not see it.
+build_apk http-legacy-probe
+build_apk http-legacy-missing
 # egl-probe (GLSPIKE4): raw EGL14/EGL15 diagnostic against the guest GLES provider.
 build_apk egl-probe
 

@@ -217,9 +217,10 @@ static int bpp_for(int format) {
         case 3:    /* RGB_888 */
         case 5:    /* BGRA_8888 */
         case 0x15: /* RGBA_1010102 */
-        case 0x16: /* RGBA_F16 */
-        case 0x2b: /* RGBA_1010108 */
+        case 0x2b: /* RGBA_1010102 */
             return 4;
+        case 0x16: /* RGBA_F16 (4 x 16-bit channels) */
+            return 8;
         case 4:    /* RGB_565 */
             return 2;
         case HAL_PIXEL_FORMAT_BLOB:

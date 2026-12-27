@@ -2059,7 +2059,17 @@ impl ServiceObject for InputService {
                 Vec::new()
             }
             "isInTabletMode" | "isMicMuted" => vec![Value::Int(0)],
-            "cancelCurrentTouch" => Vec::new(),
+            "cancelCurrentTouch"
+            | "setPointerIconType"
+            | "setCustomPointerIcon"
+            | "requestPointerCapture"
+            | "pilferPointers"
+            | "addPortAssociation"
+            | "removePortAssociation"
+            | "addUniqueIdAssociation"
+            | "removeUniqueIdAssociation"
+            | "tryPointerSpeed"
+            | "registerTabletModeChangedListener" => Vec::new(),
             _ => {
                 return Err(ServiceError::UnsupportedAndroidApi {
                     interface: interface.to_string(),

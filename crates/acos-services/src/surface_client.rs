@@ -61,7 +61,7 @@
 //!   `frametimestamps_previousrelease` flag **off** (its writer has one
 //!   `uint64` then the fence bool), so the callback stats match that shape.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd, RawFd};
 use std::sync::{Arc, Mutex};
 
@@ -2291,6 +2291,7 @@ pub fn apply_transaction_state(
     s.transactions_decoded += 1;
     let latch_time = now_ns();
     let dbg = std::env::var_os("ACOS_W5_BUF").is_some();
+    let mut delivered: HashSet<(u64, i64)> = HashSet::new();
     for composer in &transaction.composers {
         let handle = composer.surface.map_or(0, |handle| handle.0);
         let before = s.layers.get(&handle).map(CompositeInputs::of);
@@ -2299,11 +2300,29 @@ pub fn apply_transaction_state(
             composer,
             transaction.desired_present_time,
             latch_time,
-            &transaction.listener_callbacks,
+            &mut delivered,
         );
         if s.layers.get(&handle).map(CompositeInputs::of) != before {
             s.raise_revision();
         }
+    }
+    for listener in &transaction.listener_callbacks {
+        if listener.listener.is_null() {
+            continue;
+        }
+        let callback_ids: Vec<CallbackId> = listener
+            .callback_ids
+            .iter()
+            .copied()
+            .filter(|cb| delivered.insert((listener.listener.0, cb.id)))
+            .collect();
+        if callback_ids.is_empty() {
+            continue;
+        }
+        s.deliveries.push(on_empty_transaction_completed_delivery(
+            listener.listener,
+            &callback_ids,
+        ));
     }
     for &(token, id) in &transaction.uncached_buffers {
         if id != 0 {
@@ -2492,7 +2511,7 @@ fn apply_layer_state(
     layer: &LayerState,
     _desired_present_time: i64,
     latch_time: i64,
-    top_level_listeners: &[ListenerCallbacks],
+    delivered: &mut HashSet<(u64, i64)>,
 ) {
     let Some(handle) = layer.surface.filter(|h| !h.is_null()) else {
         return;
@@ -2673,7 +2692,7 @@ fn apply_layer_state(
     // by `(listener, id)`, so collapse duplicates before queueing; otherwise a
     // synchronous transaction would fire the same callback twice.
     let mut callbacks: Vec<ListenerCallbacks> = Vec::new();
-    for group in layer.listeners.iter().chain(top_level_listeners.iter()) {
+    for group in &layer.listeners {
         if let Some(existing) = callbacks.iter_mut().find(|c| c.listener == group.listener) {
             for cb in &group.callback_ids {
                 if !existing.callback_ids.contains(cb) {
@@ -2897,6 +2916,9 @@ fn apply_layer_state(
                     .collect::<Vec<_>>(),
                 handle.0
             );
+        }
+        for cb in &listener.callback_ids {
+            delivered.insert((listener.listener.0, cb.id));
         }
         state.deliveries.push(on_transaction_completed_delivery(
             listener.listener,
@@ -3530,6 +3552,39 @@ fn on_release_buffer_delivery(
         interface: TRANSACTION_LISTENER_DESCRIPTOR.into(),
         code: listener_codes::ON_RELEASE_BUFFER,
         method: "onReleaseBuffer".into(),
+        data,
+    }
+}
+
+/// Build `onTransactionCompleted(ListenerStats)` for a top-level listener with
+/// no layer state, matching `TransactionCallbackInvoker::addEmptyTransaction`:
+/// one `TransactionStats` with the callback ids, `latchTime = -1` and no
+/// `SurfaceStats` (the synchronous `Instrumentation` empty transaction).
+fn on_empty_transaction_completed_delivery(
+    target: BinderId,
+    callback_ids: &[CallbackId],
+) -> PendingDelivery {
+    let mut data = Parcel::new();
+    data.write_interface_token(TRANSACTION_LISTENER_DESCRIPTOR)
+        .ok();
+    data.write_int32(1);
+    data.write_int32(1);
+    data.write_int32(1);
+    data.write_int32(callback_ids.len() as i32);
+    for cb in callback_ids {
+        data.write_int32(1);
+        data.write_int64(cb.id);
+        data.write_int32(cb.kind);
+    }
+    data.write_int64(-1);
+    data.write_bool(false);
+    data.write_int32(0);
+    data.set_data_position(0);
+    PendingDelivery {
+        target,
+        interface: TRANSACTION_LISTENER_DESCRIPTOR.into(),
+        code: listener_codes::ON_TRANSACTION_COMPLETED,
+        method: "onTransactionCompleted".into(),
         data,
     }
 }
@@ -4681,7 +4736,7 @@ mod yuv_tests {
             }),
             ..LayerState::default()
         };
-        apply_layer_state(state, &layer, 0, 0, &[]);
+        apply_layer_state(state, &layer, 0, 0, &mut std::collections::HashSet::new());
     }
 
     fn state() -> SurfaceState {

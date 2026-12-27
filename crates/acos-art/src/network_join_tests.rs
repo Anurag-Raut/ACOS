@@ -197,6 +197,8 @@ fn secondary_command_joins_primary_network_only_when_network_is_real() {
         app_label: (0, String::new()),
         activity_label: (0, String::new()),
         activity_target: String::new(),
+        shared_library_infos: String::new(),
+        shared_library_files: String::new(),
         out_dir: run_root.join("out"),
         run_root: run_root.clone(),
     };

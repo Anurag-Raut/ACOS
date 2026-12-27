@@ -8637,6 +8637,7 @@ public final class LaunchMain {
                 "register_com_android_internal_os_ClassLoaderFactory",
                 "register_android_util_Log",
                 "register_android_util_EventLog",
+                "register_android_util_jar_StrictJarFile",
                 "register_android_os_Debug",
                 "register_android_os_SystemProperties",
                 "register_android_os_SystemClock",
@@ -9047,11 +9048,73 @@ public final class LaunchMain {
         String appMeta = System.getenv("ACOSLAUNCH_APP_META");
         if (appMeta != null) ai.metaData = metaBundle(appMeta);
         applySplitAppInfo(ai);
+        applySharedLibraryAppInfo(ai);
         set(ai, "compileSdkVersion", 34);
         set(ai, "appComponentFactory", "android.app.AppComponentFactory");
         set(ai, "enabled", Boolean.TRUE);
         set(ai, "enabledSetting", 0);
         return ai;
+    }
+
+    static void applySharedLibraryAppInfo(ApplicationInfo ai) throws Throwable {
+        String rawFiles = System.getenv("ACOSLAUNCH_SHARED_LIBRARY_FILES");
+        if (rawFiles != null && rawFiles.length() > 0) {
+            set(ai, "sharedLibraryFiles", rawFiles.split(":", -1));
+        }
+        String raw = System.getenv("ACOSLAUNCH_SHARED_LIBRARY_INFOS");
+        if (raw == null || raw.length() == 0) return;
+        String[] entries = raw.split(";", -1);
+        if (entries.length < 1) return;
+        int topCount = Integer.parseInt(entries[0]);
+        Class<?> sliCls = Class.forName("android.content.pm.SharedLibraryInfo");
+        Class<?> vpCls = Class.forName("android.content.pm.VersionedPackage");
+        java.lang.reflect.Constructor<?> vpCtor =
+                vpCls.getDeclaredConstructor(String.class, long.class);
+        vpCtor.setAccessible(true);
+        java.lang.reflect.Constructor<?> ctor = sliCls.getDeclaredConstructor(
+                String.class, String.class, java.util.List.class, String.class,
+                long.class, int.class, vpCls, java.util.List.class, java.util.List.class,
+                boolean.class);
+        ctor.setAccessible(true);
+        java.lang.reflect.Method addDep = sliCls.getDeclaredMethod("addDependency", sliCls);
+        addDep.setAccessible(true);
+        int count = entries.length - 1;
+        Object[] infos = new Object[count];
+        String[][] split = new String[count][];
+        java.util.HashMap<String, Object> byName = new java.util.HashMap<String, Object>();
+        for (int i = 0; i < count; i++) {
+            String[] f = entries[i + 1].split("\\|", -1);
+            split[i] = f;
+            String name = f[0];
+            String path = f[1].length() == 0 ? null : f[1];
+            String pkgName = f[2].length() == 0 ? null : f[2];
+            long version = Long.parseLong(f[3]);
+            int type = Integer.parseInt(f[4]);
+            Object declaring = null;
+            if (f[5].length() > 0) {
+                declaring = vpCtor.newInstance(f[5], Long.valueOf(Long.parseLong(f[6])));
+            }
+            java.util.List<Object> deps = null;
+            if (f[8].length() > 0) deps = new java.util.ArrayList<Object>();
+            boolean isNative = "1".equals(f[7]);
+            Object info = ctor.newInstance(
+                    path, pkgName, (java.util.List<?>) null, name,
+                    Long.valueOf(version), Integer.valueOf(type), declaring,
+                    (java.util.List<?>) null, deps, Boolean.valueOf(isNative));
+            infos[i] = info;
+            byName.put(name, info);
+        }
+        for (int i = 0; i < count; i++) {
+            String depNames = split[i][8];
+            if (depNames.length() == 0) continue;
+            for (String depName : depNames.split(",")) {
+                Object dep = byName.get(depName);
+                if (dep != null) addDep.invoke(infos[i], dep);
+            }
+        }
+        java.util.ArrayList<Object> top = new java.util.ArrayList<Object>();
+        for (int i = 0; i < topCount && i < count; i++) top.add(infos[i]);
+        set(ai, "sharedLibraryInfos", top);
     }
 
     static void applySplitAppInfo(ApplicationInfo ai) throws Throwable {
@@ -9692,6 +9755,8 @@ public final class LaunchMain {
         java.lang.reflect.Array.set(modes, 0, mode);
         setField(cls, info, "supportedModes", modes);
         setField(cls, info, "logicalDensityDpi", DENSITY_DPI);
+        setField(cls, info, "physicalXDpi", (float) DENSITY_DPI);
+        setField(cls, info, "physicalYDpi", (float) DENSITY_DPI);
         setField(cls, info, "state", 2);
         setField(cls, info, "colorMode", 0);
         setField(cls, info, "installOrientation", 0);
