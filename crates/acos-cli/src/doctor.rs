@@ -553,7 +553,7 @@ fn check_install_framework_overlay(sysroot: &Path) -> Check {
     match acos_art::framework_overlay_at(&jar) {
         Ok(acos_art::FrameworkOverlay::V4) => Check::ok(
             "install_framework_overlay",
-            format!("v3 ({})", jar.display()),
+            format!("v4 ({})", jar.display()),
         ),
         Ok(acos_art::FrameworkOverlay::Older(version)) => Check::fail(
             "install_framework_overlay",

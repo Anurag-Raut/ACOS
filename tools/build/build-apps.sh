@@ -536,6 +536,8 @@ if [ -n "${ACOS_APP_ONLY:-}" ]; then
             build_media_playback_probe targeted
         elif [ "$app" = "camerax-probe" ]; then
             "$ROOT/tools/build/build-camerax-probe.sh"
+        elif [ "$app" = "compose-layer-probe" ]; then
+            "$ROOT/tools/build/build-compose-layer-probe.sh"
         elif [ "$app" = "time-probe" ]; then
             build_time_probe
         elif [ "$app" = "split-lab" ]; then
@@ -727,6 +729,13 @@ elif [ -z "${ACOS_BUILD_ONLY:-}" ] && [ -d "$ROOT/.cache/maven-camerax" ]; then
     "$ROOT/tools/build/build-camerax-probe.sh"
 elif [ -z "${ACOS_BUILD_ONLY:-}" ]; then
     echo "build-apps: skipping camerax-probe (.cache/maven-camerax not present; run tools/fetch/fetch-camerax-deps.sh)"
+fi
+if [ "${ACOS_BUILD_ONLY:-}" = "compose-layer-probe" ]; then
+    "$ROOT/tools/build/build-compose-layer-probe.sh"
+elif [ -z "${ACOS_BUILD_ONLY:-}" ] && [ -d "$ROOT/.cache/maven-compose" ]; then
+    "$ROOT/tools/build/build-compose-layer-probe.sh"
+elif [ -z "${ACOS_BUILD_ONLY:-}" ]; then
+    echo "build-apps: skipping compose-layer-probe (.cache/maven-compose not present; run tools/build/build-compose-layer-probe.sh)"
 fi
 # MPROC4: the two-process pair (proc-a starts/binds components of proc-b).
 build_apk proc-a

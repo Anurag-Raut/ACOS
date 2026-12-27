@@ -247,3 +247,29 @@ All rows below are **live** measurements from the multi-activity fixture (Back f
 | `layer_state_t::eFlagsChanged = 0x40` carries `flags`/`mask`; `flags & eLayerHidden (0x01)` means "not in the visible set". The image sends it for a stopped/hidden surface (`what=0x48` = `eFlagsChanged|eAlphaChanged` with `flags=0x1 mask=0x1` for the app's own surface controls) | `layer_state_t` flags enum (`eLayerHidden = 0x01`), `Layer::setFlags`; writer `LayerState.cpp:107` (flags/mask) | live: `ACOSC1 txn-layer handle=0x1001006 layer=4102 what=0x48 flags=0x1 mask=0x1 buffer=none reparent=None` (and `flags=0x2` = `eLayerOpaque` for the window surface at destroy) | `w42_layer_lifetime.rs::hidden_layer_is_not_drawn_until_it_is_shown_again` |
 | `eReparent = 0x8000` carries the **second** nullable `SurfaceControl` on the wire (`relativeLayerSurfaceControl` is the first, `parentSurfaceControlForChild` the second); `SurfaceControl::destroy()` applies `reparent(null)` before dropping the handle. A null parent on a **window-surface** layer (one the WMS placed) therefore means destroy; on a plain client layer it is a detach to the display root | `LayerState.cpp:116` (write order), `:224` (read), `:580` (`eReparent` merge); `SurfaceControl::destroy` (`Transaction().reparent(mHandle, nullptr)`) | not sent on this destroy path (measured); the decode is pinned by the transaction builder in the test | `w42_layer_lifetime.rs` (`write_nullable_surface_control` + `reparent: Some(None)`) |
 | `IWindowSession.relayout`'s 5th int is the client root's `View.getVisibility()` (`VISIBLE 0`, `INVISIBLE 4`, `GONE 8`); a `GONE` window surface is hidden in the same transaction, `VISIBLE` shows it again | `ViewRootImpl.relayoutWindow` → `IWindowSession.relayout(..., viewVisibility, ...)`; `WMS.relayoutWindow` | ACOS reads it now and maps it to `eLayerHidden` (both `relayout` and `relayoutAsync`) | `window_session_api34.rs` (wire order), `W42.md` §4 |
+
+## libhwui window replay (2026-12-27): private functions, and how to add a build
+
+`crates/acos-art/shim/window_replay.c` calls private functions of the image's `libhwui.so`. Its table `kHwuiAbis` has one row per build ID. At the first use the shim compares the build ID of the loaded library and the first 8 bytes of each function. One difference refuses the whole row.
+
+| Row | Image |
+|---|---|
+| `428825c8c10bbbc19334086c16db5553` | `system-images;android-34;google_apis;x86_64` |
+
+To add a build:
+
+1. Run `python3 tools/build/hwui-abi-row.py <libhwui.so>`. It reads the symbols in `.gnu_debugdata` and prints the build ID and the 16 functions. If a symbol is missing, the build inlined the function, and the replay cannot support that build without a code change.
+2. Read the field offsets from the disassembly:
+
+| Field | Where to read it |
+|---|---|
+| `node_size` | `RenderNode::prepareTreeImpl`: the width and height that it compares with the texture limit |
+| `node_layer` | `RenderNode::setLayerSurface`: the pointer that receives the new `SkiaLayer` |
+| `context_thread`, `context_pipeline` | `CanvasContext` constructor: where it stores the `RenderThread` argument and the pipeline pointer |
+| `vtable_create_layer`, `vtable_pin_images` | `RenderNode::prepareTreeImpl`, which has both callers inline: the two virtual calls on the pointer at `context_pipeline` |
+| `surface_size` | `SkSurface_Raster` constructor: where it stores the width and height of the image info |
+| `canvas_sk` | `SkiaCanvas` methods: the `SkCanvas*` that each draw call loads |
+
+3. Check the `struct tree_info` layout against `RenderNode::prepareTree` and `AnimatorManager::animateCommon` of the new build.
+4. Add the row. Run `python3 tools/build/hwui-abi-row.py --check <libhwui.so>` and `cargo test -p acos-art --test window_replay_native`.
+5. Build the sysroot again, and run the scenarios `render-node-*` and `compose-layers-*`. They compare pixel hashes that were checked against the API 34 emulator.

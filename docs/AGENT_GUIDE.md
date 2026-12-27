@@ -2793,14 +2793,33 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   `PROTECTED_BROADCAST_LIST_UNAVAILABLE` and the `reason`. Run `acos doctor` and restore the
   image before you trust a broadcast result from that Session.
 
+* **`RenderNode`s, blur and layer shadows.** ACOS windows have a software canvas.
+  When a window draws a `RenderNode`, or shows a `RenderEffect` or a raised
+  Compose layer, ACOS records the whole window and replays it on the CPU with the
+  image's own `libhwui`. The window stays in this mode until it closes. Its row in
+  `windows` of the UI tree then has `render_nodes: "replay"`, and it needs no
+  action. `render_nodes: "lost"` means that ACOS does not know this `libhwui`
+  build: effects and layer shadows are missing from the pixels, and
+  `Canvas.drawRenderNode` throws the stock `IllegalArgumentException: Software
+  rendering doesn't support drawRenderNode`. ACOS then adds the warning
+  `RENDER_EFFECT_LOST` to the launch and observation replies, and the note
+  `render_effect_lost` to a verdict. Do not trust a pixel check of such a window.
+  Known differences from a phone:
+  * An app-owned `new Canvas(bitmap)` still throws on `drawRenderNode`, as on a phone.
+  * In a window without a trigger, the shadow of a raised view and the overscroll
+    stretch are not drawn.
+  * Force dark is not applied.
+  * `Canvas.drawMesh`, and `Canvas.drawPicture` with a picture that holds a
+    `RenderNode`, throw the stock exception of the software canvas in a window
+    without a trigger.
+  * `isHardwareAccelerated()` of a view is `true` only in a window in replay mode.
+  * A frame with the overscroll stretch shader takes about 0.3 s.
+
 * **Other known limits (v0.12.0).** No media-projection permission screen
   (`MediaProjectionPermissionActivity`) is available, so screen-capture
   requests fail with `ActivityNotFoundException`. No activity handles
   `CHANGE_LIVE_WALLPAPER` or `LIVE_WALLPAPER_CHOOSER`; ACOS has no live
-  wallpaper chooser. A window drawn on the software canvas cannot call
-  `Canvas.drawRenderNode`: AOSP's software `Canvas` throws
-  `IllegalArgumentException: Software rendering doesn't support drawRenderNode`
-  (for example, some Compose graphics layers). Guest FPCR trap bits `#0x700`
+  wallpaper chooser. Guest FPCR trap bits `#0x700`
   can map to host MXCSR unmasked bits and crash SwiftShader with `FPE_FLTINV`;
   an app that sets them (for example a camera light-meter preview) can fail.
   The network module's DNS block list is by name only, and WebView page
