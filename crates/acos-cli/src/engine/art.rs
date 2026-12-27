@@ -3261,6 +3261,15 @@ impl ArtSession {
         self.cached.as_ref().map(|frame| frame.tree.clone())
     }
 
+    /// The windows of the bound tree whose effects are missing in the picture.
+    pub(crate) fn windows_with_lost_effects(&self) -> Vec<&acos_protocol::ui::WindowInfo> {
+        let Some(frame) = &self.cached else {
+            return Vec::new();
+        };
+        let windows = frame.tree.windows.iter();
+        windows.filter(|w| w.render_nodes == "lost").collect()
+    }
+
     /// Ensure a bound tree exists: reuse the last completed traversal, or take
     /// one now if the session has not completed any. Never invents a frame.
     pub(crate) fn ensure_bound_tree(&mut self) -> Result<UiTree, BackendError> {

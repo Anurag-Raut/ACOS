@@ -277,6 +277,10 @@
           "description": "The W36 `window` label the nodes carry (kept for compatibility).",
           "type": "string"
         },
+        "render_nodes": {
+          "description": "How this window's `RenderNode`s were drawn. `\"\"`: it needs none. `replay`: all of them, on the CPU. `lost`: a `RenderEffect` or the shadow of a layer is missing in the picture, because ACOS does not know this `libhwui` build. The verdict records a `render_effect_lost` note for it.",
+          "type": "string"
+        },
         "renderer_fallback": {
           "description": "The window asked for `FLAG_HARDWARE_ACCELERATED` but the guest has no window GPU renderer, so it was painted in software (`Canvas. isHardwareAccelerated()` is false). The verdict records a `hardware_renderer_fallback` note for it.",
           "type": "boolean"

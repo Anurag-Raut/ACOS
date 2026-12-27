@@ -1814,6 +1814,11 @@ public final class LaunchMain {
                     } else if (count > 0) {
                         d.append(" repeat=").append(count);
                     }
+                } else if (cb instanceof android.animation.Animator
+                        && ((android.animation.Animator) cb).getTotalDuration()
+                                == android.animation.Animator.DURATION_INFINITE) {
+                    d.append(" repeat=INFINITE");
+                    infinite = true;
                 }
                 Object target = get(cb, "mTarget");
                 if (target instanceof java.lang.ref.Reference) {
@@ -5412,6 +5417,8 @@ public final class LaunchMain {
                         .getMethod("state", View.class);
             }
             return (String) sRenderNodeState.invoke(null, root);
+        } catch (ClassNotFoundException e) {
+            return null;
         } catch (ReflectiveOperationException e) {
             throw new IllegalStateException("RenderNodeOverlay.state", e);
         }
