@@ -140,6 +140,7 @@ python3 tools/tests/test-workability.py
 | `tools/compat/long-use-30.yaml` | 30 long-use tasks for `apps-new-100-set2.tsv`, tested on the API 34 emulator: 5 to 8 steps each, optional first-run setup, and required final text. Format documented at the top of the file. |
 | `tools/compat/run-long-use.py` | Runs the long-use tasks of `long-use-30.yaml` on ACOS with one new `acos` CLI session per app, setup and steps with `launch` as task reset with app data, saves the tree and screenshot after each step in `.cache`, checks visible `final_text` after the last step, and retries a failed task once. |
 | `tools/compat/scan-sdk-gaps.py` | Scans local APK DEX files (`python3 -I`) and ranks public API 34 SDK manager methods that reach unsupported or tombstoned ACOS Binder APIs by APK count. |
+| `tools/compat/run-cts-module.py` | Runs one Android 14 CTS module APK (with its helper APKs) through `acos test` or an emulator `am instrument`, counts passed/failed/skipped/not-run tests per the `am instrument -w -r` text, and writes a `result.json`; use `python3 -I` on downloaded APKs. |
 
 ```bash
 python3 tools/bench/agent_efficiency.py --out .cache/metrics/agent-eff.json
