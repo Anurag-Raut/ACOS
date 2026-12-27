@@ -977,3 +977,33 @@ fn refused_handshake_closes_incoming_scm_rights_descriptors() {
         "the incoming frame's SCM_RIGHTS descriptor leaked on refusal"
     );
 }
+
+/// Each new window buffer arrives as a descriptor. One that stayed open kept the
+/// memory of every closed window.
+#[test]
+fn the_descriptors_of_a_handled_frame_are_closed() {
+    use std::os::fd::AsRawFd;
+    let path = sock_dir().join(format!("{}-fd.sock", unique("fd")));
+    let listener = listen(&path.to_string_lossy()).expect("listen");
+    let stop = AtomicBool::new(false);
+    let closed = std::thread::scope(|scope| {
+        scope.spawn(|| acos_binder_peer::serve::serve(&mut Peer::new(), listener, &stop));
+        let client = connect_seqpacket(&path);
+        hello(client, 0, "app");
+        let (sent, kept) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        let mut request = Frame::plain(F_REQ, 1, 1, 0, 0, vec![0; 16]);
+        request.fds = vec![sent.as_raw_fd()];
+        write_frame(client, &request).expect("request");
+        drop(sent);
+        let mut poll = libc::pollfd {
+            fd: kept.as_raw_fd(),
+            events: 0,
+            revents: 0,
+        };
+        let closed = unsafe { libc::poll(&mut poll, 1, 5000) };
+        stop.store(true, Ordering::Release);
+        unsafe { libc::close(client) };
+        closed
+    });
+    assert_eq!(closed, 1, "the peer kept the descriptor open");
+}
