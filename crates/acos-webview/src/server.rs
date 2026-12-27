@@ -2494,7 +2494,7 @@ impl Conn {
                 let url = req["url"].as_str().ok_or_else(|| {
                     Error::proto(code::BAD_REQUEST, "cookie.get needs url")
                 })?;
-                let Some((scheme, host, req_path)) = parse_cookie_url(url) else {
+                let Some((_scheme, host, req_path)) = parse_cookie_url(url) else {
                     return Ok(Outcome::Value(json!({"value": Value::Null})));
                 };
                 let res = browser.cdp.call(
@@ -2510,9 +2510,6 @@ impl Conn {
                 let mut parts = Vec::new();
                 for cookie in res["cookies"].as_array().cloned().unwrap_or_default() {
                     if cookie_is_expired(&cookie, now) {
-                        continue;
-                    }
-                    if cookie["secure"].as_bool().unwrap_or(false) && scheme != "https" {
                         continue;
                     }
                     let domain = cookie["domain"].as_str().unwrap_or("");
@@ -2553,13 +2550,23 @@ impl Conn {
                 Ok(Outcome::Value(json!({"ok": true})))
             }
             "cookie.removeAll" => {
+                let res = browser.cdp.call(
+                    "Storage.getCookies",
+                    json!({"browserContextId": ctx}),
+                    None,
+                    browser.call_timeout,
+                )?;
+                let removed = res["cookies"]
+                    .as_array()
+                    .map(|cookies| cookies.len())
+                    .unwrap_or(0);
                 browser.cdp.call(
                     "Storage.clearCookies",
                     json!({"browserContextId": ctx}),
                     None,
                     browser.call_timeout,
                 )?;
-                Ok(Outcome::Value(json!({"ok": true})))
+                Ok(Outcome::Value(json!({"ok": true, "removed": removed})))
             }
             "cookie.removeSession" | "cookie.removeExpired" => {
                 let res = browser.cdp.call(
@@ -2790,6 +2797,11 @@ impl Conn {
                     _ => mime.to_string(),
                 });
                 let mut headers = result["headers"].clone();
+                if view.blocks_third_party_cookies_for(&frame_id, &url, is_main_frame) {
+                    if let Some(obj) = headers.as_object_mut() {
+                        obj.retain(|k, _| !k.eq_ignore_ascii_case("set-cookie"));
+                    }
+                }
                 let from_file = view.allow_file_access_from_file_urls() == Some(true);
                 let universal = view.allow_universal_access_from_file_urls() == Some(true);
                 let allowed_origin = if url.starts_with("file://") || url.starts_with("content://") {
@@ -3069,6 +3081,14 @@ fn parse_http_date(value: &str) -> Option<i64> {
         let (hour, minute, second) = parse_http_time(parts.next()?)?;
         return unix_from_utc(year, month, day, hour, minute, second);
     }
+    let fields: Vec<&str> = text.split_whitespace().collect();
+    if fields.len() >= 4 {
+        if let (Ok(day), Some(month)) = (fields[0].parse::<i64>(), parse_http_month(fields[1])) {
+            let year = fields[2].parse::<i64>().ok()?;
+            let (hour, minute, second) = parse_http_time(fields[3])?;
+            return unix_from_utc(year, month, day, hour, minute, second);
+        }
+    }
     let mut parts = text.split_whitespace();
     let _weekday = parts.next()?;
     let month = parse_http_month(parts.next()?)?;
@@ -3098,10 +3118,18 @@ fn parse_set_cookie(url: &str, value: &str) -> Result<Value> {
     if name.is_empty() {
         return Err(Error::proto(code::BAD_REQUEST, "cookie name is empty"));
     }
+    let request_path = parse_cookie_url(url)
+        .map(|(_, _, path)| path)
+        .unwrap_or_else(|| "/".to_string());
+    let default_path = match request_path.rfind('/') {
+        Some(0) | None => "/".to_string(),
+        Some(index) => request_path[..index].to_string(),
+    };
     let mut cookie = json!({
         "name": name,
         "value": val.trim(),
-        "url": url
+        "url": url,
+        "path": default_path
     });
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3122,7 +3150,10 @@ fn parse_set_cookie(url: &str, value: &str) -> Result<Value> {
                 cookie["path"] = json!(v);
             }
             "domain" if !v.is_empty() => {
-                cookie["domain"] = json!(v);
+                let domain = v.trim().trim_start_matches('.').to_ascii_lowercase();
+                if !domain.is_empty() {
+                    cookie["domain"] = json!(format!(".{domain}"));
+                }
             }
             "secure" => {
                 cookie["secure"] = json!(true);
@@ -3216,6 +3247,14 @@ mod tests {
             parse_http_date("Sun Nov  6 08:49:37 1994"),
             Some(784_111_777)
         );
+        assert_eq!(
+            parse_http_date("1 Jan 1970 00:00:00 GMT"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_http_date("27 Dec 2026 06:07:08 GMT"),
+            parse_http_date("Sun, 27 Dec 2026 06:07:08 GMT")
+        );
         assert_eq!(parse_http_date("not a date"), None);
         assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
         assert_eq!(parse_http_date("Wed, 31 Dec 1969 23:59:59 GMT"), Some(0));
@@ -3226,6 +3265,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(expired["expires"].as_f64(), Some(0.0));
+        let explicit = parse_set_cookie(
+            "http://www.foo.com/",
+            "e=f; domain=www.foo.com",
+        )
+        .unwrap();
+        assert_eq!(explicit["domain"], json!(".www.foo.com"));
+        assert_eq!(explicit["path"], json!("/"));
+        let nested = parse_set_cookie(
+            "http://www.foo.com/cookie/death.html",
+            "count=41",
+        )
+        .unwrap();
+        assert_eq!(nested["path"], json!("/cookie"));
 
         let cookie =
             parse_set_cookie("http://example.test/", "sid=abc; Expires=Wed, 21 Oct 2026 07:28:00 GMT")

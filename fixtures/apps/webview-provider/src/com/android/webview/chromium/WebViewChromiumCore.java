@@ -3805,7 +3805,7 @@ public final class WebViewChromiumCore {
                         postIfCreated(done);
                     }
                     WebView.PictureListener pictures = mPictureListener;
-                    if (changed && pictures != null) {
+                    if (pictures != null) {
                         postIfCreated(() -> pictures.onNewPicture(mWebView, null));
                     }
                     if (hasDamage && pumpFrame(changed)) {

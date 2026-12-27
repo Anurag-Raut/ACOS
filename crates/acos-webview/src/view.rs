@@ -173,6 +173,36 @@ fn is_android_asset(url: &str) -> bool {
     url.starts_with("file:///android_asset/")
 }
 
+/// A request is third-party when its site (scheme plus registrable host)
+/// differs from the document's site. IP addresses and single-label hosts use
+/// the complete host.
+fn url_site(url: &str) -> Option<(String, String)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next()?.to_ascii_lowercase()
+    } else {
+        host_port.split(':').next().unwrap_or("").to_ascii_lowercase()
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let registrable = if host.parse::<std::net::Ipv4Addr>().is_ok()
+        || host.parse::<std::net::Ipv6Addr>().is_ok()
+    {
+        host
+    } else {
+        let labels: Vec<&str> = host.split('.').collect();
+        if labels.len() <= 2 {
+            host
+        } else {
+            labels[labels.len() - 2..].join(".")
+        }
+    };
+    Some((scheme.to_ascii_lowercase(), registrable))
+}
+
 fn is_android_res(url: &str) -> bool {
     url.starts_with("file:///android_res/")
 }
@@ -4305,6 +4335,46 @@ impl View {
         }
     }
 
+    pub(crate) fn blocks_third_party_cookies_for(
+        &self,
+        frame_id: &str,
+        request_url: &str,
+        is_main_frame: bool,
+    ) -> bool {
+        if is_main_frame {
+            return false;
+        }
+        let blocked = self
+            .engine_settings
+            .lock()
+            .expect("engine settings")
+            .accept_third_party_cookies
+            == Some(false);
+        if !blocked {
+            return false;
+        }
+        let document_url = {
+            let urls = self.frame_urls.lock().expect("frame urls");
+            urls.get(frame_id)
+                .cloned()
+                .or_else(|| {
+                    self.main_frame
+                        .lock()
+                        .expect("main frame")
+                        .as_ref()
+                        .and_then(|id| urls.get(id).cloned())
+                })
+                .unwrap_or_else(|| self.main_url.lock().expect("main url").clone())
+        };
+        let Some(document_site) = url_site(&document_url) else {
+            return false;
+        };
+        let Some(request_site) = url_site(request_url) else {
+            return false;
+        };
+        document_site != request_site
+    }
+
     fn frame_document_is_file(&self, frame_id: Option<&str>) -> bool {
         let main = self.main_frame.lock().expect("main frame").clone();
         let frame_url = {
@@ -7440,6 +7510,26 @@ mod tests {
         assert!(!is_restricting_document("http://localhost/"));
         assert!(!is_restricting_document("http://127.0.0.1/"));
         assert!(!is_restricting_document("file:///data/page.html"));
+    }
+
+    #[test]
+    fn third_party_sites_compare_scheme_and_registrable_host() {
+        assert_eq!(
+            url_site("http://localhost:8080/a"),
+            Some(("http".to_string(), "localhost".to_string()))
+        );
+        assert_ne!(
+            url_site("http://localhost:8080/a"),
+            url_site("http://127.0.0.1:8080/b")
+        );
+        assert_eq!(
+            url_site("https://a.example.com/x"),
+            url_site("https://example.com/y")
+        );
+        assert_ne!(
+            url_site("http://example.com/x"),
+            url_site("https://example.com/y")
+        );
     }
 
     #[test]
