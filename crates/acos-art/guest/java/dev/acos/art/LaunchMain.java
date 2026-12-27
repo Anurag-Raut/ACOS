@@ -558,21 +558,15 @@ public final class LaunchMain {
     }
 
     /**
-     * REFAPPE2E: the guest paints every window on a software {@code Canvas}
-     * ({@code ViewRootImpl.drawSoftware}); it has no window GPU renderer
-     * (docs/LATER.md "GPU-drawn windows"). The host already clears
-     * {@code FLAG_HARDWARE_ACCELERATED} on the app and activities, but a window
-     * the app adds itself can ask for acceleration explicitly (RefApp's lookup
-     * overlay sets {@code FLAG_HARDWARE_ACCELERATED}); {@code ViewRootImpl.
-     * enableHardwareAcceleration} then calls {@code ThreadedRenderer.create},
-     * whose {@code ProcessInitializer} aborts the RenderThread
-     * ({@code DeviceInfo::updateDisplayInfo}: no SurfaceFlinger physical
-     * display). {@code ThreadedRenderer.sRendererEnabled} is the framework's own
-     * switch for "this process must not do accelerated rendering" (low-end
-     * persistent processes): with it false the window falls back to the software
-     * path and {@code Canvas.isHardwareAccelerated()} is false, exactly what an
-     * app sees on a device without a window GPU. The GL provider stays available
-     * for bitmap readbacks (hwui's {@code RenderProxy}), which do not use it.
+     * The guest paints every window on a software {@code Canvas} ({@code
+     * ViewRootImpl.drawSoftware}). A window that needs {@code RenderNode}s is
+     * recorded and replayed on the UI thread ({@code android.view.RenderNodeOverlay}),
+     * so no window has a RenderThread: it costs 70 to 100 MB for each app, and its
+     * animations are invisible to the settle check. {@code
+     * ThreadedRenderer.sRendererEnabled} is the framework's own switch for "this
+     * process must not do accelerated rendering"; without it a window that asks for
+     * {@code FLAG_HARDWARE_ACCELERATED} would make a {@code ThreadedRenderer}. The GL
+     * provider stays available for bitmap readbacks (hwui's {@code RenderProxy}).
      */
     static void disableWindowRenderer() {
         try {
@@ -5408,6 +5402,21 @@ public final class LaunchMain {
         origLine(sOrigOut, j);
     }
 
+    static java.lang.reflect.Method sRenderNodeState;
+
+    /** {@code RenderNodeOverlay.state}: "replay", "lost", or null for a plain window. */
+    static String renderNodeState(View root) {
+        try {
+            if (sRenderNodeState == null) {
+                sRenderNodeState = Class.forName("android.view.RenderNodeOverlay")
+                        .getMethod("state", View.class);
+            }
+            return (String) sRenderNodeState.invoke(null, root);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("RenderNodeOverlay.state", e);
+        }
+    }
+
     /** LAYER1 window facts: identity, real type/flags, focus and parent link. */
     static String windowMeta(View root, java.util.List<View> roots, String[] labels) {
         StringBuilder sb = new StringBuilder(128);
@@ -5439,10 +5448,14 @@ public final class LaunchMain {
         }
         // FLAG_NOT_TOUCHABLE (0x10): the same bit the WMS reads.
         sb.append(",\"touch\":").append((flags & 0x10) == 0);
+        String nodes = renderNodeState(root);
+        if (nodes != null) sb.append(",\"render_nodes\":\"").append(nodes).append('"');
         // HWFALLBACK: the window asked for FLAG_HARDWARE_ACCELERATED (0x01000000)
-        // but the guest has no window GPU renderer (disableWindowRenderer), so it
-        // paints in software. The host turns this into a verdict note.
-        if ((flags & 0x01000000) != 0) sb.append(",\"hw_fallback\":true");
+        // but paints in software without RenderNodes, so isHardwareAccelerated() is
+        // false. The host turns this into a verdict note.
+        if ((flags & 0x01000000) != 0 && !"replay".equals(nodes)) {
+            sb.append(",\"hw_fallback\":true");
+        }
         boolean focus = false;
         try {
             focus = root.hasWindowFocus();
@@ -8818,6 +8831,13 @@ public final class LaunchMain {
             textureView = -1;
         }
         if (textureView < 0) missing.append(" TextureViewOverlay=").append(textureView);
+        int windowReplay;
+        try {
+            windowReplay = RenderNat.registerWindowReplay();
+        } catch (Throwable t) {
+            windowReplay = -1;
+        }
+        if (windowReplay < 0) missing.append(" RenderNodeOverlay=").append(windowReplay);
         // GLSPIKE4: android.opengl.EGL14/GLES20 natives, ONLY when a guest GLES
         // provider was selected (`ACOS_GUEST_GLES`, property `acos.guest.gles`
         // from crates/acos-art/src/gles.rs). Default OFF is inert by

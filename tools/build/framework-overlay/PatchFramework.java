@@ -7,6 +7,7 @@ import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction10x
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction11x;
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction22c;
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction35c;
+import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction3rc;
 import com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile;
 import com.android.tools.smali.dexlib2.iface.Annotation;
 import com.android.tools.smali.dexlib2.iface.ClassDef;
@@ -19,6 +20,7 @@ import com.android.tools.smali.dexlib2.iface.instruction.Instruction;
 import com.android.tools.smali.dexlib2.iface.instruction.NarrowLiteralInstruction;
 import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction;
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction;
+import com.android.tools.smali.dexlib2.iface.instruction.RegisterRangeInstruction;
 import com.android.tools.smali.dexlib2.iface.reference.FieldReference;
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference;
 import com.android.tools.smali.dexlib2.iface.reference.Reference;
@@ -45,6 +47,13 @@ public final class PatchFramework {
     private static final String TEXTURE_HELPER = "Landroid/view/TextureViewOverlay;";
     private static final String TEXTURE_VIEW = "Landroid/view/TextureView;";
     private static final String VIEW_ROOT = "Landroid/view/ViewRootImpl;";
+    private static final String REPLAY_HELPER = "Landroid/view/RenderNodeOverlay;";
+    private static final String RENDER_EFFECT = "Landroid/graphics/RenderEffect;";
+    private static final String SIZED_EFFECT = "Landroid/graphics/RenderEffectOverlay;";
+    private static final String CANVAS = "Landroid/graphics/Canvas;";
+    private static final String RENDER_NODE = "Landroid/graphics/RenderNode;";
+    private static final String VIEW = "Landroid/view/View;";
+    private static final String OBJECT = "Ljava/lang/Object;";
     private static final String BITMAP = "Landroid/graphics/Bitmap;";
     private static final List<String> DRAW_SOFTWARE_PARAMS = Arrays.asList(
             "Landroid/view/Surface;", "Landroid/view/View$AttachInfo;", "I", "I", "Z",
@@ -60,6 +69,10 @@ public final class PatchFramework {
 
     private static ImmutableMethodReference textureHelper(String name, String... params) {
         return new ImmutableMethodReference(TEXTURE_HELPER, name, Arrays.asList(params), "V");
+    }
+
+    private static ImmutableMethodReference replayHelper(String name, String ret, String... params) {
+        return new ImmutableMethodReference(REPLAY_HELPER, name, Arrays.asList(params), ret);
     }
 
     private static MethodReference calledMethod(Instruction ins) {
@@ -89,7 +102,7 @@ public final class PatchFramework {
         throw new IllegalStateException("TextureView.draw isHardwareAccelerated not found");
     }
 
-    private static MethodImplementation prependTextureCall(
+    private static MethodImplementation prependCall(
             MethodImplementation original, int args, ImmutableMethodReference target) {
         MutableMethodImplementation impl = new MutableMethodImplementation(original);
         int first = impl.getRegisterCount() - args;
@@ -126,7 +139,7 @@ public final class PatchFramework {
             return drawTextureInSoftware(body);
         }
         if (matches(m, "getBitmap", Arrays.asList(BITMAP), BITMAP)) {
-            return prependTextureCall(body, 2, textureHelper("copyInto", TEXTURE_VIEW, BITMAP));
+            return prependCall(body, 2, textureHelper("copyInto", TEXTURE_VIEW, BITMAP));
         }
         if (matches(m, "getLayerType", none, "I")) {
             MethodImplementationBuilder b = new MethodImplementationBuilder(2);
@@ -138,7 +151,7 @@ public final class PatchFramework {
             return b.getMethodImplementation();
         }
         if (matches(m, "destroyHardwareLayer", none, "V")) {
-            return prependTextureCall(body, 1, textureHelper("destroy", TEXTURE_VIEW));
+            return prependCall(body, 1, textureHelper("destroy", TEXTURE_VIEW));
         }
         if (matches(m, "setTransform", Arrays.asList("Landroid/graphics/Matrix;"), "V")
                 || matches(m, "setSurfaceTexture",
@@ -146,6 +159,129 @@ public final class PatchFramework {
             return invalidateSelf(body);
         }
         return null;
+    }
+
+    /**
+     * The classes with a window replay patch: {name for the log, patched methods}.
+     * {@link #patchReplay} has the patches.
+     */
+    private static final Map<String, Object[]> REPLAY_CLASSES = new HashMap<>();
+    static {
+        REPLAY_CLASSES.put(CANVAS, new Object[] {"canvas", 1});
+        REPLAY_CLASSES.put(RENDER_NODE, new Object[] {"rendernode", 2});
+        REPLAY_CLASSES.put(RENDER_EFFECT, new Object[] {"rendereffect", 6});
+        REPLAY_CLASSES.put(VIEW, new Object[] {"view", 3});
+        REPLAY_CLASSES.put(VIEW_ROOT, new Object[] {"viewroot", 2});
+        REPLAY_CLASSES.put(TEXTURE_VIEW, new Object[] {"textureview", 1});
+        REPLAY_CLASSES.put("Landroid/view/SurfaceView;", new Object[] {"surfaceview", 1});
+        REPLAY_CLASSES.put("Landroid/view/ViewRootInsetsControllerHost;",
+                new Object[] {"insets", 2});
+        REPLAY_CLASSES.put("Landroid/graphics/drawable/AnimatedVectorDrawable;",
+                new Object[] {"animatedvector", 1});
+        REPLAY_CLASSES.put(
+                "Landroid/graphics/drawable/AnimatedVectorDrawable$VectorDrawableAnimatorRT;",
+                new Object[] {"animatedvector-rt", 1});
+    }
+
+    /** The patch of {@code m} for {@code RenderNodeOverlay}, on top of {@code body}, or null. */
+    private static MethodImplementation patchReplay(String cls, Method m, MethodImplementation body) {
+        String name = m.getName();
+        if (cls.equals(CANVAS)) {
+            if (!matches(m, "drawRenderNode", Arrays.asList(RENDER_NODE), "V")) return null;
+            MethodImplementationBuilder b = new MethodImplementationBuilder(2);
+            b.addInstruction(new BuilderInstruction35c(Opcode.INVOKE_STATIC, 2, 0, 1, 0, 0, 0,
+                    replayHelper("drawRenderNode", "V", CANVAS, RENDER_NODE)));
+            b.addInstruction(new BuilderInstruction10x(Opcode.RETURN_VOID));
+            return b.getMethodImplementation();
+        }
+        if (cls.equals(RENDER_NODE)) {
+            if (name.equals("setRenderEffect")) {
+                return prependCall(body, 2,
+                        replayHelper("onRenderEffect", "V", RENDER_NODE, OBJECT));
+            }
+            if (name.equals("setElevation")) {
+                return prependCall(body, 2, replayHelper("onElevation", "V", RENDER_NODE, "F"));
+            }
+            return null;
+        }
+        if (cls.equals(RENDER_EFFECT)) {
+            boolean hasEdge = name.equals("createBlurEffect");
+            boolean hasInput = name.startsWith("create")
+                    && m.getParameterTypes().stream().anyMatch(RENDER_EFFECT::contentEquals);
+            return hasEdge || hasInput ? callHelperInstead(m, SIZED_EFFECT) : null;
+        }
+        if (cls.equals(VIEW_ROOT)) {
+            if (name.equals("destroyHardwareRenderer")) {
+                return prependCall(body, 1, replayHelper("closeWindow", "V", OBJECT));
+            }
+            return matches(m, "drawSoftware", DRAW_SOFTWARE_PARAMS, "Z")
+                    ? drawWindowWithHelper(body) : null;
+        }
+        if (cls.equals(VIEW)) {
+            if (matches(m, "canHaveDisplayList", Collections.<String>emptyList(), "Z")) {
+                MethodImplementationBuilder b = new MethodImplementationBuilder(2);
+                b.addInstruction(new BuilderInstruction35c(Opcode.INVOKE_STATIC, 1, 1, 0, 0, 0, 0,
+                        replayHelper("canHaveDisplayList", "Z", VIEW)));
+                b.addInstruction(new BuilderInstruction11x(Opcode.MOVE_RESULT, 0));
+                b.addInstruction(new BuilderInstruction11x(Opcode.RETURN, 0));
+                return b.getMethodImplementation();
+            }
+            return name.equals("startDragAndDrop") || name.equals("updateDragShadow")
+                    ? withoutRenderThread(body) : null;
+        }
+        if (cls.equals(TEXTURE_VIEW) && !name.equals("draw")) return null;
+        return withoutRenderThread(body);
+    }
+
+    /** A body that gives the arguments of the static {@code m} to its namesake in {@code helper}. */
+    private static MethodImplementation callHelperInstead(Method m, String helper) {
+        int count = m.getParameterTypes().size();
+        MethodImplementationBuilder b = new MethodImplementationBuilder(count);
+        b.addInstruction(new BuilderInstruction3rc(Opcode.INVOKE_STATIC_RANGE, 0, count,
+                new ImmutableMethodReference(
+                        helper, m.getName(), m.getParameterTypes(), m.getReturnType())));
+        b.addInstruction(new BuilderInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0));
+        b.addInstruction(new BuilderInstruction11x(Opcode.RETURN_OBJECT, 0));
+        return b.getMethodImplementation();
+    }
+
+    /** Replace {@code mView.draw(canvas)} in {@code drawSoftware}. */
+    private static MethodImplementation drawWindowWithHelper(MethodImplementation original) {
+        MutableMethodImplementation impl = new MutableMethodImplementation(original);
+        List<? extends Instruction> instructions = impl.getInstructions();
+        for (int i = 0; i < instructions.size(); i++) {
+            MethodReference called = calledMethod(instructions.get(i));
+            if (called != null && called.getDefiningClass().equals(VIEW)
+                    && called.getName().equals("draw")) {
+                FiveRegisterInstruction call = (FiveRegisterInstruction) instructions.get(i);
+                impl.replaceInstruction(i, new BuilderInstruction35c(Opcode.INVOKE_STATIC, 2,
+                        call.getRegisterC(), call.getRegisterD(), 0, 0, 0,
+                        replayHelper("drawWindow", "V", VIEW, CANVAS)));
+                return impl;
+            }
+        }
+        throw new IllegalStateException("drawSoftware View.draw not found");
+    }
+
+    /** Ask the helper instead of {@code isHardwareAccelerated()}; null without such a call. */
+    private static MethodImplementation withoutRenderThread(MethodImplementation original) {
+        if (original == null) return null;
+        MutableMethodImplementation impl = new MutableMethodImplementation(original);
+        List<? extends Instruction> instructions = impl.getInstructions();
+        ImmutableMethodReference target = replayHelper("hasRenderThread", "Z", OBJECT);
+        boolean found = false;
+        for (int i = 0; i < instructions.size(); i++) {
+            Instruction ins = instructions.get(i);
+            MethodReference called = calledMethod(ins);
+            if (called == null || !called.getName().equals("isHardwareAccelerated")) continue;
+            impl.replaceInstruction(i, ins instanceof RegisterRangeInstruction
+                    ? new BuilderInstruction3rc(Opcode.INVOKE_STATIC_RANGE,
+                            ((RegisterRangeInstruction) ins).getStartRegister(), 1, target)
+                    : new BuilderInstruction35c(Opcode.INVOKE_STATIC, 1,
+                            ((FiveRegisterInstruction) ins).getRegisterC(), 0, 0, 0, 0, target));
+            found = true;
+        }
+        return found ? impl : null;
     }
 
     private static MethodImplementation replaceGetNativeInstance() {
@@ -262,7 +398,8 @@ public final class PatchFramework {
             }
             return new PatchedClass(cls, "textureview");
         }
-        return cls;
+        return REPLAY_CLASSES.containsKey(cls.getType())
+                ? new PatchedClass(cls, (String) REPLAY_CLASSES.get(cls.getType())[0]) : cls;
     }
 
     private static final class PatchedClass implements ClassDef {
@@ -272,9 +409,26 @@ public final class PatchFramework {
         PatchedClass(ClassDef d, String kind) {
             this.d = d;
             this.kind = kind;
+            Object[] replay = REPLAY_CLASSES.get(d.getType());
+            if (replay == null) return;
+            int patched = 0;
+            for (Method m : d.getMethods()) {
+                if (patchReplay(d.getType(), m, m.getImplementation()) != null) patched++;
+            }
+            if (patched != (Integer) replay[1]) {
+                throw new IllegalStateException(
+                        d.getType() + ": " + patched + " replay methods, not " + replay[1]);
+            }
         }
 
         private Method wrap(Method m) {
+            Method base = wrapBase(m);
+            if (!REPLAY_CLASSES.containsKey(d.getType())) return base;
+            MethodImplementation impl = patchReplay(d.getType(), m, base.getImplementation());
+            return impl == null ? base : new PatchedMethod(m, impl);
+        }
+
+        private Method wrapBase(Method m) {
             if (kind.equals("bitmap") && matches(m, "getNativeInstance", Collections.emptyList(), "J")) {
                 return new PatchedMethod(m, replaceGetNativeInstance());
             }
@@ -385,24 +539,21 @@ public final class PatchFramework {
         DexBackedDexFile helperDex =
                 new DexBackedDexFile(opcodes, Files.readAllBytes(Paths.get(args[1])));
         DexPool pool = new DexPool(dex.getOpcodes());
-        boolean replacedBitmap = false;
-        boolean replacedViewRoot = false;
-        boolean replacedTextureView = false;
+        List<String> patched = new ArrayList<>();
         for (ClassDef cls : dex.getClasses()) {
-            if (cls.getType().equals(BITMAP)) replacedBitmap = true;
-            if (cls.getType().equals(VIEW_ROOT)) replacedViewRoot = true;
-            if (cls.getType().equals(TEXTURE_VIEW)) replacedTextureView = true;
-            pool.internClass(patchClass(cls));
+            ClassDef result = patchClass(cls);
+            if (result instanceof PatchedClass) patched.add(((PatchedClass) result).kind);
+            pool.internClass(result);
         }
-        if (replacedBitmap) internHelper(pool, helperDex, HELPER);
-        if (replacedTextureView) internHelper(pool, helperDex, TEXTURE_HELPER);
-        if (!replacedBitmap && !replacedViewRoot && !replacedTextureView) {
+        if (patched.contains("bitmap")) internHelper(pool, helperDex, HELPER);
+        if (patched.contains("textureview")) internHelper(pool, helperDex, TEXTURE_HELPER);
+        if (patched.contains("view")) internHelper(pool, helperDex, REPLAY_HELPER);
+        if (patched.contains("rendereffect")) internHelper(pool, helperDex, SIZED_EFFECT);
+        if (patched.isEmpty()) {
             System.out.println("unchanged");
             return;
         }
-        if (replacedBitmap) System.out.println("patched:bitmap");
-        if (replacedViewRoot) System.out.println("patched:viewroot");
-        if (replacedTextureView) System.out.println("patched:textureview");
+        for (String kind : patched) System.out.println("patched:" + kind);
         File out = new File(args[2]);
         FileDataStore store = new FileDataStore(out);
         try {
