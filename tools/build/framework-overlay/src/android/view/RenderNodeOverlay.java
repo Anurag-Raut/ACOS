@@ -69,6 +69,7 @@ public final class RenderNodeOverlay {
     private RenderNode root;
     private long replay;
     private final float[] light = new float[5];
+    private DisplayMetrics display;
 
     private RenderNodeOverlay() {}
 
@@ -237,7 +238,6 @@ public final class RenderNodeOverlay {
         set(PRIVATE_FLAGS, view, flags & ~PFLAG_INVALIDATED);
         RenderNode content = (RenderNode) call(UPDATE_NODE, view);
         set(RECREATE, view, false);
-        root.setPosition(0, 0, width, height);
         RecordingCanvas recording = root.beginRecording(width, height);
         try {
             recording.enableZ();
@@ -255,8 +255,11 @@ public final class RenderNodeOverlay {
             }
             animating.clear();
         }
-        DisplayMetrics display = new DisplayMetrics();
-        view.getDisplay().getRealMetrics(display);
+        if (display == null || root.getWidth() != width || root.getHeight() != height) {
+            display = new DisplayMetrics();
+            view.getDisplay().getRealMetrics(display);
+        }
+        root.setPosition(0, 0, width, height);
         float ratio = Math.min(display.widthPixels, display.heightPixels) / (450f * display.density);
         long next = nDraw(replay, (Long) get(CANVAS_POINTER, canvas), width, height,
                 AnimationUtils.currentAnimationTimeMillis() * 1_000_000L,
