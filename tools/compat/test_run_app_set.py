@@ -3055,20 +3055,23 @@ class PendingLaunchTest(unittest.TestCase):
             self.assertTrue(mod.launch_may_be_pending(code, timed_out))
 
     def test_stop_daemon_finds_only_its_own_unreported_daemon(self):
-        def spawn(runtime, *args):
+        def spawn(runtime, *args, program="acos"):
             return subprocess.Popen(
-                [sys.executable, "-c", "import time; time.sleep(60)", *args],
+                [program, "-c", "import time; time.sleep(60)", *args],
+                executable=sys.executable,
                 env=dict(os.environ, ACOS_RUNTIME_DIR=str(runtime)))
 
         with tempfile.TemporaryDirectory() as tmp:
             mine, other = Path(tmp) / "mine", Path(tmp) / "other"
-            procs = [spawn(mine, "serve"), spawn(other, "serve"), spawn(mine)]
+            procs = [spawn(mine, "serve"), spawn(other, "serve"), spawn(mine),
+                     spawn(mine, "serve", program="acos-netd")]
             try:
                 self.assertEqual(mod.serve_pids(mine), {procs[0].pid})
                 mod.stop_daemon(set(), mine)
                 self.assertEqual(procs[0].wait(timeout=5), -signal.SIGTERM)
                 self.assertIsNone(procs[1].poll())
                 self.assertIsNone(procs[2].poll())
+                self.assertIsNone(procs[3].poll())
             finally:
                 for proc in procs:
                     proc.kill()

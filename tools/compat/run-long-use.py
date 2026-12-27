@@ -405,13 +405,15 @@ def process_has_runtime(pid, runtime):
 
 
 def serve_pids(runtime):
+    """Return the PIDs of this run's `acos serve`, not of the `acos-netd serve` all runs share."""
     pids = set()
     for proc in Path("/proc").glob("[0-9]*"):
         try:
             argv = (proc / "cmdline").read_bytes().split(b"\0")
         except OSError:
             continue
-        if b"serve" in argv[1:] and process_has_runtime(proc.name, runtime):
+        if (os.path.basename(argv[0]) == b"acos" and b"serve" in argv[1:]
+                and process_has_runtime(proc.name, runtime)):
             pids.add(int(proc.name))
     return pids
 
