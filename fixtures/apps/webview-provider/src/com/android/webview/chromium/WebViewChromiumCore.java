@@ -96,6 +96,7 @@ import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
@@ -346,6 +347,23 @@ public final class WebViewChromiumCore {
     private volatile String mUserAgent;
     private volatile boolean mPrivateBrowsing;
     private volatile int mCacheMode = -1;
+    private static final class LoopbackCacheEntry {
+        int status;
+        String reason;
+        String mime;
+        String encoding;
+        JSONObject headers;
+        byte[] body;
+        long expiresAtMillis;
+    }
+    private final Map<String, LoopbackCacheEntry> mLoopbackCache =
+            new LinkedHashMap<String, LoopbackCacheEntry>(16, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(
+                        Map.Entry<String, LoopbackCacheEntry> eldest) {
+                    return size() > 128;
+                }
+            };
     private volatile boolean mLoadsImages = true;
     private volatile boolean mBlockNetworkImage;
     // WV8: the two viewport switches. Android's defaults are `false`: the layout
@@ -1554,6 +1572,9 @@ public final class WebViewChromiumCore {
      * reported as success.
      */
     void clearCache(final boolean includeDiskFiles) {
+        synchronized (mLoopbackCache) {
+            mLoopbackCache.clear();
+        }
         if (!mCreated) {
             ensureCreated();
             if (!mCreated) {
@@ -1909,15 +1930,148 @@ public final class WebViewChromiumCore {
             applySetting("cacheMode", Integer.valueOf(mode));
         }
         mCacheMode = mode;
-        if (mode == WebSettings.LOAD_CACHE_ELSE_NETWORK) {
-            reportLimitation("cacheModeElseNetwork",
-                    "WebSettings.setCacheMode",
-                    "the engine cannot serve expired cache entries for LOAD_CACHE_ELSE_NETWORK; fresh cache entries are served and the stored value is returned by the getter");
-        }
     }
 
     int getCacheMode() {
         return mCacheMode;
+    }
+
+    private JSONObject lookupLoopbackCache(String url, int mode) throws Exception {
+        LoopbackCacheEntry entry;
+        synchronized (mLoopbackCache) {
+            entry = mLoopbackCache.get(url);
+        }
+        if (entry == null) {
+            return null;
+        }
+        if ((mode == WebSettings.LOAD_DEFAULT || mode == WebSettings.LOAD_NORMAL)
+                && (entry.expiresAtMillis <= 0
+                        || System.currentTimeMillis() >= entry.expiresAtMillis)) {
+            return null;
+        }
+        JSONObject result = new JSONObject();
+        result.put("action", "fulfill");
+        result.put("status", entry.status);
+        if (entry.reason != null && !entry.reason.isEmpty()) {
+            result.put("reason", entry.reason);
+        }
+        if (entry.mime != null && !entry.mime.isEmpty()) {
+            result.put("mime", entry.mime);
+        }
+        if (entry.encoding != null && !entry.encoding.isEmpty()) {
+            result.put("encoding", entry.encoding);
+        }
+        result.put("headers", entry.headers == null ? new JSONObject() : entry.headers);
+        result.put("bodyB64", Base64.encodeToString(entry.body, Base64.NO_WRAP));
+        return result;
+    }
+
+    private void putLoopbackCache(String url, LoopbackCacheEntry entry) {
+        synchronized (mLoopbackCache) {
+            mLoopbackCache.put(url, entry);
+        }
+    }
+
+    private static boolean loopbackRequestHasHeader(JSONObject headers, String lowerName) {
+        if (headers == null) {
+            return false;
+        }
+        java.util.Iterator<String> keys = headers.keys();
+        while (keys.hasNext()) {
+            if (lowerName.equals(keys.next().toLowerCase(java.util.Locale.ROOT))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean loopbackResponseCacheable(Map<String, List<String>> grouped) {
+        for (Map.Entry<String, List<String>> entry : grouped.entrySet()) {
+            String lower = entry.getKey();
+            if ("set-cookie".equals(lower) || "set-cookie2".equals(lower)) {
+                return false;
+            }
+            List<String> values = entry.getValue();
+            if (values == null) {
+                continue;
+            }
+            if ("vary".equals(lower)) {
+                for (String value : values) {
+                    if (value != null && value.trim().equals("*")) {
+                        return false;
+                    }
+                }
+            }
+            if ("cache-control".equals(lower)) {
+                for (String value : values) {
+                    if (value == null) {
+                        continue;
+                    }
+                    for (String part : value.split(",")) {
+                        if ("no-store".equals(part.trim().toLowerCase(java.util.Locale.ROOT))) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    private static Long firstLoopbackHttpDate(Map<String, List<String>> grouped, String name) {
+        List<String> values = grouped.get(name);
+        if (values == null) {
+            return null;
+        }
+        for (String value : values) {
+            if (value == null || value.trim().isEmpty()) {
+                continue;
+            }
+            try {
+                java.text.SimpleDateFormat format = new java.text.SimpleDateFormat(
+                        "EEE, dd MMM yyyy HH:mm:ss zzz", java.util.Locale.US);
+                format.setTimeZone(java.util.TimeZone.getTimeZone("GMT"));
+                java.util.Date date = format.parse(value.trim());
+                if (date != null) {
+                    return date.getTime();
+                }
+            } catch (java.text.ParseException ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static long loopbackExpiresAt(Map<String, List<String>> grouped) {
+        long now = System.currentTimeMillis();
+        List<String> cacheControl = grouped.get("cache-control");
+        if (cacheControl != null) {
+            long maxAge = -1;
+            for (String value : cacheControl) {
+                if (value == null) {
+                    continue;
+                }
+                for (String part : value.split(",")) {
+                    String token = part.trim().toLowerCase(java.util.Locale.ROOT);
+                    if ("no-store".equals(token) || "no-cache".equals(token)) {
+                        return 0;
+                    }
+                    if (token.startsWith("max-age=")) {
+                        try {
+                            maxAge = Long.parseLong(token.substring("max-age=".length()).trim());
+                        } catch (NumberFormatException ignored) {
+                        }
+                    }
+                }
+            }
+            if (maxAge >= 0) {
+                return now + maxAge * 1000L;
+            }
+        }
+        Long expires = firstLoopbackHttpDate(grouped, "expires");
+        if (expires != null) {
+            return expires;
+        }
+        return 0;
     }
 
     void setLoadsImagesAutomatically(boolean enabled) {
@@ -5613,6 +5767,68 @@ public final class WebViewChromiumCore {
             return "127.0.0.1".equals(host) || "localhost".equals(host) || "::1".equals(host);
         }
 
+        private String sniffLoopbackMime(byte[] body, String url) {
+            if (body.length >= 8 && (body[0] & 0xff) == 0x89 && body[1] == 'P'
+                    && body[2] == 'N' && body[3] == 'G') {
+                return "image/png";
+            }
+            if (body.length >= 3 && (body[0] & 0xff) == 0xff && (body[1] & 0xff) == 0xd8
+                    && (body[2] & 0xff) == 0xff) {
+                return "image/jpeg";
+            }
+            if (body.length >= 6 && body[0] == 'G' && body[1] == 'I' && body[2] == 'F'
+                    && body[3] == '8') {
+                return "image/gif";
+            }
+            if (body.length >= 12 && body[0] == 'R' && body[1] == 'I' && body[2] == 'F'
+                    && body[3] == 'F' && body[8] == 'W' && body[9] == 'E' && body[10] == 'B'
+                    && body[11] == 'P') {
+                return "image/webp";
+            }
+            String path = url;
+            int query = path.indexOf('?');
+            if (query >= 0) {
+                path = path.substring(0, query);
+            }
+            int fragment = path.indexOf('#');
+            if (fragment >= 0) {
+                path = path.substring(0, fragment);
+            }
+            int slash = path.lastIndexOf('/');
+            String name = slash >= 0 ? path.substring(slash + 1) : path;
+            int dot = name.lastIndexOf('.');
+            String ext = dot >= 0 ? name.substring(dot + 1).toLowerCase(java.util.Locale.ROOT) : "";
+            switch (ext) {
+                case "html":
+                case "htm":
+                    return "text/html";
+                case "css":
+                    return "text/css";
+                case "js":
+                case "mjs":
+                    return "application/javascript";
+                case "json":
+                    return "application/json";
+                case "xml":
+                    return "application/xml";
+                case "txt":
+                    return "text/plain";
+                case "png":
+                    return "image/png";
+                case "jpg":
+                case "jpeg":
+                    return "image/jpeg";
+                case "gif":
+                    return "image/gif";
+                case "webp":
+                    return "image/webp";
+                case "svg":
+                    return "image/svg+xml";
+                default:
+                    return "application/octet-stream";
+            }
+        }
+
         private JSONObject fetchLoopback(JSONObject params, String url) throws Exception {
             String method = params.optString("method", "GET");
             if (method == null || method.isEmpty()) {
@@ -5638,13 +5854,27 @@ public final class WebViewChromiumCore {
                     && !"GET".equals(method)
                     && !"HEAD".equals(method);
             byte[] bodyBytes = hasBody ? postData.getBytes(StandardCharsets.UTF_8) : new byte[0];
+            JSONObject requestHeaders = params.optJSONObject("headers");
+            boolean baseCacheEligible = "GET".equals(method)
+                    && !tls
+                    && !loopbackRequestHasHeader(requestHeaders, "cookie")
+                    && !loopbackRequestHasHeader(requestHeaders, "authorization");
+            int cacheMode = mCacheMode;
+            if (baseCacheEligible && cacheMode != WebSettings.LOAD_NO_CACHE) {
+                JSONObject cached = lookupLoopbackCache(url, cacheMode);
+                if (cached != null) {
+                    return cached;
+                }
+                if (cacheMode == WebSettings.LOAD_CACHE_ONLY) {
+                    return denied(new JSONObject(), "net::ERR_CACHE_MISS");
+                }
+            }
             String authHeader = null;
             int authAttempts = 0;
             while (true) {
                 JSONObject result = new JSONObject();
                 StringBuilder wire = new StringBuilder();
                 wire.append(method).append(' ').append(target).append(" HTTP/1.1\r\n");
-                JSONObject requestHeaders = params.optJSONObject("headers");
                 boolean hostHeader = false;
                 if (requestHeaders != null) {
                     java.util.Iterator<String> keys = requestHeaders.keys();
@@ -5833,8 +6063,12 @@ public final class WebViewChromiumCore {
                     if (statusParts.length > 2 && !statusParts[2].trim().isEmpty()) {
                         result.put("reason", statusParts[2].trim());
                     }
-                    if (contentType != null && !contentType.isEmpty()) {
-                        String[] parts = contentType.split(";");
+                    String responseMime = contentType;
+                    if (responseMime == null || responseMime.isEmpty()) {
+                        responseMime = sniffLoopbackMime(body.toByteArray(), url);
+                    }
+                    if (responseMime != null && !responseMime.isEmpty()) {
+                        String[] parts = responseMime.split(";");
                         result.put("mime", parts[0].trim());
                         for (int i = 1; i < parts.length; i++) {
                             String part = parts[i].trim();
@@ -5869,6 +6103,32 @@ public final class WebViewChromiumCore {
                     }
                     result.put("headers", headers);
                     result.put("bodyB64", Base64.encodeToString(body.toByteArray(), Base64.NO_WRAP));
+                    if (baseCacheEligible && authHeader == null
+                            && cacheMode != WebSettings.LOAD_NO_CACHE
+                            && status == 200
+                            && loopbackResponseCacheable(grouped)) {
+                        LoopbackCacheEntry entry = new LoopbackCacheEntry();
+                        entry.status = status;
+                        if (statusParts.length > 2 && !statusParts[2].trim().isEmpty()) {
+                            entry.reason = statusParts[2].trim();
+                        }
+                        if (responseMime != null && !responseMime.isEmpty()) {
+                            String[] parts = responseMime.split(";");
+                            entry.mime = parts[0].trim();
+                            for (int i = 1; i < parts.length; i++) {
+                                String part = parts[i].trim();
+                                if (part.toLowerCase(java.util.Locale.ROOT)
+                                        .startsWith("charset=")) {
+                                    entry.encoding =
+                                            part.substring("charset=".length()).trim();
+                                }
+                            }
+                        }
+                        entry.headers = headers;
+                        entry.body = body.toByteArray();
+                        entry.expiresAtMillis = loopbackExpiresAt(grouped);
+                        putLoopbackCache(url, entry);
+                    }
                     Log.i(TAG, "req.intercept loopback " + method + " " + url + " status=" + status);
                     return result;
                 } catch (javax.net.ssl.SSLException sslFailure) {

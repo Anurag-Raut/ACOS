@@ -2876,6 +2876,28 @@ impl Conn {
                     }
                 }
                 let reason = result["reason"].as_str().filter(|r| !r.is_empty());
+                let headers = headers;
+                if is_main_frame
+                    && url.starts_with("https://")
+                    && view.always_allows_mixed_content()
+                    && content_type
+                        .as_deref()
+                        .is_some_and(|mime| mime.to_ascii_lowercase().starts_with("text/html"))
+                    && crate::view::page::names_http_resource(&bytes)
+                {
+                    let document = Arc::clone(view);
+                    let data_b64 = crate::view::base64_encode(&bytes);
+                    let mime = content_type
+                        .clone()
+                        .unwrap_or_else(|| "text/html".to_string());
+                    let base = url.clone();
+                    let _ = std::thread::Builder::new()
+                        .name(format!("wv-mixed-{}", view.id))
+                        .spawn(move || {
+                            let _ = document.load_data(&data_b64, &mime, "base64", Some(&base));
+                        });
+                    return;
+                }
                 let _ = view.fulfill(
                     &request_id,
                     &bytes,

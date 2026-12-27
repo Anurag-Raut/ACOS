@@ -713,7 +713,7 @@ fn console_text(args: &Value) -> String {
 }
 
 /// Whether a document names an `http` address other than an XML namespace.
-fn names_http_resource(document: &[u8]) -> bool {
+pub(crate) fn names_http_resource(document: &[u8]) -> bool {
     String::from_utf8_lossy(document)
         .to_ascii_lowercase()
         .split("http://")
@@ -1791,7 +1791,7 @@ impl View {
     /// Collect the page's declared `<link rel="icon">` and `apple-touch-icon` links.
     /// Touch icon links are always reported without a network request; a favicon
     /// is downloaded only after the app opened the icon database.
-    pub fn collect_icons(&self, _page_url: &str) -> Result<Value> {
+    pub fn collect_icons(&self, page_url: &str) -> Result<Value> {
         if self.closed.load(Ordering::SeqCst)
             || self.dialog_open.load(Ordering::SeqCst)
             || !self.pending_auth.lock().expect("pending auth").is_empty()
@@ -1827,8 +1827,25 @@ impl View {
             Duration::from_secs(4),
         )?;
         let mut info = res["result"]["value"].clone();
+        if !info.is_object() {
+            info = json!({"pageUrl": page_url, "iconUrl": null, "touchIcons": []});
+        }
         if !self.icon_downloads.load(Ordering::SeqCst) {
             return Ok(info);
+        }
+        let has_icon = info["iconUrl"].as_str().is_some_and(|url| !url.is_empty());
+        if !has_icon {
+            let page = info["pageUrl"]
+                .as_str()
+                .filter(|url| !url.is_empty())
+                .unwrap_or(page_url);
+            if let Some((scheme, rest)) = page.split_once("://") {
+                let scheme = scheme.to_ascii_lowercase();
+                let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+                if (scheme == "http" || scheme == "https") && !authority.is_empty() {
+                    info["iconUrl"] = json!(format!("{scheme}://{authority}/favicon.ico"));
+                }
+            }
         }
         let Some(icon_url) = info["iconUrl"]
             .as_str()
@@ -1850,42 +1867,18 @@ impl View {
     }}
     return btoa(bin);
   }};
-  const loadImg = (url, cors) => new Promise((resolve) => {{
-    const img = new Image();
-    if (cors) img.crossOrigin = 'anonymous';
-    img.onload = () => {{
-      if (!img.naturalWidth || !img.naturalHeight) {{ resolve(null); return; }}
-      try {{
-        const c = document.createElement('canvas');
-        c.width = Math.min(img.naturalWidth, 256);
-        c.height = Math.min(img.naturalHeight, 256);
-        c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-        const dataUrl = c.toDataURL('image/png');
-        const idx = dataUrl.indexOf('base64,');
-        resolve(idx >= 0 ? dataUrl.slice(idx + 7) : null);
-      }} catch (_) {{
-        resolve(null);
-      }}
-    }};
-    img.onerror = () => resolve(null);
-    img.src = url;
-  }});
-  let iconB64 = await loadImg(iconUrl, true);
-  if (!iconB64 && iconUrl.startsWith('data:')) {{
-    iconB64 = await loadImg(iconUrl, false);
+  try {{
+    const resp = await Promise.race([
+      fetch(iconUrl),
+      new Promise((resolve) => setTimeout(() => resolve(null), 2500)),
+    ]);
+    if (!resp || !resp.ok || resp.status !== 200) return null;
+    const ct = (resp.headers.get('content-type') || '').toLowerCase();
+    if (!ct.includes('image/')) return null;
+    return toBase64(await resp.arrayBuffer());
+  }} catch (e) {{
+    return null;
   }}
-  if (!iconB64 && !iconUrl.startsWith('data:')) {{
-    try {{
-      const resp = await fetch(iconUrl);
-      if (resp.ok && resp.status === 200) {{
-        const ct = (resp.headers.get('content-type') || '').toLowerCase();
-        if (ct.includes('image/png') || ct.includes('image/jpeg') || ct.includes('image/webp') || ct.includes('image/gif')) {{
-          iconB64 = toBase64(await resp.arrayBuffer());
-        }}
-      }}
-    }} catch (_) {{}}
-  }}
-  return iconB64;
 }})({url_literal})"#
         );
         let loaded = self.call(

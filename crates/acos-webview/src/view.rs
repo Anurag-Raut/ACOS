@@ -93,7 +93,10 @@ pub struct EngineSettings {
     text_zoom_script: Option<String>,
     mixed_content_mode: i64,
     support_multiple_windows: bool,
+    java_script_can_open_windows_automatically: bool,
     popup_block_script: Option<String>,
+    image_script: Option<String>,
+    file_iframe_script: Option<String>,
     allow_file_access: Option<bool>,
     allow_file_access_from_file_urls: Option<bool>,
     allow_content_access: Option<bool>,
@@ -438,6 +441,178 @@ fn file_response_denied_by_policy(
 
 const POPUP_BLOCK_SOURCE: &str = "(function(){if(window.__acos_popup_orig_open)return;var o=window.open;window.__acos_popup_orig_open=o;window.open=function(){try{var w=o.apply(window,arguments);if(w){w.close();}}catch(e){}return null;};})();";
 const POPUP_RESTORE_SOURCE: &str = "(()=>{if(window.__acos_popup_orig_open){try{window.open=window.__acos_popup_orig_open;}catch(e){}try{delete window.__acos_popup_orig_open;}catch(e){}}})();";
+const AUTO_POPUP_BLOCK_SOURCE: &str = "(function(){if(window.__acos_auto_popup_orig)return;var o=window.open;window.__acos_auto_popup_orig=o;window.open=function(){try{if(!navigator.userActivation||!navigator.userActivation.isActive)return null;}catch(e){}return o.apply(window,arguments);};})();";
+const AUTO_POPUP_RESTORE_SOURCE: &str = "(()=>{if(window.__acos_auto_popup_orig){try{window.open=window.__acos_auto_popup_orig;}catch(e){}try{delete window.__acos_auto_popup_orig;}catch(e){}}})();";
+
+const IMAGE_CONTROL_TEMPLATE: &str = r#"
+(() => {
+  const mode = "__ACOS_MODE__";
+  if (window.__acosImagesSetMode) { window.__acosImagesSetMode(mode); return; }
+  const ATTR = 'data-acos-blocked-src';
+  let currentMode = mode;
+  let observer = null;
+  const isNetwork = (src) => {
+    try {
+      const protocol = new URL(src, document.baseURI).protocol;
+      return protocol === 'http:' || protocol === 'https:';
+    } catch (e) { return false; }
+  };
+  const shouldBlock = (src) => {
+    if (!src) return false;
+    if (currentMode === 'block-all') return true;
+    if (currentMode === 'block-network') return isNetwork(src);
+    return false;
+  };
+  const stripImg = (img) => {
+    if (!img || img.tagName !== 'IMG' || img.hasAttribute(ATTR)) return;
+    const src = img.getAttribute('src');
+    if (!src || !shouldBlock(src)) return;
+    img.setAttribute(ATTR, src);
+    img.removeAttribute('src');
+  };
+  const scan = (node) => {
+    if (!node) return;
+    if (node.nodeType === 1) {
+      stripImg(node);
+      if (node.querySelectorAll) for (const img of node.querySelectorAll('img')) stripImg(img);
+    } else if ((node.nodeType === 9 || node.nodeType === 11) && node.querySelectorAll) {
+      for (const img of node.querySelectorAll('img')) stripImg(img);
+    }
+  };
+  const startObserver = () => {
+    if (observer) return;
+    observer = new MutationObserver((records) => {
+      for (const record of records) {
+        if (record.type === 'attributes') stripImg(record.target);
+        else for (const node of record.addedNodes) scan(node);
+      }
+    });
+    observer.observe(document, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['src'],
+    });
+  };
+  const stopObserver = () => {
+    if (observer) { observer.disconnect(); observer = null; }
+  };
+  const retry = () => {
+    for (const img of Array.from(document.images || [])) {
+      const saved = img.getAttribute(ATTR);
+      if (saved !== null) {
+        img.removeAttribute(ATTR);
+        img.setAttribute('src', saved);
+        continue;
+      }
+      const src = img.getAttribute('src');
+      if (!src) continue;
+      if (!img.complete || img.naturalWidth === 0) {
+        img.removeAttribute('src');
+        img.setAttribute('src', src);
+      }
+    }
+  };
+  window.__acosImagesSetMode = (next) => {
+    const prev = currentMode;
+    currentMode = next || 'allow';
+    if (currentMode === 'allow') {
+      stopObserver();
+      if (prev !== 'allow') retry();
+      return;
+    }
+    scan(document);
+    startObserver();
+  };
+  window.__acosImagesSetMode(currentMode);
+})();
+"#;
+
+const FILE_IFRAME_ACCESS_SOURCE: &str = r#"
+(() => {
+  if (location.protocol !== 'file:') return;
+  if (window.__acosFileIframeCwDesc) return;
+  const desc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'contentWindow');
+  if (!desc || typeof desc.get !== 'function') return;
+  window.__acosFileIframeCwDesc = desc;
+  const origGet = desc.get;
+  const makeLocation = (frame) => ({
+    get href() { return frame.src || 'about:blank'; },
+    set href(value) { frame.src = String(value); },
+    get origin() {
+      try { return new URL(frame.src || 'about:blank').origin; } catch (e) { return 'null'; }
+    },
+    get protocol() {
+      try { return new URL(frame.src || 'about:blank').protocol; } catch (e) { return ':'; }
+    },
+    get host() {
+      try { return new URL(frame.src || 'about:blank').host; } catch (e) { return ''; }
+    },
+    get hostname() {
+      try { return new URL(frame.src || 'about:blank').hostname; } catch (e) { return ''; }
+    },
+    get port() {
+      try { return new URL(frame.src || 'about:blank').port; } catch (e) { return ''; }
+    },
+    get pathname() {
+      try { return new URL(frame.src || 'about:blank').pathname; } catch (e) { return ''; }
+    },
+    get search() {
+      try { return new URL(frame.src || 'about:blank').search; } catch (e) { return ''; }
+    },
+    get hash() {
+      try { return new URL(frame.src || 'about:blank').hash; } catch (e) { return ''; }
+    },
+    assign(value) { frame.src = String(value); },
+    replace(value) { frame.src = String(value); },
+    reload() {
+      const src = frame.src;
+      if (!src) return;
+      frame.src = 'about:blank';
+      frame.src = src;
+    },
+    toString() { return this.href; },
+  });
+  const proxyFor = (frame, target) => new Proxy(target, {
+    get(obj, prop) {
+      if (prop === 'location') return makeLocation(frame);
+      if (prop === 'postMessage') {
+        return typeof obj.postMessage === 'function' ? obj.postMessage.bind(obj) : function () {};
+      }
+      if (prop === Symbol.toStringTag) return 'Window';
+      try {
+        const value = Reflect.get(obj, prop, obj);
+        return typeof value === 'function' ? value.bind(obj) : value;
+      } catch (e) {
+        return undefined;
+      }
+    },
+    set(obj, prop, value) {
+      if (prop === 'location') {
+        frame.src = String(value && value.href ? value.href : value);
+        return true;
+      }
+      try { obj[prop] = value; } catch (e) {}
+      return true;
+    },
+  });
+  try {
+    Object.defineProperty(HTMLIFrameElement.prototype, 'contentWindow', {
+      configurable: true,
+      enumerable: desc.enumerable,
+      get() {
+        const real = origGet.call(this);
+        if (!real) return real;
+        return proxyFor(this, real);
+      },
+    });
+  } catch (e) {
+    delete window.__acosFileIframeCwDesc;
+  }
+})();
+"#;
+
+const FILE_IFRAME_ACCESS_UNDO_SOURCE: &str = "(()=>{const d=window.__acosFileIframeCwDesc;if(d){try{Object.defineProperty(HTMLIFrameElement.prototype,'contentWindow',d);}catch(e){}try{delete window.__acosFileIframeCwDesc;}catch(e){}}})();";
 const FILE_FETCH_SHIM_SOURCE: &str = r#"
 (() => {
   if (location.protocol !== 'file:' || !window.fetch) return;
@@ -636,7 +811,10 @@ impl Default for EngineSettings {
             text_zoom_script: None,
             mixed_content_mode: 1,
             support_multiple_windows: false,
+            java_script_can_open_windows_automatically: false,
             popup_block_script: None,
+            image_script: None,
+            file_iframe_script: None,
             allow_file_access: None,
             allow_file_access_from_file_urls: None,
             allow_content_access: None,
@@ -667,6 +845,21 @@ fn resolve_zoom_settings(
 }
 
 impl EngineSettings {
+    fn image_mode(&self) -> &'static str {
+        if !self.loads_images {
+            "block-all"
+        } else if self.block_network_image {
+            "block-network"
+        } else {
+            "allow"
+        }
+    }
+
+    fn file_iframe_access_allowed(&self) -> bool {
+        self.allow_file_access_from_file_urls == Some(true)
+            || self.allow_universal_access_from_file_urls == Some(true)
+    }
+
     /// URLs the engine refuses itself. `blockNetworkLoads` is not one of them: the
     /// app may still answer such a request from `shouldInterceptRequest`, so the
     /// paused request is refused only after the app had its turn.
@@ -5218,6 +5411,10 @@ impl View {
         self.engine_settings.lock().expect("engine settings").mixed_content_mode != 1
     }
 
+    pub(crate) fn always_allows_mixed_content(&self) -> bool {
+        self.engine_settings.lock().expect("engine settings").mixed_content_mode == 0
+    }
+
     pub fn mixed_content_blocked(&self, url: &str, resource_type: &str, frame_id: &str) -> bool {
         let mode = self
             .engine_settings
@@ -5381,6 +5578,7 @@ impl View {
                         )
                     })?;
                     self.popups.lock().expect("popups").block_automatic = !on;
+                    next.java_script_can_open_windows_automatically = on;
                     applied.push(key.clone());
                 }
                 "mixedContentMode" => {
@@ -5622,6 +5820,11 @@ impl View {
                 applied.push("displayZoomControls".to_string());
             }
         }
+        let image_changed = prev.image_mode() != next.image_mode();
+        let auto_popup_changed = prev.java_script_can_open_windows_automatically
+            != next.java_script_can_open_windows_automatically;
+        let file_iframe_changed = prev.file_iframe_access_allowed()
+            != next.file_iframe_access_allowed();
         let cookie_changed = accept_third_party
             .map(|accept| prev.accept_third_party_cookies != Some(accept))
             .unwrap_or(false);
@@ -5708,7 +5911,7 @@ impl View {
             *self.viewport_options.lock().expect("viewport options") = viewport;
         }
         let reset_zoom = support_zoom_changed && !next.support_zoom;
-        if popup_changed {
+        if popup_changed || auto_popup_changed {
             if let Some(id) = prev.popup_block_script.as_deref() {
                 let _ = self.call(
                     "Page.removeScriptToEvaluateOnNewDocument",
@@ -5717,10 +5920,17 @@ impl View {
                 );
                 next.popup_block_script = None;
             }
-            if !next.support_multiple_windows {
+            let block_source = if !next.support_multiple_windows {
+                Some(POPUP_BLOCK_SOURCE)
+            } else if !next.java_script_can_open_windows_automatically {
+                Some(AUTO_POPUP_BLOCK_SOURCE)
+            } else {
+                None
+            };
+            if let Some(source) = block_source {
                 let res = self.call(
                     "Page.addScriptToEvaluateOnNewDocument",
-                    json!({"runImmediately": true, "source": POPUP_BLOCK_SOURCE}),
+                    json!({"runImmediately": true, "source": source}),
                     self.browser.call_timeout,
                 )?;
                 next.popup_block_script = res["identifier"].as_str().map(str::to_string);
@@ -5728,6 +5938,52 @@ impl View {
                 let _ = self.call(
                     "Runtime.evaluate",
                     json!({"expression": POPUP_RESTORE_SOURCE}),
+                    self.browser.call_timeout,
+                );
+                let _ = self.call(
+                    "Runtime.evaluate",
+                    json!({"expression": AUTO_POPUP_RESTORE_SOURCE}),
+                    self.browser.call_timeout,
+                );
+            }
+        }
+        if image_changed {
+            if let Some(id) = prev.image_script.as_deref() {
+                let _ = self.call(
+                    "Page.removeScriptToEvaluateOnNewDocument",
+                    json!({"identifier": id}),
+                    self.browser.call_timeout,
+                );
+                next.image_script = None;
+            }
+            let source = IMAGE_CONTROL_TEMPLATE.replace("__ACOS_MODE__", next.image_mode());
+            let res = self.call(
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({"runImmediately": true, "source": source}),
+                self.browser.call_timeout,
+            )?;
+            next.image_script = res["identifier"].as_str().map(str::to_string);
+        }
+        if file_iframe_changed {
+            if let Some(id) = prev.file_iframe_script.as_deref() {
+                let _ = self.call(
+                    "Page.removeScriptToEvaluateOnNewDocument",
+                    json!({"identifier": id}),
+                    self.browser.call_timeout,
+                );
+                next.file_iframe_script = None;
+            }
+            if next.file_iframe_access_allowed() {
+                let res = self.call(
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    json!({"runImmediately": true, "source": FILE_IFRAME_ACCESS_SOURCE}),
+                    self.browser.call_timeout,
+                )?;
+                next.file_iframe_script = res["identifier"].as_str().map(str::to_string);
+            } else {
+                let _ = self.call(
+                    "Runtime.evaluate",
+                    json!({"expression": FILE_IFRAME_ACCESS_UNDO_SOURCE}),
                     self.browser.call_timeout,
                 );
             }
