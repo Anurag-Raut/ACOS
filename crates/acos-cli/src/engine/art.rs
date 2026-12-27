@@ -5591,12 +5591,13 @@ impl ArtSession {
     /// Pids this session can prove it started **independently of a group id**
     /// (SERVELEAK2/F1 proofs 2 and 3).
     ///
-    /// These, and only these, are what a signal is aimed at: a recorded group id
-    /// can be recycled by another agent once its leader is reaped (F4), so a
-    /// group is signalled only while it holds one of these pids (see
-    /// [`Self::owned_live_groups`]). A member that cannot be attributed this way
-    /// is still *reported* as a survivor — never silently dropped, never killed
-    /// on a guess.
+    /// A recorded group id can be recycled by another agent once its leader is
+    /// reaped (F4). That is why a proven-empty session drops its group ids.
+    /// While a session is live, its recorded group members are proof-1 owned in
+    /// [`Self::owned_pids`], and a group with such a member is signalled by
+    /// [`Self::owned_live_groups`]: a guest whose environment was cleared
+    /// (`bwrap --clearenv`) and whose launcher already died carries none of
+    /// these proofs independently, and only its recorded group names it.
     fn provable_pids(&self) -> Vec<u32> {
         let mut pids: Vec<u32> = Vec::new();
         if let Some(launcher) = self.launcher_pid {
@@ -5613,18 +5614,21 @@ impl ArtSession {
         pids
     }
 
-    /// The process groups that currently hold at least one **provably owned**
-    /// pid (SERVELEAK2/F1, F4).
+    /// The process groups that currently hold at least one pid this session
+    /// owns (proof 1 membership of a recorded group, or proofs 2/3 in
+    /// [`Self::owned_pids`], SERVELEAK2/F1, F4).
     ///
     /// `kill(-group)` is only ever issued for one of these. A recorded group id
-    /// whose members are no longer ours (the leader was reaped and the id was
-    /// recycled by another agent's `setsid`/`bwrap`) therefore dies here
-    /// without being signalled at all: nobody in it is ours to kill.
+    /// is cleared once teardown proves the tree empty, so a later `Drop` or
+    /// repeat teardown signals nothing (F4): a group id recycled after the
+    /// leader was reaped cannot be hit by an already-proven-empty session.
+    /// Before that proof, a guest with cleared environment and no launcher is
+    /// still a member of the recorded guest group, and that group must die.
     fn owned_live_groups(&self) -> Vec<i32> {
         // SAFETY: `getpgrp` takes no arguments and cannot fail.
         let own = unsafe { libc::getpgrp() };
         let mut groups: Vec<i32> = Vec::new();
-        for pid in self.provable_pids() {
+        for pid in self.owned_pids() {
             if let Some((_ppid, pgrp, _alive)) = proc_ppid_pgrp(pid) {
                 if pgrp > 1 && pgrp != own && !groups.contains(&pgrp) {
                     groups.push(pgrp);
