@@ -611,6 +611,8 @@ pub struct ActivityDeclaration {
     pub target_activity: Option<String>,
     /// `ComponentInfo.splitName` when declared in a split APK.
     pub split_name: Option<String>,
+    /// `ActivityInfo.lockTaskLaunchMode` (`LOCK_TASK_LAUNCH_MODE_*`).
+    pub lock_task_launch_mode: i32,
 }
 
 impl Default for ActivityDeclaration {
@@ -623,6 +625,7 @@ impl Default for ActivityDeclaration {
             task_affinity: None,
             target_activity: None,
             split_name: None,
+            lock_task_launch_mode: 0,
         }
     }
 }
@@ -654,6 +657,7 @@ impl ActivityDeclaration {
             task_affinity: (!affinity.is_empty()).then_some(affinity),
             target_activity: component.target_activity.clone(),
             split_name: component.split_name.clone().or_else(|| manifest.split.clone()),
+            lock_task_launch_mode: component.lock_task_mode.unwrap_or(0),
         }
     }
 }
@@ -713,7 +717,7 @@ impl ActivityInfo {
                 )),
                 Value::Int(0), // persistableMode
                 Value::Int(self.max_recents),
-                Value::Int(0), // lockTaskLaunchMode
+                Value::Int(self.declared.lock_task_launch_mode), // lockTaskLaunchMode
                 Value::Cond {
                     present: false,
                     values: Vec::new(),

@@ -1216,6 +1216,8 @@ pub struct ManifestDb {
     pub activity_exclude_from_recents: std::collections::BTreeSet<(String, String)>,
     /// Declared `android:documentLaunchMode` (`DOCUMENT_LAUNCH_*`).
     pub activity_document_launch_modes: std::collections::BTreeMap<(String, String), i32>,
+    /// Declared `android:lockTaskMode` (`LOCK_TASK_LAUNCH_MODE_*`).
+    pub activity_lock_task_modes: std::collections::BTreeMap<(String, String), i32>,
     /// Declared `android:maxRecents`.
     pub activity_max_recents: std::collections::BTreeMap<(String, String), i32>,
     /// Activities declared `android:autoRemoveFromRecents="true"`.
@@ -1405,6 +1407,8 @@ impl ManifestDb {
             .retain(|(name, _)| name != package);
         self.activity_document_launch_modes
             .retain(|(name, _), _| name != package);
+        self.activity_lock_task_modes
+            .retain(|(name, _), _| name != package);
         self.activity_max_recents
             .retain(|(name, _), _| name != package);
         self.activity_auto_remove_from_recents
@@ -1499,6 +1503,9 @@ impl ManifestDb {
             if let Some(mode) = activity.document_launch_mode {
                 self.activity_document_launch_modes.insert(key.clone(), mode);
             }
+            if let Some(mode) = activity.lock_task_mode {
+                self.activity_lock_task_modes.insert(key.clone(), mode);
+            }
             if let Some(max) = activity.max_recents {
                 self.activity_max_recents.insert(key.clone(), max);
             }
@@ -1578,6 +1585,20 @@ impl ManifestDb {
             .get(&(package.to_string(), class.to_string()))
             .or_else(|| {
                 self.activity_document_launch_modes
+                    .get(&(package.to_string(), target))
+            })
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// `android:lockTaskMode` of an activity or alias (`LOCK_TASK_LAUNCH_MODE_*`).
+    #[must_use]
+    pub fn activity_lock_task_mode(&self, package: &str, class: &str) -> i32 {
+        let target = self.resolve_activity_alias(package, class);
+        self.activity_lock_task_modes
+            .get(&(package.to_string(), class.to_string()))
+            .or_else(|| {
+                self.activity_lock_task_modes
                     .get(&(package.to_string(), target))
             })
             .copied()

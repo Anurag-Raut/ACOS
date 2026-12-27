@@ -117,6 +117,8 @@ pub struct InputDispatch {
     /// The window the dispatcher last sent `FOCUS(true)` to. Only a change
     /// publishes, so a repeated `set_focus` is free.
     focused: Option<u64>,
+    /// The window that currently holds pointer capture, if any.
+    pointer_capture: Option<u64>,
     relayouts: usize,
     events: Vec<InputEvent>,
     plan: Option<Injection>,
@@ -218,6 +220,9 @@ impl InputDispatch {
         }
         if let Some(old) = previous {
             let token = BinderId(old);
+            if self.pointer_capture == Some(old) {
+                let _ = self.publish_pointer_capture(token, false);
+            }
             if self.tokens.contains(&old) {
                 self.publish_focus(token, false)?;
             }
@@ -249,6 +254,53 @@ impl InputDispatch {
             detail: format!("hasFocus={has_focus}"),
         });
         Ok(seq)
+    }
+
+    /// Publish the `CAPTURE(pointerCaptureEnabled)` message on `token`'s
+    /// channel. `InputDispatcher::setPointerCaptureLocked` sends this when a
+    /// window requests or releases pointer capture, and the receiver's
+    /// `onPointerCaptureEvent` turns it into `View.onPointerCaptureChange`.
+    pub fn publish_pointer_capture(&mut self, token: BinderId, enabled: bool) -> Result<u32> {
+        if enabled {
+            if let Some(previous) = self.pointer_capture {
+                if previous != token.0 && self.tokens.contains(&previous) {
+                    let old = BinderId(previous);
+                    if let Some(publisher) = self.registry.publisher_mut(old) {
+                        let seq = publisher.capture(false)?;
+                        self.events.push(InputEvent::Published {
+                            token: old,
+                            seq,
+                            kind: "capture",
+                            detail: "pointerCaptureEnabled=false".into(),
+                        });
+                    }
+                }
+            }
+        }
+        let Some(publisher) = self.registry.publisher_mut(token) else {
+            return Err(ChannelError::Malformed("unknown input token"));
+        };
+        let seq = publisher.capture(enabled)?;
+        self.pointer_capture = if enabled {
+            Some(token.0)
+        } else if self.pointer_capture == Some(token.0) {
+            None
+        } else {
+            self.pointer_capture
+        };
+        self.events.push(InputEvent::Published {
+            token,
+            seq,
+            kind: "capture",
+            detail: format!("pointerCaptureEnabled={enabled}"),
+        });
+        Ok(seq)
+    }
+
+    /// The window that currently holds pointer capture, if any.
+    #[must_use]
+    pub fn pointer_capture(&self) -> Option<BinderId> {
+        self.pointer_capture.map(BinderId)
     }
 
     /// Write the W2 `out InputChannel` body from the registry, then drop this
@@ -1044,6 +1096,9 @@ impl InputDispatch {
         self.tokens.remove(&token.0);
         if self.focused == Some(token.0) {
             self.focused = None;
+        }
+        if self.pointer_capture == Some(token.0) {
+            self.pointer_capture = None;
         }
         if was {
             self.events.push(InputEvent::Closed { token });

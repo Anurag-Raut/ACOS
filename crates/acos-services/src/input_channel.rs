@@ -94,15 +94,15 @@ pub const TYPE_KEY: u32 = 0;
 pub const TYPE_MOTION: u32 = 1;
 /// `InputMessage::Type::FINISHED`.
 pub const TYPE_FINISHED: u32 = 2;
-/// `InputMessage::Type::FOCUS` (never published by this module).
+/// `InputMessage::Type::FOCUS`.
 pub const TYPE_FOCUS: u32 = 3;
-/// `InputMessage::Type::CAPTURE` (never published by this module).
+/// `InputMessage::Type::CAPTURE`.
 pub const TYPE_CAPTURE: u32 = 4;
 /// `InputMessage::Type::DRAG` (never published by this module).
 pub const TYPE_DRAG: u32 = 5;
 /// `InputMessage::Type::TIMELINE`.
 pub const TYPE_TIMELINE: u32 = 6;
-/// `InputMessage::Type::TOUCH_MODE` (never published by this module).
+/// `InputMessage::Type::TOUCH_MODE`.
 pub const TYPE_TOUCH_MODE: u32 = 7;
 
 /// `sizeof(InputMessage::Header)`.
@@ -126,6 +126,8 @@ pub const KEY_MESSAGE_SIZE: usize = 0x68;
 /// jump table returns `0x10`, and `publishFocusEvent` writes `eventId` at
 /// `0x08` and `hasFocus` at `0x0c` (see `docs/IMAGE_ABI_NOTEBOOK.md`, I2).
 pub const FOCUS_MESSAGE_SIZE: usize = 0x10;
+/// `sizeof` of a `CAPTURE` message (server → consumer).
+pub const CAPTURE_MESSAGE_SIZE: usize = 0x10;
 /// `sizeof` of a `TOUCH_MODE` message (server → consumer).
 pub const TOUCH_MODE_MESSAGE_SIZE: usize = 0x10;
 /// `sizeof` of a `FINISHED` message (the consumer's reply).
@@ -748,6 +750,15 @@ pub enum InputMessage {
         /// `FocusEvent.hasFocus`.
         has_focus: bool,
     },
+    /// A pointer-capture change (`publishCaptureEvent`).
+    Capture {
+        /// Channel sequence number.
+        seq: u32,
+        /// `CaptureEvent.eventId`.
+        event_id: i32,
+        /// `CaptureEvent.pointerCaptureEnabled`.
+        pointer_capture_enabled: bool,
+    },
     /// A touch-mode change (`publishTouchModeEvent`).
     TouchMode {
         /// Channel sequence number.
@@ -791,6 +802,7 @@ impl InputMessage {
             Self::Motion { seq, .. }
             | Self::Key { seq, .. }
             | Self::Focus { seq, .. }
+            | Self::Capture { seq, .. }
             | Self::TouchMode { seq, .. }
             | Self::Finished { seq, .. }
             | Self::Timeline { seq, .. } => *seq,
@@ -809,6 +821,15 @@ impl InputMessage {
                 event_id,
                 has_focus,
             } => Ok(encode_focus(*seq, *event_id, *has_focus)),
+            Self::Capture {
+                seq,
+                event_id,
+                pointer_capture_enabled,
+            } => Ok(encode_capture(
+                *seq,
+                *event_id,
+                *pointer_capture_enabled,
+            )),
             Self::TouchMode {
                 seq,
                 event_id,
@@ -921,6 +942,16 @@ impl InputMessage {
                     has_focus: bytes[0x0c] != 0,
                 })
             }
+            TYPE_CAPTURE => {
+                if bytes.len() != CAPTURE_MESSAGE_SIZE {
+                    return Err(ChannelError::Malformed("capture size mismatch"));
+                }
+                Ok(Self::Capture {
+                    seq,
+                    event_id: get_i32(bytes, 0x08)?,
+                    pointer_capture_enabled: bytes[0x0c] != 0,
+                })
+            }
             TYPE_TOUCH_MODE => {
                 if bytes.len() != TOUCH_MODE_MESSAGE_SIZE {
                     return Err(ChannelError::Malformed("touch-mode size mismatch"));
@@ -1022,6 +1053,15 @@ fn encode_focus(seq: u32, event_id: i32, has_focus: bool) -> Vec<u8> {
     put_u32(&mut buf, 0x04, seq);
     put_i32(&mut buf, 0x08, event_id);
     buf[0x0c] = u8::from(has_focus);
+    buf
+}
+
+fn encode_capture(seq: u32, event_id: i32, pointer_capture_enabled: bool) -> Vec<u8> {
+    let mut buf = vec![0u8; CAPTURE_MESSAGE_SIZE];
+    put_u32(&mut buf, 0x00, TYPE_CAPTURE);
+    put_u32(&mut buf, 0x04, seq);
+    put_i32(&mut buf, 0x08, event_id);
+    buf[0x0c] = u8::from(pointer_capture_enabled);
     buf
 }
 
@@ -1380,6 +1420,18 @@ impl InputPublisher {
             seq,
             event_id,
             has_focus,
+        })?;
+        Ok(seq)
+    }
+
+    /// `InputPublisher::publishCaptureEvent`: announce a pointer-capture state.
+    pub fn capture(&mut self, pointer_capture_enabled: bool) -> Result<u32> {
+        let seq = self.alloc_seq()?;
+        let event_id = self.alloc_event_id();
+        self.publish(&InputMessage::Capture {
+            seq,
+            event_id,
+            pointer_capture_enabled,
         })?;
         Ok(seq)
     }
@@ -1874,6 +1926,30 @@ mod tests {
             TYPE_TOUCH_MODE
         );
         assert_eq!(t[0x0c], 0);
+
+        let c = InputMessage::Capture {
+            seq: 9,
+            event_id: 44,
+            pointer_capture_enabled: true,
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(c.len(), 0x10);
+        assert_eq!(
+            u32::from_le_bytes(c[0..4].try_into().unwrap()),
+            TYPE_CAPTURE
+        );
+        assert_eq!(u32::from_le_bytes(c[4..8].try_into().unwrap()), 9);
+        assert_eq!(i32::from_le_bytes(c[8..12].try_into().unwrap()), 44);
+        assert_eq!(c[0x0c], 1);
+        assert_eq!(
+            InputMessage::decode(&c).unwrap(),
+            InputMessage::Capture {
+                seq: 9,
+                event_id: 44,
+                pointer_capture_enabled: true
+            }
+        );
     }
 
     #[test]

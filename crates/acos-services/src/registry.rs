@@ -814,8 +814,14 @@ pub fn install_with_handles_and_insets(
                 .with_pms(Arc::clone(&content_pms)),
         ) as Box<dyn ServiceObject>
     });
+    let input_dispatch = Arc::clone(input_host.state());
+    let input_permissions = Arc::clone(&permissions);
     host.register("input", "android.hardware.input.IInputManager", move |_w| {
-        Box::new(crate::misc::InputService::new(Arc::clone(&input))) as Box<dyn ServiceObject>
+        Box::new(
+            crate::misc::InputService::new(Arc::clone(&input))
+                .with_permissions(Some(Arc::clone(&input_permissions)))
+                .with_input(Arc::clone(&input_dispatch)),
+        ) as Box<dyn ServiceObject>
     });
 
     // T-38: the in-process IME. `IInputMethodSession`/`IImeTracker` are
