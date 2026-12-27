@@ -75,16 +75,52 @@ const METHOD_NAMES: [(u32, &str); 20] = [
     (GET_ADOPTED_SHELL_PERMISSIONS, "getAdoptedShellPermissions"),
 ];
 
+/// The connection state of one `UiAutomation` run.
+///
+/// The node updates it on `connect`/`disconnect`/`shutdown`; the peer's input
+/// path reads it before it publishes an event the test process injected.
+#[derive(Debug, Clone, Copy)]
+pub struct ConnectionState {
+    connected: bool,
+    shutdown: bool,
+    /// `mOwningUid`: the UID that called `connect`; `-1` after `disconnect`.
+    owning_uid: i32,
+}
+
+impl Default for ConnectionState {
+    fn default() -> Self {
+        Self {
+            connected: false,
+            shutdown: false,
+            owning_uid: 0,
+        }
+    }
+}
+
+impl ConnectionState {
+    /// AOSP `throwIfCalledByNotTrustedUidLocked`, `throwIfShutdownLocked` and
+    /// `throwIfNotConnectedLocked`, in that order.
+    pub fn check_callable(&self, caller_uid: i32) -> std::result::Result<(), (i32, &'static str)> {
+        if caller_uid != self.owning_uid && self.owning_uid != 1000 && caller_uid != 0 {
+            return Err((EX_SECURITY, "Calling from not trusted UID!"));
+        }
+        if self.shutdown {
+            return Err((EX_ILLEGAL_STATE, "Connection shutdown!"));
+        }
+        if !self.connected {
+            return Err((EX_ILLEGAL_STATE, "Not connected!"));
+        }
+        Ok(())
+    }
+}
+
 /// The `IUiAutomationConnection` node of one instrumentation run.
 pub struct UiAutomationConnection {
     a11y: Arc<Mutex<A11yState>>,
     connection: BinderId,
     window_token: BinderId,
     pending: Vec<PendingDelivery>,
-    connected: bool,
-    shutdown: bool,
-    /// `mOwningUid`: the UID that called `connect`; `-1` while disconnected.
-    owning_uid: i32,
+    status: Arc<Mutex<ConnectionState>>,
 }
 
 impl UiAutomationConnection {
@@ -96,20 +132,41 @@ impl UiAutomationConnection {
         connection: BinderId,
         window_token: BinderId,
     ) -> Self {
+        Self::with_status(
+            a11y,
+            connection,
+            window_token,
+            Arc::new(Mutex::new(ConnectionState::default())),
+        )
+    }
+
+    /// Create the node with a connection state the caller also holds.
+    #[must_use]
+    pub fn with_status(
+        a11y: Arc<Mutex<A11yState>>,
+        connection: BinderId,
+        window_token: BinderId,
+        status: Arc<Mutex<ConnectionState>>,
+    ) -> Self {
         Self {
             a11y,
             connection,
             window_token,
             pending: Vec::new(),
-            connected: false,
-            shutdown: false,
-            owning_uid: -1,
+            status,
         }
+    }
+
+    fn status(&self) -> std::sync::MutexGuard<'_, ConnectionState> {
+        self.status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn trusted_caller(&self) -> bool {
         let caller = acos_parcel::calling_uid() as i32;
-        caller == self.owning_uid || self.owning_uid == 1000 || caller == 0
+        let status = self.status();
+        caller == status.owning_uid || status.owning_uid == 1000 || caller == 0
     }
 
     fn write_exception(reply: &mut Parcel, code: i32, message: &str) -> Result<bool> {
@@ -127,14 +184,17 @@ impl UiAutomationConnection {
                 "Client cannot be null!",
             );
         };
-        if self.shutdown {
-            return Self::write_exception(reply, EX_ILLEGAL_STATE, "Connection shutdown!");
+        {
+            let mut status = self.status();
+            if status.shutdown {
+                return Self::write_exception(reply, EX_ILLEGAL_STATE, "Connection shutdown!");
+            }
+            if status.connected {
+                return Self::write_exception(reply, EX_ILLEGAL_STATE, "Already connected.");
+            }
+            status.owning_uid = acos_parcel::calling_uid() as i32;
+            status.connected = true;
         }
-        if self.connected {
-            return Self::write_exception(reply, EX_ILLEGAL_STATE, "Already connected.");
-        }
-        self.owning_uid = acos_parcel::calling_uid() as i32;
-        self.connected = true;
         let use_accessibility = flags & FLAG_DONT_USE_ACCESSIBILITY == 0;
         let service_info = crate::misc::automation_service_info(flags);
         {
@@ -172,8 +232,11 @@ impl UiAutomationConnection {
     }
 
     fn disconnect_locked(&mut self) {
-        self.owning_uid = -1;
-        self.connected = false;
+        {
+            let mut status = self.status();
+            status.owning_uid = -1;
+            status.connected = false;
+        }
         let mut state = self
             .a11y
             .lock()
@@ -190,15 +253,18 @@ impl UiAutomationConnection {
         if !self.trusted_caller() {
             return Self::write_exception(reply, EX_SECURITY, "Calling from not trusted UID!");
         }
-        if self.shutdown {
-            return Self::write_exception(reply, EX_ILLEGAL_STATE, "Connection shutdown!");
-        }
-        if !self.connected {
-            return Self::write_exception(
-                reply,
-                EX_ILLEGAL_STATE,
-                "Already disconnected.",
-            );
+        {
+            let status = self.status();
+            if status.shutdown {
+                return Self::write_exception(reply, EX_ILLEGAL_STATE, "Connection shutdown!");
+            }
+            if !status.connected {
+                return Self::write_exception(
+                    reply,
+                    EX_ILLEGAL_STATE,
+                    "Already disconnected.",
+                );
+            }
         }
         self.disconnect_locked();
         write_no_exception(reply);
@@ -206,14 +272,18 @@ impl UiAutomationConnection {
     }
 
     fn shutdown(&mut self, reply: &mut Parcel) -> Result<bool> {
-        if self.connected && !self.trusted_caller() {
+        let connected = self.status().connected;
+        if connected && !self.trusted_caller() {
             return Self::write_exception(reply, EX_SECURITY, "Calling from not trusted UID!");
         }
-        if self.shutdown {
-            return Self::write_exception(reply, EX_ILLEGAL_STATE, "Connection shutdown!");
+        {
+            let mut status = self.status();
+            if status.shutdown {
+                return Self::write_exception(reply, EX_ILLEGAL_STATE, "Connection shutdown!");
+            }
+            status.shutdown = true;
         }
-        self.shutdown = true;
-        if self.connected {
+        if connected {
             self.disconnect_locked();
         }
         write_no_exception(reply);

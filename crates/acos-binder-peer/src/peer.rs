@@ -471,6 +471,8 @@ struct InstrumentationSeat {
     injector: acos_services::instrumentation::Injector,
     watcher: BinderId,
     ui_automation: BinderId,
+    ui_automation_status:
+        std::sync::Arc<std::sync::Mutex<acos_services::ui_automation::ConnectionState>>,
     waiting: Vec<WaitingInjection>,
 }
 
@@ -578,19 +580,26 @@ impl Peer {
             )),
         );
         let window_token = self.host.accessibility_window_token();
+        let ui_automation_status = std::sync::Arc::new(std::sync::Mutex::new(
+            acos_services::ui_automation::ConnectionState::default(),
+        ));
         let ui_automation = self.host.register_dynamic(
             acos_services::ui_automation::UI_AUTOMATION_DESCRIPTOR,
-            Box::new(acos_services::ui_automation::UiAutomationConnection::new(
-                a11y,
-                ui_automation_connection,
-                window_token,
-            )),
+            Box::new(
+                acos_services::ui_automation::UiAutomationConnection::with_status(
+                    a11y,
+                    ui_automation_connection,
+                    window_token,
+                    std::sync::Arc::clone(&ui_automation_status),
+                ),
+            ),
         );
         self.instrumentation = Some(InstrumentationSeat {
             run,
             injector: instr::Injector::new(input),
             watcher,
             ui_automation,
+            ui_automation_status,
             waiting: Vec::new(),
         });
     }
@@ -1972,21 +1981,32 @@ impl Peer {
         self.instrumentation.as_ref()?;
         let mut data = import_parcel_for(tag, frame);
         let descriptor = data.peek_interface_token().ok().flatten()?;
-        let method = acos_aidl::lookup(&descriptor, frame.code)?.name.clone();
-        let answer = match (descriptor.as_str(), method.as_str()) {
-            ("android.hardware.input.IInputManager", "injectInputEvent") => {
-                self.inject_input(frame, &mut data, false)
-            }
-            ("android.hardware.input.IInputManager", "injectInputEventToTarget") => {
-                self.inject_input(frame, &mut data, true)
-            }
-            ("android.app.IActivityManager", "addInstrumentationResults") => {
-                self.instrumentation_results(false, &mut data)
-            }
-            ("android.app.IActivityManager", "finishInstrumentation") => {
-                self.instrumentation_results(true, &mut data)
-            }
-            _ => return None,
+        let (method, answer) = if descriptor
+            == acos_services::ui_automation::UI_AUTOMATION_DESCRIPTOR
+            && frame.code == 3
+        {
+            (
+                "injectInputEvent".to_string(),
+                self.automation_inject_input(frame, &mut data),
+            )
+        } else {
+            let method = acos_aidl::lookup(&descriptor, frame.code)?.name.clone();
+            let answer = match (descriptor.as_str(), method.as_str()) {
+                ("android.hardware.input.IInputManager", "injectInputEvent") => {
+                    self.inject_input(frame, &mut data, false)
+                }
+                ("android.hardware.input.IInputManager", "injectInputEventToTarget") => {
+                    self.inject_input(frame, &mut data, true)
+                }
+                ("android.app.IActivityManager", "addInstrumentationResults") => {
+                    self.instrumentation_results(false, &mut data)
+                }
+                ("android.app.IActivityManager", "finishInstrumentation") => {
+                    self.instrumentation_results(true, &mut data)
+                }
+                _ => return None,
+            };
+            (method, answer)
         };
         self.service_calls.push(ServiceCall {
             descriptor: descriptor.clone(),
@@ -2025,20 +2045,20 @@ impl Peer {
         data: &mut Parcel,
         to_target: bool,
     ) -> Result<Option<Parcel>, ServiceError> {
-        use acos_services::instrumentation::{InjectRequest, Injected, INJECTION_TIMEOUT};
+        use acos_services::instrumentation::InjectRequest;
         data.enforce_interface("android.hardware.input.IInputManager")?;
         let request = InjectRequest::read(data, to_target)?;
         let target = self
             .instrumentation
             .as_mut()
             .and_then(|seat| seat.injector.target(&request));
-        let mut reply = Parcel::new();
         if let Some((token, _)) = target.filter(|_| request.target_uid != -1) {
             let owner = self
                 .host
                 .binder_owner(token)
                 .and_then(|owner| self.process_uid(owner));
             if owner.is_some_and(|uid| uid != request.target_uid) {
+                let mut reply = Parcel::new();
                 exception::write_exception(
                     &mut reply,
                     exception::EX_ILLEGAL_ARGUMENT,
@@ -2051,8 +2071,53 @@ impl Peer {
                 return Ok(Some(reply));
             }
         }
+        self.answer_injection(frame, &request, target)
+    }
+
+    /// `IUiAutomationConnection.injectInputEvent(event, sync,
+    /// waitForAnimations)`: the connection checks the caller, then the event
+    /// goes through the same injector as `IInputManager.injectInputEvent`.
+    fn automation_inject_input(
+        &mut self,
+        frame: &Frame,
+        data: &mut Parcel,
+    ) -> Result<Option<Parcel>, ServiceError> {
+        use acos_services::instrumentation::InjectRequest;
+        data.enforce_interface(acos_services::ui_automation::UI_AUTOMATION_DESCRIPTOR)?;
+        let caller = acos_parcel::calling_uid() as i32;
+        let status = self
+            .instrumentation
+            .as_ref()
+            .map(|seat| std::sync::Arc::clone(&seat.ui_automation_status));
+        let check = match status {
+            Some(status) => status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .check_callable(caller),
+            None => Ok(()),
+        };
+        if let Err((code, message)) = check {
+            let mut reply = Parcel::new();
+            exception::write_exception(&mut reply, code, message)?;
+            return Ok(Some(reply));
+        }
+        let request = InjectRequest::read_automation(data)?;
+        let target = self
+            .instrumentation
+            .as_mut()
+            .and_then(|seat| seat.injector.target(&request));
+        self.answer_injection(frame, &request, target)
+    }
+
+    fn answer_injection(
+        &mut self,
+        frame: &Frame,
+        request: &acos_services::instrumentation::InjectRequest,
+        target: Option<(BinderId, (i32, i32))>,
+    ) -> Result<Option<Parcel>, ServiceError> {
+        use acos_services::instrumentation::{Injected, INJECTION_TIMEOUT};
         let injected = match (self.instrumentation.as_mut(), target) {
-            (Some(seat), Some(target)) => match seat.injector.publish(&request, target) {
+            (Some(seat), Some(target)) => match seat.injector.publish(request, target) {
                 Injected::Pending { token, seq } => {
                     seat.waiting.push(WaitingInjection {
                         caller_seq: frame.seq,
@@ -2066,6 +2131,7 @@ impl Peer {
             },
             _ => false,
         };
+        let mut reply = Parcel::new();
         exception::write_no_exception(&mut reply);
         reply.write_int32(i32::from(injected));
         Ok(Some(reply))

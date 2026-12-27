@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, ServiceError};
 use crate::exception::write_no_exception;
-use crate::host::{CallResult, PendingDelivery, ServiceObject};
+use crate::host::{CallResult, ServiceObject};
 use crate::input_channel::{
     KeyEvent, MotionEvent, Pointer, PointerCoords, PointerProperties, Transform,
     ACTION_CANCEL, ACTION_DOWN, ACTION_MOVE, ACTION_UP, MAX_AXES, MAX_POINTERS,
@@ -704,20 +704,12 @@ enum InjectedEvent {
 impl InjectRequest {
     /// Decode the request after the interface token.
     pub fn read(data: &mut Parcel, to_target: bool) -> Result<Self> {
+        let interface = "android.hardware.input.IInputManager";
+        let event = read_injected_event(data, interface, "injectInputEvent")?;
         let bad = |detail: &str| ServiceError::BadRequest {
-            interface: "android.hardware.input.IInputManager".into(),
+            interface: interface.into(),
             method: "injectInputEvent".into(),
             detail: detail.into(),
-        };
-        if data.read_int32()? == 0 {
-            return Err(bad("event must not be null"));
-        }
-        let event = match data.read_int32()? {
-            PARCEL_TOKEN_KEY_EVENT => InjectedEvent::Key(read_key(data)?),
-            PARCEL_TOKEN_MOTION_EVENT => {
-                InjectedEvent::Motion(read_motion(data)?.ok_or_else(|| bad("bad MotionEvent"))?)
-            }
-            _ => return Err(bad("unknown InputEvent token")),
         };
         let mode = data.read_int32()?;
         if !(INJECT_ASYNC..=INJECT_WAIT_FOR_FINISHED).contains(&mode) {
@@ -729,6 +721,43 @@ impl InjectRequest {
             mode,
             target_uid,
         })
+    }
+
+    /// Decode `IUiAutomationConnection.injectInputEvent(InputEvent, boolean
+    /// sync, boolean waitForAnimations)`: a typed `InputEvent` followed by two
+    /// booleans.
+    pub fn read_automation(data: &mut Parcel) -> Result<Self> {
+        let interface = "android.app.IUiAutomationConnection";
+        let event = read_injected_event(data, interface, "injectInputEvent")?;
+        let sync = data.read_bool()?;
+        let _wait_for_animations = data.read_bool()?;
+        Ok(Self {
+            event,
+            mode: if sync {
+                INJECT_WAIT_FOR_FINISHED
+            } else {
+                INJECT_ASYNC
+            },
+            target_uid: -1,
+        })
+    }
+}
+
+fn read_injected_event(data: &mut Parcel, interface: &str, method: &str) -> Result<InjectedEvent> {
+    let bad = |detail: &str| ServiceError::BadRequest {
+        interface: interface.into(),
+        method: method.into(),
+        detail: detail.into(),
+    };
+    if data.read_int32()? == 0 {
+        return Err(bad("event must not be null"));
+    }
+    match data.read_int32()? {
+        PARCEL_TOKEN_KEY_EVENT => Ok(InjectedEvent::Key(read_key(data)?)),
+        PARCEL_TOKEN_MOTION_EVENT => Ok(InjectedEvent::Motion(
+            read_motion(data)?.ok_or_else(|| bad("bad MotionEvent"))?,
+        )),
+        _ => Err(bad("unknown InputEvent token")),
     }
 }
 
