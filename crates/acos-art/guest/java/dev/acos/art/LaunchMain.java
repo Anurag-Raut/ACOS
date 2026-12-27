@@ -9694,6 +9694,8 @@ public final class LaunchMain {
         java.lang.reflect.Array.set(modes, 0, mode);
         setField(cls, info, "supportedModes", modes);
         setField(cls, info, "logicalDensityDpi", DENSITY_DPI);
+        setField(cls, info, "physicalXDpi", (float) DENSITY_DPI);
+        setField(cls, info, "physicalYDpi", (float) DENSITY_DPI);
         setField(cls, info, "state", 2);
         setField(cls, info, "colorMode", 0);
         setField(cls, info, "installOrientation", 0);
