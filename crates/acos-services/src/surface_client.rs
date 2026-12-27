@@ -1409,6 +1409,44 @@ impl SurfaceState {
         }
     }
 
+    /// Capture the newest visible buffer of `root` or one of its descendants.
+    ///
+    /// A window's `SurfaceControl` usually has no buffer of its own: the BLAST
+    /// child layer it parents holds the drawn pixels.
+    pub fn capture_window_layer(
+        &self,
+        root: BinderId,
+    ) -> Result<FrameCapture, CompositeError> {
+        let mut queue = vec![root.0];
+        let mut seen = std::collections::HashSet::new();
+        let mut chosen: Option<&LayerRecord> = None;
+        let mut index = 0;
+        while index < queue.len() && seen.len() < MAX_COMPOSITE_LAYERS {
+            let handle = queue[index];
+            index += 1;
+            if !seen.insert(handle) {
+                continue;
+            }
+            let Some(record) = self.layers.get(&handle) else {
+                continue;
+            };
+            for child in self.layers.values() {
+                if child.parent == Some(record.handle) {
+                    queue.push(child.handle.0);
+                }
+            }
+            if record.hidden || record.latest.is_none() {
+                continue;
+            }
+            if chosen.map_or(true, |best| record.latest_generation > best.latest_generation) {
+                chosen = Some(record);
+            }
+        }
+        let record = chosen.ok_or(CompositeError::NoFrame)?;
+        let buffer = record.latest.as_ref().ok_or(CompositeError::NoFrame)?;
+        Self::capture_layer(record, buffer, self.composite_revision)
+    }
+
     /// The frame the app shows: **every visible layer in z-order**, composited.
     ///
     /// W35 replaces the W10/W32 "newest buffer of one layer" rule. A dialog,

@@ -19,7 +19,7 @@ use crate::exception::{
 };
 use crate::host::{CallResult, PendingDelivery, ServiceObject};
 use crate::misc::{A11yAutomation, A11yState};
-use crate::value::Value;
+use crate::value::{Parcelable, Value};
 
 /// `android.app.IUiAutomationConnection`.
 pub const UI_AUTOMATION_DESCRIPTOR: &str = "android.app.IUiAutomationConnection";
@@ -290,6 +290,88 @@ impl UiAutomationConnection {
         Ok(true)
     }
 
+    fn check_callable(&self, reply: &mut Parcel) -> Result<bool> {
+        let caller = acos_parcel::calling_uid() as i32;
+        match self.status().check_callable(caller) {
+            Ok(()) => Ok(true),
+            Err((code, message)) => {
+                write_exception(reply, code, message)?;
+                Ok(false)
+            }
+        }
+    }
+
+    fn take_screenshot(&mut self, data: &mut Parcel, reply: &mut Parcel) -> Result<bool> {
+        if !self.check_callable(reply)? {
+            return Ok(true);
+        }
+        let crop = read_typed_rect(data)?;
+        let captured = {
+            let state = self
+                .a11y
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if crate::a11y_native::secure_window_visible(&state) {
+                None
+            } else {
+                crate::a11y_native::capture_frame(&state).ok()
+            }
+        };
+        let frame = captured.and_then(|frame| crop_frame(frame, crop));
+        write_no_exception(reply);
+        match frame {
+            Some(frame) => write_screenshot_bitmap(reply, &frame)?,
+            None => reply.write_int32(0),
+        }
+        Ok(true)
+    }
+
+    fn take_surface_control_screenshot(
+        &mut self,
+        data: &mut Parcel,
+        reply: &mut Parcel,
+    ) -> Result<bool> {
+        if !self.check_callable(reply)? {
+            return Ok(true);
+        }
+        let handle = read_typed_surface_control_handle(data)?;
+        let frame = match handle {
+            None => None,
+            Some(handle) => {
+                let state = self
+                    .a11y
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if crate::a11y_native::secure_window_visible(&state) {
+                    None
+                } else {
+                    state
+                        .compositor
+                        .as_ref()
+                        .and_then(|compositor| {
+                            compositor
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .capture_window_layer(handle)
+                                .ok()
+                        })
+                        .map(|capture| crate::a11y_native::ScreenshotFrame {
+                            width: capture.width,
+                            height: capture.height,
+                            stride: capture.stride,
+                            rgba: capture.rgba,
+                        })
+                }
+            }
+        };
+        write_no_exception(reply);
+        match frame {
+            Some(frame) => write_screenshot_bitmap(reply, &frame)?,
+            None => reply.write_int32(0),
+        }
+        Ok(true)
+    }
+
     fn unsupported(reply: &mut Parcel, method: &str) -> Result<bool> {
         write_exception(
             reply,
@@ -301,6 +383,108 @@ impl UiAutomationConnection {
         )?;
         Ok(true)
     }
+}
+
+fn read_typed_rect(data: &mut Parcel) -> Result<Option<(i32, i32, i32, i32)>> {
+    if data.read_int32()? == 0 {
+        return Ok(None);
+    }
+    Ok(Some((
+        data.read_int32()?,
+        data.read_int32()?,
+        data.read_int32()?,
+        data.read_int32()?,
+    )))
+}
+
+fn crop_frame(
+    frame: crate::a11y_native::ScreenshotFrame,
+    crop: Option<(i32, i32, i32, i32)>,
+) -> Option<crate::a11y_native::ScreenshotFrame> {
+    let Some((left, top, right, bottom)) = crop else {
+        return Some(frame);
+    };
+    let left = left.max(0).min(i32::try_from(frame.width).ok()?);
+    let top = top.max(0).min(i32::try_from(frame.height).ok()?);
+    let right = right.max(left).min(i32::try_from(frame.width).ok()?);
+    let bottom = bottom.max(top).min(i32::try_from(frame.height).ok()?);
+    if right <= left || bottom <= top {
+        return None;
+    }
+    let width = (right - left) as u32;
+    let height = (bottom - top) as u32;
+    if left == 0 && top == 0 && width == frame.width && height == frame.height {
+        return Some(frame);
+    }
+    let mut rgba = Vec::with_capacity(width as usize * 4 * height as usize);
+    for y in top as u32..bottom as u32 {
+        let start = (y as usize * frame.stride as usize + left as usize) * 4;
+        let end = start + width as usize * 4;
+        rgba.extend_from_slice(frame.rgba.get(start..end)?);
+    }
+    Some(crate::a11y_native::ScreenshotFrame {
+        width,
+        height,
+        stride: width,
+        rgba,
+    })
+}
+
+fn write_screenshot_bitmap(reply: &mut Parcel, frame: &crate::a11y_native::ScreenshotFrame) -> Result<()> {
+    let width = i32::try_from(frame.width).map_err(|_| ServiceError::Internal("bitmap width".into()))?;
+    let height = i32::try_from(frame.height).map_err(|_| ServiceError::Internal("bitmap height".into()))?;
+    let row_bytes = i32::try_from(frame.stride)
+        .ok()
+        .and_then(|stride| stride.checked_mul(4))
+        .ok_or_else(|| ServiceError::Internal("bitmap row bytes".into()))?;
+    let expected = frame.stride as usize * 4 * frame.height as usize;
+    if frame.rgba.len() != expected {
+        return Err(ServiceError::Internal(format!(
+            "bitmap frame is {} bytes, {}x{} needs {expected}",
+            frame.rgba.len(),
+            frame.width,
+            frame.height
+        )));
+    }
+    reply.write_int32(1);
+    let bitmap = Parcelable::ordered(
+        crate::parcelable::BITMAP_CLASS,
+        vec![
+            Value::Int(1),
+            Value::Int(4),
+            Value::Int(2),
+            Value::ByteArray(None),
+            Value::Int(width),
+            Value::Int(height),
+            Value::Int(row_bytes),
+            Value::Int(0),
+            Value::Int(1),
+            Value::ByteArray(Some(frame.rgba.clone())),
+            Value::Int(0),
+        ],
+    );
+    crate::parcelable::write_payload(reply, &bitmap)
+}
+
+fn read_typed_surface_control_handle(data: &mut Parcel) -> Result<Option<BinderId>> {
+    if data.read_int32()? == 0 {
+        return Ok(None);
+    }
+    let _name = data.read_string8()?;
+    let _width = data.read_int32()?;
+    let _height = data.read_int32()?;
+    if data.read_int32()? == 0 {
+        return Ok(None);
+    }
+    let _client = data.read_strong_binder()?;
+    let handle = data.read_strong_binder()?;
+    let _layer_id = data.read_int32()?;
+    let _layer_name = data.read_string16()?;
+    let _transform_hint = data.read_uint32()?;
+    let _width = data.read_uint32()?;
+    let _height = data.read_uint32()?;
+    let _format = data.read_uint32()?;
+    Ok(handle)
 }
 
 impl ServiceObject for UiAutomationConnection {
@@ -328,6 +512,10 @@ impl ServiceObject for UiAutomationConnection {
         match code {
             CONNECT => self.connect(data, reply),
             DISCONNECT => self.disconnect(reply),
+            TAKE_SCREENSHOT => self.take_screenshot(data, reply),
+            TAKE_SURFACE_CONTROL_SCREENSHOT => {
+                self.take_surface_control_screenshot(data, reply)
+            }
             SHUTDOWN => self.shutdown(reply),
             _ => {
                 let Some((_, name)) = METHOD_NAMES.iter().find(|(c, _)| *c == code) else {
@@ -536,5 +724,31 @@ mod tests {
         let (mut host, node, _, _, _) = node();
         let mut reply = transact(&mut host, node, INJECT_INPUT_EVENT, |_| {});
         assert_eq!(reply.read_int32().unwrap(), EX_UNSUPPORTED_OPERATION);
+    }
+
+    #[test]
+    fn screenshots_answer_null_when_nothing_can_be_captured() {
+        let (mut host, node, _, _, _) = node();
+        let mut reply = transact(&mut host, node, CONNECT, |data| {
+            data.write_strong_binder(BinderId(CLIENT));
+            data.write_int32(0);
+        });
+        assert_eq!(reply.read_int32().unwrap(), 0);
+        let _ = host.take_deliveries();
+
+        let mut reply = transact(&mut host, node, TAKE_SCREENSHOT, |data| {
+            data.write_int32(1);
+            for value in [0, 0, 100, 100] {
+                data.write_int32(value);
+            }
+        });
+        assert_eq!(reply.read_int32().unwrap(), 0);
+        assert_eq!(reply.read_int32().unwrap(), 0);
+
+        let mut reply = transact(&mut host, node, TAKE_SURFACE_CONTROL_SCREENSHOT, |data| {
+            data.write_int32(0);
+        });
+        assert_eq!(reply.read_int32().unwrap(), 0);
+        assert_eq!(reply.read_int32().unwrap(), 0);
     }
 }
