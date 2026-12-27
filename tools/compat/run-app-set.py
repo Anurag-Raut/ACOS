@@ -401,6 +401,7 @@ OBSERVATION_SETTLE_WAIT_SECS = 10.0
 OBSERVATION_SETTLE_POLL_SECS = 0.25
 ENDLESS_ANIMATION_FRAME_COUNT = 3
 ENDLESS_ANIMATION_MIN_SPAN_SECS = 2.0
+ENDLESS_ANIMATION_ATTEMPTS = 2
 
 
 def _clip_rect(rect, width, height):
@@ -2705,11 +2706,14 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
                 if OBSERVATION_SETTLE_POLL_SECS > 0:
                     time.sleep(OBSERVATION_SETTLE_POLL_SECS)
                 continue
-            samples = sample_endless_animation_frames(acos, env, entry, timeout)
-            animation = prove_endless_animation(samples) if samples else None
-            periodic = None
-            if animation is None and samples:
-                periodic = prove_periodic_queue(samples)
+            for _ in range(ENDLESS_ANIMATION_ATTEMPTS):
+                samples = sample_endless_animation_frames(acos, env, entry, timeout)
+                animation = prove_endless_animation(samples) if samples else None
+                periodic = None
+                if animation is None and samples:
+                    periodic = prove_periodic_queue(samples)
+                if animation is not None or periodic is not None:
+                    break
             if (animation is None and periodic is None) or samples is None \
                     or endless_animation_last_problem(samples[-1]) is not None:
                 final_result = "degraded"
