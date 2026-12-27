@@ -1299,7 +1299,20 @@ impl WmsState {
 
     /// `IWindowManager.setInTouchMode`.
     pub fn set_in_touch_mode(&mut self, in_touch_mode: bool, display_id: i32) {
+        let before = self.wm.is_in_touch_mode(display_id);
         self.wm.set_in_touch_mode(in_touch_mode, display_id);
+        if before != self.wm.is_in_touch_mode(display_id) {
+            if let Some(input) = &self.live_input {
+                let mut dispatch = input
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Err(error) = dispatch.set_touch_mode(in_touch_mode) {
+                    eprintln!(
+                        "ACOSWMS set_in_touch_mode: publish touch mode failed: {error}"
+                    );
+                }
+            }
+        }
     }
 
     /// `IWindowManager.isKeyguardLocked`.
