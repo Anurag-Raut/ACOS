@@ -397,6 +397,48 @@ class EndlessAnimationProofTest(unittest.TestCase):
                  "visible": True}
         self.assertIsNone(self._proof([large], self._moving_marks()))
 
+    def test_custom_surface_view_subclass_is_accepted(self):
+        surface = {"class": "com.example.preview.MySurfaceView",
+                   "bounds": "[50,100][130,180]", "visible": True}
+        result = self._proof([surface], self._moving_marks())
+        self.assertEqual(result, {
+            "node": "com.example.preview.MySurfaceView",
+            "bounds": "[50,100][130,180]",
+            "frames": 3,
+        })
+
+    def test_large_surface_view_with_visible_content_is_accepted(self):
+        surface = {"class": "com.example.preview.MySurfaceView",
+                   "bounds": "[0,20][200,280]", "visible": True}
+        button = {"class": "android.widget.Button", "bounds": "[20,290][180,298]",
+                  "text": "Next", "clickable": True, "visible": True}
+        frames = (
+            ((60, 100, 70, 120, (0, 0, 0, 255)),),
+            ((70, 100, 80, 120, (0, 0, 0, 255)),),
+            ((80, 100, 90, 120, (0, 0, 0, 255)),),
+        )
+        result = self._proof([surface, button], frames)
+        self.assertEqual(result, {
+            "node": "com.example.preview.MySurfaceView",
+            "bounds": "[0,20][200,280]",
+            "frames": 3,
+        })
+
+    def test_large_surface_view_without_visible_content_is_rejected(self):
+        surface = {"class": "com.example.preview.MySurfaceView",
+                   "bounds": "[0,20][200,280]", "visible": True}
+        frames = (
+            ((60, 100, 70, 120, (0, 0, 0, 255)),),
+            ((70, 100, 80, 120, (0, 0, 0, 255)),),
+            ((80, 100, 90, 120, (0, 0, 0, 255)),),
+        )
+        self.assertIsNone(self._proof([surface], frames))
+
+    def test_react_surface_view_is_not_an_animation_node(self):
+        surface = {"class": "com.facebook.react.runtime.ReactSurfaceView",
+                   "bounds": "[50,100][130,180]", "visible": True}
+        self.assertIsNone(self._proof([surface], self._moving_marks()))
+
     def test_full_screen_animated_background_with_content_is_accepted(self):
         background = {"class": "android.widget.ImageView", "bounds": "[0,0][200,300]",
                       "visible": True}
@@ -955,6 +997,79 @@ class WebViewPixelHonestyTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "overlay-first.png"
             write_three_band_png(path, 300, 400, rect=(100, 100, 180, 180))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertIsNotNone(result)
+        self.assertEqual(result[0], "degraded")
+        self.assertIn(result[1], ("BLANK_WEBVIEW", "WEBVIEW_UNVERIFIED"))
+
+    def test_earlier_sibling_leaf_does_not_mask_webview(self):
+        tree = {"result": {"tree": {"nodes": [{
+            "class": "android.widget.FrameLayout", "bounds": "[0,0][300,400]",
+            "visible": True, "text": "", "children": [
+                {"class": "ky5", "bounds": "[0,0][300,400]", "visible": True,
+                 "text": "", "clickable": False, "children": []},
+                {"class": "android.widget.FrameLayout", "bounds": "[0,0][300,400]",
+                 "visible": True, "text": "", "children": [{
+                     "class": "android.webkit.WebView", "webview": True,
+                     "bounds": "[0,0][300,400]", "visible": True, "text": "",
+                     "children": [{
+                         "class": "android.widget.TextView", "virtual": True,
+                         "bounds": "[20,20][140,140]", "visible": True,
+                         "text": "Sparse note", "children": [],
+                     }],
+                 }]},
+            ],
+        }]}}}
+        nodes = mod.tree_nodes(tree)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "earlier-sibling.png"
+            write_three_band_png(path, 300, 400, rect=(20, 20, 140, 140))
+            self.assertIsNone(mod.blank_webview_outcome(nodes, path))
+
+    def test_earlier_sibling_button_does_not_mask_webview(self):
+        tree = {"result": {"tree": {"nodes": [{
+            "class": "android.widget.FrameLayout", "bounds": "[0,0][300,400]",
+            "visible": True, "text": "", "children": [
+                {"class": "android.widget.Button", "bounds": "[100,100][180,180]",
+                 "visible": True, "text": "", "clickable": True, "children": []},
+                {"class": "android.webkit.WebView", "webview": True,
+                 "bounds": "[0,0][300,400]", "visible": True, "text": "",
+                 "children": [{
+                     "class": "android.widget.TextView", "virtual": True,
+                     "bounds": "[100,100][180,180]", "visible": True,
+                     "text": "Sparse note", "children": [],
+                 }]},
+            ],
+        }]}}}
+        nodes = mod.tree_nodes(tree)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "earlier-sibling-button.png"
+            write_three_band_png(path, 300, 400, rect=(100, 100, 180, 180))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertIsNone(result)
+
+    def test_later_sibling_leaf_masks_webview(self):
+        tree = {"result": {"tree": {"nodes": [{
+            "class": "android.widget.FrameLayout", "bounds": "[0,0][300,400]",
+            "visible": True, "text": "", "children": [
+                {"class": "android.widget.FrameLayout", "bounds": "[0,0][300,400]",
+                 "visible": True, "text": "", "children": [{
+                     "class": "android.webkit.WebView", "webview": True,
+                     "bounds": "[0,0][300,400]", "visible": True, "text": "",
+                     "children": [{
+                         "class": "android.widget.TextView", "virtual": True,
+                         "bounds": "[20,20][140,140]", "visible": True,
+                         "text": "Sparse note", "children": [],
+                     }],
+                 }]},
+                {"class": "android.widget.ProgressBar", "bounds": "[10,10][150,150]",
+                 "visible": True, "text": "", "clickable": False, "children": []},
+            ],
+        }]}}}
+        nodes = mod.tree_nodes(tree)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "later-sibling.png"
+            write_three_band_png(path, 300, 400, rect=(20, 20, 140, 140))
             result = mod.blank_webview_outcome(nodes, path)
         self.assertIsNotNone(result)
         self.assertEqual(result[0], "degraded")
@@ -2412,6 +2527,41 @@ class CoveredTextStripTest(unittest.TestCase):
             tree[0]["children"][0], text="Other", bounds="[30,210][60,221]")
         self._assert_blank(tree)
 
+    def test_text_clipped_by_scroll_viewport_with_painted_content_is_ignored(self):
+        def node(cls, bounds, **fields):
+            return dict({"class": cls, "bounds": bounds, "visible": True,
+                         "window_id": "w1"}, **fields)
+        tree = [node("DecorView", "[0,0][300,400]", children=[
+            node("android.widget.ScrollView", "[0,20][300,61]"),
+            node("android.widget.TextView", "[20,20][100,50]", text="Title"),
+            node("android.widget.TextView", "[120,53][180,61]", text="Days"),
+            node("android.view.View", "[200,200][260,260]", content_desc="Pi"),
+        ])]
+        nodes = []
+        mod.collect_nodes(tree, nodes)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "clipped.png"
+            write_png(path, 300, 400, rect=(20, 25, 100, 45))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertIsNone(result)
+
+    def test_text_clipped_by_scroll_viewport_without_painted_content_is_blank(self):
+        def node(cls, bounds, **fields):
+            return dict({"class": cls, "bounds": bounds, "visible": True,
+                         "window_id": "w1"}, **fields)
+        tree = [node("DecorView", "[0,0][300,400]", children=[
+            node("android.widget.ScrollView", "[0,20][300,61]"),
+            node("android.widget.TextView", "[120,53][180,61]", text="Days"),
+            node("android.view.View", "[200,200][260,260]", content_desc="Pi"),
+        ])]
+        nodes = []
+        mod.collect_nodes(tree, nodes)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "clipped-blank.png"
+            write_png(path, 300, 400, rect=(30, 210, 60, 240))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertEqual(result[:2], ("degraded", "BLANK_WEBVIEW"))
+
     def test_full_height_blank_text_is_degraded(self):
         self._assert_blank(self._tree(text_bounds="[120,30][180,61]"))
 
@@ -2903,20 +3053,23 @@ class PendingLaunchTest(unittest.TestCase):
             self.assertTrue(mod.launch_may_be_pending(code, timed_out))
 
     def test_stop_daemon_finds_only_its_own_unreported_daemon(self):
-        def spawn(runtime, *args):
+        def spawn(runtime, *args, program="acos"):
             return subprocess.Popen(
-                [sys.executable, "-c", "import time; time.sleep(60)", *args],
+                [program, "-c", "import time; time.sleep(60)", *args],
+                executable=sys.executable,
                 env=dict(os.environ, ACOS_RUNTIME_DIR=str(runtime)))
 
         with tempfile.TemporaryDirectory() as tmp:
             mine, other = Path(tmp) / "mine", Path(tmp) / "other"
-            procs = [spawn(mine, "serve"), spawn(other, "serve"), spawn(mine)]
+            procs = [spawn(mine, "serve"), spawn(other, "serve"), spawn(mine),
+                     spawn(mine, "serve", program="acos-netd")]
             try:
                 self.assertEqual(mod.serve_pids(mine), {procs[0].pid})
                 mod.stop_daemon(set(), mine)
                 self.assertEqual(procs[0].wait(timeout=5), -signal.SIGTERM)
                 self.assertIsNone(procs[1].poll())
                 self.assertIsNone(procs[2].poll())
+                self.assertIsNone(procs[3].poll())
             finally:
                 for proc in procs:
                     proc.kill()
@@ -3317,6 +3470,15 @@ class MainFlowTest(unittest.TestCase):
         self.assertEqual(self._webview([dialog], [self.PAGE]), ("degraded", "WEBVIEW_UNVERIFIED"))
         image = self._node("android.widget.ImageView", "[0,0][200,300]")
         self.assertEqual(self._webview([image], [self.PAGE]), ("degraded", "WEBVIEW_UNVERIFIED"))
+
+    def test_empty_host_and_higher_dialog_content_do_not_hide_visible_page(self):
+        page = self._node("android.view.View", "[40,120][100,150]", text="Page", virtual=True)
+        web = self._node("RNCWebView", "[0,60][200,300]", webview=True, text="", children=[page])
+        host = self._node("com.example.ModalHostView", "[0,0][200,300]")
+        label = self._node("TextView", "[120,220][160,250]", window_id="w1", text="Save")
+        dialog = self._node("DecorView", "[0,0][200,300]", window_id="w1", children=[label])
+        ink = [self.PAGE, (120, 220, 160, 250)]
+        self.assertEqual(self._judge([web, host, dialog], ink)[0], ("works", "-"))
 
     SHARED = {"ACOS_ART_BOOT_IMAGE": "shared-fixed"}
 

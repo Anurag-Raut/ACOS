@@ -2303,6 +2303,16 @@ impl Peer {
         };
         match result {
             Ok(()) => {
+                for note in self.host.take_unsupported_notes() {
+                    let record = UnsupportedRecord {
+                        descriptor: note.interface,
+                        code: note.code,
+                        method: note.method,
+                        error: codes::UNSUPPORTED_ANDROID_API.into(),
+                        message: note.message,
+                    };
+                    self.log_unsupported(&record);
+                }
                 // MPROC5c: a node a service created while answering (the fresh
                 // `IWindowSession` of `openSession`) must be routable before the
                 // reply reaches the guest.
@@ -2369,6 +2379,8 @@ impl Peer {
                 .ok_or_else(|| ServiceError::UnknownBinder { handle: binder.0 })?,
         )?;
         let call = object.call(descriptor, method, &args)?;
+        let notes = object.drain_unsupported();
+        self.host.extend_unsupported_notes(notes);
         // The host may have produced reverse deliveries; queueing them without a
         // ceiling is how a retry loop becomes a 36 GB host (R1).
         if self.local_deliveries.len() + call.deliveries.len() > MAX_PENDING_DELIVERIES {

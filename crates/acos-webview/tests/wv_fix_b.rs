@@ -3560,3 +3560,107 @@ fn destroying_a_busy_view_frees_the_frame_gate() {
     });
     teardown(root, guest, g);
 }
+
+#[test]
+fn visibility_toggles_keep_order_and_last_state_reaches_engine() {
+    use std::process::Command;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let source = root.join(
+        "fixtures/apps/webview-provider/src/com/android/webview/chromium/VisibilityDispatcher.java",
+    );
+    let dir = scratch("visibility-dispatcher");
+    let classes = dir.join("classes");
+    std::fs::create_dir_all(&classes).expect("classes dir");
+    let driver = dir.join("VisibilityDispatcherDriver.java");
+    std::fs::write(
+        &driver,
+        r#"package com.android.webview.chromium;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
+public final class VisibilityDispatcherDriver {
+    static void check(boolean ok, String what) {
+        if (!ok) throw new AssertionError(what);
+    }
+
+    public static void main(String[] args) throws Exception {
+        final List<String> seen = Collections.synchronizedList(new ArrayList<String>());
+        final CountDownLatch done = new CountDownLatch(101);
+        VisibilityDispatcher dispatcher = new VisibilityDispatcher((visible, windowVisible) -> {
+            try {
+                Thread.sleep(1);
+            } catch (InterruptedException ignored) {
+            }
+            seen.add(visible + "," + windowVisible);
+            done.countDown();
+        });
+        dispatcher.update(true, true);
+        for (int i = 0; i < 100; i++) {
+            dispatcher.update((i % 2) != 0, true);
+        }
+        dispatcher.update(false, true);
+        check(done.await(5, TimeUnit.SECONDS), "missing toggles: " + seen.size());
+        Thread.sleep(50);
+        check(seen.size() == 101, "send count: " + seen.size());
+        for (int i = 0; i < 100; i++) {
+            String expected = ((i % 2) != 0) + ",true";
+            check(expected.equals(seen.get(i)),
+                    "order broke at " + i + ": " + seen.get(i) + " expected " + expected);
+        }
+        check("false,true".equals(seen.get(100)), "last engine state: " + seen.get(100));
+        dispatcher.update(false, true);
+        Thread.sleep(50);
+        check(seen.size() == 101, "unchanged state was resent");
+
+        dispatcher.reset();
+        dispatcher.update(true, true);
+        dispatcher.update(false, true);
+        Thread.sleep(50);
+        check(seen.size() == 102 && "false,true".equals(seen.get(101)),
+                "reset state not cleared: " + seen.size());
+
+        dispatcher.close();
+        dispatcher.update(true, true);
+        dispatcher.update(false, true);
+        Thread.sleep(50);
+        check(seen.size() == 102, "closed dispatcher sent: " + seen.size());
+        System.out.println("ok");
+    }
+}
+"#,
+    )
+    .expect("write driver");
+    let javac = std::env::var("JAVAC").unwrap_or_else(|_| "javac".into());
+    let compile = Command::new(javac)
+        .args(["-encoding", "UTF-8", "-d"])
+        .arg(&classes)
+        .arg(&source)
+        .arg(&driver)
+        .output()
+        .expect("run javac");
+    assert!(
+        compile.status.success(),
+        "javac failed:\n{}{}",
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let java = std::env::var("JAVA").unwrap_or_else(|_| "java".into());
+    let run = Command::new(java)
+        .arg("-cp")
+        .arg(&classes)
+        .arg("com.android.webview.chromium.VisibilityDispatcherDriver")
+        .output()
+        .expect("run java");
+    assert!(
+        run.status.success(),
+        "VisibilityDispatcherDriver failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "ok\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}

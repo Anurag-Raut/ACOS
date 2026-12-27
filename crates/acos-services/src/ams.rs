@@ -2188,6 +2188,11 @@ fn launch_mode_code(mode: Option<&str>) -> i32 {
 
 /// `ActivityManager.START_SUCCESS`.
 pub const START_SUCCESS: i32 = 0;
+/// Private start marker for a start the host declined but answered with a
+/// queued activity result (`ACTION_REQUEST_ENABLE`: `RESULT_CANCELED`). The
+/// guest harness (`LaunchMain.START_DECLINED_WITH_RESULT`) hands the app
+/// `START_SUCCESS` so it receives the queued result. Not a fatal start result.
+pub const START_DECLINED_WITH_RESULT: i32 = 0x2000_0000;
 /// `ActivityManager.START_TASK_TO_FRONT`.
 pub const START_TASK_TO_FRONT: i32 = 2;
 /// `ActivityManager.START_DELIVERED_TO_TOP`.
@@ -4155,17 +4160,17 @@ impl AmsState {
                 let action = intent.action.as_deref().unwrap_or("");
                 if action == crate::modules::bluetooth::ACTION_REQUEST_ENABLE
                     && intent.component.is_none()
+                    && result_to != 0
+                    && request_code >= 0
                 {
-                    if result_to != 0 && request_code >= 0 {
-                        self.pending_activity_results.push(PendingActivityResult {
-                            target: result_to,
-                            who: result_who.clone(),
-                            request_code,
-                            result_code: 0,
-                            data: None,
-                        });
-                    }
-                    return Ok(START_SUCCESS);
+                    self.pending_activity_results.push(PendingActivityResult {
+                        target: result_to,
+                        who: result_who.clone(),
+                        request_code,
+                        result_code: 0,
+                        data: None,
+                    });
+                    return Ok(START_DECLINED_WITH_RESULT);
                 }
                 // MPROC1: nothing installed handles this intent. On a phone the
                 // share sheet / browser / picker would; the session's capture

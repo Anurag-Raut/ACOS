@@ -383,7 +383,7 @@ tasks:
       - tap desc "Add Profile"
       - tap text "Manual Settings"
       - tap text "Profile Name"
-      - fill text "Pending edit" "Test profile"
+      - fill text "Pending edit - copy" "Test profile"
       - tap text "OK"
       - tap desc "Apply"
       - launch

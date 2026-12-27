@@ -6994,7 +6994,11 @@ public final class LaunchMain {
         if (v instanceof ViewGroup) {
             ViewGroup g = (ViewGroup) v;
             int n = g.getChildCount();
-            for (int i = 0; i < n; i++) {
+            int[] order = childDrawingOrder(g, n);
+            if (order == null) order = identityOrder(n);
+            for (int pos = 0; pos < order.length; pos++) {
+                int i = order[pos];
+                if (i < 0 || i >= n) continue;
                 View child = ViewChildren.childAt(g, i);
                 if (child == null) continue;
                 if (budget[0] <= 0) {
@@ -7337,6 +7341,7 @@ public final class LaunchMain {
      * capture sequence number (`ams.rs`).
      */
     static final int START_CAPTURED_BASE = 0x40000000;
+    static final int START_DECLINED_WITH_RESULT = 0x20000000;
     static final int START_CANCELED = -96;
 
     static IBinder extractRequester(java.lang.reflect.Method m, Object[] a) {
@@ -7396,6 +7401,22 @@ public final class LaunchMain {
         if (!(startResult instanceof Integer)) return 0;
         int code = (Integer) startResult;
         return code > START_CAPTURED_BASE ? code - START_CAPTURED_BASE : 0;
+    }
+
+    /** Whether the host marked a start as declined with a queued result. */
+    static boolean isDeclinedWithResult(Object startResult) {
+        return startResult instanceof Integer
+                && (Integer) startResult == START_DECLINED_WITH_RESULT;
+    }
+
+    /**
+     * Result to an unresolved host start: a host-declined start with a queued
+     * result keeps `START_SUCCESS`; every other unresolved `START_SUCCESS` is
+     * refused with `START_CANCELED`.
+     */
+    static Object unresolvedHostStartResult(boolean declinedWithResult, Class<?> returnType) {
+        if (declinedWithResult) return Integer.valueOf(0);
+        return returnType == int.class ? Integer.valueOf(START_CANCELED) : null;
     }
 
     /**
@@ -7535,6 +7556,7 @@ public final class LaunchMain {
                                         && requester != null && requestCode >= 0;
                                 if (mayCapture) beginPendingStart();
                                 long captureSeq = 0;
+                                boolean declinedWithResult = false;
                                 Object result = null;
                                 try {
                                     try {
@@ -7542,10 +7564,13 @@ public final class LaunchMain {
                                     } catch (java.lang.reflect.InvocationTargetException e) {
                                         throw e.getCause() == null ? e : e.getCause();
                                     }
+                                    declinedWithResult = isDeclinedWithResult(result);
                                     captureSeq = capturedSeq(result);
                                     // The app sees `START_SUCCESS`, as from a
                                     // device's share sheet or picker.
-                                    if (captureSeq > 0) result = Integer.valueOf(0);
+                                    if (captureSeq > 0 || declinedWithResult) {
+                                        result = Integer.valueOf(0);
+                                    }
                                 } finally {
                                     if (mayCapture) {
                                         finishPendingStart(captureSeq, requester, resultWho);
@@ -7641,6 +7666,15 @@ public final class LaunchMain {
                                         System.out.flush();
                                         return result;
                                     }
+                                    if (declinedWithResult) {
+                                        // The host declined the start and queued
+                                        // a result (`RESULT_CANCELED`), as a
+                                        // device does for a disabled adapter.
+                                        System.out.println("ACOSLAUNCH MARK start-activity-declined-with-result"
+                                                + " action=" + esc(String.valueOf(intent.getAction())));
+                                        System.out.flush();
+                                        return unresolvedHostStartResult(true, m.getReturnType());
+                                    }
                                     // No capture code and no resolvable installed target:
                                     // report an honest failure instead of a fake success.
                                     System.out.println("ACOSLAUNCH MARK start-activity-unresolved"
@@ -7648,7 +7682,7 @@ public final class LaunchMain {
                                             + " type=" + esc(String.valueOf(intent.getType()))
                                             + " data=" + esc(String.valueOf(intent.getDataString())));
                                     System.out.flush();
-                                    return m.getReturnType() == int.class ? START_CANCELED : null;
+                                    return unresolvedHostStartResult(false, m.getReturnType());
                                 }
                                 try {
                                     if (launchLocalActivity(intent, requester, requestCode)) return result;

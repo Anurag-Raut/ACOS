@@ -130,6 +130,22 @@ const TELEPHONY_GET_VOICE_NETWORK_TYPE_FOR_SUBSCRIBER: u32 = 67;
 const TELEPHONY_HAS_ICC_CARD: u32 = 68;
 /// `ITelephony.hasIccCardUsingSlotIndex(int)`.
 const TELEPHONY_HAS_ICC_CARD_USING_SLOT_INDEX: u32 = 69;
+/// `ITelephony.getAllowedNetworkTypesForReason(int, int)`.
+const TELEPHONY_GET_ALLOWED_NETWORK_TYPES_FOR_REASON: u32 = 107;
+/// `ITelephony.setAllowedNetworkTypesForReason(int, int, long)`.
+const TELEPHONY_SET_ALLOWED_NETWORK_TYPES_FOR_REASON: u32 = 108;
+/// `ITelephony.getDataEnabled(int)`.
+const TELEPHONY_GET_DATA_ENABLED: u32 = 109;
+/// `ITelephony.isUserDataEnabled(int)`.
+const TELEPHONY_IS_USER_DATA_ENABLED: u32 = 110;
+/// `ITelephony.isDataEnabled(int)`.
+const TELEPHONY_IS_DATA_ENABLED: u32 = 111;
+/// `ITelephony.setDataEnabledForReason(int, int, boolean, String)`.
+const TELEPHONY_SET_DATA_ENABLED_FOR_REASON: u32 = 112;
+/// `ITelephony.isDataEnabledForReason(int, int)`.
+const TELEPHONY_IS_DATA_ENABLED_FOR_REASON: u32 = 113;
+/// `ITelephony.isManualNetworkSelectionAllowed(int)`.
+const TELEPHONY_IS_MANUAL_NETWORK_SELECTION_ALLOWED: u32 = 114;
 /// `ITelephony.getLine1NumberForDisplay(int, String, String)`.
 const TELEPHONY_GET_LINE1_NUMBER_FOR_DISPLAY: u32 = 125;
 /// `ITelephony.getSimStateForSlotIndex(int)`.
@@ -669,6 +685,75 @@ impl ServiceObject for TelephonyService {
                 let call_state = state_of(&self.state).call_state;
                 write_no_exception(reply);
                 reply.write_int32(call_state);
+                Ok(true)
+            }
+            TELEPHONY_GET_ALLOWED_NETWORK_TYPES_FOR_REASON => {
+                let _sub = data
+                    .read_int32()
+                    .map_err(|e| self.bad("getAllowedNetworkTypesForReason", e.to_string()))?;
+                let _reason = data
+                    .read_int32()
+                    .map_err(|e| self.bad("getAllowedNetworkTypesForReason", e.to_string()))?;
+                write_no_exception(reply);
+                reply.write_int64(0); // NETWORK_TYPE_BITMASK_UNKNOWN: no radio access
+                Ok(true)
+            }
+            TELEPHONY_SET_ALLOWED_NETWORK_TYPES_FOR_REASON => {
+                let _sub = data
+                    .read_int32()
+                    .map_err(|e| self.bad("setAllowedNetworkTypesForReason", e.to_string()))?;
+                let _reason = data
+                    .read_int32()
+                    .map_err(|e| self.bad("setAllowedNetworkTypesForReason", e.to_string()))?;
+                let _types = data
+                    .read_int64()
+                    .map_err(|e| self.bad("setAllowedNetworkTypesForReason", e.to_string()))?;
+                write_no_exception(reply);
+                reply.write_bool(false);
+                Ok(true)
+            }
+            TELEPHONY_GET_DATA_ENABLED | TELEPHONY_IS_USER_DATA_ENABLED
+            | TELEPHONY_IS_DATA_ENABLED => {
+                let _sub = data
+                    .read_int32()
+                    .map_err(|e| self.bad("isDataEnabled", e.to_string()))?;
+                write_no_exception(reply);
+                reply.write_bool(false);
+                Ok(true)
+            }
+            TELEPHONY_SET_DATA_ENABLED_FOR_REASON => {
+                let _sub = data
+                    .read_int32()
+                    .map_err(|e| self.bad("setDataEnabledForReason", e.to_string()))?;
+                let _reason = data
+                    .read_int32()
+                    .map_err(|e| self.bad("setDataEnabledForReason", e.to_string()))?;
+                let _enabled = data
+                    .read_bool()
+                    .map_err(|e| self.bad("setDataEnabledForReason", e.to_string()))?;
+                let _pkg = data
+                    .read_string16()
+                    .map_err(|e| self.bad("setDataEnabledForReason", e.to_string()))?;
+                write_no_exception(reply);
+                Ok(true)
+            }
+            TELEPHONY_IS_DATA_ENABLED_FOR_REASON => {
+                let _sub = data
+                    .read_int32()
+                    .map_err(|e| self.bad("isDataEnabledForReason", e.to_string()))?;
+                let _reason = data
+                    .read_int32()
+                    .map_err(|e| self.bad("isDataEnabledForReason", e.to_string()))?;
+                write_no_exception(reply);
+                reply.write_bool(false);
+                Ok(true)
+            }
+            TELEPHONY_IS_MANUAL_NETWORK_SELECTION_ALLOWED => {
+                let _sub = data
+                    .read_int32()
+                    .map_err(|e| self.bad("isManualNetworkSelectionAllowed", e.to_string()))?;
+                write_no_exception(reply);
+                reply.write_bool(true);
                 Ok(true)
             }
             _ => Ok(false),

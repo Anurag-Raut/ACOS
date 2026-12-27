@@ -68,7 +68,7 @@ use acos_wm::geom::RectI;
 use acos_wm::wms::{AddWindowResult, RelayoutResult};
 
 use crate::error::{Result as SResult, ServiceError};
-use crate::host::{PendingDelivery, ServiceObject};
+use crate::host::{PendingDelivery, ServiceObject, UnsupportedNote};
 use crate::wms::WmsState;
 
 /// The `IWindowSession` transaction codes of the **API-34 image**
@@ -98,6 +98,34 @@ pub mod codes {
     pub const PERFORM_HAPTIC_FEEDBACK: u32 = 10;
     /// `performHapticFeedbackAsync` (oneway).
     pub const PERFORM_HAPTIC_FEEDBACK_ASYNC: u32 = 11;
+    /// `performDrag(IWindow, flags, SurfaceControl, touchSource, x, y, thumbX,
+    /// thumbY, ClipData)` → `IBinder`.
+    pub const PERFORM_DRAG: u32 = 12;
+    /// `dropForAccessibility(IWindow, x, y)` → `boolean`.
+    pub const DROP_FOR_ACCESSIBILITY: u32 = 13;
+    /// `reportDropResult(IWindow, consumed)` (oneway).
+    pub const REPORT_DROP_RESULT: u32 = 14;
+    /// `cancelDragAndDrop(IBinder dragToken, skipAnimation)` (oneway).
+    pub const CANCEL_DRAG_AND_DROP: u32 = 15;
+    /// `dragRecipientEntered(IWindow)` (oneway).
+    pub const DRAG_RECIPIENT_ENTERED: u32 = 16;
+    /// `dragRecipientExited(IWindow)` (oneway).
+    pub const DRAG_RECIPIENT_EXITED: u32 = 17;
+    /// `setWallpaperPosition(IBinder windowToken, x, y, xStep, yStep)` (oneway).
+    pub const SET_WALLPAPER_POSITION: u32 = 18;
+    /// `setWallpaperZoomOut(IBinder windowToken, scale)` (oneway).
+    pub const SET_WALLPAPER_ZOOM_OUT: u32 = 19;
+    /// `setShouldZoomOutWallpaper(IBinder windowToken, shouldZoom)` (oneway).
+    pub const SET_SHOULD_ZOOM_OUT_WALLPAPER: u32 = 20;
+    /// `wallpaperOffsetsComplete(IBinder window)` (oneway).
+    pub const WALLPAPER_OFFSETS_COMPLETE: u32 = 21;
+    /// `setWallpaperDisplayOffset(IBinder windowToken, x, y)` (oneway).
+    pub const SET_WALLPAPER_DISPLAY_OFFSET: u32 = 22;
+    /// `sendWallpaperCommand(IBinder window, action, x, y, z, extras, sync)`
+    /// → `Bundle`.
+    pub const SEND_WALLPAPER_COMMAND: u32 = 23;
+    /// `wallpaperCommandComplete(IBinder window, result)` (oneway).
+    pub const WALLPAPER_COMMAND_COMPLETE: u32 = 24;
     /// `onRectangleOnScreenRequested(IBinder token, Rect rectangle)` (oneway).
     pub const ON_RECTANGLE_ON_SCREEN_REQUESTED: u32 = 25;
     /// `getWindowId(IBinder window)` → `IWindowId`.
@@ -257,6 +285,8 @@ pub struct WindowSessionService {
     /// record which app process this session belongs to (stock
     /// `Session.mClientPid`, which AOSP reads from `Binder.getCallingPid`).
     owners: Option<crate::host::NodeRegistrar>,
+    /// Non-fatal unsupported-API notes for the peer evidence log.
+    unsupported_notes: Vec<UnsupportedNote>,
 }
 
 impl std::fmt::Debug for WindowSessionService {
@@ -289,6 +319,7 @@ impl WindowSessionService {
             window_changes: None,
             window_change_deliveries: Vec::new(),
             owners: None,
+            unsupported_notes: Vec::new(),
         }
     }
 
@@ -428,6 +459,37 @@ fn skip_typed_rect_list(data: &mut Parcel) -> SResult<()> {
 
 fn read_window(data: &mut Parcel) -> SResult<Option<BinderId>> {
     data.read_strong_binder().map_err(perr)
+}
+
+/// Skip a `writeTypedObject(SurfaceControl)` request field: presence marker
+/// plus the `writeToParcel` body when present.
+fn skip_typed_surface_control(data: &mut Parcel) -> SResult<()> {
+    if data.read_int32().map_err(perr)? == 0 {
+        return Ok(());
+    }
+    let _name = data.read_string8().map_err(perr)?;
+    let _width = data.read_int32().map_err(perr)?;
+    let _height = data.read_int32().map_err(perr)?;
+    if data.read_int32().map_err(perr)? != 0 {
+        let _client = data.read_strong_binder().map_err(perr)?;
+        let _handle = data.read_strong_binder().map_err(perr)?;
+        let _layer_id = data.read_int32().map_err(perr)?;
+        let _layer_name = data.read_string16().map_err(perr)?;
+        let _transform_hint = data.read_int32().map_err(perr)?;
+        let _w = data.read_int32().map_err(perr)?;
+        let _h = data.read_int32().map_err(perr)?;
+        let _format = data.read_int32().map_err(perr)?;
+    }
+    Ok(())
+}
+
+/// Read a `writeTypedObject(Bundle)` request field: presence marker plus the
+/// bundle body when present.
+fn skip_typed_bundle(data: &mut Parcel) -> SResult<()> {
+    if data.read_int32().map_err(perr)? != 0 {
+        let _ = crate::parcelable::read_bundle(data)?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -670,6 +732,10 @@ impl ServiceObject for WindowSessionService {
     ///   They stay counted in `callbacks_deferred` until a slice that can prove
     ///   the ordering ships them.
     ///
+    fn drain_unsupported(&mut self) -> Vec<UnsupportedNote> {
+        std::mem::take(&mut self.unsupported_notes)
+    }
+
     /// The visibility callback is delivered **once per window**, so a queue that
     /// keeps growing across relayouts cannot turn into a traversal storm.
     fn drain_raw_deliveries(&mut self) -> Vec<PendingDelivery> {
@@ -812,6 +878,7 @@ impl ServiceObject for WindowSessionService {
         // Collected while the state lock is held, delivered after it is
         // released (`notify_window_change` takes the accessibility state).
         let mut stack_change: Option<WindowStackChange> = None;
+        let mut performed_drag = false;
         match code {
             codes::ADD_TO_DISPLAY | codes::ADD_TO_DISPLAY_AS_USER => {
                 // IWindow, LayoutParams (typed), viewVisibility, layerStackId,
@@ -1238,6 +1305,82 @@ impl ServiceObject for WindowSessionService {
                         .map_err(werr)?;
                 }
             }
+            codes::PERFORM_DRAG => {
+                let _window = read_window(data)?;
+                let _flags = data.read_int32().map_err(perr)?;
+                skip_typed_surface_control(data)?;
+                let _touch_source = data.read_int32().map_err(perr)?;
+                for _ in 0..4 {
+                    let _ = data.read_float().map_err(perr)?;
+                }
+                // No drag session exists in this window manager, so the drag
+                // call is rejected the way stock WMS rejects an invalid
+                // requesting window: null drag token. The trailing ClipData
+                // is not interpreted.
+                performed_drag = true;
+                crate::exception::write_no_exception(reply);
+                reply.write_strong_binder_opt(None);
+            }
+            codes::DROP_FOR_ACCESSIBILITY => {
+                let _window = read_window(data)?;
+                let _x = data.read_int32().map_err(perr)?;
+                let _y = data.read_int32().map_err(perr)?;
+                crate::exception::write_no_exception(reply);
+                // No accessibility drag is in progress.
+                reply.write_bool(false);
+            }
+            codes::REPORT_DROP_RESULT => {
+                let _window = read_window(data)?;
+                let _consumed = data.read_bool().map_err(perr)?;
+            }
+            codes::CANCEL_DRAG_AND_DROP => {
+                let _token = data.read_strong_binder().map_err(perr)?;
+                let _skip_animation = data.read_bool().map_err(perr)?;
+            }
+            codes::DRAG_RECIPIENT_ENTERED | codes::DRAG_RECIPIENT_EXITED => {
+                let _window = read_window(data)?;
+            }
+            codes::SET_WALLPAPER_POSITION => {
+                let _window = data.read_strong_binder().map_err(perr)?;
+                for _ in 0..4 {
+                    let _ = data.read_float().map_err(perr)?;
+                }
+                // No wallpaper window exists, so there is no wallpaper offset
+                // to update.
+            }
+            codes::SET_WALLPAPER_ZOOM_OUT => {
+                let _window = data.read_strong_binder().map_err(perr)?;
+                let _scale = data.read_float().map_err(perr)?;
+            }
+            codes::SET_SHOULD_ZOOM_OUT_WALLPAPER => {
+                let _window = data.read_strong_binder().map_err(perr)?;
+                let _should_zoom = data.read_bool().map_err(perr)?;
+            }
+            codes::WALLPAPER_OFFSETS_COMPLETE => {
+                let _window = data.read_strong_binder().map_err(perr)?;
+            }
+            codes::SET_WALLPAPER_DISPLAY_OFFSET => {
+                let _window = data.read_strong_binder().map_err(perr)?;
+                let _x = data.read_int32().map_err(perr)?;
+                let _y = data.read_int32().map_err(perr)?;
+            }
+            codes::SEND_WALLPAPER_COMMAND => {
+                let _window = data.read_strong_binder().map_err(perr)?;
+                let _action = data.read_string16().map_err(perr)?;
+                let _x = data.read_int32().map_err(perr)?;
+                let _y = data.read_int32().map_err(perr)?;
+                let _z = data.read_int32().map_err(perr)?;
+                skip_typed_bundle(data)?;
+                let _sync = data.read_bool().map_err(perr)?;
+                // No wallpaper window receives the command; the framework's
+                // reply Bundle is null.
+                crate::exception::write_no_exception(reply);
+                reply.write_int32(0);
+            }
+            codes::WALLPAPER_COMMAND_COMPLETE => {
+                let _window = data.read_strong_binder().map_err(perr)?;
+                skip_typed_bundle(data)?;
+            }
             codes::ON_RECTANGLE_ON_SCREEN_REQUESTED => {
                 let window = read_window(data)?;
                 let rect = read_rect(data)?;
@@ -1322,6 +1465,15 @@ impl ServiceObject for WindowSessionService {
         // window state, so holding it while the sink runs would order the two
         // the other way round (results/handoff/MODA11Y6/README.md §1).
         drop(state);
+        if performed_drag {
+            self.unsupported_notes.push(UnsupportedNote {
+                interface: DESCRIPTOR.to_string(),
+                code,
+                method: "performDrag".to_string(),
+                message: "drag and drop is not implemented: no drag session was started"
+                    .to_string(),
+            });
+        }
         if let Some(change) = stack_change {
             self.notify_window_change(change);
         }
@@ -1441,6 +1593,10 @@ mod tests {
         assert_eq!(codes::ADD_TO_DISPLAY_AS_USER, 2);
         assert_eq!(codes::RELAYOUT, 5);
         assert_eq!(codes::FINISH_DRAWING, 9);
+        assert_eq!(codes::PERFORM_DRAG, 12);
+        assert_eq!(codes::SET_WALLPAPER_POSITION, 18);
+        assert_eq!(codes::SEND_WALLPAPER_COMMAND, 23);
+        assert_eq!(codes::WALLPAPER_COMMAND_COMPLETE, 24);
         assert_eq!(codes::GET_WINDOW_ID, 26);
         assert_eq!(codes::POKE_DRAW_LOCK, 27);
         assert_eq!(codes::UPDATE_REQUESTED_VISIBLE_TYPES, 32);
@@ -1602,6 +1758,190 @@ mod tests {
             handles.input.state().lock().unwrap().focused(),
             None,
             "async VISIBLE with no WM visibility change must not republish focus"
+        );
+    }
+
+    #[test]
+    fn drag_and_wallpaper_group_answer_without_drag_or_wallpaper_window() {
+        let mut host = crate::host::ServiceHost::new();
+        let _handles = crate::registry::install_with_handles_and_insets(&mut host, None);
+        let session = test_open_session(&mut host);
+
+        // 12 performDrag: no drag session -> null token.
+        let mut data = Parcel::new();
+        data.write_interface_token(DESCRIPTOR).expect("token");
+        data.write_strong_binder_opt(Some(BinderId(0x6001)));
+        data.write_int32(0); // flags
+        acos_wm::codec::write_typed_object(
+            &mut data,
+            Some(&acos_wm::codec::SurfaceControlInfo::default()),
+        )
+        .expect("surface");
+        data.write_int32(0); // touchSource
+        for _ in 0..4 {
+            data.write_float(0.0);
+        }
+        data.write_int32(0); // null ClipData
+        data.set_data_position(0);
+        let mut reply = test_transact(&mut host, session, codes::PERFORM_DRAG, &mut data);
+        assert_eq!(
+            reply.read_int32().expect("exception"),
+            crate::exception::NO_EXCEPTION
+        );
+        assert_eq!(reply.read_strong_binder().expect("drag token"), None);
+        let notes = host.take_unsupported_notes();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].interface, DESCRIPTOR);
+        assert_eq!(notes[0].code, codes::PERFORM_DRAG);
+        assert_eq!(notes[0].method, "performDrag");
+
+        // 13 dropForAccessibility: no drag in progress -> false.
+        let mut data = Parcel::new();
+        data.write_interface_token(DESCRIPTOR).expect("token");
+        data.write_strong_binder_opt(Some(BinderId(0x6001)));
+        data.write_int32(10);
+        data.write_int32(20);
+        data.set_data_position(0);
+        let mut reply = test_transact(
+            &mut host,
+            session,
+            codes::DROP_FOR_ACCESSIBILITY,
+            &mut data,
+        );
+        assert_eq!(
+            reply.read_int32().expect("exception"),
+            crate::exception::NO_EXCEPTION
+        );
+        assert!(!reply.read_bool().expect("drop result"));
+
+        // 14..17 drag notifications are accepted as no-ops.
+        let mut data = Parcel::new();
+        data.write_interface_token(DESCRIPTOR).expect("token");
+        data.write_strong_binder_opt(Some(BinderId(0x6001)));
+        data.write_bool(true);
+        data.set_data_position(0);
+        let _ = test_transact(&mut host, session, codes::REPORT_DROP_RESULT, &mut data);
+
+        let mut data = Parcel::new();
+        data.write_interface_token(DESCRIPTOR).expect("token");
+        data.write_strong_binder_opt(Some(BinderId(0x6001)));
+        data.write_bool(true);
+        data.set_data_position(0);
+        let _ = test_transact(&mut host, session, codes::CANCEL_DRAG_AND_DROP, &mut data);
+
+        for code in [
+            codes::DRAG_RECIPIENT_ENTERED,
+            codes::DRAG_RECIPIENT_EXITED,
+        ] {
+            let mut data = Parcel::new();
+            data.write_interface_token(DESCRIPTOR).expect("token");
+            data.write_strong_binder_opt(Some(BinderId(0x6001)));
+            data.set_data_position(0);
+            let _ = test_transact(&mut host, session, code, &mut data);
+        }
+
+        // 18 setWallpaperPosition: no wallpaper window -> accepted no-op.
+        let mut data = Parcel::new();
+        data.write_interface_token(DESCRIPTOR).expect("token");
+        data.write_strong_binder_opt(Some(BinderId(0x6002)));
+        for v in [0.5f32, 0.25, 0.1, 0.2] {
+            data.write_float(v);
+        }
+        data.set_data_position(0);
+        let _ = test_transact(
+            &mut host,
+            session,
+            codes::SET_WALLPAPER_POSITION,
+            &mut data,
+        );
+
+        // 19..22 wallpaper updates: accepted no-ops (no wallpaper window).
+        let mut data = Parcel::new();
+        data.write_interface_token(DESCRIPTOR).expect("token");
+        data.write_strong_binder_opt(Some(BinderId(0x6002)));
+        data.write_float(0.5);
+        data.set_data_position(0);
+        let _ = test_transact(
+            &mut host,
+            session,
+            codes::SET_WALLPAPER_ZOOM_OUT,
+            &mut data,
+        );
+
+        let mut data = Parcel::new();
+        data.write_interface_token(DESCRIPTOR).expect("token");
+        data.write_strong_binder_opt(Some(BinderId(0x6002)));
+        data.write_bool(true);
+        data.set_data_position(0);
+        let _ = test_transact(
+            &mut host,
+            session,
+            codes::SET_SHOULD_ZOOM_OUT_WALLPAPER,
+            &mut data,
+        );
+
+        let mut data = Parcel::new();
+        data.write_interface_token(DESCRIPTOR).expect("token");
+        data.write_strong_binder_opt(Some(BinderId(0x6002)));
+        data.set_data_position(0);
+        let _ = test_transact(
+            &mut host,
+            session,
+            codes::WALLPAPER_OFFSETS_COMPLETE,
+            &mut data,
+        );
+
+        let mut data = Parcel::new();
+        data.write_interface_token(DESCRIPTOR).expect("token");
+        data.write_strong_binder_opt(Some(BinderId(0x6002)));
+        data.write_int32(5);
+        data.write_int32(-7);
+        data.set_data_position(0);
+        let _ = test_transact(
+            &mut host,
+            session,
+            codes::SET_WALLPAPER_DISPLAY_OFFSET,
+            &mut data,
+        );
+
+        // 23 sendWallpaperCommand: no wallpaper -> null Bundle reply.
+        let mut data = Parcel::new();
+        data.write_interface_token(DESCRIPTOR).expect("token");
+        data.write_strong_binder_opt(Some(BinderId(0x6002)));
+        data.write_string16("android.wallpaper.command").expect("action");
+        data.write_int32(1);
+        data.write_int32(2);
+        data.write_int32(3);
+        data.write_int32(1); // non-null typed Bundle
+        crate::parcelable::write_bundle(&mut data, Some(&crate::value::Bundle::new()))
+            .expect("bundle");
+        data.write_bool(false);
+        data.set_data_position(0);
+        let mut reply = test_transact(
+            &mut host,
+            session,
+            codes::SEND_WALLPAPER_COMMAND,
+            &mut data,
+        );
+        assert_eq!(
+            reply.read_int32().expect("exception"),
+            crate::exception::NO_EXCEPTION
+        );
+        assert_eq!(reply.read_int32().expect("null Bundle"), 0);
+
+        // 24 wallpaperCommandComplete: accepted no-op.
+        let mut data = Parcel::new();
+        data.write_interface_token(DESCRIPTOR).expect("token");
+        data.write_strong_binder_opt(Some(BinderId(0x6002)));
+        data.write_int32(1); // non-null typed Bundle
+        crate::parcelable::write_bundle(&mut data, Some(&crate::value::Bundle::new()))
+            .expect("bundle");
+        data.set_data_position(0);
+        let _ = test_transact(
+            &mut host,
+            session,
+            codes::WALLPAPER_COMMAND_COMPLETE,
+            &mut data,
         );
     }
 

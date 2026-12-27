@@ -600,6 +600,24 @@ def _webview_owner(nodes, index):
     return None
 
 
+def _painted_after(nodes, other_index, index):
+    """Return True when `other_index` is drawn after `index` in the same window.
+
+    Pre-order tree order is draw order: a node after `index` is either a descendant
+    or in a later sibling subtree. Nodes in other windows follow window z.
+    """
+    other = nodes[other_index]
+    node = nodes[index]
+    other_window = other.get("_window")
+    node_window = node.get("_window")
+    if other_window is not None and node_window is not None:
+        if other_window[0] != node_window[0]:
+            return other_window[0] > node_window[0]
+    if other.get("window_id") != node.get("window_id"):
+        return True
+    return other_index > index
+
+
 def _node_visible(node):
     return node.get("visible") is not False and node.get("occluded") is not True
 
@@ -623,14 +641,30 @@ LAYOUT_CLASS_RE = re.compile(
     r"(Layout|ViewGroup|Container|Wrapper|Provider|ScrollView|RecyclerView|ReactSurfaceView)$"
     r"|^android\.view\.View$")
 IMAGE_CLASS_RE = re.compile(r"(Image\w*|Surface\w*|Texture\w*|Video\w*)View$")
+PAINTING_LEAF_CLASS_RE = re.compile(r"(Image|Button|Progress|Surface|Texture)", re.IGNORECASE)
 
 
 def _is_layout_container(node):
     """Return True for an unlabelled, non-clickable node that only groups other nodes."""
     if _is_labelled(node) or node.get("clickable") or is_webview_node(node):
         return False
-    return bool(node.get("children")) or bool(
-        LAYOUT_CLASS_RE.search(str(node.get("class") or "")))
+    if node.get("children") or LAYOUT_CLASS_RE.search(str(node.get("class") or "")):
+        return True
+    if node.get("virtual") is True or PAINTING_LEAF_CLASS_RE.search(
+            str(node.get("class") or "")):
+        return False
+    hint = node.get("hint")
+    if isinstance(hint, str) and hint.strip():
+        return False
+    return True
+
+
+def _window_has_content(nodes, window_id):
+    """Return True when a window holds a node that paints its own content."""
+    return any(
+        isinstance(other, dict) and other.get("window_id") == window_id
+        and _node_visible(other) and not _is_layout_container(other)
+        for other in nodes)
 
 
 def _contains(outer, inner):
@@ -886,6 +920,57 @@ def covered_text_strip(node, full_nodes, image):
     return False
 
 
+VIEWPORT_CLASS_RE = re.compile(r"(ScrollView|RecyclerView|ListView|GridView|ViewPager\w*)$")
+
+
+# Return True when `node` is only the strip of a text cut by a scrolling
+# viewport edge and the viewport holds another labelled node with ink. Compose
+# clips the bounds it reports, so the strip can be shorter than one line and
+# hold no glyph pixels.
+def clipped_text_by_viewport(node, full_nodes, image):
+    strip = node_bounds(node)
+    if strip is None or strip[3] - strip[1] >= MIN_GLYPH_LINE_PX:
+        return False
+    window = node.get("window_id")
+    x1, y1, x2, y2 = strip
+    viewport = None
+    for other in full_nodes:
+        if other is node or other.get("window_id") != window:
+            continue
+        if not _node_visible(other):
+            continue
+        if not VIEWPORT_CLASS_RE.search(str(other.get("class") or "")):
+            continue
+        rect = node_bounds(other)
+        if rect is None or rect[0] > x1 or rect[2] < x2:
+            continue
+        if ((rect[3] == y2 and rect[1] <= y1 - MIN_GLYPH_LINE_PX)
+                or (rect[1] == y1 and rect[3] >= y2 + MIN_GLYPH_LINE_PX)):
+            viewport = rect
+            break
+    if viewport is None:
+        return False
+    for other in full_nodes:
+        if other is node or other.get("window_id") != window:
+            continue
+        if not _node_visible(other):
+            continue
+        if is_webview_node(other) or other.get("virtual") is True:
+            continue
+        desc = other.get("content_desc")
+        if not _node_text(other) and not (isinstance(desc, str) and desc.strip()):
+            continue
+        rect = node_bounds(other)
+        if rect is None or rect[3] - rect[1] < MIN_GLYPH_LINE_PX:
+            continue
+        if not _contains(viewport, rect):
+            continue
+        stats = pixel_region_stats(image, rect)
+        if stats is not None and _box_has_ink(stats):
+            return True
+    return False
+
+
 def covered_text_by_later_painted_view(node, full_nodes, image):
     strip = node_bounds(node)
     if strip is None or strip[3] - strip[1] >= MIN_GLYPH_LINE_PX:
@@ -966,9 +1051,13 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_win
                 "WebView present but no unoccluded on-screen region was checked")
             continue
         ancestors = _ancestors(nodes, index)
-        # Only nodes that paint their own content are masks. A layout container is not:
-        # a tree has many transparent ones over a painted page. Its background can still
-        # paint over part of the page, so page text there is not evidence.
+        has_parents = any(
+            isinstance(other, dict) and other.get("_parent") is not None
+            for other in nodes)
+        # Only nodes drawn after the WebView can cover it. A layout container is not a
+        # mask by itself: a tree has many transparent ones over a painted page. Its
+        # background can still paint over part of the page, so page text there is not
+        # evidence.
         masks = []
         container_masks = []
         for other_index, other in enumerate(nodes):
@@ -977,6 +1066,8 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_win
             if other_index in ancestors:
                 continue
             if other.get("virtual") is True and owners.get(other_index) == index:
+                continue
+            if has_parents and not _painted_after(nodes, other_index, index):
                 continue
             other_rect = node_bounds(other)
             if other_rect is not None:
@@ -990,8 +1081,13 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_win
                     continue
                 if not _is_layout_container(other):
                     masks.append(dilated)
-                elif (not _contains(other_rect, clipped)
-                        or other.get("window_id") != node.get("window_id")):
+                elif other.get("window_id") != node.get("window_id"):
+                    # A higher window's content nodes paint over the WebView; its
+                    # full-window layout containers are transparent. If the window has
+                    # no content, the container itself is the only cover.
+                    if not _window_has_content(nodes, other.get("window_id")):
+                        container_masks.append(dilated)
+                elif not _contains(other_rect, clipped):
                     container_masks.append(dilated)
         text_ok = False
         for other_index, other in enumerate(nodes):
@@ -1076,6 +1172,8 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_win
         if _text_is_uniform(stats):
             if covered_by_window(node, full_nodes or nodes, image):
                 other_window.append("%s rect %s" % (label, node.get("bounds")))
+                continue
+            if clipped_text_by_viewport(node, full_nodes or nodes, image):
                 continue
             if covered_text_strip(node, full_nodes or nodes, image):
                 if covered_text_by_later_painted_view(
@@ -1364,6 +1462,13 @@ def _descendants(nodes, index):
     ]
 
 
+def _surface_view_node(node):
+    cls = str(node.get("class") or "")
+    short = cls.rsplit(".", 1)[-1]
+    return (short.endswith(("SurfaceView", "TextureView"))
+            and not LAYOUT_CLASS_RE.search(cls))
+
+
 def _endless_animation_node(nodes, index, width, height):
     node = nodes[index]
     if not isinstance(node, dict) or not _node_visible(node):
@@ -1381,7 +1486,11 @@ def _endless_animation_node(nodes, index, width, height):
         return None
     cls = str(node.get("class") or "")
     short = cls.rsplit(".", 1)[-1]
-    if short in ("ImageView", "SurfaceView", "TextureView", "ProgressBar"):
+    if _surface_view_node(node):
+        return clipped, rect, node
+    if short.endswith("ImageView") and not LAYOUT_CLASS_RE.search(cls):
+        return clipped, rect, node
+    if short == "ProgressBar":
         return clipped, rect, node
     if short == "View" and not descendants:
         return clipped, rect, node
@@ -1473,7 +1582,9 @@ def prove_endless_animation(samples):
             continue
         area = (clipped[2] - clipped[0]) * (clipped[3] - clipped[1])
         if area * 2 >= width * height:
-            if clipped != (0, 0, width, height) or not has_content:
+            if not has_content:
+                continue
+            if clipped != (0, 0, width, height) and not _surface_view_node(node):
                 continue
         candidates.append((area, index, node, rect))
     if not candidates:
@@ -1674,6 +1785,8 @@ def serve_pids(runtime):
     """Return the PIDs of every `acos serve` that uses this sweep's runtime directory.
 
     A launch client that times out can auto-start a daemon without reporting its PID.
+    Host helpers such as `acos-netd serve` inherit the variable but serve other
+    sweeps too, so only the `acos` program counts.
     """
     pids = set()
     for proc in Path("/proc").glob("[0-9]*"):
@@ -1681,7 +1794,8 @@ def serve_pids(runtime):
             argv = (proc / "cmdline").read_bytes().split(b"\0")
         except OSError:
             continue
-        if b"serve" in argv[1:] and process_has_runtime(proc.name, runtime):
+        if (os.path.basename(argv[0]) == b"acos" and b"serve" in argv[1:]
+                and process_has_runtime(proc.name, runtime)):
             pids.add(int(proc.name))
     return pids
 

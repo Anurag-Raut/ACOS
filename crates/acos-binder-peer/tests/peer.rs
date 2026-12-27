@@ -8,7 +8,7 @@ use acos_binder_peer::{
 use acos_parcel::{BinderId, Parcel};
 use acos_services::codec;
 use acos_services::value::{Parcelable, Value};
-use acos_services::ServiceError;
+use acos_services::{ServiceError, ServiceHost};
 
 /// Build a request frame the way the driver delivers one: binder arguments a
 /// Java process wrote arrive as `BINDER_TYPE_HANDLE(W)`, and the Java id is
@@ -179,6 +179,79 @@ fn unknown_code_is_a_structured_error_and_a_json_line() {
     assert_eq!(json["kind"], acos_services::codes::UNSUPPORTED_ANDROID_API);
     assert_eq!(json["descriptor"], "android.app.IActivityManager");
     assert_eq!(json["code"], 4_000_000u64);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn soft_unsupported_note_is_logged_as_an_unsupported_record() {
+    let path = std::env::temp_dir().join(format!(
+        "acos-binder-peer-soft-unsupported-{}-{}.jsonl",
+        std::process::id(),
+        2
+    ));
+    let _ = std::fs::remove_file(&path);
+    let mut host = ServiceHost::standard();
+    let window = host
+        .binder_for_descriptor("android.view.IWindowManager")
+        .expect("window manager");
+    let mut open = Parcel::new();
+    open.write_interface_token("android.view.IWindowManager")
+        .unwrap();
+    open.write_strong_binder_opt(None);
+    open.set_data_position(0);
+    let mut open_reply = Parcel::new();
+    host.transact(window, 4, &mut open, &mut open_reply, 0)
+        .expect("openSession");
+    host.install_pending_nodes();
+    open_reply.set_data_position(0);
+    assert_eq!(
+        open_reply.read_int32().expect("exception"),
+        acos_services::exception::NO_EXCEPTION
+    );
+    let session = open_reply
+        .read_strong_binder()
+        .expect("session binder")
+        .expect("non-null session");
+    let mut peer = Peer::with_host(host, Some(path.clone()));
+    let mut data = Parcel::new();
+    data.write_interface_token("android.view.IWindowSession")
+        .unwrap();
+    data.write_strong_binder_opt(Some(BinderId(0x6001)));
+    data.write_int32(0);
+    data.write_int32(0);
+    data.write_int32(0);
+    for _ in 0..4 {
+        data.write_float(0.0);
+    }
+    data.set_data_position(0);
+    let req = Frame {
+        ty: F_REQ,
+        seq: 13,
+        code: 12,
+        flags: 0,
+        target: NODE_TAG | session.0,
+        data: data.marshall(),
+        offs: vec![],
+        fds: vec![],
+        sender_pid: 0,
+        sender_euid: 0,
+    };
+    let (mut reply, _) = read_reply(&mut peer, req);
+    assert_eq!(exception_code(&reply), 0);
+    reply.set_data_position(4);
+    assert_eq!(reply.read_strong_binder().expect("drag token"), None);
+    assert_eq!(peer.unsupported.len(), 1);
+    let record = &peer.unsupported[0];
+    assert_eq!(record.descriptor, "android.view.IWindowSession");
+    assert_eq!(record.code, 12);
+    assert_eq!(record.method, "performDrag");
+    assert_eq!(record.error, acos_services::codes::UNSUPPORTED_ANDROID_API);
+    let log = std::fs::read_to_string(&path).expect("jsonl log");
+    let json: serde_json::Value =
+        serde_json::from_str(log.lines().next().expect("one line")).expect("valid JSON");
+    assert_eq!(json["kind"], acos_services::codes::UNSUPPORTED_ANDROID_API);
+    assert_eq!(json["descriptor"], "android.view.IWindowSession");
+    assert_eq!(json["code"], 12u64);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -643,7 +716,6 @@ use std::time::{Duration, Instant};
 
 use acos_binder_peer::{wait_for_idle, IdleWake};
 use acos_services::module::{ModuleConfig, ModuleRegistry, Profile};
-use acos_services::ServiceHost;
 
 /// A pair of connected Unix sockets: `(guest_side, peer_side)`. The guest side
 /// is kept alive and silent, exactly like an idle guest.
