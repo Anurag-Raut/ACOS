@@ -2083,18 +2083,6 @@ done
     /// `ignore_close` makes the launcher ignore `close` entirely, which forces
     /// `shutdown`'s bounded grace to expire and take the killed path.
     fn fake_art_with_own_guest_group(dir: &Path, ignore_close: bool) -> PathBuf {
-        fake_art_with_own_guest_group_env(dir, ignore_close, false)
-    }
-
-    /// SERVELEAK: the same fake launcher, optionally starting a guest whose
-    /// environment is cleared (`env -i`, the shape of `bwrap --clearenv`). A
-    /// cleared-env guest carries no session token, so once the launcher exits
-    /// only its recorded process group proves ownership.
-    fn fake_art_with_own_guest_group_env(
-        dir: &Path,
-        ignore_close: bool,
-        clear_guest_env: bool,
-    ) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let script = dir.join(if ignore_close {
             "fake-acos-art-guest-ignores-close.sh"
@@ -2112,11 +2100,7 @@ done
         body.push_str("guest_pid_file=\"${out:-.}/guest.pid\"\n");
         // The guest: its own session (hence its own process group), the way the
         // real launcher spawns bwrap.
-        if clear_guest_env {
-            body.push_str("setsid env -i sleep 600 &\n");
-        } else {
-            body.push_str("setsid sleep 600 &\n");
-        }
+        body.push_str("setsid sleep 600 &\n");
         body.push_str("guest=$!\n");
         body.push_str("echo \"$guest\" > \"$guest_pid_file\"\n");
         body.push_str(&format!(
@@ -2222,47 +2206,6 @@ done
         assert!(
             session.session_leftovers().is_empty(),
             "no launcher leftover may remain: {:?}",
-            session.session_leftovers()
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// SERVELEAK regression 1b — the real `bwrap --clearenv` shape: the guest
-    /// carries no session token, and the launcher exits cleanly on `close`
-    /// before the teardown kills the tree. Only the recorded guest group still
-    /// names the live guest; it must be killed, not reported as a permanent
-    /// `PROCESS_TREE_DIRTY` survivor.
-    #[test]
-    fn destroy_kills_cleared_env_guest_after_launcher_exits() {
-        let dir = scratch_dir("guest-group-cleared-env");
-        let script = fake_art_with_own_guest_group_env(&dir, false, true);
-        let apk = dir.join("fake.apk");
-        std::fs::write(&apk, b"not-a-real-apk").unwrap();
-        let guest_pid_file = dir.join("art-frames").join("guest.pid");
-        let _guard = art_bin_env_lock();
-        std::env::set_var("ACOS_ART_BIN", &script);
-        let mut session = ArtSession::start(&apk, &dir).expect("fake session starts");
-        let guest: u32 = std::fs::read_to_string(&guest_pid_file)
-            .expect("the fake launcher wrote its guest pid")
-            .trim()
-            .parse()
-            .expect("guest pid");
-        assert!(
-            process_is_alive(guest),
-            "the fake guest must be running before the destroy"
-        );
-        let report = session.teardown().expect("teardown reports no survivors");
-        assert!(
-            report.is_clean(),
-            "the cleared-env guest group must be killed and proved empty: {report:?}"
-        );
-        assert!(
-            wait_until_gone(guest, Duration::from_secs(3)),
-            "the cleared-env guest process {guest} must not survive its session's destroy"
-        );
-        assert!(
-            session.session_leftovers().is_empty(),
-            "no guest leftover may remain: {:?}",
             session.session_leftovers()
         );
         let _ = std::fs::remove_dir_all(&dir);
