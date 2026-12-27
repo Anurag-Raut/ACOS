@@ -208,6 +208,8 @@ pub struct WmsState {
     /// where the queue is drained by the caller.
     wake: Option<Arc<crate::DeliveryWake>>,
     active_drag: Option<ActiveDrag>,
+    drag_generation: u64,
+    last_drag_source: Option<u64>,
     drag_deliveries: Vec<PendingDelivery>,
 }
 
@@ -268,6 +270,8 @@ impl WmsState {
             ime_overlay: None,
             wake: None,
             active_drag: None,
+            drag_generation: 0,
+            last_drag_source: None,
             drag_deliveries: Vec::new(),
         }
     }
@@ -533,6 +537,14 @@ impl WmsState {
             .is_some_and(|drag| drag.source_window == source.0)
     }
 
+    pub fn drag_generation(&self) -> u64 {
+        self.drag_generation
+    }
+
+    pub fn drag_started_since(&self, source: BinderId, generation: u64) -> bool {
+        self.drag_generation != generation && self.last_drag_source == Some(source.0)
+    }
+
     fn queue_drag_event_local(
         &mut self,
         window: WindowId,
@@ -658,6 +670,8 @@ impl WmsState {
         }
         let token = window;
         let started_description = clip_description.clone();
+        self.drag_generation = self.drag_generation.wrapping_add(1);
+        self.last_drag_source = Some(window.0);
         self.active_drag = Some(ActiveDrag {
             token,
             source_window: window.0,

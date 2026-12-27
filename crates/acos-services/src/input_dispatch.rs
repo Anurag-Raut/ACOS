@@ -1554,13 +1554,22 @@ impl InputHost {
             local_from.1,
         )?;
         let mut dispatches = vec![down];
+        let drag_before = self.stack.as_ref().map_or(0, |wms| {
+            wms.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .drag_generation()
+        });
         if !hold.is_zero() {
             thread::sleep(hold);
         }
-        let drag_active = self.stack.as_ref().is_some_and(|wms| {
-            wms.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .drag_active_for(token)
+        let (drag_active, drag_started) = self.stack.as_ref().map_or((false, false), |wms| {
+            let state = wms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                state.drag_active_for(token),
+                state.drag_started_since(token, drag_before),
+            )
         });
         let last = samples.len().saturating_sub(1);
         let started = Instant::now();
@@ -1603,6 +1612,10 @@ impl InputHost {
                 }
                 thread::sleep(Duration::from_millis(10));
             }
+            let gesture = crate::input_channel::Gesture { dispatches };
+            return self.collect(&token, &gesture, ack_wait);
+        }
+        if drag_started {
             let gesture = crate::input_channel::Gesture { dispatches };
             return self.collect(&token, &gesture, ack_wait);
         }
