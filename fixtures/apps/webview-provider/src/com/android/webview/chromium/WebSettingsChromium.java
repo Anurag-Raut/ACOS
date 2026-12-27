@@ -376,4 +376,10 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     public int getDisabledActionModeMenuItems() {
         return mCore.getDisabledActionModeMenuItems();
     }
+    public void setPluginsEnabled(boolean p0) {
+        mCore.setPluginsEnabled(p0);
+    }
+    public boolean getPluginsEnabled() {
+        return mCore.getPluginsEnabled();
+    }
 }

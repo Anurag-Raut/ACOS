@@ -1072,6 +1072,18 @@ impl Conn {
                     if req["loopbackIntercepts"].as_bool() == Some(true) {
                         view.enable_loopback_intercepts()?;
                     }
+                    if req["resourceEvents"].as_bool() == Some(true) {
+                        view.set_resource_events(true)?;
+                    }
+                    if req["interceptAll"].as_bool() == Some(true) {
+                        view.set_intercept_all(true)?;
+                    }
+                    if req["httpAuthEnabled"].as_bool() == Some(true) {
+                        view.set_http_auth_enabled(true)?;
+                    }
+                    if req["sslErrorEnabled"].as_bool() == Some(true) {
+                        view.set_ssl_error_enabled(true)?;
+                    }
                     if deferred {
                         view.install_deferred_view()?;
                     }
@@ -1165,6 +1177,9 @@ impl Conn {
                 }
                 if let Some(url) = initial_url {
                     let ticket = initial_ticket.expect("initial navigation ticket");
+                    if adopted_target.is_some() {
+                        view.allow_initial_override(&url);
+                    }
                     if let Err(e) = self.spawn_initial_navigation(&view, url, ticket) {
                         let classified = match adopted_target.as_deref() {
                             Some(target) => classify(session, &view, target, e),
@@ -1789,6 +1804,10 @@ impl Conn {
                         Ok(Outcome::Value(
                             json!({"view": view_id, "enabled": enabled}),
                         ))
+                    }
+                    "view.clearSslPreferences" => {
+                        view.clear_ssl_preferences();
+                        Ok(Outcome::Value(json!({"view": view_id, "cleared": true})))
                     }
                     "view.answerSslError" => {
                         let event_id = req["eventId"].as_i64().ok_or_else(|| {
@@ -2415,12 +2434,15 @@ impl Conn {
                         let is_main_frame = view.is_main_frame_request(
                             &resource_type, &frame_id,
                         );
+                        let initial_override = resource_type == "Document"
+                            && is_main_frame
+                            && view.take_initial_override(&url);
                         let override_candidate = resource_type == "Document"
                             && is_main_frame
                             && main_request.is_none()
                             && method != "POST"
                             && !view.is_reloading()
-                            && !view.explicit_navigation_matches(&url);
+                            && (initial_override || !view.explicit_navigation_matches(&url));
                         let guest_intercept = guest_scheme
                             || view.intercepts_all()
                             || (view.intercepts_loopback() && is_local_loopback_url(&url));
@@ -2865,7 +2887,23 @@ impl Conn {
             }
             "fail" => {
                 let reason = result["reason"].as_str().unwrap_or("ERR_FAILED");
-                let _ = view.fail_request(&request_id, reason);
+                if reason.starts_with("ERR_SSL_")
+                    || reason.starts_with("net::ERR_SSL_")
+                    || reason.starts_with("ERR_CERT_")
+                {
+                    let _ = view.fail_request(&request_id, "ERR_ABORTED");
+                    self.send_event(
+                        "navigation.failed",
+                        json!({
+                            "view": view.id,
+                            "url": url,
+                            "code": "NAVIGATION_FAILED",
+                            "message": reason,
+                        }),
+                    );
+                } else {
+                    let _ = view.fail_request(&request_id, reason);
+                }
             }
             _ => {
                 if guest_scheme {
@@ -2883,7 +2921,10 @@ impl Conn {
 }
 
 fn is_local_loopback_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("http://") else {
+    let Some(rest) = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+    else {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");

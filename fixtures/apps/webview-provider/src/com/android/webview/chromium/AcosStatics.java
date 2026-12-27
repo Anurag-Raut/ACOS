@@ -34,6 +34,7 @@ public final class AcosStatics implements android.webkit.WebViewFactoryProvider.
 
     @Override
     public void clearClientCertPreferences(Runnable onCleared) {
+        WebViewChromiumCore.clearClientCertChoices();
         if (onCleared != null) {
             onCleared.run();
         }

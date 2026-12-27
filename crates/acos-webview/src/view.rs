@@ -3655,6 +3655,7 @@ pub struct View {
     /// The load in progress takes the place of the whole history.
     replace_history: AtomicBool,
     resource_events: AtomicBool,
+    initial_override: Mutex<Option<String>>,
     icon_downloads: AtomicBool,
     resources: Mutex<HashMap<String, page::Resource>>,
     /// A JavaScript dialog is open, so the page answers no DevTools call.
@@ -3675,6 +3676,8 @@ pub struct View {
     pending_auth: Mutex<std::collections::HashSet<String>>,
     ssl_error_enabled: AtomicBool,
     pending_ssl: Mutex<std::collections::HashSet<i64>>,
+    pending_ssl_urls: Mutex<HashMap<i64, String>>,
+    allowed_ssl_hosts: Mutex<std::collections::HashSet<String>>,
     /// The newest main-frame navigation is a reload.
     reloading: AtomicBool,
     /// The last input that gives the page transient user activation.
@@ -3805,6 +3808,7 @@ impl View {
             main_requests: Mutex::new(page::MainRequests::default()),
             replace_history: AtomicBool::new(false),
             resource_events: AtomicBool::new(false),
+            initial_override: Mutex::new(None),
             icon_downloads: AtomicBool::new(false),
             resources: Mutex::new(HashMap::new()),
             dialog_open: AtomicBool::new(false),
@@ -3824,6 +3828,8 @@ impl View {
             pending_auth: Mutex::new(std::collections::HashSet::new()),
             ssl_error_enabled: AtomicBool::new(false),
             pending_ssl: Mutex::new(std::collections::HashSet::new()),
+            pending_ssl_urls: Mutex::new(HashMap::new()),
+            allowed_ssl_hosts: Mutex::new(std::collections::HashSet::new()),
             reloading: AtomicBool::new(false),
             last_input: Mutex::new(None),
             main_frame: Mutex::new(None),
@@ -3943,6 +3949,20 @@ impl View {
         self.nav.explicit_navigation_matches(url)
     }
 
+    pub fn allow_initial_override(&self, url: &str) {
+        *self.initial_override.lock().expect("initial override") = Some(url.to_string());
+    }
+
+    pub(crate) fn take_initial_override(&self, url: &str) -> bool {
+        let mut pending = self.initial_override.lock().expect("initial override");
+        if pending.as_deref() == Some(url) {
+            *pending = None;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn enable_navigation_intercepts(&self) -> Result<()> {
         if self.navigation_intercepts.swap(true, Ordering::SeqCst) {
             return Ok(());
@@ -4014,6 +4034,7 @@ impl View {
             main_requests: Mutex::new(page::MainRequests::default()),
             replace_history: AtomicBool::new(false),
             resource_events: AtomicBool::new(false),
+            initial_override: Mutex::new(None),
             icon_downloads: AtomicBool::new(false),
             resources: Mutex::new(HashMap::new()),
             dialog_open: AtomicBool::new(false),
@@ -4033,6 +4054,8 @@ impl View {
             pending_auth: Mutex::new(std::collections::HashSet::new()),
             ssl_error_enabled: AtomicBool::new(false),
             pending_ssl: Mutex::new(std::collections::HashSet::new()),
+            pending_ssl_urls: Mutex::new(HashMap::new()),
+            allowed_ssl_hosts: Mutex::new(std::collections::HashSet::new()),
             reloading: AtomicBool::new(false),
             last_input: Mutex::new(None),
             main_frame: Mutex::new(None),
@@ -4150,6 +4173,8 @@ impl View {
             if self.loopback_intercepts.load(Ordering::SeqCst) {
                 patterns.push(json!({"urlPattern": "http://127.0.0.1*", "requestStage": "Request"}));
                 patterns.push(json!({"urlPattern": "http://localhost*", "requestStage": "Request"}));
+                patterns.push(json!({"urlPattern": "https://127.0.0.1*", "requestStage": "Request"}));
+                patterns.push(json!({"urlPattern": "https://localhost*", "requestStage": "Request"}));
             }
             patterns.extend(self.main_request_patterns());
         }

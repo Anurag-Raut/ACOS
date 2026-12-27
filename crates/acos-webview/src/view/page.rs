@@ -627,6 +627,24 @@ fn origin_of(url: &str) -> String {
     format!("{scheme}://{host}").to_ascii_lowercase()
 }
 
+fn ssl_host_key(url: &str) -> String {
+    let (_, rest) = url.split_once("://").unwrap_or(("", url));
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = authority.rsplit('@').next().unwrap_or(authority);
+    if let Some(rest) = hostport.strip_prefix('[') {
+        return rest
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+    }
+    hostport
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(hostport)
+        .to_ascii_lowercase()
+}
+
 fn host_from_origin(origin: &str) -> String {
     let authority = origin
         .split_once("://")
@@ -1373,6 +1391,19 @@ impl View {
         };
         let error_type = p["errorType"].as_str().unwrap_or("ERR_CERT_INVALID").to_string();
         let url = p["requestURL"].as_str().unwrap_or("").to_string();
+        if self
+            .allowed_ssl_hosts
+            .lock()
+            .expect("allowed ssl")
+            .contains(&ssl_host_key(&url))
+        {
+            let _ = self.call(
+                "Security.handleCertificateError",
+                json!({"eventId": event_id, "action": "continue"}),
+                self.browser.call_timeout,
+            );
+            return Vec::new();
+        }
         {
             let mut pending = self.pending_ssl.lock().expect("pending ssl");
             if pending.len() >= 256 {
@@ -1380,11 +1411,22 @@ impl View {
             }
             pending.insert(event_id);
         }
+        self.pending_ssl_urls
+            .lock()
+            .expect("pending ssl urls")
+            .insert(event_id, url.clone());
         vec![ViewEvent::SslError {
             event_id,
             error_type,
             url,
         }]
+    }
+
+    pub fn clear_ssl_preferences(&self) {
+        self.allowed_ssl_hosts
+            .lock()
+            .expect("allowed ssl")
+            .clear();
     }
 
     /// Answer a paused TLS certificate error (`continue` or `cancel`).
@@ -1403,6 +1445,27 @@ impl View {
                 ));
             }
         };
+        if cdp_action == "continue" {
+            if let Some(url) = self
+                .pending_ssl_urls
+                .lock()
+                .expect("pending ssl urls")
+                .remove(&event_id)
+            {
+                let key = ssl_host_key(&url);
+                if !key.is_empty() {
+                    self.allowed_ssl_hosts
+                        .lock()
+                        .expect("allowed ssl")
+                        .insert(key);
+                }
+            }
+        } else {
+            self.pending_ssl_urls
+                .lock()
+                .expect("pending ssl urls")
+                .remove(&event_id);
+        }
         self.call(
             "Security.handleCertificateError",
             json!({"eventId": event_id, "action": cdp_action}),

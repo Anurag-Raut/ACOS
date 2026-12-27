@@ -213,6 +213,10 @@ final class AcosPageTools {
         if (url == null || !url.startsWith("https://")) {
             return null;
         }
+        SslCertificate loopback = mCore.cachedCertificate(url);
+        if (loopback != null) {
+            return loopback;
+        }
         int end = url.indexOf('/', "https://".length());
         String origin = end < 0 ? url : url.substring(0, end);
         if (origin.equals(mCertificateOrigin)) {

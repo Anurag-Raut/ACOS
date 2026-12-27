@@ -403,6 +403,12 @@ def settings_source(methods, implemented, members="") -> str:
             lines.append(
                 f"    @Override\n    public {ret} {name}({params}) {{\n{body}\n    }}"
             )
+    for name, args, ret, body in (
+        ("setPluginsEnabled", ["boolean"], "void", "        mCore.setPluginsEnabled(p0);"),
+        ("getPluginsEnabled", [], "boolean", "        return mCore.getPluginsEnabled();"),
+    ):
+        params = ", ".join(f"{a} p{i}" for i, a in enumerate(args))
+        lines.append(f"    public {ret} {name}({params}) {{\n{body}\n    }}")
     lines.append("}")
     return "\n".join(lines) + "\n"
 
@@ -789,7 +795,7 @@ def main() -> int:
             "getTouchIconUrl()": "        return mCore.touchIconUrl();",
             # Android's own provider does nothing in the methods below.
             "clearFormData()": "",
-            "clearSslPreferences()": "",
+            "clearSslPreferences()": "        mCore.clearSslPreferences();",
             "freeMemory()": "",
             "invokeZoomPicker()": "",
             "savePassword(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)": "",

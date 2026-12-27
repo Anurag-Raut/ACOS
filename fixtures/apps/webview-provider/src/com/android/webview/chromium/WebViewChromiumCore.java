@@ -79,6 +79,18 @@ import java.lang.reflect.InvocationHandler;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.URL;
+import java.security.KeyStore;
+import java.security.Principal;
+import java.security.PrivateKey;
+import java.security.cert.CertificateException;
+import java.security.cert.X509Certificate;
+import javax.net.ssl.KeyManager;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLEngine;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509ExtendedKeyManager;
+import javax.net.ssl.X509ExtendedTrustManager;
 import java.nio.charset.StandardCharsets;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
@@ -147,6 +159,7 @@ public final class WebViewChromiumCore {
     private volatile Boolean mSafeBrowsingManifestDefault;
     private volatile int mDisabledActionModeMenuItems;
     private volatile WebSettings.PluginState mPluginState = WebSettings.PluginState.OFF;
+    private volatile boolean mPluginsEnabled;
     private volatile boolean mHasInternetPermission = true;
     private volatile boolean mServerCreated;
     private final java.util.Set<String> mLimitations =
@@ -172,6 +185,12 @@ public final class WebViewChromiumCore {
     private volatile String mBlankHistoryUrl;
     /** Why this provider refused a request. The engine reports only a general failure. */
     private final Map<String, String> mRefusals = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Map<String, android.net.http.SslCertificate> mLoopbackCertificates =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.Set<String> mAllowedSslHosts =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<>());
+    private static final Map<String, ClientCertChoice> sClientCertChoices =
+            new java.util.concurrent.ConcurrentHashMap<>();
     /** Calls made before the engine view exists, in invocation order. */
     private final java.util.ArrayDeque<Runnable> mPendingCalls = new java.util.ArrayDeque<>();
     private final AtomicInteger mLoadSeq = new AtomicInteger();
@@ -365,6 +384,10 @@ public final class WebViewChromiumCore {
         return view == null ? null : sByWebView.get(view);
     }
 
+    static void clearClientCertChoices() {
+        sClientCertChoices.clear();
+    }
+
     static void onIconDatabaseOpened() {
         for (WebViewChromiumCore core : sCores.values()) {
             core.sendIconDownloads(AcosWebIconDatabase.isOpen());
@@ -377,13 +400,67 @@ public final class WebViewChromiumCore {
             return cached;
         }
         JSONObject info = transport == null ? null : transport.engineInfo();
-        String ua = info == null ? null : info.optString("userAgent", null);
-        if (ua == null || ua.isEmpty()) {
+        String engineUa = info == null ? null : info.optString("userAgent", null);
+        if (engineUa == null || engineUa.isEmpty()) {
             throw new IllegalStateException(
                     "ACOS WebView provider: engine user agent unavailable");
         }
-        sDefaultUserAgent = ua;
-        return ua;
+        String chrome = "157.0.0.0";
+        int chromeAt = engineUa.indexOf("Chrome/");
+        if (chromeAt >= 0) {
+            int end = chromeAt + "Chrome/".length();
+            while (end < engineUa.length()
+                    && (Character.isDigit(engineUa.charAt(end)) || engineUa.charAt(end) == '.')) {
+                end++;
+            }
+            if (end > chromeAt + "Chrome/".length()) {
+                chrome = engineUa.substring(chromeAt + "Chrome/".length(), end);
+            }
+        }
+        String model = android.os.Build.MODEL;
+        String buildId = android.os.Build.ID;
+        StringBuilder ua = new StringBuilder("Mozilla/5.0 (Linux; Android ")
+                .append(android.os.Build.VERSION.RELEASE).append(';');
+        if (model != null && !model.isEmpty()) {
+            ua.append(' ').append(model);
+        }
+        if (buildId != null && !buildId.isEmpty()) {
+            ua.append(" Build/").append(buildId);
+        }
+        ua.append("; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/")
+                .append(chrome).append(" Mobile Safari/537.36");
+        sDefaultUserAgent = ua.toString();
+        return sDefaultUserAgent;
+    }
+
+    private static final class ClientCertChoice {
+        final PrivateKey key;
+        final X509Certificate[] chain;
+        final boolean cachedCancel;
+
+        ClientCertChoice(PrivateKey key, X509Certificate[] chain, boolean cachedCancel) {
+            this.key = key;
+            this.chain = chain;
+            this.cachedCancel = cachedCancel;
+        }
+    }
+
+    static String originKey(String url) {
+        try {
+            URL parsed = new URL(url);
+            int port = parsed.getPort();
+            if (port < 0) {
+                port = parsed.getDefaultPort();
+            }
+            return parsed.getProtocol() + "://" + parsed.getHost() + ":" + port;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    android.net.http.SslCertificate cachedCertificate(String url) {
+        String key = originKey(url);
+        return key == null ? null : mLoopbackCertificates.get(key);
     }
 
     private static final class Router implements AcosWebViewTransport.EventHandler {
@@ -475,7 +552,7 @@ public final class WebViewChromiumCore {
         if (httpAuth != mHttpAuthEnabled) {
             mHttpAuthEnabled = httpAuth;
             if (mCreated) {
-                inBackground("view.setHttpAuthEnabled", () -> sendHttpAuthEnabled(httpAuth));
+                sendHttpAuthEnabled(httpAuth);
             }
         }
         boolean sslError = overrides(client, "onReceivedSslError",
@@ -483,7 +560,7 @@ public final class WebViewChromiumCore {
         if (sslError != mSslErrorEnabled) {
             mSslErrorEnabled = sslError;
             if (mCreated) {
-                inBackground("view.setSslErrorEnabled", () -> sendSslErrorEnabled(sslError));
+                sendSslErrorEnabled(sslError);
             }
         }
         boolean intercept = overrides(client, "shouldInterceptRequest",
@@ -582,6 +659,18 @@ public final class WebViewChromiumCore {
             request("view.setIconDownloads", params().put("enabled", enabled));
         } catch (Exception e) {
             Log.w(TAG, "view.setIconDownloads failed: " + e);
+        }
+    }
+
+    void clearSslPreferences() {
+        mAllowedSslHosts.clear();
+        if (!mCreated) {
+            return;
+        }
+        try {
+            request("view.clearSslPreferences", params());
+        } catch (Exception e) {
+            Log.w(TAG, "view.clearSslPreferences failed: " + e);
         }
     }
 
@@ -933,8 +1022,18 @@ public final class WebViewChromiumCore {
             params.put("density", (double) mDensity);
             params.put("javascriptEnabled", mJavascriptEnabled);
             params.put("loopbackIntercepts", Boolean.TRUE);
-            if (mUserAgent != null) {
-                params.put("userAgent", mUserAgent);
+            params.put("userAgent", getUserAgentString());
+            if (mResourceEvents) {
+                params.put("resourceEvents", true);
+            }
+            if (mInterceptAll) {
+                params.put("interceptAll", true);
+            }
+            if (mHttpAuthEnabled) {
+                params.put("httpAuthEnabled", true);
+            }
+            if (mSslErrorEnabled) {
+                params.put("sslErrorEnabled", true);
             }
             if (adopted) {
                 params.put("targetId", mAdoptTargetId);
@@ -956,12 +1055,6 @@ public final class WebViewChromiumCore {
             if (sClearStorage) {
                 sClearStorage = false;
                 request("view.clearStorage", params().put("origin", "*"));
-            }
-            if (mInterceptAll) {
-                sendInterceptAll(true);
-            }
-            if (mResourceEvents) {
-                sendResourceEvents(true);
             }
             if (AcosWebIconDatabase.isOpen()) {
                 sendIconDownloads(true);
@@ -1794,6 +1887,21 @@ public final class WebViewChromiumCore {
         } catch (Exception e) {
             throw failure("view.setUserAgent", e);
         }
+    }
+
+    boolean getPluginsEnabled() {
+        return mPluginsEnabled;
+    }
+
+    void setPluginsEnabled(boolean enabled) {
+        mPluginsEnabled = enabled;
+    }
+
+    void setPluginsPath(String path) {
+    }
+
+    String getPluginsPath() {
+        return "";
     }
 
     void setCacheMode(int mode) {
@@ -4607,6 +4715,15 @@ public final class WebViewChromiumCore {
             mPageStarted = false;
             mPageStartedClient = null;
             progress(100);
+            if (!aborted) {
+                synchronized (mFrameLock) {
+                    if (mFrameInFlight) {
+                        mFrameDirtyDuringFlight = true;
+                    }
+                    mFrameDirty = true;
+                }
+                invalidate();
+            }
             if (client != null) {
                 postIfCreated(() -> {
                     if (!aborted) {
@@ -5266,8 +5383,222 @@ public final class WebViewChromiumCore {
             return false;
         }
 
+        private Socket openLoopbackTlsSocket(URL parsed, String host, int port, String url)
+                throws Exception {
+            final String key = originKey(url);
+            final boolean[] captured = new boolean[1];
+            X509ExtendedTrustManager trust = new X509ExtendedTrustManager() {
+                @Override
+                public void checkClientTrusted(X509Certificate[] chain, String authType) {
+                }
+
+                @Override
+                public void checkClientTrusted(X509Certificate[] chain, String authType,
+                        Socket socket) {
+                }
+
+                @Override
+                public void checkClientTrusted(X509Certificate[] chain, String authType,
+                        SSLEngine engine) {
+                }
+
+                @Override
+                public void checkServerTrusted(X509Certificate[] chain, String authType)
+                        throws CertificateException {
+                    verifyLoopbackServer(chain, url);
+                }
+
+                @Override
+                public void checkServerTrusted(X509Certificate[] chain, String authType,
+                        Socket socket) throws CertificateException {
+                    verifyLoopbackServer(chain, url);
+                }
+
+                @Override
+                public void checkServerTrusted(X509Certificate[] chain, String authType,
+                        SSLEngine engine) throws CertificateException {
+                    verifyLoopbackServer(chain, url);
+                }
+
+                private void verifyLoopbackServer(X509Certificate[] chain, String targetUrl)
+                        throws CertificateException {
+                    if (chain == null || chain.length == 0) {
+                        throw new CertificateException("empty server chain");
+                    }
+                    if (!captured[0] && key != null) {
+                        mLoopbackCertificates.put(key,
+                                new android.net.http.SslCertificate(chain[0]));
+                        captured[0] = true;
+                    }
+                    if (!confirmLoopbackSslError(targetUrl, chain[0])) {
+                        throw new CertificateException("ssl error cancelled");
+                    }
+                }
+
+                @Override
+                public X509Certificate[] getAcceptedIssuers() {
+                    return new X509Certificate[0];
+                }
+            };
+            final Map<String, ClientCertChoice> active = new HashMap<>();
+            X509ExtendedKeyManager keys = new X509ExtendedKeyManager() {
+                @Override
+                public String[] getClientAliases(String keyType, Principal[] issuers) {
+                    return new String[] {"acos-client"};
+                }
+
+                @Override
+                public String chooseClientAlias(String[] keyTypes, Principal[] issuers,
+                        Socket socket) {
+                    ClientCertChoice choice = chooseLoopbackClientCert(parsed.getHost(), port,
+                            keyTypes, issuers);
+                    if (choice == null || choice.key == null) {
+                        return null;
+                    }
+                    active.put("acos-client", choice);
+                    return "acos-client";
+                }
+
+                @Override
+                public String[] getServerAliases(String keyType, Principal[] issuers) {
+                    return null;
+                }
+
+                @Override
+                public String chooseServerAlias(String keyType, Principal[] issuers,
+                        Socket socket) {
+                    return null;
+                }
+
+                @Override
+                public X509Certificate[] getCertificateChain(String alias) {
+                    ClientCertChoice choice = active.get(alias);
+                    return choice == null ? null : choice.chain;
+                }
+
+                @Override
+                public PrivateKey getPrivateKey(String alias) {
+                    ClientCertChoice choice = active.get(alias);
+                    return choice == null ? null : choice.key;
+                }
+
+                @Override
+                public String chooseEngineClientAlias(String[] keyTypes, Principal[] issuers,
+                        SSLEngine engine) {
+                    return null;
+                }
+
+                @Override
+                public String chooseEngineServerAlias(String keyType, Principal[] issuers,
+                        SSLEngine engine) {
+                    return null;
+                }
+            };
+            SSLContext context = SSLContext.getInstance("TLS");
+            context.init(new KeyManager[] {keys}, new TrustManager[] {trust}, null);
+            SSLSocket socket = (SSLSocket) context.getSocketFactory().createSocket();
+            socket.connect(new InetSocketAddress(host, port), 5000);
+            try {
+                socket.startHandshake();
+            } catch (IOException e) {
+                if (key != null) {
+                    mLoopbackCertificates.remove(key);
+                }
+                throw e;
+            }
+            return socket;
+        }
+
+        /** Ask the WebViewClient to accept the localized loopback certificate for this URL. */
+        private boolean confirmLoopbackSslError(String url, X509Certificate cert) {
+            final String key = originKey(url);
+            if (key != null && mAllowedSslHosts.contains(key)) {
+                return true;
+            }
+            final java.util.concurrent.CountDownLatch answered =
+                    new java.util.concurrent.CountDownLatch(1);
+            final boolean[] proceed = new boolean[1];
+            final java.util.concurrent.atomic.AtomicBoolean done =
+                    new java.util.concurrent.atomic.AtomicBoolean(false);
+            mUi.post(() -> {
+                android.webkit.SslErrorHandler handler = new android.webkit.SslErrorHandler() {
+                    @Override
+                    public void proceed() {
+                        if (done.compareAndSet(false, true)) {
+                            proceed[0] = true;
+                            answered.countDown();
+                        }
+                    }
+
+                    @Override
+                    public void cancel() {
+                        if (done.compareAndSet(false, true)) {
+                            proceed[0] = false;
+                            answered.countDown();
+                        }
+                    }
+                };
+                WebView view = mWebView;
+                WebViewClient client = mClient;
+                if (view == null || client == null) {
+                    handler.cancel();
+                    return;
+                }
+                android.net.http.SslError error =
+                        new android.net.http.SslError(android.net.http.SslError.SSL_UNTRUSTED,
+                                cert, url);
+                client.onReceivedSslError(view, handler, error);
+            });
+            try {
+                if (!answered.await(15, java.util.concurrent.TimeUnit.SECONDS)) {
+                    return false;
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+            if (proceed[0] && key != null) {
+                mAllowedSslHosts.add(key);
+            }
+            return proceed[0];
+        }
+
+        /** Dispatch onReceivedClientCertRequest and cache proceed/cancel for the host. */
+        private ClientCertChoice chooseLoopbackClientCert(String host, int port,
+                String[] keyTypes, Principal[] issuers) {
+            String key = host + ":" + port;
+            ClientCertChoice cached = sClientCertChoices.get(key);
+            if (cached != null) {
+                return cached;
+            }
+            final AcosClientCertRequest request =
+                    new AcosClientCertRequest(host, port, keyTypes, issuers);
+            mUi.post(() -> {
+                WebView view = mWebView;
+                WebViewClient client = mClient;
+                if (view == null || client == null) {
+                    request.cancel();
+                    return;
+                }
+                client.onReceivedClientCertRequest(view, request);
+            });
+            int action = request.await(15);
+            if (action == AcosClientCertRequest.PROCEED) {
+                ClientCertChoice choice =
+                        new ClientCertChoice(request.key(), request.chain(), false);
+                sClientCertChoices.put(key, choice);
+                return choice;
+            }
+            if (action == AcosClientCertRequest.CANCEL) {
+                ClientCertChoice choice = new ClientCertChoice(null, null, true);
+                sClientCertChoices.put(key, choice);
+                return choice;
+            }
+            return null;
+        }
+
         private boolean isLoopbackHttpUrl(String url) {
-            if (!url.startsWith("http://")) {
+            if (!url.startsWith("http://") && !url.startsWith("https://")) {
                 return false;
             }
             String host;
@@ -5288,11 +5619,12 @@ public final class WebViewChromiumCore {
                 method = "GET";
             }
             URL parsed = new URL(url);
+            boolean tls = "https".equals(parsed.getProtocol());
             String authHost = parsed.getHost();
             String host = authHost;
             int port = parsed.getPort();
             if (port < 0) {
-                port = 80;
+                port = tls ? 443 : 80;
             }
             if ("localhost".equals(host)) {
                 host = "127.0.0.1";
@@ -5356,8 +5688,21 @@ public final class WebViewChromiumCore {
                 Socket socket = new Socket();
                 try {
                     try {
-                        socket.connect(new InetSocketAddress(host, port), 5000);
-                    } catch (IOException connectFailure) {
+                        if (tls) {
+                            socket = openLoopbackTlsSocket(parsed, host, port, url);
+                        } else {
+                            socket.connect(new InetSocketAddress(host, port), 5000);
+                        }
+                    } catch (Exception connectFailure) {
+                        if (connectFailure instanceof javax.net.ssl.SSLException
+                                || connectFailure instanceof java.security.GeneralSecurityException) {
+                            Log.i(TAG, "req.intercept loopback tls failed " + url + ": "
+                                    + connectFailure);
+                            return denied(result, "net::ERR_SSL_PROTOCOL_ERROR");
+                        }
+                        if (!(connectFailure instanceof IOException)) {
+                            throw connectFailure;
+                        }
                         if (guestHasNetwork()) {
                             Log.i(TAG, "req.intercept loopback " + host + ":" + port
                                     + " refused in guest");
@@ -5526,6 +5871,9 @@ public final class WebViewChromiumCore {
                     result.put("bodyB64", Base64.encodeToString(body.toByteArray(), Base64.NO_WRAP));
                     Log.i(TAG, "req.intercept loopback " + method + " " + url + " status=" + status);
                     return result;
+                } catch (javax.net.ssl.SSLException sslFailure) {
+                    Log.i(TAG, "req.intercept loopback tls read failed " + url + ": " + sslFailure);
+                    return denied(result, "net::ERR_SSL_PROTOCOL_ERROR");
                 } finally {
                     try {
                         socket.close();
@@ -5633,11 +5981,17 @@ public final class WebViewChromiumCore {
                 JSONObject result, WebResourceResponse response) throws Exception {
             result.put("action", "fulfill");
             int status = response.getStatusCode();
+            String reason = response.getReasonPhrase();
             if (status < 100 || status > 999) {
-                status = 200;
+                if (response.getData() == null) {
+                    status = 404;
+                    reason = "Not Found";
+                } else {
+                    status = 200;
+                    reason = "OK";
+                }
             }
             result.put("status", status);
-            String reason = response.getReasonPhrase();
             if (reason != null && !reason.isEmpty()) {
                 result.put("reason", reason);
             }

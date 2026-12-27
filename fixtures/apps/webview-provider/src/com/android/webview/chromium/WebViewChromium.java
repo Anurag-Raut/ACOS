@@ -72,7 +72,7 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public void clearSslPreferences() {
-
+        mCore.clearSslPreferences();
     }
     @Override
     public void clearView() {
