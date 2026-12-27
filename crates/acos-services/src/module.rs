@@ -871,6 +871,16 @@ fn staging_hint(module: &str, app: &str, path: &std::path::Path) -> String {
             app
         );
     }
+    if module == crate::modules::media_projection::MODULE_ID {
+        return format!(
+            "stage the System UI APK at {}: run `ACOS_BUILD_ONLY=systemui tools/build/build-apps.sh` \
+             (or `tools/release/install.sh`), or point ACOS_SYSTEMUI_APK at a built systemui.apk, \
+             or set services config {{\"apk\": \"...\"}}; the session needs the {} consent activity \
+             for MediaProjection",
+            path.display(),
+            app
+        );
+    }
     if module == crate::modules::webview::MODULE_ID {
         return format!(
             "stage the WebView provider APK at {}: run \
@@ -3486,6 +3496,7 @@ impl ModuleRegistry {
             Box::new(crate::modules::widgets::WidgetsModule::new()),
             Box::new(crate::modules::settings::SettingsModule::new()),
             Box::new(crate::modules::wallpaper::WallpaperModule::new()),
+            Box::new(crate::modules::media_projection::MediaProjectionModule::new()),
             Box::new(crate::modules::keystore::KeystoreModule::new()),
             Box::new(crate::modules::jobs::JobsModule::new()),
             Box::new(crate::modules::battery::BatteryModule::new()),

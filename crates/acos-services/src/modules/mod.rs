@@ -14,6 +14,7 @@ pub mod launcher;
 pub mod launcher_apps;
 pub mod location;
 pub mod media_playback;
+pub mod media_projection;
 pub mod media_session;
 pub mod multiwindow;
 pub mod network;
@@ -63,7 +64,8 @@ pub fn system_app_apk_for_profile(
             .or_else(|| launcher::system_app_apk(module, app, config))
             .or_else(|| widgets::system_app_apk(module, app, config))
             .or_else(|| settings::system_app_apk(module, app, config))
-            .or_else(|| wallpaper::system_app_apk(module, app, config)),
+            .or_else(|| wallpaper::system_app_apk(module, app, config))
+            .or_else(|| media_projection::system_app_apk(module, app, config)),
         crate::module::Profile::Microg => gms::system_app_apk(module, app, config),
         _ => None,
     }
