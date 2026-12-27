@@ -808,6 +808,8 @@ pub struct ServiceHost {
     /// would keep the settings provider's generation memfd alive after detach
     /// (the conformance kit's `detach-restores` baseline).
     a11y: Option<std::sync::Weak<std::sync::Mutex<crate::misc::A11yState>>>,
+    /// The Session's shared account state and authenticator binds.
+    account: Option<std::sync::Weak<std::sync::Mutex<crate::account::AccountState>>>,
     /// The default-network state the session's `connectivity` service answers
     /// from (`core`'s, or the `network` module's while it is attached). A module
     /// whose own state changes the default network (`net.wifi`) moves it through
@@ -1219,6 +1221,7 @@ impl ServiceHost {
             notification: None,
             statusbar: None,
             a11y: None,
+            account: None,
             connectivity: None,
             a11y_connection: None,
             a11y_window_token: None,
@@ -1293,6 +1296,21 @@ impl ServiceHost {
     /// a window session's process died). A later transaction on the handle
     /// fails structurally instead of reaching a stale object.
     pub fn drop_dynamic_node(&mut self, binder: BinderId) -> bool {
+        let dropped_pending = {
+            let mut queue = self
+                .pending_nodes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let before = queue.len();
+            queue.retain(|node| node.binder.0 != binder.0);
+            queue.len() != before
+        };
+        if dropped_pending {
+            self.binder_descriptors.remove(&binder.0);
+            self.first_use_hooks.remove(&binder.0);
+            self.registry.remove(binder);
+            return true;
+        }
         self.binder_descriptors.remove(&binder.0);
         self.first_use_hooks.remove(&binder.0);
         self.registry.remove(binder);
@@ -3119,6 +3137,29 @@ impl ServiceHost {
         state: std::sync::Arc<std::sync::Mutex<crate::misc::A11yState>>,
     ) {
         self.a11y = Some(std::sync::Arc::downgrade(&state));
+    }
+
+    /// Install the account state the dispatcher hooks into.
+    pub fn set_account_state(
+        &mut self,
+        state: std::sync::Arc<std::sync::Mutex<crate::account::AccountState>>,
+    ) {
+        self.account = Some(std::sync::Arc::downgrade(&state));
+    }
+
+    /// Drain process spawns requested by pending authenticator binds.
+    #[must_use]
+    pub fn take_account_spawn_requests(&mut self) -> Vec<crate::ams::ProcessSpawnRequest> {
+        self.account
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .map(|state| {
+                state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take_spawn_requests()
+            })
+            .unwrap_or_default()
     }
 
     /// Publish the default-network state the `connectivity` service answers
@@ -5013,15 +5054,28 @@ impl ServiceHost {
             // flight: a token that is not that one is *its* refusal ("does not
             // match the pending bind"), so the check runs before the general
             // table can claim the call.
-            let job_owns = self
-                .job_bind
+            let account_owns = self
+                .account
                 .as_ref()
                 .and_then(std::sync::Weak::upgrade)
-                .is_some_and(|bind| {
-                    bind.lock()
+                .is_some_and(|state| {
+                    state
+                        .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .owns_token(token)
                 });
+            let job_owns = if account_owns {
+                false
+            } else {
+                self.job_bind
+                    .as_ref()
+                    .and_then(std::sync::Weak::upgrade)
+                    .is_some_and(|bind| {
+                        bind.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .owns_token(token)
+                    })
+            };
             let a11y_pending = if job_owns {
                 None
             } else {
@@ -5038,7 +5092,33 @@ impl ServiceHost {
                     })
             };
             let mut reply_note = "<guest bind>";
-            if job_owns {
+            if account_owns {
+                let account = self
+                    .account
+                    .as_ref()
+                    .and_then(std::sync::Weak::upgrade)
+                    .expect("checked above");
+                let outcome = {
+                    let mut state = account
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.on_publish_service(&args)?
+                };
+                for node in outcome.drop_nodes {
+                    self.drop_dynamic_node(node);
+                }
+                for binder in outcome.retained {
+                    self.retain_binder(binder);
+                }
+                for binder in outcome.released {
+                    self.release_binder(binder);
+                }
+                self.deliveries.extend(outcome.deliveries);
+                for intent in outcome.broadcasts {
+                    let _ = self.broadcast_intent(&intent);
+                }
+                reply_note = "<account bind>";
+            } else if job_owns {
                 let (result, stale_tokens, stale_binders) = {
                     let bind = self
                         .job_bind
@@ -5311,6 +5391,34 @@ impl ServiceHost {
                 }
             }
         }
+        if descriptor == "android.app.IActivityManager" && method.name == "attachApplication" {
+            if let (Some(thread), Some(account)) = (
+                args.first().and_then(crate::value::Value::as_binder),
+                self.account.as_ref().and_then(std::sync::Weak::upgrade),
+            ) {
+                let package = self.ams_state().and_then(|state| {
+                    let state = state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state
+                        .processes
+                        .iter()
+                        .find(|p| p.app_thread == Some(thread.0))
+                        .map(|p| p.package_name.clone())
+                        .filter(|pkg| !pkg.is_empty())
+                });
+                let deliveries = {
+                    let mut state = account
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match package {
+                        Some(package) => state.on_app_attached(&package, thread.0),
+                        None => state.on_primary_app_attached(thread.0),
+                    }
+                };
+                self.deliveries.extend(deliveries);
+            }
+        }
         // MPROC8: AOSP's `ActiveServices` for a guest-initiated bind. Every step
         // runs here, on the thread that owns the service table, and produces the
         // `system -> app` deliveries the peer routes (create/bind to the
@@ -5553,6 +5661,18 @@ impl ServiceHost {
     /// Drain `system -> app` deliveries queued by service handlers.
     pub fn take_deliveries(&mut self) -> Vec<PendingDelivery> {
         let mut out = std::mem::take(&mut self.deliveries);
+        if let Some(account) = self.account.as_ref().and_then(std::sync::Weak::upgrade) {
+            let (deliveries, stale_nodes) = {
+                let mut state = account
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (state.take_deliveries(), state.take_stale_nodes())
+            };
+            for node in stale_nodes {
+                self.drop_dynamic_node(node);
+            }
+            out.extend(deliveries);
+        }
         out.extend(self.take_ams_receiver_deliveries());
         out
     }

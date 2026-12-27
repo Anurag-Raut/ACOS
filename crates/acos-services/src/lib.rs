@@ -39,6 +39,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod account;
 pub mod alarm_manager; // J1c: IAlarmManager honest core state (records, AlarmClockInfo)
 pub mod a11y_bind; // MODA11Y2: system -> app AccessibilityService bind
 pub mod a11y_event;

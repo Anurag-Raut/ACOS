@@ -1,0 +1,35 @@
+# Negative control for scenarios/account-probe.yaml: the same fixture, but the
+# scenario claims a duplicate addAccountExplicitly returns true. Android returns
+# false for a duplicate; ACOS must never report a false pass, so the run must
+# fail with ASSERTION_FAILED.
+version: 1
+name: account-probe-wrong
+description: >-
+  account-probe on ART, but asserting that a duplicate addAccountExplicitly
+  returned true. Must fail with ASSERTION_FAILED: duplicates answer false.
+app: fixtures/build/apps/account-probe.apk
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 640
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.accountprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "DONE"}}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "duplicateAdd => ok:true"}

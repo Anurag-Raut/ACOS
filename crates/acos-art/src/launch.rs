@@ -3422,6 +3422,11 @@ pub(crate) fn launch_session(
             .unwrap_or_else(|e| e.into_inner())
             .attach_state_file(app_data.join(".acos-uri-grants.json"))
             .map_err(Error::Io)?;
+        live.account
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .attach_state_file(app_data.join(".acos-accounts.json"))
+            .map_err(Error::Io)?;
         let mut locale = live
             .locale
             .lock()

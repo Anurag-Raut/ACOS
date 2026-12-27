@@ -1211,6 +1211,7 @@ impl Peer {
     /// package with no process).
     pub fn take_spawn_requests(&mut self) -> Vec<acos_services::ams::ProcessSpawnRequest> {
         let mut requests = self.host.take_accessibility_spawn_requests();
+        requests.extend(self.host.take_account_spawn_requests());
         let Ok(object) = self.host.ensure("android.app.IActivityTaskManager") else {
             return requests;
         };

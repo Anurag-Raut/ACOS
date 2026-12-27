@@ -770,8 +770,16 @@ pub fn write_op(parcel: &mut Parcel, op: &WireOp, value: &Value) -> Result<()> {
         },
         WireOp::Map { .. } => match value {
             Value::Map(None) => parcel.write_int32(-1),
-            Value::Map(Some(entries)) if entries.is_empty() => parcel.write_int32(0),
-            _ => return Err(bad("dynamic map replies are only modelled empty")),
+            Value::Map(Some(entries)) => {
+                parcel.write_int32(
+                    i32::try_from(entries.len()).map_err(|_| bad("map too large"))?,
+                );
+                for (key, entry) in entries {
+                    parcelable::write_dynamic(parcel, key)?;
+                    parcelable::write_dynamic(parcel, entry)?;
+                }
+            }
+            _ => return Err(bad("expected dynamic map")),
         },
         WireOp::TypedArray { class } | WireOp::TypedList { class } => {
             let Some(values) = expect_list(value)? else {

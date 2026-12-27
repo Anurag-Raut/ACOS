@@ -793,6 +793,11 @@ build_apk battery-off-probe
 # --- keystore-probe ----------------------------------------------------------
 build_apk keystore-probe
 
+# --- account-probe -----------------------------------------------------------
+# Real AbstractAccountAuthenticator declared through the AccountAuthenticator
+# metadata XML: owner account flows and bound authenticator callbacks.
+build_apk account-probe
+
 # --- gms-probe ---------------------------------------------------------------
 # Google Play services "honest absent" probe (docs/PLAY_SERVICES_PLAN.md S2):
 # framework calls only, no GMS jar. Shows `name => result` lines for the calls a
