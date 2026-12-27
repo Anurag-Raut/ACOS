@@ -3670,8 +3670,8 @@ public final class LaunchMain {
         final int prevAppW = APP_W;
         final int prevAppH = APP_H;
         try {
-            Configuration cfg = rotatedConfiguration(target);
             sRotation = target;
+            Configuration cfg = rotatedConfiguration(target);
             // Publish the new DisplayInfo (rotation + panel dimensions) before
             // the framework builds the configuration for callbacks/relaunch.
             refreshDisplayInfoForDensity();
@@ -9385,6 +9385,8 @@ public final class LaunchMain {
             wc.getClass().getMethod("setBounds", android.graphics.Rect.class).invoke(wc, bounds);
             wc.getClass().getMethod("setAppBounds", android.graphics.Rect.class).invoke(wc, app);
             wc.getClass().getMethod("setMaxBounds", android.graphics.Rect.class).invoke(wc, bounds);
+            wc.getClass().getMethod("setDisplayRotation", int.class).invoke(wc, sRotation);
+            wc.getClass().getMethod("setRotation", int.class).invoke(wc, sRotation);
         } catch (Throwable t) {
             System.out.println("ACOSLAUNCH MARK display-window-configuration-failed " + unwrap(t));
         }

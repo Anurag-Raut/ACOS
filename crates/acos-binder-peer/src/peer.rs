@@ -2118,6 +2118,18 @@ impl Peer {
         target: Option<(BinderId, (i32, i32))>,
     ) -> Result<Option<Parcel>, ServiceError> {
         use acos_services::instrumentation::{Injected, INJECTION_TIMEOUT};
+        const KEYCODE_HOME: i32 = 3;
+        if let Some((KEYCODE_HOME, action)) = request.key_action() {
+            let injected = if action == 0 {
+                self.host.launch_home().is_ok()
+            } else {
+                true
+            };
+            let mut reply = Parcel::new();
+            exception::write_no_exception(&mut reply);
+            reply.write_int32(i32::from(injected));
+            return Ok(Some(reply));
+        }
         let injected = match (self.instrumentation.as_mut(), target) {
             (Some(seat), Some(target)) => match seat.injector.publish(request, target) {
                 Injected::Pending { token, seq } => {

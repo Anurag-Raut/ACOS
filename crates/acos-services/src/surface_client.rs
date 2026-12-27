@@ -1947,6 +1947,44 @@ impl SurfaceState {
             .any(|layer| layer.placement.is_some_and(|placement| placement.secure) && !layer.hidden)
     }
 
+    /// `true` when `root`, an ancestor, or a descendant layer is a visible
+    /// `FLAG_SECURE` window layer.
+    #[must_use]
+    pub fn layer_is_secure(&self, root: BinderId) -> bool {
+        let secure = |record: &LayerRecord| {
+            record.placement.is_some_and(|placement| placement.secure) && !record.hidden
+        };
+        let mut current = Some(root);
+        for _ in 0..8 {
+            let Some(record) = current.and_then(|handle| self.layers.get(&handle.0)) else {
+                break;
+            };
+            if secure(record) {
+                return true;
+            }
+            current = record.parent;
+        }
+        let mut queue = vec![root.0];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(handle) = queue.pop() {
+            if !seen.insert(handle) {
+                continue;
+            }
+            let Some(record) = self.layers.get(&handle) else {
+                continue;
+            };
+            if secure(record) {
+                return true;
+            }
+            for child in self.layers.values() {
+                if child.parent == Some(record.handle) {
+                    queue.push(child.handle.0);
+                }
+            }
+        }
+        false
+    }
+
     /// The status bar chrome bits of `layer` or its nearest ancestor window
     /// surface (the buffer may sit on a BLAST child layer).
     fn inherited_chrome(&self, layer: &LayerRecord) -> Option<crate::status_strip::WindowChrome> {

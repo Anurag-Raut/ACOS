@@ -87,7 +87,28 @@ impl ShellRunner for LiveRunner {
             state.device = Some(device);
         }
         let device = state.device.as_ref().expect("device is created above");
-        crate::adb::run_shell_command(device, command, io)
+        let result = crate::adb::run_shell_command(device, command, io);
+        for line in device.take_unknown_shell_commands() {
+            let record = json!({
+                "kind": "UNSUPPORTED_SHELL_COMMAND",
+                "descriptor": "shell",
+                "code": 127,
+                "method": line.split_whitespace().next().unwrap_or(""),
+                "command": line,
+                "error": "NOT_FOUND",
+                "message": format!("acos: `{line}` is not supported by an ACOS session"),
+            });
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.out.join("unsupported.jsonl"))
+            {
+                use std::io::Write as _;
+                let _ = writeln!(file, "{record}");
+            }
+            eprintln!("acos: UNSUPPORTED_SHELL_COMMAND {record}");
+        }
+        result
     }
 }
 

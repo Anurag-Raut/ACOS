@@ -426,6 +426,12 @@ pub struct A11yWindowChange {
 const FLAG_NOT_FOCUSABLE: i32 = 0x8;
 const FLAG_NOT_TOUCHABLE: i32 = 0x10;
 
+/// Synthetic window key and id for the in-process IME overlay, which is not a
+/// WMS `IWindow` but is a `TYPE_INPUT_METHOD` accessibility window on Android.
+const A11Y_IME_WINDOW: u64 = u64::MAX;
+const A11Y_IME_WINDOW_ID: i32 = i32::MAX - 1;
+const A11Y_IME_PACKAGE: &str = "com.android.inputmethod.latin";
+
 /// Keep the event log bounded; an always-on UI sends thousands of events.
 const MAX_EVENTS: usize = 256;
 
@@ -739,10 +745,17 @@ impl A11yState {
     }
 
     /// The `setState` flag word: bit 0 enabled, bit 1 touch exploration.
+    ///
+    /// `AccessibilityUserState.getClientStateLocked` includes a connected
+    /// `UiAutomation` that uses the accessibility subsystem in the enabled bit.
     #[must_use]
     pub fn flags(&self) -> i32 {
         let mut bits = 0;
-        if self.enabled || self.introspection {
+        let automation_introspects = self
+            .automation
+            .as_ref()
+            .is_some_and(|automation| automation.use_accessibility);
+        if self.enabled || self.introspection || automation_introspects {
             bits |= 1;
         }
         if self.settings.as_ref().is_some_and(|settings| {
@@ -860,6 +873,39 @@ impl A11yState {
             A11yRole::Service => self.can_perform_gestures(),
             A11yRole::Automation => self.role_capabilities(role) & (1 << 5) != 0,
         }
+    }
+
+    /// `AbstractAccessibilityServiceConnection.mFetchFlags`: the flags the
+    /// system connection ORs into every accessibility interaction request.
+    ///
+    /// `AccessibilityServiceInfo` flags map to the `AccessibilityNodeInfo`
+    /// service-request bits the app's `View` reads: report view ids (`1 << 8`),
+    /// include not important views (`1 << 7`) and accessibility tool (`1 << 9`).
+    #[must_use]
+    pub fn role_fetch_flags(&self, role: A11yRole) -> i32 {
+        let info = match role {
+            A11yRole::Service => self.bound_info(),
+            A11yRole::Automation => self
+                .automation
+                .as_ref()
+                .filter(|automation| automation.use_accessibility)
+                .map(|automation| Value::Parcelable(automation.service_info.clone())),
+        };
+        let Some(Value::Parcelable(info)) = info else {
+            return 0;
+        };
+        let flags = Self::info_flags(&info);
+        let mut fetch = 0;
+        if flags & 0x2 != 0 {
+            fetch |= 1 << 7;
+        }
+        if flags & 0x10 != 0 {
+            fetch |= 1 << 8;
+        }
+        if matches!(info_field(&info, 18), Some(Value::Bool(true))) {
+            fetch |= 1 << 9;
+        }
+        fetch
     }
 
     /// The `AccessibilityServiceInfo` `role` answers from.
@@ -1283,7 +1329,7 @@ impl A11yState {
         let Some(windows) = &self.windows else {
             return Vec::new();
         };
-        let (entries, focused) = {
+        let (entries, focused, ime) = {
             let wms = windows
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1306,11 +1352,28 @@ impl A11yState {
                     )
                 })
                 .collect();
-            (entries, wms.wm.focus)
+            (entries, wms.wm.focus, wms.a11y_ime_window())
         };
-        let count = i32::try_from(entries.len()).unwrap_or(i32::MAX);
-        let mut out = Vec::with_capacity(entries.len());
-        // `ordered()` is bottom-first; AOSP reports topmost first.
+        let total = entries.len() + usize::from(ime.is_some());
+        let count = i32::try_from(total).unwrap_or(i32::MAX);
+        let mut out = Vec::with_capacity(total);
+        if let Some((type_, frame)) = ime {
+            out.push(A11yWindow {
+                id: A11Y_IME_WINDOW_ID,
+                window: A11Y_IME_WINDOW,
+                connection: None,
+                package: A11Y_IME_PACKAGE.to_string(),
+                type_,
+                layer: count - 1,
+                frame,
+                focused: false,
+                active: false,
+                flags: 0,
+                title: None,
+                locales: None,
+            });
+        }
+        let offset = i32::from(ime.is_some());
         for (index, (window, type_, flags, frame)) in entries.into_iter().rev().enumerate() {
             let id = self.window_id_for(window);
             let record = self.connections.iter().find(|c| c.window == window);
@@ -1326,7 +1389,9 @@ impl A11yState {
                 connection: record.map(|c| c.connection),
                 package: record.map(|c| c.package.clone()).unwrap_or_default(),
                 type_: a11y_window_type(type_),
-                layer: count - 1 - i32::try_from(index).unwrap_or(0),
+                layer: count
+                    - 1
+                    - (i32::try_from(index).unwrap_or(0).saturating_add(offset)),
                 frame,
                 focused: is_focused,
                 active: is_focused,
@@ -1422,7 +1487,7 @@ impl A11yState {
         let Some(windows) = &self.windows else {
             return Vec::new();
         };
-        let (entries, focused) = {
+        let (entries, focused, ime) = {
             let wms = windows
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1445,10 +1510,28 @@ impl A11yState {
                     )
                 })
                 .collect();
-            (entries, wms.wm.focus)
+            (entries, wms.wm.focus, wms.a11y_ime_window())
         };
-        let count = i32::try_from(entries.len()).unwrap_or(i32::MAX);
-        let mut out = Vec::with_capacity(entries.len());
+        let total = entries.len() + usize::from(ime.is_some());
+        let count = i32::try_from(total).unwrap_or(i32::MAX);
+        let mut out = Vec::with_capacity(total);
+        if let Some((type_, frame)) = ime {
+            out.push(A11yWindow {
+                id: A11Y_IME_WINDOW_ID,
+                window: A11Y_IME_WINDOW,
+                connection: None,
+                package: A11Y_IME_PACKAGE.to_string(),
+                type_,
+                layer: count - 1,
+                frame,
+                focused: false,
+                active: false,
+                flags: 0,
+                title: None,
+                locales: None,
+            });
+        }
+        let offset = i32::from(ime.is_some());
         for (index, (window, type_, flags, frame)) in entries.into_iter().rev().enumerate() {
             let id = self
                 .window_ids
@@ -1469,7 +1552,9 @@ impl A11yState {
                 connection: record.map(|c| c.connection),
                 package: record.map(|c| c.package.clone()).unwrap_or_default(),
                 type_: a11y_window_type(type_),
-                layer: count - 1 - i32::try_from(index).unwrap_or(0),
+                layer: count
+                    - 1
+                    - (i32::try_from(index).unwrap_or(0).saturating_add(offset)),
                 frame,
                 focused: is_focused,
                 active: is_focused,

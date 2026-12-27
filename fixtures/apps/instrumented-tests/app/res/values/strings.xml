@@ -4,4 +4,8 @@
     <string name="greet">Greet</string>
     <string name="finish">Finish</string>
     <string name="name_hint">Your name</string>
+    <string name="dialog">Show dialog</string>
+    <string name="dialog_title">Test dialog</string>
+    <string name="dialog_message">Dialog body</string>
+    <string name="dialog_ok">OK</string>
 </resources>

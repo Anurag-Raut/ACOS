@@ -723,6 +723,14 @@ impl InjectRequest {
         })
     }
 
+    /// The `(key_code, action)` of a key event, or `None` for a motion event.
+    pub fn key_action(&self) -> Option<(i32, i32)> {
+        match &self.event {
+            InjectedEvent::Key(event) => Some((event.key_code, event.action)),
+            InjectedEvent::Motion(_) => None,
+        }
+    }
+
     /// Decode `IUiAutomationConnection.injectInputEvent(InputEvent, boolean
     /// sync, boolean waitForAnimations)`: a typed `InputEvent` followed by two
     /// booleans.

@@ -210,7 +210,7 @@ impl UiAutomationConnection {
         }
         let use_accessibility = flags & FLAG_DONT_USE_ACCESSIBILITY == 0;
         let service_info = crate::misc::automation_service_info(flags);
-        {
+        let state_deliveries = {
             let mut state = self
                 .a11y
                 .lock()
@@ -246,7 +246,9 @@ impl UiAutomationConnection {
                 state.refs.hold(client);
                 state.register_overlay_token(self.window_token.0);
             }
-        }
+            crate::a11y_bind::notify_state_change(&mut state)
+        };
+        self.pending.extend(state_deliveries);
         if use_accessibility {
             self.pending.push(crate::a11y_bind::init_delivery(
                 client.0,
@@ -265,7 +267,7 @@ impl UiAutomationConnection {
             status.owning_uid = -1;
             status.connected = false;
         }
-        let (automation, permissions, windows, atms) = {
+        let (automation, permissions, windows, atms, state_deliveries) = {
             let mut state = self
                 .a11y
                 .lock()
@@ -277,13 +279,16 @@ impl UiAutomationConnection {
                     state.refs.release(BinderId(automation.client));
                 }
             }
+            let state_deliveries = crate::a11y_bind::notify_state_change(&mut state);
             (
                 automation,
                 state.permissions.clone(),
                 state.windows.clone(),
                 state.atms.clone(),
+                state_deliveries,
             )
         };
+        self.pending.extend(state_deliveries);
         if let Some(permissions) = permissions {
             permissions
                 .lock()
@@ -387,11 +392,10 @@ impl UiAutomationConnection {
                 .a11y
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if crate::a11y_native::secure_window_visible(&state) {
-                None
-            } else {
-                crate::a11y_native::capture_frame(&state).ok()
-            }
+            let secure = crate::a11y_native::secure_window_visible(&state);
+            crate::a11y_native::capture_frame(&state)
+                .ok()
+                .map(|frame| if secure { blank_frame(frame) } else { frame })
         };
         let frame = captured.and_then(|frame| crop_frame(frame, crop));
         write_no_exception(reply);
@@ -418,26 +422,22 @@ impl UiAutomationConnection {
                     .a11y
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if crate::a11y_native::secure_window_visible(&state) {
-                    None
-                } else {
-                    state
-                        .compositor
-                        .as_ref()
-                        .and_then(|compositor| {
-                            compositor
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .capture_window_layer(handle)
-                                .ok()
-                        })
-                        .map(|capture| crate::a11y_native::ScreenshotFrame {
+                state.compositor.as_ref().and_then(|compositor| {
+                    let compositor = compositor
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if compositor.layer_is_secure(handle) {
+                        return None;
+                    }
+                    compositor.capture_window_layer(handle).ok().map(|capture| {
+                        crate::a11y_native::ScreenshotFrame {
                             width: capture.width,
                             height: capture.height,
                             stride: capture.stride,
                             rgba: capture.rgba,
-                        })
-                }
+                        }
+                    })
+                })
             }
         };
         write_no_exception(reply);
@@ -868,6 +868,18 @@ fn read_typed_rect(data: &mut Parcel) -> Result<Option<(i32, i32, i32, i32)>> {
     )))
 }
 
+fn blank_frame(
+    mut frame: crate::a11y_native::ScreenshotFrame,
+) -> crate::a11y_native::ScreenshotFrame {
+    for pixel in frame.rgba.chunks_exact_mut(4) {
+        pixel[0] = 0;
+        pixel[1] = 0;
+        pixel[2] = 0;
+        pixel[3] = 255;
+    }
+    frame
+}
+
 fn crop_frame(
     frame: crate::a11y_native::ScreenshotFrame,
     crop: Option<(i32, i32, i32, i32)>,
@@ -924,7 +936,7 @@ fn write_screenshot_bitmap(reply: &mut Parcel, frame: &crate::a11y_native::Scree
             Value::Int(1),
             Value::Int(4),
             Value::Int(2),
-            Value::ByteArray(None),
+            Value::ByteArray(Some(vec![0, 0, 0, 0])),
             Value::Int(width),
             Value::Int(height),
             Value::Int(row_bytes),
@@ -1129,6 +1141,49 @@ mod tests {
         assert_eq!(data.read_int32().unwrap(), UI_AUTOMATION_CONNECTION_ID);
         assert_eq!(data.read_strong_binder().unwrap(), Some(window_token));
         assert!(a11y.lock().unwrap().refs.holds(BinderId(CLIENT)));
+    }
+
+    #[test]
+    fn connect_and_disconnect_notify_connected_manager_clients() {
+        const MANAGER_CLIENT_ID: u64 = 0x1234_0000_0077;
+        const MANAGER_CLIENT: &str =
+            "android.view.accessibility.IAccessibilityManagerClient";
+        let (mut host, node, a11y, _, _) = node();
+        {
+            let mut state = a11y.lock().unwrap();
+            state.clients.push(MANAGER_CLIENT_ID);
+            state.notified_flags = state.flags();
+        }
+        let mut reply = transact(&mut host, node, CONNECT, |data| {
+            data.write_strong_binder(BinderId(CLIENT));
+            data.write_int32(0);
+        });
+        assert_eq!(reply.read_int32().unwrap(), 0);
+        let deliveries = host.take_deliveries();
+        let delivery = deliveries
+            .iter()
+            .find(|delivery| delivery.target == BinderId(MANAGER_CLIENT_ID))
+            .expect("setState on connect");
+        assert_eq!(delivery.interface, MANAGER_CLIENT);
+        assert_eq!(delivery.code, 1);
+        let mut data = delivery.data.clone();
+        data.set_data_position(0);
+        assert_eq!(data.enforce_interface(MANAGER_CLIENT), Ok(()));
+        assert_eq!(data.read_int32().unwrap(), 1);
+
+        let mut reply = transact(&mut host, node, DISCONNECT, |_| {});
+        assert_eq!(reply.read_int32().unwrap(), 0);
+        let deliveries = host.take_deliveries();
+        let delivery = deliveries
+            .iter()
+            .find(|delivery| delivery.target == BinderId(MANAGER_CLIENT_ID))
+            .expect("setState on disconnect");
+        assert_eq!(delivery.interface, MANAGER_CLIENT);
+        assert_eq!(delivery.code, 1);
+        let mut data = delivery.data.clone();
+        data.set_data_position(0);
+        assert_eq!(data.enforce_interface(MANAGER_CLIENT), Ok(()));
+        assert_eq!(data.read_int32().unwrap(), 0);
     }
 
     #[test]

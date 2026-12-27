@@ -419,6 +419,35 @@ pub fn init_delivery(
     }
 }
 
+/// Queue `IAccessibilityManagerClient.setState` when the state flag word moved.
+///
+/// `UiAutomation.connect` and `disconnect` change introspection without
+/// writing settings, so `sync_enabled_services` alone cannot notify connected
+/// manager clients. `notified_flags` records what those clients last saw.
+pub fn notify_state_change(state: &mut A11yState) -> Vec<PendingDelivery> {
+    const MANAGER_CLIENT: &str = "android.view.accessibility.IAccessibilityManagerClient";
+    let new_flags = state.flags();
+    if new_flags == state.notified_flags {
+        return Vec::new();
+    }
+    state.notified_flags = new_flags;
+    let mut deliveries = Vec::new();
+    for &client in &state.clients {
+        let mut set_state = Parcel::new();
+        if set_state.write_interface_token(MANAGER_CLIENT).is_ok() {
+            set_state.write_int32(new_flags);
+            deliveries.push(PendingDelivery {
+                target: BinderId(client),
+                interface: MANAGER_CLIENT.to_string(),
+                code: 1,
+                method: "setState".into(),
+                data: set_state,
+            });
+        }
+    }
+    deliveries
+}
+
 /// `IAccessibilityInteractionConnection`: the app-side object the system calls
 /// to reach a window's node tree.
 pub const INTERACTION_CONNECTION: &str =
@@ -541,11 +570,7 @@ fn windows_changed_event(connection_id: i32, window_id: i32, changes: i32) -> Re
                          // `Spanned` branch and desynchronises the whole record.
     data.write_int32(1); // mPackageName: not spanned
     data.write_string8_opt(None)?; // mPackageName: null
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
-        .unwrap_or(0);
-    data.write_int64(now_ms); // mEventTime
+    data.write_int64(crate::misc::A11yState::uptime_ms()); // mEventTime
                               // AMS sets the record's connection id when the service may retrieve
                               // window content, and lets the event carry no source otherwise
                               // (`AbstractAccessibilityServiceConnection.notifyAccessibilityEvent`).
@@ -851,8 +876,17 @@ impl A11yConnectionNode {
                 })?;
         // Only `findAccessibilityNodeInfoByAccessibilityId` carries `flags`;
         // the text/view-id twins go straight from the callback to the thread id
-        // (the image's `IAccessibilityServiceConnection` signatures).
-        let flags = if code == 3 { data.read_int32()? } else { 0 };
+        // (the image's `IAccessibilityServiceConnection` signatures). The
+        // system connection ORs the role's fetch flags into every request
+        // (`AbstractAccessibilityServiceConnection` builds `mFetchFlags` from
+        // the service info), which is what makes the app report view ids.
+        let fetch_flags = state.role_fetch_flags(self.role);
+        let flags = fetch_flags
+            | if code == 3 {
+                data.read_int32()?
+            } else {
+                0
+            };
         let thread_id = data.read_int64()?;
         let bundle = if code == 3 {
             let present = data.read_int32()?;
@@ -1262,7 +1296,13 @@ impl A11yConnectionNode {
         let node_id = data.read_int64()?;
         let action = data.read_int32()?;
         let present = data.read_int32()?;
-        let bundle = (present != 0).then(|| (data.data_position(), data.remaining()));
+        let bundle = if present != 0 {
+            let start = data.data_position();
+            let _ = crate::parcelable::read_bundle(data)?;
+            Some((start, data.data_position() - start))
+        } else {
+            None
+        };
         let interaction_id = data.read_int32()?;
         let callback =
             data.read_strong_binder()?
@@ -1291,7 +1331,7 @@ impl A11yConnectionNode {
             action,
             interaction_id,
             callback,
-            flags: 0,
+            flags: state.role_fetch_flags(self.role),
             thread_id,
             bundle,
         };

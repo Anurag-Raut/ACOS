@@ -146,6 +146,8 @@ struct DeviceState {
     /// The error of the last failed `am start`, shown to the next guest command.
     launch_error: Option<String>,
     log: logcat::History,
+    /// Unknown shell command lines since the caller last drained them.
+    unknown_shell_commands: Vec<String>,
 }
 
 impl DeviceState {
@@ -513,6 +515,26 @@ impl Device {
                 eprintln!("acos serve: adb: {}: {error}", dir.display());
             }
         }
+    }
+
+    /// Remember an unknown shell command line for the caller's evidence log.
+    pub(crate) fn record_unknown_shell_command(&self, line: &str) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unknown_shell_commands
+            .push(line.to_string());
+    }
+
+    /// Take the unknown shell command lines recorded since the last call.
+    pub(crate) fn take_unknown_shell_commands(&self) -> Vec<String> {
+        std::mem::take(
+            &mut self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .unknown_shell_commands,
+        )
     }
 
     pub(crate) fn close(&self) {

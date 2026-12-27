@@ -198,17 +198,31 @@ fn get_windows_reports_the_layer1_stack_topmost_first() {
 
 /// `(id, layer, type, frame, booleanProperties)` from the payload.
 fn read_window_info_with_class(parcel: &mut Parcel) -> (i32, i32, i32, (i32, i32, i32, i32), i32) {
+    read_window_info_with_class_with_connection(parcel, 1)
+}
+
+fn read_window_info_with_class_with_connection(
+    parcel: &mut Parcel,
+    connection_id: i32,
+) -> (i32, i32, i32, (i32, i32, i32, i32), i32) {
     // `writeParcelable` writes the item's class name.
     assert_eq!(
         parcel.read_string16().unwrap().as_deref(),
         Some("android.view.accessibility.AccessibilityWindowInfo")
     );
-    read_window_payload(parcel)
+    read_window_payload_with_connection(parcel, connection_id)
 }
 
 /// The payload of one `AccessibilityWindowInfo` (no class name, no presence
 /// marker): what `writeTypedObject` carries for `getWindow`.
 fn read_window_payload(parcel: &mut Parcel) -> (i32, i32, i32, (i32, i32, i32, i32), i32) {
+    read_window_payload_with_connection(parcel, 1)
+}
+
+fn read_window_payload_with_connection(
+    parcel: &mut Parcel,
+    connection_id: i32,
+) -> (i32, i32, i32, (i32, i32, i32, i32), i32) {
     assert_eq!(parcel.read_int32().unwrap(), 0, "display id");
     let type_ = parcel.read_int32().unwrap();
     let layer = parcel.read_int32().unwrap();
@@ -228,8 +242,11 @@ fn read_window_payload(parcel: &mut Parcel) -> (i32, i32, i32, (i32, i32, i32, i
     assert_eq!(parcel.read_int64().unwrap(), 0, "anchor id");
     assert_eq!(parcel.read_int64().unwrap(), 0, "transition time");
     assert_eq!(parcel.read_int32().unwrap(), 0, "no child ids");
-    let connection_id = parcel.read_int32().unwrap();
-    assert_eq!(connection_id, 1, "the service's connection id");
+    assert_eq!(
+        parcel.read_int32().unwrap(),
+        connection_id,
+        "the window's connection id"
+    );
     assert_eq!(parcel.read_int32().unwrap(), -1, "no LocaleList");
     (id, layer, type_, frame, properties)
 }
@@ -512,4 +529,46 @@ fn a_perform_action_request_is_relayed_with_the_action_payload() {
     assert_eq!(data.read_int32().unwrap(), 0, "interrogating pid");
     assert_eq!(data.read_int64().unwrap(), 5, "interrogating tid");
     assert_eq!(state.lock().unwrap().interactions[0].code, 8);
+}
+
+#[test]
+fn the_visible_keyboard_is_a_topmost_input_method_window() {
+    let mut host = ServiceHost::standard();
+    let state = a11y_state(&mut host);
+    add_window(&state, 0x1000, acos_wm::layers::TYPE_APPLICATION);
+    let app_id = add_connection(&mut host, 0x1000, java(0x51));
+    let windows = state.lock().unwrap().windows.clone().expect("window stack");
+    windows.lock().unwrap().set_ime_visible(true).expect("ime show");
+
+    let mut reply = service_transact(&mut host, 10, |_| {});
+    reply.set_data_position(0);
+    assert_eq!(reply.read_int32().unwrap(), 0, "no exception");
+    assert_eq!(reply.read_int32().unwrap(), 1, "one typed object present");
+    assert_eq!(reply.read_int32().unwrap(), 1, "one display");
+    assert_eq!(reply.read_int32().unwrap(), 2, "app and keyboard windows");
+    let keyboard = read_window_info_with_class_with_connection(&mut reply, -1);
+    let app = read_window_info_with_class(&mut reply);
+    assert_eq!(reply.read_int32().unwrap(), 0, "display id");
+    assert_eq!(keyboard.2, 2, "TYPE_INPUT_METHOD");
+    assert_eq!(keyboard.1, 1, "the keyboard is the topmost layer");
+    assert_eq!(keyboard.4 & 0x3, 0, "the keyboard is neither focused nor active");
+    assert_eq!(app.0, app_id);
+    assert_eq!(app.2, 1, "TYPE_APPLICATION");
+    assert_eq!(app.1, 0, "the app is below the keyboard");
+
+    let mut reply = service_transact(&mut host, 9, |data| data.write_int32(keyboard.0));
+    reply.set_data_position(0);
+    assert_eq!(reply.read_int32().unwrap(), 0, "no exception");
+    assert_eq!(reply.read_int32().unwrap(), 1, "present");
+    let single = read_window_payload_with_connection(&mut reply, -1);
+    assert_eq!(single.0, keyboard.0);
+    assert_eq!(single.2, 2);
+
+    windows.lock().unwrap().set_ime_visible(false).expect("ime hide");
+    let mut reply = service_transact(&mut host, 10, |_| {});
+    reply.set_data_position(0);
+    assert_eq!(reply.read_int32().unwrap(), 0);
+    assert_eq!(reply.read_int32().unwrap(), 1);
+    assert_eq!(reply.read_int32().unwrap(), 1, "one display");
+    assert_eq!(reply.read_int32().unwrap(), 1, "only the app remains");
 }

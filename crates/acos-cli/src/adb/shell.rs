@@ -217,7 +217,14 @@ fn run_one(words: &[String], shell: &mut Shell<'_>) -> Output {
     }
     match COMMANDS.iter().find(|(command, _)| *command == name) {
         Some((_, handler)) => handler(shell, args),
-        None => unsupported(name, args),
+        None => {
+            let line = std::iter::once(name)
+                .chain(args.iter().copied())
+                .collect::<Vec<_>>()
+                .join(" ");
+            shell.device.record_unknown_shell_command(&line);
+            unsupported(name, args)
+        }
     }
 }
 
