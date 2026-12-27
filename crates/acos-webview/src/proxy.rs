@@ -1,11 +1,12 @@
 //! Per-Session SOCKS5 proxy that applies the Session's network rules.
 
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -27,10 +28,43 @@ const REPLY_CONNECTION_REFUSED: u8 = 5;
 const REPLY_COMMAND_UNSUPPORTED: u8 = 7;
 const REPLY_ADDRESS_UNSUPPORTED: u8 = 8;
 
+#[derive(Default)]
+pub(crate) struct ProxyFailures {
+    dns: Mutex<HashSet<String>>,
+}
+
+impl ProxyFailures {
+    fn host_key(host: &str) -> String {
+        host.trim_end_matches('.').to_ascii_lowercase()
+    }
+
+    fn record_dns(&self, host: &str) {
+        self.dns
+            .lock()
+            .expect("proxy dns failures")
+            .insert(Self::host_key(host));
+    }
+
+    fn clear(&self, host: &str) {
+        self.dns
+            .lock()
+            .expect("proxy dns failures")
+            .remove(&Self::host_key(host));
+    }
+
+    pub(crate) fn failed_dns(&self, host: &str) -> bool {
+        self.dns
+            .lock()
+            .expect("proxy dns failures")
+            .contains(&Self::host_key(host))
+    }
+}
+
 pub struct ProxyServer {
     port: u16,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    failures: Arc<ProxyFailures>,
 }
 
 impl ProxyServer {
@@ -50,6 +84,8 @@ impl ProxyServer {
         let policy = Arc::new(policy);
         let log = Arc::new(unsupported_log);
         let session = Arc::new(session_id);
+        let failures = Arc::new(ProxyFailures::default());
+        let thread_failures = Arc::clone(&failures);
         let thread = thread::Builder::new()
             .name("wv-proxy".into())
             .spawn(move || {
@@ -62,10 +98,17 @@ impl ProxyServer {
                             let policy = Arc::clone(&policy);
                             let log = Arc::clone(&log);
                             let session = Arc::clone(&session);
+                            let failures = Arc::clone(&thread_failures);
                             let _ = thread::Builder::new()
                                 .name("wv-proxy-conn".into())
                                 .spawn(move || {
-                                    let _ = handle_client(stream, &policy, &session, log.as_deref());
+                                    let _ = handle_client(
+                                        stream,
+                                        &policy,
+                                        &session,
+                                        log.as_deref(),
+                                        &failures,
+                                    );
                                 });
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -78,11 +121,16 @@ impl ProxyServer {
             port,
             stop,
             thread: Some(thread),
+            failures,
         })
     }
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    pub(crate) fn failures(&self) -> Arc<ProxyFailures> {
+        Arc::clone(&self.failures)
     }
 }
 
@@ -146,6 +194,7 @@ fn handle_client(
     policy: &NetworkPolicy,
     session: &str,
     log: Option<&Path>,
+    failures: &ProxyFailures,
 ) -> std::io::Result<()> {
     let _ = client.set_nodelay(true);
     let _ = client.set_read_timeout(Some(Duration::from_secs(30)));
@@ -200,6 +249,7 @@ fn handle_client(
     let _ = client.set_read_timeout(None);
 
     if cmd == CMD_UDP_ASSOCIATE {
+        failures.clear(&host);
         record_block(log, session, policy.mode, &host, port, "webrtc_udp");
         reply_error(&mut client, REPLY_COMMAND_UNSUPPORTED)?;
         return Ok(());
@@ -213,6 +263,7 @@ fn handle_client(
         return Ok(());
     }
     if host_blocked(&policy.block, &host) {
+        failures.clear(&host);
         record_block(log, session, policy.mode, &host, port, "block_list");
         reply_error(&mut client, REPLY_NOT_ALLOWED)?;
         return Ok(());
@@ -221,6 +272,7 @@ fn handle_client(
     match policy.mode {
         NetworkMode::Off => {
             if !policy.is_loopback_host(&host) {
+                failures.clear(&host);
                 record_block(log, session, policy.mode, &host, port, "off");
                 reply_error(&mut client, REPLY_NOT_ALLOWED)?;
                 return Ok(());
@@ -229,6 +281,7 @@ fn handle_client(
                 reply_error(&mut client, REPLY_HOST_UNREACHABLE)?;
                 return Ok(());
             };
+            failures.clear(&host);
             let addr = SocketAddr::new(ip, port);
             let upstream = match TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
                 Ok(stream) => stream,
@@ -248,9 +301,11 @@ fn handle_client(
         }
         NetworkMode::Real => {
             let Some(ip) = resolve_host(&host, port, false) else {
+                failures.record_dns(&host);
                 reply_error(&mut client, REPLY_HOST_UNREACHABLE)?;
                 return Ok(());
             };
+            failures.clear(&host);
             let Some(egress) = policy.egress.as_deref() else {
                 record_block(log, session, policy.mode, &host, port, "egress_unavailable");
                 reply_error(&mut client, REPLY_GENERAL_FAILURE)?;
@@ -366,6 +421,16 @@ mod tests {
     use std::sync::atomic::AtomicU16;
 
     static SEQ: AtomicU16 = AtomicU16::new(0);
+
+    #[test]
+    fn dns_failures_track_hosts_case_insensitively() {
+        let failures = ProxyFailures::default();
+        failures.record_dns("Example.COM.");
+        assert!(failures.failed_dns("example.com"));
+        failures.clear("example.com");
+        assert!(!failures.failed_dns("EXAMPLE.COM."));
+        assert!(!failures.failed_dns("other.test"));
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

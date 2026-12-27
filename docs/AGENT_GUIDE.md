@@ -2709,8 +2709,11 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
 
   A WebView page follows the Session network rules for HTTP(S), WebSocket and
   DNS: the shared broker runs a per-Session SOCKS5 proxy and gives every
-  Session Chromium context its own `proxyServer` (`Target.createBrowserContext`)
-  and `proxyBypassList`. With `network: off`, non-loopback connections fail
+  Session Chromium context its own `proxyServer` (`Target.createBrowserContext`).
+  Loopback URLs keep Chromium's default direct bypass unless a deny-list rule
+  targets loopback (`localhost`, `127.0.0.1`/`::1`, `*.localhost`, or a matching
+  IPv4 suffix); only then does the context set `proxyBypassList: "<-loopback>"`
+  so the rule applies. With `network: off`, non-loopback connections fail
   before connect (the page gets an `error` event) and the Session's
   `unsupported.jsonl` gets a `kind: webview_network_block` record; loopback
   (`localhost`, `127.0.0.0/8`, `::1`) stays allowed and uses the provider
@@ -2718,7 +2721,9 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   `*.` wildcard) blocks matching hosts before resolution with reason
   `block_list`. With `network: real`, the proxy resolves names and connects
   through the per-Session egress helper inside the Session network namespace;
-  a missing helper fails closed with reason `egress_unavailable`. WebRTC
+  a missing helper fails closed with reason `egress_unavailable`. When the
+  proxy's name resolution fails, the page sees `net::ERR_NAME_NOT_RESOLVED`
+  instead of Chromium's generic SOCKS failure code. WebRTC
   non-proxied UDP is disabled in the engine
   (`--force-webrtc-ip-handling-policy=disable_non_proxied_udp`); UDP
   association attempts are refused and recorded with reason `webrtc_udp`.
