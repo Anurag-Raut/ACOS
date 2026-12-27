@@ -18,6 +18,16 @@ pub struct NetworkPolicy {
     pub block: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub netd_socket: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_bin: Option<PathBuf>,
 }
 
 impl NetworkPolicy {
@@ -26,44 +36,36 @@ impl NetworkPolicy {
             mode: NetworkMode::Off,
             block: Vec::new(),
             egress: None,
+            netd_socket: None,
+            session: None,
+            dns: None,
+            guest_pid: None,
+            egress_bin: None,
         }
     }
 
     pub fn is_loopback_host(&self, host: &str) -> bool {
         let name = host.trim_end_matches('.');
-        name.eq_ignore_ascii_case("localhost")
+        let name = name
+            .strip_prefix('[')
+            .and_then(|value| value.strip_suffix(']'))
+            .unwrap_or(name);
+        let lower = name.to_ascii_lowercase();
+        lower == "localhost"
+            || lower.ends_with(".localhost")
             || name
                 .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
+                .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
     }
-
-    pub fn blocks_loopback(&self) -> bool {
-        self.block.iter().any(|rule| rule_blocks_loopback(rule))
-    }
-}
-
-fn rule_blocks_loopback(rule: &str) -> bool {
-    let rule = rule.trim_end_matches('.').to_ascii_lowercase();
-    if let Some(suffix) = rule.strip_prefix("*.") {
-        if suffix == "localhost" || suffix.ends_with(".localhost") {
-            return true;
-        }
-        let labels: Vec<&str> = suffix.split('.').collect();
-        return !labels.is_empty()
-            && labels.len() <= 3
-            && labels
-                .iter()
-                .all(|label| !label.is_empty() && label.parse::<u8>().is_ok());
-    }
-    rule == "localhost"
-        || rule.ends_with(".localhost")
-        || rule
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
 }
 
 pub fn host_blocked(rules: &[String], host: &str) -> bool {
-    let name = host.trim_end_matches('.').to_ascii_lowercase();
+    let raw = host.trim_end_matches('.');
+    let raw = raw
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(raw);
+    let name = raw.to_ascii_lowercase();
     if name.is_empty() {
         return false;
     }
@@ -101,27 +103,16 @@ mod tests {
     fn off_identifies_loopback_hosts() {
         let policy = NetworkPolicy::off();
         assert!(policy.is_loopback_host("127.0.0.1"));
+        assert!(policy.is_loopback_host("127.1.2.3"));
         assert!(policy.is_loopback_host("::1"));
+        assert!(policy.is_loopback_host("[::1]"));
+        assert!(policy.is_loopback_host("0.0.0.0"));
         assert!(policy.is_loopback_host("localhost"));
+        assert!(policy.is_loopback_host("LOCALHOST."));
+        assert!(policy.is_loopback_host("app.localhost"));
         assert!(!policy.is_loopback_host("192.0.2.1"));
         assert!(!policy.is_loopback_host("example.com"));
+        assert!(!policy.is_loopback_host("localtest.me"));
         assert_eq!(policy.mode, NetworkMode::Off);
-    }
-
-    #[test]
-    fn only_loopback_block_rules_force_loopback_through_proxy() {
-        let policy = |rules: &[&str]| NetworkPolicy {
-            mode: NetworkMode::Real,
-            block: rules.iter().map(|rule| rule.to_string()).collect(),
-            egress: None,
-        };
-        assert!(!policy(&[]).blocks_loopback());
-        assert!(!policy(&["example.com", "*.example.org"]).blocks_loopback());
-        assert!(policy(&["localhost"]).blocks_loopback());
-        assert!(policy(&["LOCALHOST."]).blocks_loopback());
-        assert!(policy(&["*.localhost"]).blocks_loopback());
-        assert!(policy(&["127.0.0.1"]).blocks_loopback());
-        assert!(policy(&["::1"]).blocks_loopback());
-        assert!(policy(&["*.0.0.1"]).blocks_loopback());
     }
 }

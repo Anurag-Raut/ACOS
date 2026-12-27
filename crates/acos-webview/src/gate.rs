@@ -1259,6 +1259,7 @@ mod tests {
                 mode: crate::NetworkMode::Real,
                 block: vec!["*.example.com".to_string()],
                 egress: Some(PathBuf::from("/run/egress.sock")),
+                ..crate::NetworkPolicy::off()
             }),
         );
         let value: Value = serde_json::from_slice(&with_network).unwrap();

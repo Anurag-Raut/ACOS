@@ -1810,17 +1810,24 @@ impl View {
     }
 
     pub(super) fn network_error_text(&self, url: &str, error: &str) -> String {
-        if error.contains("net::ERR_SOCKS_CONNECTION_FAILED")
-            && self
-                .browser
-                .proxy_failed_dns(&self.context_id, &host_of_url(url))
-        {
-            return error.replace(
-                "net::ERR_SOCKS_CONNECTION_FAILED",
-                "net::ERR_NAME_NOT_RESOLVED",
-            );
+        if !error.contains("net::ERR_SOCKS_CONNECTION_FAILED") {
+            return error.to_string();
         }
-        error.to_string()
+        let host = host_of_url(url);
+        let replacement = if self
+            .browser
+            .proxy_failed_dns(&self.context_id, &host)
+        {
+            "net::ERR_NAME_NOT_RESOLVED"
+        } else if self
+            .browser
+            .proxy_failed_refused(&self.context_id, &host)
+        {
+            "net::ERR_CONNECTION_REFUSED"
+        } else {
+            return error.to_string();
+        };
+        error.replace("net::ERR_SOCKS_CONNECTION_FAILED", replacement)
     }
 
     pub(super) fn translate_navigation_outcome(

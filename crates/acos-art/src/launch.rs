@@ -602,24 +602,11 @@ fn webview_network_policy(
         mode,
         block,
         egress: None,
-    }
-}
-
-fn request_session_egress(session_id: Option<&str>) -> Option<PathBuf> {
-    let id = session_id?;
-    let name = crate::spike_net::net_session_name(id);
-    let result = acos_netd::client::Client::connect()
-        .and_then(|client| client.with_io_timeout(Duration::from_secs(15)))
-        .and_then(|mut client| client.session_proxy(&name));
-    match result {
-        Ok(path) => Some(PathBuf::from(path)),
-        Err(error) => {
-            eprintln!(
-                "acos-art: launch: WebView session egress unavailable for {name}: {}",
-                error.message
-            );
-            None
-        }
+        netd_socket: None,
+        session: None,
+        dns: None,
+        guest_pid: None,
+        egress_bin: None,
     }
 }
 
@@ -4924,9 +4911,13 @@ pub(crate) fn launch_session(
     crate::stage("guest-spawned");
     if let (Some(gate), Some(policy)) = (&webview_gate, &webview_network) {
         let mut policy = policy.clone();
-        if policy.mode == acos_webview::NetworkMode::Real {
-            policy.egress = request_session_egress(net_session_id.as_deref());
-        }
+        policy.netd_socket = Some(acos_netd::client::socket_path());
+        policy.session = net_session_id
+            .as_deref()
+            .map(crate::spike_net::net_session_name);
+        policy.dns = Some(sockets.0.join("dnsproxyd"));
+        policy.guest_pid = u32::try_from(guest_pid).ok();
+        policy.egress_bin = Some(PathBuf::from(crate::spike_net::netd_bin()));
         gate.set_network(Some(policy));
     }
     // Bounded capture (R1): a guest that loops on printf costs at most the cap.

@@ -1,7 +1,8 @@
 mod common;
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -98,6 +99,62 @@ fn local_non_loopback() -> Option<String> {
     }
 }
 
+struct FakeNetd {
+    socket: PathBuf,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FakeNetd {
+    fn start(dir: &Path, ports: Vec<u16>) -> Self {
+        let socket = dir.join("netd.sock");
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).expect("bind fake netd");
+        listener.set_nonblocking(true).expect("nonblocking fake netd");
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !thread_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut line = String::new();
+                        let _ = BufReader::new(stream.try_clone().unwrap()).read_line(&mut line);
+                        let reply = json!({
+                            "ok": true,
+                            "status": {"host_ports": ports},
+                        });
+                        let mut bytes = reply.to_string().into_bytes();
+                        bytes.push(b'\n');
+                        let _ = stream.write_all(&bytes);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            socket,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.socket.clone()
+    }
+}
+
+impl Drop for FakeNetd {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 struct HttpServer {
     port: u16,
     stop: Arc<AtomicBool>,
@@ -186,15 +243,6 @@ fn off_blocks_page_http_and_websocket_with_error_event_and_record() {
     let log = root.join("unsupported.jsonl");
     let broker_socket = root.join("run").join("broker.sock");
     let g = gate(&root, "net-off", &broker_socket, &log);
-    g.set_network(Some(NetworkPolicy::off()));
-    let guest = WireGuest::connect(g.socket());
-    guest.hello();
-    guest
-        .call(
-            "view.create",
-            json!({"view": 1, "width": 1080, "height": 2400, "density": 2.625}),
-        )
-        .expect("view.create");
     let target_ip = ip.clone();
     let page_ip = ip.clone();
     let server = HttpServer::start(move |path, port| {
@@ -212,6 +260,19 @@ fn off_blocks_page_http_and_websocket_with_error_event_and_record() {
             "<!doctype html><title>other</title>".to_string()
         }
     });
+    let netd = FakeNetd::start(&root, vec![server.port]);
+    g.set_network(Some(NetworkPolicy {
+        netd_socket: Some(netd.socket()),
+        ..NetworkPolicy::off()
+    }));
+    let guest = WireGuest::connect(g.socket());
+    guest.hello();
+    guest
+        .call(
+            "view.create",
+            json!({"view": 1, "width": 1080, "height": 2400, "density": 2.625}),
+        )
+        .expect("view.create");
     guest
         .call(
             "view.loadUrl",
@@ -263,19 +324,24 @@ fn two_sessions_keep_network_rules_apart_on_one_engine() {
     let log_a = root.join("a.jsonl");
     let log_b = root.join("b.jsonl");
     let gate_a = gate(&root, "net-a", &broker_socket, &log_a);
-    gate_a.set_network(Some(NetworkPolicy::off()));
     let gate_b = gate(&root, "net-b", &broker_socket, &log_b);
-    gate_b.set_network(Some(NetworkPolicy {
-        mode: acos_webview::NetworkMode::Off,
-        block: vec!["localhost".to_string()],
-        egress: None,
-    }));
     let server = HttpServer::start(|path, _port| {
         format!(
             "<!doctype html><title>net-page</title><body><h1>{}</h1></body>",
             path
         )
     });
+    let netd = FakeNetd::start(&root, vec![server.port]);
+    gate_a.set_network(Some(NetworkPolicy {
+        netd_socket: Some(netd.socket()),
+        ..NetworkPolicy::off()
+    }));
+    gate_b.set_network(Some(NetworkPolicy {
+        mode: acos_webview::NetworkMode::Off,
+        block: vec!["localhost".to_string()],
+        netd_socket: Some(netd.socket()),
+        ..NetworkPolicy::off()
+    }));
     let a = WireGuest::connect(gate_a.socket());
     a.hello();
     a.call(

@@ -12,7 +12,11 @@ fn mark_ready(path: &Path) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
-pub fn serve_ready(listen: &Path, ready: Option<&Path>) -> std::io::Result<()> {
+pub fn serve_ready(
+    listen: &Path,
+    ready: Option<&Path>,
+    loopback_only: bool,
+) -> std::io::Result<()> {
     let _ = std::fs::remove_file(listen);
     let listener = UnixListener::bind(listen)?;
     {
@@ -26,7 +30,7 @@ pub fn serve_ready(listen: &Path, ready: Option<&Path>) -> std::io::Result<()> {
     for conn in listener.incoming() {
         let Ok(client) = conn else { continue };
         std::thread::spawn(move || {
-            if let Err(e) = handle(client) {
+            if let Err(e) = handle(client, loopback_only) {
                 eprintln!("acos-netd: egress: {e}");
             }
         });
@@ -34,7 +38,7 @@ pub fn serve_ready(listen: &Path, ready: Option<&Path>) -> std::io::Result<()> {
     Ok(())
 }
 
-fn handle(mut client: UnixStream) -> std::io::Result<()> {
+fn handle(mut client: UnixStream, loopback_only: bool) -> std::io::Result<()> {
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
     loop {
@@ -61,7 +65,12 @@ fn handle(mut client: UnixStream) -> std::io::Result<()> {
         let _ = client.write_all(b"ERR bad request\n");
         return Ok(());
     }
-    let addr = SocketAddr::new(ip.expect("checked"), port.expect("checked"));
+    let ip = ip.expect("checked");
+    if loopback_only && !ip.is_loopback() {
+        let _ = client.write_all(b"ERR non-loopback\n");
+        return Ok(());
+    }
+    let addr = SocketAddr::new(ip, port.expect("checked"));
     let upstream = match TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
         Ok(stream) => stream,
         Err(e) => {
@@ -113,7 +122,7 @@ mod tests {
         let ready = root.join("egress.ready");
         let listen_thread = listen.clone();
         let ready_thread = ready.clone();
-        std::thread::spawn(move || serve_ready(&listen_thread, Some(&ready_thread)).unwrap());
+        std::thread::spawn(move || serve_ready(&listen_thread, Some(&ready_thread), false).unwrap());
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !ready.is_file() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(2));
@@ -135,6 +144,38 @@ mod tests {
         client.read_exact(&mut buf).unwrap();
         assert_eq!(&buf, b"pong");
         server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn loopback_only_helper_refuses_non_loopback_targets() {
+        let root = std::env::temp_dir().join(format!(
+            "acos-netd-egress-loopback-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let listen = root.join("egress.sock");
+        let ready = root.join("egress.ready");
+        let listen_thread = listen.clone();
+        let ready_thread = ready.clone();
+        std::thread::spawn(move || {
+            serve_ready(&listen_thread, Some(&ready_thread), true).unwrap()
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !ready.is_file() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(ready.is_file(), "egress helper never became ready");
+        let mut client = UnixStream::connect(&listen).unwrap();
+        client.write_all(b"CONNECT 192.0.2.1 80\n").unwrap();
+        let mut reply = Vec::new();
+        while !reply.ends_with(b"\n") {
+            let mut byte = [0u8; 1];
+            client.read_exact(&mut byte).unwrap();
+            reply.push(byte[0]);
+        }
+        assert_eq!(reply, b"ERR non-loopback\n");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

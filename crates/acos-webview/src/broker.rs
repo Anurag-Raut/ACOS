@@ -167,21 +167,18 @@ impl Browser {
     }
 
     pub fn create_context(&self) -> Result<String> {
-        self.create_context_with_proxy(None, false, None)
+        self.create_context_with_proxy(None, None)
     }
 
     pub(crate) fn create_context_with_proxy(
         &self,
         proxy: Option<&str>,
-        force_loopback: bool,
         failures: Option<Arc<crate::proxy::ProxyFailures>>,
     ) -> Result<String> {
         let mut params = json!({"disposeOnDetach": false});
         if let Some(server) = proxy {
             params["proxyServer"] = json!(server);
-            if force_loopback {
-                params["proxyBypassList"] = json!("<-loopback>");
-            }
+            params["proxyBypassList"] = json!("<-loopback>");
         }
         let r = self.cdp.call(
             "Target.createBrowserContext",
@@ -210,6 +207,16 @@ impl Browser {
             .get(context_id)
             .cloned();
         failures.is_some_and(|failures| failures.failed_dns(host))
+    }
+
+    pub(crate) fn proxy_failed_refused(&self, context_id: &str, host: &str) -> bool {
+        let failures = self
+            .proxy_failures
+            .lock()
+            .expect("proxy failures")
+            .get(context_id)
+            .cloned();
+        failures.is_some_and(|failures| failures.failed_refused(host))
     }
 
     pub fn dispose_context(&self, context_id: &str) -> Result<()> {
@@ -1268,10 +1275,8 @@ impl Broker {
         } else if let Some(s) = sessions.get(id) {
             return Ok(Arc::clone(s));
         }
-        let mut force_loopback = false;
         let proxy = network
             .map(|policy| {
-                force_loopback = policy.blocks_loopback();
                 crate::proxy::ProxyServer::start(policy, id.to_string(), unsupported_log)
             })
             .transpose()?;
@@ -1279,8 +1284,7 @@ impl Broker {
             .as_ref()
             .map(|server| format!("socks5://127.0.0.1:{}", server.port()));
         let failures = proxy.as_ref().map(|server| server.failures());
-        let context_id =
-            browser.create_context_with_proxy(proxy_url.as_deref(), force_loopback, failures)?;
+        let context_id = browser.create_context_with_proxy(proxy_url.as_deref(), failures)?;
         let _ = browser.cdp.call(
             "Browser.setDownloadBehavior",
             json!({
