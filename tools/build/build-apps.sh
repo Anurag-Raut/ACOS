@@ -190,7 +190,7 @@ build_apk() {
     "$APKSIGNER" verify --verbose "$out" >/dev/null
     "$APKSIGNER" verify --print-certs "$out" | sed 's/^/    /'
     echo "build-apps: [$name] badging:"
-    "$AAPT2" dump badging "$out" | sed 's/^/    /' | head -n 20
+    "$AAPT2" dump badging "$out" | sed -n '1,20s/^/    /p'
     echo "build-apps: [$name] -> $out ($(stat -c '%s' "$out") bytes)"
 }
 

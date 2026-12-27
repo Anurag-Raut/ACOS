@@ -141,7 +141,7 @@ build_apk() {
 
     echo "build-dogfood-apps: [$name] verifying"
     "$APKSIGNER" verify --verbose "$out" >/dev/null
-    "$AAPT2" dump badging "$out" | sed 's/^/    /' | head -n 6
+    "$AAPT2" dump badging "$out" | sed -n '1,6s/^/    /p'
     echo "build-dogfood-apps: [$name] -> $out ($(stat -c '%s' "$out") bytes)"
 }
 
