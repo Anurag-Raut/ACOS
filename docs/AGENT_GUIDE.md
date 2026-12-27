@@ -2913,7 +2913,11 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   reports 54 codecs and `MediaCodec.createEncoderByType` succeeds for `video/avc`
   (`c2.android.avc.encoder`), `video/hevc`, `video/mp4v-es`, `video/3gpp`,
   `video/x-vnd.on2.vp8` and `video/x-vnd.on2.vp9`; the missing piece is the
-  MediaRecorder/OMX service, not a codec name.
+  MediaRecorder/OMX service, not a codec name. The module auto-attaches when the
+  manifest declares `android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION` or the
+  DEX references `MediaProjection`, `MediaProjectionManager` or
+  `android.media.projection.ACTION_SCREEN_CAPTURE`; explicit
+  `system.media-projection:real` is also accepted.
 
 * **Other known limits (v0.12.0).** Guest FPCR trap bits `#0x700`
   can map to host MXCSR unmasked bits and crash SwiftShader with `FPE_FLTINV`;

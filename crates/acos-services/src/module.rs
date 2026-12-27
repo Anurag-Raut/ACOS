@@ -3188,8 +3188,14 @@ impl RegistryState {
              the manifest declares `android.software.webview` or its DEX references \
              `android.webkit.WebView`, `accessibility` (`real`, `config: \
              {introspection: true}`) when the APK bundles `lib/x86_64/libflutter.so` \
-             (Flutter semantics), and `network` (`real`) when the manifest declares \
-             `android.permission.INTERNET` and the Host can give a network; an explicit `services` spec for that module \
+             (Flutter semantics), `system.settings` (`real`) when the DEX names a \
+             handled `android.settings.*` action, `system.wallpaper` (`real`) when \
+             the manifest declares `android.software.live_wallpaper` or its DEX \
+             references live wallpaper APIs, `system.media-projection` (`real`) when \
+             the manifest declares `android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION` \
+             or its DEX references MediaProjection, and `network` (`real`) when the \
+             manifest declares `android.permission.INTERNET` and the Host can give a \
+             network; an explicit `services` spec for that module \
              (including `off`) always wins, and an auto-attached module whose \
              declared system APK is missing is skipped as `off` with the reason \
              added to `auto` so launch still succeeds; an explicit `real` spec \
