@@ -8583,6 +8583,7 @@ public final class LaunchMain {
                 "register_com_android_internal_os_ClassLoaderFactory",
                 "register_android_util_Log",
                 "register_android_util_EventLog",
+                "register_android_util_jar_StrictJarFile",
                 "register_android_os_Debug",
                 "register_android_os_SystemProperties",
                 "register_android_os_SystemClock",
