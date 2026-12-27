@@ -11,6 +11,7 @@ import android.media.ImageReader;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaCodecList;
+import android.media.MediaFormat;
 import android.media.MediaRecorder;
 import android.media.projection.MediaProjection;
 import android.media.projection.MediaProjectionManager;
@@ -20,6 +21,7 @@ import android.os.HandlerThread;
 import android.os.Looper;
 import android.util.Log;
 import android.view.Gravity;
+import android.view.Surface;
 import android.view.View;
 import android.widget.Button;
 import android.widget.LinearLayout;
@@ -73,6 +75,11 @@ public class MainActivity extends Activity {
         addButton(root, R.id.request, "Request capture", this::requestCapture);
         addButton(root, R.id.reuse, "Reuse projection", this::reuseProjection);
         addButton(root, R.id.encoder, "Probe encoder", this::startEncoderProbe);
+        addButton(root, R.id.input_surface, "Probe input surface", this::probeInputSurface);
+        addButton(root, R.id.persistent_surface, "Probe persistent surface", this::probePersistentSurface);
+        addButton(root, R.id.bytebuf, "Probe byte buffer", this::probeByteBuffer);
+        addButton(root, R.id.rec_surface, "Probe recorder surface", this::probeRecorderSurface);
+        addButton(root, R.id.rec_camera, "Probe recorder camera", this::probeRecorderCamera);
 
         View swatch = new View(this);
         swatch.setId(R.id.swatch);
@@ -253,6 +260,207 @@ public class MainActivity extends Activity {
                 }
             }
         }
+    }
+
+
+    private static MediaFormat encoderFormat(String mime, int width, int height, int colorFormat) {
+        MediaFormat fmt = MediaFormat.createVideoFormat(mime, width, height);
+        fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, colorFormat);
+        fmt.setInteger(MediaFormat.KEY_BIT_RATE, 500000);
+        fmt.setInteger(MediaFormat.KEY_FRAME_RATE, 15);
+        fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
+        return fmt;
+    }
+
+    private void probeInputSurface() {
+        Log.i(TAG, "INPUT create start");
+        setStatus("INPUT create");
+        new Thread(() -> {
+            MediaCodec codec = null;
+            Surface surface = null;
+            try {
+                codec = MediaCodec.createEncoderByType("video/avc");
+                MediaFormat fmt = encoderFormat("video/avc", 64, 64,
+                        MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+                codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                Log.i(TAG, "INPUT create configured");
+                surface = codec.createInputSurface();
+                Log.i(TAG, "INPUT create surface=" + (surface != null));
+                setStatus("INPUT create surface=" + (surface != null));
+            } catch (Throwable t) {
+                Log.i(TAG, "INPUT create err=" + errOf(t));
+                setStatus("INPUT create err=" + t.getClass().getSimpleName());
+            } finally {
+                if (surface != null) {
+                    try { surface.release(); } catch (Throwable ignored) {}
+                }
+                if (codec != null) {
+                    try { codec.release(); } catch (Throwable ignored) {}
+                }
+            }
+            Log.i(TAG, "INPUT create done");
+        }, "probe-input-surface").start();
+    }
+
+    private void probePersistentSurface() {
+        Log.i(TAG, "PERSIST start");
+        setStatus("PERSIST probing");
+        new Thread(() -> {
+            MediaCodec codec = null;
+            Surface surface = null;
+            try {
+                surface = MediaCodec.createPersistentInputSurface();
+                Log.i(TAG, "PERSIST created=" + (surface != null));
+                codec = MediaCodec.createEncoderByType("video/avc");
+                MediaFormat fmt = encoderFormat("video/avc", 64, 64,
+                        MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+                codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                Log.i(TAG, "PERSIST configured");
+                codec.setInputSurface(surface);
+                Log.i(TAG, "PERSIST setInputSurface ok");
+                codec.start();
+                Log.i(TAG, "PERSIST start ok");
+                setStatus("PERSIST ok");
+            } catch (Throwable t) {
+                Log.i(TAG, "PERSIST err=" + errOf(t));
+                setStatus("PERSIST err=" + t.getClass().getSimpleName());
+            } finally {
+                if (codec != null) {
+                    try { codec.stop(); } catch (Throwable ignored) {}
+                    try { codec.release(); } catch (Throwable ignored) {}
+                }
+                if (surface != null) {
+                    try { surface.release(); } catch (Throwable ignored) {}
+                }
+            }
+            Log.i(TAG, "PERSIST done");
+        }, "probe-persistent-surface").start();
+    }
+
+    private void probeByteBuffer() {
+        Log.i(TAG, "BYTEBUF start");
+        setStatus("BYTEBUF probing");
+        new Thread(() -> {
+            MediaCodec codec = null;
+            try {
+                codec = MediaCodec.createEncoderByType("video/avc");
+                MediaFormat fmt = encoderFormat("video/avc", 64, 64,
+                        MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible);
+                codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                codec.start();
+                int inCount = 0;
+                int outCount = 0;
+                long deadline = System.nanoTime() + 4_000_000_000L;
+                MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+                for (int i = 0; i < 8 && System.nanoTime() < deadline; i++) {
+                    int in = codec.dequeueInputBuffer(500_000);
+                    if (in >= 0) {
+                        Image image = codec.getInputImage(in);
+                        if (image != null) {
+                            for (int p = 0; p < image.getPlanes().length; p++) {
+                                ByteBuffer buf = image.getPlanes()[p].getBuffer();
+                                buf.position(0);
+                                while (buf.hasRemaining()) {
+                                    buf.put((byte) 128);
+                                }
+                            }
+                        }
+                        codec.queueInputBuffer(in, 0, 64 * 64 * 3 / 2, i * 66_666L, 0);
+                        inCount++;
+                    }
+                    int out = codec.dequeueOutputBuffer(info, 500_000);
+                    if (out >= 0) {
+                        outCount++;
+                        codec.releaseOutputBuffer(out, false);
+                    }
+                }
+                Log.i(TAG, "BYTEBUF in=" + inCount + " out=" + outCount);
+                setStatus("BYTEBUF in=" + inCount + " out=" + outCount);
+            } catch (Throwable t) {
+                Log.i(TAG, "BYTEBUF err=" + errOf(t));
+                setStatus("BYTEBUF err=" + t.getClass().getSimpleName());
+            } finally {
+                if (codec != null) {
+                    try { codec.stop(); } catch (Throwable ignored) {}
+                    try { codec.release(); } catch (Throwable ignored) {}
+                }
+            }
+            Log.i(TAG, "BYTEBUF done");
+        }, "probe-bytebuf").start();
+    }
+
+    private void probeRecorderSurface() {
+        Log.i(TAG, "RECSURF start");
+        setStatus("RECSURF probing");
+        new Thread(() -> {
+            MediaRecorder recorder = null;
+            try {
+                File out = new File(getFilesDir(), "surface.mp4");
+                if (out.exists()) out.delete();
+                recorder = new MediaRecorder();
+                recorder.setVideoSource(MediaRecorder.VideoSource.SURFACE);
+                recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
+                recorder.setVideoEncoder(MediaRecorder.VideoEncoder.H264);
+                recorder.setVideoSize(64, 64);
+                recorder.setVideoFrameRate(10);
+                recorder.setOutputFile(out.getAbsolutePath());
+                Log.i(TAG, "RECSURF configured");
+                recorder.prepare();
+                Log.i(TAG, "RECSURF prepare=ok");
+                recorder.start();
+                Log.i(TAG, "RECSURF start=ok");
+                Thread.sleep(500);
+                recorder.stop();
+                Log.i(TAG, "RECSURF stop=ok bytes=" + out.length());
+                setStatus("RECSURF ok bytes=" + out.length());
+            } catch (Throwable t) {
+                Log.i(TAG, "RECSURF err=" + errOf(t));
+                setStatus("RECSURF err=" + t.getClass().getSimpleName());
+            } finally {
+                if (recorder != null) {
+                    try { recorder.reset(); } catch (Throwable ignored) {}
+                    try { recorder.release(); } catch (Throwable ignored) {}
+                }
+            }
+            Log.i(TAG, "RECSURF done");
+        }, "probe-rec-surface").start();
+    }
+
+    private void probeRecorderCamera() {
+        Log.i(TAG, "RECCAM start");
+        setStatus("RECCAM probing");
+        new Thread(() -> {
+            MediaRecorder recorder = null;
+            try {
+                File out = new File(getFilesDir(), "camera.mp4");
+                if (out.exists()) out.delete();
+                recorder = new MediaRecorder();
+                recorder.setVideoSource(MediaRecorder.VideoSource.CAMERA);
+                recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
+                recorder.setVideoEncoder(MediaRecorder.VideoEncoder.H264);
+                recorder.setVideoSize(64, 64);
+                recorder.setVideoFrameRate(10);
+                recorder.setOutputFile(out.getAbsolutePath());
+                Log.i(TAG, "RECCAM configured");
+                recorder.prepare();
+                Log.i(TAG, "RECCAM prepare=ok");
+                recorder.start();
+                Log.i(TAG, "RECCAM start=ok");
+                Thread.sleep(500);
+                recorder.stop();
+                Log.i(TAG, "RECCAM stop=ok bytes=" + out.length());
+                setStatus("RECCAM ok bytes=" + out.length());
+            } catch (Throwable t) {
+                Log.i(TAG, "RECCAM err=" + errOf(t));
+                setStatus("RECCAM err=" + t.getClass().getSimpleName());
+            } finally {
+                if (recorder != null) {
+                    try { recorder.reset(); } catch (Throwable ignored) {}
+                    try { recorder.release(); } catch (Throwable ignored) {}
+                }
+            }
+            Log.i(TAG, "RECCAM done");
+        }, "probe-rec-camera").start();
     }
 
     private void startEncoderProbe() {

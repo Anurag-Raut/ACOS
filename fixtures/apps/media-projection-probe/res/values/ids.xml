@@ -5,5 +5,10 @@
     <item name="request" type="id" />
     <item name="reuse" type="id" />
     <item name="encoder" type="id" />
+    <item name="input_surface" type="id" />
+    <item name="persistent_surface" type="id" />
+    <item name="bytebuf" type="id" />
+    <item name="rec_surface" type="id" />
+    <item name="rec_camera" type="id" />
     <item name="swatch" type="id" />
 </resources>
