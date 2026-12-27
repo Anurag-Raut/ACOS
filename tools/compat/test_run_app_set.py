@@ -397,6 +397,48 @@ class EndlessAnimationProofTest(unittest.TestCase):
                  "visible": True}
         self.assertIsNone(self._proof([large], self._moving_marks()))
 
+    def test_custom_surface_view_subclass_is_accepted(self):
+        surface = {"class": "com.example.preview.MySurfaceView",
+                   "bounds": "[50,100][130,180]", "visible": True}
+        result = self._proof([surface], self._moving_marks())
+        self.assertEqual(result, {
+            "node": "com.example.preview.MySurfaceView",
+            "bounds": "[50,100][130,180]",
+            "frames": 3,
+        })
+
+    def test_large_surface_view_with_visible_content_is_accepted(self):
+        surface = {"class": "com.example.preview.MySurfaceView",
+                   "bounds": "[0,20][200,280]", "visible": True}
+        button = {"class": "android.widget.Button", "bounds": "[20,290][180,298]",
+                  "text": "Next", "clickable": True, "visible": True}
+        frames = (
+            ((60, 100, 70, 120, (0, 0, 0, 255)),),
+            ((70, 100, 80, 120, (0, 0, 0, 255)),),
+            ((80, 100, 90, 120, (0, 0, 0, 255)),),
+        )
+        result = self._proof([surface, button], frames)
+        self.assertEqual(result, {
+            "node": "com.example.preview.MySurfaceView",
+            "bounds": "[0,20][200,280]",
+            "frames": 3,
+        })
+
+    def test_large_surface_view_without_visible_content_is_rejected(self):
+        surface = {"class": "com.example.preview.MySurfaceView",
+                   "bounds": "[0,20][200,280]", "visible": True}
+        frames = (
+            ((60, 100, 70, 120, (0, 0, 0, 255)),),
+            ((70, 100, 80, 120, (0, 0, 0, 255)),),
+            ((80, 100, 90, 120, (0, 0, 0, 255)),),
+        )
+        self.assertIsNone(self._proof([surface], frames))
+
+    def test_react_surface_view_is_not_an_animation_node(self):
+        surface = {"class": "com.facebook.react.runtime.ReactSurfaceView",
+                   "bounds": "[50,100][130,180]", "visible": True}
+        self.assertIsNone(self._proof([surface], self._moving_marks()))
+
     def test_full_screen_animated_background_with_content_is_accepted(self):
         background = {"class": "android.widget.ImageView", "bounds": "[0,0][200,300]",
                       "visible": True}

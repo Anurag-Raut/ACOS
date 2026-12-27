@@ -1364,6 +1364,13 @@ def _descendants(nodes, index):
     ]
 
 
+def _surface_view_node(node):
+    cls = str(node.get("class") or "")
+    short = cls.rsplit(".", 1)[-1]
+    return (short.endswith(("SurfaceView", "TextureView"))
+            and not LAYOUT_CLASS_RE.search(cls))
+
+
 def _endless_animation_node(nodes, index, width, height):
     node = nodes[index]
     if not isinstance(node, dict) or not _node_visible(node):
@@ -1381,7 +1388,11 @@ def _endless_animation_node(nodes, index, width, height):
         return None
     cls = str(node.get("class") or "")
     short = cls.rsplit(".", 1)[-1]
-    if short in ("ImageView", "SurfaceView", "TextureView", "ProgressBar"):
+    if _surface_view_node(node):
+        return clipped, rect, node
+    if short.endswith("ImageView") and not LAYOUT_CLASS_RE.search(cls):
+        return clipped, rect, node
+    if short == "ProgressBar":
         return clipped, rect, node
     if short == "View" and not descendants:
         return clipped, rect, node
@@ -1473,7 +1484,9 @@ def prove_endless_animation(samples):
             continue
         area = (clipped[2] - clipped[0]) * (clipped[3] - clipped[1])
         if area * 2 >= width * height:
-            if clipped != (0, 0, width, height) or not has_content:
+            if not has_content:
+                continue
+            if clipped != (0, 0, width, height) and not _surface_view_node(node):
                 continue
         candidates.append((area, index, node, rect))
     if not candidates:
