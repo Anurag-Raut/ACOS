@@ -443,7 +443,10 @@ Common errors: `NO_FRESH_FRAME` (retry/wait), `NO_DISPLAY`, `SESSION_NOT_FOUND`.
 
 One input action: `tap`, `long_press`, `swipe`, `type`, `key`, `back`, `rotate`,
 `wait`. `long_press` holds the pointer at the selector or `x`/`y` for
-`duration_ms` (default 600) before lifting.
+`duration_ms` (default 600) before lifting. A `swipe` accepts `hold_ms`
+(default 0) to hold the pointer at `from` before moving; a long hold lets an
+app long-press handler start a drag, and the rest of the gesture moves and
+drops it.
 
 ```json
 {"base": {"request_id": "req_6", "session_id": "s_views"}, "action": {"kind": "tap", "selector": {"id": "btn"}}}
@@ -459,6 +462,7 @@ Other action shapes:
 {"kind": "type", "text": "World"}
 {"kind": "key", "key": "enter"}
 {"kind": "swipe", "from": {"x": 540, "y": 1800}, "to": {"x": 540, "y": 600}, "duration_ms": 300}
+{"kind": "swipe", "from": {"x": 540, "y": 611}, "to": {"x": 540, "y": 1163}, "hold_ms": 900, "duration_ms": 320}
 {"kind": "rotate", "orientation": "landscape"}
 {"kind": "wait", "selector": {"id": "result"}, "timeout_ms": 5000}
 ```
@@ -2332,7 +2336,7 @@ a window; the structured errors are the dispatcher's own:
 
 `key` accepts a numeric code (`4` = BACK, `66` = ENTER) or a name (`back`,
 `home`, `enter`, `tab`, `escape`, `delete`, `volume_up`, `volume_down`,
-`power`). `swipe` takes `--duration-ms` and `--steps`. A successful input
+`power`). `swipe` takes `--duration-ms`, `--hold-ms` and `--steps`. A successful input
 envelope includes `accepted`, `state_changed: false` and the last
 `input_ack_seq`; it does **not** claim the screen changed — only a subsequent
 `observe` frame can prove that.

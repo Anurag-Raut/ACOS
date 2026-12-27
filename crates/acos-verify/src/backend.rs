@@ -590,6 +590,8 @@ pub enum InputAction {
         to: (i32, i32),
         /// Gesture duration in milliseconds.
         duration_ms: u64,
+        /// Hold the finger down at `from` before moving, in milliseconds.
+        hold_ms: u64,
         /// A quick gesture (timing only; the app decides the physics).
         fling: bool,
     },
@@ -1337,6 +1339,7 @@ pub trait Backend {
                 from: (from.0.round() as i32, from.1.round() as i32),
                 to: (to.0.round() as i32, to.1.round() as i32),
                 duration_ms,
+                hold_ms: 0,
                 fling,
             })?;
             let seen = scroll_until_seen_texts(&observation.tree);

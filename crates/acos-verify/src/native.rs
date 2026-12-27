@@ -640,8 +640,15 @@ impl Backend for NativeBackend {
                 from,
                 to,
                 duration_ms,
+                hold_ms,
                 fling: _,
             } => {
+                if *hold_ms > 0 {
+                    return Err(BackendError::unsupported(
+                        "input.swipe_hold",
+                        "this backend cannot hold a touch before swiping",
+                    ));
+                }
                 // The frozen VM's own gesture path: the same interpolated
                 // `DOWN`/`MOVE`/`UP` stream its `AgentSession` publishes. It has
                 // no scroller physics, so `fling` only changes the timing on the

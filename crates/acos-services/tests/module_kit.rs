@@ -557,8 +557,8 @@ fn every_registered_module_passes_the_conformance_kit() {
     let ids = registry.ids();
     assert_eq!(
         ids.len(),
-        37,
-        "the standard registry must keep all 37 modules: {ids:?}"
+        38,
+        "the standard registry must keep all 38 modules: {ids:?}"
     );
     for id in ids {
         run_in_quiet_process(id);

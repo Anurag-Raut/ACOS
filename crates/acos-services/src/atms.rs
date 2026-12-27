@@ -8364,6 +8364,7 @@ impl AtmsService {
                 let result_data = args
                     .get(2)
                     .and_then(Value::as_parcelable)
+                    .filter(|parcelable| !matches!(parcelable, Parcelable::Null))
                     .map(crate::ams::IntentFacts::from_parcelable);
                 state.finish_activity(token, result_code, result_data)?;
                 vec![Value::Bool(true)]

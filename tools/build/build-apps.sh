@@ -125,11 +125,21 @@ build_apk() {
     "$AAPT2" compile --dir "$app_dir/res" -o "$work/compiled.zip"
 
     echo "build-apps: [$name] linking resources + manifest"
+    local extra_res_args=()
+    if [ -n "${APP_EXTRA_RES:-}" ]; then
+        for z in $APP_EXTRA_RES; do extra_res_args+=(-R "$z"); done
+    fi
+    local extra_pkg_args=()
+    if [ -n "${APP_EXTRA_PACKAGES:-}" ]; then
+        extra_pkg_args+=(--extra-packages "$APP_EXTRA_PACKAGES")
+    fi
     "$AAPT2" link \
         -o "$work/base.apk" \
         -I "$android_jar" \
         --manifest "$app_dir/AndroidManifest.xml" \
         -R "$work/compiled.zip" \
+        "${extra_res_args[@]}" \
+        "${extra_pkg_args[@]}" \
         --java "$work/gen" \
         --min-sdk-version 26 \
         --target-sdk-version "$target_sdk" \
@@ -144,16 +154,19 @@ build_apk() {
     # type-checks against those sources without emitting classes, so the APK's
     # dex never carries a second copy of a class the guest dex already owns.
     # Kept generic so the next guest-harness fixture does not rediscover this.
+    local javac_cp="$android_jar"
+    if [ -n "${APP_EXTRA_JAR:-}" ]; then javac_cp="$javac_cp:$APP_EXTRA_JAR"; fi
     # shellcheck disable=SC2046
-    javac --release 11 -encoding UTF-8 -cp "$android_jar" \
+    javac --release 11 -encoding UTF-8 -cp "$javac_cp" \
         -sourcepath "$ROOT/crates/acos-art/guest/java" -implicit:none \
         -d "$work/classes" \
         $(find "$app_dir/src" "$work/gen" -name '*.java')
 
     echo "build-apps: [$name] dexing"
-    # shellcheck disable=SC2046
+    local d8_inputs=($(find "$work/classes" -name '*.class'))
+    if [ -n "${APP_EXTRA_JAR:-}" ]; then d8_inputs+=("$APP_EXTRA_JAR"); fi
     "$D8" --lib "$android_jar" --min-api 26 --output "$work/dex" \
-        $(find "$work/classes" -name '*.class')
+        "${d8_inputs[@]}"
 
     python3 "$APPEND_PY" "$work/base.apk" "$work/dex/classes.dex" "$@"
 
@@ -522,6 +535,22 @@ build_proc_b() {
     APP_SRC_NAME=proc-b build_apk proc-b-arm64 "$jni_arm:lib"
 }
 
+build_drag_recyclerview() {
+    if [ -n "${ACOS_BUILD_ONLY:-}" ] && [ "drag-recyclerview" != "$ACOS_BUILD_ONLY" ]; then return 0; fi
+    local ax="$BUILD_DIR/drag-recyclerview-androidx"
+    rm -rf "$ax"
+    mkdir -p "$ax"
+    python3 "$ROOT/tools/build/recyclerview_androidx.py" "$ax" \
+        --gradle-cache "${ANDROIDX_GRADLE_CACHE:-$HOME/.gradle/caches/modules-2/files-2.1}" \
+        || die "recyclerview AndroidX resolution failed"
+    "$AAPT2" compile --dir "$ax/res-recyclerview" -o "$ax/res-recyclerview.zip"
+    "$AAPT2" compile --dir "$ax/res-core" -o "$ax/res-core.zip"
+    APP_EXTRA_JAR="$ax/androidx.jar" \
+    APP_EXTRA_RES="$ax/res-recyclerview.zip $ax/res-core.zip" \
+    APP_EXTRA_PACKAGES="androidx.recyclerview:androidx.core" \
+    build_apk drag-recyclerview
+}
+
 # K5b: `ACOS_APP_ONLY="a b"` builds just the named fixtures, so one app can be
 # iterated without rebuilding the whole corpus.
 if [ -n "${ACOS_APP_ONLY:-}" ]; then
@@ -536,6 +565,8 @@ if [ -n "${ACOS_APP_ONLY:-}" ]; then
             build_media_playback_probe targeted
         elif [ "$app" = "camerax-probe" ]; then
             "$ROOT/tools/build/build-camerax-probe.sh"
+        elif [ "$app" = "drag-recyclerview" ]; then
+            build_drag_recyclerview
         elif [ "$app" = "appcompat-locale-probe" ]; then
             "$ROOT/tools/build/build-appcompat-probe.sh"
         elif [ "$app" = "compose-layer-probe" ]; then
@@ -640,12 +671,14 @@ build_apk native-hostile "$HOSTILE_JNI_WORK:lib"
 # launch-extras-probe (LAUNCHEXTRAS), opaque-extras-probe (app-defined extras), jobs-probe (JOBS: JobScheduler/AlarmManager).
 for app in counter render-node-probe tree-cap widget-gallery todo-list multi-activity two-activity pip-probe finish-start form-validation settle-lab anim-hw-probe \
            hw-bitmap-probe thread-heavy svg-viewbox offscreen-pager looper-wake sensor-probe \
-           notif-perm-probe permissioncontroller perm-probe systemui \
+           notif-perm-probe permissioncontroller perm-probe systemui livepicker \
            launcher settings settings-probe launch-extras-probe opaque-extras-probe jobs-probe crash-button \
            theme-probe theme-config-probe emu-config-probe prefs-seed storage-probe storage-second \
-           storage-bench picker-probe device-id-probe traversal-probe delayed-draw-probe app-language; do
+           storage-bench picker-probe device-id-probe traversal-probe delayed-draw-probe app-language \
+           drag-views wallpaper-probe media-projection-probe; do
     build_apk "$app"
 done
+build_drag_recyclerview
 
 # multi-package-probe (MPROC1) is the multi-package session fixture: it asks
 # `PackageManager` about a second installed package (`dev.acos.fixtures.counter`)

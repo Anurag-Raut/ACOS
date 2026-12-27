@@ -10,7 +10,7 @@ from pathlib import Path
 SCRIPT = Path(__file__).resolve().with_name("build-framework-overlay.sh")
 MARKER = b"acos-framework-overlay/v4"
 KINDS = (
-    "bitmap viewroot textureview canvas rendernode rendereffect view surfaceview insets "
+    "bitmap viewroot textureview surface canvas rendernode rendereffect view surfaceview insets "
     "animatedvector animatedvector-rt"
 ).split()
 OLD_MARKER = b"Landroid/graphics/HardwareBitmapOverlay;"
@@ -304,12 +304,35 @@ public class VerifyOverlay {
         boolean helper = false;
         boolean viewRoot = false;
         boolean follows = false;
+        boolean surface = false;
         for (String path : args) {
             DexBackedDexFile dex = new DexBackedDexFile(
                     Opcodes.forApi(34), Files.readAllBytes(Paths.get(path)));
             for (ClassDef c : dex.getClasses()) {
                 if (c.getType().equals("Landroid/graphics/HardwareBitmapOverlay;")) {
                     helper = true;
+                }
+                if (c.getType().equals("Landroid/view/Surface;")) {
+                    for (Method m : c.getMethods()) {
+                        if (!m.getName().equals("lockHardwareCanvas")) continue;
+                        MethodImplementation im = m.getImplementation();
+                        if (im == null) continue;
+                        boolean lock = false;
+                        for (Instruction ins : im.getInstructions()) {
+                            if (ins instanceof ReferenceInstruction) {
+                                Reference ref = ((ReferenceInstruction) ins).getReference();
+                                if (ref instanceof MethodReference) {
+                                    MethodReference mr = (MethodReference) ref;
+                                    if (mr.getDefiningClass().equals("Landroid/view/Surface;")
+                                            && mr.getName().equals("lockCanvas")) {
+                                        lock = true;
+                                    }
+                                }
+                            }
+                        }
+                        if (lock) surface = true;
+                    }
+                    continue;
                 }
                 if (!c.getType().equals("Landroid/view/ViewRootImpl;")) {
                     continue;
@@ -347,8 +370,8 @@ public class VerifyOverlay {
             }
         }
         System.out.println(
-                "helper=" + helper + " viewRoot=" + viewRoot + " follows=" + follows);
-        if (!helper || !viewRoot || !follows) {
+                "helper=" + helper + " viewRoot=" + viewRoot + " follows=" + follows + " surface=" + surface);
+        if (!helper || !viewRoot || !follows || !surface) {
             System.exit(1);
         }
     }
@@ -379,7 +402,7 @@ public class VerifyOverlay {
                 capture_output=True,
             )
             self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
-            self.assertIn("helper=true viewRoot=true follows=true", verify.stdout)
+            self.assertIn("helper=true viewRoot=true follows=true surface=true", verify.stdout)
 
 
 if __name__ == "__main__":

@@ -1801,6 +1801,29 @@ impl SurfaceState {
         self.update_layer(handle, |layer| layer.placement = Some(placement))
     }
 
+    pub fn place_drag_shadow(
+        &mut self,
+        handle: BinderId,
+        x: i32,
+        y: i32,
+        z: i32,
+        alpha: f32,
+    ) -> bool {
+        self.update_layer(handle, |layer| {
+            layer.parent = None;
+            layer.can_be_root = true;
+            layer.hidden = false;
+            layer.placement = Some(LayerPlacement {
+                x,
+                y,
+                z,
+                alpha,
+                dim_amount: 0.0,
+                secure: false,
+            });
+        })
+    }
+
     /// Record the owning window's status bar chrome bits for a bound layer.
     pub fn set_layer_chrome(
         &mut self,

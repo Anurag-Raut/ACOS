@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item name="title" type="id" />
+    <item name="status" type="id" />
+    <item name="request" type="id" />
+    <item name="reuse" type="id" />
+    <item name="encoder" type="id" />
+    <item name="swatch" type="id" />
+</resources>

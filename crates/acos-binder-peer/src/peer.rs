@@ -1613,6 +1613,12 @@ impl Peer {
     /// the driver maps that node to a local handle, and a transaction on it comes
     /// back as an [`F_REQ`] with the node as `target`, which
     /// [`Self::forward_foreign`] forwards to the owner.
+    /// Import a frame for process `tag`, resolving a synthetic foreign node back to its canonical Java binder id.
+    #[must_use]
+    pub fn import_parcel_for(&self, tag: u32, frame: &Frame) -> Parcel {
+        import_parcel_raw(tag, frame, Some(&self.foreign))
+    }
+
     pub fn export_for_process(&mut self, dest: u32, parcel: &Parcel) -> Parcel {
         let foreign: Vec<(BinderId, u32, u32)> = parcel
             .binder_ids()
@@ -1703,7 +1709,7 @@ impl Peer {
             reply.flags |= crate::protocol::RSP_DEAD;
             return (tag, reply);
         }
-        let data = import_parcel_for(tag, frame);
+        let data = self.import_parcel_for(tag, frame);
         self.host.share_layer_handles(&data.binder_ids());
         let exported = self.export_for_process(owner, &data);
         let one_way = frame.flags & TF_ONE_WAY != 0;
@@ -1748,7 +1754,7 @@ impl Peer {
             let reply = self.error_reply(&base, &ServiceError::UnknownBinder { handle: node });
             return Some((caller, reply));
         }
-        let data = import_parcel_for(owner, frame);
+        let data = self.import_parcel_for(owner, frame);
         self.host.share_layer_handles(&data.binder_ids());
         let exported = self.export_for_process(caller, &data);
         let base = Frame::plain(F_RSP, caller_seq, 0, 0, 0, Vec::new());
@@ -1958,7 +1964,7 @@ impl Peer {
             return None;
         }
         self.instrumentation.as_ref()?;
-        let mut data = import_parcel_for(tag, frame);
+        let mut data = self.import_parcel_for(tag, frame);
         let descriptor = data.peek_interface_token().ok().flatten()?;
         let method = acos_aidl::lookup(&descriptor, frame.code)?.name.clone();
         let answer = match (descriptor.as_str(), method.as_str()) {
@@ -2119,7 +2125,7 @@ impl Peer {
         // `acos.launch` is a peer-owned node (the ART launch path needs one
         // binder the ServiceHost does not model); everything else is the host's.
         if frame.code == SM_GET_SERVICE || frame.code == SM_CHECK_SERVICE {
-            let mut data = import_parcel_for(tag, frame);
+            let mut data = self.import_parcel_for(tag, frame);
             if let Ok(Some(name)) = data
                 .enforce_interface("android.os.IServiceManager")
                 .and_then(|()| data.read_string16())
@@ -2132,7 +2138,7 @@ impl Peer {
                 }
             }
         }
-        let mut data = import_parcel_for(tag, frame);
+        let mut data = self.import_parcel_for(tag, frame);
         let mut reply = Parcel::new();
         let Some(sm) = self
             .host
@@ -2158,7 +2164,7 @@ impl Peer {
     }
 
     fn add_service(&mut self, tag: u32, frame: &Frame) -> Frame {
-        let mut data = import_parcel_for(tag, frame);
+        let mut data = self.import_parcel_for(tag, frame);
         let mut reply = Parcel::new();
         let parsed = (|| -> Result<(String, BinderId), ServiceError> {
             data.enforce_interface("android.os.IServiceManager")?;
@@ -2210,7 +2216,7 @@ impl Peer {
 
     fn service_transaction(&mut self, tag: u32, frame: &Frame, host_id: u64) -> Frame {
         let binder = BinderId(host_id);
-        let mut data = import_parcel_for(tag, frame);
+        let mut data = self.import_parcel_for(tag, frame);
         // Every Java binder this process hands the system in this transaction
         // is owned by this process: record that on the host, so a delivery to
         // it (or a later cleanup of the process) names the right connection.
@@ -2249,7 +2255,7 @@ impl Peer {
         // `IApplicationThread` binder it must answer with `bindApplication`.
         let attach_thread = if method.as_ref().map(|m| m.name.as_str()) == Some("attachApplication")
         {
-            let mut args_data = import_parcel_for(tag, frame);
+            let mut args_data = self.import_parcel_for(tag, frame);
             descriptor
                 .as_deref()
                 .zip(method.as_ref())
@@ -2508,7 +2514,7 @@ impl Peer {
     /// request (code 1) and framework-marshalled reply parcels (code 2). Both
     /// are replayed verbatim later; nothing is invented in Rust.
     fn launch_push(&mut self, tag: u32, frame: &Frame) -> Frame {
-        let mut data = import_parcel_for(tag, frame);
+        let mut data = self.import_parcel_for(tag, frame);
         if frame.code == LAUNCH_MINT_TOKEN {
             if let Err(err) = data.enforce_interface("dev.acos.art.ILaunch") {
                 let err: ServiceError = err.into();
@@ -3224,7 +3230,7 @@ impl Peer {
     /// the system in this request parcel.
     fn record_binder_owners(&mut self, tag: u32, data: &Parcel) {
         for id in data.binder_ids() {
-            if id.0 & JAVA_TAG != 0 {
+            if owner_process(id) == Some(tag) {
                 self.host.set_binder_owner(id, tag);
             }
         }
@@ -3296,7 +3302,7 @@ fn put_node(frame: &mut Frame, offset: usize, id: BinderId) {
 }
 
 fn peek(frame: &Frame) -> (Option<String>, usize) {
-    let mut p = import_parcel_raw(crate::protocol::TAG_PRIMARY, frame);
+    let mut p = import_parcel_raw(crate::protocol::TAG_PRIMARY, frame, None);
     let d = p.peek_interface_token().ok().flatten();
     (d, p.data_size())
 }
@@ -3318,10 +3324,14 @@ pub fn import_parcel(frame: &Frame) -> Parcel {
 /// handles never collide (MPROC2 step 3a).
 #[must_use]
 pub fn import_parcel_for(tag: u32, frame: &Frame) -> Parcel {
-    import_parcel_raw(tag, frame)
+    import_parcel_raw(tag, frame, None)
 }
 
-fn import_parcel_raw(tag: u32, frame: &Frame) -> Parcel {
+fn import_parcel_raw(
+    tag: u32,
+    frame: &Frame,
+    foreign: Option<&HashMap<u64, ForeignNode>>,
+) -> Parcel {
     // libbinder writes a 4-byte stability record right after every
     // `flat_binder_object` (`Parcel::unflattenBinder` reads it back). The
     // in-process `acos-parcel` format does not carry it, so strip it here and
@@ -3350,6 +3360,10 @@ fn import_parcel_raw(tag: u32, frame: &Frame) -> Parcel {
             | acos_parcel::binder::BINDER_TYPE_WEAK_BINDER => {
                 if id == 0 {
                     0
+                } else if id & FOREIGN_FLAG != 0 {
+                    foreign
+                        .and_then(|table| table.get(&id))
+                        .map_or(id, |node| java_binder_id(node.owner_tag, node.wire).0)
                 } else if id & NODE_TAG != 0 {
                     id & !NODE_TAG
                 } else {

@@ -17420,6 +17420,7 @@ fn interactive_serve(
                 let mut swipe_from = (0.0f32, 0.0f32);
                 let mut swipe_to = (0.0f32, 0.0f32);
                 let mut swipe_duration = Duration::from_millis(300);
+                let mut swipe_hold_duration = Duration::ZERO;
                 let mut long_press_duration = Duration::from_millis(600);
                 let (x, y, key_code) = if cmd == "swipe" {
                     let point = |suffix: &str| {
@@ -17440,6 +17441,13 @@ fn interactive_serve(
                                     .and_then(|v| v.as_u64())
                                     .unwrap_or(300)
                                     .clamp(1, 30_000),
+                            );
+                            swipe_hold_duration = Duration::from_millis(
+                                request
+                                    .get("hold_ms")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0)
+                                    .min(30_000),
                             );
                             (from.0, from.1, None)
                         }
@@ -17735,8 +17743,13 @@ fn interactive_serve(
                             } else if shade_reply.get("code").and_then(|v| v.as_str())
                                 == Some("SERVICE_MODULE_REJECTED")
                             {
-                                live.input
-                                    .swipe(swipe_from, swipe_to, swipe_duration, ack_wait)
+                                live.input.swipe_hold(
+                                    swipe_from,
+                                    swipe_to,
+                                    swipe_duration,
+                                    swipe_hold_duration,
+                                    ack_wait,
+                                )
                             } else {
                                 let code = shade_reply
                                     .get("code")
@@ -17764,9 +17777,13 @@ fn interactive_serve(
                         ("long_press", _) => live
                             .input
                             .long_press(x, y, long_press_duration, ack_wait),
-                        ("swipe", _) => live
-                            .input
-                            .swipe(swipe_from, swipe_to, swipe_duration, ack_wait),
+                        ("swipe", _) => live.input.swipe_hold(
+                            swipe_from,
+                            swipe_to,
+                            swipe_duration,
+                            swipe_hold_duration,
+                            ack_wait,
+                        ),
                         ("clear_text", _) => match try_guest_clear_text(
                             child,
                             live,

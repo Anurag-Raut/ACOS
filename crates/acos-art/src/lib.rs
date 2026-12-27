@@ -572,16 +572,16 @@ impl ArtRoot {
                     format!("framework overlay v{version}")
                 };
                 Err(Error::Layout(format!(
-                    "{} in {} is too old: missing framework overlay v4 (RenderNodes in software windows); \
-                     rebuild the sysroot with tools/fetch/art-sysroot.sh or reinstall ACOS from a v4 sysroot",
+                    "{} in {} is too old: missing framework overlay v4 (software window surfaces: Bitmap, TextureView, lockHardwareCanvas, RenderNodes in software windows); \
+                    rebuild the sysroot with tools/fetch/art-sysroot.sh or reinstall ACOS from a v4 sysroot",
                     label,
                     jar.display()
                 )))
             }
             FrameworkOverlay::Missing => Err(Error::Layout(format!(
                 "stock framework.jar at {} has no ACOS framework overlay: missing framework overlay v4 \
-                 (RenderNodes in software windows); rebuild the sysroot with tools/fetch/art-sysroot.sh \
-                 or reinstall ACOS from a v4 sysroot",
+                 (software window surfaces: Bitmap, TextureView, lockHardwareCanvas, RenderNodes in software windows); \
+                 rebuild the sysroot with tools/fetch/art-sysroot.sh or reinstall ACOS from a v4 sysroot",
                 jar.display()
             ))),
         }

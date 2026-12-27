@@ -9860,6 +9860,7 @@ public final class LaunchMain {
         setField(cls, info, "physicalXDpi", (float) DENSITY_DPI);
         setField(cls, info, "physicalYDpi", (float) DENSITY_DPI);
         setField(cls, info, "state", 2);
+        setField(cls, info, "committedState", 2);
         setField(cls, info, "colorMode", 0);
         setField(cls, info, "installOrientation", 0);
         setField(cls, info, "renderFrameRate", REFRESH_RATE_HZ);

@@ -558,7 +558,7 @@ fn check_install_framework_overlay(sysroot: &Path) -> Check {
         Ok(acos_art::FrameworkOverlay::Older(version)) => Check::fail(
             "install_framework_overlay",
             format!(
-                "framework overlay v{version} at {} (missing framework overlay v4: RenderNodes in software windows)",
+                "framework overlay v{version} at {} (missing framework overlay v4: software window surfaces and RenderNodes)",
                 jar.display()
             ),
             "Rebuild the sysroot with tools/fetch/art-sysroot.sh, or reinstall ACOS from a v4 sysroot.",

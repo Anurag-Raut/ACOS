@@ -476,6 +476,16 @@ impl NodeRegistrar {
             .copied()
     }
 
+    /// Look up a guest-registered service owned by exactly process `tag`.
+    #[must_use]
+    pub fn guest_service_for_tag(&self, tag: u32, name: &str) -> Option<BinderId> {
+        self.guest_services
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(tag, name.to_string()))
+            .copied()
+    }
+
     /// Look up a guest-registered service (`IServiceManager.addService`) owned
     /// by process `tag`, or any process when `tag` is `None`.
     #[must_use]
@@ -840,6 +850,9 @@ pub struct ServiceHost {
     /// starts that app's activity and reads its result through this handle (see
     /// [`ServiceHost::set_atms`]).
     atms: Option<std::sync::Arc<std::sync::Mutex<crate::atms::AtmsState>>>,
+    /// The session's MediaProjection state shared by the manager node, each
+    /// projection token and the display service.
+    projection: Option<std::sync::Arc<crate::projection::ProjectionState>>,
     /// The host paths of this session's WebView endpoints, published by the
     /// launcher (WV8 `webview` module). The module answers `status` from them
     /// instead of recomputing a path the launcher already decided, so the two
@@ -1225,6 +1238,7 @@ impl ServiceHost {
             permission_store: None,
             pending_intent_fire: None,
             atms: None,
+            projection: None,
             webview_gate: None,
             overwrites: Vec::new(),
             dynamic_overwrites: Vec::new(),
@@ -3425,6 +3439,18 @@ impl ServiceHost {
     #[must_use]
     pub fn atms(&self) -> Option<std::sync::Arc<std::sync::Mutex<crate::atms::AtmsState>>> {
         self.atms.as_ref().map(std::sync::Arc::clone)
+    }
+
+    pub fn set_projection_state(
+        &mut self,
+        state: std::sync::Arc<crate::projection::ProjectionState>,
+    ) {
+        self.projection = Some(state);
+    }
+
+    #[must_use]
+    pub fn projection_state(&self) -> Option<std::sync::Arc<crate::projection::ProjectionState>> {
+        self.projection.as_ref().map(std::sync::Arc::clone)
     }
 
     /// Publish the session's live window manager state (called by
