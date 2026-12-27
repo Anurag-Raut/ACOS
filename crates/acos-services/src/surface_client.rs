@@ -4736,7 +4736,7 @@ mod yuv_tests {
             }),
             ..LayerState::default()
         };
-        apply_layer_state(state, &layer, 0, 0, &[]);
+        apply_layer_state(state, &layer, 0, 0, &mut std::collections::HashSet::new());
     }
 
     fn state() -> SurfaceState {
