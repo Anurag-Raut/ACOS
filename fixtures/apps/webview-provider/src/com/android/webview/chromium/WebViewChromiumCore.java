@@ -5825,8 +5825,48 @@ public final class WebViewChromiumCore {
                 case "svg":
                     return "image/svg+xml";
                 default:
-                    return "application/octet-stream";
+                    return null;
             }
+        }
+
+        private void dispatchAutoLogin(String header, boolean mainFrame) {
+            if (!mainFrame || header == null || header.isEmpty()) {
+                return;
+            }
+            String realm = null;
+            String account = null;
+            String args = "";
+            for (String part : header.split("&")) {
+                int eq = part.indexOf('=');
+                if (eq <= 0) {
+                    continue;
+                }
+                String key = part.substring(0, eq);
+                String value = part.substring(eq + 1);
+                try {
+                    value = java.net.URLDecoder.decode(value, "UTF-8");
+                } catch (Exception ignored) {
+                }
+                if ("realm".equals(key)) {
+                    realm = value;
+                } else if ("account".equals(key)) {
+                    account = value;
+                } else if ("args".equals(key)) {
+                    args = value;
+                }
+            }
+            if (realm == null || account == null) {
+                return;
+            }
+            final String loginRealm = realm;
+            final String loginAccount = account;
+            final String loginArgs = args;
+            mUi.post(() -> {
+                WebViewClient client = mClient;
+                if (client != null && mWebView != null) {
+                    client.onReceivedLoginRequest(mWebView, loginRealm, loginAccount, loginArgs);
+                }
+            });
         }
 
         private JSONObject fetchLoopback(JSONObject params, String url) throws Exception {
@@ -6001,6 +6041,11 @@ public final class WebViewChromiumCore {
                             grouped.put(lower, values);
                         }
                         values.add(value);
+                    }
+                    List<String> autoLoginHeaders = grouped.get("x-auto-login");
+                    if (autoLoginHeaders != null && !autoLoginHeaders.isEmpty()) {
+                        dispatchAutoLogin(autoLoginHeaders.get(0),
+                                params.optBoolean("isForMainFrame", false));
                     }
                     ByteArrayOutputStream body = new ByteArrayOutputStream();
                     if (!"HEAD".equals(method) && status != 204 && status != 304) {
