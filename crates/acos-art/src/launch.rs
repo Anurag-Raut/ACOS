@@ -942,6 +942,7 @@ struct SecondaryShared {
     relay_root: PathBuf,
     /// The `storage-exec` helper and the FUSE mounts of this Session.
     shared_mounts: Option<(&'static Path, Arc<acos_services::shared_storage::SharedMounts>)>,
+    webview_dir: PathBuf,
     locale: Arc<Mutex<acos_services::extras::LocaleState>>,
     wms: Arc<Mutex<acos_services::wms::WmsState>>,
 }
@@ -1042,6 +1043,7 @@ impl SecondaryShared {
             }
         }
         sb.run_root(&spec.run_root);
+        sb.webview_dir(&self.webview_dir);
         let relay_dir = self.relay_dir(spec.tag);
         crate::secure_private_dir(&relay_dir).map_err(Error::Io)?;
         sb.net_pid_file(Some(&crate::spike_net::guest_pid_file(&relay_dir)));
@@ -4269,6 +4271,7 @@ pub(crate) fn launch_session(
         net_join_token_cache: Arc::new(Mutex::new(None)),
         relay_root: run.relay_dir().to_path_buf(),
         shared_mounts: shared_mounts.clone(),
+        webview_dir: webview_socket_dir.clone(),
         locale: Arc::clone(&live.locale),
         wms: Arc::clone(&live.wms),
     };

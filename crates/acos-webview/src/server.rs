@@ -744,6 +744,11 @@ impl Conn {
             }
         }
         self.closed.store(true, Ordering::SeqCst);
+        // Close both directions so a proxy waiting on this side sees EOF now,
+        // not when the accept loop next drops this connection.
+        if let Ok(w) = self.writer.lock() {
+            let _ = w.get_ref().shutdown(std::net::Shutdown::Both);
+        }
         // Wake every local waiter.
         for (_, tx) in self.pending.lock().expect("pending").drain() {
             let _ = tx.send(

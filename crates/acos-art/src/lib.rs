@@ -1749,6 +1749,8 @@ pub struct Sandbox<'a> {
     net_pid_file: Option<PathBuf>,
     /// The `storage-exec` helper and the private Host directory of its socket.
     shared_mount: Option<(PathBuf, PathBuf)>,
+    /// Session WebView socket directory shared by every process of the session.
+    webview_dir: Option<PathBuf>,
 }
 
 /// The guest's `ANDROID_ROOT`.
@@ -1826,6 +1828,7 @@ impl<'a> Sandbox<'a> {
             net_join_token_file: None,
             net_pid_file: None,
             shared_mount: None,
+            webview_dir: None,
         }
     }
 
@@ -1881,6 +1884,12 @@ impl<'a> Sandbox<'a> {
 
     pub fn app_data(&mut self, dir: impl AsRef<Path>) -> &mut Self {
         self.app_data = Some(dir.as_ref().to_path_buf());
+        self
+    }
+
+    /// Bind `dir` at the guest's `/run/acos` instead of this run's own `wv`.
+    pub fn webview_dir(&mut self, dir: impl AsRef<Path>) -> &mut Self {
+        self.webview_dir = Some(dir.as_ref().to_path_buf());
         self
     }
 
@@ -2230,7 +2239,10 @@ impl<'a> Sandbox<'a> {
             // guest can connect to a node it cannot unlink. Without the broker
             // the connect fails with the kernel's real ENOENT — there is no
             // fallback transport.
-            let webview = crate::webview_socket::host_dir(run)?;
+            let webview = match &self.webview_dir {
+                Some(dir) => dir.clone(),
+                None => crate::webview_socket::host_dir(run)?,
+            };
             a.push("--ro-bind".into());
             a.push(webview.into());
             a.push(crate::webview_socket::GUEST_DIR.into());
