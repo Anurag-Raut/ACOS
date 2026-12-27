@@ -799,15 +799,14 @@ fn unknown_methods_are_structured_unsupported_naming_the_descriptor() {
     // error names the method, and the reply is a real exception parcel (the
     // dispatcher never leaves the caller waiting for a reply).
     let mut data = ibinder_request(BinderId(0x42));
-    let err =
-        transact(&mut host, session, 20, 0, &mut data).expect_err("setShouldZoomOutWallpaper");
+    let err = transact(&mut host, session, 28, 0, &mut data).expect_err("startMovingTask");
     match &err {
         ServiceError::UnsupportedAndroidApi {
             interface, method, ..
         } => {
             assert_eq!(interface, "android.view.IWindowSession");
             assert!(
-                method == "setShouldZoomOutWallpaper" || method == "code 20",
+                method == "startMovingTask" || method == "code 28",
                 "method was {method}"
             );
         }
