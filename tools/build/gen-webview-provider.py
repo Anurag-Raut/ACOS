@@ -68,10 +68,22 @@ STUB_CLASSES = {
     "android/webkit/WebViewFactoryProvider": "interface",
     "android/webkit/WebViewProvider": "interface",
     "android/webkit/WebViewDelegate": "class",
-    "android/webkit/PacProcessor": "class",
+    "android/webkit/PacProcessor": "interface",
     "android/webkit/TokenBindingService": "class",
     "android/webkit/WebViewFactory": "class",
     "android/webkit/WebView": "class",
+}
+
+# Methods of hidden-API types the provider implements; these interfaces are
+# not called by the framework, so METHODS.md does not list them.
+STUB_METHODS = {
+    "android/webkit/PacProcessor": [
+        ("setProxyScript", ["Ljava/lang/String;"], "Z"),
+        ("findProxyForUrl", ["Ljava/lang/String;"], "Ljava/lang/String;"),
+        ("release", [], "V"),
+        ("setNetwork", ["Landroid/net/Network;"], "V"),
+        ("getNetwork", [], "Landroid/net/Network;"),
+    ],
 }
 
 # Nested types the provider references by descriptor; declared inside the stub
@@ -478,7 +490,9 @@ def main() -> int:
         for listed, lmethods in methods.items():
             if listed.startswith(binary + "$"):
                 nested_of[listed.split("$", 1)[1]] = lmethods
-        src = stub_source(binary, kind, methods.get(binary, []), nested)
+        src = stub_source(
+            binary, kind, methods.get(binary, []) + STUB_METHODS.get(binary, []), nested
+        )
         if binary == "android/webkit/WebView":
             src = src.replace(
                 "    public class WebViewTransport {}",
@@ -869,6 +883,9 @@ def main() -> int:
                 "        core.attach(p0, p1);\n"
                 "        return new WebViewChromium(core);",
             "getCookieManager()": "        return cookieManager();",
+            "createPacProcessor()": "        return new AcosPacProcessor();",
+            "getPacProcessor()": "        return pacProcessor();",
+            "getTracingController()": "        return mTracingController;",
             "getServiceWorkerController()": "        return serviceWorkerController();",
             "getStatics()": "        return statics();",
             "getWebStorage()": "        return mWebStorage;",
@@ -887,6 +904,9 @@ def main() -> int:
             "    private AcosCookieManager mCookieManager;\n"
             "    private AcosServiceWorkerController mServiceWorkerController;\n"
             "    private AcosStatics mStatics;\n"
+            "    private AcosPacProcessor mPacProcessor;\n"
+            "    private final AcosTracingController mTracingController =\n"
+            "            new AcosTracingController();\n"
             "    private final AcosWebViewDatabase mDatabase = new AcosWebViewDatabase();\n"
             "    private final AcosWebStorage mWebStorage = new AcosWebStorage();\n"
             "    private final AcosGeolocationPermissions mGeolocation =\n"
@@ -917,6 +937,12 @@ def main() -> int:
             "            mServiceWorkerController = new AcosServiceWorkerController();\n"
             "        }\n"
             "        return mServiceWorkerController;\n"
+            "    }\n\n"
+            "    synchronized AcosPacProcessor pacProcessor() {\n"
+            "        if (mPacProcessor == null || mPacProcessor.isReleased()) {\n"
+            "            mPacProcessor = new AcosPacProcessor();\n"
+            "        }\n"
+            "        return mPacProcessor;\n"
             "    }\n\n"
             "    synchronized AcosStatics statics() {\n"
             "        if (mStatics == null) {\n"

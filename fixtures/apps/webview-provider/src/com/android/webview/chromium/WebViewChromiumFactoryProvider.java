@@ -16,6 +16,9 @@ public class WebViewChromiumFactoryProvider implements android.webkit.WebViewFac
     private AcosCookieManager mCookieManager;
     private AcosServiceWorkerController mServiceWorkerController;
     private AcosStatics mStatics;
+    private AcosPacProcessor mPacProcessor;
+    private final AcosTracingController mTracingController =
+            new AcosTracingController();
     private final AcosWebViewDatabase mDatabase = new AcosWebViewDatabase();
     private final AcosWebStorage mWebStorage = new AcosWebStorage();
     private final AcosGeolocationPermissions mGeolocation =
@@ -53,6 +56,13 @@ public class WebViewChromiumFactoryProvider implements android.webkit.WebViewFac
         return mServiceWorkerController;
     }
 
+    synchronized AcosPacProcessor pacProcessor() {
+        if (mPacProcessor == null || mPacProcessor.isReleased()) {
+            mPacProcessor = new AcosPacProcessor();
+        }
+        return mPacProcessor;
+    }
+
     synchronized AcosStatics statics() {
         if (mStatics == null) {
             mStatics = new AcosStatics(this);
@@ -62,8 +72,7 @@ public class WebViewChromiumFactoryProvider implements android.webkit.WebViewFac
 
     @Override
     public android.webkit.PacProcessor createPacProcessor() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewFactoryProvider.createPacProcessor()Landroid/webkit/PacProcessor;");
+        return new AcosPacProcessor();
     }
     @Override
     public android.webkit.WebViewProvider createWebView(android.webkit.WebView p0, android.webkit.WebView.PrivateAccess p1) {
@@ -82,8 +91,7 @@ public class WebViewChromiumFactoryProvider implements android.webkit.WebViewFac
     }
     @Override
     public android.webkit.PacProcessor getPacProcessor() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewFactoryProvider.getPacProcessor()Landroid/webkit/PacProcessor;");
+        return pacProcessor();
     }
     @Override
     public android.webkit.ServiceWorkerController getServiceWorkerController() {
@@ -100,8 +108,7 @@ public class WebViewChromiumFactoryProvider implements android.webkit.WebViewFac
     }
     @Override
     public android.webkit.TracingController getTracingController() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewFactoryProvider.getTracingController()Landroid/webkit/TracingController;");
+        return mTracingController;
     }
     @Override
     public android.webkit.WebIconDatabase getWebIconDatabase() {
