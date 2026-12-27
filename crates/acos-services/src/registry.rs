@@ -233,6 +233,8 @@ pub struct LiveHandles {
     pub uimode: std::sync::Arc<std::sync::Mutex<crate::declared::UiModeState>>,
     /// Session URI permission grant table (`IUriGrantsManager`).
     pub uri_grants: std::sync::Arc<std::sync::Mutex<crate::uri_grants::UriGrantStore>>,
+    /// Per-app locale choices and override configs (`ILocaleManager`).
+    pub locale: std::sync::Arc<std::sync::Mutex<crate::extras::LocaleState>>,
 }
 
 /// Install the standard ACOS service set on `host`.
@@ -380,6 +382,7 @@ pub fn install_with_handles_and_insets(
     // disagree), and it is published on the host so the `permissions` module
     // writes to the same table instead of a second one.
     let permissions = Arc::new(Mutex::new(crate::permissions::PermissionStore::new()));
+    let locale = Arc::new(Mutex::new(crate::extras::LocaleState::new()));
     let uimode = Arc::new(Mutex::new(crate::declared::UiModeState::new()));
     let mut atms_state = crate::atms::AtmsState::new();
     atms_state.uimode = Some(Arc::clone(&uimode));
@@ -418,6 +421,7 @@ pub fn install_with_handles_and_insets(
         shared: Arc::clone(&shared),
         uimode: Arc::clone(&uimode),
         uri_grants: Arc::clone(&uri_grants),
+        locale: Arc::clone(&locale),
     };
     host.set_capability_prompts(Arc::clone(&prompts));
     host.set_picker_registry(Arc::clone(&picker));
@@ -763,7 +767,12 @@ pub fn install_with_handles_and_insets(
     host.register_dynamic_named(
         "locale",
         crate::extras::LOCALE_DESCRIPTOR,
-        Box::new(crate::extras::LocaleService::new()),
+        Box::new(crate::extras::LocaleService::with_deps(
+            Arc::clone(&locale),
+            Arc::clone(&pms_shared),
+            Arc::clone(&permissions),
+            Arc::clone(&wms_state),
+        )),
     );
     host.register_dynamic_named(
         "deviceidle",

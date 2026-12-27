@@ -29,10 +29,14 @@ use acos_aidl::MethodInfo;
 use rustix::fs::{FileType, Mode, OFlags};
 use rustix::io::Errno;
 
+use crate::ams::{Extra, HostBroadcast, IntentFacts};
 use crate::error::{Result, ServiceError};
+use crate::exception::{write_exception, write_no_exception, EX_ILLEGAL_ARGUMENT, EX_SECURITY};
 use crate::host::{CallResult, ServiceObject};
+use crate::permissions::PermissionStore;
 use crate::pms::PmsState;
 use crate::value::{Parcelable, Value};
+use crate::wms::WmsState;
 
 /// Process-global registry of provisioned package storage views.
 ///
@@ -1234,20 +1238,375 @@ const LOCALE_GET_SYSTEM_LOCALES: u32 = 3;
 const LOCALE_SET_OVERRIDE_LOCALE_CONFIG: u32 = 4;
 const LOCALE_GET_OVERRIDE_LOCALE_CONFIG: u32 = 5;
 const LOCALE_SYSTEM_LOCALES: &str = "en-US";
+const LOCALE_PERMISSION_CHANGE_CONFIGURATION: &str = "android.permission.CHANGE_CONFIGURATION";
+const LOCALE_PERMISSION_READ_APP_SPECIFIC: &str = "android.permission.READ_APP_SPECIFIC_LOCALES";
+const LOCALE_PERMISSION_SET_APP_SPECIFIC: &str = "android.permission.SET_APP_SPECIFIC_LOCALECONFIG";
+const LOCALE_ACTION_CHANGED: &str = "android.intent.action.LOCALE_CHANGED";
+const LOCALE_ACTION_APPLICATION_CHANGED: &str = "android.intent.action.APPLICATION_LOCALE_CHANGED";
+const LOCALE_EXTRA_PACKAGE_NAME: &str = "android.intent.extra.PACKAGE_NAME";
+const LOCALE_EXTRA_LOCALE_LIST: &str = "android.intent.extra.LOCALE_LIST";
+const LOCALE_RECEIVER_INCLUDE_BACKGROUND: i32 = 0x0100_0000;
+const LOCALE_RECEIVER_FOREGROUND: i32 = 0x1000_0000;
+const LOCALE_RECEIVER_VISIBLE_TO_INSTANT_APPS: i32 = 0x0020_0000;
 
-/// `android.app.ILocaleManager`: no app-specific locale is set by default.
-#[derive(Debug, Default)]
-pub struct LocaleService {
+/// File name of the persisted per-app locale and override config state.
+pub const LOCALE_STATE_FILE_NAME: &str = ".acos-app-locales.json";
+
+/// Per-app locale choices and override `LocaleConfig`s of one session.
+#[derive(Default)]
+pub struct LocaleState {
     application_locales: HashMap<(String, i32), String>,
     override_configs: HashMap<(String, i32), (i32, Option<String>)>,
+    pending: Vec<String>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    persist_path: Option<PathBuf>,
 }
 
-impl LocaleService {
-    /// New handler.
+impl std::fmt::Debug for LocaleState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocaleState")
+            .field("application_locales", &self.application_locales)
+            .field("override_configs", &self.override_configs)
+            .field("pending", &self.pending)
+            .field("persist_path", &self.persist_path)
+            .finish()
+    }
+}
+
+impl LocaleState {
+    /// An empty locale state.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Load persisted locale state and write later mutations back to `path`.
+    pub fn attach_state_file(&mut self, path: PathBuf) -> std::io::Result<()> {
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let doc: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("locale state {} is not JSON: {error}", path.display()),
+                    )
+                })?;
+                let mut application_locales = HashMap::new();
+                if let Some(items) = doc
+                    .get("application_locales")
+                    .and_then(serde_json::Value::as_array)
+                {
+                    for item in items {
+                        let Some(package) = item.get("package").and_then(serde_json::Value::as_str)
+                        else {
+                            continue;
+                        };
+                        let Some(tags) = item.get("tags").and_then(serde_json::Value::as_str)
+                        else {
+                            continue;
+                        };
+                        if tags.is_empty() {
+                            continue;
+                        }
+                        let user = item
+                            .get("user")
+                            .and_then(serde_json::Value::as_i64)
+                            .and_then(|value| i32::try_from(value).ok())
+                            .unwrap_or(0);
+                        application_locales.insert((package.to_string(), user), tags.to_string());
+                    }
+                }
+                let mut override_configs = HashMap::new();
+                if let Some(items) = doc
+                    .get("override_configs")
+                    .and_then(serde_json::Value::as_array)
+                {
+                    for item in items {
+                        let Some(package) = item.get("package").and_then(serde_json::Value::as_str)
+                        else {
+                            continue;
+                        };
+                        let status = item
+                            .get("status")
+                            .and_then(serde_json::Value::as_i64)
+                            .and_then(|value| i32::try_from(value).ok())
+                            .unwrap_or(0);
+                        let tags = item
+                            .get("tags")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string);
+                        let user = item
+                            .get("user")
+                            .and_then(serde_json::Value::as_i64)
+                            .and_then(|value| i32::try_from(value).ok())
+                            .unwrap_or(0);
+                        override_configs.insert((package.to_string(), user), (status, tags));
+                    }
+                }
+                self.application_locales = application_locales;
+                self.override_configs = override_configs;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        self.persist_path = Some(path);
+        Ok(())
+    }
+
+    fn persist_state(&self) {
+        let Some(path) = self.persist_path.as_deref() else {
+            return;
+        };
+        let application_locales: Vec<serde_json::Value> = self
+            .application_locales
+            .iter()
+            .map(|((package, user), tags)| {
+                serde_json::json!({"package": package, "user": user, "tags": tags})
+            })
+            .collect();
+        let override_configs: Vec<serde_json::Value> = self
+            .override_configs
+            .iter()
+            .map(|((package, user), (status, tags))| {
+                serde_json::json!({
+                    "package": package,
+                    "user": user,
+                    "status": status,
+                    "tags": tags,
+                })
+            })
+            .collect();
+        let doc = serde_json::json!({
+            "application_locales": application_locales,
+            "override_configs": override_configs,
+        });
+        if let Ok(bytes) = serde_json::to_vec(&doc) {
+            if let Err(error) = std::fs::write(path, bytes) {
+                eprintln!("acos: write locale state {}: {error}", path.display());
+            }
+        }
+    }
+
+    /// Set the callback that wakes the launcher for a pending locale change.
+    pub fn set_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.wake = Some(wake);
+    }
+
+    /// The stored app-specific locale list of `package` for `user`.
+    #[must_use]
+    pub fn application_locales(&self, package: &str, user: i32) -> Option<&str> {
+        self.application_locales
+            .get(&(package.to_string(), user))
+            .map(String::as_str)
+    }
+
+    /// Every stored app-specific locale list for user 0.
+    #[must_use]
+    pub fn all_app_locales(&self) -> Vec<(String, String)> {
+        self.application_locales
+            .iter()
+            .filter(|((_, user), _)| *user == 0)
+            .map(|((package, _), tags)| (package.clone(), tags.clone()))
+            .collect()
+    }
+
+    /// Store a new app-specific locale list. Returns `true` when the effective
+    /// stored list changed and the launcher must reconfigure the app.
+    pub fn set_application_locales(&mut self, package: &str, user: i32, locales: String) -> bool {
+        let key = (package.to_string(), user);
+        let previous = self.application_locales.get(&key).cloned();
+        if locales.is_empty() {
+            if previous.is_none() {
+                return false;
+            }
+            self.application_locales.remove(&key);
+        } else {
+            if previous.as_deref() == Some(locales.as_str()) {
+                return false;
+            }
+            self.application_locales.insert(key, locales);
+        }
+        self.persist_state();
+        if !self.pending.iter().any(|pending| pending == package) {
+            self.pending.push(package.to_string());
+        }
+        if let Some(wake) = &self.wake {
+            wake();
+        }
+        true
+    }
+
+    /// Drain the packages whose locale changed since the last call.
+    pub fn take_pending(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// The stored override `LocaleConfig` of `package` for `user`.
+    #[must_use]
+    pub fn override_config(&self, package: &str, user: i32) -> Option<(i32, Option<String>)> {
+        self.override_configs
+            .get(&(package.to_string(), user))
+            .cloned()
+    }
+
+    /// Store or remove an override `LocaleConfig`; an equal config is ignored.
+    pub fn set_override_config(
+        &mut self,
+        package: &str,
+        user: i32,
+        config: Option<(i32, Option<String>)>,
+    ) {
+        let key = (package.to_string(), user);
+        match config {
+            None => {
+                if self.override_configs.remove(&key).is_some() {
+                    self.persist_state();
+                }
+            }
+            Some(new) => {
+                if self.override_configs.get(&key) == Some(&new) {
+                    return;
+                }
+                self.override_configs.insert(key, new);
+                self.persist_state();
+            }
+        }
+    }
+}
+
+/// `android.app.ILocaleManager`: per-app locale choices, override configs and
+/// the AOSP permission and broadcast rules.
+pub struct LocaleService {
+    state: Arc<Mutex<LocaleState>>,
+    pms: Arc<Mutex<PmsState>>,
+    permissions: Arc<Mutex<PermissionStore>>,
+    wms: Arc<Mutex<WmsState>>,
+    pending_broadcasts: Vec<HostBroadcast>,
+}
+
+impl std::fmt::Debug for LocaleService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocaleService")
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LocaleService {
+    /// New handler over the session's shared locale, package, permission and
+    /// window states.
+    #[must_use]
+    pub fn with_deps(
+        state: Arc<Mutex<LocaleState>>,
+        pms: Arc<Mutex<PmsState>>,
+        permissions: Arc<Mutex<PermissionStore>>,
+        wms: Arc<Mutex<WmsState>>,
+    ) -> Self {
+        Self {
+            state,
+            pms,
+            permissions,
+            wms,
+            pending_broadcasts: Vec::new(),
+        }
+    }
+
+    fn package_uid(&self, package: &str) -> Option<i32> {
+        if package.is_empty() {
+            return None;
+        }
+        self.pms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lookup(Some(package))
+            .map(|record| record.app.uid)
+    }
+
+    fn installer_package(&self, package: &str) -> Option<String> {
+        self.pms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lookup(Some(package))
+            .and_then(|record| record.installer_package.clone())
+    }
+
+    fn has_permission(&self, uid: u32, permission: &str) -> bool {
+        self.permissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .check_uid_permission(uid, permission)
+            == crate::permissions::PERMISSION_GRANTED
+    }
+
+    fn is_installer(&self, package: &str, calling_uid: u32) -> bool {
+        let Some(installer) = self.installer_package(package) else {
+            return false;
+        };
+        self.package_uid(&installer)
+            .is_some_and(|uid| is_same_app(calling_uid, uid))
+    }
+
+    fn queue_locale_broadcasts(&mut self, package: &str, installer: Option<&str>, tags: &str) {
+        let locale_list = Parcelable::ordered(
+            "android.os.LocaleList",
+            vec![Value::Str8(Some(tags.to_string()))],
+        );
+        let intent = |action: &str, flags: i32, target: Option<String>| {
+            let mut intent = IntentFacts::action(action);
+            intent.flags = flags;
+            intent.package = target;
+            intent.extras.insert(
+                LOCALE_EXTRA_PACKAGE_NAME.to_string(),
+                Extra::String(package.to_string()),
+            );
+            intent.extras.insert(
+                LOCALE_EXTRA_LOCALE_LIST.to_string(),
+                Extra::Parcelable(locale_list.clone()),
+            );
+            intent
+        };
+        self.pending_broadcasts.push(HostBroadcast {
+            intent: intent(
+                LOCALE_ACTION_CHANGED,
+                LOCALE_RECEIVER_INCLUDE_BACKGROUND
+                    | LOCALE_RECEIVER_FOREGROUND
+                    | LOCALE_RECEIVER_VISIBLE_TO_INSTANT_APPS,
+                Some(package.to_string()),
+            ),
+            required_permissions: Vec::new(),
+        });
+        if let Some(installer) = installer {
+            self.pending_broadcasts.push(HostBroadcast {
+                intent: intent(
+                    LOCALE_ACTION_APPLICATION_CHANGED,
+                    LOCALE_RECEIVER_INCLUDE_BACKGROUND | LOCALE_RECEIVER_FOREGROUND,
+                    Some(installer.to_string()),
+                ),
+                required_permissions: Vec::new(),
+            });
+        }
+        self.pending_broadcasts.push(HostBroadcast {
+            intent: intent(
+                LOCALE_ACTION_APPLICATION_CHANGED,
+                LOCALE_RECEIVER_INCLUDE_BACKGROUND | LOCALE_RECEIVER_FOREGROUND,
+                None,
+            ),
+            required_permissions: vec![LOCALE_PERMISSION_READ_APP_SPECIFIC.to_string()],
+        });
+    }
+}
+
+fn is_same_app(calling_uid: u32, target_uid: i32) -> bool {
+    i32::try_from(calling_uid)
+        .ok()
+        .is_some_and(|uid| uid % 100_000 == target_uid % 100_000)
+}
+
+fn unknown_package_message(package: &str, user: i32) -> String {
+    format!("Unknown package: {package} for user {user}")
+}
+
+fn permission_denied_message(call: &str, uid: u32, permission: &str) -> String {
+    format!("{call}: Neither user {uid} nor current process has {permission}.")
 }
 
 impl ServiceObject for LocaleService {
@@ -1258,6 +1617,10 @@ impl ServiceObject for LocaleService {
         _args: &[Value],
     ) -> Result<CallResult> {
         Err(unsupported(interface, method))
+    }
+
+    fn drain_protected_broadcasts(&mut self) -> Vec<HostBroadcast> {
+        std::mem::take(&mut self.pending_broadcasts)
     }
 
     fn raw_transact(
@@ -1280,58 +1643,162 @@ impl ServiceObject for LocaleService {
                     String::new()
                 };
                 let _from_delegate = data.read_bool()?;
-                self.application_locales.insert((package, user), locales);
-                crate::exception::write_no_exception(reply);
+                let Some(target_uid) = self.package_uid(&package).filter(|_| user == 0) else {
+                    write_exception(
+                        reply,
+                        EX_ILLEGAL_ARGUMENT,
+                        &unknown_package_message(&package, user),
+                    )?;
+                    return Ok(true);
+                };
+                let calling_uid = acos_parcel::calling_uid();
+                if !is_same_app(calling_uid, target_uid)
+                    && !self.has_permission(calling_uid, LOCALE_PERMISSION_CHANGE_CONFIGURATION)
+                {
+                    write_exception(
+                        reply,
+                        EX_SECURITY,
+                        &permission_denied_message(
+                            "setApplicationLocales",
+                            calling_uid,
+                            LOCALE_PERMISSION_CHANGE_CONFIGURATION,
+                        ),
+                    )?;
+                    return Ok(true);
+                }
+                let changed = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .set_application_locales(&package, user, locales.clone());
+                if changed {
+                    let app_locale = if locales.is_empty() {
+                        None
+                    } else {
+                        Some(locales.clone())
+                    };
+                    self.wms
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .set_app_locale(&package, app_locale);
+                    let installer = self.installer_package(&package);
+                    self.queue_locale_broadcasts(&package, installer.as_deref(), &locales);
+                }
+                write_no_exception(reply);
                 Ok(true)
             }
             LOCALE_GET_APPLICATION_LOCALES => {
                 let package = data.read_string16()?.unwrap_or_default();
                 let user = data.read_int32()?;
+                let Some(target_uid) = self.package_uid(&package).filter(|_| user == 0) else {
+                    write_exception(
+                        reply,
+                        EX_ILLEGAL_ARGUMENT,
+                        &unknown_package_message(&package, user),
+                    )?;
+                    return Ok(true);
+                };
+                let calling_uid = acos_parcel::calling_uid();
+                let allowed = is_same_app(calling_uid, target_uid)
+                    || self.is_installer(&package, calling_uid)
+                    || self.has_permission(calling_uid, LOCALE_PERMISSION_READ_APP_SPECIFIC);
+                if !allowed {
+                    write_exception(
+                        reply,
+                        EX_SECURITY,
+                        &permission_denied_message(
+                            "getApplicationLocales",
+                            calling_uid,
+                            LOCALE_PERMISSION_READ_APP_SPECIFIC,
+                        ),
+                    )?;
+                    return Ok(true);
+                }
                 let locales = self
-                    .application_locales
-                    .get(&(package, user))
-                    .map(String::as_str)
-                    .unwrap_or("");
-                crate::exception::write_no_exception(reply);
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .application_locales(&package, user)
+                    .unwrap_or("")
+                    .to_string();
+                write_no_exception(reply);
                 reply.write_int32(1);
-                reply.write_string8(locales)?;
+                reply.write_string8(&locales)?;
                 Ok(true)
             }
             LOCALE_GET_SYSTEM_LOCALES => {
-                crate::exception::write_no_exception(reply);
+                let locales = self
+                    .wms
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .locale()
+                    .unwrap_or(LOCALE_SYSTEM_LOCALES)
+                    .to_string();
+                write_no_exception(reply);
                 reply.write_int32(1);
-                reply.write_string8(LOCALE_SYSTEM_LOCALES)?;
+                reply.write_string8(&locales)?;
                 Ok(true)
             }
             LOCALE_SET_OVERRIDE_LOCALE_CONFIG => {
                 let package = data.read_string16()?.unwrap_or_default();
                 let user = data.read_int32()?;
-                if data.read_int32()? != 0 {
+                let config = if data.read_int32()? != 0 {
                     let status = data.read_int32()?;
                     let locales = if data.read_int32()? != 0 {
                         data.read_string8()?
                     } else {
                         None
                     };
-                    self.override_configs
-                        .insert((package, user), (status, locales));
+                    Some((status, locales))
                 } else {
-                    self.override_configs.remove(&(package, user));
+                    None
+                };
+                let Some(target_uid) = self.package_uid(&package).filter(|_| user == 0) else {
+                    write_exception(
+                        reply,
+                        EX_ILLEGAL_ARGUMENT,
+                        &unknown_package_message(&package, user),
+                    )?;
+                    return Ok(true);
+                };
+                let calling_uid = acos_parcel::calling_uid();
+                if !is_same_app(calling_uid, target_uid)
+                    && !self.has_permission(calling_uid, LOCALE_PERMISSION_SET_APP_SPECIFIC)
+                {
+                    write_exception(
+                        reply,
+                        EX_SECURITY,
+                        &permission_denied_message(
+                            "setOverrideLocaleConfig",
+                            calling_uid,
+                            LOCALE_PERMISSION_SET_APP_SPECIFIC,
+                        ),
+                    )?;
+                    return Ok(true);
                 }
-                crate::exception::write_no_exception(reply);
+                self.state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .set_override_config(&package, user, config);
+                write_no_exception(reply);
                 Ok(true)
             }
             LOCALE_GET_OVERRIDE_LOCALE_CONFIG => {
                 let package = data.read_string16()?.unwrap_or_default();
                 let user = data.read_int32()?;
-                crate::exception::write_no_exception(reply);
-                if let Some((status, locales)) = self.override_configs.get(&(package, user)) {
+                let config = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .override_config(&package, user);
+                write_no_exception(reply);
+                if let Some((status, locales)) = config {
                     reply.write_int32(1);
-                    reply.write_int32(*status);
+                    reply.write_int32(status);
                     match locales {
                         Some(tags) => {
                             reply.write_int32(1);
-                            reply.write_string8(tags)?;
+                            reply.write_string8(&tags)?;
                         }
                         None => reply.write_int32(0),
                     }
@@ -2638,101 +3105,380 @@ mod tests {
         );
     }
 
-    #[test]
-    fn locale_service_returns_an_empty_locale_list_for_the_app() {
-        let mut service = LocaleService::new();
+    fn locale_pms() -> Arc<Mutex<crate::pms::PmsState>> {
+        let mut pms = crate::pms::PmsState::new();
+        let primary = pms.packages[0].app.package_name.clone();
+        pms.packages[0].app.uid = 10123;
+        pms.packages[0].package.application.uid = 10123;
+        pms.packages[0].manifest.uid = 10123;
+        pms.uid_packages = vec![(10123, primary)];
+        let mut other = pms.packages[0].clone();
+        other.app.package_name = "dev.acos.other".to_string();
+        other.app.uid = 10124;
+        other.package.package_name = "dev.acos.other".to_string();
+        other.package.application.package_name = "dev.acos.other".to_string();
+        other.package.application.uid = 10124;
+        other.manifest.package = "dev.acos.other".to_string();
+        other.manifest.uid = 10124;
+        other.installer_package = Some("dev.acos.installer".to_string());
+        pms.packages.push(other);
+        let mut installer = pms.packages[0].clone();
+        installer.app.package_name = "dev.acos.installer".to_string();
+        installer.app.uid = 10125;
+        installer.package.package_name = "dev.acos.installer".to_string();
+        installer.package.application.package_name = "dev.acos.installer".to_string();
+        installer.package.application.uid = 10125;
+        installer.manifest.package = "dev.acos.installer".to_string();
+        installer.manifest.uid = 10125;
+        pms.packages.push(installer);
+        pms.uid_packages
+            .push((10124, "dev.acos.other".to_string()));
+        pms.uid_packages
+            .push((10125, "dev.acos.installer".to_string()));
+        Arc::new(Mutex::new(pms))
+    }
+
+    fn locale_service() -> (
+        LocaleService,
+        Arc<Mutex<LocaleState>>,
+        Arc<Mutex<crate::wms::WmsState>>,
+    ) {
+        let state = Arc::new(Mutex::new(LocaleState::new()));
+        let pms = locale_pms();
+        let permissions = Arc::new(Mutex::new(PermissionStore::new()));
+        let wms = Arc::new(Mutex::new(crate::wms::WmsState::new()));
+        let service = LocaleService::with_deps(
+            Arc::clone(&state),
+            pms,
+            permissions,
+            Arc::clone(&wms),
+        );
+        (service, state, wms)
+    }
+
+    fn locale_call(
+        service: &mut LocaleService,
+        code: u32,
+        build: impl FnOnce(&mut Parcel),
+    ) -> Parcel {
         let mut data = Parcel::new();
-        data.write_string16("de.huppke.questlog").unwrap();
-        data.write_int32(0);
+        build(&mut data);
         data.set_data_position(0);
         let mut reply = Parcel::new();
         assert!(service
-            .raw_transact(LOCALE_DESCRIPTOR, LOCALE_GET_APPLICATION_LOCALES, &mut data, &mut reply)
+            .raw_transact(LOCALE_DESCRIPTOR, code, &mut data, &mut reply)
             .unwrap());
         reply.set_data_position(0);
-        assert_eq!(reply.read_int32().unwrap(), 0);
+        reply
+    }
+
+    fn locale_exception(reply: &mut Parcel) -> (i32, String) {
+        let code = reply.read_int32().unwrap();
+        if code == 0 {
+            return (0, String::new());
+        }
+        let message = reply.read_string16().unwrap().unwrap_or_default();
+        let _stack = reply.read_int32().unwrap();
+        (code, message)
+    }
+
+    fn locale_get(service: &mut LocaleService, package: &str, user: i32) -> (i32, String) {
+        let mut reply = locale_call(service, LOCALE_GET_APPLICATION_LOCALES, |data| {
+            data.write_string16(package).unwrap();
+            data.write_int32(user);
+        });
+        let (code, message) = locale_exception(&mut reply);
+        if code != 0 {
+            return (code, message);
+        }
         assert_eq!(reply.read_int32().unwrap(), 1);
-        assert_eq!(reply.read_string8().unwrap(), Some(String::new()));
-        let mut empty = Parcel::new();
-        let mut reply2 = Parcel::new();
-        assert!(service
-            .raw_transact(LOCALE_DESCRIPTOR, LOCALE_GET_SYSTEM_LOCALES, &mut empty, &mut reply2)
-            .unwrap());
-        reply2.set_data_position(0);
-        assert_eq!(reply2.read_int32().unwrap(), 0);
-        assert_eq!(reply2.read_int32().unwrap(), 1);
-        assert_eq!(reply2.read_string8().unwrap(), Some("en-US".into()));
+        (0, reply.read_string8().unwrap().unwrap_or_default())
+    }
+
+    fn locale_set(
+        service: &mut LocaleService,
+        package: &str,
+        user: i32,
+        locales: &str,
+    ) -> (i32, String) {
+        let mut reply = locale_call(service, LOCALE_SET_APPLICATION_LOCALES, |data| {
+            data.write_string16(package).unwrap();
+            data.write_int32(user);
+            data.write_int32(1);
+            data.write_string8(locales).unwrap();
+            data.write_bool(false);
+        });
+        locale_exception(&mut reply)
+    }
+
+    fn locale_set_override(
+        service: &mut LocaleService,
+        package: &str,
+        user: i32,
+        config: Option<(i32, Option<&str>)>,
+    ) -> (i32, String) {
+        let mut reply = locale_call(service, LOCALE_SET_OVERRIDE_LOCALE_CONFIG, |data| {
+            data.write_string16(package).unwrap();
+            data.write_int32(user);
+            match config {
+                None => data.write_int32(0),
+                Some((status, tags)) => {
+                    data.write_int32(1);
+                    data.write_int32(status);
+                    match tags {
+                        Some(tags) => {
+                            data.write_int32(1);
+                            data.write_string8(tags).unwrap();
+                        }
+                        None => data.write_int32(0),
+                    }
+                }
+            }
+        });
+        locale_exception(&mut reply)
+    }
+
+    fn locale_get_override(
+        service: &mut LocaleService,
+        package: &str,
+        user: i32,
+    ) -> Option<(i32, Option<String>)> {
+        let mut reply = locale_call(service, LOCALE_GET_OVERRIDE_LOCALE_CONFIG, |data| {
+            data.write_string16(package).unwrap();
+            data.write_int32(user);
+        });
+        assert_eq!(locale_exception(&mut reply).0, 0);
+        if reply.read_int32().unwrap() == 0 {
+            return None;
+        }
+        let status = reply.read_int32().unwrap();
+        let tags = if reply.read_int32().unwrap() != 0 {
+            reply.read_string8().unwrap()
+        } else {
+            None
+        };
+        Some((status, tags))
     }
 
     #[test]
-    fn locale_service_stores_application_locales_and_override_config() {
-        let mut service = LocaleService::new();
-        let mut set = Parcel::new();
-        set.write_string16("com.cocode.babakplayer").unwrap();
-        set.write_int32(0);
-        set.write_int32(1);
-        set.write_string8("de-DE").unwrap();
-        set.write_bool(false);
-        set.set_data_position(0);
-        let mut reply = Parcel::new();
-        assert!(service
-            .raw_transact(LOCALE_DESCRIPTOR, LOCALE_SET_APPLICATION_LOCALES, &mut set, &mut reply)
-            .unwrap());
-        reply.set_data_position(0);
-        assert_eq!(reply.read_int32().unwrap(), 0);
+    fn locale_service_round_trips_app_locales_and_override_config() {
+        let (mut service, state, wms) = locale_service();
+        let package = "dev.acos.fixtures.helloviews";
+        let _guard = CallingGuard::enter(10123, 2);
 
-        let mut get = Parcel::new();
-        get.write_string16("com.cocode.babakplayer").unwrap();
-        get.write_int32(0);
-        get.set_data_position(0);
-        let mut reply = Parcel::new();
-        assert!(service
-            .raw_transact(LOCALE_DESCRIPTOR, LOCALE_GET_APPLICATION_LOCALES, &mut get, &mut reply)
-            .unwrap());
-        reply.set_data_position(0);
-        assert_eq!(reply.read_int32().unwrap(), 0);
-        assert_eq!(reply.read_int32().unwrap(), 1);
-        assert_eq!(reply.read_string8().unwrap(), Some("de-DE".into()));
+        assert_eq!(locale_get(&mut service, package, 0), (0, String::new()));
+        let mut system = locale_call(&mut service, LOCALE_GET_SYSTEM_LOCALES, |_| {});
+        assert_eq!(locale_exception(&mut system).0, 0);
+        assert_eq!(system.read_int32().unwrap(), 1);
+        assert_eq!(system.read_string8().unwrap().as_deref(), Some("en-US"));
+        wms.lock().unwrap().set_locale(Some("fr-FR".to_string()));
+        let mut system = locale_call(&mut service, LOCALE_GET_SYSTEM_LOCALES, |_| {});
+        assert_eq!(locale_exception(&mut system).0, 0);
+        assert_eq!(system.read_int32().unwrap(), 1);
+        assert_eq!(system.read_string8().unwrap().as_deref(), Some("fr-FR"));
 
-        let mut set_config = Parcel::new();
-        set_config.write_string16("com.cocode.babakplayer").unwrap();
-        set_config.write_int32(0);
-        set_config.write_int32(1);
-        set_config.write_int32(0);
-        set_config.write_int32(1);
-        set_config.write_string8("en-US,de-DE").unwrap();
-        set_config.set_data_position(0);
-        let mut reply = Parcel::new();
-        assert!(service
-            .raw_transact(
-                LOCALE_DESCRIPTOR,
-                LOCALE_SET_OVERRIDE_LOCALE_CONFIG,
-                &mut set_config,
-                &mut reply,
-            )
-            .unwrap());
-        reply.set_data_position(0);
-        assert_eq!(reply.read_int32().unwrap(), 0);
+        assert_eq!(locale_set(&mut service, package, 0, "de-DE"), (0, String::new()));
+        assert_eq!(locale_get(&mut service, package, 0), (0, "de-DE".to_string()));
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .application_locales(package, 0),
+            Some("de-DE")
+        );
+        assert_eq!(
+            wms.lock().unwrap().wm.app_locales.get(package).map(String::as_str),
+            Some("de-DE")
+        );
+        assert_eq!(state.lock().unwrap().take_pending(), vec![package.to_string()]);
+        let broadcasts = service.drain_protected_broadcasts();
+        assert_eq!(broadcasts.len(), 2);
+        assert_eq!(
+            broadcasts[0].intent.action.as_deref(),
+            Some("android.intent.action.LOCALE_CHANGED")
+        );
+        assert_eq!(broadcasts[0].intent.package.as_deref(), Some(package));
+        assert_eq!(broadcasts[0].intent.flags, 0x1120_0000);
+        assert_eq!(
+            broadcasts[0].intent.extras.get(LOCALE_EXTRA_PACKAGE_NAME),
+            Some(&Extra::String(package.to_string()))
+        );
+        assert_eq!(
+            broadcasts[0].intent.extras.get(LOCALE_EXTRA_LOCALE_LIST),
+            Some(&Extra::Parcelable(Parcelable::ordered(
+                "android.os.LocaleList",
+                vec![Value::Str8(Some("de-DE".to_string()))],
+            )))
+        );
+        assert!(broadcasts[0].required_permissions.is_empty());
+        assert_eq!(
+            broadcasts[1].intent.action.as_deref(),
+            Some("android.intent.action.APPLICATION_LOCALE_CHANGED")
+        );
+        assert_eq!(broadcasts[1].intent.package, None);
+        assert_eq!(broadcasts[1].intent.flags, 0x1100_0000);
+        assert_eq!(
+            broadcasts[1].required_permissions,
+            vec![LOCALE_PERMISSION_READ_APP_SPECIFIC.to_string()]
+        );
 
-        let mut get_config = Parcel::new();
-        get_config.write_string16("com.cocode.babakplayer").unwrap();
-        get_config.write_int32(0);
-        get_config.set_data_position(0);
-        let mut reply = Parcel::new();
-        assert!(service
-            .raw_transact(
-                LOCALE_DESCRIPTOR,
-                LOCALE_GET_OVERRIDE_LOCALE_CONFIG,
-                &mut get_config,
-                &mut reply,
-            )
-            .unwrap());
-        reply.set_data_position(0);
-        assert_eq!(reply.read_int32().unwrap(), 0);
-        assert_eq!(reply.read_int32().unwrap(), 1);
-        assert_eq!(reply.read_int32().unwrap(), 0);
-        assert_eq!(reply.read_int32().unwrap(), 1);
-        assert_eq!(reply.read_string8().unwrap(), Some("en-US,de-DE".into()));
+        assert_eq!(locale_set(&mut service, package, 0, "de-DE"), (0, String::new()));
+        assert!(state.lock().unwrap().take_pending().is_empty());
+        assert!(service.drain_protected_broadcasts().is_empty());
+
+        assert_eq!(locale_set(&mut service, package, 0, ""), (0, String::new()));
+        assert_eq!(locale_get(&mut service, package, 0), (0, String::new()));
+        assert_eq!(wms.lock().unwrap().wm.app_locales.get(package), None);
+        let broadcasts = service.drain_protected_broadcasts();
+        assert_eq!(broadcasts.len(), 2);
+        assert_eq!(
+            broadcasts[0].intent.extras.get(LOCALE_EXTRA_LOCALE_LIST),
+            Some(&Extra::Parcelable(Parcelable::ordered(
+                "android.os.LocaleList",
+                vec![Value::Str8(Some(String::new()))],
+            )))
+        );
+        assert_eq!(locale_set(&mut service, package, 0, ""), (0, String::new()));
+        assert!(service.drain_protected_broadcasts().is_empty());
+
+        assert_eq!(locale_get_override(&mut service, package, 0), None);
+        assert_eq!(
+            locale_set_override(&mut service, package, 0, Some((0, Some("en,de,ar")))),
+            (0, String::new())
+        );
+        assert_eq!(
+            locale_get_override(&mut service, package, 0),
+            Some((0, Some("en,de,ar".to_string())))
+        );
+        assert_eq!(
+            locale_set_override(&mut service, package, 0, Some((0, Some("en,de,ar")))),
+            (0, String::new())
+        );
+        assert_eq!(
+            locale_set_override(&mut service, package, 0, None),
+            (0, String::new())
+        );
+        assert_eq!(locale_get_override(&mut service, package, 0), None);
+    }
+
+    #[test]
+    fn locale_service_enforces_aosp_permissions_and_unknown_packages() {
+        let (mut service, _state, _wms) = locale_service();
+        let package = "dev.acos.fixtures.helloviews";
+
+        {
+            let _guard = CallingGuard::enter(10124, 3);
+            assert_eq!(
+                locale_set(&mut service, package, 0, "de-DE"),
+                (
+                    EX_SECURITY,
+                    "setApplicationLocales: Neither user 10124 nor current process has \
+                     android.permission.CHANGE_CONFIGURATION."
+                        .to_string()
+                )
+            );
+            assert_eq!(
+                locale_get(&mut service, package, 0),
+                (
+                    EX_SECURITY,
+                    "getApplicationLocales: Neither user 10124 nor current process has \
+                     android.permission.READ_APP_SPECIFIC_LOCALES."
+                        .to_string()
+                )
+            );
+            assert_eq!(
+                locale_set_override(&mut service, package, 0, Some((0, Some("en,de")))),
+                (
+                    EX_SECURITY,
+                    "setOverrideLocaleConfig: Neither user 10124 nor current process has \
+                     android.permission.SET_APP_SPECIFIC_LOCALECONFIG."
+                        .to_string()
+                )
+            );
+            assert_eq!(locale_get_override(&mut service, package, 0), None);
+        }
+
+        {
+            let _guard = CallingGuard::enter(10123, 4);
+            assert_eq!(
+                locale_set(&mut service, "dev.acos.missing", 0, "de-DE"),
+                (
+                    EX_ILLEGAL_ARGUMENT,
+                    "Unknown package: dev.acos.missing for user 0".to_string()
+                )
+            );
+            assert_eq!(
+                locale_get(&mut service, "dev.acos.missing", 0),
+                (
+                    EX_ILLEGAL_ARGUMENT,
+                    "Unknown package: dev.acos.missing for user 0".to_string()
+                )
+            );
+            assert_eq!(
+                locale_set_override(&mut service, "dev.acos.missing", 0, None),
+                (
+                    EX_ILLEGAL_ARGUMENT,
+                    "Unknown package: dev.acos.missing for user 0".to_string()
+                )
+            );
+            assert_eq!(
+                locale_get(&mut service, package, 1),
+                (
+                    EX_ILLEGAL_ARGUMENT,
+                    format!("Unknown package: {package} for user 1")
+                )
+            );
+        }
+
+        {
+            let _guard = CallingGuard::enter(10125, 5);
+            assert_eq!(locale_get(&mut service, "dev.acos.other", 0), (0, String::new()));
+        }
+
+        {
+            let _guard = CallingGuard::enter(crate::permissions::SYSTEM_UID, 6);
+            assert_eq!(
+                locale_set(&mut service, package, 0, "de-DE"),
+                (0, String::new())
+            );
+            assert_eq!(
+                locale_get(&mut service, package, 0),
+                (0, "de-DE".to_string())
+            );
+            assert_eq!(
+                locale_set_override(&mut service, package, 0, Some((0, Some("en,de")))),
+                (0, String::new())
+            );
+        }
+    }
+
+    #[test]
+    fn locale_state_persists_and_reloads() {
+        let dir = std::env::temp_dir().join(format!("acos-locale-state-{}", test_key()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(LOCALE_STATE_FILE_NAME);
+        let mut state = LocaleState::new();
+        state.attach_state_file(path.clone()).unwrap();
+        assert!(!state.set_application_locales("dev.acos.app", 0, String::new()));
+        assert!(state.set_application_locales("dev.acos.app", 0, "de-DE".to_string()));
+        assert!(!state.set_application_locales("dev.acos.app", 0, "de-DE".to_string()));
+        state.set_override_config(
+            "dev.acos.app",
+            0,
+            Some((0, Some("en,de,ar".to_string()))),
+        );
+        drop(state);
+
+        let mut loaded = LocaleState::new();
+        loaded.attach_state_file(path).unwrap();
+        assert_eq!(loaded.application_locales("dev.acos.app", 0), Some("de-DE"));
+        assert_eq!(
+            loaded.override_config("dev.acos.app", 0),
+            Some((0, Some("en,de,ar".to_string())))
+        );
+        assert!(loaded.set_application_locales("dev.acos.app", 0, String::new()));
+        assert_eq!(loaded.application_locales("dev.acos.app", 0), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

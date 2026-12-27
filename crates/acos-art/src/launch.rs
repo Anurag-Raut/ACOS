@@ -934,6 +934,8 @@ struct SecondaryShared {
     relay_root: PathBuf,
     /// The `storage-exec` helper and the FUSE mounts of this Session.
     shared_mounts: Option<(&'static Path, Arc<acos_services::shared_storage::SharedMounts>)>,
+    locale: Arc<Mutex<acos_services::extras::LocaleState>>,
+    wms: Arc<Mutex<acos_services::wms::WmsState>>,
 }
 
 impl SecondaryShared {
@@ -1137,6 +1139,22 @@ impl SecondaryShared {
             sb.env(var, &value.to_string());
         }
         sb.env("ACOSLAUNCH_SCREEN_LAYOUT", &self.screen_layout.to_string());
+        let app_locale = self
+            .locale
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .application_locales(&spec.package, 0)
+            .map(str::to_string);
+        let system_locale = self
+            .wms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .locale()
+            .map(str::to_string);
+        let effective_locale =
+            acos_wm::wms::effective_locale(app_locale.as_deref(), system_locale.as_deref())
+                .unwrap_or_else(|| "en-US".to_string());
+        sb.env("ACOSLAUNCH_LOCALE", &effective_locale);
         sb.env(
             "ACOSLAUNCH_INITIAL_ROTATION",
             &self.rotation.load(Ordering::Relaxed).to_string(),
@@ -3372,6 +3390,17 @@ pub(crate) fn launch_session(
             .unwrap_or_else(|e| e.into_inner())
             .attach_state_file(app_data.join(".acos-uri-grants.json"))
             .map_err(Error::Io)?;
+        let mut locale = live
+            .locale
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        locale
+            .attach_state_file(app_data.join(acos_services::extras::LOCALE_STATE_FILE_NAME))
+            .map_err(Error::Io)?;
+        let mut wms = live.wms.lock().unwrap_or_else(|e| e.into_inner());
+        for (package, tags) in locale.all_app_locales() {
+            wms.set_app_locale(&package, Some(tags));
+        }
     }
     let shared_mounts = match (crate::shared_mount::helper(), permission_store.as_ref()) {
         (Some(helper), Some(permissions)) => Some((
@@ -3413,6 +3442,15 @@ pub(crate) fn launch_session(
     // The permission store queues process stops; the peer wakes the serve loop
     // after any mutation so the launcher stops the process without a poll.
     let (ctx, crx) = mpsc::channel::<ServeEvent>();
+    {
+        let locale_wake = ctx.clone();
+        live.locale
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_wake(Arc::new(move || {
+                let _ = locale_wake.send(ServeEvent::LocaleWake);
+            }));
+    }
     let permission_store_for_peer = permission_store.clone();
     let kill_wake = ctx.clone();
     let interactive = std::env::var_os("ACOSLAUNCH_INTERACTIVE").is_some();
@@ -4069,6 +4107,8 @@ pub(crate) fn launch_session(
         net_join_token_cache: Arc::new(Mutex::new(None)),
         relay_root: run.relay_dir().to_path_buf(),
         shared_mounts: shared_mounts.clone(),
+        locale: Arc::clone(&live.locale),
+        wms: Arc::clone(&live.wms),
     };
     let mut secondary_pool = SecondaryPool::new(
         secondary_specs,
@@ -4324,6 +4364,22 @@ pub(crate) fn launch_session(
         "ACOSLAUNCH_SCREEN_LAYOUT",
         &acos_services::wms::REFERENCE_SCREEN_LAYOUT.to_string(),
     );
+    let app_locale = live
+        .locale
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .application_locales(&package, 0)
+        .map(str::to_string);
+    let system_locale = live
+        .wms
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .locale()
+        .map(str::to_string);
+    let effective_locale =
+        acos_wm::wms::effective_locale(app_locale.as_deref(), system_locale.as_deref())
+            .unwrap_or_else(|| "en-US".to_string());
+    sb.env("ACOSLAUNCH_LOCALE", &effective_locale);
     sb.env(
         "ACOSLAUNCH_INITIAL_ROTATION",
         &shared_rotation.load(Ordering::Relaxed).to_string(),
@@ -12375,6 +12431,57 @@ fn drain_app_night_mode(
     }
 }
 
+fn drain_app_locales(
+    live: &acos_services::registry::LiveHandles,
+    primary_package: &str,
+    guest_stdin: &mut Option<GuestProbeChannel>,
+    secondary: &mut SecondaryPool,
+    locale_cmds_sent: &mut u64,
+) {
+    use std::io::Write as _;
+    let pending = live
+        .locale
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take_pending();
+    if pending.is_empty() {
+        return;
+    }
+    let system = live
+        .wms
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .locale()
+        .map(str::to_string);
+    for package in pending {
+        let app = live
+            .locale
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .application_locales(&package, 0)
+            .map(str::to_string);
+        let effective = acos_wm::wms::effective_locale(app.as_deref(), system.as_deref())
+            .unwrap_or_else(|| "en-US".to_string());
+        let line = format!("LOCALE {effective}\n");
+        if package == primary_package {
+            if let Some(writer) = guest_stdin.as_mut() {
+                if writer.write_all(line.as_bytes()).is_ok() && writer.flush().is_ok() {
+                    *locale_cmds_sent += 1;
+                }
+            }
+        }
+        for guest in secondary.guests.values_mut() {
+            if guest.spec.package == package {
+                if let Some(writer) = guest.control.as_mut() {
+                    let _ = writer
+                        .write_all(line.as_bytes())
+                        .and_then(|()| writer.flush());
+                }
+            }
+        }
+    }
+}
+
 /// U3: drain app-originated orientation requests and apply the effective
 /// (highest-generation) one to every active process. Requests for a secondary
 /// process that has not spawned yet are deferred up to 10 s and reported when
@@ -13279,6 +13386,8 @@ enum ServeEvent {
     OrientationWake,
     /// A permission/app-op revocation queued a process stop.
     KillWake,
+    /// An app changed its own locale through `LocaleManager`.
+    LocaleWake,
 }
 
 /// VIEW1a: the live-view frame source.
@@ -14768,6 +14877,13 @@ fn interactive_serve(
             frame_wait,
         );
         drain_app_night_mode(live, &mut guest_stdin, &mut current_theme, &mut theme_cmds_sent);
+        drain_app_locales(
+            live,
+            package,
+            &mut guest_stdin,
+            secondary,
+            &mut locale_cmds_sent,
+        );
         let _ = drain_pip_commands(live, &mut guest_stdin, secondary);
         while let Ok(request) = spawn_rx.try_recv() {
             secondary.spawn(&request, probe_state, Arc::clone(&live.compositor));
@@ -15073,6 +15189,13 @@ fn interactive_serve(
             frame_wait,
         );
         drain_app_night_mode(live, &mut guest_stdin, &mut current_theme, &mut theme_cmds_sent);
+        drain_app_locales(
+            live,
+            package,
+            &mut guest_stdin,
+            secondary,
+            &mut locale_cmds_sent,
+        );
         let _ = drain_pip_commands(live, &mut guest_stdin, secondary);
         // MPROC5c: the idle kill runs before every wait, and the wait itself is
         // bounded by the next idle deadline, so an idle process is killed on
@@ -15124,6 +15247,7 @@ fn interactive_serve(
             }
             Ok(ServeEvent::KillWake) => continue,
             Ok(ServeEvent::OrientationWake) => continue,
+            Ok(ServeEvent::LocaleWake) => continue,
             Ok(ServeEvent::Line(line)) => line,
             Ok(ServeEvent::ChildExited) => {
                 if let Some(d) = dog {
@@ -16293,7 +16417,15 @@ fn interactive_serve(
                     evidence.push(reply);
                     continue;
                 };
-                let rtl = acos_wm::wms::locale_is_rtl(&tag);
+                let app_locale = live
+                    .locale
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .application_locales(package, 0)
+                    .map(str::to_string);
+                let effective = acos_wm::wms::effective_locale(app_locale.as_deref(), Some(&tag))
+                    .unwrap_or_else(|| tag.clone());
+                let rtl = acos_wm::wms::locale_is_rtl(&effective);
                 let outcome = with_wms_rollback(
                     &live.wms,
                     |wms| {
@@ -16305,7 +16437,7 @@ fn interactive_serve(
                     || {
                         send_config_command(
                             writer,
-                            &format!("LOCALE {tag}"),
+                            &format!("LOCALE {effective}"),
                             &mut locale_cmds_sent,
                             probe_state,
                             |sample| sample.locale_cmd.as_ref(),

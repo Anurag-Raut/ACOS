@@ -297,6 +297,9 @@ pub struct WindowManager {
     /// Live display locale (`wm set-locale`), or `None` for the reference
     /// `en-US` configuration. Stored in normalized BCP-47 form.
     pub locale: Option<String>,
+    /// Per-package application locale overrides (`LocaleManager`), canonical
+    /// comma-separated tags. Windows of a package combine these before `locale`.
+    pub app_locales: HashMap<String, String>,
 }
 
 impl WindowManager {
@@ -323,6 +326,7 @@ impl WindowManager {
             top_activity: None,
             ui_mode: 0x11,
             locale: None,
+            app_locales: HashMap::new(),
         }
     }
 
@@ -584,11 +588,12 @@ impl WindowManager {
     ) -> Result<RelayoutResult> {
         let display = self.display;
         let task = self.task_for_window(window);
+        let app_locale = self.effective_locale_for(params.package_name.as_deref());
         let merged = merged_configuration_for_task_with_ui_mode_and_locale(
             &display,
             task.as_ref(),
             self.ui_mode,
-            self.locale.as_deref(),
+            app_locale.as_deref().or(self.locale.as_deref()),
         );
         let record = self
             .windows
@@ -1056,11 +1061,16 @@ impl WindowManager {
     pub fn set_ime_visible(&mut self, window: WindowId, visible: bool) -> Result<()> {
         let display = self.display;
         let task = self.task_for_window(window);
+        let package = self
+            .windows
+            .get(&window)
+            .and_then(|record| record.params.package_name.as_deref());
+        let app_locale = self.effective_locale_for(package);
         let merged = merged_configuration_for_task_with_ui_mode_and_locale(
             &display,
             task.as_ref(),
             self.ui_mode,
-            self.locale.as_deref(),
+            app_locale.as_deref().or(self.locale.as_deref()),
         );
         let (state, controls, resized_frames) = {
             let record = self
@@ -1312,6 +1322,24 @@ impl WindowManager {
     #[must_use]
     pub fn locale(&self) -> Option<&str> {
         self.locale.as_deref()
+    }
+
+    pub fn set_app_locale(&mut self, package: &str, locales: Option<String>) {
+        match locales.filter(|tags| !tags.is_empty()) {
+            Some(tags) => {
+                self.app_locales.insert(package.to_string(), tags);
+            }
+            None => {
+                self.app_locales.remove(package);
+            }
+        }
+    }
+
+    fn effective_locale_for(&self, package: Option<&str>) -> Option<String> {
+        let app = package
+            .and_then(|name| self.app_locales.get(name))
+            .map(String::as_str)?;
+        effective_locale(Some(app), self.locale.as_deref())
     }
 
     /// `WindowManagerService.addWindowToken(token, TYPE_ACCESSIBILITY_OVERLAY,
@@ -2238,11 +2266,32 @@ pub fn normalize_locale(raw: &str) -> Option<String> {
     Some(out)
 }
 
+/// The effective locale list of an app: app-specific tags first, then the
+/// system tag (the reference `en-US` when no system locale is set), deduplicated
+/// in order, matching `LocaleManager`'s documented union.
+#[must_use]
+pub fn effective_locale(app: Option<&str>, system: Option<&str>) -> Option<String> {
+    let app = app.map(str::trim).filter(|tags| !tags.is_empty());
+    let system = system.map(str::trim).filter(|tag| !tag.is_empty());
+    let Some(app) = app else {
+        return system.map(str::to_string);
+    };
+    let mut tags: Vec<&str> = Vec::new();
+    for tag in app.split(',').chain(std::iter::once(system.unwrap_or("en-US"))) {
+        let tag = tag.trim();
+        if !tag.is_empty() && !tags.contains(&tag) {
+            tags.push(tag);
+        }
+    }
+    Some(tags.join(","))
+}
+
 /// Whether a locale tag selects a right-to-left script (AOSP
 /// `TextUtils.getLayoutDirectionFromLocale` -> `View.LAYOUT_DIRECTION_RTL`).
 #[must_use]
 pub fn locale_is_rtl(locale: &str) -> bool {
-    let mut parts = locale.split('-');
+    let first = locale.split(',').next().unwrap_or("");
+    let mut parts = first.trim().split('-');
     let language = parts.next().unwrap_or("").to_ascii_lowercase();
     const RTL_LANGUAGES: &[&str] = &[
         "ar", "he", "iw", "fa", "ur", "ps", "sd", "ug", "yi", "ji", "dv", "ckb", "arc", "syr",
