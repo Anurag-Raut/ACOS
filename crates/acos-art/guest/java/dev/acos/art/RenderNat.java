@@ -77,6 +77,12 @@ public final class RenderNat {
     public static native int registerTextureView();
 
     /**
+     * Bind the natives of {@code android.view.RenderNodeOverlay} (window_replay.c).
+     * Returns 1 on success, 0 when the sysroot has no such class, -1 on an error.
+     */
+    public static native int registerWindowReplay();
+
+    /**
      * EMU-C: shift the guest's realtime clocks ({@code CLOCK_REALTIME},
      * {@code gettimeofday}, {@code time}) by {@code offsetMs} milliseconds.
      * Returns 1 when the shim applied it, 0 when the shim symbol is missing.

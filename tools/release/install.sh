@@ -279,9 +279,9 @@ FRAMEWORK_JAR="$DEST/.cache/art/sysroot/system/framework/framework.jar"
 if grep -aqF 'acos-framework-overlay/v4' "$FRAMEWORK_JAR"; then
     printf 'framework overlay: v4\n'
 elif grep -aqF 'Landroid/graphics/HardwareBitmapOverlay;' "$FRAMEWORK_JAR"; then
-    die "$FRAMEWORK_JAR has an older framework overlay: missing framework overlay v4 (software window surfaces); run tools/fetch/art-sysroot.sh --force and reinstall"
+    die "$FRAMEWORK_JAR has an older framework overlay: missing framework overlay v4 (software window surfaces and RenderNodes); run tools/fetch/art-sysroot.sh --force and reinstall"
 else
-    die "$FRAMEWORK_JAR is the stock framework.jar: missing framework overlay v4 (software window surfaces); run tools/fetch/art-sysroot.sh --force and reinstall"
+    die "$FRAMEWORK_JAR is the stock framework.jar: missing framework overlay v4 (software window surfaces and RenderNodes); run tools/fetch/art-sysroot.sh --force and reinstall"
 fi
 
 # ------------------------------------------------- the WebView provider and system apps

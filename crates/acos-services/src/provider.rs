@@ -17,11 +17,11 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use acos_aidl::MethodInfo;
-use acos_parcel::{Parcel, ParcelFd};
+use acos_parcel::{BinderId, Parcel, ParcelFd};
 
 use crate::cursor::{CursorResult, Field, QueryRequest};
 use crate::error::{Result, ServiceError};
-use crate::host::{CallResult, ServiceObject};
+use crate::host::{CallResult, PendingDelivery, ServiceObject};
 use crate::value::{Bundle, DynamicValue, Parcelable, RawFdValue, Value};
 
 thread_local! {
@@ -330,10 +330,54 @@ pub struct SettingsState {
     pub generation: Box<dyn GenerationBacking>,
     /// The namespaces whose generation fd has already been handed out.
     pub generation_sent: [bool; 3],
-    /// Registered `IContentObserver` binder handles.
-    pub observers: Vec<u64>,
+    /// Registered `IContentObserver` registrations.
+    pub observers: Vec<ContentObserverEntry>,
     /// Content-change log `(namespace, key)` for evidence.
     pub changes: Vec<(Namespace, String)>,
+}
+
+/// One `IContentObserver` registration from `registerContentObserver`.
+#[derive(Debug, Clone)]
+pub struct ContentObserverEntry {
+    pub uri: String,
+    pub descendants: bool,
+    pub binder: u64,
+}
+
+fn content_uri_matches(registered: &str, descendants: bool, changed: &str) -> bool {
+    if registered == changed {
+        return true;
+    }
+    if !descendants {
+        return false;
+    }
+    let Some((registered_scheme, registered_rest)) = registered.split_once("://") else {
+        return false;
+    };
+    let Some((changed_scheme, changed_rest)) = changed.split_once("://") else {
+        return false;
+    };
+    if registered_scheme != changed_scheme {
+        return false;
+    }
+    let (registered_authority, registered_path) = match registered_rest.split_once('/') {
+        Some((authority, path)) => (authority, Some(path)),
+        None => (registered_rest, None),
+    };
+    let (changed_authority, changed_path) = match changed_rest.split_once('/') {
+        Some((authority, path)) => (authority, Some(path)),
+        None => (changed_rest, None),
+    };
+    if registered_authority != changed_authority {
+        return false;
+    }
+    match (registered_path, changed_path) {
+        (None, _) => true,
+        (Some(path), Some(changed)) => {
+            changed == path || changed.strip_prefix(path).is_some_and(|rest| rest.starts_with('/'))
+        }
+        _ => false,
+    }
 }
 
 impl SettingsState {
@@ -1047,17 +1091,123 @@ impl ServiceObject for ProviderConnectionService {
     }
 }
 
+fn sync_adapter_types(pms: &crate::pms::PmsState) -> Vec<Value> {
+    let mut adapters = Vec::new();
+    for package in &pms.packages {
+        for service in &package.services {
+            if !pms.is_component_enabled(&package.package.package_name, &service.name) {
+                continue;
+            }
+            let Some(resource_id) = service.meta_data.iter().find_map(|entry| {
+                if entry.name == "android.content.SyncAdapter" {
+                    match entry.value {
+                        crate::pms::MetaDataValue::Reference(id) => Some(id),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            }) else {
+                continue;
+            };
+            let Ok(apk) = acos_apk::Apk::open(&package.apk_path) else {
+                continue;
+            };
+            let Ok(Some(resources)) = apk.resources() else {
+                continue;
+            };
+            let Some(path) = resources.resolve_string(resource_id) else {
+                continue;
+            };
+            let Some(bytes) = apk.entry_bytes(&path) else {
+                continue;
+            };
+            let Ok(document) = acos_apk::axml::parse(&bytes) else {
+                continue;
+            };
+            let nodes: Vec<&acos_apk::XmlNode> = if document.root.name == "sync-adapter" {
+                vec![&document.root]
+            } else {
+                document.root.children_named("sync-adapter").collect()
+            };
+            for node in nodes {
+                let text = |name: &str| -> Option<String> {
+                    match node.attribute(name)?.value.clone() {
+                        acos_apk::TypedValue::String(value) => Some(value),
+                        _ => None,
+                    }
+                };
+                let flag = |name: &str| -> bool {
+                    matches!(
+                        node.attribute(name).map(|a| &a.value),
+                        Some(acos_apk::TypedValue::Boolean(true))
+                    )
+                };
+                let Some(authority) = text("contentAuthority") else {
+                    continue;
+                };
+                let Some(account_type) = text("accountType") else {
+                    continue;
+                };
+                let settings_activity = text("settingsActivity");
+                adapters.push(Value::Parcelable(Parcelable::ordered(
+                    "android.content.SyncAdapterType",
+                    vec![
+                        Value::Str(Some(authority)),
+                        Value::Str(Some(account_type)),
+                        Value::Int(i32::from(
+                            node.attribute("userVisible").is_none_or(|_| flag("userVisible")),
+                        )),
+                        Value::Int(i32::from(
+                            node.attribute("supportsUploading").is_none()
+                                || flag("supportsUploading"),
+                        )),
+                        Value::Int(i32::from(flag("isAlwaysSyncable"))),
+                        Value::Int(i32::from(flag("allowParallelSyncs"))),
+                        Value::Str(settings_activity),
+                        Value::Str(Some(package.package.package_name.clone())),
+                    ],
+                )));
+            }
+        }
+    }
+    adapters
+}
+
+fn content_sync_key(args: &[Value]) -> Option<(String, String, String)> {
+    let account = args.first()?.as_parcelable()?;
+    let name = account.field(0)?.as_str()?.to_string();
+    let kind = account.field(1)?.as_str()?.to_string();
+    let authority = args.get(1)?.as_str()?.to_string();
+    Some((name, kind, authority))
+}
+
 /// `IContentService` handler (`registerContentObserver` + `onChange`).
 pub struct ContentServiceService {
     state: Arc<Mutex<SettingsState>>,
     shared: Option<Arc<Mutex<crate::shared_storage::SharedStorage>>>,
+    retained: Vec<BinderId>,
+    released: Vec<BinderId>,
+    master_sync: bool,
+    syncable: BTreeMap<(String, String, String), i32>,
+    sync_auto: BTreeMap<(String, String, String), bool>,
+    pms: Option<Arc<Mutex<crate::pms::PmsState>>>,
 }
 
 impl ContentServiceService {
     /// Wrap shared settings state.
     #[must_use]
     pub fn new(state: Arc<Mutex<SettingsState>>) -> Self {
-        Self { state, shared: None }
+        Self {
+            state,
+            shared: None,
+            retained: Vec::new(),
+            released: Vec::new(),
+            master_sync: false,
+            syncable: BTreeMap::new(),
+            sync_auto: BTreeMap::new(),
+            pms: None,
+        }
     }
 
     /// Also route `content://media` observers to the shared storage state.
@@ -1067,6 +1217,13 @@ impl ContentServiceService {
         shared: Arc<Mutex<crate::shared_storage::SharedStorage>>,
     ) -> Self {
         self.shared = Some(shared);
+        self
+    }
+
+    /// Read installed sync adapters from the package manager state.
+    #[must_use]
+    pub fn with_pms(mut self, pms: Arc<Mutex<crate::pms::PmsState>>) -> Self {
+        self.pms = Some(pms);
         self
     }
 }
@@ -1080,16 +1237,26 @@ impl ServiceObject for ContentServiceService {
                 method: method.name.clone(),
             });
         }
+        let mut deliveries = Vec::new();
         let reply = match method.name.as_str() {
             "registerContentObserver" => {
                 if let Some(observer) = args.get(2).and_then(Value::as_binder) {
-                    self.state.lock().unwrap().observers.push(observer.0);
                     let uri = args
                         .first()
                         .and_then(Value::as_parcelable)
                         .and_then(crate::cursor::uri_string)
                         .unwrap_or_default();
                     let descendants = args.get(1).and_then(Value::as_bool).unwrap_or(false);
+                    self.state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .observers
+                        .push(ContentObserverEntry {
+                            uri: uri.clone(),
+                            descendants,
+                            binder: observer.0,
+                        });
+                    self.retained.push(observer);
                     if uri.starts_with("content://media") {
                         if let Some(shared) = &self.shared {
                             shared
@@ -1103,11 +1270,18 @@ impl ServiceObject for ContentServiceService {
             }
             "unregisterContentObserver" => {
                 if let Some(observer) = args.first().and_then(Value::as_binder) {
-                    self.state
-                        .lock()
-                        .unwrap()
-                        .observers
-                        .retain(|o| *o != observer.0);
+                    let removed = {
+                        let mut state = self
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let before = state.observers.len();
+                        state.observers.retain(|entry| entry.binder != observer.0);
+                        before - state.observers.len()
+                    };
+                    for _ in 0..removed {
+                        self.released.push(observer);
+                    }
                     if let Some(shared) = &self.shared {
                         shared
                             .lock()
@@ -1117,11 +1291,133 @@ impl ServiceObject for ContentServiceService {
                 }
                 Vec::new()
             }
-            "notifyChange" => Vec::new(),
+            "notifyChange" => {
+                let uris: Vec<String> = match args.first() {
+                    Some(Value::List(Some(items))) => items
+                        .iter()
+                        .filter_map(|item| match item {
+                            Value::Parcelable(uri) => crate::cursor::uri_string(uri),
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let caller_observer = args.get(1).and_then(Value::as_binder);
+                let self_notify = args.get(2).and_then(Value::as_bool).unwrap_or(false);
+                let flags = args.get(3).and_then(Value::as_int).unwrap_or(0);
+                let user = args.get(4).and_then(Value::as_int).unwrap_or(0);
+                if !uris.is_empty() {
+                    let entries = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .observers
+                        .clone();
+                    for entry in entries {
+                        if !self_notify && caller_observer.is_some_and(|b| b.0 == entry.binder) {
+                            continue;
+                        }
+                        let matched: Vec<&String> = uris
+                            .iter()
+                            .filter(|uri| {
+                                content_uri_matches(&entry.uri, entry.descendants, uri)
+                            })
+                            .collect();
+                        if matched.is_empty() || entry.binder == 0 {
+                            continue;
+                        }
+                        let mut data = Parcel::new();
+                        if data
+                            .write_interface_token("android.database.IContentObserver")
+                            .is_err()
+                        {
+                            continue;
+                        }
+                        let _ = data.write_int32(0);
+                        let _ = data.write_int32(i32::try_from(matched.len()).unwrap_or(0));
+                        let mut encoded = true;
+                        for uri in matched {
+                            let value = Parcelable::ordered(
+                                "android.net.Uri",
+                                vec![Value::Int(1), Value::Str8(Some(uri.clone()))],
+                            );
+                            data.write_int32(1);
+                            if crate::parcelable::write_payload(&mut data, &value).is_err() {
+                                encoded = false;
+                                break;
+                            }
+                        }
+                        if !encoded {
+                            continue;
+                        }
+                        let _ = data.write_int32(flags);
+                        let _ = data.write_int32(user);
+                        deliveries.push(PendingDelivery {
+                            target: BinderId(entry.binder),
+                            interface: "android.database.IContentObserver".to_string(),
+                            code: 2,
+                            method: "onChangeEtc".to_string(),
+                            data,
+                        });
+                    }
+                }
+                Vec::new()
+            }
+            "setMasterSyncAutomatically" | "setMasterSyncAutomaticallyAsUser" => {
+                self.master_sync = args.first().and_then(Value::as_bool).unwrap_or(false);
+                Vec::new()
+            }
             "getMasterSyncAutomatically" | "getMasterSyncAutomaticallyAsUser" => {
+                vec![Value::Bool(self.master_sync)]
+            }
+            "setSyncAutomatically" | "setSyncAutomaticallyAsUser" => {
+                if let Some(key) = content_sync_key(args) {
+                    let value = args.get(2).and_then(Value::as_bool).unwrap_or(false);
+                    self.sync_auto.insert(key, value);
+                }
+                Vec::new()
+            }
+            "getSyncAutomatically" | "getSyncAutomaticallyAsUser" => {
+                let value = content_sync_key(args)
+                    .and_then(|key| self.sync_auto.get(&key).copied())
+                    .unwrap_or(false);
+                vec![Value::Bool(value)]
+            }
+            "setIsSyncable" | "setIsSyncableAsUser" => {
+                if let Some(key) = content_sync_key(args) {
+                    let value = args.get(2).and_then(Value::as_int).unwrap_or(0);
+                    self.syncable.insert(key, value);
+                }
+                Vec::new()
+            }
+            "getIsSyncable" | "getIsSyncableAsUser" => {
+                let value = content_sync_key(args)
+                    .and_then(|key| self.syncable.get(&key).copied())
+                    .unwrap_or(0);
+                vec![Value::Int(value)]
+            }
+            "getSyncAdapterTypes" | "getSyncAdapterTypesAsUser" => {
+                let adapters = self
+                    .pms
+                    .as_ref()
+                    .map(|pms| {
+                        let state = pms
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        sync_adapter_types(&state)
+                    })
+                    .unwrap_or_default();
+                vec![Value::List(Some(adapters))]
+            }
+            "getSyncAdapterPackagesForAuthorityAsUser" => {
+                vec![Value::StringArray(Some(Vec::new()))]
+            }
+            "cancelSync" | "cancelSyncAsUser" | "cancelRequest" => Vec::new(),
+            "isSyncActive" | "isSyncPending" | "isSyncPendingAsUser" => {
                 vec![Value::Bool(false)]
             }
-            "getIsSyncable" | "getIsSyncableAsUser" => vec![Value::Int(0)],
+            "getPeriodicSyncs" => vec![Value::List(Some(Vec::new()))],
+            "addPeriodicSync" | "removePeriodicSync" => Vec::new(),
             _ => {
                 return Err(ServiceError::UnsupportedAndroidApi {
                     interface: interface.to_string(),
@@ -1132,8 +1428,16 @@ impl ServiceObject for ContentServiceService {
         };
         Ok(CallResult {
             reply,
-            deliveries: Vec::new(),
+            deliveries,
         })
+    }
+
+    fn drain_retained(&mut self) -> Vec<BinderId> {
+        std::mem::take(&mut self.retained)
+    }
+
+    fn drain_released(&mut self) -> Vec<BinderId> {
+        std::mem::take(&mut self.released)
     }
 }
 

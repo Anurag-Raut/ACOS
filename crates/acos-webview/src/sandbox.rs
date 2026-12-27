@@ -125,6 +125,7 @@ pub fn engine_args(profile: &Path) -> Vec<String> {
         "--no-pings",
         "--font-render-hinting=none",
         "--disable-features=AutoupgradeMixedContent,LocalNetworkAccessChecks",
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
         // No TCP listener for DevTools: fd 3/4 only.
         "--remote-debugging-pipe",
     ]

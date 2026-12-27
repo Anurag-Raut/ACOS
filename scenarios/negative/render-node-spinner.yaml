@@ -1,0 +1,35 @@
+version: 1
+name: render-node-spinner
+description: >-
+  Negative: a spinner in a window that draws RenderNodes never reports a
+  settled frame. The strict tap ends in a TIMEOUT.
+app: fixtures/build/apps/render-node-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - input
+  - screenshot
+expectation: non_pass
+expectation_reason: >-
+  The spinner runs forever, so no strict frame exists.
+expect_error: {code: TIMEOUT}
+budgets:
+  memory_mib: 1024
+  wall_ms: 90000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.rendernode/.MenuActivity
+      clear_state: true
+  - tap: {selector: {text: {exact: "Widgets"}}}
+  - wait_for: {selector: {text: {contains: "ready"}}, timeout_ms: 10000}
+  - tap: {selector: {text: {exact: "Spinner"}}, settle: strict, settle_timeout_ms: 2000}

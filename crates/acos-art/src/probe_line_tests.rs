@@ -413,6 +413,7 @@
                 done: 1,
                 failed: 0,
                 error: String::new(),
+                layout_direction: None,
             })
         );
         assert_eq!(cmd_ack(applied.time_cmd.as_ref(), 1, 0), CmdAck::Applied);

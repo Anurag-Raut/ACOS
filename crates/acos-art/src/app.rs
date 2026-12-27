@@ -105,6 +105,7 @@ pub fn guest_source_dir() -> PathBuf {
 }
 /// The substrate shim source (`dev.acos.art.RenderNat`'s JNI side).
 pub const RENDER_SHIM_SOURCE: &str = include_str!("../shim/render_shim.c");
+const WINDOW_REPLAY_SOURCE: &str = include_str!("../shim/window_replay.c");
 pub const MEDIA_SHIM_SOURCE: &str = include_str!("../shim/acos_media_shim.cpp");
 const HOT_RELOAD_AGENT_SOURCE: &str = include_str!("../shim/hot_reload_agent.c");
 
@@ -1467,7 +1468,7 @@ pub fn build_guest(root: &ArtRoot) -> Result<GuestDex> {
     })
 }
 
-/// Compile `shim/render_shim.c` with the NDK's bionic clang **once** into the
+/// Compile `shim/render_shim.c` and `shim/window_replay.c` with the NDK's bionic clang **once** into the
 /// shared content-addressed build cache and install it as
 /// `<data>/app/libacosart.so`.
 ///
@@ -1477,13 +1478,16 @@ pub fn build_render_shim(root: &ArtRoot) -> Result<PathBuf> {
     let dir = root.data.join("app");
     let clang = ndk_clang()?;
     let key = crate::build_cache::digest(&[
-        b"acos-art/render-shim/v2",
+        b"acos-art/render-shim/v3",
         RENDER_SHIM_SOURCE.as_bytes(),
+        WINDOW_REPLAY_SOURCE.as_bytes(),
         crate::build_cache::file_id(&clang).as_bytes(),
     ]);
     let built = crate::build_cache::ensure(&key, &["libacosart.so"], |stage| {
         let src = stage.join("render_shim.c");
         fs::write(&src, RENDER_SHIM_SOURCE)?;
+        let replay = stage.join("window_replay.c");
+        fs::write(&replay, WINDOW_REPLAY_SOURCE)?;
         let st = Command::new(&clang)
             .args([
                 "-O2",
@@ -1495,6 +1499,7 @@ pub fn build_render_shim(root: &ArtRoot) -> Result<PathBuf> {
             ])
             .arg(stage.join("libacosart.so"))
             .arg(&src)
+            .arg(&replay)
             .arg("-ldl")
             .status()
             .map_err(|e| Error::Tool(format!("running {}: {e}", clang.display())))?;
@@ -1506,6 +1511,7 @@ pub fn build_render_shim(root: &ArtRoot) -> Result<PathBuf> {
             )));
         }
         fs::remove_file(&src)?;
+        fs::remove_file(&replay)?;
         Ok(())
     })?;
     crate::build_cache::install(&built, &["libacosart.so"], &dir)?;

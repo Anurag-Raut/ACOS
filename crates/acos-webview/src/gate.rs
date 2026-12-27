@@ -182,6 +182,8 @@ struct Shared {
     /// spawns once (today's behaviour) per endpoint — a gate that moves to its
     /// build-private endpoint must start a daemon there too.
     spawned_for: Mutex<Option<PathBuf>>,
+    network: Mutex<Option<crate::NetworkPolicy>>,
+    network_ready: AtomicBool,
 }
 
 /// A running per-session listener. Drop closes the listener, removes the socket,
@@ -225,6 +227,8 @@ impl Gate {
             endpoint: Mutex::new(cfg.broker_socket.clone()),
             switched: AtomicBool::new(false),
             spawned_for: Mutex::new(None),
+            network: Mutex::new(None),
+            network_ready: AtomicBool::new(true),
         });
         let live = Arc::clone(&shared);
         let gate_cfg = cfg.clone();
@@ -279,6 +283,18 @@ impl Gate {
     /// Pid of the last daemon this gate spawned (`0` if none).
     pub fn spawned_broker_pid(&self) -> u32 {
         self.shared.last_spawn_pid.load(Ordering::SeqCst) as u32
+    }
+
+    /// Set the Session's network rules for the next attach.
+    pub fn set_network(&self, policy: Option<crate::NetworkPolicy>) {
+        *self.shared.network.lock().expect("gate network") = policy;
+        self.shared.network_ready.store(true, Ordering::SeqCst);
+    }
+
+    /// Set the rules while the remaining launch fields are not ready yet.
+    pub fn set_pending_network(&self, policy: Option<crate::NetworkPolicy>) {
+        *self.shared.network.lock().expect("gate network") = policy;
+        self.shared.network_ready.store(false, Ordering::SeqCst);
     }
 }
 
@@ -342,6 +358,17 @@ fn accept_loop(listener: UnixListener, cfg: GateConfig, shared: Arc<Shared>) {
 /// Attach this guest connection to the shared daemon, or fail it on the wire.
 fn serve_one(guest: UnixStream, cfg: GateConfig, shared: Arc<Shared>) {
     let mut guest = guest;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !shared.network_ready.load(Ordering::SeqCst) && !shared.stop.load(Ordering::SeqCst) {
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if shared.stop.load(Ordering::SeqCst) {
+        let _ = guest.shutdown(std::net::Shutdown::Both);
+        return;
+    }
     let attached = match attach(&cfg, &shared) {
         Ok(s) => s,
         Err(e) => {
@@ -376,12 +403,26 @@ pub fn encode_attach_with_log(
     build: &str,
     unsupported_log: Option<&Path>,
 ) -> Vec<u8> {
+    encode_attach_full(session_id, build, unsupported_log, None)
+}
+
+pub fn encode_attach_full(
+    session_id: &str,
+    build: &str,
+    unsupported_log: Option<&Path>,
+    network: Option<&crate::NetworkPolicy>,
+) -> Vec<u8> {
     // `serde_json`'s object order is sorted, so the bytes are deterministic and
     // a test can pin them exactly.
     let mut line =
         json!({"attach": ATTACH_PROTO, "session": session_id, "build": build});
     if let Some(path) = unsupported_log {
         line["unsupportedLog"] = json!(path.to_string_lossy());
+    }
+    if let Some(policy) = network {
+        if let Ok(value) = serde_json::to_value(policy) {
+            line["network"] = value;
+        }
     }
     let mut bytes = line.to_string().into_bytes();
     bytes.push(b'\n');
@@ -718,10 +759,12 @@ fn attach(cfg: &GateConfig, shared: &Arc<Shared>) -> Result<UnixStream> {
         match UnixStream::connect(&endpoint) {
             Ok(mut stream) => {
                 let peer = read_peer_cred(&stream);
-                match write_attach_with_log(
+                let network = shared.network.lock().expect("gate network").clone();
+                match write_attach_with_network(
                     &mut stream,
                     &cfg.session_id,
                     cfg.unsupported_log.as_deref(),
+                    network.as_ref(),
                 ) {
                     Ok(AttachAnswer::Accepted { build: _ }) => return Ok(stream),
                     Ok(AttachAnswer::Mismatch {
@@ -880,17 +923,28 @@ fn attach(cfg: &GateConfig, shared: &Arc<Shared>) -> Result<UnixStream> {
 /// One line, then the daemon's one-line answer: nothing from the guest can be
 /// in flight yet (the guest speaks only after this returns), so no buffered
 /// reader is involved and no wire byte is ever swallowed here.
+#[cfg(test)]
 fn write_attach_with_log(
     stream: &mut UnixStream,
     session_id: &str,
     unsupported_log: Option<&Path>,
 ) -> std::io::Result<AttachAnswer> {
+    write_attach_with_network(stream, session_id, unsupported_log, None)
+}
+
+fn write_attach_with_network(
+    stream: &mut UnixStream,
+    session_id: &str,
+    unsupported_log: Option<&Path>,
+    network: Option<&crate::NetworkPolicy>,
+) -> std::io::Result<AttachAnswer> {
     stream.set_read_timeout(Some(ATTACH_IO_TIMEOUT))?;
     stream.set_write_timeout(Some(ATTACH_IO_TIMEOUT))?;
-    stream.write_all(&encode_attach_with_log(
+    stream.write_all(&encode_attach_full(
         session_id,
         crate::build_id(),
         unsupported_log,
+        network,
     ))?;
     stream.flush()?;
     let mut answer = Vec::new();
@@ -1197,6 +1251,31 @@ mod tests {
         assert!(text.starts_with("{\"attach\":2,\"build\":\""));
         assert!(text.contains(&format!("\"session\":\"wv\"}}\n")));
         assert!(!text.contains("attach\":1"), "{text}");
+        let with_network = encode_attach_full(
+            "s1",
+            "0.3.0+gdeadbeefcafe.0123456789abcdef",
+            None,
+            Some(&crate::NetworkPolicy {
+                mode: crate::NetworkMode::Real,
+                block: vec!["*.example.com".to_string()],
+                egress: Some(PathBuf::from("/run/egress.sock")),
+                ..crate::NetworkPolicy::off()
+            }),
+        );
+        let value: Value = serde_json::from_slice(&with_network).unwrap();
+        assert_eq!(value["attach"], json!(2));
+        assert_eq!(value["session"], json!("s1"));
+        assert_eq!(value["network"]["mode"], json!("real"));
+        assert_eq!(value["network"]["block"], json!(["*.example.com"]));
+        assert_eq!(value["network"]["egress"], json!("/run/egress.sock"));
+        let off = encode_attach_full(
+            "s2",
+            "0.3.0+gdeadbeefcafe.0123456789abcdef",
+            None,
+            Some(&crate::NetworkPolicy::off()),
+        );
+        let value: Value = serde_json::from_slice(&off).unwrap();
+        assert_eq!(value["network"], json!({"mode": "off", "block": []}));
     }
 
     #[test]

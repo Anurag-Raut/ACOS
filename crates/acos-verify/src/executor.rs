@@ -21,7 +21,7 @@ use acos_protocol::scenario::{
     Expectation, ExpectedError, RecordAction, RecordStep, Scenario, ServiceCtlStep, Step, StepRef,
     StepSettle, SwipeDirection,
 };
-use acos_protocol::ui::Bounds;
+use acos_protocol::ui::{Bounds, LOST_EFFECT_MESSAGE};
 use acos_protocol::verdict::{
     AppIdentity, ArtifactRef, FailureClassification, Reproducer, ResourceReport, ScenarioIdentity,
     StepAttempt, StepResult, Verdict,
@@ -381,6 +381,7 @@ pub fn run_scenario(
     // HWFALLBACK: windows that asked for hardware acceleration and were painted
     // in software, as `(window label, window id)`, in first-seen order.
     let mut renderer_fallbacks: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut lost_effects: BTreeSet<(String, String)> = BTreeSet::new();
     // REL3H2: step-level warnings promoted to the verdict's
     // `provenance.warnings[]` (an unhandled input must not be a silent pass).
     let mut step_warnings: Vec<serde_json::Value> = Vec::new();
@@ -725,6 +726,14 @@ pub fn run_scenario(
             {
                 renderer_fallbacks.insert((window.label.clone(), window.id.clone()));
             }
+            for window in observation
+                .tree
+                .windows
+                .iter()
+                .filter(|window| window.render_nodes == "lost")
+            {
+                lost_effects.insert((window.label.clone(), window.id.clone()));
+            }
             let seq = observation.frame.frame_seq;
             step_result.frame_seq = Some(seq);
             // REL3C: a failed step whose bound tree is a one-node skeleton (the
@@ -979,6 +988,20 @@ pub fn run_scenario(
         notes.push(message.clone());
         step_warnings.push(serde_json::json!({
             "code": "hardware_renderer_fallback",
+            "message": message,
+            "package": manifest.package,
+            "window": label,
+            "window_id": id,
+        }));
+    }
+    for (label, id) in &lost_effects {
+        let message = format!(
+            "render_effect_lost: package={} window={label} id={id}: {LOST_EFFECT_MESSAGE}",
+            manifest.package
+        );
+        notes.push(message.clone());
+        step_warnings.push(serde_json::json!({
+            "code": "render_effect_lost",
             "message": message,
             "package": manifest.package,
             "window": label,
@@ -2334,6 +2357,15 @@ fn dev_server_step(
             } else {
                 None
             };
+            let mut extra_exposed = Vec::new();
+            for extra_port in &dev.expose_ports {
+                match backend.expose_host_port(*extra_port) {
+                    Ok(reply) => extra_exposed.push(reply),
+                    Err(error) => {
+                        return StepExec::backend_error(&error, backend.id(), "dev_server start")
+                    }
+                }
+            }
             let started = host.start(
                 std::path::Path::new(dev.project.as_deref().unwrap_or("")),
                 dev.node_modules.as_deref().map(std::path::Path::new),
@@ -2342,6 +2374,12 @@ fn dev_server_step(
             );
             if let Some(reply) = exposed {
                 extra.insert("host_port_opt_in".into(), reply);
+            }
+            if !extra_exposed.is_empty() {
+                extra.insert(
+                    "host_port_opt_ins".into(),
+                    serde_json::Value::Array(extra_exposed),
+                );
             }
             started
         }

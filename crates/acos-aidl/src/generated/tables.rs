@@ -32015,6 +32015,42 @@ pub static INTERFACES: LazyLock<Vec<crate::ir::InterfaceInfo>> = LazyLock::new(|
             ],
         },
         crate::ir::InterfaceInfo {
+            descriptor: "com.android.internal.policy.IKeyguardDismissCallback".to_string(),
+            first_call_transaction: 1,
+            methods: vec![
+                crate::ir::MethodInfo {
+                    name: "onDismissError".to_string(),
+                    signature: "()V".to_string(),
+                    return_type: "V".to_string(),
+                    code: 1,
+                    oneway: true,
+                    args: vec![],
+                    reply: vec![],
+                    incomplete: None,
+                },
+                crate::ir::MethodInfo {
+                    name: "onDismissSucceeded".to_string(),
+                    signature: "()V".to_string(),
+                    return_type: "V".to_string(),
+                    code: 2,
+                    oneway: true,
+                    args: vec![],
+                    reply: vec![],
+                    incomplete: None,
+                },
+                crate::ir::MethodInfo {
+                    name: "onDismissCancelled".to_string(),
+                    signature: "()V".to_string(),
+                    return_type: "V".to_string(),
+                    code: 3,
+                    oneway: true,
+                    args: vec![],
+                    reply: vec![],
+                    incomplete: None,
+                },
+            ],
+        },
+        crate::ir::InterfaceInfo {
             descriptor: "com.android.internal.statusbar.IStatusBarService".to_string(),
             first_call_transaction: 1,
             methods: vec![

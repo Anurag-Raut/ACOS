@@ -12,7 +12,7 @@ import java.util.WeakHashMap;
 
 /**
  * Draws a {@link TextureView} on a software window canvas. The stock class makes
- * its {@link SurfaceTexture} and draws only on a hardware canvas, which an ACOS
+ * its {@link SurfaceTexture} and draws only with a RenderThread, which an ACOS
  * window never has. This class does the same steps with a CPU copy of the newest
  * buffer: create the texture, tell the listener, take the buffer, draw it.
  *
@@ -52,9 +52,9 @@ public final class TextureViewOverlay {
 
     private static native boolean copy(long buffer, Bitmap bitmap);
 
-    /** {@code TextureView.draw} on a canvas that is not hardware accelerated. */
+    /** {@code TextureView.draw}, on the window canvas or on a recording of it. */
     public static void draw(TextureView view, Canvas canvas) {
-        if (canvas.isHardwareAccelerated() || !view.isAttachedToWindow()) {
+        if (!view.isAttachedToWindow()) {
             return;
         }
         TextureViewOverlay state = STATES.get(view);
@@ -74,17 +74,17 @@ public final class TextureViewOverlay {
     }
 
     /**
-     * {@code TextureView.getLayerType}. In a software window {@code View.draw} would
-     * draw a view with a hardware layer through an opaque drawing cache, which hides
-     * the window behind a transformed picture. The view draws itself there.
+     * {@code TextureView.getLayerType}. {@code View.draw} would draw a view with a
+     * hardware layer through an opaque drawing cache, which hides the window behind
+     * a transformed picture. The view draws itself.
      */
     public static int layerType(TextureView view) {
-        return view.isHardwareAccelerated() ? View.LAYER_TYPE_HARDWARE : View.LAYER_TYPE_NONE;
+        return View.LAYER_TYPE_NONE;
     }
 
     /** {@code TextureView.getBitmap}: the frame without the transform of the view. */
     public static void copyInto(TextureView view, Bitmap bitmap) {
-        if (bitmap == null || view.isHardwareAccelerated() || !view.isAvailable()) {
+        if (bitmap == null || !view.isAvailable()) {
             return;
         }
         TextureViewOverlay state = STATES.get(view);

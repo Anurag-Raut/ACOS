@@ -94,6 +94,7 @@ pub mod picker_provider; // Tier 1 Slice B: host-backed content://com.acos.picke
 pub mod pip_bounds;
 pub mod pms;
 pub mod projection;
+pub mod shared_libraries;
 pub mod provider;
 pub mod refs; // BINDERREF2: the guest-binder registration ledger (host strong refs)
 pub mod registry;

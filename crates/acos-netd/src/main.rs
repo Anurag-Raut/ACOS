@@ -82,6 +82,20 @@ fn run(args: &[String]) -> Result<i32, ProtoError> {
             .map(|()| 0)
             .map_err(io)
         }
+        // The session egress helper: started by the supervisor inside the
+        // session netns; each connection sends `CONNECT <ip> <port>`.
+        "egress" => {
+            let listen = flag_value(rest, "--listen").ok_or_else(|| invalid("--listen"))?;
+            let ready = flag_value(rest, "--ready");
+            let loopback_only = rest.iter().any(|arg| arg == "--loopback-only");
+            acos_netd::egress::serve_ready(
+                std::path::Path::new(&listen),
+                ready.as_deref().map(std::path::Path::new),
+                loopback_only,
+            )
+            .map(|()| 0)
+            .map_err(io)
+        }
         "up" => {
             let pasta = flag_value(rest, "--pasta");
             let mut c = Client::ensure_up()?;
@@ -505,7 +519,7 @@ fn invalid(msg: &str) -> ProtoError {
 
 fn usage() {
     eprintln!(
-        "usage: acos-netd <up|status|identity|spawn|run|join|detach|offline|online|delay|clear|speed|hostport|pasta|kill-pasta|shutdown|serve|fabric|forward|guest-forward> [args]"
+        "usage: acos-netd <up|status|identity|spawn|run|join|detach|offline|online|delay|clear|speed|hostport|pasta|kill-pasta|shutdown|serve|fabric|forward|guest-forward|egress> [args]"
     );
 }
 

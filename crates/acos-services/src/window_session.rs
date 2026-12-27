@@ -962,7 +962,11 @@ impl ServiceObject for WindowSessionService {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     dispatch
-                        .register_window(token, &add.input_channel.name)
+                        .register_window_with_touch_mode(
+                            token,
+                            &add.input_channel.name,
+                            state.is_in_touch_mode(0),
+                        )
                         .map_err(|e| {
                             ServiceError::Internal(format!(
                                 "{DESCRIPTOR}: register window input: {e}"

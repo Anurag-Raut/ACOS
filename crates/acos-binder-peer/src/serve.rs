@@ -746,7 +746,12 @@ fn serve_inner(
                     }
                 },
             };
+            let received = Frame {
+                fds: frame.fds.clone(),
+                ..Frame::default()
+            };
             let outs = peer.handle_tagged(tag, frame);
+            close_frame_fds(&received);
             // PERF4: a guest transaction may have changed live state — a
             // `Surface` transaction is the C1 store a settle binds, and a
             // service call can move window/insets state. Signal the

@@ -1565,6 +1565,45 @@ done
         }
     }
 
+    /// The last traversal of the budget can be too short for a busy app to answer.
+    /// The caller may try again after a content timeout, but not after a harness failure.
+    #[test]
+    fn a_last_traversal_without_a_sample_is_a_content_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = art_bin_env_lock();
+        let dir = scratch_dir("content-last-traversal");
+        let script = dir.join("fake-acos-art-busy.sh");
+        let body = r#"#!/bin/sh
+echo '{"ok":true,"cmd":"ready","package":"dev.test","activity":"dev.test/.Main","width":1080,"height":2400,"density":420}'
+seq=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"settle_timeout_ms":750'*)
+      seq=$((seq+1)); sleep 0.1
+      printf '{"ok":true,"cmd":"tree","frame_seq":%s,"probe_seq":%s,"md5":"m1","tree":{"nodes":[{"class":"android.widget.TextView","text":"%s","bounds":"[0,0][9,9]"}]}}\n' "$seq" "$seq" "$seq" ;;
+    *'"cmd":"tree"'*)
+      sleep 0.8; echo '{"ok":false,"cmd":"tree","code":"NO_FRESH_TREE","error":"no sample"}' ;;
+    *'"cmd":"close"'*) echo '{"ok":true,"cmd":"close"}'; exit 0 ;;
+    *) echo '{"ok":false,"code":"UNSUPPORTED_ANDROID_API","error":"unsupported"}' ;;
+  esac
+done
+"#;
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let apk = dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+        std::env::set_var("ACOS_ART_BIN", &script);
+        let mut session = ArtSession::start(&apk, &dir).expect("fake session starts");
+        session.settle_timeout_ms = Some(1000);
+        match session.content_settle() {
+            Err(BackendError::Protocol { code, .. }) => assert_eq!(code, ErrorCode::Timeout),
+            other => panic!("expected a content timeout: {other:?}"),
+        }
+        let _ = session.close();
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn content_recovery_recomputes_visual_change_after_content_settle() {
         let dir = scratch_dir("content-recovery-change");

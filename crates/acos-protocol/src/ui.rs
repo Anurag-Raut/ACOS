@@ -629,7 +629,18 @@ pub struct WindowInfo {
     /// `hardware_renderer_fallback` note for it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub renderer_fallback: bool,
+    /// How this window's `RenderNode`s were drawn. `""`: it needs none.
+    /// `replay`: all of them, on the CPU. `lost`: a `RenderEffect` or the shadow
+    /// of a layer is missing in the picture, because ACOS does not know this
+    /// `libhwui` build. The verdict records a `render_effect_lost` note for it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub render_nodes: String,
 }
+
+/// What the warning about a window with `render_nodes: "lost"` says.
+pub const LOST_EFFECT_MESSAGE: &str = "a RenderEffect (for example a blur) or the shadow of a layer \
+     is missing in this window's picture: ACOS does not know this libhwui build, so it cannot draw \
+     it. Do not judge these pixels; see docs/IMAGE_ABI_NOTEBOOK.md";
 
 impl WindowInfo {
     /// Construct the minimal window record.
@@ -644,6 +655,7 @@ impl WindowInfo {
             focus: false,
             touchable: false,
             renderer_fallback: false,
+            render_nodes: String::new(),
         }
     }
 }

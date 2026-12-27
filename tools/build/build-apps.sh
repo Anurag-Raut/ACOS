@@ -567,6 +567,10 @@ if [ -n "${ACOS_APP_ONLY:-}" ]; then
             "$ROOT/tools/build/build-camerax-probe.sh"
         elif [ "$app" = "drag-recyclerview" ]; then
             build_drag_recyclerview
+        elif [ "$app" = "appcompat-locale-probe" ]; then
+            "$ROOT/tools/build/build-appcompat-probe.sh"
+        elif [ "$app" = "compose-layer-probe" ]; then
+            "$ROOT/tools/build/build-compose-layer-probe.sh"
         elif [ "$app" = "time-probe" ]; then
             build_time_probe
         elif [ "$app" = "split-lab" ]; then
@@ -665,7 +669,7 @@ build_apk native-hostile "$HOSTILE_JNI_WORK:lib"
 # sensor-probe (MODSENS), notif-perm-probe (MODNOTIF5),
 # permissioncontroller + perm-probe (SYSUI1), systemui (SYSUI2),
 # launch-extras-probe (LAUNCHEXTRAS), opaque-extras-probe (app-defined extras), jobs-probe (JOBS: JobScheduler/AlarmManager).
-for app in counter tree-cap widget-gallery todo-list multi-activity two-activity pip-probe finish-start form-validation settle-lab anim-hw-probe \
+for app in counter render-node-probe tree-cap widget-gallery todo-list multi-activity two-activity pip-probe finish-start form-validation settle-lab anim-hw-probe \
            hw-bitmap-probe thread-heavy svg-viewbox offscreen-pager looper-wake sensor-probe \
            notif-perm-probe permissioncontroller perm-probe systemui livepicker \
            launcher settings settings-probe launch-extras-probe opaque-extras-probe jobs-probe crash-button \
@@ -713,6 +717,11 @@ build_apk a11y-target
 # delegate-composed description) so the published accessible name is pinned to
 # AccessibilityNodeInfo's.
 build_apk a11y-names-probe
+# http-legacy-probe/http-legacy-missing (CTS item 1): `<uses-library>` resolves
+# org.apache.http.legacy into ApplicationInfo.sharedLibraryInfos/Files and the
+# class loader; the negative fixture declares no library and must not see it.
+build_apk http-legacy-probe
+build_apk http-legacy-missing
 # egl-probe (GLSPIKE4): raw EGL14/EGL15 diagnostic against the guest GLES provider.
 build_apk egl-probe
 
@@ -760,6 +769,20 @@ elif [ -z "${ACOS_BUILD_ONLY:-}" ] && [ -d "$ROOT/.cache/maven-camerax" ]; then
     "$ROOT/tools/build/build-camerax-probe.sh"
 elif [ -z "${ACOS_BUILD_ONLY:-}" ]; then
     echo "build-apps: skipping camerax-probe (.cache/maven-camerax not present; run tools/fetch/fetch-camerax-deps.sh)"
+fi
+if [ "${ACOS_BUILD_ONLY:-}" = "appcompat-locale-probe" ]; then
+    "$ROOT/tools/build/build-appcompat-probe.sh"
+elif [ -z "${ACOS_BUILD_ONLY:-}" ] && [ -d "$ROOT/.cache/maven-appcompat" ]; then
+    "$ROOT/tools/build/build-appcompat-probe.sh"
+elif [ -z "${ACOS_BUILD_ONLY:-}" ]; then
+    echo "build-apps: skipping appcompat-locale-probe (.cache/maven-appcompat not present; run tools/fetch/fetch-appcompat-deps.sh)"
+fi
+if [ "${ACOS_BUILD_ONLY:-}" = "compose-layer-probe" ]; then
+    "$ROOT/tools/build/build-compose-layer-probe.sh"
+elif [ -z "${ACOS_BUILD_ONLY:-}" ] && [ -d "$ROOT/.cache/maven-compose" ]; then
+    "$ROOT/tools/build/build-compose-layer-probe.sh"
+elif [ -z "${ACOS_BUILD_ONLY:-}" ]; then
+    echo "build-apps: skipping compose-layer-probe (.cache/maven-compose not present; run tools/build/build-compose-layer-probe.sh)"
 fi
 # MPROC4: the two-process pair (proc-a starts/binds components of proc-b).
 build_apk proc-a

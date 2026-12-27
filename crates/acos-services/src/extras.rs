@@ -1062,20 +1062,70 @@ impl ServiceObject for PowerService {
 // IAccountManager ("account")
 // ---------------------------------------------------------------------------
 
-/// `IAccountManager` handler: one user, no accounts.
+/// One account registered through `IAccountManager.addAccountExplicitly`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AccountEntry {
+    name: String,
+    kind: String,
+    password: Option<String>,
+}
+
+/// `IAccountManager` handler over the device's registered accounts.
 #[derive(Debug, Default)]
-pub struct AccountService;
+pub struct AccountService {
+    accounts: Vec<AccountEntry>,
+}
 
 impl AccountService {
     /// New handler.
     #[must_use]
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
 }
 
-fn empty_accounts() -> Value {
-    empty_typed_array("android.accounts.Account")
+fn account_parcelable(name: &str, kind: &str) -> Parcelable {
+    Parcelable::ordered(
+        "android.accounts.Account",
+        vec![
+            Value::Str(Some(name.to_string())),
+            Value::Str(Some(kind.to_string())),
+            Value::Str(None),
+        ],
+    )
+}
+
+fn read_account(value: Option<&Value>) -> Option<(String, String)> {
+    let parcelable = value?.as_parcelable()?;
+    let name = parcelable.field(0)?.as_str()?.to_string();
+    let kind = parcelable.field(1)?.as_str()?.to_string();
+    Some((name, kind))
+}
+
+fn accounts_value(accounts: &[AccountEntry], kind: Option<&str>) -> Value {
+    let items: Vec<Value> = accounts
+        .iter()
+        .filter(|account| kind.is_none_or(|k| account.kind == k))
+        .map(|account| Value::Parcelable(account_parcelable(&account.name, &account.kind)))
+        .collect();
+    Value::List(Some(items))
+}
+
+fn account_response_result(target: acos_parcel::BinderId, result: bool) -> Option<crate::host::PendingDelivery> {
+    let mut bundle = crate::value::Bundle::new();
+    bundle.put("booleanResult", Value::Bool(result));
+    let mut data = acos_parcel::Parcel::new();
+    data.write_interface_token("android.accounts.IAccountManagerResponse")
+        .ok()?;
+    data.write_int32(1);
+    crate::parcelable::write_bundle(&mut data, Some(&bundle)).ok()?;
+    Some(crate::host::PendingDelivery {
+        target,
+        interface: "android.accounts.IAccountManagerResponse".to_string(),
+        code: 1,
+        method: "onResult".to_string(),
+        data,
+    })
 }
 
 impl ServiceObject for AccountService {
@@ -1083,41 +1133,125 @@ impl ServiceObject for AccountService {
         &mut self,
         interface: &str,
         method: &MethodInfo,
-        _args: &[Value],
+        args: &[Value],
     ) -> Result<CallResult> {
         if interface != "android.accounts.IAccountManager" {
             return Err(unsupported(interface, method));
         }
+        let mut deliveries = Vec::new();
         let reply = match method.name.as_str() {
             "getAuthenticatorTypes" => vec![empty_typed_array(
                 "android.accounts.AuthenticatorDescription",
             )],
             "getAccountsForPackage" | "getAccountsByTypeForPackage" | "getAccountsAsUser" => {
-                vec![empty_accounts()]
+                let kind = args.first().and_then(Value::as_str);
+                vec![accounts_value(&self.accounts, kind.filter(|k| !k.is_empty()))]
             }
-            "getPassword" | "getUserData" | "peekAuthToken" | "getPreviousName" => {
-                vec![Value::Str(None)]
+            "getPassword" => {
+                let password = read_account(args.first()).and_then(|(name, kind)| {
+                    self.accounts
+                        .iter()
+                        .find(|account| account.name == name && account.kind == kind)
+                        .and_then(|account| account.password.clone())
+                });
+                vec![Value::Str(password)]
             }
+            "getUserData" | "peekAuthToken" | "getPreviousName" => vec![Value::Str(None)],
             "getAccountVisibility" => vec![Value::Int(0)],
-            "someUserHasAccount" | "accountAuthenticated" | "hasAccountAccess" => {
-                vec![Value::Bool(false)]
+            "addAccountExplicitly" => {
+                if let Some((name, kind)) = read_account(args.first()) {
+                    if !self
+                        .accounts
+                        .iter()
+                        .any(|account| account.name == name && account.kind == kind)
+                    {
+                        self.accounts.push(AccountEntry {
+                            name,
+                            kind,
+                            password: args.get(1).and_then(Value::as_str).map(str::to_string),
+                        });
+                    }
+                    vec![Value::Bool(true)]
+                } else {
+                    vec![Value::Bool(false)]
+                }
+            }
+            "addAccountExplicitlyWithVisibility" => {
+                if let Some((name, kind)) = read_account(args.first()) {
+                    if !self
+                        .accounts
+                        .iter()
+                        .any(|account| account.name == name && account.kind == kind)
+                    {
+                        self.accounts.push(AccountEntry {
+                            name,
+                            kind,
+                            password: args.get(1).and_then(Value::as_str).map(str::to_string),
+                        });
+                    }
+                    vec![Value::Bool(true)]
+                } else {
+                    vec![Value::Bool(false)]
+                }
+            }
+            "removeAccountAsUser" => {
+                let removed = read_account(args.get(1)).is_some_and(|(name, kind)| {
+                    let before = self.accounts.len();
+                    self.accounts
+                        .retain(|account| !(account.name == name && account.kind == kind));
+                    before != self.accounts.len()
+                });
+                if let Some(response) = args.first().and_then(Value::as_binder) {
+                    if let Some(delivery) = account_response_result(response, removed) {
+                        deliveries.push(delivery);
+                    }
+                }
+                Vec::new()
+            }
+            "removeAccountExplicitly" => {
+                let removed = read_account(args.first()).is_some_and(|(name, kind)| {
+                    let before = self.accounts.len();
+                    self.accounts
+                        .retain(|account| !(account.name == name && account.kind == kind));
+                    before != self.accounts.len()
+                });
+                vec![Value::Bool(removed)]
+            }
+            "someUserHasAccount" => {
+                let exists = read_account(args.first()).is_some_and(|(name, kind)| {
+                    self.accounts
+                        .iter()
+                        .any(|account| account.name == name && account.kind == kind)
+                });
+                vec![Value::Bool(exists)]
+            }
+            "accountAuthenticated" | "hasAccountAccess" => vec![Value::Bool(false)],
+            "setPassword" => {
+                if let Some((name, kind)) = read_account(args.first()) {
+                    if let Some(account) = self
+                        .accounts
+                        .iter_mut()
+                        .find(|account| account.name == name && account.kind == kind)
+                    {
+                        account.password = args.get(1).and_then(Value::as_str).map(str::to_string);
+                    }
+                }
+                Vec::new()
             }
             "invalidateAuthToken"
             | "setAuthToken"
-            | "setPassword"
             | "clearPassword"
             | "setUserData"
             | "registerAccountListener"
             | "unregisterAccountListener"
             | "onAccountAccessed" => Vec::new(),
-            // Adding/removing an account, and the callback-driven auth flows,
-            // mutate device state or need an authenticator UI ACOS does not
+            // Callback-driven auth flows need an authenticator UI ACOS does not
             // have. Report them instead of pretending.
             _ => return Err(unsupported(interface, method)),
         };
         Ok(CallResult {
             reply,
-            deliveries: Vec::new(),
+            deliveries,
         })
     }
 }

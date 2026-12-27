@@ -109,6 +109,41 @@ impl Config {
         self.is_default() && !set_elsewhere
     }
 
+    /// The BCP-47 locale tag of this configuration, or `None` when it has no
+    /// language qualifier. The tag matches AOSP `ResTable_config::getBcp47Locale`
+    /// for explicit script and region qualifiers.
+    #[must_use]
+    pub fn locale_tag(&self) -> Option<String> {
+        if self.language.is_empty() {
+            return None;
+        }
+        let mut tag = self.language.clone();
+        if self.raw.len() >= 40 {
+            let script = &self.raw[36..40];
+            if script.iter().all(|b| b.is_ascii_alphabetic()) {
+                tag.push('-');
+                for (index, byte) in script.iter().enumerate() {
+                    let ch = *byte as char;
+                    tag.push(if index == 0 {
+                        ch.to_ascii_uppercase()
+                    } else {
+                        ch.to_ascii_lowercase()
+                    });
+                }
+            }
+        }
+        if !self.country.is_empty() {
+            tag.push('-');
+            let region: String = if self.country.len() == 2 {
+                self.country.to_ascii_uppercase()
+            } else {
+                self.country.clone()
+            };
+            tag.push_str(&region);
+        }
+        Some(tag)
+    }
+
     /// A short label such as `""`, `"en"`, `"en-rUS"`, `"xxhdpi"`.
     pub fn label(&self) -> String {
         let mut parts = Vec::new();
@@ -311,6 +346,21 @@ impl ResourceTable {
             }
         }
         counts.into_iter().collect()
+    }
+
+    /// All distinct BCP-47 locale tags in the table's resource configurations.
+    pub fn locale_tags(&self) -> Vec<String> {
+        let mut tags = Vec::new();
+        for package in &self.packages {
+            for entry in &package.entries {
+                if let Some(tag) = entry.config.locale_tag() {
+                    if !tags.contains(&tag) {
+                        tags.push(tag);
+                    }
+                }
+            }
+        }
+        tags
     }
 
     /// Total number of entries across all packages.
@@ -578,21 +628,27 @@ fn parse_config(data: &[u8], at: usize, size: usize) -> Result<Config> {
     let c1 = buf[11];
     let density = u16::from_le_bytes([buf[14], buf[15]]);
     Ok(Config {
-        language: decode_locale_part(l0, l1),
-        country: decode_locale_part(c0, c1),
+        language: decode_locale_part(l0, l1, b'a'),
+        country: decode_locale_part(c0, c1, b'0'),
         density,
         raw,
     })
 }
 
-fn decode_locale_part(a: u8, b: u8) -> String {
+fn decode_locale_part(a: u8, b: u8, base: u8) -> String {
+    if a == 0 && b == 0 {
+        return String::new();
+    }
+    if a & 0x80 != 0 {
+        let first = base + (b & 0x1f);
+        let second = base + (((b & 0xe0) >> 5) | ((a & 0x03) << 3));
+        let third = base + ((a & 0x7c) >> 2);
+        return String::from_utf8_lossy(&[first, second, third]).into_owned();
+    }
     if a == 0 || b == 0 {
         return String::new();
     }
-    let mut s = String::new();
-    s.push(a as char);
-    s.push(b as char);
-    s
+    String::from_utf8_lossy(&[a, b]).into_owned()
 }
 
 fn read_utf16_fixed(data: &[u8], at: usize, units: usize) -> Result<String> {

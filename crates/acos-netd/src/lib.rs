@@ -9,6 +9,7 @@
 //! Everything is behind `ACOS_SPIKE_NET=1` until the module framework (MOD0)
 //! lands [`crate::spike_flag`]; the default stays **off**.
 
+pub mod egress;
 pub mod forward;
 pub mod plan;
 pub mod supervisor;
@@ -346,6 +347,13 @@ fn handle_with_fds(
             }
         }
         Request::GuestPort { session, port } => match r.guest_port(session, *port) {
+            Ok(socket) => Reply {
+                socket: Some(socket),
+                ..Reply::ok()
+            },
+            Err(e) => Reply::fail(e.code, e.message),
+        },
+        Request::SessionProxy { session } => match r.session_proxy(session) {
             Ok(socket) => Reply {
                 socket: Some(socket),
                 ..Reply::ok()

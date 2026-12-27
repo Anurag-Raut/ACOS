@@ -38,6 +38,8 @@ fn base_spec(root: &Path) -> SecondarySpec {
         app_label: (0, String::new()),
         activity_label: (0, String::new()),
         activity_target: String::new(),
+        shared_library_infos: String::new(),
+        shared_library_files: String::new(),
         out_dir: root.join("out"),
         run_root: root.join("run"),
     }

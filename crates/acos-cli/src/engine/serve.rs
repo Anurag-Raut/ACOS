@@ -2466,6 +2466,7 @@ impl ServeEngine {
                     object.insert("extra_apks".into(), extra_apks_json(session.extra_apks()));
                 }
                 label_frame(&mut result, &session);
+                warn_lost_effects(&mut result, &session);
                 label_timing(&mut result, &session, tool, started);
                 if tool == "acos_observe" && !include_frame {
                     if let Some(object) = result.as_object_mut() {
@@ -3328,6 +3329,23 @@ fn label_frame(result: &mut Value, session: &ArtSession) {
     }
 }
 
+/// Add one `RENDER_EFFECT_LOST` warning for each window whose picture lacks a
+/// `RenderEffect` or the shadow of a layer.
+fn warn_lost_effects(result: &mut Value, session: &ArtSession) {
+    for window in session.windows_with_lost_effects() {
+        let warning = json!({
+            "code": "RENDER_EFFECT_LOST",
+            "message": acos_protocol::ui::LOST_EFFECT_MESSAGE,
+            "window": window.label,
+            "window_id": window.id,
+        });
+        match result.get_mut("warnings").and_then(Value::as_array_mut) {
+            Some(warnings) => warnings.push(warning),
+            None => result["warnings"] = json!([warning]),
+        }
+    }
+}
+
 /// Per-phase timers for one verb (W55).
 ///
 /// `total_ms` is what the caller waited; the phase fields come from the
@@ -3665,6 +3683,7 @@ fn launch_reply(
             }
         }
     }
+    warn_lost_effects(&mut result, session);
     label_timing(&mut result, session, "acos_launch", started);
     if args.get("full").and_then(Value::as_bool).unwrap_or(false) {
         result["full_tree"] = json!(true);

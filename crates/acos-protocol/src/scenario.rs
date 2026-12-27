@@ -1441,6 +1441,10 @@ pub struct DevServerStep {
     /// app fetches its bundle during `Application.onCreate`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expose_to_guest: Option<bool>,
+    /// `start`: additional host TCP ports to open in the relay's
+    /// **host-loopback opt-in** before the guest exists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expose_ports: Vec<u16>,
     /// `edit`: file inside the project copy (relative, no `..`, not `node_modules`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
@@ -1996,6 +2000,12 @@ fn validate_dev_server(
         v,
         "expose_to_guest",
         dev.expose_to_guest.is_some() && !is(DevServerOp::Start),
+        "op `start`",
+    );
+    stray(
+        v,
+        "expose_ports",
+        !dev.expose_ports.is_empty() && !is(DevServerOp::Start),
         "op `start`",
     );
     stray(

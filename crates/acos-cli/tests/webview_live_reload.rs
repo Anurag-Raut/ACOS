@@ -399,7 +399,7 @@ impl Broker {
             .arg("--cache")
             .arg(cache)
             .arg("--idle-shutdown-secs")
-            .arg("5")
+            .arg("120")
             .env_remove("ACOS_WEBVIEW_GATE")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -453,7 +453,203 @@ impl Drop for Scratch {
     }
 }
 
-fn scenario_yaml(name: &str, apk: &Path, steps: &str) -> String {
+struct Setup {
+    acos: PathBuf,
+    probe_apk: PathBuf,
+    env: Vec<(String, String)>,
+    netd: NetdGuard,
+    _broker: Broker,
+    _sockets: common::ShortSocketDir,
+    _netd_state: common::ShortSocketDir,
+    scratch: Scratch,
+}
+
+impl Setup {
+    fn new(tag: &str) -> Setup {
+        let root = repo_root();
+        let acos = PathBuf::from(env!("CARGO_BIN_EXE_acos"));
+        let target_dir = acos.parent().expect("acos parent").to_path_buf();
+        let art = resolve_file("ACOS_ART_BIN", target_dir.join("acos-art"), "acos-art binary");
+        let broker_bin = resolve_file(
+            "ACOS_WEBVIEW_BIN",
+            target_dir.join("acos-webview"),
+            "acos-webview broker binary",
+        );
+        let netd_bin = resolve_file(
+            "ACOS_NETD_BIN",
+            target_dir.join("acos-netd"),
+            "acos-netd binary",
+        );
+        let probe_apk = resolve_file(
+            "ACOS_WEBVIEW_PROBE_APK",
+            root.join("fixtures/build/apps/webview-probe.apk"),
+            "webview-probe APK",
+        );
+        let provider_apk = resolve_file(
+            "ACOS_WEBVIEW_PROVIDER_APK",
+            root.join("fixtures/build/apps/webview-provider.apk"),
+            "webview-provider APK",
+        );
+        let webview_cache = std::env::var_os("ACOS_WEBVIEW_CACHE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.join(".cache/webview"));
+        assert!(
+            webview_cache.is_dir(),
+            "missing shared WebView engine cache: {}",
+            webview_cache.display()
+        );
+        let font_dir = std::env::var_os("ACOS_FONT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.join(".cache/boot/android-34/fonts"));
+        assert!(
+            font_dir.is_dir(),
+            "missing Android font directory: {}",
+            font_dir.display()
+        );
+        let scratch = Scratch::new(tag);
+        let sockets = common::ShortSocketDir::new("wvlive");
+        let netd_state = common::ShortSocketDir::new("wvnetd");
+        let runtime = sockets.dir().to_path_buf();
+        let session_socket = sockets.socket("session.sock");
+        let broker_socket = sockets.socket("broker.sock");
+        let broker = Broker::start(
+            &broker_bin,
+            &broker_socket,
+            &webview_cache,
+            &scratch.root.join("broker.log"),
+        );
+        std::env::set_var("ACOS_NETD_STATE", netd_state.dir());
+        std::env::set_var("ACOS_NETD_BIN", &netd_bin);
+        let netd = NetdGuard::start();
+        let env = vec![
+            ("ACOS_ART_BIN".to_string(), art.display().to_string()),
+            (
+                "ACOS_WEBVIEW_BIN".to_string(),
+                broker_bin.display().to_string(),
+            ),
+            (
+                "ACOS_WEBVIEW_PROVIDER_APK".to_string(),
+                provider_apk.display().to_string(),
+            ),
+            (
+                "ACOS_WEBVIEW_CACHE".to_string(),
+                webview_cache.display().to_string(),
+            ),
+            (
+                "ACOS_WEBVIEW_BROKER_SOCKET".to_string(),
+                broker_socket.display().to_string(),
+            ),
+            ("ACOS_WEBVIEW_GATE".to_string(), "1".to_string()),
+            ("ACOS_WEBVIEW_SCOPE".to_string(), "0".to_string()),
+            ("ACOS_FONT_DIR".to_string(), font_dir.display().to_string()),
+            (
+                "ACOS_RUNTIME_DIR".to_string(),
+                runtime.display().to_string(),
+            ),
+            (
+                "ACOS_CACHE_DIR".to_string(),
+                scratch.root.join("cache").display().to_string(),
+            ),
+            (
+                "ACOS_SESSION_SOCKET".to_string(),
+                session_socket.display().to_string(),
+            ),
+            (
+                "ACOS_NETD_STATE".to_string(),
+                netd_state.dir().display().to_string(),
+            ),
+            ("ACOS_NETD_BIN".to_string(), netd_bin.display().to_string()),
+            ("ACOS_NO_DAEMON".to_string(), "1".to_string()),
+        ];
+        Setup {
+            acos,
+            probe_apk,
+            env,
+            netd,
+            _broker: broker,
+            _sockets: sockets,
+            _netd_state: netd_state,
+            scratch,
+        }
+    }
+
+    fn verify(&self, name: &str, network: &str, steps: &str) -> Value {
+        let scenario_path = self.scratch.root.join(format!("{name}.yaml"));
+        fs::write(
+            &scenario_path,
+            scenario_yaml(name, &self.probe_apk, network, steps),
+        )
+        .expect("write scenario");
+        let artifacts = self.scratch.root.join(format!("{name}-artifacts"));
+        run_verify(
+            &self.acos,
+            &scenario_path,
+            &self.probe_apk,
+            &artifacts,
+            &self.env,
+        )
+    }
+}
+
+struct HostCounter {
+    port: u16,
+    connections: Arc<Mutex<u32>>,
+    stop: Arc<AtomicBool>,
+    accept: Option<JoinHandle<()>>,
+}
+
+impl HostCounter {
+    fn start() -> HostCounter {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind host counter");
+        let port = listener.local_addr().expect("host counter addr").port();
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking host counter");
+        let connections = Arc::new(Mutex::new(0u32));
+        let stop = Arc::new(AtomicBool::new(false));
+        let accept_connections = Arc::clone(&connections);
+        let accept_stop = Arc::clone(&stop);
+        let accept = thread::spawn(move || {
+            while !accept_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        *accept_connections.lock().expect("host counter") += 1;
+                        drop(stream);
+                    }
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        HostCounter {
+            port,
+            connections,
+            stop,
+            accept: Some(accept),
+        }
+    }
+
+    fn port(&self) -> u16 {
+        self.port
+    }
+
+    fn connections(&self) -> u32 {
+        *self.connections.lock().expect("host counter")
+    }
+}
+
+impl Drop for HostCounter {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.accept.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn scenario_yaml(name: &str, apk: &Path, network: &str, steps: &str) -> String {
     format!(
         r#"version: 1
 name: {name}
@@ -464,7 +660,7 @@ api_level: 34
 isolation: process
 services:
   - id: network
-    profile: real
+    profile: {network}
   - id: webview
     profile: real
 display:
@@ -491,13 +687,13 @@ fn run_verify(
     scenario: &Path,
     apk: &Path,
     artifacts: &Path,
-    env: &[(&str, String)],
+    env: &[(String, String)],
 ) -> Value {
     let output = std::process::Command::new(acos)
         .env_remove("ACOS_SESSION_SOCKET")
         .env_remove("ACOS_HOME")
         .env_remove("ACOS_ART_ZYGOTE")
-        .envs(env.iter().map(|(key, value)| (*key, value.as_str())))
+        .envs(env.iter().map(|(key, value)| (key.as_str(), value.as_str())))
         .args([
             "verify",
             "--scenario",
@@ -530,98 +726,43 @@ fn run_verify(
     verdict
 }
 
+fn guest_ws_steps(port: u16, tag: &str) -> String {
+    format!(
+        r#"  - launch:
+      activity: dev.acos.fixtures.webview/.MainActivity
+      extras: {{arm: guest-ws, port: {port}, tag: "{tag}"}}
+      clear_state: true
+  - assert_text:
+      selector: {{id: status}}
+      text: {{contains: "loop server listening port={port} tag={tag}"}}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {{id: status}}
+      text: {{contains: "live report ws open tag={tag}"}}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {{id: status}}
+      text: {{contains: "live report ws message hello:{tag}"}}
+      timeout_ms: 20000
+  - assert_no_crash: {{}}
+"#
+    )
+}
+
 #[test]
 #[ignore = "boots a real ART guest and Chromium; run under tools/guard/guarded.sh"]
 fn webview_live_reload_and_hostport_isolation() {
-    let root = repo_root();
-    let acos = PathBuf::from(env!("CARGO_BIN_EXE_acos"));
-    let target_dir = acos.parent().expect("acos parent").to_path_buf();
-    let art = resolve_file("ACOS_ART_BIN", target_dir.join("acos-art"), "acos-art binary");
-    let broker_bin = resolve_file(
-        "ACOS_WEBVIEW_BIN",
-        target_dir.join("acos-webview"),
-        "acos-webview broker binary",
-    );
-    let netd_bin = resolve_file(
-        "ACOS_NETD_BIN",
-        target_dir.join("acos-netd"),
-        "acos-netd binary",
-    );
-    let probe_apk = resolve_file(
-        "ACOS_WEBVIEW_PROBE_APK",
-        root.join("fixtures/build/apps/webview-probe.apk"),
-        "webview-probe APK",
-    );
-    let provider_apk = resolve_file(
-        "ACOS_WEBVIEW_PROVIDER_APK",
-        root.join("fixtures/build/apps/webview-provider.apk"),
-        "webview-provider APK",
-    );
-    let webview_cache = std::env::var_os("ACOS_WEBVIEW_CACHE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root.join(".cache/webview"));
-    assert!(
-        webview_cache.is_dir(),
-        "missing shared WebView engine cache: {}",
-        webview_cache.display()
-    );
-    let font_dir = std::env::var_os("ACOS_FONT_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root.join(".cache/boot/android-34/fonts"));
-    assert!(
-        font_dir.is_dir(),
-        "missing Android font directory: {}",
-        font_dir.display()
-    );
-
-    let scratch = Scratch::new("webview-live-reload");
-    let sockets = common::ShortSocketDir::new("wvlive");
-    let netd_state = common::ShortSocketDir::new("wvnetd");
-    let runtime = sockets.dir().to_path_buf();
-    let session_socket = sockets.socket("session.sock");
-    let broker_socket = sockets.socket("broker.sock");
-    let _broker = Broker::start(
-        &broker_bin,
-        &broker_socket,
-        &webview_cache,
-        &scratch.root.join("broker.log"),
-    );
-    std::env::set_var("ACOS_NETD_STATE", netd_state.dir());
-    std::env::set_var("ACOS_NETD_BIN", &netd_bin);
-
-    let server = LiveServer::start();
-    let port = server.port;
-    let mut netd = NetdGuard::start();
-    netd.client().host_port(port, true, None).expect("open host port");
-
-    let env = vec![
-        ("ACOS_ART_BIN", art.display().to_string()),
-        ("ACOS_WEBVIEW_BIN", broker_bin.display().to_string()),
-        (
-            "ACOS_WEBVIEW_PROVIDER_APK",
-            provider_apk.display().to_string(),
-        ),
-        ("ACOS_WEBVIEW_CACHE", webview_cache.display().to_string()),
-        (
-            "ACOS_WEBVIEW_BROKER_SOCKET",
-            broker_socket.display().to_string(),
-        ),
-        ("ACOS_WEBVIEW_GATE", "1".to_string()),
-        ("ACOS_WEBVIEW_SCOPE", "0".to_string()),
-        ("ACOS_FONT_DIR", font_dir.display().to_string()),
-        ("ACOS_RUNTIME_DIR", runtime.display().to_string()),
-        ("ACOS_CACHE_DIR", scratch.root.join("cache").display().to_string()),
-        (
-            "ACOS_SESSION_SOCKET",
-            session_socket.display().to_string(),
-        ),
-        ("ACOS_NETD_STATE", netd_state.dir().display().to_string()),
-        ("ACOS_NETD_BIN", netd_bin.display().to_string()),
-        ("ACOS_NO_DAEMON", "1".to_string()),
-    ];
-
-    let positive_steps = format!(
-        r#"  - launch:
+    let mut setup = Setup::new("webview-live-reload");
+    for profile in ["real", "off"] {
+        let server = LiveServer::start();
+        let port = server.port;
+        setup
+            .netd
+            .client()
+            .host_port(port, true, None)
+            .expect("open host port");
+        let positive_steps = format!(
+            r#"  - launch:
       activity: dev.acos.fixtures.webview/.MainActivity
       extras: {{arm: live-reload, url: "http://127.0.0.1:{port}/"}}
       clear_state: true
@@ -639,22 +780,19 @@ fn webview_live_reload_and_hostport_isolation() {
       timeout_ms: 20000
   - assert_no_crash: {{}}
 "#
-    );
-    let positive_scenario = scratch.root.join("positive.yaml");
-    fs::write(
-        &positive_scenario,
-        scenario_yaml("webview-live-reload", &probe_apk, &positive_steps),
-    )
-    .expect("write positive scenario");
-    let positive_artifacts = scratch.root.join("positive-artifacts");
-    run_verify(&acos, &positive_scenario, &probe_apk, &positive_artifacts, &env);
-    assert_eq!(server.page_requests(), 1, "page must load once");
-    assert_eq!(server.ws_connections(), 1, "one WebSocket connection");
-    assert!(server.done(), "CSS and JS updates must be applied");
+        );
+        setup.verify(&format!("positive-{profile}"), profile, &positive_steps);
+        assert_eq!(server.page_requests(), 1, "{profile}: page must load once");
+        assert_eq!(server.ws_connections(), 1, "{profile}: one WebSocket connection");
+        assert!(server.done(), "{profile}: CSS and JS updates must be applied");
 
-    netd.client().host_port(port, false, None).expect("close host port");
-    let negative_steps = format!(
-        r#"  - launch:
+        setup
+            .netd
+            .client()
+            .host_port(port, false, None)
+            .expect("close host port");
+        let negative_steps = format!(
+            r#"  - launch:
       activity: dev.acos.fixtures.webview/.MainActivity
       extras: {{arm: live-reload, url: "http://127.0.0.1:{port}/"}}
       clear_state: true
@@ -667,27 +805,133 @@ fn webview_live_reload_and_hostport_isolation() {
       timeout_ms: 5000
   - assert_no_crash: {{}}
 "#
-    );
-    let negative_scenario = scratch.root.join("negative.yaml");
+        );
+        setup.verify(&format!("negative-{profile}"), profile, &negative_steps);
+        assert_eq!(
+            server.page_requests(),
+            1,
+            "{profile}: closed host port must not load the page"
+        );
+        assert_eq!(
+            server.ws_connections(),
+            1,
+            "{profile}: closed host port must not open a WebSocket"
+        );
+    }
+}
+
+#[test]
+#[ignore = "boots a real ART guest and Chromium; run under tools/guard/guarded.sh"]
+fn page_loopback_talks_to_guest_not_host() {
+    let setup = Setup::new("webview-loopback");
+    for profile in ["off", "real"] {
+        let host = HostCounter::start();
+        let port = host.port();
+        let steps = guest_ws_steps(port, "alpha");
+        setup.verify(&format!("guest-{profile}"), profile, &steps);
+        assert_eq!(
+            host.connections(),
+            0,
+            "{profile}: page loopback must not reach the Host server"
+        );
+    }
+}
+
+#[test]
+#[ignore = "boots two real ART guests and Chromium; run under tools/guard/guarded.sh"]
+fn concurrent_sessions_reach_own_guest_loopback() {
+    let setup = Setup::new("webview-loopback-pair");
+    let host = HostCounter::start();
+    let port = host.port();
+    let dir_a = common::ShortSocketDir::new("wvpair-a");
+    let dir_b = common::ShortSocketDir::new("wvpair-b");
+    let mut env_a = setup.env.clone();
+    let mut env_b = setup.env.clone();
+    for (env, dir, tag) in [(&mut env_a, &dir_a, "a"), (&mut env_b, &dir_b, "b")] {
+        let set = |env: &mut Vec<(String, String)>, key: &str, value: String| {
+            if let Some(entry) = env.iter_mut().find(|(k, _)| k == key) {
+                entry.1 = value;
+            } else {
+                env.push((key.to_string(), value));
+            }
+        };
+        set(
+            env,
+            "ACOS_SESSION_SOCKET",
+            dir.socket("session.sock").display().to_string(),
+        );
+        set(env, "ACOS_RUNTIME_DIR", dir.dir().display().to_string());
+        set(
+            env,
+            "ACOS_CACHE_DIR",
+            setup.scratch.root.join(format!("pair-{tag}")).join("cache").display().to_string(),
+        );
+    }
+    let alpha_scenario = setup.scratch.root.join("pair-alpha.yaml");
+    let beta_scenario = setup.scratch.root.join("pair-beta.yaml");
     fs::write(
-        &negative_scenario,
+        &alpha_scenario,
         scenario_yaml(
-            "webview-live-reload-negative",
-            &probe_apk,
-            &negative_steps,
+            "pair-alpha",
+            &setup.probe_apk,
+            "off",
+            &guest_ws_steps(port, "alpha"),
         ),
     )
-    .expect("write negative scenario");
-    let negative_artifacts = scratch.root.join("negative-artifacts");
-    run_verify(&acos, &negative_scenario, &probe_apk, &negative_artifacts, &env);
+    .expect("write alpha scenario");
+    fs::write(
+        &beta_scenario,
+        scenario_yaml(
+            "pair-beta",
+            &setup.probe_apk,
+            "real",
+            &guest_ws_steps(port, "beta"),
+        ),
+    )
+    .expect("write beta scenario");
+    let acos_a = setup.acos.clone();
+    let acos_b = setup.acos.clone();
+    let apk_a = setup.probe_apk.clone();
+    let apk_b = setup.probe_apk.clone();
+    let artifacts_a = setup.scratch.root.join("pair-alpha-artifacts");
+    let artifacts_b = setup.scratch.root.join("pair-beta-artifacts");
+    let handle_a = thread::spawn(move || {
+        run_verify(&acos_a, &alpha_scenario, &apk_a, &artifacts_a, &env_a)
+    });
+    let handle_b = thread::spawn(move || {
+        run_verify(&acos_b, &beta_scenario, &apk_b, &artifacts_b, &env_b)
+    });
+    handle_a.join().expect("alpha session");
+    handle_b.join().expect("beta session");
     assert_eq!(
-        server.page_requests(),
-        1,
-        "closed host port must not load the page"
+        host.connections(),
+        0,
+        "concurrent page loopback must not reach the Host server"
     );
-    assert_eq!(
-        server.ws_connections(),
-        1,
-        "closed host port must not open a WebSocket"
-    );
+}
+
+#[test]
+#[ignore = "boots a real ART guest and Chromium; run under tools/guard/guarded.sh"]
+fn page_dns_follows_session_offline_fault() {
+    let setup = Setup::new("webview-dns-offline");
+    let steps = r#"  - launch:
+      activity: dev.acos.fixtures.webview/.MainActivity
+      extras: {arm: live-reload, url: "http://example.com/", defer: true}
+      clear_state: true
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "L laid out"}
+      timeout_ms: 20000
+  - service_ctl:
+      module: network
+      op: offline
+  - tap:
+      selector: {id: go}
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "live error url=http://example.com/ code=-2 message=net::ERR_NAME_NOT_RESOLVED"}
+      timeout_ms: 20000
+  - assert_no_crash: {}
+"#;
+    setup.verify("offline", "real", steps);
 }

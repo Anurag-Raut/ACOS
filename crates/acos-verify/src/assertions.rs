@@ -897,6 +897,7 @@ mod tests {
                 focus: true,
                 touchable: true,
                 renderer_fallback: false,
+                render_nodes: String::new(),
             },
             acos_protocol::ui::WindowInfo {
                 id: "bb".into(),
@@ -908,6 +909,7 @@ mod tests {
                 focus: false,
                 touchable: true,
                 renderer_fallback: false,
+                render_nodes: String::new(),
             },
             acos_protocol::ui::WindowInfo {
                 id: "cc".into(),
@@ -919,6 +921,7 @@ mod tests {
                 focus: false,
                 touchable: false,
                 renderer_fallback: false,
+                render_nodes: String::new(),
             },
         ];
         obs

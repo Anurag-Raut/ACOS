@@ -263,6 +263,22 @@ pub static SPECS: &[ParcelableSpec] = &[
         verification: Verification::Full,
     },
     ParcelableSpec {
+        class: "android.content.pm.SharedLibraryInfo",
+        fields: &[
+            FieldOp::Str8,                                              // path
+            FieldOp::Str8,                                              // packageName
+            FieldOp::Cond(&[FieldOp::String8Array]),                    // codePaths
+            FieldOp::Str8,                                              // name
+            FieldOp::Long,                                              // version
+            FieldOp::Int,                                               // type
+            FieldOp::Named("android.content.pm.VersionedPackage"),      // declaringPackage
+            FieldOp::ValueList,                                         // dependentPackages
+            FieldOp::TypedList("android.content.pm.SharedLibraryInfo"), // dependencies
+            FieldOp::Bool,                                              // isNative
+        ],
+        verification: Verification::Curated,
+    },
+    ParcelableSpec {
         class: "android.content.pm.PackageItemInfo",
         fields: &[
             FieldOp::Str8,         // name
@@ -1586,6 +1602,25 @@ pub static SPECS: &[ParcelableSpec] = &[
     ParcelableSpec {
         class: "com.android.internal.app.MessageSamplingConfig",
         fields: &[FieldOp::Int, FieldOp::Int, FieldOp::Long],
+        verification: Verification::Full,
+    },
+    ParcelableSpec {
+        class: "android.content.SyncAdapterType",
+        fields: &[
+            FieldOp::Str16,
+            FieldOp::Str16,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Str16,
+            FieldOp::Str16,
+        ],
+        verification: Verification::Curated,
+    },
+    ParcelableSpec {
+        class: "android.accounts.Account",
+        fields: &[FieldOp::Str16, FieldOp::Str16, FieldOp::Str16],
         verification: Verification::Full,
     },
     ParcelableSpec {
