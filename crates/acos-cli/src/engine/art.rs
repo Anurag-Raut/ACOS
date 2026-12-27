@@ -6274,6 +6274,9 @@ impl ArtSession {
                 .is_some_and(|frame| frame.tree.windows.is_empty() && frame.tree.nodes.is_empty())
     }
 
+    /// Traverse until the content is stable or `timeout_ms` is spent. A last
+    /// traversal that the end of the budget cut short is a content timeout, not a
+    /// harness failure.
     fn content_settle_loop(
         &mut self,
         window: &mut acos_verify::settle::ContentProbeWindow,
@@ -6290,7 +6293,17 @@ impl ArtSession {
             let remaining = timeout_ms.saturating_sub(started.elapsed().as_millis() as u64);
             self.settle_timeout_ms = Some(remaining.clamp(50, 750));
             self.next_min_probe_seq = Some(window.next_floor());
-            self.request_tree_with("fast", false)?;
+            if let Err(error) = self.request_tree_with("fast", false) {
+                let spent = started.elapsed().as_millis() as u64 >= timeout_ms;
+                if spent && super::is_no_fresh_tree(&error) {
+                    return Err(self.content_timeout(
+                        window,
+                        started,
+                        acos_verify::settle::CONTENT_NOT_STABLE,
+                    ));
+                }
+                return Err(error);
+            }
             let probe_seq = self.last_reply_probe_seq;
             let tree = self.require_cached_tree()?;
             let signature = content_signature(&tree);

@@ -29,7 +29,10 @@ public final class WindowsActivity extends Activity {
         status.setFitsSystemWindows(true);
         status.setTextSize(24);
         status.setText("Start");
-        status.setOnClickListener(v -> open(0));
+        status.setOnClickListener(v -> {
+            status.setText("Running");
+            open(0);
+        });
         setContentView(status);
     }
 
