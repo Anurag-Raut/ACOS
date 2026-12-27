@@ -558,6 +558,53 @@ fn auto_network_spec(
     Some(spec)
 }
 
+fn webview_network_policy(
+    specs: &[acos_services::module::ModuleSpec],
+) -> acos_webview::NetworkPolicy {
+    use acos_webview::{NetworkMode, NetworkPolicy};
+    let mode = if network_real_requested(specs) {
+        NetworkMode::Real
+    } else {
+        NetworkMode::Off
+    };
+    let mut block = Vec::new();
+    for spec in specs {
+        if spec.id != acos_services::modules::network::MODULE_ID {
+            continue;
+        }
+        if let Ok(rules) = acos_services::modules::network::parse_config(&spec.config) {
+            for rule in rules {
+                if !block.contains(&rule) {
+                    block.push(rule);
+                }
+            }
+        }
+    }
+    NetworkPolicy {
+        mode,
+        block,
+        egress: None,
+    }
+}
+
+fn request_session_egress(session_id: Option<&str>) -> Option<PathBuf> {
+    let id = session_id?;
+    let name = crate::spike_net::net_session_name(id);
+    let result = acos_netd::client::Client::connect()
+        .and_then(|client| client.with_io_timeout(Duration::from_secs(15)))
+        .and_then(|mut client| client.session_proxy(&name));
+    match result {
+        Ok(path) => Some(PathBuf::from(path)),
+        Err(error) => {
+            eprintln!(
+                "acos-art: launch: WebView session egress unavailable for {name}: {}",
+                error.message
+            );
+            None
+        }
+    }
+}
+
 fn network_unavailable_reason(zygote: bool) -> Option<String> {
     if zygote {
         return Some("the persistent Host Zygote has no network".to_string());
@@ -2560,12 +2607,17 @@ pub(crate) fn launch_session(
     // pays a socket node and a thread — measured, not assumed
     // (`results/handoff/WV5b/REPORT.md` §3). WV8: and a session without the
     // module pays nothing at all: the gate is the module's.
+    let webview_network = webview_real.then(|| webview_network_policy(&module_specs));
     let webview_gate = if webview_real {
-        crate::webview_socket::start_gate(
+        let gate = crate::webview_socket::start_gate(
             &webview_socket_dir,
             run.path(),
             Some(out.join("unsupported.jsonl")),
-        )?
+        )?;
+        if let (Some(gate), Some(policy)) = (&gate, &webview_network) {
+            gate.set_pending_network(Some(policy.clone()));
+        }
+        gate
     } else {
         None
     };
@@ -4795,6 +4847,13 @@ pub(crate) fn launch_session(
         pid
     };
     crate::stage("guest-spawned");
+    if let (Some(gate), Some(policy)) = (&webview_gate, &webview_network) {
+        let mut policy = policy.clone();
+        if policy.mode == acos_webview::NetworkMode::Real {
+            policy.egress = request_session_egress(net_session_id.as_deref());
+        }
+        gate.set_network(Some(policy));
+    }
     // Bounded capture (R1): a guest that loops on printf costs at most the cap.
     let cap = stream_cap_from_env();
     let (otx, orx) = mpsc::channel::<(u8, TailBuffer)>();

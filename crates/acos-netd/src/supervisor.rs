@@ -79,6 +79,9 @@ struct Session {
     /// Guest-port forwarders for `adb forward tcp:N tcp:M`: a Host Unix socket
     /// (path) dialing `127.0.0.1:<port>` from inside the session netns.
     guest_forwards: Vec<(u16, Child, PathBuf)>,
+    /// The session's egress helper: dials TCP from inside the session netns and
+    /// listens on a Host Unix socket.
+    egress: Option<(Child, PathBuf)>,
     join_token: Option<String>,
 }
 
@@ -697,6 +700,7 @@ impl Relay {
             cgroup: cgroup.clone(),
             forwards: Vec::new(),
             guest_forwards: Vec::new(),
+            egress: None,
             join_token: Some(join_token.clone()),
         };
         // `Command::spawn` returns after `exec`, not after the child has
@@ -790,6 +794,7 @@ impl Relay {
             let _ = fwd.wait();
         }
         stop_guest_forwarders(s);
+        stop_egress(s);
         for r in std::mem::take(&mut s.rules) {
             let inverse = invert_rule(&r);
             if let Err(e) = self.fabric_run(&inverse) {
@@ -977,6 +982,7 @@ impl Relay {
             cgroup: cgroup.clone(),
             forwards: Vec::new(),
             guest_forwards: Vec::new(),
+            egress: None,
             join_token: None,
         };
         let info = self.info_for(&session_state);
@@ -1028,6 +1034,7 @@ impl Relay {
             cgroup: None,
             forwards: Vec::new(),
             guest_forwards: Vec::new(),
+            egress: None,
             join_token: None,
         };
         let info = s.info();
@@ -1089,6 +1096,7 @@ impl Relay {
             });
         };
         if s.joined_to.is_some() {
+            stop_egress(&mut s);
             if let Some(pgid) = s.pgid.take() {
                 kill_process_group(pgid);
             }
@@ -1121,6 +1129,7 @@ impl Relay {
             let _ = fwd.wait();
         }
         stop_guest_forwarders(&mut s);
+        stop_egress(&mut s);
         for r in std::mem::take(&mut s.rules) {
             let inverse = invert_rule(&r);
             cmds.push(inverse);
@@ -1534,6 +1543,56 @@ impl Relay {
         Ok(socket)
     }
 
+    /// Start (or reuse) the session's Host Unix socket that dials TCP from
+    /// inside the session netns. The helper dies with the session.
+    pub fn session_proxy(&mut self, session: &str) -> Result<String, ProtoError> {
+        self.require_up()?;
+        let (pid, idx, name) = {
+            let s = self.session_mut(session)?;
+            if let Some((_, path)) = &s.egress {
+                return Ok(path.to_string_lossy().into_owned());
+            }
+            if let Some(target) = s.joined_to.as_deref() {
+                return Err(ProtoError {
+                    code: ErrorCode::Invalid,
+                    message: format!("session {session} is joined to {target}"),
+                });
+            }
+            let pid = s.pid.filter(|p| pid_alive(*p)).ok_or_else(|| ProtoError {
+                code: ErrorCode::NetworkUnavailable,
+                message: format!("session {} has no running guest to join", s.name),
+            })?;
+            (pid, s.net.idx, s.name.clone())
+        };
+        let exe = own_binary();
+        let path = self.state_dir.join(format!("egress-{idx}.sock"));
+        let ready = self.state_dir.join(format!("egress-{idx}.ready"));
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.state_dir.join("egress.log"))
+            .map_err(io_err)?;
+        let args = vec![
+            "egress".to_string(),
+            "--listen".to_string(),
+            path.display().to_string(),
+        ];
+        let child = spawn_in_netns(
+            pid,
+            &name,
+            &exe,
+            &args,
+            &ready,
+            log,
+            &format!("the session egress helper for {session}"),
+        )?;
+        let socket = path.to_string_lossy().into_owned();
+        let s = self.session_mut(session)?;
+        s.egress = Some((child, path));
+        self.log(&format!("session egress {session} socket {socket}"));
+        Ok(socket)
+    }
+
     /// Apply the relay's own host-port opt-ins to one session at attach.
     ///
     /// The gate ([`plan::hostport_default_rules`]) is installed with the veth, so
@@ -1778,6 +1837,14 @@ fn stop_forwarder(s: &mut Session, port: u16) {
 /// Stop every guest-port forwarder of a session and remove its socket files.
 fn stop_guest_forwarders(s: &mut Session) {
     for (_, mut child, path) in s.guest_forwards.drain(..) {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn stop_egress(s: &mut Session) {
+    if let Some((mut child, path)) = s.egress.take() {
         let _ = child.kill();
         let _ = child.wait();
         let _ = std::fs::remove_file(path);
@@ -2240,6 +2307,7 @@ mod tests {
             cgroup: None,
             forwards: Vec::new(),
             guest_forwards: Vec::new(),
+            egress: None,
             join_token: None,
         }
     }

@@ -1576,10 +1576,11 @@ never ships or enables these APKs, and no default Session reads the microG cache
   attached, in both directions for launch and live attach (`attach`/`attach_live`), before
   APK inspection or state mutation. It rejects multiple `gms: microg` entries, any other
   `gms` profile in the same Session in either order, and any `microg` config or FCM token.
-  **This rule does not cover `webview`:** an attached `webview` still uses the Host network,
-  so an app in a `gms: microg` Session can reach the Internet through a WebView. `webview`
-  attaches automatically when the app needs it. Set it to `off` if the Session must have no
-  Internet path.
+  An attached `webview` follows the Session network rules: `network: off` blocks
+  non-loopback page requests and WebSocket handshakes (and WebRTC UDP), `network: real`
+  routes them through the Session network namespace, and the `network` deny list blocks
+  matching hosts for HTTP(S), WebSocket and DNS. `webview` attaches automatically when the
+  app needs it; in a `gms: microg` Session it runs offline with only loopback allowed.
 - **Identity before activation:** ACOS inspects both APKs before host mutation: exact
   package pair, version floor (`252432036` / `84022636`), full v2 signature verification
   against the pinned release signer, and approved `fake-signature` metadata resolved from
@@ -2693,10 +2694,29 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   socket. With `network: real` and the host port closed, the request fails with
   `net::ERR_CONNECTION_REFUSED` (no fallback to the Host engine network). When
   the `network` module is off (only `lo` is up), a failed guest connect returns
-  `action: continue` so the engine fetches the loopback URL directly. The
-  WebSocket handshake still uses the engine's Host network, not the guest
-  host-port path. Without this flag the broker lets the engine request loopback
-  URLs directly.
+  `action: continue` so the engine fetches the loopback URL directly. Without
+  this flag the broker lets the engine request loopback URLs directly.
+
+  A WebView page follows the Session network rules for HTTP(S), WebSocket and
+  DNS: the shared broker runs a per-Session SOCKS5 proxy and gives every
+  Session Chromium context its own `proxyServer` (`Target.createBrowserContext`)
+  and `proxyBypassList`. With `network: off`, non-loopback connections fail
+  before connect (the page gets an `error` event) and the Session's
+  `unsupported.jsonl` gets a `kind: webview_network_block` record; loopback
+  (`localhost`, `127.0.0.0/8`, `::1`) stays allowed and uses the provider
+  loopback intercept as before. A `network` deny-list entry (exact host or
+  `*.` wildcard) blocks matching hosts before resolution with reason
+  `block_list`. With `network: real`, the proxy resolves names and connects
+  through the per-Session egress helper inside the Session network namespace;
+  a missing helper fails closed with reason `egress_unavailable`. WebRTC
+  non-proxied UDP is disabled in the engine
+  (`--force-webrtc-ip-handling-policy=disable_non_proxied_udp`); UDP
+  association attempts are refused and recorded with reason `webrtc_udp`.
+  Two Sessions on one engine keep separate proxies and rules. Broker attach
+  lines without a `network` field (older callers) stay unrestricted. DNS
+  queries are never made for a blocked host; with `network: real` names resolve
+  through the Host resolver before the helper dials the address in the Session
+  namespace.
 
   A WebView page that changes DOM, CSS or JS without a guest frame post (for
   example a dev-server WebSocket live reload) reports a `damage` WebAPI event

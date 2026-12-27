@@ -169,6 +169,9 @@ pub enum Request {
     /// netns (`adb forward tcp:N tcp:M`). Idempotent per session and port; the
     /// forwarder dies with the session. The reply carries its socket path.
     GuestPort { session: String, port: u16 },
+    /// The session's egress helper: a Host Unix socket that dials TCP from
+    /// inside the session netns. The reply carries its socket path.
+    SessionProxy { session: String },
     /// Kill `pasta`. Without `hold` the supervisor restarts it on the next tick
     /// (the sessions recover). With `hold` the relay stays down until
     /// [`Request::Up`], which is how the fail-closed branch is proved without a
