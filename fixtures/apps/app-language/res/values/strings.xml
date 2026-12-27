@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">App Language</string>
+    <string name="greeting">Hello</string>
+    <string name="btn_de">German</string>
+    <string name="btn_ar">Arabic</string>
+    <string name="btn_system">System</string>
+</resources>

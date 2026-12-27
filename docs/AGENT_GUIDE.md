@@ -775,7 +775,7 @@ A step is a **one-key map**. Valid keys:
 | `assert_region` | `x`, `y`, `w`, `h` (**display pixels**) plus `equals_png` / `hash` / `min_distinct_colors` / `max_distinct_colors` |
 | `capture` | `name`, `format: png\|raw`, `fresh`, `settle` (`strict` default or `content`), `settle_timeout_ms` |
 | `record` | `action: start\|stop\|status`; `start` also takes `max_fps` (1..=30), `scale` (0.05..=1.0), `format: frames\|apng\|mp4`, `max_duration_ms`, `max_frames`, `max_bytes`; optional `expect` JSON subset, plus `expect.min_frames` / `expect.min_duration_ms` lower bounds on `stop`. `stop` fails on 0 frames |
-| `reset` | `scope: task\|app\|data\|all` — `task` restarts the guest and keeps app data; `app`/`data`/`all` clear it |
+| `reset` | `scope: task\|app\|data\|all` — `task` restarts the guest and keeps app data; `app`/`data`/`all` clear it, including per-app language choices |
 | `set_network` | `offline`, `rules[]` (`method`,`url`,`status`,`headers`,`body`,`delay_ms`,`times`) — unsupported on ART (`environment: false`; use `service_ctl` `network`) |
 | `set_permission` | `permission`, `state: grant\|deny\|revoke\|reset` — unsupported on ART (`environment: false`; use `service_ctl` `system.permissions`) |
 | `set_theme` | `theme: light\|dark` — sets Android night mode (`Configuration.uiMode`) live through the same `ActivityThread` configuration-change path as `rotate`: an Activity that declares `android:configChanges="uiMode"` gets `onConfigurationChanged`; one that does not is recreated with state restored. All non-finishing activities in the process are updated. Refused (`UNSUPPORTED_ANDROID_API`) when a secondary process is in the foreground. `theme: system` is `UNSUPPORTED_BACKEND` (no system night setting). To launch already dark, set the scenario's top-level `theme: dark` (or `acos_launch {theme}` / `acos launch --theme dark`). |
@@ -2253,6 +2253,40 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
 * **Dark theme on ART.** `acos_launch {theme:"light"|"dark"}` / `acos launch --theme dark` / a scenario's top-level `theme: dark` set `Configuration.uiMode` before the first frame, so `-night` resources and day/night themes are dark from the first frame. Change it live with `acos_service_ctl {module:"ui", op:"set_theme", args:{"theme":"dark"|"light"}}` (CLI: `acos session ctl --module ui --op set_theme --args '{"theme":"dark"}'`) or scenario `set_theme` / `service_ctl: {module: ui, op: set_theme}`. `UiModeManager.getNightMode()`/`setNightMode()` answer the same state (`MODE_NIGHT_NO=1`, `MODE_NIGHT_YES=2`; auto/custom schedules are unsupported; an invalid mode raises `IllegalArgumentException`); the Binder `setNightMode()` updates manager and WMS state but does not push a live configuration change to already-running activities, so use the `ui` control op or `set_theme` for live delivery. The live control succeeds only when the guest acknowledges that same command: `ok: true` means the process configuration has the new theme, also during a launch or when no Activity is left. A refusal carries the same `rollback` field as `set_locale` (see the next entry). Activities declaring `android:configChanges="uiMode"` get `onConfigurationChanged`; others are relaunched with saved state via `ActivityRelaunchItem`, as AOSP does, and all non-finishing activities in the process are updated. Live theme is refused (`UNSUPPORTED_ANDROID_API`) when a secondary process is in the foreground. `theme: system` is `UNSUPPORTED_BACKEND`.
 * **WebView CSS color-scheme is not changed by ACOS theme control.** If the `webview` module is attached, the host-shared Chromium broker has no theme channel: `prefers-color-scheme` keeps the broker default. Theme replies and `acos verify` verdicts for a dark request carry `webview_css_color_scheme: "unchanged"` and an explicit `fidelity_note`; Android framework resources (`-night`) and `uiMode` are changed, WebView CSS is not.
 * **Locale and density on ART.** Change the live display locale with `acos_service_ctl {module:"ui", op:"set_locale", args:{"locale":"fr-FR"}}` (CLI: `acos session ctl --module ui --op set_locale --args '{"locale":"fr-FR"}'`) or scenario `set_locale` / `service_ctl: {module: ui, op: set_locale}`. The locale is BCP-47-ish (`fr-FR`, `ar-EG`, `zh-Hans-CN`; `_` normalizes to `-`). The change updates `Configuration`'s `LocaleList` and `userSetLocale` through the real `ActivityThread` configuration-change path, resolves resources by locale qualifier (e.g. `values-fr`), sets RTL layout direction for RTL languages/scripts, and broadcasts `ACTION_LOCALE_CHANGED`. The control (and `set_density`) succeeds only when the guest acknowledges that same command; a guest failure returns `GUEST_CONFIG_FAILED` (`INVALID_ARGUMENT`) at once, and no acknowledgement in time returns `NO_FRESH_TREE`. A refused `set_theme`, `set_locale` or `set_density` carries `rollback: {session_controller: "restored", guest: "unknown"}` in `error.details.reply`: the Session Controller put its own state back, but an Activity can keep part of the change, or the guest can still apply it later. Send the control again, or relaunch, before you trust the screen. If only the locale broadcast failed, the field is `{session_controller: "kept", guest: "applied"}`. Activities declaring `android:configChanges="locale|layoutDirection"` get `onConfigurationChanged`; others relaunch with saved state. The live reply carries `locale`, `layout_direction` (`0` ltr, `1` rtl), `broadcast_action` and `receivers`. Launches always start at the default locale (`en-US`); there is no launch-time locale option. Change the live display density with `acos_service_ctl {module:"ui", op:"set_density", args:{"density_dpi":320}}` (CLI: `acos session ctl --module ui --op set_density --args '{"density_dpi":320}'`) or scenario `set_density` / `service_ctl: {module: ui, op: set_density}`: `density_dpi` is `72..=1000`, updates `Configuration.densityDpi`, `DisplayMetrics`/`density`, dp resources, `screenWidthDp`/`screenHeightDp`/`smallestScreenWidthDp`, `screenLayout` and the density-derived status-bar strip. Activities declaring `android:configChanges="density|screenSize|smallestScreenSize|screenLayout"` get `onConfigurationChanged`; others relaunch with saved state. Live locale and density are refused (`UNSUPPORTED_ANDROID_API`) when a secondary process is in the foreground. `ui` also exposes `rotate` (`args: {"rotation": 0|90|180|270}`), `set_theme` (`args: {"theme": "dark"|"light"}`) and `set_ime_mode` (`args: {"mode": "full"|"toolbar"}`, reply `mode` and `ime_height`; see the on-screen keyboard rule above).
+* **Per-app language on ART.** Platform `LocaleManager` (`setApplicationLocales`,
+  `getApplicationLocales`, `getSystemLocales`, `setOverrideLocaleConfig`,
+  `getOverrideLocaleConfig`) works per package, so apps that use AppCompat on
+  API 33+ have a working language picker. The package configuration and layout
+  direction change live: the effective locale list is the app-specific tags
+  followed by the system locale (`en-US` when unset), deduplicated in order.
+  Resources use this list, and other packages keep their own. An Activity that
+  declares `android:configChanges="locale|layoutDirection"` gets
+  `onConfigurationChanged`; other Activities are recreated with state restored.
+  The choice survives app restart and `reset` scope `task`; clearing scopes
+  (`app`, `data`, `all`) remove it. An empty `LocaleList` removes the choice and
+  restores the system language. `getApplicationLocales` returns only the stored
+  app-specific list (empty when none), and `getSystemLocales` returns the
+  session system locale, also after `ui set_locale`. `setOverrideLocaleConfig`
+  stores the status and tags per package (`null` removes it), and
+  `getOverrideLocaleConfig` returns them.
+* **Per-app locale permissions and broadcasts.** The package's own uid can call
+  `setApplicationLocales`; another caller needs
+  `android.permission.CHANGE_CONFIGURATION`. `getApplicationLocales` allows the
+  package's own uid, its installer, or
+  `android.permission.READ_APP_SPECIFIC_LOCALES`. `setOverrideLocaleConfig`
+  allows the package's own uid or
+  `android.permission.SET_APP_SPECIFIC_LOCALECONFIG`; `getOverrideLocaleConfig`
+  and `getSystemLocales` need no permission. Denials throw `SecurityException`
+  with `<call>: Neither user <uid> nor current process has <permission>.` For
+  `setApplicationLocales`, `getApplicationLocales` and `setOverrideLocaleConfig`,
+  an unknown package or a user other than 0 throws
+  `IllegalArgumentException("Unknown package: <package> for user <user>")`. A
+  changed app locale list broadcasts `ACTION_LOCALE_CHANGED` to the package,
+  `ACTION_APPLICATION_LOCALE_CHANGED` to the installer when present, and an
+  implicit `ACTION_APPLICATION_LOCALE_CHANGED` that requires
+  `READ_APP_SPECIFIC_LOCALES`; both extras are `Intent.EXTRA_PACKAGE_NAME` and
+  `Intent.EXTRA_LOCALE_LIST`. A same-list set and an empty clear with no stored
+  choice are no-ops.
 * **Guest time zone and wall clock on ART (`system.time`).** The optional
   `system.time` module (`off` by default, `real`, hot attach, 0 MiB and 0 ms
   when unused) provides `status`, `set_timezone {tz}` and `set_time {timestamp_ms}
@@ -2294,14 +2328,15 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   | Flutter | **supported** (real ART via the MCP session tools, since v0.9.0) | **supported** (real ART, since v0.9.0) | Real Flutter apps render pixels on ART through the legacy gralloc0 shim and AIDL display replies. Flutter semantics text appears in the tree when the app's `AccessibilityBridge` is active (an APK bundling `lib/x86_64/libflutter.so` auto-attaches `accessibility` with `introspection: true`, making `AccessibilityManager.isEnabled()` true); widgets the app does not expose as semantics remain absent from the tree. |
 
 * **`reset` is host-side**: it stops the guest and starts the same APK again in
-  a fresh process. `scope: task` preserves app data, runtime-permission state
-  and app-op state (`data_cleared:false`); `scope: app`, `data` and `all` clear
-  app data/caches and reset runtime permissions like stock `pm clear`
-  (`data_cleared:true`). Special app-op modes such as `MANAGE_EXTERNAL_STORAGE`
-  stay across that clear, as `AppOpsService` is not reset by `pm clear`. The
-  scenario `reset` step honours the same scopes, and an unsupported or explicit
-  `null` scope is `INVALID_ARGUMENT` before anything is deleted. The app's own
-  Reset button is never tapped for you.
+  a fresh process. `scope: task` preserves app data, runtime-permission state,
+  app-op state and per-app language choices (`data_cleared:false`); `scope: app`,
+  `data` and `all` clear app data/caches, reset runtime permissions and remove
+  per-app language choices like stock `pm clear` (`data_cleared:true`). Special
+  app-op modes such as `MANAGE_EXTERNAL_STORAGE` stay across that clear, as
+  `AppOpsService` is not reset by `pm clear`. The scenario `reset` step honours
+  the same scopes, and an unsupported or explicit `null` scope is
+  `INVALID_ARGUMENT` before anything is deleted. The app's own Reset button is
+  never tapped for you.
 * **App data is addressable without an emulator (`acos_files`).** `push`,
   `pull`, `ls`, `rm` and `read` are confined to the app's private data directory
   (`files/`, `shared_prefs/`, `databases/`, `cache/`, `no_backup/`) and reject

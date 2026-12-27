@@ -2857,6 +2857,15 @@ pub struct ProcessSpawnRequest {
     pub isolated: bool,
 }
 
+/// A broadcast the host originates with optional required receiver permissions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostBroadcast {
+    /// The broadcast intent.
+    pub intent: IntentFacts,
+    /// Permissions every receiving app must hold.
+    pub required_permissions: Vec<String>,
+}
+
 /// The authenticated sender of one broadcast.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BroadcastSender {

@@ -162,6 +162,8 @@ fn secondary_command_joins_primary_network_only_when_network_is_real() {
         net_join_token_file: Some(crate::spike_net::join_token_file(&relay_root)),
         net_join_token_cache: Arc::new(Mutex::new(None)),
         relay_root: relay_root.clone(),
+        locale: Arc::new(Mutex::new(acos_services::extras::LocaleState::new())),
+        wms: Arc::new(Mutex::new(acos_services::wms::WmsState::new())),
     };
     std::fs::create_dir_all(run_root.join("session")).unwrap();
     std::fs::write(

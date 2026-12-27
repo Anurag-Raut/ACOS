@@ -36,6 +36,7 @@
 #   fixtures/build/apps/traversal-probe.apk (V012-LAST-GAPS items 3/4: first traversal visibility, surface replacement)
 #   fixtures/build/apps/delayed-draw-probe.apk (V012-LAST-GAPS item 3: app-postponed pre-draw)
 #   fixtures/build/apps/guest-free-probe.apk (V012-LAST-GAPS item 2: translated guest free callback)
+#   fixtures/build/apps/app-language.apk (locale manager app locale changes)
 #
 #
 # `tools/verify/run-matrix.sh` calls this script with ACOS_APP_ONLY for any scenario
@@ -638,7 +639,7 @@ for app in counter tree-cap widget-gallery todo-list multi-activity two-activity
            notif-perm-probe permissioncontroller perm-probe systemui \
            launcher settings settings-probe launch-extras-probe opaque-extras-probe jobs-probe crash-button \
            theme-probe theme-config-probe emu-config-probe prefs-seed storage-probe storage-second \
-           storage-bench picker-probe device-id-probe traversal-probe delayed-draw-probe; do
+           storage-bench picker-probe device-id-probe traversal-probe delayed-draw-probe app-language; do
     build_apk "$app"
 done
 

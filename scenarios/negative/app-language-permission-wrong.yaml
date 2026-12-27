@@ -1,0 +1,39 @@
+version: 1
+name: negative-app-language-permission-wrong
+description: >-
+  NEGATIVE: the app proves another package's locale set and read are denied and
+  an unknown package raises IllegalArgumentException; claiming the call was
+  allowed must fail with ASSERTION_FAILED.
+app: fixtures/build/apps/app-language.apk
+extra_apks:
+  - fixtures/build/apps/counter.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.applanguage/.MainActivity
+      intent_action: dev.acos.fixtures.applanguage.ACTION_NEGATIVE
+      clear_state: true
+
+  - wait_for:
+      selector: {id: neg_status, text: {contains: "set=denied setApplicationLocales: Neither user"}}
+      timeout_ms: 15000
+
+  - assert_log:
+      tag: AcosAppLanguageNeg
+      since_previous_step: false
+      ordered: false
+      patterns:
+        - "set=denied setApplicationLocales: Neither user"
+        - "get=denied getApplicationLocales: Neither user"
+        - "unknown=error Unknown package: dev.acos.missing for user 0"
+
+  - assert_text:
+      selector: {id: neg_status}
+      text: {exact: "set=allowed"}

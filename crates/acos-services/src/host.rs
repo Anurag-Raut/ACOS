@@ -291,6 +291,12 @@ pub trait ServiceObject: Send {
         Vec::new()
     }
 
+    /// Broadcasts this object wants the host to originate with required
+    /// receiver permissions.
+    fn drain_protected_broadcasts(&mut self) -> Vec<crate::ams::HostBroadcast> {
+        Vec::new()
+    }
+
     /// Whether a **decoded-table** service (one reached through `entries`, not a
     /// dynamic node) serves `method` of `interface` itself through
     /// [`Self::raw_transact`] because the generic codec cannot express the
@@ -3957,6 +3963,17 @@ impl ServiceHost {
         sender: &crate::ams::BroadcastSender,
         intent: &crate::ams::IntentFacts,
     ) -> Result<BroadcastOutcome> {
+        self.broadcast_from_with_required_permissions(sender, intent, &[])
+    }
+
+    /// Deliver a broadcast with an authenticated sender and required receiver
+    /// permissions.
+    pub(crate) fn broadcast_from_with_required_permissions(
+        &mut self,
+        sender: &crate::ams::BroadcastSender,
+        intent: &crate::ams::IntentFacts,
+        required_permissions: &[String],
+    ) -> Result<BroadcastOutcome> {
         let object = self.ensure("android.app.IActivityManager")?;
         let service = object
             .as_any_mut()
@@ -3964,7 +3981,8 @@ impl ServiceHost {
             .ok_or_else(|| {
                 ServiceError::Internal("activity service is not an AtmsService".into())
             })?;
-        let injected = service.inject_broadcast_from(sender, intent)?;
+        let injected =
+            service.inject_broadcast_from_with_permissions(sender, intent, required_permissions)?;
         let matched = injected.matched;
         let dynamic_queued = injected.deliveries.len() as i32;
         self.deliveries.extend(injected.deliveries);
@@ -4867,6 +4885,7 @@ impl ServiceHost {
             let finished = object.finished();
             let mut raw_deliveries = object.drain_raw_deliveries();
             let raw_broadcasts = object.drain_broadcasts();
+            let raw_protected = object.drain_protected_broadcasts();
             let mut raw_retained = object.drain_retained();
             let mut raw_released = object.drain_released();
             let mut finished_refs = if finished {
@@ -4900,6 +4919,13 @@ impl ServiceHost {
             // reply that is already written cannot report, so it is dropped.
             for intent in raw_broadcasts {
                 let _ = self.broadcast_intent(&intent);
+            }
+            for broadcast in raw_protected {
+                let _ = self.broadcast_from_with_required_permissions(
+                    &crate::ams::BroadcastSender::system(),
+                    &broadcast.intent,
+                    &broadcast.required_permissions,
+                );
             }
             if !handled {
                 return Err(ServiceError::UnsupportedAndroidApi {
@@ -5126,12 +5152,24 @@ impl ServiceHost {
                 let mut raw_deliveries = object.drain_raw_deliveries();
                 let mut raw_retained = object.drain_retained();
                 let mut raw_released = object.drain_released();
+                let raw_broadcasts = object.drain_broadcasts();
+                let raw_protected = object.drain_protected_broadcasts();
                 self.deliveries.append(&mut raw_deliveries);
                 for id in raw_retained.drain(..) {
                     self.retain_binder(id);
                 }
                 for id in raw_released.drain(..) {
                     self.release_binder(id);
+                }
+                for intent in raw_broadcasts {
+                    let _ = self.broadcast_intent(&intent);
+                }
+                for broadcast in raw_protected {
+                    let _ = self.broadcast_from_with_required_permissions(
+                        &crate::ams::BroadcastSender::system(),
+                        &broadcast.intent,
+                        &broadcast.required_permissions,
+                    );
                 }
                 if !handled {
                     return Err(ServiceError::UnsupportedAndroidApi {
@@ -5193,6 +5231,7 @@ impl ServiceHost {
         // A decoded-path service may also ask the host to originate a broadcast
         // (`AlarmManagerService` sends ACTION_NEXT_ALARM_CLOCK_CHANGED).
         let call_broadcasts = object.drain_broadcasts();
+        let call_protected = object.drain_protected_broadcasts();
         self.deliveries.append(&mut call.deliveries);
         for id in retained.drain(..) {
             self.retain_binder(id);
@@ -5302,6 +5341,13 @@ impl ServiceHost {
         // for is not an error.
         for intent in call_broadcasts {
             let _ = self.broadcast_intent(&intent);
+        }
+        for broadcast in call_protected {
+            let _ = self.broadcast_from_with_required_permissions(
+                &crate::ams::BroadcastSender::system(),
+                &broadcast.intent,
+                &broadcast.required_permissions,
+            );
         }
 
         Ok(CallInfo {
@@ -5920,11 +5966,20 @@ impl ServiceHost {
             object.advance_timed(now);
         }
         let mut broadcasts = Vec::new();
+        let mut protected = Vec::new();
         for object in self.dynamic.values_mut() {
             broadcasts.append(&mut object.drain_broadcasts());
+            protected.append(&mut object.drain_protected_broadcasts());
         }
         for intent in broadcasts {
             let _ = self.broadcast_intent(&intent);
+        }
+        for broadcast in protected {
+            let _ = self.broadcast_from_with_required_permissions(
+                &crate::ams::BroadcastSender::system(),
+                &broadcast.intent,
+                &broadcast.required_permissions,
+            );
         }
         let mut out = std::mem::take(&mut self.deliveries);
         for object in self.dynamic.values_mut() {

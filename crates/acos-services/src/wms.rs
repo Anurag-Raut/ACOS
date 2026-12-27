@@ -556,6 +556,11 @@ impl WmsState {
         self.wm.locale()
     }
 
+    /// Set or clear one package's application locale override.
+    pub fn set_app_locale(&mut self, package: &str, locales: Option<String>) {
+        self.wm.set_app_locale(package, locales);
+    }
+
     /// Set or update the multi-window bounds and windowing mode of `task_id`
     /// (`docs/MULTIWINDOW_PLAN.md` §4.1).
     pub fn set_task_bounds(

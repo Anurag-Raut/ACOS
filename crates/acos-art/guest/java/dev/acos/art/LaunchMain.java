@@ -9112,7 +9112,7 @@ public final class LaunchMain {
             ? (Configuration.UI_MODE_TYPE_NORMAL | Configuration.UI_MODE_NIGHT_YES)
             : (Configuration.UI_MODE_TYPE_NORMAL | Configuration.UI_MODE_NIGHT_NO);
     /** Live display locale (`wm set-locale`), normalized BCP-47. */
-    static String sLocale = "en-US";
+    static String sLocale = env("ACOSLAUNCH_LOCALE", "en-US");
     /** Device pixels the app area occupies (`appWidth`/`appHeight`). */
     static int APP_W = PANEL_W;
     static int APP_H = REPORT_INSETS ? PANEL_H : PANEL_H - STATUS_INSET - NAV_INSET;
@@ -9142,7 +9142,9 @@ public final class LaunchMain {
 
     static boolean localeIsRtl(String tag) {
         if (tag == null || tag.isEmpty()) return false;
-        String[] parts = tag.split("-");
+        String first = tag.split(",")[0].trim();
+        if (first.isEmpty()) return false;
+        String[] parts = first.split("-");
         String lang = parts[0].toLowerCase(java.util.Locale.ROOT);
         switch (lang) {
             case "ar":
@@ -9263,12 +9265,14 @@ public final class LaunchMain {
                 ? Configuration.ORIENTATION_LANDSCAPE
                 : Configuration.ORIENTATION_PORTRAIT;
         cfg.fontScale = 1.0f;
-        int layout = screenLayoutForDp(Math.max(wDp, hDp), Math.min(wDp, hDp),
+        int computed = screenLayoutForDp(Math.max(wDp, hDp), Math.min(wDp, hDp),
                 localeIsRtl(sLocale));
+        int layout = computed;
         String env = System.getenv("ACOSLAUNCH_SCREEN_LAYOUT");
         if (env != null) {
             try {
-                layout = Integer.decode(env.trim());
+                int base = Integer.decode(env.trim());
+                layout = (base & ~0xc0) | (computed & 0xc0);
             } catch (NumberFormatException e) {
                 System.out.println("ACOSLAUNCH MARK bad-screen-layout " + env);
             }

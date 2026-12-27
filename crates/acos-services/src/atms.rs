@@ -7378,12 +7378,31 @@ impl AtmsService {
         sender: &crate::ams::BroadcastSender,
         intent: &crate::ams::IntentFacts,
     ) -> Result<InjectedBroadcast> {
+        self.inject_broadcast_from_with_permissions(sender, intent, &[])
+    }
+
+    pub(crate) fn inject_broadcast_from_with_permissions(
+        &mut self,
+        sender: &crate::ams::BroadcastSender,
+        intent: &crate::ams::IntentFacts,
+        required_permissions: &[String],
+    ) -> Result<InjectedBroadcast> {
         let mut state = self.state.lock().unwrap();
         state.ams.expire_ordered_broadcasts(std::time::Instant::now());
         let dynamic_before = state.ams.pending_receivers.len();
         let manifest_before = state.ams.pending_manifest_receivers.len();
         let waiting_before = state.ams.waiting_broadcasts();
-        let matched = state.ams.broadcast(intent, 0, 0, None, sender)?;
+        let matched = state.ams.broadcast_with_options(
+            intent,
+            0,
+            0,
+            None,
+            sender,
+            crate::ams::BroadcastOptions {
+                required_permissions,
+                ..Default::default()
+            },
+        )?;
         state.ams.start_injected_broadcasts(waiting_before);
         let new_dynamic = state.ams.pending_receivers.split_off(dynamic_before);
         let new_manifest = state.ams.pending_manifest_receivers.split_off(manifest_before);
