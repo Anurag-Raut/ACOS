@@ -43,6 +43,8 @@ fn activity(tag: u32, token: u64, lifecycle: ActivityLifecycle) -> ActivityRecor
         show_when_locked: false,
         turn_screen_on: false,
         recents_screenshot_enabled: true,
+        immersive: false,
+        occludes_parent: false,
     }
 }
 
