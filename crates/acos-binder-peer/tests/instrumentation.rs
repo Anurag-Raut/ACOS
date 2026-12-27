@@ -86,7 +86,7 @@ fn instrumented_peer() -> (Peer, Instrumentation, InputHost, LoopbackConsumer) {
         dispatch.set_focus(Some(WINDOW)).unwrap();
         dispatch.duplicate_client_fd(WINDOW).unwrap()
     };
-    peer.set_instrumentation(run.clone(), input.clone());
+    peer.set_instrumentation(run.clone(), input.clone(), None);
     (peer, run, input, LoopbackConsumer::new(fd))
 }
 

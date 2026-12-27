@@ -5,20 +5,264 @@
 //! and an adb endpoint. It installs both APKs in a new Session, runs the test
 //! APK's runner through the stock framework and returns the [`Report`].
 
-use std::os::unix::process::CommandExt;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
-use std::time::Instant;
+use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use acos_art::instrument::{RAW_LOG, REPORT_FILE};
 use acos_protocol::{
     Backend as ProtocolBackend, Envelope, ErrorCode, Fidelity, Metrics, ProtocolError,
 };
 use acos_services::instrumentation::{Report, RunOutcome, TestStatus};
+use acos_services::shell::{ShellRunner, ShellRunnerHandle, ShellSession};
 use acos_verify::BackendError;
 use serde_json::json;
 
+use crate::adb::{AdbBackend, Device};
+use crate::engine::serve::{GuestView, LogBatch};
 use crate::new_request_id;
+
+static RUN_LOCK: Mutex<()> = Mutex::new(());
+
+struct LiveState {
+    session: Arc<dyn ShellSession>,
+    device: Option<Arc<Device>>,
+}
+
+/// Serves shell commands of an instrumented run in this process.
+struct LiveRunner {
+    session_id: String,
+    out: PathBuf,
+    state: Mutex<Option<LiveState>>,
+}
+
+impl LiveRunner {
+    fn finish(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = state.take() {
+            if let Some(device) = state.device {
+                device.close();
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for LiveRunner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveRunner")
+            .field("session_id", &self.session_id)
+            .finish()
+    }
+}
+
+impl ShellRunner for LiveRunner {
+    fn attach(&self, session: Arc<dyn ShellSession>) {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(LiveState { session, device: None });
+    }
+
+    fn run_shell(&self, command: &str, io: &mut dyn acos_services::shell::ShellIo) -> io::Result<u8> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let string_error = |error: String| io::Error::new(io::ErrorKind::Other, error);
+        let Some(state) = state.as_mut() else {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "the test has no live session",
+            ));
+        };
+        if state.device.is_none() {
+            let guest = state.session.guest().map_err(string_error)?;
+            let backend = Arc::new(LiveBackend {
+                session: Arc::clone(&state.session),
+                token: guest.token,
+            });
+            let device = Device::standalone(
+                backend,
+                self.out.join(".shell"),
+                self.session_id.clone(),
+            )
+            .map_err(string_error)?;
+            state.device = Some(device);
+        }
+        let device = state.device.as_ref().expect("device is created above");
+        crate::adb::run_shell_command(device, command, io)
+    }
+}
+
+struct LiveBackend {
+    session: Arc<dyn ShellSession>,
+    token: String,
+}
+
+impl AdbBackend for LiveBackend {
+    fn guest_view(&self, _id: &str) -> Option<GuestView> {
+        let guest = self.session.guest().ok()?;
+        Some(GuestView {
+            package: guest.package,
+            apks: guest.apks,
+            splits: guest.splits,
+            natural: guest.natural,
+            display: guest.display,
+            rotation: guest.rotation,
+            density: guest.density,
+            animations: guest.animations,
+            token: guest.token,
+        })
+    }
+
+    fn app_pid(&self, _id: &str, package: &str) -> Option<u32> {
+        self.session.app_pid(package)
+    }
+
+    fn service_op(&self, _id: &str, request: serde_json::Value) -> Result<serde_json::Value, String> {
+        self.session.service_op(request)
+    }
+
+    fn ctl(
+        &self,
+        _id: &str,
+        module: &str,
+        op: &str,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        self.session.ctl(module, op, args)
+    }
+
+    fn data_dir(&self, _id: &str) -> Result<PathBuf, String> {
+        self.session.data_dir()
+    }
+
+    fn has_data(&self, _id: &str) -> bool {
+        true
+    }
+
+    fn park_guest(&self, _id: &str) -> Result<Option<(String, LogBatch)>, String> {
+        Err("the instrumented test process cannot be restarted from a shell".into())
+    }
+
+    fn failed_launch_log(&self, _id: &str) -> Option<(String, LogBatch)> {
+        None
+    }
+
+    fn parked_args(&self, _id: &str) -> serde_json::Value {
+        json!({})
+    }
+
+    fn adb_launch(
+        &self,
+        _id: &str,
+        _apk: &Path,
+        _splits: &[PathBuf],
+        _others: &[PathBuf],
+        _other_splits: &std::collections::BTreeMap<String, Vec<PathBuf>>,
+        _intent: &acos_protocol::LaunchIntent,
+        _options: serde_json::Value,
+    ) -> Result<(), String> {
+        Err("an instrumented test process cannot start another app from a shell".into())
+    }
+
+    fn adb_logs(
+        &self,
+        _id: &str,
+        token: &str,
+        since: u64,
+    ) -> Option<(String, Result<LogBatch, String>)> {
+        let current = self.token.clone();
+        let since = if token == current { since } else { 0 };
+        let batch = self.session.logs(since).map(|batch| {
+            let entries = batch
+                .entries
+                .into_iter()
+                .map(|entry| acos_art::LogEntry {
+                    prio: entry.prio,
+                    tag: entry.tag,
+                    message: entry.message,
+                    ts_ms: entry.ts_ms,
+                    pid: entry.pid,
+                })
+                .collect();
+            (entries, batch.total)
+        });
+        Some((current, batch))
+    }
+
+    fn panel_touch(
+        &self,
+        _id: &str,
+        action: i32,
+        down_time: i64,
+        event_time: i64,
+        pointers: &[(i32, f32, f32)],
+        target: Option<(f32, f32)>,
+        gesture: Option<&str>,
+    ) -> Result<(), String> {
+        self.session
+            .panel_touch(action, down_time, event_time, pointers, target, gesture)
+    }
+
+    fn panel_key(
+        &self,
+        _id: &str,
+        code: i32,
+        event_type: &str,
+        meta_state: i32,
+        device_id: i32,
+        event_time: Option<i64>,
+    ) -> Result<(), String> {
+        self.session
+            .panel_key(code, event_type, meta_state, device_id, event_time)
+    }
+
+    fn panel_text(&self, _id: &str, text: &str) -> Result<(), String> {
+        self.session.panel_text(text)
+    }
+
+    fn set_density(&self, _id: &str, density_dpi: u32) -> Result<(), String> {
+        self.session.set_density(density_dpi)
+    }
+
+    fn screenshot_png(&self, _id: &str) -> Result<Vec<u8>, String> {
+        self.session.screenshot_png()
+    }
+
+    fn tree(
+        &self,
+        _id: &str,
+        settle: &str,
+        pixels: bool,
+    ) -> Result<(acos_protocol::ui::UiTree, u8, String), String> {
+        let tree = self.session.tree(settle, pixels)?;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let frame = acos_protocol::FrameMeta::new(
+            tree.frame_seq,
+            acos_verify::clock::rfc3339_from_unix_ms(now_ms),
+            "art",
+            tree.width,
+            tree.height,
+            tree.density,
+            tree.md5,
+            true,
+        );
+        let ui = crate::engine::ui_tree_from_json(&tree.package, frame, &tree.tree)
+            .map_err(|error| error.to_protocol_error().message)?;
+        Ok((ui, tree.rotation, tree.package))
+    }
+
+    fn instrument(
+        &self,
+        _request: &InstrumentationRequest,
+    ) -> Result<Report, BackendError> {
+        Err(BackendError::Unsupported {
+            capability: "engine.instrument".into(),
+            detail: "nested instrumentation runs are not supported".into(),
+        })
+    }
+}
 
 /// Arguments for `acos test`.
 #[derive(Debug, clap::Args)]
@@ -114,7 +358,26 @@ pub fn run_instrumentation(request: &InstrumentationRequest) -> Result<Report, B
             details: Some(denied.details()),
         });
     }
-    let binary = crate::engine::art::resolve_binary()?;
+    let animations = acos_art::launch::Animations::parse(&request.animations).map_err(
+        |detail| BackendError::Failed {
+            code: ErrorCode::InvalidArgument,
+            detail,
+        },
+    )?;
+    let services = request
+        .services
+        .iter()
+        .map(|spec| {
+            acos_services::module::ModuleSpec::parse(spec)
+                .map(|spec| spec.to_json())
+                .map_err(|error| BackendError::Failed {
+                    code: ErrorCode::InvalidArgument,
+                    detail: error.to_string(),
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let root = acos_art::ArtRoot::resolve(None, None).map_err(art_error)?;
+    root.validate_framework_overlay().map_err(art_error)?;
     let out = &request.artifacts;
     std::fs::create_dir_all(out)
         .map_err(|error| harness(format!("cannot create {}: {error}", out.display())))?;
@@ -128,74 +391,85 @@ pub fn run_instrumentation(request: &InstrumentationRequest) -> Result<Report, B
         }
         _ => {}
     }
-    let log_path = out.join("acos-art.log");
-    let log = std::fs::File::create(&log_path)
-        .map_err(|error| harness(format!("cannot create {}: {error}", log_path.display())))?;
 
-    let mut command = Command::new(&binary);
-    command
-        .arg("instrument")
-        .arg("--test")
-        .arg(&request.test)
-        .arg("--out")
-        .arg(out)
-        .arg("--timeout")
-        .arg(request.timeout_secs.to_string())
-        .arg("--animations")
-        .arg(&request.animations)
-        .arg("--json")
-        .env(
-            acos_art::spike_net::SESSION_ID_ENV,
-            format!("test-{}", std::process::id()),
-        )
-        .env_remove("ACOSLAUNCH_INTERACTIVE")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(log)
-        .process_group(0);
-    if let Some(app) = &request.app {
-        command.arg("--app").arg(app);
+    let _run = RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let session_id = format!("test-{}", std::process::id());
+    let data = acos_art::session_data::SessionData::create(&session_id)
+        .map_err(|error| harness(format!("cannot create the app data: {error}")))?;
+    let runner = Arc::new(LiveRunner {
+        session_id: session_id.clone(),
+        out: out.clone(),
+        state: Mutex::new(None),
+    });
+    let runner_handle: ShellRunnerHandle = Arc::clone(&runner) as Arc<dyn ShellRunner>;
+
+    let env_keys = [
+        acos_art::launch::ENV_APP_DATA_DIR,
+        "ACOSLAUNCH_THEME",
+        "ACOS_WM_INSETS",
+        "ACOSLAUNCH_IDLE_KILL_SECS",
+        acos_art::spike_net::SESSION_ID_ENV,
+        "ACOSLAUNCH_INTERACTIVE",
+    ];
+    let saved: Vec<(String, Option<std::ffi::OsString>)> = env_keys
+        .iter()
+        .map(|key| ((*key).to_string(), std::env::var_os(key)))
+        .collect();
+    std::env::set_var(acos_art::launch::ENV_APP_DATA_DIR, data.path());
+    if std::env::var_os("ACOSLAUNCH_THEME").is_none() {
+        std::env::set_var("ACOSLAUNCH_THEME", "light");
     }
-    if let Some(runner) = &request.runner {
-        command.arg("--runner").arg(runner);
+    if std::env::var_os("ACOS_WM_INSETS").is_none() {
+        std::env::set_var(
+            "ACOS_WM_INSETS",
+            acos_services::wms::DEFAULT_INSETS_MODE.as_str(),
+        );
     }
-    for (key, value) in &request.args {
-        command.arg("--instrument-arg").arg(format!("{key}={value}"));
+    if std::env::var_os("ACOSLAUNCH_IDLE_KILL_SECS").is_none() {
+        std::env::set_var("ACOSLAUNCH_IDLE_KILL_SECS", "30");
     }
-    for apk in &request.extra_apks {
-        command.arg("--extra-apk").arg(apk);
+    std::env::set_var(acos_art::spike_net::SESSION_ID_ENV, &session_id);
+    std::env::remove_var("ACOSLAUNCH_INTERACTIVE");
+
+    let launch = acos_art::launch::LaunchOpts {
+        timeout: Duration::from_secs(request.timeout_secs),
+        animations,
+        theme: "light".to_string(),
+        services,
+        extra_apks: request.extra_apks.clone(),
+        shell_runner: Some(runner_handle),
+        ..Default::default()
+    };
+    let opts = acos_art::instrument::InstrumentOpts {
+        app: request.app.clone(),
+        test: request.test.clone(),
+        runner: request.runner.clone(),
+        args: request.args.clone(),
+        out: out.clone(),
+        launch,
+    };
+    let result = acos_art::instrument::instrument(&root, &opts);
+    runner.finish();
+    for (key, old) in saved {
+        match old {
+            Some(value) => std::env::set_var(&key, value),
+            None => std::env::remove_var(&key),
+        }
     }
-    for service in &request.services {
-        command.arg("--service").arg(service);
+    result.map_err(art_error)
+}
+
+fn art_error(error: acos_art::Error) -> BackendError {
+    match error {
+        acos_art::Error::Io(error) => BackendError::Error {
+            code: ErrorCode::Internal,
+            detail: format!("art launcher: {error}"),
+        },
+        other => BackendError::Unsupported {
+            capability: "engine.art.launch".into(),
+            detail: other.to_string(),
+        },
     }
-    unsafe {
-        command.pre_exec(|| {
-            libc::prctl(
-                libc::PR_SET_PDEATHSIG,
-                libc::SIGKILL as libc::c_ulong,
-                0,
-                0,
-                0,
-            );
-            Ok(())
-        });
-    }
-    let status = command.status().map_err(|error| BackendError::Unsupported {
-        capability: "engine.art.binary".into(),
-        detail: format!("cannot start {}: {error}", binary.display()),
-    })?;
-    let report = std::fs::read(&report_path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Report>(&bytes).ok());
-    report.ok_or_else(|| {
-        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
-        let last = log.lines().rev().find(|line| !line.trim().is_empty());
-        harness(format!(
-            "the launcher ended ({status}) without a report: {} (log: {})",
-            last.unwrap_or("no output"),
-            log_path.display()
-        ))
-    })
 }
 
 /// The error code of a run that did not pass.

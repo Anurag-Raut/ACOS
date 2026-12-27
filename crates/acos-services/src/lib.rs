@@ -101,6 +101,7 @@ pub mod sensors; // MODSENS: native sensorservice (SensorManager/SensorEventConn
 pub mod service_bind; // MPROC8: host-side ActiveServices for a guest bindService
 pub mod service_start;
 pub mod shared_storage;
+pub mod shell;
 pub mod uri_grants;
 pub mod status_strip;
 pub mod surface_client;

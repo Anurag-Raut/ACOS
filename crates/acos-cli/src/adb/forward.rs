@@ -15,7 +15,6 @@ use std::sync::Arc;
 
 use super::wire::Stream;
 use super::Device;
-use crate::engine::serve::ServeEngine;
 
 /// Bridge one `tcp:<port>` adb stream to the running guest's `127.0.0.1:<port>`.
 pub(super) fn tcp(port: u16, device: &Arc<Device>, stream: &mut Stream) -> io::Result<()> {
@@ -29,7 +28,7 @@ pub(super) fn tcp(port: u16, device: &Arc<Device>, stream: &mut Stream) -> io::R
 }
 
 fn connect(device: &Device, port: u16) -> Result<OwnedFd, String> {
-    let engine = device.engine()?;
+    let engine = device.backend()?;
     let id = device.session_id();
     if engine.guest_view(&id).is_none() {
         return Err("no app is running in this ACOS session".to_string());

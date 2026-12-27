@@ -563,6 +563,7 @@ impl Peer {
         &mut self,
         run: acos_services::instrumentation::Instrumentation,
         input: acos_services::window_session::input_dispatch::InputHost,
+        runner: Option<acos_services::shell::ShellRunnerHandle>,
     ) {
         use acos_services::instrumentation as instr;
         let watcher = self
@@ -591,7 +592,8 @@ impl Peer {
                     ui_automation_connection,
                     window_token,
                     std::sync::Arc::clone(&ui_automation_status),
-                ),
+                )
+                .with_runner(runner),
             ),
         );
         self.instrumentation = Some(InstrumentationSeat {

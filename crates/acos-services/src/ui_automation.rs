@@ -19,6 +19,7 @@ use crate::exception::{
 };
 use crate::host::{CallResult, PendingDelivery, ServiceObject};
 use crate::misc::{A11yAutomation, A11yState};
+use crate::shell::{PfdShellIo, ShellRunnerHandle};
 use crate::value::{Parcelable, Value};
 
 /// `android.app.IUiAutomationConnection`.
@@ -121,6 +122,7 @@ pub struct UiAutomationConnection {
     window_token: BinderId,
     pending: Vec<PendingDelivery>,
     status: Arc<Mutex<ConnectionState>>,
+    runner: Option<ShellRunnerHandle>,
 }
 
 impl UiAutomationConnection {
@@ -154,7 +156,15 @@ impl UiAutomationConnection {
             window_token,
             pending: Vec::new(),
             status,
+            runner: None,
         }
+    }
+
+    /// Attach the runner that serves `executeShellCommand`.
+    #[must_use]
+    pub fn with_runner(mut self, runner: Option<ShellRunnerHandle>) -> Self {
+        self.runner = runner;
+        self
     }
 
     fn status(&self) -> std::sync::MutexGuard<'_, ConnectionState> {
@@ -372,6 +382,58 @@ impl UiAutomationConnection {
         Ok(true)
     }
 
+    fn execute_shell_command(
+        &mut self,
+        data: &mut Parcel,
+        reply: &mut Parcel,
+        include_stderr: bool,
+    ) -> Result<bool> {
+        let command = data.read_string16()?.unwrap_or_default();
+        let sink = read_optional_pfd(data)?;
+        let source = read_optional_pfd(data)?;
+        let stderr_sink = if include_stderr {
+            read_optional_pfd(data)?
+        } else {
+            None
+        };
+        if !self.check_callable(reply)? {
+            return Ok(true);
+        }
+        let Some(runner) = self.runner.clone() else {
+            let method = if include_stderr {
+                "executeShellCommandWithStderr"
+            } else {
+                "executeShellCommand"
+            };
+            return Self::write_exception(
+                reply,
+                EX_UNSUPPORTED_OPERATION,
+                &format!(
+                    "UNSUPPORTED_ANDROID_API: UiAutomation.{method} is not available in this \
+                     Session"
+                ),
+            );
+        };
+        let io = PfdShellIo::new(sink, source, stderr_sink);
+        let spawned = std::thread::Builder::new()
+            .name("acos-shell-command".into())
+            .spawn(move || {
+                let mut io = io;
+                if let Err(error) = runner.run_shell(&command, &mut io) {
+                    eprintln!("acos-services: UiAutomation shell command failed: {error}");
+                }
+            });
+        if let Err(error) = spawned {
+            return Self::write_exception(
+                reply,
+                EX_UNSUPPORTED_OPERATION,
+                &format!("UNSUPPORTED_ANDROID_API: cannot start shell command: {error}"),
+            );
+        }
+        write_no_exception(reply);
+        Ok(true)
+    }
+
     fn unsupported(reply: &mut Parcel, method: &str) -> Result<bool> {
         write_exception(
             reply,
@@ -383,6 +445,29 @@ impl UiAutomationConnection {
         )?;
         Ok(true)
     }
+}
+
+fn read_optional_pfd(data: &mut Parcel) -> Result<Option<std::fs::File>> {
+    if data.read_int32()? == 0 {
+        return Ok(None);
+    }
+    let has_comm_channel = data.read_int32()?;
+    let raw = data.read_file_descriptor()?;
+    let file = match raw {
+        Some(raw) => {
+            let borrowed = data.borrowed_file_descriptor(raw).ok_or_else(|| {
+                ServiceError::Internal("UiAutomation: descriptor is not owned by the parcel".into())
+            })?;
+            let dup = acos_parcel::ParcelFd::dup(borrowed)
+                .map_err(|error| ServiceError::Internal(format!("UiAutomation fd: {error}")))?;
+            Some(std::fs::File::from(dup.into_owned()))
+        }
+        None => None,
+    };
+    if has_comm_channel != 0 {
+        let _ = data.read_file_descriptor()?;
+    }
+    Ok(file)
 }
 
 fn read_typed_rect(data: &mut Parcel) -> Result<Option<(i32, i32, i32, i32)>> {
@@ -517,6 +602,8 @@ impl ServiceObject for UiAutomationConnection {
                 self.take_surface_control_screenshot(data, reply)
             }
             SHUTDOWN => self.shutdown(reply),
+            EXECUTE_SHELL_COMMAND => self.execute_shell_command(data, reply, false),
+            EXECUTE_SHELL_COMMAND_WITH_STDERR => self.execute_shell_command(data, reply, true),
             _ => {
                 let Some((_, name)) = METHOD_NAMES.iter().find(|(c, _)| *c == code) else {
                     return Ok(false);
@@ -562,6 +649,12 @@ mod tests {
     use crate::host::ServiceHost;
 
     fn node() -> (ServiceHost, BinderId, Arc<Mutex<A11yState>>, BinderId, BinderId) {
+        node_with_runner(None)
+    }
+
+    fn node_with_runner(
+        runner: Option<crate::shell::ShellRunnerHandle>,
+    ) -> (ServiceHost, BinderId, Arc<Mutex<A11yState>>, BinderId, BinderId) {
         let mut host = ServiceHost::standard();
         let a11y = host.accessibility_state().expect("accessibility state");
         let connection = host.register_dynamic(
@@ -573,11 +666,10 @@ mod tests {
         let window_token = BinderId(0x1a11_0000_0000_0002);
         let node = host.register_dynamic(
             UI_AUTOMATION_DESCRIPTOR,
-            Box::new(UiAutomationConnection::new(
-                Arc::clone(&a11y),
-                connection,
-                window_token,
-            )),
+            Box::new(
+                UiAutomationConnection::new(Arc::clone(&a11y), connection, window_token)
+                    .with_runner(runner),
+            ),
         );
         (host, node, a11y, connection, window_token)
     }
@@ -750,5 +842,121 @@ mod tests {
         });
         assert_eq!(reply.read_int32().unwrap(), 0);
         assert_eq!(reply.read_int32().unwrap(), 0);
+    }
+
+    #[derive(Debug)]
+    struct EchoRunner;
+
+    impl crate::shell::ShellRunner for EchoRunner {
+        fn attach(&self, _session: Arc<dyn crate::shell::ShellSession>) {}
+
+        fn run_shell(
+            &self,
+            command: &str,
+            io: &mut dyn crate::shell::ShellIo,
+        ) -> std::io::Result<u8> {
+            io.stdout(format!("ran {command}\n").as_bytes())?;
+            let mut input = Vec::new();
+            while let Some(chunk) = io.read_stdin()? {
+                input.extend_from_slice(&chunk);
+            }
+            io.stderr(&input)?;
+            Ok(7)
+        }
+    }
+
+    fn write_pfd_arg(data: &mut Parcel, fd: Option<std::os::fd::BorrowedFd<'_>>) {
+        match fd {
+            Some(fd) => {
+                data.write_int32(1);
+                data.write_int32(0);
+                data.write_file_descriptor(fd).unwrap();
+            }
+            None => data.write_int32(0),
+        }
+    }
+
+    fn read_pipe(fd: std::os::fd::OwnedFd) -> Vec<u8> {
+        use std::io::Read as _;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut file = std::fs::File::from(fd);
+            let mut bytes = Vec::new();
+            let _ = file.read_to_end(&mut bytes);
+            let _ = tx.send(bytes);
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("pipe closed")
+    }
+
+    #[test]
+    fn shell_commands_bridge_stdout_stdin_stderr_and_eof() {
+        use std::io::Write as _;
+        use std::os::fd::AsFd as _;
+
+        let (out_r, out_w) = rustix::pipe::pipe().unwrap();
+        let (in_r, in_w) = rustix::pipe::pipe().unwrap();
+        let (err_r, err_w) = rustix::pipe::pipe().unwrap();
+        let runner: crate::shell::ShellRunnerHandle = Arc::new(EchoRunner);
+        let (mut host, node, _, _, _) = node_with_runner(Some(runner));
+        let mut reply = transact(&mut host, node, CONNECT, |data| {
+            data.write_strong_binder(BinderId(CLIENT));
+            data.write_int32(0);
+        });
+        assert_eq!(reply.read_int32().unwrap(), 0);
+        let _ = host.take_deliveries();
+
+        let mut reply = transact(&mut host, node, EXECUTE_SHELL_COMMAND_WITH_STDERR, |data| {
+            data.write_string16("echo hi").unwrap();
+            write_pfd_arg(data, Some(out_w.as_fd()));
+            write_pfd_arg(data, Some(in_r.as_fd()));
+            write_pfd_arg(data, Some(err_w.as_fd()));
+        });
+        assert_eq!(reply.read_int32().unwrap(), 0);
+        drop(reply);
+        drop(out_w);
+        drop(in_r);
+        drop(err_w);
+        {
+            let mut stdin = std::fs::File::from(in_w);
+            stdin.write_all(b"input").unwrap();
+        }
+        assert_eq!(read_pipe(out_r), b"ran echo hi\n");
+        assert_eq!(read_pipe(err_r), b"input");
+    }
+
+    #[test]
+    fn shell_commands_need_a_runner_and_a_connected_automation() {
+        use std::os::fd::AsFd as _;
+
+        let (out_r, out_w) = rustix::pipe::pipe().unwrap();
+        // A node with no runner: the connected call is refused, not faked.
+        let (mut host2, node, _, _, _) = node_with_runner(None);
+        let mut reply = transact(&mut host2, node, CONNECT, |data| {
+            data.write_strong_binder(BinderId(CLIENT));
+            data.write_int32(0);
+        });
+        assert_eq!(reply.read_int32().unwrap(), 0);
+        let _ = host2.take_deliveries();
+        let mut reply = transact(&mut host2, node, EXECUTE_SHELL_COMMAND, |data| {
+            data.write_string16("true").unwrap();
+            write_pfd_arg(data, Some(out_w.as_fd()));
+            write_pfd_arg(data, None);
+        });
+        assert_eq!(reply.read_int32().unwrap(), EX_UNSUPPORTED_OPERATION);
+        let message = reply.read_string16().unwrap().unwrap_or_default();
+        assert!(message.starts_with("UNSUPPORTED_ANDROID_API"), "{message}");
+        drop(out_w);
+
+        // A disconnected automation is rejected before the runner is used.
+        let runner: crate::shell::ShellRunnerHandle = Arc::new(EchoRunner);
+        let (mut host2, node, _, _, _) = node_with_runner(Some(runner));
+        let mut reply = transact(&mut host2, node, EXECUTE_SHELL_COMMAND, |data| {
+            data.write_string16("true").unwrap();
+            data.write_int32(0);
+            data.write_int32(0);
+        });
+        assert_eq!(reply.read_int32().unwrap(), EX_ILLEGAL_STATE);
+        assert_eq!(read_pipe(out_r), b"");
     }
 }

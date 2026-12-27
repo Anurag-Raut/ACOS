@@ -19,6 +19,7 @@ mod logcat;
 mod package;
 mod reverse;
 mod shell;
+pub(crate) use shell::run_shell_command;
 mod slots;
 #[cfg(test)]
 mod tests;
@@ -33,10 +34,72 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
+use acos_protocol::ui::UiTree;
+use acos_services::instrumentation::Report;
+use acos_verify::BackendError;
 use serde_json::{json, Value};
 
-use crate::engine::serve::ServeEngine;
+use crate::engine::serve::{GuestView, LogBatch, ServeEngine};
 use package::Package;
+
+/// What an adb device's commands ask of the session or the live test process.
+pub(crate) trait AdbBackend: Send + Sync {
+    fn guest_view(&self, id: &str) -> Option<GuestView>;
+    fn app_pid(&self, id: &str, package: &str) -> Option<u32>;
+    fn service_op(&self, id: &str, request: Value) -> Result<Value, String>;
+    fn ctl(&self, id: &str, module: &str, op: &str, args: Value) -> Result<Value, String>;
+    fn data_dir(&self, id: &str) -> Result<PathBuf, String>;
+    fn has_data(&self, id: &str) -> bool;
+    fn park_guest(&self, id: &str) -> Result<Option<(String, LogBatch)>, String>;
+    fn failed_launch_log(&self, id: &str) -> Option<(String, LogBatch)>;
+    fn parked_args(&self, id: &str) -> Value;
+    #[allow(clippy::too_many_arguments)]
+    fn adb_launch(
+        &self,
+        id: &str,
+        apk: &Path,
+        splits: &[PathBuf],
+        others: &[PathBuf],
+        other_splits: &BTreeMap<String, Vec<PathBuf>>,
+        intent: &acos_protocol::LaunchIntent,
+        options: Value,
+    ) -> Result<(), String>;
+    fn adb_logs(&self, id: &str, token: &str, since: u64) -> Option<(String, Result<LogBatch, String>)>;
+    #[allow(clippy::too_many_arguments)]
+    fn panel_touch(
+        &self,
+        id: &str,
+        action: i32,
+        down_time: i64,
+        event_time: i64,
+        pointers: &[(i32, f32, f32)],
+        target: Option<(f32, f32)>,
+        gesture: Option<&str>,
+    ) -> Result<(), String>;
+    #[allow(clippy::too_many_arguments)]
+    fn panel_key(
+        &self,
+        id: &str,
+        code: i32,
+        event_type: &str,
+        meta_state: i32,
+        device_id: i32,
+        event_time: Option<i64>,
+    ) -> Result<(), String>;
+    fn panel_text(&self, id: &str, text: &str) -> Result<(), String>;
+    fn set_density(&self, id: &str, density_dpi: u32) -> Result<(), String>;
+    fn screenshot_png(&self, id: &str) -> Result<Vec<u8>, String>;
+    fn tree(&self, id: &str, settle: &str, pixels: bool) -> Result<(UiTree, u8, String), String>;
+    fn instrument(
+        &self,
+        request: &crate::instrument::InstrumentationRequest,
+    ) -> Result<Report, BackendError>;
+}
+
+enum BackendRef {
+    Engine(Weak<ServeEngine>),
+    Attached(Arc<dyn AdbBackend>),
+}
 
 /// The adb endpoints of one daemon.
 pub(crate) struct AdbManager {
@@ -94,7 +157,7 @@ impl DeviceState {
 
 /// One adb device.
 pub(crate) struct Device {
-    engine: Weak<ServeEngine>,
+    backend: BackendRef,
     slot: slots::SlotInfo,
     dir: PathBuf,
     /// The device that outlives its sessions.
@@ -151,7 +214,7 @@ impl AdbManager {
         let jdwp = jdwp::JdwpHub::new(&dir.join("j.sock"))
             .map_err(|e| format!("jdwp control socket: {e}"))?;
         let device = Arc::new(Device {
-            engine: self.engine.clone(),
+            backend: BackendRef::Engine(self.engine.clone()),
             dir,
             permanent,
             state: Mutex::new(DeviceState {
@@ -333,10 +396,71 @@ impl Device {
         self.state().launch_error.clone()
     }
 
-    fn engine(&self) -> Result<Arc<ServeEngine>, String> {
-        self.engine
-            .upgrade()
-            .ok_or_else(|| "the ACOS session daemon is shutting down".to_string())
+    pub(crate) fn backend(&self) -> Result<Arc<dyn AdbBackend>, String> {
+        match &self.backend {
+            BackendRef::Engine(engine) => engine
+                .upgrade()
+                .map(|engine| engine as Arc<dyn AdbBackend>)
+                .ok_or_else(|| "the ACOS session daemon is shutting down".to_string()),
+            BackendRef::Attached(backend) => Ok(Arc::clone(backend)),
+        }
+    }
+
+    /// A device bound to one live session, with no TCP listener or port slot.
+    pub(crate) fn standalone(
+        backend: Arc<dyn AdbBackend>,
+        dir: PathBuf,
+        session_id: String,
+    ) -> Result<Arc<Self>, String> {
+        let _ = std::fs::remove_dir_all(&dir);
+        for path in [&dir, &dir.join("packages"), &dir.join("sessions"), &dir.join("tmp")] {
+            crate::serve::prepare_runtime_dir(path)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        let stop = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        if stop < 0 {
+            return Err(format!("eventfd: {}", std::io::Error::last_os_error()));
+        }
+        let jdwp = jdwp::JdwpHub::new(&dir.join("j.sock"))
+            .map_err(|e| format!("jdwp control socket: {e}"))?;
+        let state_session_id = session_id.clone();
+        let device = Arc::new(Device {
+            backend: BackendRef::Attached(backend.clone()),
+            dir,
+            permanent: false,
+            state: Mutex::new(DeviceState {
+                session_id,
+                ..DeviceState::default()
+            }),
+            ops: Mutex::new(()),
+            activity: Arc::new(Activity {
+                open_streams: AtomicUsize::new(0),
+                last: Mutex::new(Instant::now()),
+            }),
+            connections: Mutex::default(),
+            next_connection: AtomicU64::new(0),
+            stop: unsafe { OwnedFd::from_raw_fd(stop) },
+            accept: Mutex::new(None),
+            slot: slots::SlotInfo {
+                console_port: 0,
+                adb_port: 0,
+                serial: format!("acos-test-{}", std::process::id()),
+            },
+            jdwp,
+        });
+        if let Some(guest) = backend.guest_view(&state_session_id) {
+            if let Some((first, rest)) = guest.apks.split_first() {
+                if let Err(error) = device.record_package_with_splits(first, &guest.splits) {
+                    eprintln!("acos: test shell: {}: {error}", first.display());
+                }
+                for extra in rest {
+                    if let Err(error) = device.record_package(extra) {
+                        eprintln!("acos: test shell: {}: {error}", extra.display());
+                    }
+                }
+            }
+        }
+        Ok(device)
     }
 
     fn session_id(&self) -> String {
@@ -363,13 +487,13 @@ impl Device {
 
     /// Hand an unused permanent device to session `id`.
     fn adopt(&self, id: &str) -> bool {
-        let Ok(engine) = self.engine() else {
+        let Ok(backend) = self.backend() else {
             return false;
         };
         let mut state = self.state();
         let unused = state.session_id == self.own_session_id()
             && state.packages.is_empty()
-            && !engine.has_adb_data(&state.session_id);
+            && !backend.has_data(&state.session_id);
         if unused {
             state.session_id = id.to_string();
         }
@@ -391,7 +515,7 @@ impl Device {
         }
     }
 
-    fn close(&self) {
+    pub(crate) fn close(&self) {
         self.jdwp.close();
         let one = 1u64.to_ne_bytes();
         unsafe { libc::write(self.stop.as_raw_fd(), one.as_ptr().cast(), one.len()) };
