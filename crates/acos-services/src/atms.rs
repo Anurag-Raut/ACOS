@@ -738,6 +738,10 @@ pub struct ActivityRecord {
     pub turn_screen_on: bool,
     /// `ActivityRecord.mEnableRecentsScreenshot`.
     pub recents_screenshot_enabled: bool,
+    /// `ActivityRecord.immersive`.
+    pub immersive: bool,
+    /// `ActivityRecord.occludesParent` (`convertFromTranslucent`/`convertToTranslucent`).
+    pub occludes_parent: bool,
 }
 
 impl ActivityRecord {
@@ -764,6 +768,8 @@ impl ActivityRecord {
             show_when_locked: false,
             turn_screen_on: false,
             recents_screenshot_enabled: true,
+            immersive: false,
+            occludes_parent: true,
         }
     }
 }
@@ -8454,6 +8460,90 @@ impl AtmsService {
                 let token = binder_u64(args.first());
                 let enabled = args.get(1).and_then(Value::as_bool).unwrap_or(false);
                 state.set_recents_screenshot_enabled(token, enabled);
+                Vec::new()
+            }
+            (AtmsInterface::ClientController, "convertFromTranslucent") => {
+                let token = binder_u64(args.first());
+                let changed = state
+                    .activities
+                    .iter_mut()
+                    .find(|activity| activity.token == token && !activity.finished)
+                    .is_some_and(|activity| !std::mem::replace(&mut activity.occludes_parent, true));
+                vec![Value::Bool(changed)]
+            }
+            (AtmsInterface::ClientController, "convertToTranslucent") => {
+                let token = binder_u64(args.first());
+                let changed = state
+                    .activities
+                    .iter_mut()
+                    .find(|activity| activity.token == token && !activity.finished)
+                    .is_some_and(|activity| std::mem::replace(&mut activity.occludes_parent, false));
+                vec![Value::Bool(changed)]
+            }
+            (AtmsInterface::ClientController, "isImmersive") => {
+                let token = binder_u64(args.first());
+                vec![Value::Bool(
+                    state
+                        .activities
+                        .iter()
+                        .find(|activity| activity.token == token && !activity.finished)
+                        .is_some_and(|activity| activity.immersive),
+                )]
+            }
+            (AtmsInterface::ClientController, "setImmersive") => {
+                let token = binder_u64(args.first());
+                let immersive = args.get(1).and_then(Value::as_bool).unwrap_or(false);
+                if let Some(activity) = state
+                    .activities
+                    .iter_mut()
+                    .find(|activity| activity.token == token && !activity.finished)
+                {
+                    activity.immersive = immersive;
+                }
+                Vec::new()
+            }
+            (AtmsInterface::ClientController, "setShouldDockBigOverlays")
+            | (AtmsInterface::ClientController, "toggleFreeformWindowingMode")
+            | (AtmsInterface::ClientController, "requestMultiwindowFullscreen")
+            | (AtmsInterface::ClientController, "startLockTaskModeByToken")
+            | (AtmsInterface::ClientController, "stopLockTaskModeByToken")
+            | (AtmsInterface::ClientController, "showLockTaskEscapeMessage")
+            | (AtmsInterface::ClientController, "setInheritShowWhenLocked")
+            | (AtmsInterface::ClientController, "setAllowCrossUidActivitySwitchFromBelow")
+            | (AtmsInterface::ClientController, "invalidateHomeTaskSnapshot")
+            | (AtmsInterface::ClientController, "registerRemoteAnimations")
+            | (AtmsInterface::ClientController, "unregisterRemoteAnimations")
+            | (AtmsInterface::ClientController, "splashScreenAttached")
+            | (AtmsInterface::ClientController, "requestCompatCameraControl")
+            | (AtmsInterface::ClientController, "enableTaskLocaleOverride") => Vec::new(),
+            (AtmsInterface::ClientController, "isRequestedToLaunchInTaskFragment") => {
+                vec![Value::Bool(false)]
+            }
+            (AtmsInterface::ClientController, "setVrMode") => vec![Value::Int(1)],
+            (AtmsInterface::ClientController, "dismissKeyguard") => {
+                let token = binder_u64(args.first());
+                let callback = binder_u64(args.get(1));
+                let visible = token != 0
+                    && state
+                        .activities
+                        .iter()
+                        .any(|activity| {
+                            activity.token == token
+                                && !activity.finished
+                                && activity.lifecycle != ActivityLifecycle::Destroyed
+                        });
+                if callback != 0 {
+                    state.pending_reverse_calls.push((
+                        callback,
+                        "com.android.internal.policy.IKeyguardDismissCallback".into(),
+                        if visible {
+                            "onDismissSucceeded".into()
+                        } else {
+                            "onDismissError".into()
+                        },
+                        Vec::new(),
+                    ));
+                }
                 Vec::new()
             }
             (AtmsInterface::ClientController, "reportActivityFullyDrawn")
