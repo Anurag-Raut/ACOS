@@ -1,0 +1,21 @@
+# http-legacy-missing: the same API-34 app without the `<uses-library>`
+# declaration must not see the legacy Apache HTTP classes.
+version: 1
+name: http-legacy-missing
+description: >-
+  Launch http-legacy-missing, which does not declare org.apache.http.legacy,
+  and assert that the Apache HTTP legacy class is absent from its class loader.
+app: fixtures/build/apps/http-legacy-missing.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: pass
+budgets: {memory_mib: 512, wall_ms: 60000}
+steps:
+  - launch: {activity: dev.acos.fixtures.httplegacymissing/.MainActivity, clear_state: true}
+  - wait_for: {selector: {id: label}, timeout_ms: 10000}
+  - assert_text:
+      selector: {id: label}
+      text: {contains: "http=missing error=java.lang.ClassNotFoundException"}

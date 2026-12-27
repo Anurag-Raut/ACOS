@@ -247,6 +247,8 @@ mod tests {
             compile_sdk: None,
             uses_permissions: Vec::new(),
             uses_features: Vec::new(),
+            uses_libraries: Vec::new(),
+            uses_native_libraries: Vec::new(),
             permissions: Vec::new(),
             application: ApplicationInfo::default(),
             activities: Vec::new(),

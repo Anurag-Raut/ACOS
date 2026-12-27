@@ -1,0 +1,25 @@
+# http-legacy: an app targeting API 34 that declares
+# `<uses-library android:name="org.apache.http.legacy" />` loads the legacy
+# Apache HTTP classes through ApplicationInfo.sharedLibraryInfos/Files.
+version: 1
+name: http-legacy
+description: >-
+  Launch http-legacy-probe, which declares org.apache.http.legacy, and assert
+  that the Apache HTTP legacy class loads and initializes.
+app: fixtures/build/apps/http-legacy-probe.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: pass
+budgets: {memory_mib: 512, wall_ms: 60000}
+steps:
+  - launch: {activity: dev.acos.fixtures.httplegacy/.MainActivity, clear_state: true}
+  - wait_for: {selector: {id: label}, timeout_ms: 10000}
+  - assert_text:
+      selector: {id: label}
+      text: {contains: "http=ok class=org.apache.http.client.methods.HttpGet"}
+  - assert_text:
+      selector: {id: label}
+      text: {contains: "pmsNames=true pmsList=true"}

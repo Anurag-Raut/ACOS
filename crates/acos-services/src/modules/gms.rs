@@ -1013,6 +1013,8 @@ pub fn synthetic_manifest() -> acos_apk::manifest::Manifest {
             max_sdk: None,
         }],
         uses_features: Vec::new(),
+        uses_libraries: Vec::new(),
+        uses_native_libraries: Vec::new(),
         instrumentations: Vec::new(),
         permissions: vec![acos_apk::manifest::DeclaredPermission {
             name: SEND_PERMISSION.to_string(),

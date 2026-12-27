@@ -708,6 +708,20 @@ fn merge_manifest_metadata(base: &mut Manifest, split: &Manifest) {
             base.instrumentations.push(inst.clone());
         }
     }
+    for lib in &split.uses_libraries {
+        acos_apk::manifest::UsesLibrary::declare(
+            &mut base.uses_libraries,
+            lib.name.clone(),
+            lib.required,
+        );
+    }
+    for lib in &split.uses_native_libraries {
+        acos_apk::manifest::UsesLibrary::declare(
+            &mut base.uses_native_libraries,
+            lib.name.clone(),
+            lib.required,
+        );
+    }
 }
 
 fn map_split_error_to_install_failure(err: &acos_apk::ApkError) -> String {
@@ -824,6 +838,11 @@ fn commit_install_set(
             merge_manifest_metadata(&mut manifest, split_manifest);
         }
     }
+    let libraries = acos_services::shared_libraries::SystemLibraries::load(
+        crate::root::sysroot().as_deref(),
+    );
+    acos_services::shared_libraries::resolve(&manifest, &libraries, false)
+        .map_err(|error| error.to_string())?;
 
     let version = |manifest: &Manifest| manifest.version_code.unwrap_or(0);
     let mut granted = {

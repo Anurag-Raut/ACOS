@@ -263,6 +263,22 @@ pub static SPECS: &[ParcelableSpec] = &[
         verification: Verification::Full,
     },
     ParcelableSpec {
+        class: "android.content.pm.SharedLibraryInfo",
+        fields: &[
+            FieldOp::Str8,                                              // path
+            FieldOp::Str8,                                              // packageName
+            FieldOp::Cond(&[FieldOp::String8Array]),                    // codePaths
+            FieldOp::Str8,                                              // name
+            FieldOp::Long,                                              // version
+            FieldOp::Int,                                               // type
+            FieldOp::Named("android.content.pm.VersionedPackage"),      // declaringPackage
+            FieldOp::ValueList,                                         // dependentPackages
+            FieldOp::TypedList("android.content.pm.SharedLibraryInfo"), // dependencies
+            FieldOp::Bool,                                              // isNative
+        ],
+        verification: Verification::Curated,
+    },
+    ParcelableSpec {
         class: "android.content.pm.PackageItemInfo",
         fields: &[
             FieldOp::Str8,         // name
