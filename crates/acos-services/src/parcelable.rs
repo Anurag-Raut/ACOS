@@ -1605,6 +1605,25 @@ pub static SPECS: &[ParcelableSpec] = &[
         verification: Verification::Full,
     },
     ParcelableSpec {
+        class: "android.content.SyncAdapterType",
+        fields: &[
+            FieldOp::Str16,
+            FieldOp::Str16,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Str16,
+            FieldOp::Str16,
+        ],
+        verification: Verification::Curated,
+    },
+    ParcelableSpec {
+        class: "android.accounts.Account",
+        fields: &[FieldOp::Str16, FieldOp::Str16, FieldOp::Str16],
+        verification: Verification::Full,
+    },
+    ParcelableSpec {
         class: "android.net.Uri",
         // `Uri.writeToParcel`: an int type tag (StringUri=1, Opaque=2,
         // Hierarchical=3) followed by `writeString8(toString())`. Verified in

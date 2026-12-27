@@ -798,10 +798,12 @@ pub fn install_with_handles_and_insets(
     );
     let contentservice = Arc::clone(&settings);
     let content_shared = Arc::clone(&shared);
+    let content_pms = Arc::clone(&pms_shared);
     host.register("content", "android.content.IContentService", move |_w| {
         Box::new(
             crate::provider::ContentServiceService::new(Arc::clone(&contentservice))
-                .with_shared_storage(Arc::clone(&content_shared)),
+                .with_shared_storage(Arc::clone(&content_shared))
+                .with_pms(Arc::clone(&content_pms)),
         ) as Box<dyn ServiceObject>
     });
     host.register("input", "android.hardware.input.IInputManager", move |_w| {

@@ -1091,12 +1091,107 @@ impl ServiceObject for ProviderConnectionService {
     }
 }
 
+fn sync_adapter_types(pms: &crate::pms::PmsState) -> Vec<Value> {
+    let mut adapters = Vec::new();
+    for package in &pms.packages {
+        for service in &package.services {
+            if !pms.is_component_enabled(&package.package.package_name, &service.name) {
+                continue;
+            }
+            let Some(resource_id) = service.meta_data.iter().find_map(|entry| {
+                if entry.name == "android.content.SyncAdapter" {
+                    match entry.value {
+                        crate::pms::MetaDataValue::Reference(id) => Some(id),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            }) else {
+                continue;
+            };
+            let Ok(apk) = acos_apk::Apk::open(&package.apk_path) else {
+                continue;
+            };
+            let Ok(Some(resources)) = apk.resources() else {
+                continue;
+            };
+            let Some(path) = resources.resolve_string(resource_id) else {
+                continue;
+            };
+            let Some(bytes) = apk.entry_bytes(&path) else {
+                continue;
+            };
+            let Ok(document) = acos_apk::axml::parse(&bytes) else {
+                continue;
+            };
+            let nodes: Vec<&acos_apk::XmlNode> = if document.root.name == "sync-adapter" {
+                vec![&document.root]
+            } else {
+                document.root.children_named("sync-adapter").collect()
+            };
+            for node in nodes {
+                let text = |name: &str| -> Option<String> {
+                    match node.attribute(name)?.value.clone() {
+                        acos_apk::TypedValue::String(value) => Some(value),
+                        _ => None,
+                    }
+                };
+                let flag = |name: &str| -> bool {
+                    matches!(
+                        node.attribute(name).map(|a| &a.value),
+                        Some(acos_apk::TypedValue::Boolean(true))
+                    )
+                };
+                let Some(authority) = text("contentAuthority") else {
+                    continue;
+                };
+                let Some(account_type) = text("accountType") else {
+                    continue;
+                };
+                let settings_activity = text("settingsActivity");
+                adapters.push(Value::Parcelable(Parcelable::ordered(
+                    "android.content.SyncAdapterType",
+                    vec![
+                        Value::Str(Some(authority)),
+                        Value::Str(Some(account_type)),
+                        Value::Int(i32::from(
+                            node.attribute("userVisible").is_none_or(|_| flag("userVisible")),
+                        )),
+                        Value::Int(i32::from(
+                            node.attribute("supportsUploading").is_none()
+                                || flag("supportsUploading"),
+                        )),
+                        Value::Int(i32::from(flag("isAlwaysSyncable"))),
+                        Value::Int(i32::from(flag("allowParallelSyncs"))),
+                        Value::Str(settings_activity),
+                        Value::Str(Some(package.package.package_name.clone())),
+                    ],
+                )));
+            }
+        }
+    }
+    adapters
+}
+
+fn content_sync_key(args: &[Value]) -> Option<(String, String, String)> {
+    let account = args.first()?.as_parcelable()?;
+    let name = account.field(0)?.as_str()?.to_string();
+    let kind = account.field(1)?.as_str()?.to_string();
+    let authority = args.get(1)?.as_str()?.to_string();
+    Some((name, kind, authority))
+}
+
 /// `IContentService` handler (`registerContentObserver` + `onChange`).
 pub struct ContentServiceService {
     state: Arc<Mutex<SettingsState>>,
     shared: Option<Arc<Mutex<crate::shared_storage::SharedStorage>>>,
     retained: Vec<BinderId>,
     released: Vec<BinderId>,
+    master_sync: bool,
+    syncable: BTreeMap<(String, String, String), i32>,
+    sync_auto: BTreeMap<(String, String, String), bool>,
+    pms: Option<Arc<Mutex<crate::pms::PmsState>>>,
 }
 
 impl ContentServiceService {
@@ -1108,6 +1203,10 @@ impl ContentServiceService {
             shared: None,
             retained: Vec::new(),
             released: Vec::new(),
+            master_sync: false,
+            syncable: BTreeMap::new(),
+            sync_auto: BTreeMap::new(),
+            pms: None,
         }
     }
 
@@ -1118,6 +1217,13 @@ impl ContentServiceService {
         shared: Arc<Mutex<crate::shared_storage::SharedStorage>>,
     ) -> Self {
         self.shared = Some(shared);
+        self
+    }
+
+    /// Read installed sync adapters from the package manager state.
+    #[must_use]
+    pub fn with_pms(mut self, pms: Arc<Mutex<crate::pms::PmsState>>) -> Self {
+        self.pms = Some(pms);
         self
     }
 }
@@ -1257,10 +1363,61 @@ impl ServiceObject for ContentServiceService {
                 }
                 Vec::new()
             }
+            "setMasterSyncAutomatically" | "setMasterSyncAutomaticallyAsUser" => {
+                self.master_sync = args.first().and_then(Value::as_bool).unwrap_or(false);
+                Vec::new()
+            }
             "getMasterSyncAutomatically" | "getMasterSyncAutomaticallyAsUser" => {
+                vec![Value::Bool(self.master_sync)]
+            }
+            "setSyncAutomatically" | "setSyncAutomaticallyAsUser" => {
+                if let Some(key) = content_sync_key(args) {
+                    let value = args.get(2).and_then(Value::as_bool).unwrap_or(false);
+                    self.sync_auto.insert(key, value);
+                }
+                Vec::new()
+            }
+            "getSyncAutomatically" | "getSyncAutomaticallyAsUser" => {
+                let value = content_sync_key(args)
+                    .and_then(|key| self.sync_auto.get(&key).copied())
+                    .unwrap_or(false);
+                vec![Value::Bool(value)]
+            }
+            "setIsSyncable" | "setIsSyncableAsUser" => {
+                if let Some(key) = content_sync_key(args) {
+                    let value = args.get(2).and_then(Value::as_int).unwrap_or(0);
+                    self.syncable.insert(key, value);
+                }
+                Vec::new()
+            }
+            "getIsSyncable" | "getIsSyncableAsUser" => {
+                let value = content_sync_key(args)
+                    .and_then(|key| self.syncable.get(&key).copied())
+                    .unwrap_or(0);
+                vec![Value::Int(value)]
+            }
+            "getSyncAdapterTypes" | "getSyncAdapterTypesAsUser" => {
+                let adapters = self
+                    .pms
+                    .as_ref()
+                    .map(|pms| {
+                        let state = pms
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        sync_adapter_types(&state)
+                    })
+                    .unwrap_or_default();
+                vec![Value::List(Some(adapters))]
+            }
+            "getSyncAdapterPackagesForAuthorityAsUser" => {
+                vec![Value::StringArray(Some(Vec::new()))]
+            }
+            "cancelSync" | "cancelSyncAsUser" | "cancelRequest" => Vec::new(),
+            "isSyncActive" | "isSyncPending" | "isSyncPendingAsUser" => {
                 vec![Value::Bool(false)]
             }
-            "getIsSyncable" | "getIsSyncableAsUser" => vec![Value::Int(0)],
+            "getPeriodicSyncs" => vec![Value::List(Some(Vec::new()))],
+            "addPeriodicSync" | "removePeriodicSync" => Vec::new(),
             _ => {
                 return Err(ServiceError::UnsupportedAndroidApi {
                     interface: interface.to_string(),
