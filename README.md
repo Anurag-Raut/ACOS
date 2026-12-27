@@ -4,7 +4,7 @@
 
 **An agent-native Android execution and verification runtime on Linux.**
 
-Run real Android APKs (API 34, `x86_64`) on the real Android Runtime (ART) in milliseconds — without booting a VM, guest kernel, or emulator per session.
+Run real Android APKs (API 34, `x86_64` plus stock `arm64-v8a` translation) on the real Android Runtime (ART) in milliseconds — without booting a VM, guest kernel, or emulator per session.
 
 [![Release](https://img.shields.io/github/v/tag/Anurag-Raut/ACOS?label=version&sort=semver&style=flat-square)](https://github.com/Anurag-Raut/ACOS/tags)
 [![Platform](https://img.shields.io/badge/platform-Linux%20x86__64%20%C2%B7%20API%2034-blue?style=flat-square)](docs/INSTALL.md)
@@ -32,7 +32,7 @@ AI coding agents need fast, deterministic, parallel Android execution to build a
 - **Real ART, zero VM overhead** — Executes the Android 14 (API 34) binaries from your installed SDK `google_apis` system image inside unprivileged Linux `bwrap` namespaces with seccomp and Landlock. No QEMU, no `/dev/kvm`, no kernel modules, and no root.
 - **Built for parallel agents** — Amortizes read-only framework pages (~190 MiB once), real internet egress (`acos-netd`), and headless Chromium WebView (`acos-webview`) once per **Host**, scaling to **20 parallel Sessions in 0.63–0.91 GiB total RAM**.
 - **Honest verification, zero false passes** — Closed-schema MCP tools, content-aware settle guarantees, structured `ErrorCode`s, explicit module fidelity labels (`real` / `scripted` / `stub`), and auditable `verdict.json` evidence bundles.
-- **Pay-for-what-you-use system services** — Boots with a minimal `core` bundle plus **34 opt-in attachable modules** (`off` by default = `0 ms` / `0 MiB` overhead) spanning networking, WebView, Camera2/CameraX, Audio, Multi-window, WorkManager/JobScheduler, Permissions, Notifications, Sensors, Location, Keystore, and more.
+- **Pay-for-what-you-use system services** — Boots with a minimal `core` bundle plus **36 opt-in attachable modules** (`off` by default = `0 ms` / `0 MiB` overhead) spanning networking, WebView, Camera2/CameraX, Audio, Multi-window, WorkManager/JobScheduler, Permissions, Notifications, Sensors, Location, Keystore, and more.
 - **Live interactive view** — Inspect or drive any live Session in a local browser with `acos view` (full-res interactive control for live sessions; watch-only for `acos verify`; single-atomic-load zero overhead when nobody is watching).
 
 ---
@@ -240,12 +240,12 @@ Every system service outside the always-on `core` bundle is an opt-in **Module**
 |---|---|
 | **Core (always on)** | `core` *(AMS, ATMS, PMS, WMS, IME, Content, Settings, Clipboard, Display, SurfaceFlinger seam)* |
 | **Network & Web** | `network` *(`real`, Host-shared `acos-netd` + `pasta`, offline/delay/loss/hostport controls)*, `webview` *(`real`, Host-shared `acos-webview` + `chrome-headless-shell`)*, `net.wifi`, `net.telephony` |
-| **System UI & Windowing** | `system.permissions` *(`real` + lazy `permissioncontroller`)*, `system.notifications` *(`real` + lazy `systemui` shade & `PendingIntent`s)*, `multiwindow` *(`real` split-screen & freeform)*, `accessibility` *(`real`)*, `system.launcher` *(`real`)*, `system.settings` *(`real`)* |
-| **Media & Hardware** | `hw.camera` *(Camera2 & AndroidX CameraX 1.3.4, scripted frame injection)*, `media.playback` *(APEX Codec2/Extractor/MediaPlayer, AudioTrack PCM, Surface/GLES video)*, `media.session`, `sensors`, `location` *(fixes, tracks, geocoder)*, `hw.bluetooth`, `hw.biometric`, `feedback.vibrator`, `hw.usb` |
+| **System UI & Windowing** | `system.permissions` *(`real` + lazy `permissioncontroller`)*, `system.notifications` *(`real` + lazy `systemui` shade & `PendingIntent`s)*, `multiwindow` *(`real` split-screen & freeform)*, `accessibility` *(`real`)*, `system.launcher` *(`real`)*, `system.launcherapps`, `system.widgets`, `system.settings` *(`real`)*, `system.time` *(per-session zone and clock offset)* |
+| **Media & Hardware** | `hw.camera` *(Camera2 & AndroidX CameraX 1.3.4, scripted frame injection)*, `media.playback` *(APEX Codec2/Extractor/MediaPlayer, AudioTrack PCM, microphone silence/WAV, MediaRecorder, Surface/GLES video)*, `media.session`, `sensors`, `location` *(fixes, tracks, geocoder)*, `hw.bluetooth`, `hw.biometric`, `feedback.vibrator`, `hw.midi`, `hw.usb` |
 | **Background & Security** | `system.jobs` *(JobScheduler, AlarmManager, WorkManager 2.9.1)*, `system.battery` *(sticky broadcasts & power/storage state)*, `security.keystore` *(software `AndroidKeyStore` JCA)* |
-| **Honest Off-by-Default** | `system.dropbox`, `hw.nfc`, `system.wallpaper`, `system.print`, `system.search`, `system.usage`, `system.dpm`, `system.role`, `geo.country` |
+| **Honest Off-by-Default** | `gms` *(optional scripted FCM / opt-in offline microG)*, `system.dropbox`, `hw.nfc`, `system.wallpaper`, `system.print`, `system.search`, `system.usage`, `system.dpm`, `system.role`, `geo.country` |
 
-Attach modules at launch (`--service network:real --service hw.camera:scripted`) or live on a running Session (`acos_services`), and drive them via `acos_service_ctl` or scenario `service_ctl:` steps. Full generated reference: [`docs/MODULES.md`](docs/MODULES.md).
+Launch auto-attaches `system.permissions`, `webview`, `system.settings`, `accessibility` (Flutter introspection) and `network` (`real`) when the APK needs them; an explicit `services` spec (including `off`) always wins. Attach modules at launch (`--service network:real --service hw.camera:scripted`) or live on a running Session (`acos_services`), and drive them via `acos_service_ctl` or scenario `service_ctl:` steps. Full generated reference: [`docs/MODULES.md`](docs/MODULES.md).
 
 ---
 
@@ -258,10 +258,11 @@ Attach modules at launch (`--service network:real --service hw.camera:scripted`)
 | **React Native** | Supported | Runs natively on real ART; includes Metro `dev_server` scenario step & Fast Refresh. |
 | **WebView / CameraX / WorkManager** | Supported | Host-shared Chromium WebView, CameraX 1.3.4, and WorkManager 2.9.1 verified end-to-end. |
 | **OpenGL ES 3.1 (EGL)** | Supported (CPU) | `angle-swiftshader` CPU Vulkan ICD on by default (`0 MiB` when unused). |
-| **ARM-only APKs** | Unsupported | Rejected up front with `UNSUPPORTED_ABI` (Linux `x86_64` API 34 only). |
-| **Google Play Services (GMS)** | Absent by default | Answers like a phone without GMS (never faked); probes reported via `gms_probed`. |
-| **Hardware Bitmaps in Views** | Unsupported | Window canvas is software Skia; read back to `ARGB_8888` or disable hardware bitmaps in image loaders. |
-| **Flutter** | Deferred | Structurally recognized; no driver verdict coverage yet. |
+| **ARM-only APKs** | Supported (stock translator) | Runs `arm64-v8a`-only APKs through Google's `libndk_translation.so` from the user's API-34 SDK image; ACOS never ships or copies it. `x86_64` wins when present, 32-bit-only packages are refused with `UNSUPPORTED_ABI`, and results report `abi` and `translated`. |
+| **Google Play Services (GMS)** | Absent by default | Answers like a phone without GMS (never faked); probes reported via `gms_probed`. Optional labelled `gms` module (`off`, `stub`, `scripted`, `microg`). |
+| **Hardware Bitmaps in Views** | Supported in Views; app-owned canvases keep the stock throw | The software window overlay draws `Bitmap.Config.HARDWARE` views from a cached `ARGB_8888` CPU copy; app-owned `new Canvas(bitmap)`, SurfaceView/TextureView producer surfaces and `View.draw(new Canvas(bmp))` still throw `IllegalArgumentException: Software rendering doesn't support hardware bitmaps`. Read back to `ARGB_8888` when drawing into your own canvas. |
+| **Flutter** | Supported (since v0.9.0) | Real Flutter apps render pixels on ART; Flutter semantics appear when `AccessibilityBridge` is active (APK bundling `lib/x86_64/libflutter.so` or `lib/arm64-v8a/libflutter.so` auto-attaches `accessibility` introspection). Widgets without semantics stay absent. Flutter hot reload is not included. |
+| **Hot reload (Java/Kotlin/Compose)** | Supported | `acos session reload` swaps changed classes in the live process (median 214 ms) and resources via `PACKAGE_REPLACED`; changed manifest, native library or removed member restarts the app with data kept. Split-APK sessions are refused and the first swap makes the process debuggable. |
 
 See [`docs/AGENT_GUIDE.md`](docs/AGENT_GUIDE.md) (`limits`) and [`docs/ERROR_CODES.md`](docs/ERROR_CODES.md) for the complete contract.
 
@@ -270,7 +271,7 @@ See [`docs/AGENT_GUIDE.md`](docs/AGENT_GUIDE.md) (`limits`) and [`docs/ERROR_COD
 ## Security & Host Safety
 
 - **Fail-closed confinement** — Guest processes execute inside unprivileged `bwrap` namespaces (user/mount/pid/net), seccomp-bpf filters, Landlock filesystem rules, and per-session memory cgroups. Confinement **cannot be disabled via environment variables** ([`docs/SECURITY.md`](docs/SECURITY.md)).
-- **Network isolation** — `AF_INET`/`AF_INET6` is blocked by seccomp unless `network: real` is explicitly attached; when attached, netfilter ACLs block host loopback, RFC1918, link-local, and CGNAT ranges unless explicitly opted in.
+- **Network isolation** — `AF_INET`/`AF_INET6` is blocked by seccomp unless `network` is attached. An app that declares `android.permission.INTERNET` gets `network: real` automatically at launch when the Host can give a network; pass `network: off` to keep it offline. When `network` is attached, netfilter ACLs block host loopback, RFC1918, link-local, and CGNAT ranges unless explicitly opted in (`hostport`).
 - **Host RAM safety (ADR-0018)** — Heavy builds, test suites, and parallel runs are wrapped in `tools/guard/guarded.sh` (with `tools/guard/ramguard.sh` for parallel waves) to enforce an 85% target / 90% ceiling on Host RAM.
 
 ```bash
@@ -294,7 +295,7 @@ tools/guard/guarded.sh --mem 4G --time 900 -- cargo clippy --workspace -- -D war
 | [`docs/AGENT_GUIDE.md`](docs/AGENT_GUIDE.md) | Complete operating guide for AI agents (also served via `acos_help` / `acos guide`) |
 | [`docs/AGENT_QUICKSTART.md`](docs/AGENT_QUICKSTART.md) | Step-by-step launch → observe → act → verify walkthrough |
 | [`docs/MCP.md`](docs/MCP.md) | MCP server setup, path confinement, and closed-schema tool reference |
-| [`docs/MODULES.md`](docs/MODULES.md) | Generated registry of `core` and all 35 attachable modules & controls |
+| [`docs/MODULES.md`](docs/MODULES.md) | Generated registry of `core` and all 36 attachable modules & controls |
 | [`docs/LIVE_VIEW.md`](docs/LIVE_VIEW.md) | Live stream protocol v1 and interactive `acos view` browser hub |
 | [`docs/SECURITY.md`](docs/SECURITY.md) | Confinement invariants and auditable `ACOS_*` knobs |
 | [`results/metrics/README.md`](results/metrics/README.md) | Per-release metrics ledger and emulator comparison |

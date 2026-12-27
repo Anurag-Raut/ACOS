@@ -512,9 +512,18 @@ Read `mode` in the reply:
 * Another package (`PACKAGE_MISMATCH`) or signer (`SIGNATURE_MISMATCH`) is
   refused with `INVALID_ARGUMENT`; `error.details.art_code` has the code and the
   app does not change. A session with split APKs cannot reload.
+* **Limits:** a swap needs the app in the foreground; if another app or a system
+  dialog is on top, the app restarts. The first swap makes the live process
+  debuggable (ART's class redefinition); do not measure app speed after it. ART
+  keeps each redefined class's DEX data; after 256 MiB, the next reload
+  restarts the app. `Application.onCreate` and static initializers do not run
+  again, and a Kotlin edit that removes a lambda removes a method, so the app
+  restarts. The repository has no Compose fixture or scenario; the Compose app
+  was checked by hand outside it. The opt-in Host Zygote (`ACOS_ART_ZYGOTE=on`)
+  was not tested. Flutter hot reload is not included; use Metro and
+  `module: react_native` for React Native JavaScript.
 * Scenario step: `service_ctl: {module: app, op: reload, args: {apk: …},
   expect: {mode: swapped}}` (example: `scenarios/hot-reload-body.yaml`).
-* For the JavaScript of a React Native app, use Metro and `module: react_native`.
 
 ### Recipe: seed app data (SharedPreferences, databases, files)
 
@@ -1689,10 +1698,11 @@ events and register no interaction connection. It is true exactly when an
 accessibility service is enabled (service enabled below or an `accessibility`
 spec with a non-empty `enable` list), when a session explicitly attaches it
 with `config: {introspection: true}`, or on a Flutter app: an APK that bundles
-`lib/x86_64/libflutter.so` auto-attaches `accessibility` (`real`,
-`config: {introspection: true}`) at launch so Flutter's `AccessibilityBridge`
-publishes semantics under UiAutomation-style introspection; the launch reply's
-`modules[]` row carries `auto: "APK bundles lib/x86_64/libflutter.so"` and
+`lib/x86_64/libflutter.so` or `lib/arm64-v8a/libflutter.so` auto-attaches
+`accessibility` (`real`, `config: {introspection: true}`) at launch so Flutter's
+`AccessibilityBridge` publishes semantics under UiAutomation-style
+introspection; the launch reply's `modules[]` row carries
+`auto: "APK bundles lib/x86_64/libflutter.so"` (or the arm64 path) and
 `details` with `enabled: false` (no service is bound). That bit does not change
 `Settings.Secure.ACCESSIBILITY_ENABLED` (still `"0"` by default). Attach the
 module (`real`, `hot`) and **enable** a service, which is what the Settings
@@ -2197,7 +2207,11 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
 
   The page lists every live session (display name, agent/client, project, APK,
   activity, age). Clicking a session opens its live screen, Back/Home/Recents/Rotate
-  toolbar, tap ripples, and the mixed agent/human action feed. Pointer taps,
+  toolbar, tap ripples, and the mixed agent/human action feed. Each visible
+  Android view is a mirror DOM element (name, role, id, bounds), so host element
+  pickers in T3 Code and Paseo work on the app; keys typed into a host notes
+  field do not reach the app, and the Activity/Annotations panel is hidden by
+  default. Pointer taps,
   drags, mouse-wheel scrolls, and keyboard typing are sent over
   `/api/input/<session_id>?t=<token>` (opened lazily on first interaction) and
   tagged `source: "panel"` in the event feed alongside `source: "agent"` tool
@@ -2259,7 +2273,9 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   API 33+ have a working language picker. The package configuration and layout
   direction change live: the effective locale list is the app-specific tags
   followed by the system locale (`en-US` when unset), deduplicated in order.
-  Resources use this list, and other packages keep their own. An Activity that
+  Resources resolve one matched tag from this list, not a per-string fallback
+  chain, and layout direction uses only the first tag. Other packages keep their
+  own. An Activity that
   declares `android:configChanges="locale|layoutDirection"` gets
   `onConfigurationChanged`; other Activities are recreated with state restored.
   The choice survives app restart and `reset` scope `task`; clearing scopes
@@ -2268,7 +2284,10 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   app-specific list (empty when none), and `getSystemLocales` returns the
   session system locale, also after `ui set_locale`. `setOverrideLocaleConfig`
   stores the status and tags per package (`null` removes it), and
-  `getOverrideLocaleConfig` returns them.
+  `getOverrideLocaleConfig` returns them. **Limits:** only user 0 is served; the
+  foreground-IME exception of `getApplicationLocales` is not implemented, and
+  override configs are stored and returned without AOSP's unsupported-locale
+  cleanup or a system picker UI.
 * **Per-app locale permissions and broadcasts.** The package's own uid can call
   `setApplicationLocales`; another caller needs
   `android.permission.CHANGE_CONFIGURATION`. `getApplicationLocales` allows the
@@ -2325,7 +2344,7 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   |---|---|---|---|
   | Framework Views (Java/Kotlin native) | supported | supported | The reference path: real ART, real `View` tree, real frames. |
   | React Native | **supported** (real ART via the MCP session tools, since v0.2.0) | **supported** (real ART, since v0.2.0) | Verified end-to-end on a React Native release APK: launch ladder, tree, taps and `acos_verify` pass with `fidelity: art-reference`. The tree is the framework `View` hierarchy the RN host creates, not a JS component tree. |
-  | Flutter | **supported** (real ART via the MCP session tools, since v0.9.0) | **supported** (real ART, since v0.9.0) | Real Flutter apps render pixels on ART through the legacy gralloc0 shim and AIDL display replies. Flutter semantics text appears in the tree when the app's `AccessibilityBridge` is active (an APK bundling `lib/x86_64/libflutter.so` auto-attaches `accessibility` with `introspection: true`, making `AccessibilityManager.isEnabled()` true); widgets the app does not expose as semantics remain absent from the tree. |
+  | Flutter | **supported** (real ART via the MCP session tools, since v0.9.0) | **supported** (real ART, since v0.9.0) | Real Flutter apps render pixels on ART through the legacy gralloc0 shim and AIDL display replies. Flutter semantics text appears in the tree when the app's `AccessibilityBridge` is active (an APK bundling `lib/x86_64/libflutter.so` or `lib/arm64-v8a/libflutter.so` auto-attaches `accessibility` with `introspection: true`, making `AccessibilityManager.isEnabled()` true); widgets the app does not expose as semantics remain absent from the tree. Flutter hot reload is not included. |
 
 * **`reset` is host-side**: it stops the guest and starts the same APK again in
   a fresh process. `scope: task` preserves app data, runtime-permission state,
@@ -2423,9 +2442,14 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   an unambiguous APK folder. Archives are untrusted: entry count and byte caps,
   path-traversal checks, and symlink refusal apply; `bundletool` `toc.pb`
   selects the highest API <= 34 variant and config splits are selected for the
-  Session ABI (`x86_64`), density, and locale (reported in `selected_splits`
-  and `skipped_splits`). The frozen `rust-vm` engine refuses splits with
+  Session ABI (`x86_64` or `arm64-v8a`), density (default 420 dpi), and locale
+  (default `en-US`, `en` tag), reported in `selected_splits` and
+  `skipped_splits`. The frozen `rust-vm` engine refuses splits with
   `UNSUPPORTED_BACKEND`.
+* **Shared APK mount points use no disk copy.** The shared `<data>/app/` holds
+  one empty mount-point file per APK name, not a copy of each launched APK.
+  Each Session binds its own staged APK over the mount point; only an APK that
+  joins an already running Session fills its mount point once in place.
 * **`acos_status` after the last activity finishes** reports `launched:false`
   with `reason:"task_finished"` instead of claiming a live task with no window.
 * **`type` needs focus.** Type goes to the focused editor through the real
@@ -2489,10 +2513,12 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   and `state`.
   Launch auto-attaches `system.permissions` (`real`) when the APK manifest
   declares a dangerous permission, `webview` (`real`) when the manifest
-  declares `android.software.webview` or its DEX references WebView, and
-  `accessibility` (`real`, `config: {introspection: true}`) when the APK
-  bundles `lib/x86_64/libflutter.so` (Flutter semantics), and `network`
-  (`real`) when the manifest declares `android.permission.INTERNET`. The app
+  declares `android.software.webview` or its DEX references WebView,
+  `system.settings` (`real`) when the DEX names a handled `android.settings.*`
+  action, `accessibility` (`real`, `config: {introspection: true}`) when the
+  APK bundles `lib/x86_64/libflutter.so` or `lib/arm64-v8a/libflutter.so`
+  (Flutter semantics), and `network` (`real`) when the manifest declares
+  `android.permission.INTERNET` and the Host can give a network. The app
   then reaches real servers, as on a phone. Test a development build. For a
   production build, a build whose server you do not know, private data or
   repeatable tests, launch with
@@ -2766,6 +2792,21 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   `warnings` entry to `acos_services` `status`/`list`, with code
   `PROTECTED_BROADCAST_LIST_UNAVAILABLE` and the `reason`. Run `acos doctor` and restore the
   image before you trust a broadcast result from that Session.
+
+* **Other known limits (v0.12.0).** No media-projection permission screen
+  (`MediaProjectionPermissionActivity`) is available, so screen-capture
+  requests fail with `ActivityNotFoundException`. No activity handles
+  `CHANGE_LIVE_WALLPAPER` or `LIVE_WALLPAPER_CHOOSER`; ACOS has no live
+  wallpaper chooser. A window drawn on the software canvas cannot call
+  `Canvas.drawRenderNode`: AOSP's software `Canvas` throws
+  `IllegalArgumentException: Software rendering doesn't support drawRenderNode`
+  (for example, some Compose graphics layers). Guest FPCR trap bits `#0x700`
+  can map to host MXCSR unmasked bits and crash SwiftShader with `FPE_FLTINV`;
+  an app that sets them (for example a camera light-meter preview) can fail.
+  The network module's DNS block list is by name only, and WebView page
+  WebSocket handshakes and Host-browser DNS still use the Host network.
+  Compose text semantics have no `android.text.Layout`, so they get no
+  paragraph or link boxes in the live view.
 
 <!-- modules:generated -->
 
