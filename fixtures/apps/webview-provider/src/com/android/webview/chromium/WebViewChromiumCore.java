@@ -278,7 +278,7 @@ public final class WebViewChromiumCore {
     private volatile int mVisibility = View.VISIBLE;
     private volatile int mWindowVisibility = View.VISIBLE;
     // v1.1: the page's focused editable field (view.focusChanged).
-    private volatile Boolean mVisibilitySent;
+    private final VisibilityDispatcher mVisibilityUpdates;
     private volatile boolean mTextEditorFocused;
     private volatile String mFocusedFieldType = "";
     // v1.1: the ax snapshot behind the AccessibilityNodeProvider. One snapshot
@@ -410,6 +410,16 @@ public final class WebViewChromiumCore {
 
     public WebViewChromiumCore(AcosWebViewTransport.Transport transport) {
         mTransport = transport;
+        mVisibilityUpdates = new VisibilityDispatcher((visible, windowVisible) -> {
+            try {
+                JSONObject params = visibilityParams(visible, windowVisible);
+                mTransport.call("view.setVisibility", params);
+                Log.i(TAG, "view.setVisibility view=" + mView + " visible="
+                        + visible + " windowVisible=" + windowVisible);
+            } catch (Exception e) {
+                Log.w(TAG, "view.setVisibility failed: " + e);
+            }
+        });
         sCores.put(mView, this);
         transport.setEventHandler(new Router());
     }
@@ -867,7 +877,6 @@ public final class WebViewChromiumCore {
         mUrl = "about:blank";
         mTitle = null;
         mProgress = 0;
-        mVisibilitySent = null;
         mHasEngineMetrics = false;
         mContentWidth = 0;
         mContentHeight = 0;
@@ -1105,6 +1114,7 @@ public final class WebViewChromiumCore {
             mViewExecutor = newViewExecutor();
         }
         previous.shutdownNow();
+        mVisibilityUpdates.reset();
     }
 
     /** Terminal shutdown: invalidate and close the worker without a replacement. */
@@ -1164,6 +1174,7 @@ public final class WebViewChromiumCore {
     void destroy() {
         mDestroyed = true;
         mServerCreated = false;
+        mVisibilityUpdates.close();
         mUi.post(() -> {
             mGeolocation.reset(true);
             mPermissions.cancelAll();
@@ -1221,6 +1232,15 @@ public final class WebViewChromiumCore {
         sendVisibility();
     }
 
+    private JSONObject visibilityParams(boolean visible, boolean windowVisible)
+            throws org.json.JSONException {
+        JSONObject params = params();
+        params.put("view", mView);
+        params.put("visible", visible);
+        params.put("windowVisible", windowVisible);
+        return params;
+    }
+
     /**
      * v1.1 `view.setVisibility`: reports the View's visibility to the broker
      * (WIRE.md §4.2); the engine records it without stopping rendering.
@@ -1229,62 +1249,22 @@ public final class WebViewChromiumCore {
         if (!mCreated) {
             return;
         }
-        boolean visible = mVisibility == View.VISIBLE && mWindowVisibility == View.VISIBLE;
-        Boolean sent = mVisibilitySent;
-        if (sent == null) {
-            mVisibilitySent = Boolean.valueOf(visible);
-            if (visible) {
-                return;
-            }
-        } else if (sent.booleanValue() == visible) {
-            return;
-        } else {
-            mVisibilitySent = Boolean.valueOf(visible);
-        }
-        final JSONObject params = params();
-        try {
-            params.put("view", mView);
-            params.put("visible", mVisibility == View.VISIBLE);
-            params.put("windowVisible", mWindowVisibility == View.VISIBLE);
-        } catch (org.json.JSONException e) {
-            Log.w(TAG, "view.setVisibility failed: " + e);
-            return;
-        }
-        inBackground("view.setVisibility", () -> {
-            try {
-                mTransport.call("view.setVisibility", params);
-                Log.i(TAG, "view.setVisibility view=" + mView + " visible="
-                        + params.optBoolean("visible") + " windowVisible="
-                        + params.optBoolean("windowVisible"));
-            } catch (Exception e) {
-                Log.w(TAG, "view.setVisibility failed: " + e);
-            }
-        });
+        mVisibilityUpdates.update(mVisibility == View.VISIBLE, mWindowVisibility == View.VISIBLE);
     }
 
     private void sendVisibilityOrThrow() throws Exception {
         if (!mCreated) {
             return;
         }
-        boolean visible = mVisibility == View.VISIBLE && mWindowVisibility == View.VISIBLE;
-        Boolean sent = mVisibilitySent;
-        if (sent == null) {
-            mVisibilitySent = Boolean.valueOf(visible);
-            if (visible) {
-                return;
-            }
-        } else if (sent.booleanValue() == visible) {
+        boolean visible = mVisibility == View.VISIBLE;
+        boolean windowVisible = mWindowVisibility == View.VISIBLE;
+        if (!mVisibilityUpdates.claim(visible, windowVisible)) {
             return;
         }
-        JSONObject params = params();
-        params.put("view", mView);
-        params.put("visible", mVisibility == View.VISIBLE);
-        params.put("windowVisible", mWindowVisibility == View.VISIBLE);
-        mVisibilitySent = Boolean.valueOf(visible);
+        JSONObject params = visibilityParams(visible, windowVisible);
         mTransport.call("view.setVisibility", params);
         Log.i(TAG, "view.setVisibility view=" + mView + " visible="
-                + (mVisibility == View.VISIBLE) + " windowVisible="
-                + (mWindowVisibility == View.VISIBLE));
+                + visible + " windowVisible=" + windowVisible);
     }
 
     /** The frame pull is pointless while the View cannot be seen. */
