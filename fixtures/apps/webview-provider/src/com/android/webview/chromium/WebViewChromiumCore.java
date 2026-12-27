@@ -1226,11 +1226,40 @@ public final class WebViewChromiumCore {
      * (WIRE.md §4.2); the engine records it without stopping rendering.
      */
     private void sendVisibility() {
-        try {
-            sendVisibilityOrThrow();
-        } catch (Exception e) {
-            Log.w(TAG, "view.setVisibility failed: " + e);
+        if (!mCreated) {
+            return;
         }
+        boolean visible = mVisibility == View.VISIBLE && mWindowVisibility == View.VISIBLE;
+        Boolean sent = mVisibilitySent;
+        if (sent == null) {
+            mVisibilitySent = Boolean.valueOf(visible);
+            if (visible) {
+                return;
+            }
+        } else if (sent.booleanValue() == visible) {
+            return;
+        } else {
+            mVisibilitySent = Boolean.valueOf(visible);
+        }
+        final JSONObject params = params();
+        try {
+            params.put("view", mView);
+            params.put("visible", mVisibility == View.VISIBLE);
+            params.put("windowVisible", mWindowVisibility == View.VISIBLE);
+        } catch (org.json.JSONException e) {
+            Log.w(TAG, "view.setVisibility failed: " + e);
+            return;
+        }
+        inBackground("view.setVisibility", () -> {
+            try {
+                mTransport.call("view.setVisibility", params);
+                Log.i(TAG, "view.setVisibility view=" + mView + " visible="
+                        + params.optBoolean("visible") + " windowVisible="
+                        + params.optBoolean("windowVisible"));
+            } catch (Exception e) {
+                Log.w(TAG, "view.setVisibility failed: " + e);
+            }
+        });
     }
 
     private void sendVisibilityOrThrow() throws Exception {
