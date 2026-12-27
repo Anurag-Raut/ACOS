@@ -558,21 +558,15 @@ public final class LaunchMain {
     }
 
     /**
-     * REFAPPE2E: the guest paints every window on a software {@code Canvas}
-     * ({@code ViewRootImpl.drawSoftware}); it has no window GPU renderer
-     * (docs/LATER.md "GPU-drawn windows"). The host already clears
-     * {@code FLAG_HARDWARE_ACCELERATED} on the app and activities, but a window
-     * the app adds itself can ask for acceleration explicitly (RefApp's lookup
-     * overlay sets {@code FLAG_HARDWARE_ACCELERATED}); {@code ViewRootImpl.
-     * enableHardwareAcceleration} then calls {@code ThreadedRenderer.create},
-     * whose {@code ProcessInitializer} aborts the RenderThread
-     * ({@code DeviceInfo::updateDisplayInfo}: no SurfaceFlinger physical
-     * display). {@code ThreadedRenderer.sRendererEnabled} is the framework's own
-     * switch for "this process must not do accelerated rendering" (low-end
-     * persistent processes): with it false the window falls back to the software
-     * path and {@code Canvas.isHardwareAccelerated()} is false, exactly what an
-     * app sees on a device without a window GPU. The GL provider stays available
-     * for bitmap readbacks (hwui's {@code RenderProxy}), which do not use it.
+     * The guest paints every window on a software {@code Canvas} ({@code
+     * ViewRootImpl.drawSoftware}). A window that needs {@code RenderNode}s is
+     * recorded and replayed on the UI thread ({@code android.view.RenderNodeOverlay}),
+     * so no window has a RenderThread: it costs 70 to 100 MB for each app, and its
+     * animations are invisible to the settle check. {@code
+     * ThreadedRenderer.sRendererEnabled} is the framework's own switch for "this
+     * process must not do accelerated rendering"; without it a window that asks for
+     * {@code FLAG_HARDWARE_ACCELERATED} would make a {@code ThreadedRenderer}. The GL
+     * provider stays available for bitmap readbacks (hwui's {@code RenderProxy}).
      */
     static void disableWindowRenderer() {
         try {
@@ -1828,6 +1822,11 @@ public final class LaunchMain {
                     } else if (count > 0) {
                         d.append(" repeat=").append(count);
                     }
+                } else if (cb instanceof android.animation.Animator
+                        && ((android.animation.Animator) cb).getTotalDuration()
+                                == android.animation.Animator.DURATION_INFINITE) {
+                    d.append(" repeat=INFINITE");
+                    infinite = true;
                 }
                 Object target = get(cb, "mTarget");
                 if (target instanceof java.lang.ref.Reference) {
@@ -5420,6 +5419,23 @@ public final class LaunchMain {
         origLine(sOrigOut, j);
     }
 
+    static java.lang.reflect.Method sRenderNodeState;
+
+    /** {@code RenderNodeOverlay.state}: "replay", "lost", or null for a plain window. */
+    static String renderNodeState(View root) {
+        try {
+            if (sRenderNodeState == null) {
+                sRenderNodeState = Class.forName("android.view.RenderNodeOverlay")
+                        .getMethod("state", View.class);
+            }
+            return (String) sRenderNodeState.invoke(null, root);
+        } catch (ClassNotFoundException e) {
+            return null;
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("RenderNodeOverlay.state", e);
+        }
+    }
+
     /** LAYER1 window facts: identity, real type/flags, focus and parent link. */
     static String windowMeta(View root, java.util.List<View> roots, String[] labels) {
         StringBuilder sb = new StringBuilder(128);
@@ -5451,10 +5467,14 @@ public final class LaunchMain {
         }
         // FLAG_NOT_TOUCHABLE (0x10): the same bit the WMS reads.
         sb.append(",\"touch\":").append((flags & 0x10) == 0);
+        String nodes = renderNodeState(root);
+        if (nodes != null) sb.append(",\"render_nodes\":\"").append(nodes).append('"');
         // HWFALLBACK: the window asked for FLAG_HARDWARE_ACCELERATED (0x01000000)
-        // but the guest has no window GPU renderer (disableWindowRenderer), so it
-        // paints in software. The host turns this into a verdict note.
-        if ((flags & 0x01000000) != 0) sb.append(",\"hw_fallback\":true");
+        // but paints in software without RenderNodes, so isHardwareAccelerated() is
+        // false. The host turns this into a verdict note.
+        if ((flags & 0x01000000) != 0 && !"replay".equals(nodes)) {
+            sb.append(",\"hw_fallback\":true");
+        }
         boolean focus = false;
         try {
             focus = root.hasWindowFocus();
@@ -8629,6 +8649,7 @@ public final class LaunchMain {
                 "register_com_android_internal_os_ClassLoaderFactory",
                 "register_android_util_Log",
                 "register_android_util_EventLog",
+                "register_android_util_jar_StrictJarFile",
                 "register_android_os_Debug",
                 "register_android_os_SystemProperties",
                 "register_android_os_SystemClock",
@@ -8830,6 +8851,13 @@ public final class LaunchMain {
             textureView = -1;
         }
         if (textureView < 0) missing.append(" TextureViewOverlay=").append(textureView);
+        int windowReplay;
+        try {
+            windowReplay = RenderNat.registerWindowReplay();
+        } catch (Throwable t) {
+            windowReplay = -1;
+        }
+        if (windowReplay < 0) missing.append(" RenderNodeOverlay=").append(windowReplay);
         // GLSPIKE4: android.opengl.EGL14/GLES20 natives, ONLY when a guest GLES
         // provider was selected (`ACOS_GUEST_GLES`, property `acos.guest.gles`
         // from crates/acos-art/src/gles.rs). Default OFF is inert by
@@ -9032,11 +9060,73 @@ public final class LaunchMain {
         String appMeta = System.getenv("ACOSLAUNCH_APP_META");
         if (appMeta != null) ai.metaData = metaBundle(appMeta);
         applySplitAppInfo(ai);
+        applySharedLibraryAppInfo(ai);
         set(ai, "compileSdkVersion", 34);
         set(ai, "appComponentFactory", "android.app.AppComponentFactory");
         set(ai, "enabled", Boolean.TRUE);
         set(ai, "enabledSetting", 0);
         return ai;
+    }
+
+    static void applySharedLibraryAppInfo(ApplicationInfo ai) throws Throwable {
+        String rawFiles = System.getenv("ACOSLAUNCH_SHARED_LIBRARY_FILES");
+        if (rawFiles != null && rawFiles.length() > 0) {
+            set(ai, "sharedLibraryFiles", rawFiles.split(":", -1));
+        }
+        String raw = System.getenv("ACOSLAUNCH_SHARED_LIBRARY_INFOS");
+        if (raw == null || raw.length() == 0) return;
+        String[] entries = raw.split(";", -1);
+        if (entries.length < 1) return;
+        int topCount = Integer.parseInt(entries[0]);
+        Class<?> sliCls = Class.forName("android.content.pm.SharedLibraryInfo");
+        Class<?> vpCls = Class.forName("android.content.pm.VersionedPackage");
+        java.lang.reflect.Constructor<?> vpCtor =
+                vpCls.getDeclaredConstructor(String.class, long.class);
+        vpCtor.setAccessible(true);
+        java.lang.reflect.Constructor<?> ctor = sliCls.getDeclaredConstructor(
+                String.class, String.class, java.util.List.class, String.class,
+                long.class, int.class, vpCls, java.util.List.class, java.util.List.class,
+                boolean.class);
+        ctor.setAccessible(true);
+        java.lang.reflect.Method addDep = sliCls.getDeclaredMethod("addDependency", sliCls);
+        addDep.setAccessible(true);
+        int count = entries.length - 1;
+        Object[] infos = new Object[count];
+        String[][] split = new String[count][];
+        java.util.HashMap<String, Object> byName = new java.util.HashMap<String, Object>();
+        for (int i = 0; i < count; i++) {
+            String[] f = entries[i + 1].split("\\|", -1);
+            split[i] = f;
+            String name = f[0];
+            String path = f[1].length() == 0 ? null : f[1];
+            String pkgName = f[2].length() == 0 ? null : f[2];
+            long version = Long.parseLong(f[3]);
+            int type = Integer.parseInt(f[4]);
+            Object declaring = null;
+            if (f[5].length() > 0) {
+                declaring = vpCtor.newInstance(f[5], Long.valueOf(Long.parseLong(f[6])));
+            }
+            java.util.List<Object> deps = null;
+            if (f[8].length() > 0) deps = new java.util.ArrayList<Object>();
+            boolean isNative = "1".equals(f[7]);
+            Object info = ctor.newInstance(
+                    path, pkgName, (java.util.List<?>) null, name,
+                    Long.valueOf(version), Integer.valueOf(type), declaring,
+                    (java.util.List<?>) null, deps, Boolean.valueOf(isNative));
+            infos[i] = info;
+            byName.put(name, info);
+        }
+        for (int i = 0; i < count; i++) {
+            String depNames = split[i][8];
+            if (depNames.length() == 0) continue;
+            for (String depName : depNames.split(",")) {
+                Object dep = byName.get(depName);
+                if (dep != null) addDep.invoke(infos[i], dep);
+            }
+        }
+        java.util.ArrayList<Object> top = new java.util.ArrayList<Object>();
+        for (int i = 0; i < topCount && i < count; i++) top.add(infos[i]);
+        set(ai, "sharedLibraryInfos", top);
     }
 
     static void applySplitAppInfo(ApplicationInfo ai) throws Throwable {
@@ -9767,6 +9857,8 @@ public final class LaunchMain {
         java.lang.reflect.Array.set(modes, 0, mode);
         setField(cls, info, "supportedModes", modes);
         setField(cls, info, "logicalDensityDpi", DENSITY_DPI);
+        setField(cls, info, "physicalXDpi", (float) DENSITY_DPI);
+        setField(cls, info, "physicalYDpi", (float) DENSITY_DPI);
         setField(cls, info, "state", 2);
         setField(cls, info, "colorMode", 0);
         setField(cls, info, "installOrientation", 0);

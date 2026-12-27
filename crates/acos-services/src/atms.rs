@@ -738,6 +738,10 @@ pub struct ActivityRecord {
     pub turn_screen_on: bool,
     /// `ActivityRecord.mEnableRecentsScreenshot`.
     pub recents_screenshot_enabled: bool,
+    /// `ActivityRecord.immersive`.
+    pub immersive: bool,
+    /// `ActivityRecord.occludesParent` (`convertFromTranslucent`/`convertToTranslucent`).
+    pub occludes_parent: bool,
 }
 
 impl ActivityRecord {
@@ -764,6 +768,8 @@ impl ActivityRecord {
             show_when_locked: false,
             turn_screen_on: false,
             recents_screenshot_enabled: true,
+            immersive: false,
+            occludes_parent: true,
         }
     }
 }
@@ -937,6 +943,8 @@ pub struct AtmsState {
     /// target binder. Kept typed as well as encoded so a superseded pause/stop
     /// can be withdrawn before it is sent (SYSUI4).
     pub pending_lifecycle_calls: Vec<PendingLifecycleCall>,
+    /// Resumed activities that still need `IApplicationThread.scheduleEnterAnimationComplete`.
+    pub pending_enter_animation_complete: Vec<(u32, u64)>,
     /// Current display rotation (`Surface.ROTATION_*`, `0..=3`).
     pub display_rotation: u8,
     /// User rotation preference (`0..=3`).
@@ -1084,6 +1092,7 @@ impl AtmsState {
             home_leave_target: None,
             home_leave_paused: None,
             pending_lifecycle_calls: Vec::new(),
+            pending_enter_animation_complete: Vec::new(),
             display_rotation: 0,
             user_rotation: 0,
             accelerometer_rotation: true,
@@ -2838,6 +2847,7 @@ impl AtmsState {
                 self.enqueue_pending_finishes();
                 if !self.activities[index].finished {
                     self.after_activity_resumed(token);
+                    self.queue_enter_animation_complete(token);
                 }
                 self.recompute_orientation_for_top();
                 return Ok(());
@@ -2855,9 +2865,15 @@ impl AtmsState {
         self.enqueue_pending_finishes();
         if !self.activities[index].finished {
             self.after_activity_resumed(token);
+            self.queue_enter_animation_complete(token);
         }
         self.recompute_orientation_for_top();
         Ok(())
+    }
+
+    fn queue_enter_animation_complete(&mut self, token: u64) {
+        let tag = self.activity_tag(token);
+        self.pending_enter_animation_complete.push((tag, token));
     }
 
     /// Publish a process tag as the session's foreground process.
@@ -7544,15 +7560,21 @@ impl AtmsService {
 /// deliveries, logging the ones that cannot be delivered.
 fn drain_lifecycle_deliveries(state: &mut AtmsState) -> Vec<crate::host::PendingDelivery> {
     let lifecycle = std::mem::take(&mut state.pending_lifecycle_calls);
+    let enters = std::mem::take(&mut state.pending_enter_animation_complete);
     let trace_lifecycle = std::env::var_os("ACOS_ATMS_TRACE").is_some();
     let mut deliveries = Vec::new();
-    for PendingLifecycleCall {
-        tag,
-        method: name,
-        args: values,
-        ..
-    } in lifecycle
-    {
+    let mut calls: Vec<(u32, String, Vec<Value>)> = lifecycle
+        .into_iter()
+        .map(|call| (call.tag, call.method, call.args))
+        .collect();
+    for (tag, token) in enters {
+        calls.push((
+            tag,
+            "scheduleEnterAnimationComplete".into(),
+            vec![Value::Binder(Some(acos_parcel::BinderId(token)))],
+        ));
+    }
+    for (tag, name, values) in calls {
         if trace_lifecycle {
             eprintln!(
                 "ACOSATMS deliver tag={tag} method={name} app_thread={:?}",
@@ -8454,6 +8476,90 @@ impl AtmsService {
                 let token = binder_u64(args.first());
                 let enabled = args.get(1).and_then(Value::as_bool).unwrap_or(false);
                 state.set_recents_screenshot_enabled(token, enabled);
+                Vec::new()
+            }
+            (AtmsInterface::ClientController, "convertFromTranslucent") => {
+                let token = binder_u64(args.first());
+                let changed = state
+                    .activities
+                    .iter_mut()
+                    .find(|activity| activity.token == token && !activity.finished)
+                    .is_some_and(|activity| !std::mem::replace(&mut activity.occludes_parent, true));
+                vec![Value::Bool(changed)]
+            }
+            (AtmsInterface::ClientController, "convertToTranslucent") => {
+                let token = binder_u64(args.first());
+                let changed = state
+                    .activities
+                    .iter_mut()
+                    .find(|activity| activity.token == token && !activity.finished)
+                    .is_some_and(|activity| std::mem::replace(&mut activity.occludes_parent, false));
+                vec![Value::Bool(changed)]
+            }
+            (AtmsInterface::ClientController, "isImmersive") => {
+                let token = binder_u64(args.first());
+                vec![Value::Bool(
+                    state
+                        .activities
+                        .iter()
+                        .find(|activity| activity.token == token && !activity.finished)
+                        .is_some_and(|activity| activity.immersive),
+                )]
+            }
+            (AtmsInterface::ClientController, "setImmersive") => {
+                let token = binder_u64(args.first());
+                let immersive = args.get(1).and_then(Value::as_bool).unwrap_or(false);
+                if let Some(activity) = state
+                    .activities
+                    .iter_mut()
+                    .find(|activity| activity.token == token && !activity.finished)
+                {
+                    activity.immersive = immersive;
+                }
+                Vec::new()
+            }
+            (AtmsInterface::ClientController, "setShouldDockBigOverlays")
+            | (AtmsInterface::ClientController, "toggleFreeformWindowingMode")
+            | (AtmsInterface::ClientController, "requestMultiwindowFullscreen")
+            | (AtmsInterface::ClientController, "startLockTaskModeByToken")
+            | (AtmsInterface::ClientController, "stopLockTaskModeByToken")
+            | (AtmsInterface::ClientController, "showLockTaskEscapeMessage")
+            | (AtmsInterface::ClientController, "setInheritShowWhenLocked")
+            | (AtmsInterface::ClientController, "setAllowCrossUidActivitySwitchFromBelow")
+            | (AtmsInterface::ClientController, "invalidateHomeTaskSnapshot")
+            | (AtmsInterface::ClientController, "registerRemoteAnimations")
+            | (AtmsInterface::ClientController, "unregisterRemoteAnimations")
+            | (AtmsInterface::ClientController, "splashScreenAttached")
+            | (AtmsInterface::ClientController, "requestCompatCameraControl")
+            | (AtmsInterface::ClientController, "enableTaskLocaleOverride") => Vec::new(),
+            (AtmsInterface::ClientController, "isRequestedToLaunchInTaskFragment") => {
+                vec![Value::Bool(false)]
+            }
+            (AtmsInterface::ClientController, "setVrMode") => vec![Value::Int(1)],
+            (AtmsInterface::ClientController, "dismissKeyguard") => {
+                let token = binder_u64(args.first());
+                let callback = binder_u64(args.get(1));
+                let visible = token != 0
+                    && state
+                        .activities
+                        .iter()
+                        .any(|activity| {
+                            activity.token == token
+                                && !activity.finished
+                                && activity.lifecycle != ActivityLifecycle::Destroyed
+                        });
+                if callback != 0 {
+                    state.pending_reverse_calls.push((
+                        callback,
+                        "com.android.internal.policy.IKeyguardDismissCallback".into(),
+                        if visible {
+                            "onDismissSucceeded".into()
+                        } else {
+                            "onDismissError".into()
+                        },
+                        Vec::new(),
+                    ));
+                }
                 Vec::new()
             }
             (AtmsInterface::ClientController, "reportActivityFullyDrawn")

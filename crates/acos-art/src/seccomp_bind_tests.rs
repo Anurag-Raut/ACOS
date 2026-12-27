@@ -107,6 +107,7 @@ fn has_inet(root: &ArtRoot, pairs: &[(String, String)]) -> bool {
 #[test]
 fn seccomp_inet_blob_matrix() {
     use acos_services::module::Profile;
+    let _env = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (_guard, root) = test_root();
 
     let _off = NetProfile::new(Profile::Off);
@@ -141,6 +142,7 @@ fn seccomp_inet_blob_matrix() {
 #[test]
 fn zygote_online_keeps_deny_blob() {
     use acos_services::module::Profile;
+    let _env = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (_guard, root) = test_root();
     let _real = NetProfile::new(Profile::Real);
     let pairs = binds_inet(&root, false, true);

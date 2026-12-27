@@ -1,0 +1,33 @@
+version: 1
+name: render-node-plain
+description: >-
+  A window that needs no RenderNode keeps the software path, and an app-owned
+  Canvas keeps the stock exception for drawRenderNode.
+app: fixtures/build/apps/render-node-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - input
+  - screenshot
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 90000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.rendernode/.MenuActivity
+      clear_state: true
+  - tap: {selector: {text: {exact: "Plain"}}}
+  - tap: {selector: {text: {exact: "Own canvas"}}}
+  - wait_for: {selector: {text: {contains: "Software rendering doesn't support drawRenderNode, window false"}}, timeout_ms: 10000}
+  - assert_no_crash: {}

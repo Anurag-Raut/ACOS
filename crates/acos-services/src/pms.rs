@@ -26,6 +26,7 @@ pub use acos_apk::manifest::{MetaDataEntry, MetaDataValue};
 use crate::error::{Result, ServiceError};
 use crate::host::{CallResult, ServiceObject};
 use crate::parcelable;
+use crate::shared_libraries::{SharedLibraryInfo, SystemLibraries};
 use crate::value::{Bundle, Parcelable, Value};
 
 /// `PackageManager.GET_META_DATA` (API 34 `PackageManager.java`): the caller is
@@ -240,6 +241,8 @@ pub struct AppInfo {
     pub secondary_cpu_abi: Option<String>,
     /// `ApplicationInfo.sharedLibraryFiles`.
     pub shared_library_files: Vec<String>,
+    /// `ApplicationInfo.sharedLibraryInfos`.
+    pub shared_library_infos: Vec<SharedLibraryInfo>,
     /// `targetSandboxVersion`.
     pub target_sandbox_version: i32,
     /// `<application>` `<meta-data>`, exactly as `PackageParser.parseMetaData`
@@ -334,6 +337,7 @@ impl AppInfo {
             primary_cpu_abi: None,
             secondary_cpu_abi: None,
             shared_library_files: Vec::new(),
+            shared_library_infos: Vec::new(),
             target_sandbox_version: 2,
             meta_data: manifest.application.meta_data.clone(),
         }
@@ -375,6 +379,7 @@ impl AppInfo {
             primary_cpu_abi: None,
             secondary_cpu_abi: None,
             shared_library_files: Vec::new(),
+            shared_library_infos: Vec::new(),
             target_sandbox_version: 2,
             meta_data: Vec::new(),
         }
@@ -444,7 +449,16 @@ impl AppInfo {
                 Value::Str8(None),        // seInfo
                 Value::Str8(None),        // seInfoUser
                 Value::StringArray(strings(&self.shared_library_files)),
-                Value::List(None), // sharedLibraryInfos (TypedList)
+                Value::List(if self.shared_library_infos.is_empty() {
+                    None
+                } else {
+                    Some(
+                        self.shared_library_infos
+                            .iter()
+                            .map(|info| Value::Parcelable(info.to_parcelable()))
+                            .collect(),
+                    )
+                }), // sharedLibraryInfos (TypedList)
                 Value::Str8(Some(self.data_dir.clone())),
                 Value::Str8(Some(self.device_protected_data_dir.clone())),
                 Value::Str8(Some(self.credential_protected_data_dir.clone())),
@@ -531,6 +545,7 @@ impl AppInfo {
             secondary_cpu_abi: f.get(35).and_then(Value::as_str).map(str::to_string),
             resource_dirs: string_array(f.get(36)),
             shared_library_files: string_array(f.get(40)),
+            shared_library_infos: shared_library_infos_from_value(f.get(41)),
             data_dir: f.get(42)?.as_str()?.to_string(),
             device_protected_data_dir: f.get(43)?.as_str()?.to_string(),
             credential_protected_data_dir: f.get(44)?.as_str()?.to_string(),
@@ -1205,6 +1220,121 @@ fn string_array(value: Option<&Value>) -> Vec<String> {
         Some(Value::StringArray(Some(items))) => items.iter().filter_map(Clone::clone).collect(),
         _ => Vec::new(),
     }
+}
+
+fn packages_using_library(
+    state: &PmsState,
+    platform: Option<&InstalledPackage>,
+    library_name: &str,
+) -> Option<Vec<crate::shared_libraries::VersionedPackage>> {
+    let mut out = Vec::new();
+    let mut collect = |record: &InstalledPackage| {
+        if record
+            .app
+            .shared_library_infos
+            .iter()
+            .any(|info| info.name == library_name)
+            && !out
+                .iter()
+                .any(|vp: &crate::shared_libraries::VersionedPackage| {
+                    vp.package_name == record.package.package_name
+                })
+        {
+            out.push(crate::shared_libraries::VersionedPackage {
+                package_name: record.package.package_name.clone(),
+                version_code: i64::from(record.package.version_code),
+            });
+        }
+    };
+    if let Some(record) = platform {
+        collect(record);
+    }
+    for record in &state.packages {
+        collect(record);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn shared_library_infos_from_value(value: Option<&Value>) -> Vec<SharedLibraryInfo> {
+    let Some(Value::List(Some(items))) = value else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let p = item.as_parcelable()?;
+            let f = p.fields()?;
+            let versioned = |value: Option<&Value>| {
+                let p = value?.as_parcelable()?;
+                let vf = p.fields()?;
+                Some(crate::shared_libraries::VersionedPackage {
+                    package_name: vf.first()?.as_str()?.to_string(),
+                    version_code: vf.get(1)?.as_long()?,
+                })
+            };
+            let code_paths = match f.get(2)? {
+                Value::Cond { present: true, values } => match values.first()? {
+                    Value::StringArray(Some(paths)) => {
+                        Some(paths.iter().filter_map(Clone::clone).collect())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            let dependent_packages = match f.get(7)? {
+                Value::List(Some(deps)) => Some(
+                    deps.iter()
+                        .filter_map(|dep| match dep {
+                            Value::Dynamic(crate::value::DynamicValue::Parcelable(p)) => {
+                                let vf = p.fields()?;
+                                Some(crate::shared_libraries::VersionedPackage {
+                                    package_name: vf.first()?.as_str()?.to_string(),
+                                    version_code: vf.get(1)?.as_long()?,
+                                })
+                            }
+                            _ => None,
+                        })
+                        .collect(),
+                ),
+                _ => None,
+            };
+            let dependencies = match f.get(8)? {
+                Value::List(Some(deps)) => Some(
+                    deps.iter()
+                        .filter_map(|dep| {
+                            let p = dep.as_parcelable()?;
+                            let df = p.fields()?;
+                            Some(SharedLibraryInfo {
+                                path: df.first().and_then(Value::as_str).map(str::to_string),
+                                package_name: df.get(1).and_then(Value::as_str).map(str::to_string),
+                                code_paths: None,
+                                name: df.get(3)?.as_str()?.to_string(),
+                                version: df.get(4)?.as_long()?,
+                                library_type: df.get(5)?.as_int()?,
+                                declaring_package: versioned(df.get(6)),
+                                dependent_packages: None,
+                                dependencies: None,
+                                is_native: df.get(9)?.as_bool()?,
+                            })
+                        })
+                        .collect(),
+                ),
+                _ => None,
+            };
+            Some(SharedLibraryInfo {
+                path: f.first().and_then(Value::as_str).map(str::to_string),
+                package_name: f.get(1).and_then(Value::as_str).map(str::to_string),
+                code_paths,
+                name: f.get(3)?.as_str()?.to_string(),
+                version: f.get(4)?.as_long()?,
+                library_type: f.get(5)?.as_int()?,
+                declaring_package: versioned(f.get(6)),
+                dependent_packages,
+                dependencies,
+                is_native: f.get(9)?.as_bool()?,
+            })
+        })
+        .collect()
 }
 
 /// Typed `PackageInfo` values.
@@ -1975,8 +2105,26 @@ impl InstalledPackage {
                     merged_manifest.providers.push(c.clone());
                 }
             }
+            for lib in &split_manifest.uses_libraries {
+                acos_apk::manifest::UsesLibrary::declare(
+                    &mut merged_manifest.uses_libraries,
+                    lib.name.clone(),
+                    lib.required,
+                );
+            }
+            for lib in &split_manifest.uses_native_libraries {
+                acos_apk::manifest::UsesLibrary::declare(
+                    &mut merged_manifest.uses_native_libraries,
+                    lib.name.clone(),
+                    lib.required,
+                );
+            }
         }
         app.meta_data = merged_manifest.application.meta_data.clone();
+        let resolved_libraries = crate::shared_libraries::resolve_for_manifest(&merged_manifest, false)
+            .map_err(|error| ServiceError::Internal(error.to_string()))?;
+        app.shared_library_files = resolved_libraries.files;
+        app.shared_library_infos = resolved_libraries.infos;
 
         let mut widget_providers =
             crate::extras::app_widget_providers_from_apk(&manifest, apk, &app);
@@ -4621,6 +4769,62 @@ impl ServiceObject for PmsService {
                 }
                 Vec::new()
             }
+            "getSystemSharedLibraryNames" => {
+                let names = SystemLibraries::current().system_shared_library_names();
+                vec![if names.is_empty() {
+                    Value::StringArray(None)
+                } else {
+                    Value::StringArray(Some(names.into_iter().map(Some).collect()))
+                }]
+            }
+            "getSharedLibraries" => {
+                let libraries = SystemLibraries::current();
+                let platform = state.query_package(Some(PLATFORM_PACKAGE));
+                let mut items = Vec::new();
+                if platform.is_some() {
+                    for entry in libraries.entries() {
+                        let mut info = entry.info.clone();
+                        info.dependent_packages =
+                            packages_using_library(&state, platform, &entry.info.name);
+                        items.push(Value::Parcelable(info.to_parcelable()));
+                    }
+                }
+                vec![Value::TypedObject(if items.is_empty() {
+                    Parcelable::Null
+                } else {
+                    parcelable::parceled_list_of(items)
+                })]
+            }
+            "getDeclaredSharedLibraries" => {
+                let declaring = args.first().and_then(Value::as_str);
+                let libraries = SystemLibraries::current();
+                let platform = state.query_package(Some(PLATFORM_PACKAGE));
+                let declaring_record = declaring.and_then(|name| state.query_package(Some(name)));
+                let mut items = Vec::new();
+                if let (Some(declaring), Some(declaring_record)) = (declaring, declaring_record) {
+                    let _ = &platform;
+                    for entry in libraries.entries() {
+                        let entry_declaring = entry
+                            .info
+                            .declaring_package
+                            .as_ref()
+                            .map(|vp| vp.package_name.as_str());
+                        if entry_declaring != Some(declaring) {
+                            continue;
+                        }
+                        let mut info = entry.info.clone();
+                        info.dependent_packages =
+                            packages_using_library(&state, platform, &entry.info.name);
+                        let _ = declaring_record;
+                        items.push(Value::Parcelable(info.to_parcelable()));
+                    }
+                }
+                vec![Value::TypedObject(if items.is_empty() {
+                    Parcelable::Null
+                } else {
+                    parcelable::parceled_list_of(items)
+                })]
+            }
             "getPackagesForUid" => {
                 let uid = args.first().and_then(Value::as_int).unwrap_or(FIXTURE_UID);
                 let packages = state.packages_for_uid(uid);
@@ -5882,6 +6086,8 @@ mod tests {
             compile_sdk: Some(34),
             uses_permissions: Vec::new(),
             uses_features: Vec::new(),
+            uses_libraries: Vec::new(),
+            uses_native_libraries: Vec::new(),
             permissions: Vec::new(),
             application: acos_apk::manifest::ApplicationInfo {
                 name: Some(".MainApplication".into()),

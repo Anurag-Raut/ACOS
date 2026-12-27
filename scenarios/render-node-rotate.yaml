@@ -1,0 +1,23 @@
+version: 1
+name: render-node-rotate
+description: >-
+  Rotate the display while a window is drawn from RenderNodes. The new window has
+  the landscape size, draws its blur again and reads it back with PixelCopy.
+app: fixtures/build/apps/render-node-probe.apk
+engine: art
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 60000}
+steps:
+  - launch: {activity: dev.acos.fixtures.rendernode/.MenuActivity, clear_state: true}
+  - tap: {selector: {text: {exact: "Widgets"}}}
+  - wait_for: {selector: {text: {exact: "ready"}}, timeout_ms: 10000}
+  - rotate: {orientation: landscape}
+  - tap: {selector: {text: {exact: "Copy"}}}
+  - wait_for: {selector: {text: {exact: "copy 0 ff0000ff"}}, timeout_ms: 5000}
+  - rotate: {orientation: portrait}
+  - tap: {selector: {text: {exact: "Copy"}}}
+  - wait_for: {selector: {text: {exact: "copy 0 ff0000ff"}}, timeout_ms: 5000}
+  - assert_no_crash: {}

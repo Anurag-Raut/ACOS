@@ -663,6 +663,10 @@ pub fn launch(root: &ArtRoot, opts: &LaunchOpts) -> Result<LaunchResult> {
         "ACOS_KEYCHARS_DIR",
         root.sysroot.join("system/usr/keychars"),
     );
+    std::env::set_var(
+        acos_services::shared_libraries::SHARED_LIBRARY_SYSROOT_ENV,
+        &root.sysroot,
+    );
     if !opts.apk.is_file() {
         return Err(Error::Layout(format!("no APK at {}", opts.apk.display())));
     }
@@ -918,6 +922,10 @@ struct SecondarySpec {
     out_dir: PathBuf,
     /// The process's own run root (host path).
     run_root: PathBuf,
+    /// Encoded `ApplicationInfo.sharedLibraryInfos` (`ACOSLAUNCH_SHARED_LIBRARY_INFOS`).
+    shared_library_infos: String,
+    /// `ApplicationInfo.sharedLibraryFiles` joined by `:`.
+    shared_library_files: String,
 }
 
 /// A running secondary process.
@@ -1240,6 +1248,12 @@ impl SecondaryShared {
         sb.env("ACOS_ANIMATIONS", self.animations);
         sb.env("ACOSLAUNCH_THEME", self.theme);
         sb.env("ACOSLAUNCH_TARGET_SDK", &spec.target_sdk.to_string());
+        if !spec.shared_library_infos.is_empty() {
+            sb.env("ACOSLAUNCH_SHARED_LIBRARY_INFOS", &spec.shared_library_infos);
+        }
+        if !spec.shared_library_files.is_empty() {
+            sb.env("ACOSLAUNCH_SHARED_LIBRARY_FILES", &spec.shared_library_files);
+        }
         if !app_meta.is_empty() {
             sb.env("ACOSLAUNCH_APP_META", app_meta);
         }
@@ -1597,6 +1611,14 @@ fn build_secondary_spec(
     };
     let launcher = apk_launcher_activity(&extra.staged, &acos_protocol::LaunchIntent::default()).ok();
     let labels = acos_services::pms::manifest_labels(&extra.staged).ok();
+    let shared_library_infos = facts.as_ref().map_or_else(String::new, |state| {
+        acos_services::shared_libraries::encode_shared_library_infos(
+            &state.app().shared_library_infos,
+        )
+    });
+    let shared_library_files = facts.as_ref().map_or_else(String::new, |state| {
+        state.app().shared_library_files.join(":")
+    });
     let run_root = run_root_base.join("secondary").join(format!("tag-{tag}"));
     let out_dir = out_base.join(format!("process-{tag}"));
     let _ = fs::create_dir_all(&out_dir);
@@ -1670,6 +1692,8 @@ fn build_secondary_spec(
             .unwrap_or_default(),
         out_dir,
         run_root,
+        shared_library_infos,
+        shared_library_files,
     }
 }
 
@@ -2834,20 +2858,29 @@ pub(crate) fn launch_session(
         };
         acos_services::apk_facts::prime_from(&opts.apk, &source_apk);
         let installed = if staged_splits.is_empty() {
-            acos_services::pms::PmsState::from_opened_with_uid_policy(
-                &opts.apk,
-                &source_apk,
-                acos_services::pms::FIXTURE_UID,
-                &abi_policy,
+            Some(
+                acos_services::pms::PmsState::from_opened_with_uid_policy(
+                    &opts.apk,
+                    &source_apk,
+                    acos_services::pms::FIXTURE_UID,
+                    &abi_policy,
+                )
+                .map_err(|error| Error::Layout(error.to_string()))?,
             )
-            .ok()
         } else {
             let pairs: Vec<(PathBuf, String)> = opened_splits
                 .iter()
                 .zip(staged_splits.iter())
                 .map(|((orig, _, _), (_, guest))| (orig.clone(), guest.clone()))
                 .collect();
-            acos_services::pms::PmsState::from_apks_with_policy(&opts.apk, &pairs, &abi_policy).ok()
+            Some(
+                acos_services::pms::PmsState::from_apks_with_policy(
+                    &opts.apk,
+                    &pairs,
+                    &abi_policy,
+                )
+                .map_err(|error| Error::Layout(error.to_string()))?,
+            )
         };
         let mut installed = installed;
         if let Some(state) = installed.as_mut() {
@@ -3343,15 +3376,14 @@ pub(crate) fn launch_session(
         // `PackageItemInfo.loadXmlMetaData` fail with
         // `ApkAssets.nativeLoad: Failed to load asset path <host path>` —
         // which is how FileProvider's `FILE_PROVIDER_PATHS` XML lookup died.
-        if let Err(e) = host.install_package_from_apks_as_with_layout(
+        host.install_package_from_apks_as_with_layout(
             &apk_for_peer,
             Some(&guest_apk),
             &staged_splits,
             &abi_policy,
             Some(&primary_layout),
-        ) {
-            eprintln!("acos-art: launch: install_package_from_apks failed: {e}");
-        }
+        )
+        .map_err(|e| Error::Layout(format!("install_package_from_apks failed: {e}")))?;
         for extra in &mut extras {
             let _extra_open = acos_services::apk_facts::open_shared(&extra.staged)
                 .map_err(|e| Error::Layout(format!("extra APK {}: open: {e}", extra.package)))?;
@@ -4625,6 +4657,20 @@ pub(crate) fn launch_session(
             if !comp_splits.is_empty() {
                 sb.env("ACOSLAUNCH_COMPONENT_SPLITS", &comp_splits);
             }
+        }
+        if !state.app().shared_library_infos.is_empty() {
+            sb.env(
+                "ACOSLAUNCH_SHARED_LIBRARY_INFOS",
+                &acos_services::shared_libraries::encode_shared_library_infos(
+                    &state.app().shared_library_infos,
+                ),
+            );
+        }
+        if !state.app().shared_library_files.is_empty() {
+            sb.env(
+                "ACOSLAUNCH_SHARED_LIBRARY_FILES",
+                &state.app().shared_library_files.join(":"),
+            );
         }
     }
     if std::env::var_os("ACOSLAUNCH_PROBE").is_some() {

@@ -154,19 +154,52 @@ impl InputDispatch {
     /// window happened to be registered made a `FLAG_NOT_FOCUSABLE` overlay
     /// steal the activity's focus.
     pub fn register_window(&mut self, token: BinderId, name: &str) -> Result<()> {
+        self.register_window_with_touch_mode(token, name, true)
+    }
+
+    /// Create a pair for `token` and publish the display's current touch-mode
+    /// state. The client end is written into the add reply by
+    /// [`InputDispatch::write_and_forget`].
+    pub fn register_window_with_touch_mode(
+        &mut self,
+        token: BinderId,
+        name: &str,
+        in_touch_mode: bool,
+    ) -> Result<()> {
         self.registry.register(token, name)?;
         self.tokens.insert(token.0);
+        self.publish_touch_mode_for(token, in_touch_mode)
+    }
+
+    fn publish_touch_mode_for(&mut self, token: BinderId, in_touch_mode: bool) -> Result<()> {
         let Some(publisher) = self.registry.publisher_mut(token) else {
             return Err(ChannelError::Malformed("unknown input token"));
         };
-        let touch_mode = publisher.touch_mode(true)?;
+        let seq = publisher.touch_mode(in_touch_mode)?;
         self.events.push(InputEvent::Published {
             token,
-            seq: touch_mode,
+            seq,
             kind: "touch_mode",
-            detail: "inTouchMode=true".into(),
+            detail: format!("inTouchMode={in_touch_mode}"),
         });
         Ok(())
+    }
+
+    /// Publish the display's new touch-mode state to every live window.
+    pub fn set_touch_mode(&mut self, in_touch_mode: bool) -> Result<()> {
+        let tokens: Vec<BinderId> = self.tokens.iter().map(|token| BinderId(*token)).collect();
+        let mut first_error = None;
+        for token in tokens {
+            if let Err(error) = self.publish_touch_mode_for(token, in_touch_mode) {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Publish the policy focus state: `FOCUS(false)` to the window that loses

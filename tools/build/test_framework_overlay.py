@@ -8,7 +8,11 @@ import zipfile
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().with_name("build-framework-overlay.sh")
-MARKER = b"acos-framework-overlay/v3"
+MARKER = b"acos-framework-overlay/v4"
+KINDS = (
+    "bitmap viewroot textureview canvas rendernode rendereffect view surfaceview insets "
+    "animatedvector animatedvector-rt"
+).split()
 OLD_MARKER = b"Landroid/graphics/HardwareBitmapOverlay;"
 
 
@@ -120,7 +124,7 @@ class FrameworkOverlayTest(unittest.TestCase):
         executable(fake_bin / "javac", "exit 0\n")
         body = (
             'for last; do :; done; printf patched > "$last"; '
-            'echo patched:bitmap; echo patched:viewroot; echo patched:textureview\n'
+            + "".join(f"echo patched:{kind};" for kind in KINDS) + "\n"
         )
         if fail_patch:
             body = "exit 7\n"
@@ -234,9 +238,8 @@ class FrameworkOverlayTest(unittest.TestCase):
                 capture_output=True,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("patched:bitmap", result.stdout)
-            self.assertIn("patched:viewroot", result.stdout)
-            self.assertIn("patched:textureview", result.stdout)
+            for kind in KINDS:
+                self.assertIn(f"patched:{kind} ", result.stdout + " ")
 
             with zipfile.ZipFile(stock, "r") as original:
                 stored = [

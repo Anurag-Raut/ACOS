@@ -851,12 +851,12 @@ fn doctor(root: &ArtRoot) {
             .unwrap_or("MISSING".into())
     );
     match root.framework_overlay() {
-        Ok(acos_art::FrameworkOverlay::V3) => println!("framework over  v3"),
+        Ok(acos_art::FrameworkOverlay::V4) => println!("framework over  v4"),
         Ok(acos_art::FrameworkOverlay::Older(version)) => println!(
-            "framework over  v{version} (MISSING framework overlay v3: run tools/fetch/art-sysroot.sh)"
+            "framework over  v{version} (MISSING framework overlay v4: run tools/fetch/art-sysroot.sh)"
         ),
         Ok(acos_art::FrameworkOverlay::Missing) => println!(
-            "framework over  MISSING (stock framework.jar; needs framework overlay v3)"
+            "framework over  MISSING (stock framework.jar; needs framework overlay v4)"
         ),
         Err(error) => println!("framework over  ERROR ({error})"),
     }

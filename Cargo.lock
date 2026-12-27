@@ -334,6 +334,7 @@ dependencies = [
  "image",
  "memchr",
  "proptest",
+ "roxmltree",
  "rustix",
  "serde",
  "serde_json",

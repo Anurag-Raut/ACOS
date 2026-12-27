@@ -3205,6 +3205,8 @@ pub struct AmsState {
     /// bare unit-test state, where a request resolves as unsupported.
     pub runtime_permissions:
         Option<std::sync::Arc<std::sync::Mutex<crate::permissions::PermissionStore>>>,
+    /// The session's package-manager state, for component enabled settings.
+    pub pms: Option<std::sync::Arc<std::sync::Mutex<crate::pms::PmsState>>>,
     /// Next task id.
     next_task_id: i32,
     /// Next activity token.
@@ -3281,6 +3283,7 @@ impl AmsState {
             next_task_id: 1,
             next_token: 0x1000_0000,
             runtime_permissions: None,
+            pms: None,
             ..Self::default()
         }
     }
@@ -3605,6 +3608,24 @@ impl AmsState {
             });
             return true;
         };
+        if let Some(pms) = &self.pms {
+            let enabled = pms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_component_enabled(&component.package, &component.class);
+            if !enabled {
+                self.broadcast_skips.push(BroadcastSkipDiagnostic {
+                    reason: "component disabled".to_string(),
+                    action: action.map(str::to_string),
+                    sender_uid: sender.uid,
+                    receiver_uid: Some(owner_uid),
+                    receiver_package: component.package.clone(),
+                    receiver_class: Some(component.class.clone()),
+                    permission: component.permission.clone(),
+                });
+                return true;
+            }
+        }
         if self.component_permission(
             component.permission.as_deref(),
             sender.uid,
@@ -7728,6 +7749,27 @@ pub fn dispatch_with_caller(
                     .map(str::to_string);
             }
             vec![Value::Int(i32::from(state.stop_service(&intent)?))]
+        }
+        "peekService" => {
+            let intent = intent(0)?;
+            let binder = state
+                .manifests
+                .find_service(&intent)
+                .and_then(|component| {
+                    state.host_services.services.iter().find(|service| {
+                        !service.host_owned
+                            && service.package == component.package
+                            && service.class == component.class
+                    })
+                })
+                .and_then(|service| {
+                    service
+                        .bindings
+                        .iter()
+                        .find(|binding| binding.received && binding.binder != 0)
+                        .map(|binding| binding.binder)
+                });
+            vec![Value::Binder(binder.map(acos_parcel::BinderId))]
         }
         "bindService" | "bindServiceInstance" => {
             let connection = value(4)

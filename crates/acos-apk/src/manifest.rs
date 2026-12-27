@@ -45,6 +45,32 @@ pub struct UsesFeature {
     pub version: Option<u32>,
 }
 
+/// `<uses-library>` and `<uses-native-library>`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct UsesLibrary {
+    pub name: String,
+    pub required: bool,
+}
+
+impl UsesLibrary {
+    /// Apply one declaration with `PackageImpl.addUsesLibrary` /
+    /// `addUsesOptionalLibrary` semantics: a required declaration upgrades and
+    /// moves an optional one to the required list.
+    pub fn declare(list: &mut Vec<UsesLibrary>, name: String, required: bool) {
+        if required {
+            if let Some(index) = list
+                .iter()
+                .position(|entry| !entry.required && entry.name == name)
+            {
+                list.remove(index);
+            }
+            list.push(UsesLibrary { name, required: true });
+        } else if !list.iter().any(|entry| entry.required && entry.name == name) {
+            list.push(UsesLibrary { name, required: false });
+        }
+    }
+}
+
 /// One `<permission>` the package **declares** (SYSUI3B).
 ///
 /// `PackageParser.parsePermission` (`base/core/java/android/content/pm/PackageParser.java`,
@@ -362,6 +388,10 @@ pub struct Manifest {
     pub compile_sdk: Option<u32>,
     pub uses_permissions: Vec<UsesPermission>,
     pub uses_features: Vec<UsesFeature>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uses_libraries: Vec<UsesLibrary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uses_native_libraries: Vec<UsesLibrary>,
     /// Every `<permission>` the package itself declares, in manifest order.
     pub permissions: Vec<DeclaredPermission>,
     /// `<protected-broadcast>` names declared by the package.
@@ -497,6 +527,10 @@ impl Manifest {
                             "activity" | "activity-alias" | "service" | "receiver" | "provider"
                         ) && any_ref(node, COMPONENT_BOOLS)
                     })
+                    || child.children.iter().any(|node| {
+                        matches!(node.name.as_str(), "uses-library" | "uses-native-library")
+                            && any_ref(node, &["required"])
+                    })
             }
             _ => false,
         })
@@ -530,6 +564,8 @@ impl Manifest {
         let mut uses_split_names = Vec::new();
         let mut uses_permissions = Vec::new();
         let mut uses_features = Vec::new();
+        let mut uses_libraries = Vec::new();
+        let mut uses_native_libraries = Vec::new();
         let mut permissions = Vec::new();
         let mut protected_broadcasts = Vec::new();
         let mut instrumentations = Vec::new();
@@ -604,6 +640,20 @@ impl Manifest {
                 "supports-screens" => parse_supports_screens(child, &mut supports_screens),
                 "application" => {
                     application = parse_application(child, &package, res);
+                    for lib in child.children_named("uses-library") {
+                        if let Some(name) = attr_string(lib, "name") {
+                            let required = bool_attr_resolved(lib, "required", res)
+                                .unwrap_or(true);
+                            UsesLibrary::declare(&mut uses_libraries, name, required);
+                        }
+                    }
+                    for lib in child.children_named("uses-native-library") {
+                        if let Some(name) = attr_string(lib, "name") {
+                            let required = bool_attr_resolved(lib, "required", res)
+                                .unwrap_or(true);
+                            UsesLibrary::declare(&mut uses_native_libraries, name, required);
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -644,6 +694,8 @@ impl Manifest {
             compile_sdk,
             uses_permissions,
             uses_features,
+            uses_libraries,
+            uses_native_libraries,
             permissions,
             protected_broadcasts,
             application,

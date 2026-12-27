@@ -309,6 +309,10 @@ pub const DECLARED_INTERFACES: &[&str] = &[
     // `onRequestFinish()` runs `Activity.finish()`. Decoded from the image, so
     // the reverse delivery uses the framework's own transaction code.
     "android.app.IRequestFinishCallback",
+    // Item V012-CTS-FIXES 2: `KeyguardManager.requestDismissKeyguard` hands
+    // `IActivityClientController.dismissKeyguard` an `IKeyguardDismissCallback`
+    // the session answers (`onDismissSucceeded` on an unlocked device).
+    "com.android.internal.policy.IKeyguardDismissCallback",
     // CW-3: `AppWidgetManager.getInstance` answers null without `appwidget`,
     // and `WallpaperManager` has no `sGlobals` without `wallpaper` (this image
     // sets `config_enableWallpaperService`); apps dereference both.

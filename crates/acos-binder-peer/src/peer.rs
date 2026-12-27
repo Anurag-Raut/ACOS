@@ -566,9 +566,13 @@ impl Peer {
         let watcher = self
             .host
             .register_dynamic(instr::WATCHER_DESCRIPTOR, run.watcher());
+        let ui_automation_connection = self.host.register_dynamic(
+            acos_services::a11y_bind::SERVICE_CONNECTION,
+            Box::new(instr::RefusedUiAutomationConnection),
+        );
         let ui_automation = self.host.register_dynamic(
             instr::UI_AUTOMATION_DESCRIPTOR,
-            Box::new(instr::RefusedUiAutomation),
+            Box::new(instr::RefusedUiAutomation::new(ui_automation_connection)),
         );
         self.instrumentation = Some(InstrumentationSeat {
             run,
