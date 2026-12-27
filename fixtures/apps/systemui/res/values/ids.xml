@@ -96,4 +96,12 @@
     <item type="id" name="shade_reply_send_10"/>
     <item type="id" name="shade_reply_input_11"/>
     <item type="id" name="shade_reply_send_11"/>
+    <item type="id" name="media_projection_root"/>
+    <item type="id" name="media_projection_title"/>
+    <item type="id" name="media_projection_warning"/>
+    <item type="id" name="media_projection_choices"/>
+    <item type="id" name="media_projection_entire_screen"/>
+    <item type="id" name="media_projection_single_app"/>
+    <item type="id" name="media_projection_start"/>
+    <item type="id" name="media_projection_cancel"/>
 </resources>

@@ -280,4 +280,22 @@ mod tests {
             crate::exception::EX_UNSUPPORTED_OPERATION
         );
     }
+
+    #[test]
+    fn systemui_fixture_declares_the_consent_activity() {
+        let apk_path = crate::workspace_path(APK_REL).expect("systemui fixture path");
+        assert!(apk_path.exists(), "the systemui fixture is built: {}", apk_path.display());
+        let apk = acos_apk::Apk::open(&apk_path).expect("open systemui apk");
+        let manifest = apk.manifest().expect("parse manifest");
+        assert_eq!(manifest.package, SYSTEMUI_PACKAGE);
+        let activity = manifest
+            .activities
+            .iter()
+            .find(|component| {
+                component.name == "com.android.systemui.media.MediaProjectionPermissionActivity"
+            })
+            .expect("consent activity declared");
+        assert_eq!(activity.exported, Some(true));
+        assert_eq!(activity.launch_mode.as_deref(), Some("singleTop"));
+    }
 }

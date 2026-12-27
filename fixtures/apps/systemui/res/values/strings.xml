@@ -6,4 +6,10 @@
     <string name="shade_clear_all">Clear all</string>
     <string name="shade_reply_hint">Reply</string>
     <string name="shade_reply_send">Send</string>
+    <string name="media_projection_title">Start recording or casting with %1$s?</string>
+    <string name="media_projection_warning">%1$s will have access to all of the information that is visible on your screen or played from your device while recording or casting. This includes information such as passwords, payment details, photos, messages, and audio that you play.</string>
+    <string name="media_projection_start">Start now</string>
+    <string name="media_projection_cancel">Cancel</string>
+    <string name="media_projection_entire_screen">Entire screen</string>
+    <string name="media_projection_single_app">A single app</string>
 </resources>
