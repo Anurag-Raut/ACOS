@@ -1026,6 +1026,30 @@ class WebViewPixelHonestyTest(unittest.TestCase):
             write_three_band_png(path, 300, 400, rect=(20, 20, 140, 140))
             self.assertIsNone(mod.blank_webview_outcome(nodes, path))
 
+    def test_earlier_sibling_button_with_ink_still_masks_blank_webview(self):
+        tree = {"result": {"tree": {"nodes": [{
+            "class": "android.widget.FrameLayout", "bounds": "[0,0][300,400]",
+            "visible": True, "text": "", "children": [
+                {"class": "android.widget.Button", "bounds": "[100,100][180,180]",
+                 "visible": True, "text": "", "clickable": True, "children": []},
+                {"class": "android.webkit.WebView", "webview": True,
+                 "bounds": "[0,0][300,400]", "visible": True, "text": "",
+                 "children": [{
+                     "class": "android.widget.TextView", "virtual": True,
+                     "bounds": "[100,100][180,180]", "visible": True,
+                     "text": "Sparse note", "children": [],
+                 }]},
+            ],
+        }]}}}
+        nodes = mod.tree_nodes(tree)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "earlier-sibling-button.png"
+            write_three_band_png(path, 300, 400, rect=(100, 100, 180, 180))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertIsNotNone(result)
+        self.assertEqual(result[0], "degraded")
+        self.assertIn(result[1], ("BLANK_WEBVIEW", "WEBVIEW_UNVERIFIED"))
+
     def test_later_sibling_leaf_masks_webview(self):
         tree = {"result": {"tree": {"nodes": [{
             "class": "android.widget.FrameLayout", "bounds": "[0,0][300,400]",

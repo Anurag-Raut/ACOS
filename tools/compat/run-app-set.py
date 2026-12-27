@@ -641,6 +641,19 @@ LAYOUT_CLASS_RE = re.compile(
     r"(Layout|ViewGroup|Container|Wrapper|Provider|ScrollView|RecyclerView|ReactSurfaceView)$"
     r"|^android\.view\.View$")
 IMAGE_CLASS_RE = re.compile(r"(Image\w*|Surface\w*|Texture\w*|Video\w*)View$")
+PAINTING_LEAF_CLASS_RE = re.compile(r"(Image|Button|Progress|Surface|Texture)", re.IGNORECASE)
+
+
+def _is_empty_unpainted_leaf(node, has_children):
+    """Return True when `node` has no content of its own and cannot paint over a page."""
+    if has_children or node.get("virtual") is True:
+        return False
+    if _is_labelled(node) or node.get("clickable"):
+        return False
+    hint = node.get("hint")
+    if isinstance(hint, str) and hint.strip():
+        return False
+    return not PAINTING_LEAF_CLASS_RE.search(str(node.get("class") or ""))
 
 
 def _is_layout_container(node):
@@ -1038,6 +1051,11 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_win
         has_parents = any(
             isinstance(other, dict) and other.get("_parent") is not None
             for other in nodes)
+        child_parents = {
+            other.get("_parent")
+            for other in nodes
+            if isinstance(other, dict) and isinstance(other.get("_parent"), int)
+        }
         # Only nodes that paint their own content are masks. A layout container is not:
         # a tree has many transparent ones over a painted page. Its background can still
         # paint over part of the page, so page text there is not evidence.
@@ -1051,7 +1069,9 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_win
             if other.get("virtual") is True and owners.get(other_index) == index:
                 continue
             if has_parents and not _painted_after(nodes, other_index, index):
-                continue
+                if _is_empty_unpainted_leaf(
+                        other, other_index in child_parents or bool(other.get("children"))):
+                    continue
             other_rect = node_bounds(other)
             if other_rect is not None:
                 dilated = (
