@@ -68,7 +68,7 @@ use acos_wm::geom::RectI;
 use acos_wm::wms::{AddWindowResult, RelayoutResult};
 
 use crate::error::{Result as SResult, ServiceError};
-use crate::host::{PendingDelivery, ServiceObject};
+use crate::host::{PendingDelivery, ServiceObject, UnsupportedNote};
 use crate::wms::WmsState;
 
 /// The `IWindowSession` transaction codes of the **API-34 image**
@@ -285,6 +285,8 @@ pub struct WindowSessionService {
     /// record which app process this session belongs to (stock
     /// `Session.mClientPid`, which AOSP reads from `Binder.getCallingPid`).
     owners: Option<crate::host::NodeRegistrar>,
+    /// Non-fatal unsupported-API notes for the peer evidence log.
+    unsupported_notes: Vec<UnsupportedNote>,
 }
 
 impl std::fmt::Debug for WindowSessionService {
@@ -317,6 +319,7 @@ impl WindowSessionService {
             window_changes: None,
             window_change_deliveries: Vec::new(),
             owners: None,
+            unsupported_notes: Vec::new(),
         }
     }
 
@@ -729,6 +732,10 @@ impl ServiceObject for WindowSessionService {
     ///   They stay counted in `callbacks_deferred` until a slice that can prove
     ///   the ordering ships them.
     ///
+    fn drain_unsupported(&mut self) -> Vec<UnsupportedNote> {
+        std::mem::take(&mut self.unsupported_notes)
+    }
+
     /// The visibility callback is delivered **once per window**, so a queue that
     /// keeps growing across relayouts cannot turn into a traversal storm.
     fn drain_raw_deliveries(&mut self) -> Vec<PendingDelivery> {
@@ -871,6 +878,7 @@ impl ServiceObject for WindowSessionService {
         // Collected while the state lock is held, delivered after it is
         // released (`notify_window_change` takes the accessibility state).
         let mut stack_change: Option<WindowStackChange> = None;
+        let mut performed_drag = false;
         match code {
             codes::ADD_TO_DISPLAY | codes::ADD_TO_DISPLAY_AS_USER => {
                 // IWindow, LayoutParams (typed), viewVisibility, layerStackId,
@@ -1309,6 +1317,7 @@ impl ServiceObject for WindowSessionService {
                 // call is rejected the way stock WMS rejects an invalid
                 // requesting window: null drag token. The trailing ClipData
                 // is not interpreted.
+                performed_drag = true;
                 crate::exception::write_no_exception(reply);
                 reply.write_strong_binder_opt(None);
             }
@@ -1456,6 +1465,15 @@ impl ServiceObject for WindowSessionService {
         // window state, so holding it while the sink runs would order the two
         // the other way round (results/handoff/MODA11Y6/README.md §1).
         drop(state);
+        if performed_drag {
+            self.unsupported_notes.push(UnsupportedNote {
+                interface: DESCRIPTOR.to_string(),
+                code,
+                method: "performDrag".to_string(),
+                message: "drag and drop is not implemented: no drag session was started"
+                    .to_string(),
+            });
+        }
         if let Some(change) = stack_change {
             self.notify_window_change(change);
         }
@@ -1771,6 +1789,11 @@ mod tests {
             crate::exception::NO_EXCEPTION
         );
         assert_eq!(reply.read_strong_binder().expect("drag token"), None);
+        let notes = host.take_unsupported_notes();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].interface, DESCRIPTOR);
+        assert_eq!(notes[0].code, codes::PERFORM_DRAG);
+        assert_eq!(notes[0].method, "performDrag");
 
         // 13 dropForAccessibility: no drag in progress -> false.
         let mut data = Parcel::new();

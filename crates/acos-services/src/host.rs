@@ -194,6 +194,20 @@ pub struct CallResult {
 /// Alias so the public signature reads clearly.
 pub type ValueOut = crate::value::Value;
 
+/// A non-fatal `UNSUPPORTED_ANDROID_API` record: the call still answers the guest
+/// (so the app keeps working), but the behaviour it asks for is not implemented.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsupportedNote {
+    /// AIDL interface descriptor.
+    pub interface: String,
+    /// Transaction code.
+    pub code: u32,
+    /// Method name.
+    pub method: String,
+    /// Human-readable reason.
+    pub message: String,
+}
+
 /// A service state machine.
 pub trait ServiceObject: Send {
     /// Handle one decoded transaction.
@@ -206,6 +220,11 @@ pub trait ServiceObject: Send {
 
     /// Drain lifecycle/log events produced by this service.
     fn drain_events(&mut self) -> Vec<Event> {
+        Vec::new()
+    }
+
+    /// Drain non-fatal unsupported-API notes produced while answering a call.
+    fn drain_unsupported(&mut self) -> Vec<UnsupportedNote> {
         Vec::new()
     }
 
@@ -746,6 +765,8 @@ pub struct ServiceHost {
     /// The registrar handed to every lazily-constructed service.
     nodes: NodeRegistrar,
     deliveries: Vec<PendingDelivery>,
+    /// Non-fatal unsupported-API notes queued by handlers for the peer log.
+    unsupported_notes: Vec<UnsupportedNote>,
     /// Host-held strong references per binder: one per live registration
     /// (telephony listener, `IIntentReceiver`, `IAccessibilityManagerClient`,
     /// PendingIntent sender, ...). The count is what the peer reports to the
@@ -1182,6 +1203,7 @@ impl ServiceHost {
 
             binder_owner_drops: 0,
             deliveries: Vec::new(),
+            unsupported_notes: Vec::new(),
             dead: HashMap::new(),
             refs: HashMap::new(),
             released_binders: Vec::new(),
@@ -4869,11 +4891,13 @@ impl ServiceHost {
             let raw_broadcasts = object.drain_broadcasts();
             let mut raw_retained = object.drain_retained();
             let mut raw_released = object.drain_released();
+            let raw_unsupported = object.drain_unsupported();
             let mut finished_refs = if finished {
                 object.release_all_refs()
             } else {
                 Vec::new()
             };
+            self.unsupported_notes.extend(raw_unsupported);
             if finished {
                 self.drop_dynamic_node(binder);
             }
@@ -5126,6 +5150,8 @@ impl ServiceHost {
                 let mut raw_deliveries = object.drain_raw_deliveries();
                 let mut raw_retained = object.drain_retained();
                 let mut raw_released = object.drain_released();
+                let raw_unsupported = object.drain_unsupported();
+                self.unsupported_notes.extend(raw_unsupported);
                 self.deliveries.append(&mut raw_deliveries);
                 for id in raw_retained.drain(..) {
                     self.retain_binder(id);
@@ -5193,6 +5219,8 @@ impl ServiceHost {
         // A decoded-path service may also ask the host to originate a broadcast
         // (`AlarmManagerService` sends ACTION_NEXT_ALARM_CLOCK_CHANGED).
         let call_broadcasts = object.drain_broadcasts();
+        let call_unsupported = object.drain_unsupported();
+        self.unsupported_notes.extend(call_unsupported);
         self.deliveries.append(&mut call.deliveries);
         for id in retained.drain(..) {
             self.retain_binder(id);
@@ -5481,6 +5509,16 @@ impl ServiceHost {
         let mut out = std::mem::take(&mut self.deliveries);
         out.extend(self.take_ams_receiver_deliveries());
         out
+    }
+
+    /// Drain non-fatal unsupported-API notes produced while answering calls.
+    pub fn take_unsupported_notes(&mut self) -> Vec<UnsupportedNote> {
+        std::mem::take(&mut self.unsupported_notes)
+    }
+
+    /// Queue non-fatal unsupported-API notes from a direct dispatch call.
+    pub fn extend_unsupported_notes(&mut self, notes: Vec<UnsupportedNote>) {
+        self.unsupported_notes.extend(notes);
     }
 
     /// The `IIntentReceiver.performReceive` deliveries the session's AMS state

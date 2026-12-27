@@ -113,7 +113,8 @@ pub mod wms;
 
 pub use error::{codes, Result, ServiceError};
 pub use host::{
-    CallResult, DeliveryWake, GuestCommand, PendingDelivery, ServiceHost, ServiceObject, Wiring,
+    CallResult, DeliveryWake, GuestCommand, PendingDelivery, ServiceHost, ServiceObject,
+    UnsupportedNote, Wiring,
 };
 pub use module::{
     Module, ModuleConfig, ModuleManifest, ModuleRegistry, ModuleReport, ModuleSpec, Profile,
