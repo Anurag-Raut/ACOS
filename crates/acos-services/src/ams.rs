@@ -7724,6 +7724,27 @@ pub fn dispatch_with_caller(
             }
             vec![Value::Int(i32::from(state.stop_service(&intent)?))]
         }
+        "peekService" => {
+            let intent = intent(0)?;
+            let binder = state
+                .manifests
+                .find_service(&intent)
+                .and_then(|component| {
+                    state.host_services.services.iter().find(|service| {
+                        !service.host_owned
+                            && service.package == component.package
+                            && service.class == component.class
+                    })
+                })
+                .and_then(|service| {
+                    service
+                        .bindings
+                        .iter()
+                        .find(|binding| binding.received && binding.binder != 0)
+                        .map(|binding| binding.binder)
+                });
+            vec![Value::Binder(binder.map(acos_parcel::BinderId))]
+        }
         "bindService" | "bindServiceInstance" => {
             let connection = value(4)
                 .and_then(Value::as_binder)
