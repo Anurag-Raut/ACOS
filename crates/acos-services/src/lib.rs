@@ -107,6 +107,7 @@ pub mod surface_client;
 pub mod trace;
 // ADR-0031: the `webviewupdate` peer (`IWebViewUpdateService`).
 pub mod value;
+pub mod ui_automation;
 pub mod webview;
 pub mod window_bind;
 pub mod window_session;

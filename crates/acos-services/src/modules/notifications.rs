@@ -928,6 +928,7 @@ impl ServiceObject for NotificationsService {
                             verdict.dropped_by,
                         );
                         event_deliveries.extend(verdict.delivery);
+                        event_deliveries.extend(verdict.automation);
                     }
                 }
                 Vec::new()

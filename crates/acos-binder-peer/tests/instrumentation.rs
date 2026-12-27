@@ -7,10 +7,8 @@ use acos_binder_peer::{
 };
 use acos_parcel::{BinderId, Parcel};
 use acos_services::input_channel::{InputMessage, LoopbackConsumer};
-use acos_services::instrumentation::{
-    Instrumentation, WatcherEvent, UI_AUTOMATION_DESCRIPTOR, UI_AUTOMATION_REFUSAL,
-    WATCHER_DESCRIPTOR,
-};
+use acos_services::instrumentation::{Instrumentation, WatcherEvent, WATCHER_DESCRIPTOR};
+use acos_services::ui_automation::UI_AUTOMATION_DESCRIPTOR;
 use acos_services::value::{Bundle, Value};
 use acos_services::window_session::input_dispatch::InputHost;
 
@@ -159,15 +157,31 @@ fn bind_application_carries_the_watcher_and_ui_automation_nodes() {
         WatcherEvent::Status { code: -2, results } if results["stack"] == "boom"
     ));
 
+    let client = java_binder_id(0, 0x88);
     let mut connect = Parcel::new();
     connect.write_interface_token(UI_AUTOMATION_DESCRIPTOR).unwrap();
+    connect.write_strong_binder(client);
+    connect.write_int32(0);
     let out = peer.handle_tagged(0, frame(ui, 1, &connect));
-    let mut refusal = reply(&out).unwrap();
-    assert_eq!(refusal.read_int32().unwrap(), -7);
-    assert_eq!(
-        refusal.read_string16().unwrap().as_deref(),
-        Some(UI_AUTOMATION_REFUSAL)
-    );
+    let mut connected = reply(&out).unwrap();
+    assert_eq!(connected.read_int32().unwrap(), 0);
+    let init = out
+        .iter()
+        .map(|(_, f)| f)
+        .find(|f| f.ty == F_TXN && f.code == 1)
+        .expect("IAccessibilityServiceClient.init delivery");
+    assert_eq!(init.target, 0x88);
+    let automation = peer
+        .host()
+        .accessibility_state()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .automation
+        .clone()
+        .expect("automation registered");
+    assert_eq!(automation.client, client.0);
+    assert_eq!(automation.connection_id, 0x7A11_0001);
 }
 
 #[test]

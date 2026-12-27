@@ -566,13 +566,25 @@ impl Peer {
         let watcher = self
             .host
             .register_dynamic(instr::WATCHER_DESCRIPTOR, run.watcher());
+        let a11y = self.host.accessibility_state().unwrap_or_else(|| {
+            std::sync::Arc::new(std::sync::Mutex::new(
+                acos_services::misc::A11yState::new(),
+            ))
+        });
         let ui_automation_connection = self.host.register_dynamic(
             acos_services::a11y_bind::SERVICE_CONNECTION,
-            Box::new(instr::RefusedUiAutomationConnection),
+            Box::new(acos_services::a11y_bind::A11yConnectionNode::new_automation(
+                std::sync::Arc::clone(&a11y),
+            )),
         );
+        let window_token = self.host.accessibility_window_token();
         let ui_automation = self.host.register_dynamic(
-            instr::UI_AUTOMATION_DESCRIPTOR,
-            Box::new(instr::RefusedUiAutomation::new(ui_automation_connection)),
+            acos_services::ui_automation::UI_AUTOMATION_DESCRIPTOR,
+            Box::new(acos_services::ui_automation::UiAutomationConnection::new(
+                a11y,
+                ui_automation_connection,
+                window_token,
+            )),
         );
         self.instrumentation = Some(InstrumentationSeat {
             run,
