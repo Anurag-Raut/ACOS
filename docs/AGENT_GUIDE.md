@@ -2271,24 +2271,34 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
 * **Per-app language on ART.** Platform `LocaleManager` (`setApplicationLocales`,
   `getApplicationLocales`, `getSystemLocales`, `setOverrideLocaleConfig`,
   `getOverrideLocaleConfig`) works per package, so apps that use AppCompat on
-  API 33+ have a working language picker. The package configuration and layout
+  API 33+ have a working language picker. `AppCompatDelegate.setApplicationLocales`
+  and `getApplicationLocales` use the platform `LocaleManager` service directly
+  on API 34 (verified with AppCompat 1.7.0). The package configuration and layout
   direction change live: the effective locale list is the app-specific tags
   followed by the system locale (`en-US` when unset), deduplicated in order.
-  Resources resolve one matched tag from this list, not a per-string fallback
-  chain, and layout direction uses only the first tag. Other packages keep their
+  When the list has several tags, the best match against the package's own
+  resource locales (the APK and split resource tables; English is always treated
+  as supported, as in Android 14 `LocaleList.getFirstMatchWithEnglishSupported`)
+  moves to the front if it was not first. Resources select that single best
+  matched tag (no per-string fallback across the list), and layout direction
+  follows the resolved configuration's first tag. Other packages keep their
   own. An Activity that
   declares `android:configChanges="locale|layoutDirection"` gets
-  `onConfigurationChanged`; other Activities are recreated with state restored.
-  The choice survives app restart and `reset` scope `task`; clearing scopes
-  (`app`, `data`, `all`) remove it. An empty `LocaleList` removes the choice and
-  restores the system language. `getApplicationLocales` returns only the stored
-  app-specific list (empty when none), and `getSystemLocales` returns the
-  session system locale, also after `ui set_locale`. `setOverrideLocaleConfig`
-  stores the status and tags per package (`null` removes it), and
-  `getOverrideLocaleConfig` returns them. **Limits:** only user 0 is served; the
-  foreground-IME exception of `getApplicationLocales` is not implemented, and
-  override configs are stored and returned without AOSP's unsupported-locale
-  cleanup or a system picker UI.
+  `onConfigurationChanged` with the resolved configuration; other Activities
+  are recreated with state restored. The live `ui set_locale` reply reports the
+  layout direction the guest resolved. The choice survives app restart and
+  `reset` scope `task`; clearing scopes (`app`, `data`, `all`) remove it. An
+  empty `LocaleList` removes the choice and restores the system language.
+  `getApplicationLocales` returns only the stored app-specific list (empty when
+  none), and `getSystemLocales` returns the session system locale, also after
+  `ui set_locale`. `setOverrideLocaleConfig` stores the status and tags per
+  package (`null` removes it), and `getOverrideLocaleConfig` returns them.
+  **Limits:** only user 0 is served; the foreground-IME exception of
+  `getApplicationLocales` is not implemented; override configs are stored and
+  returned without AOSP's unsupported-locale cleanup or a system picker UI; the
+  Session Controller's multi-tag resolution for merged configuration infers
+  explicit script plus common Chinese and English likely scripts, while the
+  Guest App Process uses stock `LocaleList` matching.
 * **Per-app locale permissions and broadcasts.** The package's own uid can call
   `setApplicationLocales`; another caller needs
   `android.permission.CHANGE_CONFIGURATION`. `getApplicationLocales` allows the

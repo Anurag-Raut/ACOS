@@ -561,6 +561,11 @@ impl WmsState {
         self.wm.set_app_locale(package, locales);
     }
 
+    /// Record the locale tags a package's own resources define.
+    pub fn set_app_supported_locales(&mut self, package: &str, locales: Vec<String>) {
+        self.wm.set_app_supported_locales(package, locales);
+    }
+
     /// Set or update the multi-window bounds and windowing mode of `task_id`
     /// (`docs/MULTIWINDOW_PLAN.md` §4.1).
     pub fn set_task_bounds(

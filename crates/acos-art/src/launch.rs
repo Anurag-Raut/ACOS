@@ -558,6 +558,24 @@ fn auto_network_spec(
     Some(spec)
 }
 
+fn apk_resource_locales(paths: &[PathBuf]) -> Vec<String> {
+    let mut locales = Vec::new();
+    for path in paths {
+        let Ok(apk) = acos_apk::Apk::open(path) else {
+            continue;
+        };
+        let Ok(Some(table)) = apk.resources() else {
+            continue;
+        };
+        for tag in table.locale_tags() {
+            if !locales.contains(&tag) {
+                locales.push(tag);
+            }
+        }
+    }
+    locales
+}
+
 fn webview_network_policy(
     specs: &[acos_services::module::ModuleSpec],
 ) -> acos_webview::NetworkPolicy {
@@ -3421,6 +3439,17 @@ pub(crate) fn launch_session(
     };
     let (peer_host, live, peer_registry, primary_uid, primary_internet, session_has_home) =
         live_handles;
+    {
+        let mut primary_apks = vec![opts.apk.clone()];
+        primary_apks.extend(opts.split_apks.iter().cloned());
+        let mut wms = live.wms.lock().unwrap_or_else(|e| e.into_inner());
+        wms.set_app_supported_locales(&package, apk_resource_locales(&primary_apks));
+        for extra in &extras {
+            let mut paths = vec![extra.staged.clone()];
+            paths.extend(extra.splits.iter().map(|(path, _)| path.clone()));
+            wms.set_app_supported_locales(&extra.package, apk_resource_locales(&paths));
+        }
+    }
     let permission_store = peer_host.permission_store();
     if let Some(permissions) = permission_store.as_ref() {
         if app_data_from_env.is_some() {
@@ -5850,6 +5879,7 @@ struct GuestCmdCounters {
     done: u64,
     failed: u64,
     error: String,
+    layout_direction: Option<i64>,
 }
 
 impl GuestCmdCounters {
@@ -5862,6 +5892,7 @@ impl GuestCmdCounters {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string(),
+            layout_direction: value.get("layout_direction").and_then(|v| v.as_i64()),
         })
     }
 }
@@ -16508,6 +16539,11 @@ fn interactive_serve(
                 match outcome {
                     Ok(sample) => {
                         let activity = sample.activity.clone();
+                        let rtl = sample
+                            .locale_cmd
+                            .as_ref()
+                            .and_then(|c| c.layout_direction)
+                            .map_or(rtl, |d| d != 0);
                         let broadcast =
                             control.submit(serde_json::json!({"op": "locale_changed"}), Duration::from_secs(10));
                         let broadcast_ok = match &broadcast {
