@@ -271,6 +271,31 @@ void* stagefright_handle() {
     return handle;
 }
 
+struct WeakComponentBase {
+    virtual ~WeakComponentBase() {}
+};
+
+struct WeakComponent : WeakComponentBase,
+                       std::enable_shared_from_this<WeakComponent> {};
+
+pthread_mutex_t g_weak_component_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<std::shared_ptr<WeakComponent>>* g_weak_components = nullptr;
+
+void enable_component_shared_from_this(void* component) {
+    if (!component) return;
+    pthread_mutex_lock(&g_weak_component_lock);
+    if (!g_weak_components) {
+        g_weak_components =
+            new std::vector<std::shared_ptr<WeakComponent>>();
+    }
+    auto* kept = new std::shared_ptr<WeakComponent>(
+        reinterpret_cast<WeakComponent*>(component),
+        [](WeakComponent*) {});
+    g_weak_components->push_back(*kept);
+    delete kept;
+    pthread_mutex_unlock(&g_weak_component_lock);
+}
+
 pthread_mutex_t g_runtime_lock = PTHREAD_MUTEX_INITIALIZER;
 void* g_runtime = nullptr;
 JavaVM* g_detach_vm = nullptr;
@@ -691,7 +716,15 @@ int32_t Codec2Client::CreateComponentByName(
     if (outputClient) {
         *outputClient = *g_client_sp;
     }
-    return fn(g_client_sp->get(), std::string(componentName), listener, component);
+    int32_t res =
+        fn(g_client_sp->get(), std::string(componentName), listener, component);
+    if (res == C2_OK && component && *component) {
+        char* client_component = reinterpret_cast<char*>(component->get());
+        void* server_component =
+            *reinterpret_cast<void**>(client_component + 0x20);
+        enable_component_shared_from_this(server_component);
+    }
+    return res;
 }
 
 std::shared_ptr<Codec2Client::Interface> Codec2Client::CreateInterfaceByName(
