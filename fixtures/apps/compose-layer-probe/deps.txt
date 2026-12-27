@@ -1,0 +1,13 @@
+eb4862ce3997e9dc5c322da5da6b415ee2907f40807766f2a563529bbad46905  https://dl.google.com/android/maven2/androidx/compose/ui/ui-graphics-android/1.7.8/ui-graphics-android-1.7.8.aar
+9c37f165af397b6ce8f2b990126e88acda81e158307cf7e0334cc6ba5d41ed49  https://dl.google.com/android/maven2/androidx/compose/ui/ui-unit-android/1.7.8/ui-unit-android-1.7.8.aar
+885496763d8c8ba32f3e6a765bcdb5a39e640bd3577fc5452118d1273e2c0a4a  https://dl.google.com/android/maven2/androidx/compose/ui/ui-geometry-android/1.7.8/ui-geometry-android-1.7.8.aar
+5686aaaffc6bed1e93d5edb70c16cd2a14296fb1470c52f6c5a627b1188c235c  https://dl.google.com/android/maven2/androidx/compose/ui/ui-util-android/1.7.8/ui-util-android-1.7.8.aar
+0c4e6366a30cf1f464601a349e0e2cdedb70df5372f2da8597e61087a910a8f8  https://dl.google.com/android/maven2/androidx/compose/runtime/runtime-android/1.7.8/runtime-android-1.7.8.aar
+d015cda06cdb03ab5471a63960e424941e5f217e6f87e339abd7ceee3929209a  https://dl.google.com/android/maven2/androidx/compose/ui/ui-graphics-android/1.9.0/ui-graphics-android-1.9.0.aar
+dbeda1aaea03bbd2da1f4df10180346e32cbe8a58239a24f9b8b8cb24202fd8c  https://dl.google.com/android/maven2/androidx/compose/ui/ui-unit-android/1.9.0/ui-unit-android-1.9.0.aar
+41c5fa42c90fc24b4d656e837f83cefe0410acc7d114ad78c62bac45098ac6a4  https://dl.google.com/android/maven2/androidx/compose/ui/ui-geometry-android/1.9.0/ui-geometry-android-1.9.0.aar
+9376cbd1ddf0655e7105886637ea1451461fcfd3a3ceeecffecceaeebb53410b  https://dl.google.com/android/maven2/androidx/compose/ui/ui-util-android/1.9.0/ui-util-android-1.9.0.aar
+6a7036a07bd63778a50d224713a503d11e3a7a42259b5c54a8a46da09d2e5ed7  https://dl.google.com/android/maven2/androidx/compose/runtime/runtime-android/1.9.0/runtime-android-1.9.0.aar
+539a43428df8a337622fb781401f5f0cdcd52d8b3615f0085af51c90002ff333  https://dl.google.com/android/maven2/androidx/collection/collection-jvm/1.4.4/collection-jvm-1.4.4.jar
+9aab326d9492800991854360ac248f493ce7f7c3183519309b78ace9e240f6f6  https://dl.google.com/android/maven2/androidx/annotation/annotation-jvm/1.8.1/annotation-jvm-1.8.1.jar
+f31cc53f105a7e48c093683bbd5437561d1233920513774b470805641bedbc09  https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-stdlib/2.0.21/kotlin-stdlib-2.0.21.jar

@@ -10,10 +10,14 @@ import android.os.Debug;
 import android.view.View;
 import android.widget.TextView;
 
-/** Opens and closes 200 windows that each have a blurred layer. */
+/**
+ * Opens and closes 200 windows that each have a blurred layer of 1.4 MB. The native
+ * heap may grow by less than one such layer.
+ */
 public final class WindowsActivity extends Activity {
     private static final int WINDOWS = 200;
     private static final int WARM_UP = 40;
+    private static final int LIMIT_KB = 1024;
 
     private TextView status;
     private long before;
@@ -34,8 +38,11 @@ public final class WindowsActivity extends Activity {
             before = nativeKb();
         }
         if (count == WINDOWS) {
-            status.postDelayed(() -> status.setText("windows " + WINDOWS + " grown_kb "
-                    + (nativeKb() - before)), 500);
+            status.postDelayed(() -> {
+                long grown = nativeKb() - before;
+                status.setText((grown < LIMIT_KB ? "no leak: " : "LEAK: ") + WINDOWS
+                        + " windows, grown_kb " + grown);
+            }, 500);
             return;
         }
         Dialog dialog = new Dialog(this);
