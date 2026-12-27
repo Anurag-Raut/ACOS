@@ -2,116 +2,127 @@
 
 ## Summary
 
-This report covers `v0120/regress` at `14748c1d8`. Fixtures (`tools/build/build-apps.sh`, `tools/build/build-dogfood-apps.sh`) and all five release programs were rebuilt before the final runs.
+This report covers the V012 app fixes and the review fixes on branch `v0120/regress`. The fixtures and all five release programs were rebuilt at 12:11 on 2026-12-27 after all Rust and Java edits. Only the Python WebView mask rule and its test changed later. The final app runs used the rebuilt binaries and the final Python rule.
 
-| Item | App | At `ef1ecf92c` | Root cause | Fix | Commit | Final 5-run result |
-|---|---|---|---|---|---|---|
-| 1 | ruNNNpe bridge 0.1.6 | degraded `APP_CRASHED`; enable request throws `AndroidRuntimeException: Activity could not be started for REQUEST_ENABLE` | `LaunchMain.java` returned `START_CANCELED` for a declined enable request before the host answer counted | Keep host `START_SUCCESS` / queued `RESULT_CANCELED` for the declined enable request | `bc6937f6d` | **5/5 works**, unsupported 0 |
-| 2 | Bluetooth QR & Barcode to PC 2.3.3 | degraded `APP_CRASHED` | `IBluetoothManager` code 10 (`bindBluetoothProfileService`) unsupported after the new permission flow attached `hw.bluetooth` | Answer the manager group (codes 2, 4, 6, 9, 10, 11, 14, 18, 19, 20, 21) as a phone with Bluetooth off | `400e58b88` | **5/5 works**, unsupported 0 |
-| 2 | Better Internet Tiles 3.1.2-fdroid | failed on telephony data-enablement calls | `ITelephony` code 113 (`isDataEnabledForReason`) and its neighbours unsupported | Answer `ITelephony` codes 107-114 as a phone with no SIM/data connection | `400e58b88` | **5/5 works**, unsupported 0 |
-| 3 | Open Camera 1.57 | degraded `OBSERVATION_UNSETTLED` (`queue`) | The preview is an endless `SurfaceView` subclass (`MySurfaceView`); the settle proof matched only exact `SurfaceView`/`TextureView` class names | Recognise `SurfaceView`/`TextureView` subclasses as endless-animation nodes, still requiring visible content and rejecting layout/React surface views | `a1fca8b17` | **5/5 works**, unsupported 0 |
-| 4 | MainTask 4.7.4 | degraded `BLANK_WEBVIEW`, text `Days` in an 8 px rect with 0 ink pixels | Compose reports scroll-clipped text bounds as a strip shorter than one line with no glyph pixels; the checker treated the clipped strip as unverified text | Ignore a short text strip clipped by a scroll viewport edge when that viewport contains another labelled node with ink | `7f2769a3b` | **5/5 works**, unsupported 0 |
-| 5 | NouTube 0.7.12 | degraded `INTERNAL`; no guest probe sample in 750 ms | WebView `view.setVisibility` updates ran synchronously on the main thread; then an earlier painted sibling masks the WebView in the tightened WebView check | Send visibility updates off the main thread and guard unchanged updates (`641b192d6`); skip earlier sibling masks only for empty unpainted leaves (`ff9107cbf`, tightened `95d863b70`) | `641b192d6`, `ff9107cbf`, `95d863b70` | **FAIL: 0/5 works; 5/5 degraded `WEBVIEW_UNVERIFIED`** — `WebView rect [0,247][1080,2337] has only 0.0% of its inset area exposed` |
-| 6 | ssrDroid 5.3.7-nightly | long-use task 27 failed `fill text "Pending edit"` 4/4 | Android keeps `config.db` in the device-protected directory because `moveDatabaseFrom` moves only a file already present in credential storage; profile id 1 keeps `Pending edit`, and manual Settings copy appends ` - copy` | Update the long-use step to fill the copied profile name Android shows; no product code change | `35ebabf5d` | **5/5 long-use pass** |
-| 7 | NerdCalci 4.9.8 | long-use task 10 failed about half the runs | A `bwrap --clearenv` guest group had no session token and its launcher was reaped; teardown signalled only provable PIDs and missed the recorded guest group | Derive live groups from all `owned_pids()`; clear group IDs after teardown proves the session empty; add cleared-env regression test | `4d4fedefb` | **5/5 long-use pass** |
-| 8 | Fast Draw 2.2.1 | unsupported `IWindowSession` code 18 (`setWallpaperPosition`) | Screen-session drag/wallpaper calls 12-24 were unattached | Answer drag and wallpaper codes 12-24 as no drag session / no wallpaper window; unit tests added | `cb20ddd5f` | **0/5 works; 5/5 degraded `OBSERVATION_UNSETTLED` (traversal)**, unsupported 0 (endless redraw stays as required) |
+Final five-app counts: **ruNNNpe 5/5 works**, **NouTube 5/5 works**, **Joplin 5/5 works**, **ssrDroid 5/5 long-use pass**, and **NerdCalci 5/5 long-use pass**. NerdCalci also passed **10/10 alone** and **10/10 paired runs** with a second simultaneous active run. Joplin also passed a dedicated modal-window probe (1/1).
 
-`14748c1d8` updates an existing `window_session_api34` test to pick code 28 (`startMovingTask`), because code 20 is now an answered wallpaper call.
+| Original item | App | Result | Root cause | Fix and commit |
+|---:|---|---|---|---|
+| 1 | ruNNNpe bridge 0.1.6 | **5/5 works**, unsupported 0 | Guest hook refused before the host declined-start answer counted; the first fix was too wide for every unresolved host start | Keep the host answer for the declined `ACTION_REQUEST_ENABLE` (`bc6937f6d`), narrowed to a marker with a queued result (`57a995c1d`) |
+| 2 | Bluetooth QR & Barcode to PC 2.3.3 | **5/5 works**, unsupported 0 | Permission flow reached the attached `hw.bluetooth` manager group | Answer the manager group as a Bluetooth-off phone (`400e58b88`) |
+| 2 | Better Internet Tiles 3.1.2-fdroid | **5/5 works**, unsupported 0 | `ITelephony` data-enablement calls were not answered | Answer `ITelephony` 107-114 as no SIM and no data (`400e58b88`) |
+| 3 | Open Camera 1.57 | **5/5 works**, unsupported 0 | Endless preview `SurfaceView` subclass was not an endless-animation node | Accept `SurfaceView` and `TextureView` subclasses with visible content (`a1fca8b17`) |
+| 4 | MainTask 4.7.4 | **5/5 works**, unsupported 0 | Compose reported a viewport-clipped `Days` strip with no ink | Ignore a viewport-clipped text strip when the viewport has another labelled inked node (`7f2769a3b`) |
+| 5 | NouTube 0.7.12 | **5/5 works**, unsupported 0 | Main-thread visibility call failed the probe; later the old rule kept an earlier sibling as a mask | Send visibility updates on an ordered worker (`c52e43b04`) and use true drawing order for masks (`a40b086ae`) |
+| 5 | Joplin 3.7.14 | **5/5 works**, unsupported 0; modal probe 1/1 works | The old mask rule treated an empty `ReactModalHostView` host and a higher dialog window as covering the whole page | Judge coverage from real drawing order and higher-window painted content (`a40b086ae`) |
+| 6 | ssrDroid 5.3.7-nightly | **5/5 long-use pass** (`Test profile`) | Android keeps `config.db` in device-protected storage, and Settings copies the profile with ` - copy` | Keep the test text that matches Android (`35ebabf5d`) |
+| 7 | NerdCalci 4.9.8 | **10/10 alone and 10/10 paired runs pass**; final 5/5 long-use pass (`Calc notes`) | The old script killed the shared network helper; the cleared-env group change removed the F4 ownership protection | Revert `4d4fedefb` with its test (`8a9ba9fe5`) |
+| 8 | Fast Draw 2.2.1 | degraded `OBSERVATION_UNSETTLED` (traversal), unsupported 0 | Drag and wallpaper calls were unsupported; the endless redraw stays as required | Answer drag/wallpaper calls (`cb20ddd5f`); report `performDrag` as a soft unsupported API (`80c550507`) |
 
-## Corrections to earlier V012-OLD-SETS table
+The unit-test update `14748c1d8` picks unimplemented `IWindowSession` code 28 `startMovingTask`, because code 20 is now an answered wallpaper call.
 
-The earlier report claimed `works` for five apps. That test used an old `permissioncontroller.apk`, so the apps skipped the permission flow. With rebuilt fixtures, the five rows are corrected as follows:
+## SIGKILL and shared network helper
 
-| App | Earlier row | Actual at `ef1ecf92c` | Final result at HEAD |
-|---|---|---|---|
-| Bluetooth QR & Barcode to PC 2.3.3 | works (`6157c1565`) | Failed in `IBluetoothManager` code 10 after permission attach | **5/5 works** after `400e58b88` |
-| ruNNNpe bridge 0.1.6 | works (`6157c1565`) | Failed `REQUEST_ENABLE` result handling in `LaunchMain.java` | **5/5 works** after `bc6937f6d` |
-| Open Camera 1.57 | works (`ea38b8080`) | Degraded `OBSERVATION_UNSETTLED` (`queue`) on endless `MySurfaceView` | **5/5 works** after `a1fca8b17` |
-| MainTask 4.7.4 | works (`e9e767e41`, `62b45c9ac`) | Degraded `BLANK_WEBVIEW` on clipped `Days` strip | **5/5 works** after `7f2769a3b` |
-| NouTube 0.7.12 | works | Degraded `INTERNAL`; no guest probe sample in 750 ms | **FAIL: 5/5 degraded `WEBVIEW_UNVERIFIED`** after the tightened WebView rule |
+The old `serve_pids` in `tools/compat/run-app-set.py` and `tools/compat/run-long-use.py` stopped every process with `serve` in its arguments that had the run's `ACOS_RUNTIME_DIR`. The shared `acos-netd serve` process inherits that variable from the Host. The end of one run therefore killed the network helper and the apps of every other active run. This produced `GUEST_EXITED` with exit 137. The reviewer reproduced the failure with and without `4d4fedefb`, and the failure disappeared with the fix. Commit `09d272af7` now stops only processes whose program name is `acos` and whose arguments contain `serve`.
 
-Other earlier V012-OLD-SETS rows (NewPipe, Organic Maps, CO3, Resticopia, Photo Light Meter, Fluffy, PaperCraft, Open Surge, Kreate) are not changed by this task; their earlier results and commits remain in history.
+Every result taken while two runs were active before `09d272af7` was suspect. All final evidence was rerun after the fix: NerdCalci alone and in pairs, the five-app runs, the focused long-use runs, and the two simultaneous 20-app sweeps. The final logs contain no SIGKILL result.
 
-## Item details
+## Review fixes and evidence
 
-### 1. ruNNNpe (`bc6937f6d`)
+### 1. Revert `4d4fedefb` (NerdCalci)
 
-The host already answered an implicit `ACTION_REQUEST_ENABLE` as the user declining. The guest hook near `start-activity-unresolved` returned `START_CANCELED` before the host answer counted. The fix keeps the host `START_SUCCESS` and queued `RESULT_CANCELED`, so the app receives `RESULT_CANCELED` and starts normally.
+`8a9ba9fe5` reverts `4d4fedefb` and removes its cleared-env regression test. `owned_live_groups` again signals only groups that hold a pid from `provable_pids`. The recorded group id alone is not proof of ownership.
 
-### 2. Bluetooth QR, Better Internet Tiles (`400e58b88`)
+With the fixed scripts, NerdCalci long use passed **10/10 alone** and **10/10 paired runs**. Each pair had two simultaneous active runs, so 20 paired runs passed in total. Every run ended at `Calc notes`. The final focused long-use run also passed **5/5**. There was no `PROCESS_TREE_DIRTY` failure. The change therefore stays reverted with its test.
 
-The new permission flow made Bluetooth QR reach `IBluetoothManager` code 10 (`bindBluetoothProfileService`). The manager group (unregister, enable-without-auto-connect, GATT, profile bind/unbind, factory reset, BLE app presence, hearing-aid support, HCI snoop log mode) now answers as a phone with Bluetooth off: no profile is bound, no GATT binder exists, and state-changing calls report honest disabled results.
+Local evidence: `.cache/nc-alone10.log`, `.cache/nc-par10.log`, `.cache/nc-par-1-a.log` through `.cache/nc-par-10-b.log`, `.cache/revfinal-longuse.log`.
 
-Better Internet Tiles reached `ITelephony` code 113 (`isDataEnabledForReason`) and its neighbours. Codes 107-114 (allowed network types, data enabled, user data enabled, manual network selection) now answer as a phone with no SIM and no data connection. Unit tests are in `crates/acos-services/tests/tail_modules.rs` and `crates/acos-services/tests/telephony_module.rs`.
+### 2. Keep `35ebabf5d` (ssrDroid emulator evidence)
 
-### 3. Open Camera (`a1fca8b17`)
+The steps ran on our own API 34 AVD at port 5702. The shared AVD used by another agent was not touched. After Save and relaunch, the UI hierarchy in `.cache/avd-run/step2.xml` contains the profile name **`Pending edit - copy`**. The final hierarchy `.cache/avd-run/step-final.xml` and screenshot `.cache/avd-run/ssr-final.png` show the copied profile and the final `Test profile`. The emulator therefore shows `Pending edit - copy`, not `Pending edit`. Keep `35ebabf5d`.
 
-After the camera permission flow reached the real app state, Open Camera kept the settle queue busy with its endless preview `MySurfaceView`. The endless-animation proof only recognised exact `SurfaceView` and `TextureView` class names. The rule now recognises subclasses of `SurfaceView`/`TextureView`, and still requires visible labelled content. `ReactSurfaceView` and large surfaces without visible content stay rejected. Tests are in `tools/compat/test_run_app_set.py`.
+Cause: `App.onCreate` calls `moveDatabaseFrom` for `config.db`, and Android `ContextImpl` moves only files in credential storage. Because `a888429d5` keeps device-protected and credential data separate, `config.db` stays in device-protected storage and profile 1 keeps `Pending edit`. The Settings copy action appends ` - copy`. Final ssrDroid long use passed **5/5** with final text `Test profile`.
 
-### 4. MainTask (`7f2769a3b`)
+### 3. Ordered WebView visibility (`c52e43b04`)
 
-Compose reported the text `Days` at the bottom edge of a scroll viewport with clipped bounds of 8 px height and zero ink pixels. The checker treated that clipped strip as unverified text and returned `BLANK_WEBVIEW`. The fix ignores a short text strip clipped by a scrolling viewport edge when the viewport contains another labelled node with ink pixels. Tests cover both the painted-content case and the blank case.
+`VisibilityDispatcher` uses one daemon worker per WebView for `view.setVisibility` updates. It skips unchanged `(visible, windowVisible)` states, sends changed states in call order, and does not wait behind page or frame work. It resets the tracked state on cancelled adoption and closes on destroy. `WebViewChromiumCore` now builds the parameters in one shared `visibilityParams` method. The duplicate visibility state code is removed.
 
-### 5. NouTube (`641b192d6`, `ff9107cbf`, `95d863b70`)
+The new test in `crates/acos-webview/tests/wv_fix_b.rs` compiles and runs a Java driver against the real dispatcher. The driver sends an initial state, 100 rapid toggles with a 1 ms sink delay, and a final hidden state. It checks all 101 deliveries in order, the last engine state `false,true`, deduplication, queue reset, and closed-dispatcher rejection.
 
-The first fault was the WebView provider sending `view.setVisibility` updates synchronously on the main thread. The fix sends those updates on a background call and skips unchanged states. That removed the no-probe-sample `INTERNAL` failure.
+### 4. Narrow the declined-start marker (`57a995c1d`)
 
-The final result remains a failure under the WebView mask rules: `WebView rect [0,247][1080,2337] has only 0.0% of its inset area exposed`. The tightened rule (`95d863b70`) skips an earlier sibling only when it is an empty leaf view with no text, hint, description, click, children, or image/button/progress/surface/texture class. A painted earlier sibling stays a mask. The rule was not widened for NouTube.
+`AmsState` now returns `START_DECLINED_WITH_RESULT = 0x2000_0000` only for an implicit `ACTION_REQUEST_ENABLE` start with `result_to != 0` and `request_code >= 0`. It queues one `RESULT_CANCELED` result. A request without a requester or with a negative request code returns `IllegalState` and queues no result.
 
-### 6. ssrDroid (`35ebabf5d`)
+`LaunchMain` maps the declined marker to `START_SUCCESS` for the app, so the app receives the queued result. Every other unresolved host start returns `START_CANCELED`, or null for a void method. Tests in `crates/acos-services/src/ams_tests.rs` and `crates/acos-art/src/service_control_hot_attach_tests.rs` cover the declined request, the no-requester refusal, and the unresolved-start refusal. Final ruNNNpe runs passed **5/5 works** with unsupported count 0.
 
-`App.onCreate` calls `moveDatabaseFrom` for `config.db`. Android's `ContextImpl` moves only files that already exist in the credential directory. Since `a888429d5` keeps device-protected and credential data separate, `config.db` stays in the device-protected directory and profile id 1 keeps the name `Pending edit`. Manual Settings copy appends ` - copy` in `onMenuItemClick`. The long-use step now fills `Pending edit - copy`, which is what Android shows. Five of five runs pass with this test correction.
+### 5. True drawing order and actual coverage (`a40b086ae`)
 
-### 7. NerdCalci (`4d4fedefb`)
+`LaunchMain.appendViewJson` now serializes children in `childDrawingOrder` order. It falls back to `identityOrder` when no custom order is available. Tree order therefore matches the real drawing order for Z, translationZ, and custom sibling order. Public selectors do not change.
 
-A guest whose environment was cleared (`bwrap --clearenv`) carries no session token, and its launcher is reaped during shutdown. Only proof-1 group membership named the live guest, so teardown reported `PROCESS_TREE_DIRTY` and never signalled the recorded guest group. `owned_live_groups` now derives groups from all `owned_pids()`, and a proven-empty session still clears its group IDs. A cleared-env regression test is in `crates/acos-cli/src/engine/art_tests.rs`.
+`tools/compat/run-app-set.py` now skips every view that is not drawn after the WebView, whatever its type. It keeps every view drawn after the WebView. The earlier empty-leaf exception is removed. `_is_layout_container` treats an empty unlabelled, non-clickable, non-virtual host without a hint or painting leaf class as a layout container. A layout container in a higher window does not mask the full WebView bounds when that higher window has painted content. A bare higher-window container still masks. The existing `Controls`, `Image`, `CardLayout`, and higher-window tests still pass. The new test `test_empty_host_and_higher_dialog_content_do_not_hide_visible_page` covers the empty host and higher dialog case.
 
-### 8. Fast Draw (`cb20ddd5f`)
+**NouTube:** final **5/5 works** with unsupported count 0. The screenshot at `.cache/compat-run/90232/runtime/observe-90232-NouTube_0.7.12-1798354018077496080.png` was reviewed. It shows the rendered search bar, `Try searching to get started`, and the Home, Shorts, and Library navigation. The page is really visible.
 
-`IWindowSession` code 18 (`setWallpaperPosition`) was unsupported. The fix answers the drag group (codes 12-17) and wallpaper group (codes 18-24) as no drag session and no wallpaper window. Unit tests are in `crates/acos-services/src/window_session.rs`. Fast Draw now reports `unsupported_api_count: 0`; it remains degraded `OBSERVATION_UNSETTLED (traversal)` because the app redraws endlessly, which is the required behaviour.
+**Joplin:** final **5/5 works** with unsupported count 0. A `--keep-scratch` probe at `.cache/compat-run/143168` kept a tree with both `webview: true` and `ModalHostView`; it returned works with tree 20 nodes and 2 taps. Its screenshot shows the Joplin import page with the `Save geolocation?` modal dialog on top, and page text is visible around the dialog. The earlier degraded tree and screenshot at `.cache/compat-run/92841` were checked against the final rule: `uniform_regions` returns none, 77.65% of the WebView inset is exposed, 20 page text nodes have ink, and `text_ok` is true. No class-name-only exception is used.
 
-## Checking-rule changes and affected results
+## WebView and checking-rule changes since `ef1ecf92c`
 
-Only `tools/compat/run-app-set.py` checking rules changed on this branch. The complete diff is `git diff ef1ecf92c..HEAD -- tools/compat/run-app-set.py`.
+Every change to `tools/compat/run-app-set.py` checking rules since `ef1ecf92c`:
 
-| Rule change | Commit | What changed | Apps whose result changes because of the rule |
-|---|---|---|---|
-| Clipped text strip by scroll viewport | `7f2769a3b` | Ignore a text strip shorter than one line clipped by a scroll viewport edge when the viewport contains another labelled node with ink | MainTask: `BLANK_WEBVIEW` → works |
-| Endless `SurfaceView`/`TextureView` subclasses | `a1fca8b17` | Recognise subclasses as endless animation nodes when visible content exists; keep rejecting layout and React surface views | Open Camera: `OBSERVATION_UNSETTLED` (`queue`) → works |
-| Earlier sibling WebView masks | `ff9107cbf`, tightened `95d863b70` | Skip an earlier sibling as a mask only when it is an empty, unpainted leaf view; a painted earlier sibling stays a mask | NouTube: works at `ff9107cbf` → degraded `WEBVIEW_UNVERIFIED` at `95d863b70` (final failure); Joplin can report `WEBVIEW_UNVERIFIED` when its full-screen React Native modal is present (`WebView rect [0,386][1080,2337]`, 0.0% exposed), while a single-sweep sample without the modal reports works |
+| Commit | Rule change | Affected apps |
+|---|---|---|
+| `a1fca8b17` | `SurfaceView` and `TextureView` subclasses count as endless-animation nodes when visible content exists. React/layout surface views and large surfaces without visible content stay rejected. | Open Camera changes from `OBSERVATION_UNSETTLED (queue)` to works. No product code changed. |
+| `7f2769a3b` | `clipped_text_by_viewport` ignores a short text strip clipped at a scrolling viewport edge only when the viewport holds another visible labelled node with ink. A blank viewport still fails. | MainTask changes from `BLANK_WEBVIEW` to works. No product code changed. |
+| `ff9107cbf`, tightened by `95d863b70`, superseded by `a40b086ae` | `ff9107cbf` skipped earlier siblings by pre-order tree order (`_painted_after`). `95d863b70` kept painted earlier siblings as masks and added an empty-unpainted-leaf exception. `a40b086ae` uses true drawing order from `LaunchMain`, skips every view drawn before the WebView, keeps every view drawn after it, removes the empty-leaf exception, and judges higher windows by their painted content. | NouTube changes from degraded `WEBVIEW_UNVERIFIED` to works 5/5. Joplin changes from degraded `WEBVIEW_UNVERIFIED` to works 5/5 and works in the modal probe. |
 
-WebView rule tests: the selected Python compat test run in `.cache/webview-rule-tests.log` passed (87 tests, including the new earlier-sibling and viewport tests).
+The WebView provider change `641b192d6` is not a Python checking rule. It removed NouTube's `INTERNAL` probe failure. The script lifecycle fix `09d272af7` is described in the SIGKILL section.
 
-## Final app runs
+## Corrections to earlier rows
 
-Each listed app was run alone five times at HEAD `14748c1d8` with the final release build and rebuilt fixtures.
+The earlier report's five `works` rows used an old `permissioncontroller.apk`, so the apps skipped the permission flow. Corrected results after the fixture rebuild and fixes:
 
-| App | Set | 5-run result | Unsupported APIs | Notes |
-|---|---|---|---|---|
-| ruNNNpe bridge 0.1.6 | new 100 | 5/5 works | 0 | declined enable request path |
-| Bluetooth QR & Barcode to PC 2.3.3 | new 100 | 5/5 works | 0 | Bluetooth manager group |
-| Better Internet Tiles 3.1.2-fdroid | set 2 | 5/5 works | 0 | telephony data group |
-| Open Camera 1.57 | old 50 | 5/5 works | 0 | endless `MySurfaceView` proved |
-| MainTask 4.7.4 | new 100 | 5/5 works | 0 | clipped text strip rule |
-| NouTube 0.7.12 | ARM 30 | **0/5 works; 5/5 degraded** | 0 | `WEBVIEW_UNVERIFIED`, 0.0% WebView exposed |
-| Fast Draw 2.2.1 | set 2 | **0/5 works; 5/5 degraded** | 0 | `OBSERVATION_UNSETTLED` (traversal), endless redraw |
-| ssrDroid 5.3.7-nightly | long-use | 5/5 long-use pass | 0 | task 27, updated Android copy name |
-| NerdCalci 4.9.8 | long-use | 5/5 long-use pass | 0 | task 10, cleared-env teardown |
+| Earlier row | Earlier claim | Correct result |
+|---|---|---|
+| Bluetooth QR | works | **5/5 works** only after `400e58b88`; at `ef1ecf92c` it failed in `IBluetoothManager` code 10 |
+| ruNNNpe | works | **5/5 works** only after `bc6937f6d` and the narrowed marker `57a995c1d`; at `ef1ecf92c` it failed `REQUEST_ENABLE` |
+| Open Camera | works | **5/5 works** only after `a1fca8b17`; at `ef1ecf92c` it failed `OBSERVATION_UNSETTLED (queue)` |
+| MainTask | works | **5/5 works** only after `7f2769a3b`; at `ef1ecf92c` it failed `BLANK_WEBVIEW` on the clipped `Days` strip |
+| NouTube | works | **5/5 works** with the current binaries and final rule; the screenshot shows a rendered page. Earlier failures were real and are not hidden. |
+
+## Original app causes
+
+### Bluetooth QR and Better Internet Tiles (`400e58b88`)
+
+Bluetooth QR reached `IBluetoothManager` code 10 `bindBluetoothProfileService` after the `hw.bluetooth` attach. The manager group answers as Bluetooth off across codes 2, 4, 6, 9, 10, 11, 14, 18, 19, 20, and 21. Better Internet Tiles reached `ITelephony` codes 107-114 and now receives no-SIM and no-data answers. Tests are in `crates/acos-services/tests/tail_modules.rs` and `crates/acos-services/tests/telephony_module.rs`. Both apps passed 5/5.
+
+### Open Camera (`a1fca8b17`)
+
+The app keeps `net.sourceforge.opencamera.preview.camerasurface.MySurfaceView` moving. The endless-animation proof accepts subclasses with visible content and rejects `ReactSurfaceView` and large surfaces without visible content. The final log records endless animation for `MySurfaceView [0,128][1080,2337]`. It passed 5/5.
+
+### MainTask (`7f2769a3b`)
+
+Compose reported the clipped `Days` text strip at the scroll viewport edge as 8 px high with zero ink pixels. The viewport has other labelled content with ink. `clipped_text_by_viewport` ignores only that clipped strip when a scrolling viewport has another visible labelled inked node. It passed 5/5.
+
+### Fast Draw and point 8 gap (`cb20ddd5f`, `80c550507`)
+
+`IWindowSession` code 18 `setWallpaperPosition` was unsupported. Codes 12-24 now answer as no drag session and no wallpaper window. `performDrag` returns a null token and queues a soft `UNSUPPORTED_ANDROID_API` note. `ServiceHost` carries the note and the binder peer writes it to `unsupported.jsonl`. Window-session and peer tests assert the note and log record.
+
+Earlier Fast Draw runs were 5/5 degraded `OBSERVATION_UNSETTLED` (traversal) with unsupported count 0. The final current-binary `--keep-scratch` recheck also returned degraded `OBSERVATION_UNSETTLED`, cause `the last observation is not settled (traversal)`, with unsupported count 0. Both session `unsupported.jsonl` files are empty because this launch reached the wallpaper group calls, not `performDrag`. The `performDrag` soft-note path is proven by the unit and peer tests only. This is an evidence gap, not a pass claim.
 
 ## Full long-use list
 
-The full 30-task long-use list ran once with `--no-retry`: **28/30 pass**, first-run time 273.5 s.
+The full 30-task `tools/compat/run-long-use.py` list ran once earlier in this task with `--no-retry`: **28/30 pass**, first-run time 273.5 s. After the review fixes, focused final long-use runs repeated ssrDroid and NerdCalci 5/5 each. The full 30-task list was not rerun after the review fixes.
 
 Failures (reported as failures):
 
-| Task | App | Error | Baseline status |
+| Task | App | Failure | Baseline evidence |
 |---:|---|---|---|
-| 8 | Poop Log 1.2.0 | `step-05-swipe_540_1900_540_700: UNSUPPORTED_BACKEND: acos-art: UNSUPPORTED_BACKEND: the real InputChannel accepted no gesture: input channel peer is closed` | Also failed in baseline `acos-long-use/results.json` and `long-use-rerun/results.json` |
-| 24 | Track Work Time 1.1.27 | `final_text 'PM' not visible` | Also failed in baseline `acos-long-use/results.json` and `long-use-rerun/results.json` |
+| 8 | Poop Log 1.2.0 | `step-05-swipe_540_1900_540_700: UNSUPPORTED_BACKEND: acos-art: UNSUPPORTED_BACKEND: the real InputChannel accepted no gesture: input channel peer is closed` | Also failed in baseline `acos-long-use/results.json` and `long-use-rerun/results.json`; passed `set2-long-use/results.json` |
+| 24 | Track Work Time 1.1.27 | `final_text 'PM' not visible in live tree`; final tree had `3:58 AM` | Also failed earlier `acos-long-use/results.json` and `long-use-rerun/results.json`; passed `set2-long-use/results.json` |
 
-## 20-app worked sample
+## 20-app worked sample with two simultaneous sweeps
 
-A single sweep of four worked apps from each set gave **20/20 works**:
+Two full sweeps A and B ran at the same time after the final fixes. Each sweep got **20/20 works on the first attempt**. All ten group runs exited with `rc=0`. No retries, app hangs, boot-image timeouts, or skipped apps occurred.
 
 | Set | Apps |
 |---|---|
@@ -121,7 +132,7 @@ A single sweep of four worked apps from each set gave **20/20 works**:
 | ARM 30 set 2 | Maid Native 1.15.0, Remote Video Camera 42.10, SOS Ring 2.25.2, Every Door 6.0.0 |
 | Set 2 | GymLoga 1.2, ToLoShare 1.0.38, Tirailleur 1.2.1, SoundTree Recorder 0.10.28 |
 
-Recheck evidence, not counted as passes: a later separate per-app rerun got 17/20 with three transient `GUEST_EXITED` SIGKILL results (Joplin, Play Maker, SOS Ring); each passed an individual recheck. Later Joplin probes (3 runs) got degraded `WEBVIEW_UNVERIFIED` from the full-screen React Native modal window mask described above; the rule was not widened.
+Local evidence: `.cache/revsample20-two.log`.
 
 ## Tests
 
@@ -132,22 +143,23 @@ source tools/dev/agent-env.sh
 export CARGO_TARGET_DIR="$PWD/.cache/target"
 unset ACOS_ART_SYSROOT ACOS_RUNTIME_DIR ACOS_HOME
 export ACOS_ALLOW_ART_SKIP=1
-tools/guard/guarded.sh --mem 10G --time 1500 -- timeout 1500 \
-  cargo test --offline -p acos-services -p acos-wm -p acos-art -p acos-cli -p acos-mcp
+tools/guard/guarded.sh --mem 14G --time 3600 -- timeout 3600 \
+  cargo test --offline -p acos-services -p acos-wm -p acos-art -p acos-cli -p acos-mcp -p acos-webview -p acos-binder-peer
 ```
 
-Result: **3347 passed, 0 failed, 39 ignored**, 255 `test result:` lines, and 8 `SKIP SUMMARY` lines totaling 20 environment-gated tests. `ACOS_ART_SYSROOT` must be unset for `root::tests::the_sysroot_is_the_one_the_launcher_resolves`.
+Result: **3695 passed, 0 failed, 39 ignored**, 286 test-result lines. `ACOS_ART_SYSROOT` must be unset for `root::tests::the_sysroot_is_the_one_the_launcher_resolves`.
+
+`python3 tools/compat/test_run_app_set.py`: **204 tests passed, OK** in 42.644 s. The suite includes the earlier-sibling, higher-window dialog, empty host, clipped viewport text, and SurfaceView subclass tests.
 
 ## Open points
 
-1. **NouTube fails the tightened WebView mask rule:** 5/5 degraded `WEBVIEW_UNVERIFIED`, 0.0% of the inset WebView area exposed. A painted earlier sibling covers the WebView. The rule must stay strict; do not widen it to pass NouTube.
-2. **Joplin modal mask:** single-sweep sample works, but later probes with its full-screen React Native modal report degraded `WEBVIEW_UNVERIFIED` (0.0% exposed). Treat as an honest failure/intermittent state, not a pass.
-3. **Fast Draw remains degraded `OBSERVATION_UNSETTLED` (traversal):** the wallpaper API calls are answered and unsupported count is 0; the app's endless redraw is unchanged as required.
-4. **Poop Log 1.2.0 and Track Work Time 1.1.27 fail the long-use list:** both are pre-existing baseline failures, not regressions from this task.
-5. **Sample rechecks:** three transient `GUEST_EXITED` SIGKILL results (Joplin, Play Maker, SOS Ring) passed individual reruns; investigate if required.
-6. **ssrDroid has no product fix:** the test expectation was corrected to the profile name Android shows (`Pending edit - copy`), matching the earlier fixed behaviour.
+1. **Fast Draw remains degraded `OBSERVATION_UNSETTLED` (traversal):** its drag/wallpaper calls are answered and its endless redraw stays unchanged. The `performDrag` soft-note log has unit and peer test evidence only; the current Fast Draw run did not call it and kept an empty `unsupported.jsonl`.
+2. **Poop Log 1.2.0 and Track Work Time 1.1.27 fail the earlier full long-use run:** both are pre-existing intermittent failures, not regressions from these commits. The full 30-task list was not rerun after the review fixes.
+3. **Earlier open points remain unchanged:** Photo Light Meter SwiftShader FPCR trap, CO3 intermittent headless foreground crash, Resticopia Android `@Readable` rule, Fluffy permission kill, and PaperCraft/Open Surge emulator matches.
 
 ## Commits
+
+Task commits:
 
 | Commit | Subject |
 |---|---|
@@ -157,10 +169,19 @@ Result: **3347 passed, 0 failed, 39 ignored**, 255 `test result:` lines, and 8 `
 | `a1fca8b17` | fix(compat): prove endless animation for SurfaceView subclasses |
 | `7f2769a3b` | fix(compat): ignore text strips clipped by a scroll viewport |
 | `641b192d6` | fix(webview): send visibility updates off the main thread |
-| `ff9107cbf` | fix(compat): ignore earlier sibling views as WebView masks |
 | `35ebabf5d` | test(compat): expect the copied profile name that Android shows |
-| `4d4fedefb` | fix(art): kill the recorded guest group after launcher exit |
-| `95d863b70` | fix(compat): keep painted earlier siblings as WebView masks |
+| `ff9107cbf` | fix(compat): ignore earlier sibling views as WebView masks |
+| `4d4fedefb` | fix(art): kill the recorded guest group after launcher exit (reverted by `8a9ba9fe5`) |
 | `14748c1d8` | test(services): pick an unimplemented IWindowSession method |
+| `95d863b70` | fix(compat): keep painted earlier siblings as WebView masks |
+| `e0cc4a4a6` | docs: update V012 old-sets regression report |
+| `09d272af7` | fix(compat): keep the shared network helper when a run ends |
+| `8a9ba9fe5` | revert(art): restore recorded group ownership proof |
+| `57a995c1d` | fix(art,services): narrow declined-start success marker |
+| `c52e43b04` | fix(webview): order visibility updates on one worker |
+| `a40b086ae` | fix(compat): use drawing order and window content for WebView masks |
+| `80c550507` | fix(wms): log performDrag as a soft unsupported API |
+
+Earlier V012-OLD-SETS fixes not changed here: `5c91f527a` NewPipe, `877010bda` Organic Maps, `ea38b8080` Open Camera camera-less connect, `6157c1565` Bluetooth QR attach and ruNNNpe decline, `36fac0a86` CO3 parked data, `866aa3f2a` NativeActivity, `d7e57c7ff` Kreate receiver filter, `e9e767e41` BLAST flag, `62b45c9ac` RGBX buffers, `0cd981513` rotation bits, `0cdd21b72` BLAST dialog placement.
 
 Nothing pushed.
