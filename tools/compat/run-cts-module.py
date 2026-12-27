@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -140,7 +141,8 @@ def adb(args, port, serial, timeout):
 def run_emulator(args):
     artifacts = Path(args.artifacts or (REPO / ".cache/cts/emulator" / args.module))
     artifacts.mkdir(parents=True, exist_ok=True)
-    for apk in [args.apk] + list(args.extra_apk):
+    apks = ([args.app] if args.app else []) + [args.apk] + list(args.extra_apk)
+    for apk in apks:
         rc, stdout, stderr = adb(["install", "-r", "-t", apk], args.adb_port, args.serial, 180)
         if rc != 0 or "Success" not in stdout:
             result = summarize(args.module, [], None, "install_failed", 0.0, {"error": stderr[-500:] or stdout[-500:]})
@@ -156,10 +158,15 @@ def run_emulator(args):
         stdout = (exc.stdout or b"").decode("utf-8", "replace")
         stderr = (exc.stderr or b"").decode("utf-8", "replace")
         rc = -1
+    try:
+        adb(["shell", "am", "force-stop", args.package], args.adb_port, args.serial, 60)
+    except subprocess.TimeoutExpired:
+        pass
     elapsed = time.time() - started
     (artifacts / "raw.txt").write_text(stdout + "\n" + stderr)
     tests = parse_am_instrument_text(stdout)
-    expected = len(tests)
+    announced = [int(value) for value in re.findall(r"INSTRUMENTATION_STATUS: numtests=(\d+)", stdout)]
+    expected = max([len(tests)] + announced)
     outcome = "finished" if "INSTRUMENTATION_CODE:" in stdout else ("timed_out" if rc == -1 else "crashed")
     result = summarize(args.module, tests, expected, outcome, elapsed, {
         "adb_rc": rc,
