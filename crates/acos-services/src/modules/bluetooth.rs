@@ -96,24 +96,51 @@ pub const SCAN_MODE_NONE: i32 = 20;
 
 /// `IBluetoothManager.registerAdapter(IBluetoothManagerCallback)`.
 const MANAGER_REGISTER_ADAPTER: u32 = 1;
+/// `IBluetoothManager.unregisterAdapter(IBluetoothManagerCallback)`.
+const MANAGER_UNREGISTER_ADAPTER: u32 = 2;
 /// `IBluetoothManager.registerStateChangeCallback(IBluetoothManagerCallback)`.
 const MANAGER_REGISTER_STATE_CHANGE_CALLBACK: u32 = 3;
+/// `IBluetoothManager.unregisterStateChangeCallback(IBluetoothManagerCallback)`.
+const MANAGER_UNREGISTER_STATE_CHANGE_CALLBACK: u32 = 4;
 /// `IBluetoothManager.enable()`.
 const MANAGER_ENABLE: u32 = 5;
+/// `IBluetoothManager.enableNoAutoConnect()`.
+const MANAGER_ENABLE_NO_AUTO_CONNECT: u32 = 6;
 /// `IBluetoothManager.disable()`.
 const MANAGER_DISABLE: u32 = 7;
 /// `IBluetoothManager.getState()`.
 const MANAGER_GET_STATE: u32 = 8;
+/// `IBluetoothManager.getBluetoothGatt()`.
+const MANAGER_GET_BLUETOOTH_GATT: u32 = 9;
+/// `IBluetoothManager.bindBluetoothProfileService(int, String, connection)`.
+const MANAGER_BIND_BLUETOOTH_PROFILE_SERVICE: u32 = 10;
+/// `IBluetoothManager.unbindBluetoothProfileService(int, connection)`.
+const MANAGER_UNBIND_BLUETOOTH_PROFILE_SERVICE: u32 = 11;
 /// `IBluetoothManager.getAddress(AttributionSource)`.
 const MANAGER_GET_ADDRESS: u32 = 12;
 /// `IBluetoothManager.getName(AttributionSource)`.
 const MANAGER_GET_NAME: u32 = 13;
+/// `IBluetoothManager.onFactoryReset(AttributionSource)`.
+const MANAGER_ON_FACTORY_RESET: u32 = 14;
 /// `IBluetoothManager.isBleScanAlwaysAvailable()`.
 const MANAGER_IS_BLE_SCAN_ALWAYS_AVAILABLE: u32 = 15;
 /// `IBluetoothManager.enableBle()`.
 const MANAGER_ENABLE_BLE: u32 = 16;
 /// `IBluetoothManager.disableBle()`.
 const MANAGER_DISABLE_BLE: u32 = 17;
+/// `IBluetoothManager.isBleAppPresent()`.
+const MANAGER_IS_BLE_APP_PRESENT: u32 = 18;
+/// `IBluetoothManager.isHearingAidProfileSupported()`.
+const MANAGER_IS_HEARING_AID_PROFILE_SUPPORTED: u32 = 19;
+/// `IBluetoothManager.setBtHciSnoopLogMode(int)`.
+const MANAGER_SET_BT_HCI_SNOOP_LOG_MODE: u32 = 20;
+/// `IBluetoothManager.getBtHciSnoopLogMode()`.
+const MANAGER_GET_BT_HCI_SNOOP_LOG_MODE: u32 = 21;
+
+/// `BluetoothStatusCodes.SUCCESS`.
+const BLUETOOTH_STATUS_SUCCESS: i32 = 0;
+/// `BluetoothStatusCodes.ERROR_BAD_PARAMETERS`.
+const BLUETOOTH_STATUS_BAD_PARAMETERS: i32 = 21;
 
 /// `IBluetooth.getState(ISynchronousResultReceiver)` (oneway, answered through the receiver).
 const ADAPTER_GET_STATE: u32 = 1;
@@ -195,6 +222,8 @@ pub struct BluetoothState {
     pub cancel_discovery_calls: u32,
     /// `getBondedDevices` calls.
     pub bonded_calls: u32,
+    /// Desired HCI snoop log mode (`BluetoothAdapter.BT_SNOOP_LOG_MODE_*`).
+    pub snoop_log_mode: i32,
     /// `registerAdapter`/state-change callbacks (binders).
     pub callbacks: Vec<u64>,
     /// Those callbacks as host-held strong references (`crate::refs`): an
@@ -225,6 +254,7 @@ impl Default for BluetoothState {
             start_discovery_calls: 0,
             cancel_discovery_calls: 0,
             bonded_calls: 0,
+            snoop_log_mode: 0,
             callbacks: Vec::new(),
             refs: crate::refs::GuestRefs::new(),
             unsupported: Vec::new(),
@@ -247,6 +277,7 @@ impl BluetoothState {
             "start_discovery_calls": self.start_discovery_calls,
             "cancel_discovery_calls": self.cancel_discovery_calls,
             "bonded_calls": self.bonded_calls,
+            "snoop_log_mode": self.snoop_log_mode,
             "callback_count": self.callbacks.len(),
             "unsupported": self.unsupported,
         })
@@ -518,6 +549,14 @@ impl ServiceObject for ManagerService {
                 reply.write_strong_binder(acos_parcel::BinderId(self.adapter_binder));
                 Ok(true)
             }
+            MANAGER_UNREGISTER_ADAPTER | MANAGER_UNREGISTER_STATE_CHANGE_CALLBACK => {
+                if let Ok(Some(callback)) = data.read_strong_binder() {
+                    state.callbacks.retain(|id| *id != callback.0);
+                    state.refs.release(callback);
+                }
+                write_no_exception(reply);
+                Ok(true)
+            }
             MANAGER_REGISTER_STATE_CHANGE_CALLBACK => {
                 if let Ok(Some(callback)) = data.read_strong_binder() {
                     state.callbacks.push(callback.0);
@@ -526,8 +565,8 @@ impl ServiceObject for ManagerService {
                 write_no_exception(reply);
                 Ok(true)
             }
-            MANAGER_ENABLE | MANAGER_DISABLE => {
-                let on = code == MANAGER_ENABLE;
+            MANAGER_ENABLE | MANAGER_ENABLE_NO_AUTO_CONNECT | MANAGER_DISABLE => {
+                let on = code != MANAGER_DISABLE;
                 state.on = on;
                 write_no_exception(reply);
                 reply.write_int32(1);
@@ -536,6 +575,28 @@ impl ServiceObject for ManagerService {
             MANAGER_GET_STATE => {
                 write_no_exception(reply);
                 reply.write_int32(if state.on { STATE_ON } else { STATE_OFF });
+                Ok(true)
+            }
+            MANAGER_GET_BLUETOOTH_GATT => {
+                // No GATT service is provided; a device with Bluetooth off has
+                // no GATT binder either.
+                write_no_exception(reply);
+                reply.write_strong_binder_opt(None);
+                Ok(true)
+            }
+            MANAGER_BIND_BLUETOOTH_PROFILE_SERVICE => {
+                // On a phone with Bluetooth off no profile service is bound.
+                let _profile = data.read_int32().map_err(ServiceError::Parcel)?;
+                let _service = data.read_string16().map_err(ServiceError::Parcel)?;
+                let _connection = data.read_strong_binder().map_err(ServiceError::Parcel)?;
+                write_no_exception(reply);
+                reply.write_int32(0);
+                Ok(true)
+            }
+            MANAGER_UNBIND_BLUETOOTH_PROFILE_SERVICE => {
+                let _profile = data.read_int32().map_err(ServiceError::Parcel)?;
+                let _connection = data.read_strong_binder().map_err(ServiceError::Parcel)?;
+                write_no_exception(reply);
                 Ok(true)
             }
             MANAGER_GET_ADDRESS => {
@@ -554,6 +615,12 @@ impl ServiceObject for ManagerService {
                     .map_err(ServiceError::Parcel)?;
                 Ok(true)
             }
+            MANAGER_ON_FACTORY_RESET => {
+                // Stock returns true only while the adapter is on.
+                write_no_exception(reply);
+                reply.write_int32(i32::from(state.on));
+                Ok(true)
+            }
             MANAGER_IS_BLE_SCAN_ALWAYS_AVAILABLE => {
                 // No BLE stack: always-available scanning is false, which is the
                 // honest answer on a device without the feature.
@@ -564,6 +631,33 @@ impl ServiceObject for ManagerService {
             MANAGER_ENABLE_BLE | MANAGER_DISABLE_BLE => {
                 write_no_exception(reply);
                 reply.write_int32(0);
+                Ok(true)
+            }
+            MANAGER_IS_BLE_APP_PRESENT => {
+                write_no_exception(reply);
+                reply.write_int32(0);
+                Ok(true)
+            }
+            MANAGER_IS_HEARING_AID_PROFILE_SUPPORTED => {
+                write_no_exception(reply);
+                reply.write_int32(0);
+                Ok(true)
+            }
+            MANAGER_SET_BT_HCI_SNOOP_LOG_MODE => {
+                let mode = data.read_int32().map_err(ServiceError::Parcel)?;
+                let status = if (0..=2).contains(&mode) {
+                    state.snoop_log_mode = mode;
+                    BLUETOOTH_STATUS_SUCCESS
+                } else {
+                    BLUETOOTH_STATUS_BAD_PARAMETERS
+                };
+                write_no_exception(reply);
+                reply.write_int32(status);
+                Ok(true)
+            }
+            MANAGER_GET_BT_HCI_SNOOP_LOG_MODE => {
+                write_no_exception(reply);
+                reply.write_int32(state.snoop_log_mode);
                 Ok(true)
             }
             _ => Ok(false),

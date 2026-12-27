@@ -189,6 +189,55 @@ fn the_network_country_and_data_group_answers_without_a_radio() {
 }
 
 #[test]
+fn the_data_enabled_and_network_types_group_answers_without_a_data_connection() {
+    let (mut host, _registry) = start();
+
+    // 107 getAllowedNetworkTypesForReason(int, int): long 0 (no radio access).
+    let (code, mut data, _) = open(&mut host, "phone", 107);
+    data.write_int32(-1);
+    data.write_int32(0);
+    let mut reply = call(&mut host, "phone", code, data);
+    assert_eq!(reply.read_int64().unwrap(), 0);
+
+    // 108 setAllowedNetworkTypesForReason(int, int, long): false.
+    let (code, mut data, _) = open(&mut host, "phone", 108);
+    data.write_int32(-1);
+    data.write_int32(0);
+    data.write_int64(0);
+    let mut reply = call(&mut host, "phone", code, data);
+    assert!(!reply.read_bool().unwrap());
+
+    // 109 getDataEnabled(int), 110 isUserDataEnabled(int), 111 isDataEnabled(int): false.
+    for code_wanted in [109u32, 110, 111] {
+        let (code, mut data, _) = open(&mut host, "phone", code_wanted);
+        data.write_int32(-1);
+        let mut reply = call(&mut host, "phone", code, data);
+        assert!(!reply.read_bool().unwrap(), "code {code_wanted}");
+    }
+
+    // 112 setDataEnabledForReason(int, int, boolean, String): void success.
+    let (code, mut data, _) = open(&mut host, "phone", 112);
+    data.write_int32(-1);
+    data.write_int32(0);
+    data.write_bool(true);
+    data.write_string16("dev.acos.fixtures.tailprobe").unwrap();
+    let _ = call(&mut host, "phone", code, data);
+
+    // 113 isDataEnabledForReason(int, int): false.
+    let (code, mut data, _) = open(&mut host, "phone", 113);
+    data.write_int32(-1);
+    data.write_int32(0);
+    let mut reply = call(&mut host, "phone", code, data);
+    assert!(!reply.read_bool().unwrap());
+
+    // 114 isManualNetworkSelectionAllowed(int): true (no carrier restriction).
+    let (code, mut data, _) = open(&mut host, "phone", 114);
+    data.write_int32(-1);
+    let mut reply = call(&mut host, "phone", code, data);
+    assert!(reply.read_bool().unwrap());
+}
+
+#[test]
 fn an_unsupported_telephony_method_is_a_structured_error_naming_the_module() {
     let (mut host, _registry) = start();
     // 500 is not a method this image's ITelephony has.

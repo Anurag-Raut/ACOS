@@ -199,6 +199,89 @@ fn the_manager_hands_out_the_adapter_and_the_scripted_state_answers() {
 }
 
 #[test]
+fn the_manager_answers_the_off_device_and_snoop_group() {
+    let (mut host, _registry) = attach("hw.bluetooth");
+
+    // 2 unregisterAdapter(IBluetoothManagerCallback): void
+    let (code, mut data) = open(&mut host, "bluetooth_manager", 1);
+    data.write_strong_binder(BinderId(java_binder(111)));
+    let _ = transact(&mut host, "bluetooth_manager", code, data).expect("registerAdapter");
+    let (code, mut data) = open(&mut host, "bluetooth_manager", 2);
+    data.write_strong_binder(BinderId(java_binder(111)));
+    let _ = transact(&mut host, "bluetooth_manager", code, data).expect("unregisterAdapter");
+
+    // 4 unregisterStateChangeCallback(IBluetoothManagerCallback): void
+    let (code, mut data) = open(&mut host, "bluetooth_manager", 3);
+    data.write_strong_binder(BinderId(java_binder(112)));
+    let _ = transact(&mut host, "bluetooth_manager", code, data).expect("registerStateChange");
+    let (code, mut data) = open(&mut host, "bluetooth_manager", 4);
+    data.write_strong_binder(BinderId(java_binder(112)));
+    let _ = transact(&mut host, "bluetooth_manager", code, data)
+        .expect("unregisterStateChangeCallback");
+
+    // 9 getBluetoothGatt(): null binder when Bluetooth is off.
+    let (code, data) = open(&mut host, "bluetooth_manager", 9);
+    let mut reply = transact(&mut host, "bluetooth_manager", code, data).expect("getBluetoothGatt");
+    assert!(reply.read_strong_binder().unwrap().is_none());
+
+    // 10 bindBluetoothProfileService(int, String, connection): false.
+    let (code, mut data) = open(&mut host, "bluetooth_manager", 10);
+    data.write_int32(19); // HID_DEVICE profile id
+    data.write_string16("com.android.bluetooth.hid.BluetoothHidDeviceService")
+        .unwrap();
+    data.write_strong_binder(BinderId(java_binder(113)));
+    let mut reply = transact(&mut host, "bluetooth_manager", code, data).expect("bindProfile");
+    assert_eq!(reply.read_int32().unwrap(), 0, "no profile service is bound while off");
+
+    // 11 unbindBluetoothProfileService(int, connection): void.
+    let (code, mut data) = open(&mut host, "bluetooth_manager", 11);
+    data.write_int32(19);
+    data.write_strong_binder(BinderId(java_binder(113)));
+    let _ = transact(&mut host, "bluetooth_manager", code, data).expect("unbindProfile");
+
+    // 14 onFactoryReset(AttributionSource): false while off.
+    let (code, mut data) = open(&mut host, "bluetooth_manager", 14);
+    data.write_int32(0);
+    let mut reply = transact(&mut host, "bluetooth_manager", code, data).expect("onFactoryReset");
+    assert_eq!(reply.read_int32().unwrap(), 0);
+
+    // 18 isBleAppPresent(): false; 19 isHearingAidProfileSupported(): false.
+    let (code, data) = open(&mut host, "bluetooth_manager", 18);
+    let mut reply = transact(&mut host, "bluetooth_manager", code, data).expect("isBleAppPresent");
+    assert_eq!(reply.read_int32().unwrap(), 0);
+    let (code, data) = open(&mut host, "bluetooth_manager", 19);
+    let mut reply = transact(&mut host, "bluetooth_manager", code, data)
+        .expect("isHearingAidProfileSupported");
+    assert_eq!(reply.read_int32().unwrap(), 0);
+
+    // 20 setBtHciSnoopLogMode(int): SUCCESS 0 for a valid mode, ERROR_BAD_PARAMETERS 21 otherwise.
+    let (code, mut data) = open(&mut host, "bluetooth_manager", 20);
+    data.write_int32(2);
+    let mut reply = transact(&mut host, "bluetooth_manager", code, data).expect("setSnoop");
+    assert_eq!(reply.read_int32().unwrap(), 0);
+    // 21 getBtHciSnoopLogMode(): the stored mode.
+    let (code, data) = open(&mut host, "bluetooth_manager", 21);
+    let mut reply = transact(&mut host, "bluetooth_manager", code, data).expect("getSnoop");
+    assert_eq!(reply.read_int32().unwrap(), 2);
+    let (code, mut data) = open(&mut host, "bluetooth_manager", 20);
+    data.write_int32(9);
+    let mut reply = transact(&mut host, "bluetooth_manager", code, data).expect("bad snoop");
+    assert_eq!(reply.read_int32().unwrap(), 21);
+    let (code, data) = open(&mut host, "bluetooth_manager", 21);
+    let mut reply = transact(&mut host, "bluetooth_manager", code, data).expect("getSnoop");
+    assert_eq!(reply.read_int32().unwrap(), 2, "invalid set does not change the mode");
+
+    // 6 enableNoAutoConnect(AttributionSource): true and adapter state moves on.
+    let (code, mut data) = open(&mut host, "bluetooth_manager", 6);
+    data.write_int32(0);
+    let mut reply = transact(&mut host, "bluetooth_manager", code, data).expect("enableNoAuto");
+    assert_eq!(reply.read_int32().unwrap(), 1);
+    let (code, data) = open(&mut host, "bluetooth_manager", 8);
+    let mut reply = transact(&mut host, "bluetooth_manager", code, data).expect("getState");
+    assert_eq!(reply.read_int32().unwrap(), 12);
+}
+
+#[test]
 fn get_remote_name_answers_the_scripted_device_name() {
     let (mut host, _registry) = attach("hw.bluetooth");
     // The adapter must be on: `BluetoothDevice.getName()` returns null when the
