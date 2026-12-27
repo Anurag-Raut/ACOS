@@ -311,6 +311,27 @@ public final class LaunchMain {
         System.out.flush();
     }
 
+    /** Install Android's MIME map supplier, as zygote's `RuntimeInit.preForkInit` does. */
+    static void installAndroidMimeMap() {
+        try {
+            final Method create = Class.forName("android.content.type.DefaultMimeMapFactory")
+                    .getMethod("create");
+            Method setDefaultSupplier = Class.forName("libcore.content.type.MimeMap")
+                    .getMethod("setDefaultSupplier", java.util.function.Supplier.class);
+            setDefaultSupplier.invoke(null, new java.util.function.Supplier<Object>() {
+                @Override
+                public Object get() {
+                    try {
+                        return create.invoke(null);
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+    }
+
     public static void main(String[] args) {
         long t0 = System.currentTimeMillis();
         // Before any app code or app library, and after a Host Zygote fork: the
@@ -434,6 +455,7 @@ public final class LaunchMain {
             System.out.flush();
             Runtime.getRuntime().halt(1);
         }
+        installAndroidMimeMap();
         System.out.println("ACOSLAUNCH MARK resume-budget ms=" + sResumeMs
                 + " ready_ms=" + sResumeReadyMs);
         System.out.flush();

@@ -71,10 +71,11 @@ def summarize(module, tests, expected, outcome, seconds, extra=None):
 def run_acos(args):
     artifacts = Path(args.artifacts or (REPO / ".cache/cts/runs" / args.module))
     artifacts.mkdir(parents=True, exist_ok=True)
+    filter_key, filter_value = ("class", ",".join(args.classes)) if args.classes else ("package", args.package)
     cmd = [
         str(REPO / "tools/guard/guarded.sh"), "--mem", args.memory, "--time", str(args.timeout + 50), "--",
         args.acos, "test", "--json", "--test", args.apk,
-        "-e", "package", args.package,
+        "-e", filter_key, filter_value,
         "--timeout", str(args.timeout),
         "--artifacts", str(artifacts),
     ]
@@ -141,6 +142,7 @@ def adb(args, port, serial, timeout):
 def run_emulator(args):
     artifacts = Path(args.artifacts or (REPO / ".cache/cts/emulator" / args.module))
     artifacts.mkdir(parents=True, exist_ok=True)
+    filter_key, filter_value = ("class", ",".join(args.classes)) if args.classes else ("package", args.package)
     apks = ([args.app] if args.app else []) + [args.apk] + list(args.extra_apk)
     for apk in apks:
         rc, stdout, stderr = adb(["install", "-r", "-t", apk], args.adb_port, args.serial, 180)
@@ -152,7 +154,7 @@ def run_emulator(args):
     started = time.time()
     try:
         rc, stdout, stderr = adb(
-            ["shell", "am", "instrument", "-w", "-r", "-e", "package", args.package, runner],
+            ["shell", "am", "instrument", "-w", "-r", "-e", filter_key, filter_value, runner],
             args.adb_port, args.serial, args.timeout + 30)
     except subprocess.TimeoutExpired as exc:
         stdout = (exc.stdout or b"").decode("utf-8", "replace")
@@ -184,6 +186,7 @@ def main():
     parser.add_argument("--apk", required=True)
     parser.add_argument("--app")
     parser.add_argument("--package", required=True)
+    parser.add_argument("--class", dest="classes", action="append", default=[])
     parser.add_argument("--runner")
     parser.add_argument("--extra-apk", action="append", default=[])
     parser.add_argument("--timeout", type=int, default=570)
