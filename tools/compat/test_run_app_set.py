@@ -1002,6 +1002,57 @@ class WebViewPixelHonestyTest(unittest.TestCase):
         self.assertEqual(result[0], "degraded")
         self.assertIn(result[1], ("BLANK_WEBVIEW", "WEBVIEW_UNVERIFIED"))
 
+    def test_earlier_sibling_leaf_does_not_mask_webview(self):
+        tree = {"result": {"tree": {"nodes": [{
+            "class": "android.widget.FrameLayout", "bounds": "[0,0][300,400]",
+            "visible": True, "text": "", "children": [
+                {"class": "ky5", "bounds": "[0,0][300,400]", "visible": True,
+                 "text": "", "clickable": False, "children": []},
+                {"class": "android.widget.FrameLayout", "bounds": "[0,0][300,400]",
+                 "visible": True, "text": "", "children": [{
+                     "class": "android.webkit.WebView", "webview": True,
+                     "bounds": "[0,0][300,400]", "visible": True, "text": "",
+                     "children": [{
+                         "class": "android.widget.TextView", "virtual": True,
+                         "bounds": "[20,20][140,140]", "visible": True,
+                         "text": "Sparse note", "children": [],
+                     }],
+                 }]},
+            ],
+        }]}}}
+        nodes = mod.tree_nodes(tree)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "earlier-sibling.png"
+            write_three_band_png(path, 300, 400, rect=(20, 20, 140, 140))
+            self.assertIsNone(mod.blank_webview_outcome(nodes, path))
+
+    def test_later_sibling_leaf_masks_webview(self):
+        tree = {"result": {"tree": {"nodes": [{
+            "class": "android.widget.FrameLayout", "bounds": "[0,0][300,400]",
+            "visible": True, "text": "", "children": [
+                {"class": "android.widget.FrameLayout", "bounds": "[0,0][300,400]",
+                 "visible": True, "text": "", "children": [{
+                     "class": "android.webkit.WebView", "webview": True,
+                     "bounds": "[0,0][300,400]", "visible": True, "text": "",
+                     "children": [{
+                         "class": "android.widget.TextView", "virtual": True,
+                         "bounds": "[20,20][140,140]", "visible": True,
+                         "text": "Sparse note", "children": [],
+                     }],
+                 }]},
+                {"class": "android.widget.ProgressBar", "bounds": "[10,10][150,150]",
+                 "visible": True, "text": "", "clickable": False, "children": []},
+            ],
+        }]}}}
+        nodes = mod.tree_nodes(tree)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "later-sibling.png"
+            write_three_band_png(path, 300, 400, rect=(20, 20, 140, 140))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertIsNotNone(result)
+        self.assertEqual(result[0], "degraded")
+        self.assertIn(result[1], ("BLANK_WEBVIEW", "WEBVIEW_UNVERIFIED"))
+
     def test_shaded_perimeter_with_masked_page_text_is_blank(self):
         tree = {"result": {"tree": {"nodes": [{
             "class": "android.webkit.WebView", "webview": True,

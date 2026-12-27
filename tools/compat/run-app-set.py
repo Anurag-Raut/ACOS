@@ -600,6 +600,24 @@ def _webview_owner(nodes, index):
     return None
 
 
+def _painted_after(nodes, other_index, index):
+    """Return True when `other_index` is drawn after `index` in the same window.
+
+    Pre-order tree order is draw order: a node after `index` is either a descendant
+    or in a later sibling subtree. Nodes in other windows follow window z.
+    """
+    other = nodes[other_index]
+    node = nodes[index]
+    other_window = other.get("_window")
+    node_window = node.get("_window")
+    if other_window is not None and node_window is not None:
+        if other_window[0] != node_window[0]:
+            return other_window[0] > node_window[0]
+    if other.get("window_id") != node.get("window_id"):
+        return True
+    return other_index > index
+
+
 def _node_visible(node):
     return node.get("visible") is not False and node.get("occluded") is not True
 
@@ -1017,6 +1035,9 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_win
                 "WebView present but no unoccluded on-screen region was checked")
             continue
         ancestors = _ancestors(nodes, index)
+        has_parents = any(
+            isinstance(other, dict) and other.get("_parent") is not None
+            for other in nodes)
         # Only nodes that paint their own content are masks. A layout container is not:
         # a tree has many transparent ones over a painted page. Its background can still
         # paint over part of the page, so page text there is not evidence.
@@ -1028,6 +1049,8 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_win
             if other_index in ancestors:
                 continue
             if other.get("virtual") is True and owners.get(other_index) == index:
+                continue
+            if has_parents and not _painted_after(nodes, other_index, index):
                 continue
             other_rect = node_bounds(other)
             if other_rect is not None:
