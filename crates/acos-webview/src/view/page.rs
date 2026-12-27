@@ -310,6 +310,36 @@ const DAMAGE_SHIM_SOURCE: &str = r#"
 })();
 "#;
 
+const TITLE_SHIM_SOURCE: &str = r#"
+(() => {
+  if (window.__acosTitleWatch) return;
+  let last = null;
+  const send = () => {
+    const title = document.title || '';
+    if (title === last) return;
+    last = title;
+    if (typeof window.__acos_webapi === 'function') {
+      try {
+        window.__acos_webapi(JSON.stringify({
+          kind: 'title', title, main: window.top === window,
+        }));
+      } catch (e) {}
+    }
+  };
+  const watch = () => {
+    if (document.documentElement) {
+      new MutationObserver(send).observe(document, {
+        subtree: true, childList: true, characterData: true,
+      });
+      send();
+    }
+  };
+  Object.defineProperty(window, '__acosTitleWatch', { value: true });
+  if (document.documentElement) watch();
+  else window.addEventListener('DOMContentLoaded', watch, { once: true });
+})();
+"#;
+
 const TIMERS_PAUSED_SOURCE: &str = "if (typeof window.__acosSetTimersPaused === 'function') window.__acosSetTimersPaused(true);";
 const TIMERS_RESUMED_SOURCE: &str = "if (typeof window.__acosSetTimersPaused === 'function') window.__acosSetTimersPaused(false);";
 const TIMERS_CALL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1022,6 +1052,7 @@ impl View {
         for source in [
             TIMERS_SHIM_SOURCE,
             DAMAGE_SHIM_SOURCE,
+            TITLE_SHIM_SOURCE,
             GEOLOCATION_SHIM_SOURCE,
             PERMISSION_SHIM_SOURCE,
             FULLSCREEN_SHIM_SOURCE,

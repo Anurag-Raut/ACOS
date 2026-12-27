@@ -165,6 +165,7 @@ public final class WebViewChromiumCore {
     private volatile boolean mCreated;
     private volatile int mProgress;
     private volatile boolean mPageStarted;
+    private volatile WebViewClient mPageStartedClient;
     /** What `getUrl()` says for the documents of `loadDataWithBaseURL`, by base URL. */
     private final Map<String, String> mHistoryUrls = new java.util.concurrent.ConcurrentHashMap<>();
     /** The same for a document without a base URL, which the engine shows as `data:`. */
@@ -837,6 +838,21 @@ public final class WebViewChromiumCore {
         return settings;
     }
 
+    private static boolean isWebViewScheme(String scheme) {
+        switch (scheme.toLowerCase(java.util.Locale.ROOT)) {
+            case "http":
+            case "https":
+            case "file":
+            case "content":
+            case "data":
+            case "about":
+            case "blob":
+                return true;
+            default:
+                return false;
+        }
+    }
+
     private static boolean isCancelledAdoption(Exception e) {
         return e instanceof AcosWebViewTransport.TransportException
                 && "NO_VIEW".equals(((AcosWebViewTransport.TransportException) e).code);
@@ -1364,6 +1380,17 @@ public final class WebViewChromiumCore {
         }
         if (url.regionMatches(true, 0, "javascript:", 0, "javascript:".length())) {
             evaluateJavascript(Uri.decode(url.substring("javascript:".length())), null);
+            return;
+        }
+        int schemeEnd = url.indexOf(':');
+        if (schemeEnd > 0 && !isWebViewScheme(url.substring(0, schemeEnd))) {
+            mUrl = url;
+            mUi.post(() -> {
+                if (!mCreated) {
+                    ensureCreated();
+                }
+                mEvents.failed(url, "ERR_UNKNOWN_URL_SCHEME", false);
+            });
             return;
         }
         if (!mCreated) {
@@ -4564,6 +4591,7 @@ public final class WebViewChromiumCore {
         /** The new document is in place: stock reports the start of a page at its commit. */
         private void started(WebViewClient client, String url) {
             mPageStarted = true;
+            mPageStartedClient = client;
             if (client != null) {
                 postIfCreated(() -> client.onPageStarted(mWebView, callbackUrl(url), null));
             }
@@ -4572,11 +4600,12 @@ public final class WebViewChromiumCore {
         /** The error page of a failed load starts and finishes too, as on Android. */
         private void failed(String url, String message, boolean aborted) {
             final WebViewClient client = mClient;
-            if (!aborted && !mPageStarted) {
+            if (!aborted && (!mPageStarted || mPageStartedClient != client)) {
                 progress(10);
                 started(client, url);
             }
             mPageStarted = false;
+            mPageStartedClient = null;
             progress(100);
             if (client != null) {
                 postIfCreated(() -> {
@@ -4647,6 +4676,7 @@ public final class WebViewChromiumCore {
                     title(event.optString("title", mTitle));
                     progress(100);
                     mPageStarted = false;
+                    mPageStartedClient = null;
                     inBackground("view.zoom", WebViewChromiumCore.this::applyInitialScale);
                     final WebViewClient client = mClient;
                     if (client != null) {
@@ -4661,6 +4691,10 @@ public final class WebViewChromiumCore {
                     failed(event.optString("url", mUrl),
                             event.optString("message", "navigation failed"),
                             "ERR_ABORTED".equals(event.optString("code", "")));
+                    break;
+                }
+                case "title.changed": {
+                    title(event.optString("title", mTitle));
                     break;
                 }
                 case "navigation.routeChanged": {

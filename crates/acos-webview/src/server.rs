@@ -2044,6 +2044,15 @@ impl Conn {
                             );
                         }
                     }
+                    "title" => {
+                        if payload["main"].as_bool() == Some(true) {
+                            let title = payload["title"].as_str().unwrap_or("").to_string();
+                            self.send_event(
+                                "title.changed",
+                                json!({"view": view.id, "title": title}),
+                            );
+                        }
+                    }
                     "damage" => self.nudge_render(&view, "damage"),
                     "fullscreen.enter" => {
                         self.send_event("fullscreen.enter", json!({"view": view.id}));
@@ -2352,7 +2361,7 @@ impl Conn {
                         method,
                         resource_type,
                         frame_id,
-                        headers,
+                        mut headers,
                         post_data,
                         is_asset,
                         is_redirect,
@@ -2371,7 +2380,15 @@ impl Conn {
                                 let _ = view.continue_main_request(&request_id, &headers, &request);
                                 continue;
                             }
-                            Some(MainAnswer::Continue(request)) => main_request = Some(request),
+                            Some(MainAnswer::Continue(request)) => {
+                                if let Some(obj) = headers.as_object_mut() {
+                                    for (name, value) in &request.headers {
+                                        obj.retain(|key, _| !key.eq_ignore_ascii_case(name));
+                                        obj.insert(name.clone(), json!(value));
+                                    }
+                                }
+                                main_request = Some(request);
+                            }
                             None => {}
                         }
                         if view.mixed_content_blocked(&url, &resource_type, &frame_id) {
