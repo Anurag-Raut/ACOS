@@ -35,4 +35,28 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:text="@string/btn_system" />
+
+    <Button
+        android:id="@+id/btn_fr_ar"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="@string/btn_fr_ar" />
+
+    <Button
+        android:id="@+id/btn_fr_de"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="@string/btn_fr_de" />
+
+    <Button
+        android:id="@+id/btn_ar_de"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="@string/btn_ar_de" />
+
+    <Button
+        android:id="@+id/btn_config"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="@string/btn_config" />
 </LinearLayout>

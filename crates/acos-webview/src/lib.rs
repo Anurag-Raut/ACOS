@@ -30,12 +30,15 @@ pub mod engine;
 pub mod error;
 pub mod fair;
 pub mod gate;
+pub mod netpolicy;
+pub mod proxy;
 pub mod sandbox;
 pub mod server;
 pub mod view;
 pub mod wire;
 
 pub use broker::{Broker, BrokerConfig, EngineVersion, Session};
+pub use netpolicy::{host_blocked, NetworkMode, NetworkPolicy};
 pub use cdp::{CdpClient, CdpError};
 pub use engine::{EngineCache, ENGINE_URL, ENGINE_VERSION, ENGINE_ZIP_SHA256};
 pub use error::{Error, Result};

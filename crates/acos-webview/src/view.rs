@@ -147,6 +147,23 @@ fn is_restricting_document(url: &str) -> bool {
     url.starts_with("https://") || url.starts_with("wss://")
 }
 
+fn host_of_url(url: &str) -> String {
+    let rest = url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(url);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+    if let Some(v6) = authority.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("").to_string()
+    } else {
+        authority.split(':').next().unwrap_or("").to_string()
+    }
+}
+
 fn mixed_content_blocked_by(
     mode: i64,
     url: &str,
@@ -1774,6 +1791,34 @@ impl NavState {
                 .expect("nav idle wait");
             g = next;
         }
+    }
+
+    fn pending_display_url(&self, cdp_id: u64) -> Option<String> {
+        let g = self.inner.lock().expect("nav");
+        let call = g.call.as_ref().filter(|call| call.cdp_id == cdp_id)?;
+        Some(effective_url(
+            &call.requested_url,
+            call.base_override.as_deref(),
+        ))
+    }
+
+    fn attempt_display_url(&self, frame_id: Option<&str>, loader_id: Option<&str>) -> Option<String> {
+        let g = self.inner.lock().expect("nav");
+        if let Some(frame) = frame_id.filter(|id| !id.is_empty()) {
+            if g.main_frame
+                .as_deref()
+                .is_some_and(|main| main != frame)
+            {
+                return None;
+            }
+        }
+        let attempt = g.attempt.as_ref()?;
+        if let Some(loader) = loader_id.filter(|id| !id.is_empty()) {
+            if attempt.loader_id != loader && !same_loader(&attempt.loader_id, loader) {
+                return None;
+            }
+        }
+        Some(attempted_url(attempt))
     }
 
     fn on_reply(
@@ -5154,9 +5199,12 @@ impl View {
     // --- v1.1: visibility, settings, engine scroll -------------------------
 
     /// `view.setVisibility`: the provider stops pulling frames while hidden.
-    /// `Page.setWebLifecycleState` frozen/active is not used because the pinned
-    /// engine leaves its compositor stuck after the transition (measured: Joplin's
-    /// startup hide/show blanked every later frame).
+    /// The pinned headless shell has no command that changes page visibility:
+    /// `Page.setWebLifecycleState` accepts only `frozen`/`active`, leaves
+    /// `document.visibilityState` `visible` and timers running, and leaves the
+    /// compositor stuck after the transition (measured: Joplin's startup
+    /// hide/show blanked every later frame); focus and target options change
+    /// focus only.
     pub fn set_visibility(&self, visible: bool, window_visible: bool) -> Result<()> {
         let _ = (visible, window_visible);
         Ok(())
@@ -6737,7 +6785,9 @@ impl View {
                 }
                 QueueItem::Ordered(reply) => {
                     let id = reply.id;
+                    let command = reply.command.clone();
                     let outcome = reply.take_outcome();
+                    let outcome = self.translate_navigation_outcome(id, &command, outcome);
                     let effects = self.nav.on_reply(id, outcome, Instant::now());
                     out.extend(self.apply_nav_effects(effects));
                 }
@@ -6973,10 +7023,17 @@ impl View {
                 Vec::new()
             }
             "Page.loadingFailed" => {
+                let frame_id = p.get("frameId").and_then(Value::as_str);
+                let loader_id = p.get("loaderId").and_then(Value::as_str);
+                let raw = p["errorText"].as_str().unwrap_or("load failed");
+                let error_text = match self.nav.attempt_display_url(frame_id, loader_id) {
+                    Some(url) => self.network_error_text(&url, raw),
+                    None => raw.to_string(),
+                };
                 let effects = self.nav.on_loading_failed(
-                    p.get("frameId").and_then(Value::as_str),
-                    p.get("loaderId").and_then(Value::as_str),
-                    p["errorText"].as_str().unwrap_or("load failed"),
+                    frame_id,
+                    loader_id,
+                    &error_text,
                     p["canceled"].as_bool().unwrap_or(false),
                     now,
                 );

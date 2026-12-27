@@ -1353,17 +1353,23 @@ public final class LaunchMain {
         long done;
         long failed;
         String error = "";
+        int layoutDirection = -1;
+
+        void finish(String name, String detail, String failure) {
+            finish(name, detail, failure, -1);
+        }
 
         /**
          * Count one finished LOCALE, DENSITY or THEME command (`error` null on success),
          * print its `<name>-done`/`<name>-failed` mark and wake the probe, whose
          * next sample carries the counters to the host as the acknowledgement.
          */
-        void finish(String name, String detail, String failure) {
+        void finish(String name, String detail, String failure, int layoutDirection) {
             synchronized (this) {
                 done++;
                 if (failure != null) failed++;
                 error = failure == null ? "" : failure;
+                this.layoutDirection = layoutDirection;
             }
             System.out.println("ACOSLAUNCH MARK " + name + (failure == null ? "-done " : "-failed ")
                     + detail + (failure == null ? "" : " " + failure));
@@ -1378,7 +1384,9 @@ public final class LaunchMain {
 
         synchronized String json() {
             return "{\"done\":" + done + ",\"failed\":" + failed
-                    + ",\"error\":\"" + jesc(error) + "\"}";
+                    + ",\"error\":\"" + jesc(error) + "\""
+                    + (layoutDirection >= 0 ? ",\"layout_direction\":" + layoutDirection : "")
+                    + "}";
         }
     }
 
@@ -3245,14 +3253,14 @@ public final class LaunchMain {
         return activity;
     }
 
-    static void finishLocale(String locale, boolean relaunch, String rung, int handled) {
+    static void finishLocale(String locale, boolean rtl, boolean relaunch, String rung, int handled) {
         Object activity = forceRelayoutAndProbe("locale");
         System.out.println("ACOSLAUNCH MARK locale locale=" + locale
-                + " layout_direction=" + (localeIsRtl(locale) ? 1 : 0)
+                + " layout_direction=" + (rtl ? 1 : 0)
                 + " relaunch=" + relaunch + " via=" + rung
                 + " handled=0x" + Integer.toHexString(handled)
                 + " activity=" + (activity == null ? "<none>" : activity.getClass().getName()));
-        sLocaleCmd.finish("locale", "locale=" + locale, null);
+        sLocaleCmd.finish("locale", "locale=" + locale, null, rtl ? 1 : 0);
     }
 
     static void finishDensity(int dpi, boolean relaunch, String rung, int handled) {
@@ -3292,22 +3300,25 @@ public final class LaunchMain {
         try {
             Object thread = sThread;
             if (thread == null) throw new IllegalStateException("no ActivityThread");
+            final String resolved = resolveLocaleTags(tag, thread);
+            final boolean rtl = localeIsRtl(resolved);
             Configuration current = currentGlobalConfiguration(thread);
-            android.os.LocaleList targetList = android.os.LocaleList.forLanguageTags(tag);
+            android.os.LocaleList targetList = android.os.LocaleList.forLanguageTags(resolved);
             String currentTags = current.getLocales().toLanguageTags();
             String targetTags = targetList.toLanguageTags();
             if (currentTags.equals(targetTags)) {
-                sLocale = tag;
+                sLocale = resolved;
                 final String fTag = tag;
+                final boolean fRtl = rtl;
                 new android.os.Handler(Looper.getMainLooper()).post(new Runnable() {
                     @Override
                     public void run() {
-                        finishLocale(fTag, false, "noop", 0);
+                        finishLocale(fTag, fRtl, false, "noop", 0);
                     }
                 });
                 return;
             }
-            sLocale = tag;
+            sLocale = resolved;
             Configuration cfg = new Configuration(current);
             cfg.setLocales(targetList);
             setFieldForce(Configuration.class, cfg, "userSetLocale", Boolean.TRUE);
@@ -3318,13 +3329,14 @@ public final class LaunchMain {
             LiveConfigResult result = dispatchLiveConfiguration(thread, cfg, delta,
                     LOCALE_CHANGE_BITS);
             final String fTag = tag;
+            final boolean fRtl = rtl;
             final boolean fRelaunch = result.relaunch;
             final String fRung = result.rung;
             final int fHandled = result.handled;
             new android.os.Handler(Looper.getMainLooper()).post(new Runnable() {
                 @Override
                 public void run() {
-                    finishLocale(fTag, fRelaunch, fRung, fHandled);
+                    finishLocale(fTag, fRtl, fRelaunch, fRung, fHandled);
                 }
             });
         } catch (Throwable t) {
@@ -9264,6 +9276,95 @@ public final class LaunchMain {
         return (int) Math.round(px * 160.0 / (double) DENSITY_DPI);
     }
 
+    static String[] sAppAvailableLocales;
+    static boolean sAppLocalesQueried;
+
+    static android.content.res.Resources appResourcesForLocale(Object thread) {
+        try {
+            Object act = thread == null ? null : resumedActivity(thread);
+            if (act != null) {
+                Object r = act.getClass().getMethod("getResources").invoke(act);
+                if (r instanceof android.content.res.Resources) {
+                    return (android.content.res.Resources) r;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            Object app = thread == null ? null : get(thread, "mInitialApplication");
+            if (app instanceof android.content.Context) {
+                return ((android.content.Context) app).getResources();
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    static boolean isPseudoLocalesOnly(String[] locales) {
+        if (locales == null) return true;
+        try {
+            java.lang.reflect.Method m = android.os.LocaleList.class
+                    .getMethod("isPseudoLocalesOnly", String[].class);
+            Object out = m.invoke(null, (Object) locales);
+            if (out instanceof Boolean) return (Boolean) out;
+        } catch (Throwable ignored) {
+        }
+        for (String tag : locales) {
+            if (tag != null && !tag.isEmpty() && !"en-XA".equals(tag) && !"ar-XB".equals(tag)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static String[] appAvailableLocales(Object thread) {
+        if (sAppLocalesQueried) return sAppAvailableLocales;
+        android.content.res.Resources res = appResourcesForLocale(thread);
+        if (res == null) return null;
+        String[] available = null;
+        try {
+            java.lang.reflect.Method m = android.content.res.AssetManager.class
+                    .getMethod("getNonSystemLocales");
+            available = (String[]) m.invoke(res.getAssets());
+        } catch (Throwable ignored) {
+        }
+        if (isPseudoLocalesOnly(available)) {
+            try {
+                java.lang.reflect.Method m = android.content.res.AssetManager.class
+                        .getMethod("getLocales");
+                available = (String[]) m.invoke(res.getAssets());
+            } catch (Throwable ignored) {
+                available = null;
+            }
+            if (isPseudoLocalesOnly(available)) available = null;
+        }
+        sAppAvailableLocales = available;
+        sAppLocalesQueried = true;
+        return available;
+    }
+
+    static String resolveLocaleTags(String tags, Object thread) {
+        if (tags == null || tags.isEmpty()) return tags;
+        try {
+            android.os.LocaleList requested = android.os.LocaleList.forLanguageTags(tags);
+            if (requested.isEmpty() || requested.size() == 1) return tags;
+            String[] available = appAvailableLocales(thread);
+            if (available == null) return tags;
+            java.lang.reflect.Method match = android.os.LocaleList.class
+                    .getMethod("getFirstMatchWithEnglishSupported", String[].class);
+            Object best = match.invoke(requested, (Object) available);
+            if (!(best instanceof java.util.Locale)) return tags;
+            java.util.Locale bestLocale = (java.util.Locale) best;
+            if (bestLocale.equals(requested.get(0))) return tags;
+            java.util.Locale[] list = new java.util.Locale[requested.size() + 1];
+            list[0] = bestLocale;
+            for (int i = 0; i < requested.size(); i++) list[i + 1] = requested.get(i);
+            return new android.os.LocaleList(list).toLanguageTags();
+        } catch (Throwable ignored) {
+            return tags;
+        }
+    }
+
     static boolean localeIsRtl(String tag) {
         if (tag == null || tag.isEmpty()) return false;
         String first = tag.split(",")[0].trim();
@@ -9389,6 +9490,7 @@ public final class LaunchMain {
                 ? Configuration.ORIENTATION_LANDSCAPE
                 : Configuration.ORIENTATION_PORTRAIT;
         cfg.fontScale = 1.0f;
+        sLocale = resolveLocaleTags(sLocale, sThread);
         int computed = screenLayoutForDp(Math.max(wDp, hDp), Math.min(wDp, hDp),
                 localeIsRtl(sLocale));
         int layout = computed;

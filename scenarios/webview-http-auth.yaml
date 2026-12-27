@@ -24,7 +24,7 @@ capabilities:
 expectation: pass
 expectation_reason: >-
   Starts the fixture's local HTTP server through the dev_server step to serve 401 Basic auth challenges.
-needs_env: [metro]
+needs_env: [pasta, metro]
 budgets:
   memory_mib: 768
   wall_ms: 180000
@@ -34,7 +34,7 @@ steps:
       project: fixtures/apps/webview-probe
       node_modules: fixtures/apps/webview-probe/devserver
       port: 18081
-      expose_to_guest: false
+      expose_to_guest: true
       timeout_ms: 30000
   - launch:
       activity: dev.acos.fixtures.webviewapi/.MainActivity

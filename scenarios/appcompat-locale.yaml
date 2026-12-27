@@ -1,0 +1,95 @@
+version: 1
+name: appcompat-locale
+description: >-
+  AppCompat 1.7.0 AppCompatDelegate.setApplicationLocales on API 34 uses the
+  platform LocaleManager service: multi-tag app locale lists resolve the best
+  app-supported language and direction, survive reset task, follow system
+  LocaleList changes, and clear back to the system locale.
+app: fixtures/build/apps/appcompat-locale-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 180000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.appcompatlocale/.MainActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: status, text: {contains: "appc= plat= loc=en-US res=Hello dir=ltr"}}
+      timeout_ms: 15000
+
+  - assert_text:
+      selector: {id: message}
+      text: {exact: "Hello"}
+
+  - tap:
+      selector: {id: btn_cy_ar}
+
+  - wait_for:
+      selector: {id: status, text: {contains: "appc=cy,ar plat=cy,ar loc=ar,cy,en-US res=مرحبا dir=rtl"}}
+      timeout_ms: 15000
+
+  - assert_text:
+      selector: {id: message}
+      text: {exact: "مرحبا"}
+
+  - tap:
+      selector: {id: btn_cy_de}
+
+  - wait_for:
+      selector: {id: status, text: {contains: "appc=cy,de plat=cy,de loc=de,cy,en-US res=Hallo dir=ltr"}}
+      timeout_ms: 15000
+
+  - assert_text:
+      selector: {id: message}
+      text: {exact: "Hallo"}
+
+  - reset:
+      scope: task
+
+  - wait_for:
+      selector: {id: status, text: {contains: "appc=cy,de plat=cy,de loc=de,cy,en-US res=Hallo dir=ltr"}}
+      timeout_ms: 15000
+
+  - assert_text:
+      selector: {id: message}
+      text: {exact: "Hallo"}
+
+  - tap:
+      selector: {id: btn_de}
+
+  - wait_for:
+      selector: {id: status, text: {contains: "appc=de plat=de loc=de,en-US res=Hallo dir=ltr"}}
+      timeout_ms: 15000
+
+  - set_locale:
+      locale: fr-FR
+
+  - wait_for:
+      selector: {id: status, text: {contains: "appc=de plat=de loc=de,fr-FR res=Hallo dir=ltr"}}
+      timeout_ms: 15000
+
+  - tap:
+      selector: {id: btn_system}
+
+  - wait_for:
+      selector: {id: status, text: {contains: "appc= plat= loc=fr-FR res=Hello dir=ltr"}}
+      timeout_ms: 15000
+
+  - assert_text:
+      selector: {id: message}
+      text: {exact: "Hello"}
+
+  - assert_log:
+      tag: AcosAppCompatLocale
+      since_previous_step: false
+      patterns:
+        - "tap=cy,ar"
+        - "state appc=cy,ar plat=cy,ar loc=ar,cy,en-US res=مرحبا dir=rtl"
+        - "state appc=cy,de plat=cy,de loc=de,cy,en-US res=Hallo dir=ltr"
+
+  - assert_no_crash: {}

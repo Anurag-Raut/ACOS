@@ -558,6 +558,58 @@ fn auto_network_spec(
     Some(spec)
 }
 
+fn apk_resource_locales(paths: &[PathBuf]) -> Vec<String> {
+    let mut locales = Vec::new();
+    for path in paths {
+        let Ok(apk) = acos_apk::Apk::open(path) else {
+            continue;
+        };
+        let Ok(Some(table)) = apk.resources() else {
+            continue;
+        };
+        for tag in table.locale_tags() {
+            if !locales.contains(&tag) {
+                locales.push(tag);
+            }
+        }
+    }
+    locales
+}
+
+fn webview_network_policy(
+    specs: &[acos_services::module::ModuleSpec],
+) -> acos_webview::NetworkPolicy {
+    use acos_webview::{NetworkMode, NetworkPolicy};
+    let mode = if network_real_requested(specs) {
+        NetworkMode::Real
+    } else {
+        NetworkMode::Off
+    };
+    let mut block = Vec::new();
+    for spec in specs {
+        if spec.id != acos_services::modules::network::MODULE_ID {
+            continue;
+        }
+        if let Ok(rules) = acos_services::modules::network::parse_config(&spec.config) {
+            for rule in rules {
+                if !block.contains(&rule) {
+                    block.push(rule);
+                }
+            }
+        }
+    }
+    NetworkPolicy {
+        mode,
+        block,
+        egress: None,
+        netd_socket: None,
+        session: None,
+        dns: None,
+        guest_pid: None,
+        egress_bin: None,
+    }
+}
+
 fn network_unavailable_reason(zygote: bool) -> Option<String> {
     if zygote {
         return Some("the persistent Host Zygote has no network".to_string());
@@ -2584,12 +2636,17 @@ pub(crate) fn launch_session(
     // pays a socket node and a thread — measured, not assumed
     // (`results/handoff/WV5b/REPORT.md` §3). WV8: and a session without the
     // module pays nothing at all: the gate is the module's.
+    let webview_network = webview_real.then(|| webview_network_policy(&module_specs));
     let webview_gate = if webview_real {
-        crate::webview_socket::start_gate(
+        let gate = crate::webview_socket::start_gate(
             &webview_socket_dir,
             run.path(),
             Some(out.join("unsupported.jsonl")),
-        )?
+        )?;
+        if let (Some(gate), Some(policy)) = (&gate, &webview_network) {
+            gate.set_pending_network(Some(policy.clone()));
+        }
+        gate
     } else {
         None
     };
@@ -3401,6 +3458,17 @@ pub(crate) fn launch_session(
     };
     let (peer_host, live, peer_registry, primary_uid, primary_internet, session_has_home) =
         live_handles;
+    {
+        let mut primary_apks = vec![opts.apk.clone()];
+        primary_apks.extend(opts.split_apks.iter().cloned());
+        let mut wms = live.wms.lock().unwrap_or_else(|e| e.into_inner());
+        wms.set_app_supported_locales(&package, apk_resource_locales(&primary_apks));
+        for extra in &extras {
+            let mut paths = vec![extra.staged.clone()];
+            paths.extend(extra.splits.iter().map(|(path, _)| path.clone()));
+            wms.set_app_supported_locales(&extra.package, apk_resource_locales(&paths));
+        }
+    }
     let permission_store = peer_host.permission_store();
     if let Some(permissions) = permission_store.as_ref() {
         if app_data_from_env.is_some() {
@@ -4841,6 +4909,17 @@ pub(crate) fn launch_session(
         pid
     };
     crate::stage("guest-spawned");
+    if let (Some(gate), Some(policy)) = (&webview_gate, &webview_network) {
+        let mut policy = policy.clone();
+        policy.netd_socket = Some(acos_netd::client::socket_path());
+        policy.session = net_session_id
+            .as_deref()
+            .map(crate::spike_net::net_session_name);
+        policy.dns = Some(sockets.0.join("dnsproxyd"));
+        policy.guest_pid = u32::try_from(guest_pid).ok();
+        policy.egress_bin = Some(PathBuf::from(crate::spike_net::netd_bin()));
+        gate.set_network(Some(policy));
+    }
     // Bounded capture (R1): a guest that loops on printf costs at most the cap.
     let cap = stream_cap_from_env();
     let (otx, orx) = mpsc::channel::<(u8, TailBuffer)>();
@@ -5837,6 +5916,7 @@ struct GuestCmdCounters {
     done: u64,
     failed: u64,
     error: String,
+    layout_direction: Option<i64>,
 }
 
 impl GuestCmdCounters {
@@ -5849,6 +5929,7 @@ impl GuestCmdCounters {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string(),
+            layout_direction: value.get("layout_direction").and_then(|v| v.as_i64()),
         })
     }
 }
@@ -16495,6 +16576,11 @@ fn interactive_serve(
                 match outcome {
                     Ok(sample) => {
                         let activity = sample.activity.clone();
+                        let rtl = sample
+                            .locale_cmd
+                            .as_ref()
+                            .and_then(|c| c.layout_direction)
+                            .map_or(rtl, |d| d != 0);
                         let broadcast =
                             control.submit(serde_json::json!({"op": "locale_changed"}), Duration::from_secs(10));
                         let broadcast_ok = match &broadcast {

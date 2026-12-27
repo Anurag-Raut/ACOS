@@ -536,6 +536,8 @@ if [ -n "${ACOS_APP_ONLY:-}" ]; then
             build_media_playback_probe targeted
         elif [ "$app" = "camerax-probe" ]; then
             "$ROOT/tools/build/build-camerax-probe.sh"
+        elif [ "$app" = "appcompat-locale-probe" ]; then
+            "$ROOT/tools/build/build-appcompat-probe.sh"
         elif [ "$app" = "compose-layer-probe" ]; then
             "$ROOT/tools/build/build-compose-layer-probe.sh"
         elif [ "$app" = "time-probe" ]; then
@@ -734,6 +736,13 @@ elif [ -z "${ACOS_BUILD_ONLY:-}" ] && [ -d "$ROOT/.cache/maven-camerax" ]; then
     "$ROOT/tools/build/build-camerax-probe.sh"
 elif [ -z "${ACOS_BUILD_ONLY:-}" ]; then
     echo "build-apps: skipping camerax-probe (.cache/maven-camerax not present; run tools/fetch/fetch-camerax-deps.sh)"
+fi
+if [ "${ACOS_BUILD_ONLY:-}" = "appcompat-locale-probe" ]; then
+    "$ROOT/tools/build/build-appcompat-probe.sh"
+elif [ -z "${ACOS_BUILD_ONLY:-}" ] && [ -d "$ROOT/.cache/maven-appcompat" ]; then
+    "$ROOT/tools/build/build-appcompat-probe.sh"
+elif [ -z "${ACOS_BUILD_ONLY:-}" ]; then
+    echo "build-apps: skipping appcompat-locale-probe (.cache/maven-appcompat not present; run tools/fetch/fetch-appcompat-deps.sh)"
 fi
 if [ "${ACOS_BUILD_ONLY:-}" = "compose-layer-probe" ]; then
     "$ROOT/tools/build/build-compose-layer-probe.sh"
