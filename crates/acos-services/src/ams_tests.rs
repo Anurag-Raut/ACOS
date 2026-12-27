@@ -5637,3 +5637,27 @@
         assert!(state.ordered_broadcasts.is_empty());
         assert!(state.pending_ordered_broadcasts.is_empty());
     }
+
+#[test]
+fn service_process_name_keeps_the_declared_secondary_process() {
+    let mut db = ManifestDb::new();
+    db.service_processes.insert(
+        ("pkg".into(), "pkg.Remote".into()),
+        ("pkg:remote".into(), false),
+    );
+    db.service_processes.insert(
+        ("pkg".into(), "pkg.Isolated".into()),
+        ("pkg:iso".into(), true),
+    );
+    db.service_processes.insert(
+        ("pkg".into(), "pkg.Local".into()),
+        ("pkg".into(), false),
+    );
+    assert_eq!(db.service_process_name("pkg", "pkg.Remote"), "pkg:remote");
+    assert_eq!(
+        db.service_process_name("pkg", "pkg.Isolated"),
+        "pkg:iso:pkg.Isolated"
+    );
+    assert_eq!(db.service_process_name("pkg", "pkg.Local"), "pkg");
+    assert_eq!(db.service_process_name("pkg", "pkg.Unknown"), "pkg");
+}

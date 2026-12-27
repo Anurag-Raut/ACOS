@@ -1665,15 +1665,49 @@ fn isolated_service_specs(
     specs
 }
 
-fn provider_process_specs(
+fn service_process_specs(
     base: &SecondarySpec,
-    providers: &[acos_services::pms::ProviderInfo],
+    services: &[acos_services::pms::ServiceInfo],
+    seen: &mut Vec<String>,
     next_tag: &mut u32,
     run_root_base: &Path,
     out_base: &Path,
 ) -> Vec<SecondarySpec> {
     let mut specs = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
+    for service in services {
+        if service.flags & acos_services::pms::FLAG_ISOLATED_PROCESS != 0
+            || service.process_name == base.package
+            || seen.contains(&service.process_name)
+        {
+            continue;
+        }
+        seen.push(service.process_name.clone());
+        let tag = *next_tag;
+        *next_tag += 1;
+        let mut spec = base.clone();
+        spec.tag = tag;
+        spec.instance = 0;
+        spec.process_name = service.process_name.clone();
+        spec.kind = SpawnKind::Service;
+        spec.service = service.name.clone();
+        spec.activity = String::new();
+        spec.run_root = run_root_base.join("secondary").join(format!("tag-{tag}"));
+        spec.out_dir = out_base.join(format!("process-{tag}"));
+        let _ = fs::create_dir_all(&spec.out_dir);
+        specs.push(spec);
+    }
+    specs
+}
+
+fn provider_process_specs(
+    base: &SecondarySpec,
+    providers: &[acos_services::pms::ProviderInfo],
+    seen: &mut Vec<String>,
+    next_tag: &mut u32,
+    run_root_base: &Path,
+    out_base: &Path,
+) -> Vec<SecondarySpec> {
+    let mut specs = Vec::new();
     for provider in providers {
         if provider.process_name == base.package || seen.contains(&provider.process_name) {
             continue;
@@ -1931,13 +1965,21 @@ impl SecondaryPool {
     }
 
     /// Handle one spawn request. Idempotent: a package that is already running
-    /// gets no second process (the request is the *need*, not the spawn).
+    /// gets no second process (the request is the *need*, not the spawn). A
+    /// guest that closed its peer socket is in shutdown; wait for its child to
+    /// exit so the request respawns it instead of treating it as running.
     fn spawn(
         &mut self,
         request: &acos_services::ams::ProcessSpawnRequest,
         probe_state: &Arc<std::sync::Mutex<ProbeState>>,
         compositor: Arc<std::sync::Mutex<acos_services::surface_client::SurfaceState>>,
     ) {
+        // MPROC7: a guest that exited by itself may still sit in `guests` until
+        // the main loop's next reap. A bind that arrives right after the exit
+        // must respawn it, never mistake the dead child for a running process.
+        for record in self.reap(probe_state) {
+            self.records.push(record);
+        }
         // SYSUI2: the session's own app **is** a running process (`tag 0`). A
         // start of one of its Activities (the notification's content sender, an
         // app's own second Activity) records the launch and the peer delivers it
@@ -1959,16 +2001,32 @@ impl SecondaryPool {
             return;
         }
         if let Some(tag) = self.running_tag(&request.package, &request.process_name) {
-            self.records.push(serde_json::json!({
-                "package": request.package,
-                "process_name": request.process_name,
-                "component": request.component,
-                "reason": request.reason,
-                "tag": tag,
-                "spawned": false,
-                "note": "process already running",
-            }));
-            return;
+            let deadline = Instant::now() + Duration::from_millis(50);
+            while Instant::now() < deadline {
+                let alive = self
+                    .guests
+                    .get_mut(&tag)
+                    .is_some_and(|guest| matches!(guest.child.try_wait(), Ok(None)));
+                if !alive {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            for record in self.reap(probe_state) {
+                self.records.push(record);
+            }
+            if let Some(tag) = self.running_tag(&request.package, &request.process_name) {
+                self.records.push(serde_json::json!({
+                    "package": request.package,
+                    "process_name": request.process_name,
+                    "component": request.component,
+                    "reason": request.reason,
+                    "tag": tag,
+                    "spawned": false,
+                    "note": "process already running",
+                }));
+                return;
+            }
         }
         let spec = self
             .specs
@@ -4114,10 +4172,20 @@ pub(crate) fn launch_session(
             &out,
         ));
     }
+    let mut seen_process_names: Vec<String> = Vec::new();
     if let Some(state) = &installed {
+        secondary_specs.extend(service_process_specs(
+            &primary_base,
+            &state.primary().services,
+            &mut seen_process_names,
+            &mut next_isolated_tag,
+            run.path(),
+            &out,
+        ));
         secondary_specs.extend(provider_process_specs(
             &primary_base,
             &state.primary().providers,
+            &mut seen_process_names,
             &mut next_isolated_tag,
             run.path(),
             &out,
@@ -4137,9 +4205,18 @@ pub(crate) fn launch_session(
                 run.path(),
                 &out,
             ));
+            secondary_specs.extend(service_process_specs(
+                base,
+                &state.primary().services,
+                &mut seen_process_names,
+                &mut next_isolated_tag,
+                run.path(),
+                &out,
+            ));
             secondary_specs.extend(provider_process_specs(
                 base,
                 &state.primary().providers,
+                &mut seen_process_names,
                 &mut next_isolated_tag,
                 run.path(),
                 &out,

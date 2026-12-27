@@ -126,3 +126,60 @@ fn isolated_tags_skip_existing_extra_tags() {
     assert_ne!(specs[0].out_dir, specs[1].out_dir);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn non_isolated_service_process_gets_one_shared_secondary_spec() {
+    let root = scratch("service-process");
+    let base = base_spec(&root);
+    let mut first = service("dev.acos.fixtures.arm64probe.RemoteServiceA", 0);
+    first.process_name = "dev.acos.fixtures.arm64probe:remote".to_string();
+    let mut second = service("dev.acos.fixtures.arm64probe.RemoteServiceB", 0);
+    second.process_name = "dev.acos.fixtures.arm64probe:remote".to_string();
+    let mut local = service("dev.acos.fixtures.arm64probe.LocalService", 0);
+    local.process_name = "dev.acos.fixtures.arm64probe".to_string();
+    let mut isolated = service(
+        "dev.acos.fixtures.arm64probe.IsolatedService",
+        acos_services::pms::FLAG_ISOLATED_PROCESS,
+    );
+    isolated.process_name = "dev.acos.fixtures.arm64probe:isolated".to_string();
+    let provider = acos_services::pms::ProviderInfo {
+        name: "dev.acos.fixtures.arm64probe.RemoteProvider".into(),
+        package_name: "dev.acos.fixtures.arm64probe".into(),
+        authority: "dev.acos.fixtures.arm64probe.remote".into(),
+        process_name: "dev.acos.fixtures.arm64probe:remote".into(),
+        read_permission: String::new(),
+        write_permission: String::new(),
+        exported: false,
+        grant_uri_permissions: false,
+        init_order: 0,
+        meta_data: Vec::new(),
+    };
+    let mut seen = Vec::new();
+    let mut next_tag = 3;
+    let out_base = root.join("out");
+    let service_specs = service_process_specs(
+        &base,
+        &[first, second, local, isolated],
+        &mut seen,
+        &mut next_tag,
+        &root.join("run"),
+        &out_base,
+    );
+    let provider_specs = provider_process_specs(
+        &base,
+        &[provider],
+        &mut seen,
+        &mut next_tag,
+        &root.join("run"),
+        &out_base,
+    );
+    assert_eq!(service_specs.len(), 1);
+    assert_eq!(service_specs[0].process_name, "dev.acos.fixtures.arm64probe:remote");
+    assert_eq!(service_specs[0].tag, 3);
+    assert_eq!(service_specs[0].uid, base.uid);
+    assert_eq!(service_specs[0].kind, SpawnKind::Service);
+    assert_eq!(service_specs[0].service, "dev.acos.fixtures.arm64probe.RemoteServiceA");
+    assert!(provider_specs.is_empty(), "provider shares the service process");
+    assert_eq!(next_tag, 4);
+    let _ = fs::remove_dir_all(&root);
+}

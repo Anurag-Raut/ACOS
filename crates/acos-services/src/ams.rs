@@ -1461,7 +1461,8 @@ impl ManifestDb {
             .get(&(package.to_string(), class.to_string()))
         {
             Some((base, true)) => format!("{base}:{class}"),
-            Some((_, false)) | None => package.to_string(),
+            Some((base, false)) => base.clone(),
+            None => package.to_string(),
         }
     }
 
