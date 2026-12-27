@@ -136,10 +136,10 @@ step. If you launch with `ACOS_CACHE_DIR`, `ACOS_BOOT_IMAGE_CACHE` or
 
 The installer also validates the sysroot and prebuilds low-latency launch assets:
 
-* the framework jar must carry the v3 overlay (`acos-framework-overlay/v3`). An
+* the framework jar must carry the v4 overlay (`acos-framework-overlay/v4`). An
   older or stock `framework.jar` stops the install before the swap and tells you
   to run `tools/fetch/art-sysroot.sh --force` and reinstall. `acos doctor` and
-  `acos verify` report the same missing v3 overlay on an installed tree.
+  `acos verify` report the same missing v4 overlay on an installed tree.
   `tools/build/build-framework-overlay.sh --in <jar>` exits 3 when its input jar
   has an older overlay; it prints the command to restore the stock jar.
 * a sysroot LZ4 boot image without `format 2` is rebuilt during the install. A

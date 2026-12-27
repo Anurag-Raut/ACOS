@@ -3261,6 +3261,15 @@ impl ArtSession {
         self.cached.as_ref().map(|frame| frame.tree.clone())
     }
 
+    /// The windows of the bound tree whose effects are missing in the picture.
+    pub(crate) fn windows_with_lost_effects(&self) -> Vec<&acos_protocol::ui::WindowInfo> {
+        let Some(frame) = &self.cached else {
+            return Vec::new();
+        };
+        let windows = frame.tree.windows.iter();
+        windows.filter(|w| w.render_nodes == "lost").collect()
+    }
+
     /// Ensure a bound tree exists: reuse the last completed traversal, or take
     /// one now if the session has not completed any. Never invents a frame.
     pub(crate) fn ensure_bound_tree(&mut self) -> Result<UiTree, BackendError> {
@@ -6265,6 +6274,9 @@ impl ArtSession {
                 .is_some_and(|frame| frame.tree.windows.is_empty() && frame.tree.nodes.is_empty())
     }
 
+    /// Traverse until the content is stable or `timeout_ms` is spent. A last
+    /// traversal that the end of the budget cut short is a content timeout, not a
+    /// harness failure.
     fn content_settle_loop(
         &mut self,
         window: &mut acos_verify::settle::ContentProbeWindow,
@@ -6281,7 +6293,17 @@ impl ArtSession {
             let remaining = timeout_ms.saturating_sub(started.elapsed().as_millis() as u64);
             self.settle_timeout_ms = Some(remaining.clamp(50, 750));
             self.next_min_probe_seq = Some(window.next_floor());
-            self.request_tree_with("fast", false)?;
+            if let Err(error) = self.request_tree_with("fast", false) {
+                let spent = started.elapsed().as_millis() as u64 >= timeout_ms;
+                if spent && super::is_no_fresh_tree(&error) {
+                    return Err(self.content_timeout(
+                        window,
+                        started,
+                        acos_verify::settle::CONTENT_NOT_STABLE,
+                    ));
+                }
+                return Err(error);
+            }
             let probe_seq = self.last_reply_probe_seq;
             let tree = self.require_cached_tree()?;
             let signature = content_signature(&tree);

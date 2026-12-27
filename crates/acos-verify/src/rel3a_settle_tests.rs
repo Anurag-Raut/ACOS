@@ -78,6 +78,7 @@
                 overlay.label = "Overlay#1".to_string();
                 overlay.id = "ab12".to_string();
                 overlay.renderer_fallback = true;
+                overlay.render_nodes = "lost".to_string();
                 let mut main = acos_protocol::ui::WindowInfo::new(1);
                 main.label = "main".to_string();
                 tree.windows = vec![overlay, main];
@@ -322,6 +323,8 @@
             .iter()
             .filter(|n| n.starts_with("hardware_renderer_fallback:"))
             .collect();
+        let lost = verdict.notes.iter().filter(|n| n.starts_with("render_effect_lost:"));
+        assert_eq!(lost.count(), 1, "one note per window: {:?}", verdict.notes);
         assert_eq!(notes.len(), 1, "one note per window: {:?}", verdict.notes);
         assert!(
             notes[0].contains("package=dev.acos.fixtures.counter"),
@@ -345,7 +348,7 @@
             !clean
                 .notes
                 .iter()
-                .any(|n| n.contains("hardware_renderer_fallback")),
+                .any(|n| n.contains("hardware_renderer_fallback") || n.contains("render_effect_lost")),
             "{:?}",
             clean.notes
         );

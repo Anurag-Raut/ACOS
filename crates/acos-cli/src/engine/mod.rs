@@ -2059,6 +2059,11 @@ fn windows_from_json(value: &serde_json::Value) -> Vec<acos_protocol::ui::Window
             .get("hw_fallback")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        info.render_nodes = row
+            .get("render_nodes")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
         info.bounds = row
             .get("bounds")
             .and_then(|v| v.as_str())
@@ -4098,7 +4103,7 @@ mod engine_tests {
                 {"z":1,"window":"main","id":"bb","type":2,"focus":true,"touch":true,
                  "bounds":"[0,128][1080,2337]"},
                 {"z":2,"window":"Dialog#2","id":"cc","type":2,"focus":false,"touch":true,
-                 "bounds":"[28,976][1052,1489]"},
+                 "render_nodes":"replay","bounds":"[28,976][1052,1489]"},
             ],
             "nodes": [
                 {"class":"android.widget.TextView","id":"overlay_text","window":"Overlay#0",
@@ -4132,6 +4137,8 @@ mod engine_tests {
         );
         let zs: Vec<i64> = tree.windows.iter().map(|w| w.z).collect();
         assert_eq!(zs, vec![0, 1, 2]);
+        let nodes: Vec<&str> = tree.windows.iter().map(|w| w.render_nodes.as_str()).collect();
+        assert_eq!(nodes, vec!["", "replay", ""]);
         assert!(tree.windows[0].focus && !tree.windows[1].focus && !tree.windows[2].focus);
         // The roots are in window z order, and every node carries the window.
         let ids: Vec<&str> = tree.nodes.iter().map(|n| n.resource_id.as_str()).collect();

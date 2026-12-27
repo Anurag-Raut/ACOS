@@ -1,0 +1,65 @@
+version: 1
+name: render-node-widgets
+description: >-
+  A window with a blurred view also draws a TextureView, a SurfaceView, a
+  software layer and a RenderNode animator, its dialog and popup have a blur,
+  and PixelCopy reads the blurred view.
+app: fixtures/build/apps/render-node-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - input
+  - screenshot
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 90000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.rendernode/.MenuActivity
+      clear_state: true
+  - tap: {selector: {text: {exact: "Widgets"}}}
+  - wait_for: {selector: {text: {contains: "ready"}}, timeout_ms: 10000}
+  - capture: {name: start, format: png, fresh: true}
+  - assert_region: {x: 0, y: 200, w: 1080, h: 120, hash: "818cdfa7503169cce128d84085376802fcfe085abda02c42ea14851a78d14993"}
+  - tap: {selector: {text: {exact: "Texture"}}}
+  - wait_for: {selector: {text: {contains: "texture updated"}}, timeout_ms: 10000}
+  - capture: {name: texture, format: png, fresh: true}
+  - assert_region: {x: 0, y: 700, w: 1080, h: 800, hash: "f3e02c641e6b33e8082eeab3f24de6d5b200fcb01bf0dae910c6338c52ccdb18"}
+  - tap: {selector: {text: {exact: "Surface"}}}
+  - wait_for: {selector: {text: {contains: "surface drawn"}}, timeout_ms: 10000}
+  - capture: {name: surface, format: png, fresh: true}
+  - assert_region: {x: 0, y: 700, w: 1080, h: 800, hash: "e7c97f4c8204a90656323605e6d797df419ee8c055215909188688cc542d3efb"}
+  - tap: {selector: {text: {exact: "Software"}}}
+  - capture: {name: software, format: png, fresh: true}
+  - assert_region: {x: 0, y: 700, w: 1080, h: 800, hash: "5111793400b9c6a2e301c7518e487fe6a6f356fa11e86b26c7c8e16e6763b3c2"}
+  - tap: {selector: {text: {exact: "Copy"}}}
+  - wait_for: {selector: {text: {contains: "copy 0 ff0000ff"}}, timeout_ms: 10000}
+  - tap: {selector: {text: {exact: "Reveal"}}}
+  - wait_for: {selector: {text: {contains: "reveal ended"}}, timeout_ms: 10000}
+  - capture: {name: reveal, format: png, fresh: true}
+  - assert_region: {x: 0, y: 700, w: 1080, h: 800, hash: "809bee2723ab7e1175d931081c90b4e1543e8f657fa61c792a049a9420bf21fb"}
+  - tap: {selector: {text: {exact: "Dialog"}}}
+  - wait_for: {selector: {text: {contains: "Blur dialog"}}, timeout_ms: 10000}
+  - capture: {name: dialog, format: png, fresh: true}
+  - assert_region: {x: 0, y: 700, w: 1080, h: 1000, hash: "d4f1a3bcf628bbb33009b243a7c78f3019230d61d212382bdd5e3b8a84cdcd03"}
+  - tap: {selector: {text: {exact: "OK"}}}
+  - tap: {selector: {text: {exact: "Popup"}}}
+  - wait_for: {selector: {text: {contains: "Close popup"}}, timeout_ms: 10000}
+  - capture: {name: popup, format: png, fresh: true}
+  - assert_region: {x: 0, y: 700, w: 1080, h: 1000, hash: "1e7c106a6503fc428c64501f4630f2def551fcddffa349e3a469dcbcb83142c4"}
+  - tap: {selector: {text: {exact: "Close popup"}}}
+  - tap: {selector: {text: {exact: "Spinner"}}, settle: fast}
+  - tap: {selector: {text: {exact: "Clear"}}, settle: strict}
+  - wait_for: {selector: {text: {contains: "clear"}}, timeout_ms: 10000}
+  - assert_no_crash: {}

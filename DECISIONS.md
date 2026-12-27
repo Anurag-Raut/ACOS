@@ -1656,3 +1656,25 @@ Modules live in `acos-services` and run on the binder peer thread (`Module::cont
 - After the first swap the process runs in debuggable mode: the interpreter and the JIT compiler run its code. Do not measure app performance in such a process.
 - ART keeps the DEX data of each redefined class. After 256 MiB of it, the next reload starts the app again.
 - The sandbox does not change. The files go into the app's own `code_cache`, read-only.
+
+---
+
+## ADR-0036 — CPU replay of RenderNodes in software windows (V012-RENDER-NODES, 2026-12-27)
+
+**Context.** ACOS windows have a software canvas. AOSP's software canvas throws on `Canvas.drawRenderNode` and ignores `RenderEffect` and layer shadows. Compose graphics layers (1.7 and newer) use them, so apps crashed or lost content. The owner chose option D2 of `results/handoff/V012-RENDER-STUDY/REPORT.md`: replay on the CPU, no GPU and no RenderThread.
+
+**Decision.**
+
+1. **A window changes only when it needs it.** The trigger is a drawn `RenderNode`, a visible node with a `RenderEffect`, or a raised node that no View owns. The window stays in replay mode until it closes. All other windows keep the earlier drawing path.
+2. **Record as Android does.** `RenderNodeOverlay` (framework overlay v4) records the views into one root node with the same steps as `ThreadedRenderer`.
+3. **Replay with hwui's own code.** `window_replay.c` calls the `prepareTree`, layer and frame functions of the image's own `libhwui` on the UI thread. The target is the `SkCanvas` of the window. ACOS adds no drawing code of its own.
+4. **Known builds only.** One table holds the build ID, the function addresses with their first bytes, and the field offsets. An unknown build ID or one failed check refuses all of them. The stock exception stays, and the window is reported as `lost` in the UI tree, the launch reply, the observation and the verdict.
+5. **Blur edges.** The CPU blur of Skia knows only transparent edges. `RenderEffectOverlay` puts a small shader before the blur for the clamp, repeat and mirror edges.
+6. **Honest settle.** Node animators of a replayed window run in the replay and ask for the next frame. A window with a running animation does not settle.
+
+**Rejected.** Replay of a single node into the canvas (wrong position and no effects for Compose layers), a fake empty draw (false passes), and GPU windows (weeks of work, frames that are not bit-exact).
+
+**Consequences.**
+- A new SDK image with another `libhwui` needs a new table row (`docs/IMAGE_ABI_NOTEBOOK.md`, "libhwui window replay").
+- A sysroot must carry overlay v4. ACOS names the command when it does not.
+- A window in replay mode also draws the shadows of its raised views, as a phone does. Other windows still do not.

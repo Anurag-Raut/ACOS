@@ -1,0 +1,33 @@
+version: 1
+name: render-node-windows
+description: >-
+  200 windows with a blurred layer of 1.4 MB open and close. The native heap
+  grows by less than one layer.
+app: fixtures/build/apps/render-node-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - input
+  - screenshot
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 90000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.rendernode/.MenuActivity
+      clear_state: true
+  - tap: {selector: {text: {exact: "Windows"}}}
+  - tap: {selector: {text: {exact: "Start"}}, settle: fast}
+  - wait_for: {selector: {text: {contains: "no leak: 200 windows"}}, timeout_ms: 60000}
+  - assert_no_crash: {}
