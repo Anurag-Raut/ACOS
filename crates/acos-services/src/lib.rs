@@ -102,6 +102,7 @@ pub mod service_bind; // MPROC8: host-side ActiveServices for a guest bindServic
 pub mod service_start;
 pub mod shared_storage;
 pub mod shell;
+pub mod shell_permissions;
 pub mod uri_grants;
 pub mod status_strip;
 pub mod surface_client;

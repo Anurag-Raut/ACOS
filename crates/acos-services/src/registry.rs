@@ -502,6 +502,9 @@ pub fn install_with_handles_and_insets(
         // UiAutomation `performGlobalAction(HOME)` launches through the
         // session's activity-task state.
         a11y_state.atms = Some(Arc::clone(&atms));
+        // UiAutomation permission operations write the session's permission
+        // table and read the shell permission identity from it.
+        a11y_state.permissions = Some(Arc::clone(&permissions));
         // MODA11YNATIVE: `takeScreenshot` captures the composited frame and
         // answers the `FLAG_SECURE` question from the same C1 state the
         // session's captures read.

@@ -439,6 +439,20 @@ pub struct PermissionRequest {
     pub package: String,
 }
 
+/// The shell permission identity delegated to the instrumented test process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ShellIdentity {
+    /// UID that adopted the shell identity.
+    uid: i32,
+    /// Package named by the delegation.
+    package: String,
+    /// `true` when `adoptShellPermissionIdentity(null)` adopted all shell
+    /// permissions.
+    all: bool,
+    /// Adopted permission names when `all` is `false`.
+    permissions: Vec<String>,
+}
+
 /// One process stop requested by a permission or app-op revocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingProcessKill {
@@ -498,6 +512,8 @@ pub struct PermissionStore {
     pending_kills: Vec<PendingProcessKill>,
     /// Where mutations are written so a `reset` relaunch keeps this state.
     persist_path: Option<PathBuf>,
+    /// The transient shell identity delegated through `UiAutomation`.
+    shell_identity: Option<ShellIdentity>,
 }
 
 impl PermissionStore {
@@ -525,6 +541,7 @@ impl PermissionStore {
             all_files: std::collections::BTreeSet::new(),
             pending_kills: Vec::new(),
             persist_path: None,
+            shell_identity: None,
         }
     }
 
@@ -942,6 +959,73 @@ impl PermissionStore {
         &self.pending_kills
     }
 
+    /// `startDelegateShellPermissionIdentity`: record the shell identity the
+    /// instrumented test process adopted. `permissions = None` adopts every
+    /// permission declared by `com.android.shell`; `Some` adopts only the
+    /// listed names.
+    pub fn adopt_shell_identity(
+        &mut self,
+        uid: i32,
+        package: String,
+        permissions: Option<Vec<String>>,
+    ) {
+        self.shell_identity = Some(match permissions {
+            None => ShellIdentity {
+                uid,
+                package,
+                all: true,
+                permissions: Vec::new(),
+            },
+            Some(permissions) => ShellIdentity {
+                uid,
+                package,
+                all: false,
+                permissions,
+            },
+        });
+    }
+
+    /// `stopDelegateShellPermissionIdentity`.
+    pub fn drop_shell_identity(&mut self) {
+        self.shell_identity = None;
+    }
+
+    /// `getDelegatedShellPermissions`: `None` means all shell permissions,
+    /// `Some(list)` is the adopted subset (empty when none was adopted).
+    #[must_use]
+    pub fn adopted_shell_permissions(&self) -> Option<Vec<String>> {
+        match &self.shell_identity {
+            None => Some(Vec::new()),
+            Some(identity) if identity.all => None,
+            Some(identity) => Some(identity.permissions.clone()),
+        }
+    }
+
+    /// True when `uid` holds the adopted shell identity and
+    /// `com.android.shell` is granted `permission`.
+    #[must_use]
+    pub fn shell_identity_allows_uid(&self, uid: u32, permission: &str) -> bool {
+        let Some(identity) = &self.shell_identity else {
+            return false;
+        };
+        i32::try_from(uid).ok() == Some(identity.uid)
+            && (identity.all || identity.permissions.iter().any(|name| name == permission))
+            && crate::shell_permissions::is_shell_permission(permission)
+    }
+
+    /// True when `package` holds the adopted shell identity and
+    /// `com.android.shell` is granted `permission`.
+    #[must_use]
+    pub fn shell_identity_allows_package(&self, package: &str, permission: &str) -> bool {
+        let Some(identity) = &self.shell_identity else {
+            return false;
+        };
+        !identity.package.is_empty()
+            && identity.package == package
+            && (identity.all || identity.permissions.iter().any(|name| name == permission))
+            && crate::shell_permissions::is_shell_permission(permission)
+    }
+
     /// `updatePermissionFlags` with `FLAG_PERMISSION_USER_SET` in the mask.
     pub fn set_user_set(&mut self, permission: &str, value: bool) {
         let entry = self.entries.entry(permission.to_string()).or_default();
@@ -1157,6 +1241,9 @@ impl PermissionStore {
         }
         if is_isolated_uid(uid) {
             return PERMISSION_DENIED;
+        }
+        if self.shell_identity_allows_uid(uid, permission) {
+            return PERMISSION_GRANTED;
         }
         if permission == crate::modules::gms::SEND_PERMISSION {
             let synthetic_grant = self.uid_grants.iter().any(|(owner, package, grants)| {

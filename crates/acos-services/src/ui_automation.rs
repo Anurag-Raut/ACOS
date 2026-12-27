@@ -28,6 +28,9 @@ pub const UI_AUTOMATION_DESCRIPTOR: &str = "android.app.IUiAutomationConnection"
 /// `UiAutomation.FLAG_DONT_USE_ACCESSIBILITY`.
 const FLAG_DONT_USE_ACCESSIBILITY: i32 = 2;
 
+/// `UiAutomation.ROTATION_UNFREEZE`.
+const UI_AUTOMATION_ROTATION_UNFREEZE: i32 = -2;
+
 /// Connection id the automation receives in `IAccessibilityServiceClient.init`.
 pub const UI_AUTOMATION_CONNECTION_ID: i32 = 0x7A11_0001;
 
@@ -212,6 +215,20 @@ impl UiAutomationConnection {
                 .a11y
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let initial_frozen_rotation = state.windows.as_ref().and_then(|windows| {
+                let windows = windows
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                windows
+                    .is_rotation_frozen()
+                    .then(|| windows.default_display_rotation())
+            });
+            if let Some(permissions) = state.permissions.as_ref() {
+                permissions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .drop_shell_identity();
+            }
             state.automation = Some(A11yAutomation {
                 client: client.0,
                 connection: self.connection.0,
@@ -222,7 +239,8 @@ impl UiAutomationConnection {
                 use_accessibility,
                 adopted_permissions: Vec::new(),
                 permission_identity: false,
-                initial_frozen_rotation: None,
+                adopted_all_permissions: false,
+                initial_frozen_rotation,
             });
             if use_accessibility {
                 state.refs.hold(client);
@@ -247,14 +265,62 @@ impl UiAutomationConnection {
             status.owning_uid = -1;
             status.connected = false;
         }
-        let mut state = self
-            .a11y
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(automation) = state.automation.take() {
-            if automation.use_accessibility {
-                state.release_overlay_token(automation.window_token);
-                state.refs.release(BinderId(automation.client));
+        let (automation, permissions, windows, atms) = {
+            let mut state = self
+                .a11y
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let automation = state.automation.take();
+            if let Some(automation) = &automation {
+                if automation.use_accessibility {
+                    state.release_overlay_token(automation.window_token);
+                    state.refs.release(BinderId(automation.client));
+                }
+            }
+            (
+                automation,
+                state.permissions.clone(),
+                state.windows.clone(),
+                state.atms.clone(),
+            )
+        };
+        if let Some(permissions) = permissions {
+            permissions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .drop_shell_identity();
+        }
+        let Some(automation) = automation else {
+            return;
+        };
+        match automation.initial_frozen_rotation {
+            Some(rotation) => {
+                let restored = match windows {
+                    Some(windows) => windows
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .freeze_rotation(rotation)
+                        .ok(),
+                    None => u8::try_from(rotation).ok(),
+                };
+                if let (Some(rotation), Some(atms)) = (restored, atms) {
+                    atms.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .apply_automation_rotation(Some(rotation));
+                }
+            }
+            None => {
+                if let Some(windows) = windows {
+                    windows
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .thaw_rotation();
+                }
+                if let Some(atms) = atms {
+                    atms.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .apply_automation_rotation(None);
+                }
             }
         }
     }
@@ -434,6 +500,326 @@ impl UiAutomationConnection {
         Ok(true)
     }
 
+    fn sync_input_transactions(&mut self, data: &mut Parcel, reply: &mut Parcel) -> Result<bool> {
+        let _wait_for_animations = data.read_bool()?;
+        if !self.check_callable(reply)? {
+            return Ok(true);
+        }
+        write_no_exception(reply);
+        Ok(true)
+    }
+
+    fn set_rotation(&mut self, data: &mut Parcel, reply: &mut Parcel) -> Result<bool> {
+        let rotation = data.read_int32()?;
+        if !self.check_callable(reply)? {
+            return Ok(true);
+        }
+        let (windows, atms) = {
+            let state = self
+                .a11y
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (state.windows.clone(), state.atms.clone())
+        };
+        let Some(windows) = windows else {
+            return Self::unsupported(reply, "setRotation");
+        };
+        if rotation == UI_AUTOMATION_ROTATION_UNFREEZE {
+            windows
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .thaw_rotation();
+            if let Some(atms) = atms {
+                atms.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .apply_automation_rotation(None);
+            }
+        } else {
+            let target = match windows
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .freeze_rotation(rotation)
+            {
+                Ok(target) => target,
+                Err(message) => {
+                    return Self::write_exception(reply, EX_ILLEGAL_ARGUMENT, &message);
+                }
+            };
+            if let Some(atms) = atms {
+                atms.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .apply_automation_rotation(Some(target));
+            }
+        }
+        write_no_exception(reply);
+        reply.write_int32(1);
+        Ok(true)
+    }
+
+    fn window_content_frame_stats_unsupported(
+        &mut self,
+        data: &mut Parcel,
+        reply: &mut Parcel,
+        method: &str,
+    ) -> Result<bool> {
+        let _window_id = data.read_int32()?;
+        if !self.check_callable(reply)? {
+            return Ok(true);
+        }
+        Self::unsupported(reply, method)
+    }
+
+    fn clear_window_animation_frame_stats(&mut self, reply: &mut Parcel) -> Result<bool> {
+        if !self.check_callable(reply)? {
+            return Ok(true);
+        }
+        write_no_exception(reply);
+        Ok(true)
+    }
+
+    fn get_window_animation_frame_stats(&mut self, reply: &mut Parcel) -> Result<bool> {
+        if !self.check_callable(reply)? {
+            return Ok(true);
+        }
+        write_no_exception(reply);
+        reply.write_int32(1);
+        reply.write_int64(0);
+        reply.write_int64_array(None)?;
+        Ok(true)
+    }
+
+    fn change_runtime_permission(
+        &mut self,
+        data: &mut Parcel,
+        reply: &mut Parcel,
+        grant: bool,
+    ) -> Result<bool> {
+        let package = data.read_string16()?.unwrap_or_default();
+        let permission = data.read_string16()?.unwrap_or_default();
+        let user_id = data.read_int32()?;
+        if !self.check_callable(reply)? {
+            return Ok(true);
+        }
+        let method = if grant {
+            "grantRuntimePermission"
+        } else {
+            "revokeRuntimePermission"
+        };
+        let (pms, permissions) = {
+            let state = self
+                .a11y
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (state.pms.clone(), state.permissions.clone())
+        };
+        let (Some(pms), Some(permissions)) = (pms, permissions) else {
+            return Self::unsupported(reply, method);
+        };
+        if user_id != 0 || package.is_empty() {
+            write_no_exception(reply);
+            return Ok(true);
+        }
+        let (primary_package, requested_in_manifest, target_sdk) = {
+            let pms = pms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(primary) = pms.lookup(None) else {
+                write_no_exception(reply);
+                return Ok(true);
+            };
+            let primary_package = primary.package.package_name.clone();
+            if package != primary_package {
+                if pms.lookup(Some(&package)).is_some() {
+                    return Self::unsupported(reply, method);
+                }
+                write_no_exception(reply);
+                return Ok(true);
+            }
+            let requested = primary
+                .package
+                .requested_permissions
+                .iter()
+                .any(|name| name == &permission);
+            (primary_package, requested, primary.app.target_sdk)
+        };
+        let mut store = permissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if store.package.is_empty() {
+            store.set_install_time(&primary_package, &[]);
+        }
+        let Some(protection_level) = store.permission_protection_level(&permission) else {
+            return Self::write_exception(
+                reply,
+                EX_ILLEGAL_ARGUMENT,
+                &format!("Unknown permission: {permission}"),
+            );
+        };
+        let is_runtime = protection_level & 0x0f == 1;
+        let is_development = protection_level & 0x20 != 0;
+        if !is_runtime && !is_development {
+            return Self::write_exception(
+                reply,
+                EX_SECURITY,
+                &format!(
+                    "Permission {permission} requested by {primary_package} is not a changeable \
+                     permission type"
+                ),
+            );
+        }
+        let requested = requested_in_manifest
+            || store.is_declared(&permission)
+            || store.entry(&permission).is_some();
+        if !requested {
+            return Self::write_exception(
+                reply,
+                EX_SECURITY,
+                &format!(
+                    "Package {primary_package} has not requested permission {permission}"
+                ),
+            );
+        }
+        if target_sdk < 23 && is_runtime {
+            write_no_exception(reply);
+            return Ok(true);
+        }
+        if grant {
+            store.grant(&permission);
+        } else {
+            let package = store.package.clone();
+            store.revoke_runtime(&package, &permission, None);
+        }
+        write_no_exception(reply);
+        Ok(true)
+    }
+
+    fn adopt_shell_permission_identity(
+        &mut self,
+        data: &mut Parcel,
+        reply: &mut Parcel,
+    ) -> Result<bool> {
+        let uid = data.read_int32()?;
+        let requested = data.read_string16_array()?;
+        if !self.check_callable(reply)? {
+            return Ok(true);
+        }
+        let owning_uid = self.status().owning_uid;
+        if uid != owning_uid {
+            return Self::write_exception(
+                reply,
+                EX_SECURITY,
+                "Shell can delegate permissions only to one instrumentation at a time",
+            );
+        }
+        let (permissions, pms) = {
+            let state = self
+                .a11y
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (state.permissions.clone(), state.pms.clone())
+        };
+        let Some(permissions) = permissions else {
+            return Self::unsupported(reply, "adoptShellPermissionIdentity");
+        };
+        let package = pms
+            .as_ref()
+            .map(|pms| {
+                pms.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .primary()
+                    .package
+                    .package_name
+                    .clone()
+            })
+            .unwrap_or_default();
+        let all = requested.is_none();
+        let adopted = requested.map(|items| {
+            items
+                .into_iter()
+                .map(|item| item.unwrap_or_default())
+                .collect::<Vec<_>>()
+        });
+        permissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .adopt_shell_identity(uid, package, adopted.clone());
+        {
+            let mut state = self
+                .a11y
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(automation) = state.automation.as_mut() {
+                automation.permission_identity = true;
+                automation.adopted_all_permissions = all;
+                automation.adopted_permissions = adopted.unwrap_or_default();
+            }
+        }
+        write_no_exception(reply);
+        Ok(true)
+    }
+
+    fn drop_shell_permission_identity(&mut self, reply: &mut Parcel) -> Result<bool> {
+        if !self.check_callable(reply)? {
+            return Ok(true);
+        }
+        let permissions = {
+            let state = self
+                .a11y
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.permissions.clone()
+        };
+        let Some(permissions) = permissions else {
+            return Self::unsupported(reply, "dropShellPermissionIdentity");
+        };
+        permissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drop_shell_identity();
+        {
+            let mut state = self
+                .a11y
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(automation) = state.automation.as_mut() {
+                automation.permission_identity = false;
+                automation.adopted_all_permissions = false;
+                automation.adopted_permissions.clear();
+            }
+        }
+        write_no_exception(reply);
+        Ok(true)
+    }
+
+    fn get_adopted_shell_permissions(&mut self, reply: &mut Parcel) -> Result<bool> {
+        if !self.check_callable(reply)? {
+            return Ok(true);
+        }
+        let permissions = {
+            let state = self
+                .a11y
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.permissions.clone()
+        };
+        let Some(permissions) = permissions else {
+            return Self::unsupported(reply, "getAdoptedShellPermissions");
+        };
+        let adopted = permissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .adopted_shell_permissions();
+        write_no_exception(reply);
+        match adopted {
+            Some(list) => {
+                let names: Vec<&str> = list.iter().map(String::as_str).collect();
+                reply.write_string16_array(Some(&names))?;
+            }
+            None => reply.write_string16_array(None)?,
+        }
+        Ok(true)
+    }
+
     fn unsupported(reply: &mut Parcel, method: &str) -> Result<bool> {
         write_exception(
             reply,
@@ -601,6 +987,29 @@ impl ServiceObject for UiAutomationConnection {
             TAKE_SURFACE_CONTROL_SCREENSHOT => {
                 self.take_surface_control_screenshot(data, reply)
             }
+            SYNC_INPUT_TRANSACTIONS => self.sync_input_transactions(data, reply),
+            SET_ROTATION => self.set_rotation(data, reply),
+            CLEAR_WINDOW_CONTENT_FRAME_STATS => self.window_content_frame_stats_unsupported(
+                data,
+                reply,
+                "clearWindowContentFrameStats",
+            ),
+            GET_WINDOW_CONTENT_FRAME_STATS => self.window_content_frame_stats_unsupported(
+                data,
+                reply,
+                "getWindowContentFrameStats",
+            ),
+            CLEAR_WINDOW_ANIMATION_FRAME_STATS => {
+                self.clear_window_animation_frame_stats(reply)
+            }
+            GET_WINDOW_ANIMATION_FRAME_STATS => self.get_window_animation_frame_stats(reply),
+            GRANT_RUNTIME_PERMISSION => self.change_runtime_permission(data, reply, true),
+            REVOKE_RUNTIME_PERMISSION => self.change_runtime_permission(data, reply, false),
+            ADOPT_SHELL_PERMISSION_IDENTITY => {
+                self.adopt_shell_permission_identity(data, reply)
+            }
+            DROP_SHELL_PERMISSION_IDENTITY => self.drop_shell_permission_identity(reply),
+            GET_ADOPTED_SHELL_PERMISSIONS => self.get_adopted_shell_permissions(reply),
             SHUTDOWN => self.shutdown(reply),
             EXECUTE_SHELL_COMMAND => self.execute_shell_command(data, reply, false),
             EXECUTE_SHELL_COMMAND_WITH_STDERR => self.execute_shell_command(data, reply, true),
@@ -958,5 +1367,560 @@ mod tests {
         });
         assert_eq!(reply.read_int32().unwrap(), EX_ILLEGAL_STATE);
         assert_eq!(read_pipe(out_r), b"");
+    }
+
+    fn as_uid<T>(uid: u32, f: impl FnOnce() -> T) -> T {
+        acos_parcel::push_calling_identity(uid, 1000);
+        struct Pop;
+        impl Drop for Pop {
+            fn drop(&mut self) {
+                acos_parcel::registry::pop_calling_identity();
+            }
+        }
+        let _pop = Pop;
+        f()
+    }
+
+    fn prime_permissions(
+        host: &mut ServiceHost,
+        requested: &[&str],
+        target_sdk: i32,
+    ) -> (
+        Arc<Mutex<crate::pms::PmsState>>,
+        Arc<Mutex<crate::permissions::PermissionStore>>,
+    ) {
+        let pms = host.pms_state().expect("pms");
+        let store = host.permission_store().expect("store");
+        let requested: Vec<String> = requested.iter().map(|name| (*name).to_string()).collect();
+        let package_name = {
+            let mut pms = pms.lock().unwrap();
+            let record = pms.primary_mut();
+            let package_name = record.package.package_name.clone();
+            record.package.requested_permissions = requested.clone();
+            record.granted_permissions.clear();
+            record.app.target_sdk = target_sdk;
+            package_name
+        };
+        {
+            let mut store = store.lock().unwrap();
+            store.set_install_time(&package_name, &requested);
+            store.set_declared_permissions(&package_name, &[]);
+        }
+        (pms, store)
+    }
+
+    fn connect(host: &mut ServiceHost, node: BinderId) {
+        let mut reply = transact(host, node, CONNECT, |data| {
+            data.write_strong_binder(BinderId(CLIENT));
+            data.write_int32(0);
+        });
+        assert_eq!(reply.read_int32().unwrap(), 0);
+        let _ = host.take_deliveries();
+    }
+
+    fn transact_connection(
+        host: &mut ServiceHost,
+        node: BinderId,
+        code: u32,
+        fill: impl FnOnce(&mut Parcel),
+    ) -> Parcel {
+        let mut data = Parcel::new();
+        data.write_interface_token(crate::a11y_bind::SERVICE_CONNECTION)
+            .unwrap();
+        fill(&mut data);
+        data.set_data_position(0);
+        let mut reply = Parcel::new();
+        host.transact(node, code, &mut data, &mut reply, 0)
+            .expect("transaction");
+        reply.set_data_position(0);
+        reply
+    }
+
+    #[test]
+    fn sync_input_transactions_and_rotation_follow_the_connection_state() {
+        let (mut host, node, a11y, _, _) = node();
+        let windows = a11y.lock().unwrap().windows.clone().unwrap();
+        let atms = a11y.lock().unwrap().atms.clone().unwrap();
+        {
+            let mut wms = windows.lock().unwrap();
+            wms.rotate(2);
+            assert!(wms.freeze_rotation(2).is_ok());
+        }
+        let mut reply = transact(&mut host, node, SYNC_INPUT_TRANSACTIONS, |data| {
+            data.write_bool(true);
+        });
+        assert_eq!(reply.read_int32().unwrap(), EX_ILLEGAL_STATE);
+        assert_eq!(
+            reply.read_string16().unwrap().as_deref(),
+            Some("Not connected!")
+        );
+        connect(&mut host, node);
+        assert_eq!(
+            a11y.lock()
+                .unwrap()
+                .automation
+                .as_ref()
+                .unwrap()
+                .initial_frozen_rotation,
+            Some(2)
+        );
+        let mut reply = transact(&mut host, node, SYNC_INPUT_TRANSACTIONS, |data| {
+            data.write_bool(true);
+        });
+        assert_eq!(reply.read_int32().unwrap(), 0);
+        let mut reply = transact(&mut host, node, SET_ROTATION, |data| {
+            data.write_int32(1);
+        });
+        assert_eq!(reply.read_int32().unwrap(), 0);
+        assert_eq!(reply.read_int32().unwrap(), 1);
+        assert!(windows.lock().unwrap().is_rotation_frozen());
+        assert_eq!(atms.lock().unwrap().user_rotation, 1);
+        assert!(!atms.lock().unwrap().accelerometer_rotation);
+        let mut reply = transact(&mut host, node, SET_ROTATION, |data| {
+            data.write_int32(UI_AUTOMATION_ROTATION_UNFREEZE);
+        });
+        assert_eq!(reply.read_int32().unwrap(), 0);
+        assert_eq!(reply.read_int32().unwrap(), 1);
+        assert!(!windows.lock().unwrap().is_rotation_frozen());
+        assert!(atms.lock().unwrap().accelerometer_rotation);
+        let mut reply = transact(&mut host, node, SET_ROTATION, |data| {
+            data.write_int32(4);
+        });
+        assert_eq!(reply.read_int32().unwrap(), EX_ILLEGAL_ARGUMENT);
+        let message = reply.read_string16().unwrap().unwrap_or_default();
+        assert!(message.contains("Rotation argument"), "{message}");
+        let mut reply = transact(&mut host, node, SET_ROTATION, |data| {
+            data.write_int32(3);
+        });
+        assert_eq!(reply.read_int32().unwrap(), 0);
+        assert_eq!(reply.read_int32().unwrap(), 1);
+        assert_eq!(atms.lock().unwrap().user_rotation, 3);
+        let mut reply = transact(&mut host, node, DISCONNECT, |_| {});
+        assert_eq!(reply.read_int32().unwrap(), 0);
+        assert!(windows.lock().unwrap().is_rotation_frozen());
+        assert_eq!(atms.lock().unwrap().user_rotation, 2);
+        assert!(!atms.lock().unwrap().accelerometer_rotation);
+    }
+
+    #[test]
+    fn frame_stats_answers_match_what_the_session_can_prove() {
+        let (mut host, node, _, _, _) = node();
+        let mut reply = transact(&mut host, node, CLEAR_WINDOW_ANIMATION_FRAME_STATS, |_| {});
+        assert_eq!(reply.read_int32().unwrap(), EX_ILLEGAL_STATE);
+        connect(&mut host, node);
+        let mut reply = transact(&mut host, node, CLEAR_WINDOW_CONTENT_FRAME_STATS, |data| {
+            data.write_int32(7);
+        });
+        assert_eq!(reply.read_int32().unwrap(), EX_UNSUPPORTED_OPERATION);
+        let message = reply.read_string16().unwrap().unwrap_or_default();
+        assert!(message.starts_with("UNSUPPORTED_ANDROID_API"), "{message}");
+        let mut reply = transact(&mut host, node, GET_WINDOW_CONTENT_FRAME_STATS, |data| {
+            data.write_int32(7);
+        });
+        assert_eq!(reply.read_int32().unwrap(), EX_UNSUPPORTED_OPERATION);
+        let message = reply.read_string16().unwrap().unwrap_or_default();
+        assert!(message.starts_with("UNSUPPORTED_ANDROID_API"), "{message}");
+        let mut reply = transact(&mut host, node, CLEAR_WINDOW_ANIMATION_FRAME_STATS, |_| {});
+        assert_eq!(reply.read_int32().unwrap(), 0);
+        let mut reply = transact(&mut host, node, GET_WINDOW_ANIMATION_FRAME_STATS, |_| {});
+        assert_eq!(reply.read_int32().unwrap(), 0);
+        assert_eq!(reply.read_int32().unwrap(), 1);
+        assert_eq!(reply.read_int64().unwrap(), 0);
+        assert_eq!(reply.read_int64_array().unwrap(), None);
+    }
+
+    #[test]
+    fn grant_and_revoke_runtime_permission_update_the_table() {
+        use crate::permissions::{PERMISSION_DENIED, PERMISSION_GRANTED};
+        as_uid(10192, || {
+            let (mut host, node, _, _, _) = node();
+            let (_, store) = prime_permissions(
+                &mut host,
+                &[
+                    "android.permission.INTERNET",
+                    "android.permission.CAMERA",
+                    "android.permission.WRITE_SECURE_SETTINGS",
+                ],
+                34,
+            );
+            connect(&mut host, node);
+            assert_eq!(
+                store.lock().unwrap().check("android.permission.CAMERA"),
+                PERMISSION_DENIED
+            );
+            for permission in [
+                "android.permission.CAMERA",
+                "android.permission.WRITE_SECURE_SETTINGS",
+            ] {
+                let mut reply = transact(&mut host, node, GRANT_RUNTIME_PERMISSION, |data| {
+                    data.write_string16("dev.acos.fixtures.helloviews").unwrap();
+                    data.write_string16(permission).unwrap();
+                    data.write_int32(0);
+                });
+                assert_eq!(reply.read_int32().unwrap(), 0);
+                {
+                    let store = store.lock().unwrap();
+                    assert!(store.entry(permission).unwrap().user_set);
+                    assert!(store
+                        .mutations
+                        .iter()
+                        .any(|mutation| mutation == &format!("grant:{permission}")));
+                }
+                let mut reply = transact(&mut host, node, REVOKE_RUNTIME_PERMISSION, |data| {
+                    data.write_string16("dev.acos.fixtures.helloviews").unwrap();
+                    data.write_string16(permission).unwrap();
+                    data.write_int32(0);
+                });
+                assert_eq!(reply.read_int32().unwrap(), 0);
+                let store = store.lock().unwrap();
+                assert!(store.entry(permission).is_none());
+                assert!(store
+                    .mutations
+                    .iter()
+                    .any(|mutation| mutation == &format!("revoke:{permission}")));
+                if permission == "android.permission.CAMERA" {
+                    assert_eq!(store.check(permission), PERMISSION_DENIED);
+                    assert_eq!(store.pending_kills().len(), 1);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn permission_changes_report_aosp_errors_and_ignore_unknown_users_and_packages() {
+        use crate::permissions::PERMISSION_DENIED;
+        as_uid(10192, || {
+            let (mut host, node, _, _, _) = node();
+            let (pms, store) = prime_permissions(
+                &mut host,
+                &["android.permission.INTERNET", "android.permission.CAMERA"],
+                34,
+            );
+            {
+                let mut pms = pms.lock().unwrap();
+                let mut extra = pms.primary().clone();
+                extra.package.package_name = "com.example.other".into();
+                extra.app.package_name = "com.example.other".into();
+                pms.packages.push(extra);
+            }
+            connect(&mut host, node);
+            let mut reply = transact(&mut host, node, GRANT_RUNTIME_PERMISSION, |data| {
+                data.write_string16("com.example.missing").unwrap();
+                data.write_string16("android.permission.CAMERA").unwrap();
+                data.write_int32(0);
+            });
+            assert_eq!(reply.read_int32().unwrap(), 0);
+            let mut reply = transact(&mut host, node, GRANT_RUNTIME_PERMISSION, |data| {
+                data.write_string16("dev.acos.fixtures.helloviews").unwrap();
+                data.write_string16("android.permission.DOES_NOT_EXIST").unwrap();
+                data.write_int32(0);
+            });
+            assert_eq!(reply.read_int32().unwrap(), EX_ILLEGAL_ARGUMENT);
+            let message = reply.read_string16().unwrap().unwrap_or_default();
+            assert_eq!(
+                message,
+                "Unknown permission: android.permission.DOES_NOT_EXIST"
+            );
+            let mut reply = transact(&mut host, node, GRANT_RUNTIME_PERMISSION, |data| {
+                data.write_string16("dev.acos.fixtures.helloviews").unwrap();
+                data.write_string16("android.permission.INTERNET").unwrap();
+                data.write_int32(0);
+            });
+            assert_eq!(reply.read_int32().unwrap(), EX_SECURITY);
+            let message = reply.read_string16().unwrap().unwrap_or_default();
+            assert!(
+                message.contains("is not a changeable permission type"),
+                "{message}"
+            );
+            let mut reply = transact(&mut host, node, GRANT_RUNTIME_PERMISSION, |data| {
+                data.write_string16("dev.acos.fixtures.helloviews").unwrap();
+                data.write_string16("android.permission.READ_CONTACTS").unwrap();
+                data.write_int32(0);
+            });
+            assert_eq!(reply.read_int32().unwrap(), EX_SECURITY);
+            let message = reply.read_string16().unwrap().unwrap_or_default();
+            assert!(
+                message.contains("has not requested permission"),
+                "{message}"
+            );
+            let mut reply = transact(&mut host, node, GRANT_RUNTIME_PERMISSION, |data| {
+                data.write_string16("dev.acos.fixtures.helloviews").unwrap();
+                data.write_string16("android.permission.CAMERA").unwrap();
+                data.write_int32(7);
+            });
+            assert_eq!(reply.read_int32().unwrap(), 0);
+            assert_eq!(
+                store.lock().unwrap().check("android.permission.CAMERA"),
+                PERMISSION_DENIED
+            );
+            let mut reply = transact(&mut host, node, GRANT_RUNTIME_PERMISSION, |data| {
+                data.write_string16("com.example.other").unwrap();
+                data.write_string16("android.permission.CAMERA").unwrap();
+                data.write_int32(0);
+            });
+            assert_eq!(reply.read_int32().unwrap(), EX_UNSUPPORTED_OPERATION);
+            let message = reply.read_string16().unwrap().unwrap_or_default();
+            assert!(message.starts_with("UNSUPPORTED_ANDROID_API"), "{message}");
+            {
+                let store = store.lock().unwrap();
+                assert!(store
+                    .mutations
+                    .iter()
+                    .all(|mutation| !mutation.contains("CAMERA")));
+            }
+        });
+    }
+
+    #[test]
+    fn legacy_apps_do_not_receive_runtime_grants_through_uiautomation() {
+        use crate::permissions::PERMISSION_DENIED;
+        as_uid(10192, || {
+            let (mut host, node, _, _, _) = node();
+            let (_, store) = prime_permissions(&mut host, &["android.permission.CAMERA"], 22);
+            connect(&mut host, node);
+            let mut reply = transact(&mut host, node, GRANT_RUNTIME_PERMISSION, |data| {
+                data.write_string16("dev.acos.fixtures.helloviews").unwrap();
+                data.write_string16("android.permission.CAMERA").unwrap();
+                data.write_int32(0);
+            });
+            assert_eq!(reply.read_int32().unwrap(), 0);
+            let store = store.lock().unwrap();
+            assert!(store.entry("android.permission.CAMERA").is_none());
+            assert_eq!(
+                store.check("android.permission.CAMERA"),
+                PERMISSION_DENIED
+            );
+        });
+    }
+
+    #[test]
+    fn shell_permission_identity_can_be_adopted_replaced_dropped_and_reported() {
+        use crate::permissions::{PERMISSION_DENIED, PERMISSION_GRANTED};
+        as_uid(10192, || {
+            let (mut host, node, a11y, _, _) = node();
+            let (pms, store) =
+                prime_permissions(&mut host, &["android.permission.INTERNET"], 34);
+            connect(&mut host, node);
+            assert_eq!(
+                store.lock().unwrap().check_uid_permission(
+                    10192,
+                    "android.permission.WRITE_SECURE_SETTINGS"
+                ),
+                PERMISSION_DENIED
+            );
+            let mut reply = transact(&mut host, node, GET_ADOPTED_SHELL_PERMISSIONS, |_| {});
+            assert_eq!(reply.read_int32().unwrap(), 0);
+            assert_eq!(reply.read_string16_array().unwrap(), Some(vec![]));
+            let mut reply = transact(
+                &mut host,
+                node,
+                ADOPT_SHELL_PERMISSION_IDENTITY,
+                |data| {
+                    data.write_int32(10192);
+                    data.write_string16_array(Some(&[
+                        "android.permission.WRITE_SECURE_SETTINGS",
+                    ]))
+                    .unwrap();
+                },
+            );
+            assert_eq!(reply.read_int32().unwrap(), 0);
+            {
+                let store = store.lock().unwrap();
+                assert_eq!(
+                    store.check_uid_permission(10192, "android.permission.WRITE_SECURE_SETTINGS"),
+                    PERMISSION_GRANTED
+                );
+                assert_eq!(
+                    store.check_uid_permission(10192, "android.permission.READ_CONTACTS"),
+                    PERMISSION_DENIED
+                );
+            }
+            {
+                let pms = pms.lock().unwrap();
+                assert_eq!(
+                    pms.check_permission_for(
+                        Some("dev.acos.fixtures.helloviews"),
+                        "android.permission.WRITE_SECURE_SETTINGS"
+                    ),
+                    PERMISSION_GRANTED
+                );
+                assert_eq!(
+                    pms.check_permission_for(
+                        Some("dev.acos.fixtures.helloviews"),
+                        "android.permission.READ_CONTACTS"
+                    ),
+                    PERMISSION_DENIED
+                );
+            }
+            {
+                let automation = a11y.lock().unwrap().automation.clone().unwrap();
+                assert!(automation.permission_identity);
+                assert!(!automation.adopted_all_permissions);
+                assert_eq!(
+                    automation.adopted_permissions,
+                    vec!["android.permission.WRITE_SECURE_SETTINGS".to_string()]
+                );
+            }
+            let mut reply = transact(&mut host, node, GET_ADOPTED_SHELL_PERMISSIONS, |_| {});
+            assert_eq!(reply.read_int32().unwrap(), 0);
+            assert_eq!(
+                reply.read_string16_array().unwrap(),
+                Some(vec![Some(
+                    "android.permission.WRITE_SECURE_SETTINGS".to_string()
+                )])
+            );
+            let mut reply = transact(
+                &mut host,
+                node,
+                ADOPT_SHELL_PERMISSION_IDENTITY,
+                |data| {
+                    data.write_int32(10193);
+                    data.write_string16_array(None).unwrap();
+                },
+            );
+            assert_eq!(reply.read_int32().unwrap(), EX_SECURITY);
+            let mut reply = transact(
+                &mut host,
+                node,
+                ADOPT_SHELL_PERMISSION_IDENTITY,
+                |data| {
+                    data.write_int32(10192);
+                    data.write_string16_array(Some(&["com.example.NOT_SHELL"]))
+                        .unwrap();
+                },
+            );
+            assert_eq!(reply.read_int32().unwrap(), 0);
+            assert_eq!(
+                store
+                    .lock()
+                    .unwrap()
+                    .check_uid_permission(10192, "com.example.NOT_SHELL"),
+                PERMISSION_DENIED
+            );
+            let mut reply = transact(
+                &mut host,
+                node,
+                ADOPT_SHELL_PERMISSION_IDENTITY,
+                |data| {
+                    data.write_int32(10192);
+                    data.write_string16_array(None).unwrap();
+                },
+            );
+            assert_eq!(reply.read_int32().unwrap(), 0);
+            {
+                let automation = a11y.lock().unwrap().automation.clone().unwrap();
+                assert!(automation.permission_identity);
+                assert!(automation.adopted_all_permissions);
+                assert!(automation.adopted_permissions.is_empty());
+            }
+            {
+                let store = store.lock().unwrap();
+                assert_eq!(
+                    store.check_uid_permission(10192, "android.permission.WRITE_SECURE_SETTINGS"),
+                    PERMISSION_GRANTED
+                );
+                assert_eq!(
+                    store.check_uid_permission(10192, "android.permission.READ_CONTACTS"),
+                    PERMISSION_GRANTED
+                );
+            }
+            let mut reply = transact(&mut host, node, GET_ADOPTED_SHELL_PERMISSIONS, |_| {});
+            assert_eq!(reply.read_int32().unwrap(), 0);
+            assert_eq!(reply.read_string16_array().unwrap(), None);
+            let mut reply = transact(&mut host, node, DROP_SHELL_PERMISSION_IDENTITY, |_| {});
+            assert_eq!(reply.read_int32().unwrap(), 0);
+            {
+                let automation = a11y.lock().unwrap().automation.clone().unwrap();
+                assert!(!automation.permission_identity);
+                assert!(!automation.adopted_all_permissions);
+                assert!(automation.adopted_permissions.is_empty());
+            }
+            assert_eq!(
+                store
+                    .lock()
+                    .unwrap()
+                    .check_uid_permission(10192, "android.permission.WRITE_SECURE_SETTINGS"),
+                PERMISSION_DENIED
+            );
+            let mut reply = transact(&mut host, node, GET_ADOPTED_SHELL_PERMISSIONS, |_| {});
+            assert_eq!(reply.read_int32().unwrap(), 0);
+            assert_eq!(reply.read_string16_array().unwrap(), Some(vec![]));
+            let mut reply = transact(
+                &mut host,
+                node,
+                ADOPT_SHELL_PERMISSION_IDENTITY,
+                |data| {
+                    data.write_int32(10192);
+                    data.write_string16_array(None).unwrap();
+                },
+            );
+            assert_eq!(reply.read_int32().unwrap(), 0);
+            let mut reply = transact(&mut host, node, DISCONNECT, |_| {});
+            assert_eq!(reply.read_int32().unwrap(), 0);
+            assert_eq!(
+                store
+                    .lock()
+                    .unwrap()
+                    .check_uid_permission(10192, "android.permission.WRITE_SECURE_SETTINGS"),
+                PERMISSION_DENIED
+            );
+        });
+    }
+
+    #[test]
+    fn set_animation_scale_writes_three_global_settings_and_updates_the_scale() {
+        let (mut host, _, _, connection, _) = node();
+        let settings = host.settings().expect("settings");
+        let mut reply = transact_connection(&mut host, connection, 50, |data| {
+            data.write_float(0.5);
+        });
+        assert_eq!(reply.read_int32().unwrap(), 0);
+        {
+            let settings = settings.lock().unwrap();
+            for key in [
+                "window_animation_scale",
+                "transition_animation_scale",
+                "animator_duration_scale",
+            ] {
+                assert_eq!(
+                    settings
+                        .get(crate::provider::Namespace::Global, key)
+                        .as_deref(),
+                    Some("0.5")
+                );
+            }
+        }
+        assert_eq!(crate::animation::scale(), 0.5);
+        let mut reply = transact_connection(&mut host, connection, 50, |data| {
+            data.write_float(0.0);
+        });
+        assert_eq!(reply.read_int32().unwrap(), 0);
+        assert_eq!(
+            settings
+                .lock()
+                .unwrap()
+                .get(crate::provider::Namespace::Global, "window_animation_scale")
+                .as_deref(),
+            Some("0.0")
+        );
+        crate::animation::set_scale(1.0);
+    }
+
+    #[test]
+    fn set_animation_scale_without_settings_is_a_structured_refusal() {
+        let mut host = ServiceHost::new();
+        let a11y = Arc::new(Mutex::new(A11yState::new()));
+        let connection = host.register_dynamic(
+            crate::a11y_bind::SERVICE_CONNECTION,
+            Box::new(crate::a11y_bind::A11yConnectionNode::new_automation(
+                a11y,
+            )),
+        );
+        let mut reply = transact_connection(&mut host, connection, 50, |data| {
+            data.write_float(0.5);
+        });
+        assert_eq!(reply.read_int32().unwrap(), EX_UNSUPPORTED_OPERATION);
+        let message = reply.read_string16().unwrap().unwrap_or_default();
+        assert!(message.starts_with("UNSUPPORTED_ANDROID_API"), "{message}");
     }
 }

@@ -2669,6 +2669,29 @@ impl AtmsState {
         self.stage_orientation_target_resolved(token, requested, rotation);
     }
 
+    /// `UiAutomationConnection.setRotation`: update the user rotation state
+    /// (`Some(rotation)` locks rotation to it, `None` unfreezes) and stage the
+    /// top live activity's resolved target into the shared launcher queue.
+    pub fn apply_automation_rotation(&mut self, rotation: Option<u8>) {
+        match rotation {
+            Some(rotation) => {
+                self.accelerometer_rotation = false;
+                self.user_rotation = rotation % 4;
+            }
+            None => {
+                self.accelerometer_rotation = true;
+            }
+        }
+        self.recompute_orientation_for_top();
+        let pending = std::mem::take(&mut self.pending_orientation_targets);
+        if !pending.is_empty() {
+            self.orientation_targets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(pending);
+        }
+    }
+
     /// `IActivityClientController.setRequestedOrientation(IBinder token, int)`.
     ///
     /// Validates the caller identity and the API 34 constant, saves the

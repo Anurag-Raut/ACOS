@@ -174,6 +174,9 @@ pub struct A11yAutomation {
     pub adopted_permissions: Vec<String>,
     /// `true` after `adoptShellPermissionIdentity`.
     pub permission_identity: bool,
+    /// `true` when `adoptShellPermissionIdentity` adopted all shell
+    /// permissions (a null `permissions` argument).
+    pub adopted_all_permissions: bool,
     /// The rotation observed by `connect` when rotation was frozen.
     pub initial_frozen_rotation: Option<i32>,
 }
@@ -200,6 +203,9 @@ pub struct A11yState {
     pub automation: Option<A11yAutomation>,
     /// The activity-task state `performGlobalAction(HOME)` launches through.
     pub atms: Option<Arc<Mutex<crate::atms::AtmsState>>>,
+    /// The session's runtime-permission table, shared with the PMS and
+    /// `permissions` module, for `UiAutomation` permission operations.
+    pub permissions: Option<Arc<Mutex<crate::permissions::PermissionStore>>>,
     /// Registered client binders.
     pub clients: Vec<u64>,
     /// Next client id (the reference returns 1).
@@ -430,6 +436,7 @@ impl A11yState {
         Self {
             automation: None,
             atms: None,
+            permissions: None,
             clients: Vec::new(),
             refs: crate::refs::GuestRefs::new(),
             next_client_id: 1,

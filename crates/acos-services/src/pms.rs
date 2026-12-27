@@ -3827,6 +3827,14 @@ impl PmsState {
         const GRANTED: i32 = crate::permissions::PERMISSION_GRANTED;
         const DENIED: i32 = crate::permissions::PERMISSION_DENIED;
         let record = self.lookup(package);
+        if let (Some(store), Some(record)) = (self.runtime_permissions.as_ref(), record) {
+            let store = store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if store.shell_identity_allows_package(&record.package.package_name, permission) {
+                return GRANTED;
+            }
+        }
         if permission == crate::modules::gms::SEND_PERMISSION {
             let Some(record) = record else {
                 return DENIED;

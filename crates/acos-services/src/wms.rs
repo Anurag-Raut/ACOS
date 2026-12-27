@@ -185,6 +185,7 @@ pub struct WmsState {
     /// latency, or never when the peer is idle. `None` keeps the VM transport,
     /// where the queue is drained by the caller.
     wake: Option<Arc<crate::DeliveryWake>>,
+    rotation_frozen: bool,
 }
 
 impl Default for WmsState {
@@ -243,6 +244,7 @@ impl WmsState {
             ime_visible: false,
             ime_overlay: None,
             wake: None,
+            rotation_frozen: false,
         }
     }
 
@@ -511,6 +513,38 @@ impl WmsState {
         self.facts.height = display.frame.height();
         self.sync_ime_overlay();
         display
+    }
+
+    /// `IWindowManager.getDefaultDisplayRotation`.
+    #[must_use]
+    pub const fn default_display_rotation(&self) -> i32 {
+        self.wm.display.rotation as i32
+    }
+
+    /// `IWindowManager.isRotationFrozen`.
+    #[must_use]
+    pub const fn is_rotation_frozen(&self) -> bool {
+        self.rotation_frozen
+    }
+
+    /// `IWindowManager.freezeRotation`: validate the rotation argument
+    /// (`-1` freezes the current rotation) and mark rotation frozen. Returns
+    /// the effective target rotation.
+    pub fn freeze_rotation(&mut self, rotation: i32) -> std::result::Result<u8, String> {
+        if !(-1..=3).contains(&rotation) {
+            return Err("Rotation argument must be -1 or a valid rotation constant.".to_string());
+        }
+        self.rotation_frozen = true;
+        Ok(if rotation == -1 {
+            self.wm.display.rotation % 4
+        } else {
+            rotation as u8
+        })
+    }
+
+    /// `IWindowManager.thawRotation`.
+    pub fn thaw_rotation(&mut self) {
+        self.rotation_frozen = false;
     }
 
     /// Current display geometry owned by this WMS.
@@ -1442,6 +1476,24 @@ impl ServiceObject for WmsService {
             // Input targets come from the live window state at publish time, so
             // no window transaction can still be on its way to the dispatcher.
             "syncInputTransactions" => vec![],
+            "getDefaultDisplayRotation" => {
+                vec![Value::Int(state.default_display_rotation())]
+            }
+            "freezeRotation" => {
+                let rotation = args.first().and_then(Value::as_int).unwrap_or(-1);
+                if let Err(message) = state.freeze_rotation(rotation) {
+                    return Err(crate::error::ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        message,
+                    ));
+                }
+                vec![]
+            }
+            "thawRotation" => {
+                state.thaw_rotation();
+                vec![]
+            }
+            "isRotationFrozen" => vec![Value::Bool(state.is_rotation_frozen())],
             // AOSP's keyguard queries: this device has no lock screen, so the
             // honest answer is "not locked, not secure" (see the `WmsState`
             // methods' AOSP evidence). RefApp's accessibility service asks this

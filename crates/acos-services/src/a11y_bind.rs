@@ -1628,6 +1628,41 @@ impl ServiceObject for A11yConnectionNode {
                 let callback = data.read_strong_binder()?;
                 self.take_screenshot(display_id, callback, &mut state, reply)?;
             }
+            "setAnimationScale" => {
+                let scale = data.read_float()?;
+                let Some(settings) = state.settings.clone() else {
+                    crate::exception::write_exception(
+                        reply,
+                        crate::exception::EX_UNSUPPORTED_OPERATION,
+                        "UNSUPPORTED_ANDROID_API: IAccessibilityServiceConnection.setAnimationScale \
+                         needs a Settings provider in this Session",
+                    )?;
+                    return Ok(true);
+                };
+                let value = java_float_string(scale);
+                {
+                    let mut settings = settings
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    settings.put(
+                        crate::provider::Namespace::Global,
+                        "window_animation_scale",
+                        &value,
+                    );
+                    settings.put(
+                        crate::provider::Namespace::Global,
+                        "transition_animation_scale",
+                        &value,
+                    );
+                    settings.put(
+                        crate::provider::Namespace::Global,
+                        "animator_duration_scale",
+                        &value,
+                    );
+                }
+                crate::animation::set_scale(scale);
+                crate::exception::write_no_exception(reply);
+            }
             other => {
                 state.unsupported.push(format!("{interface}.{other}"));
                 return Ok(false);
@@ -1709,7 +1744,7 @@ pub fn gesture_result_delivery(
 
 /// `IAccessibilityServiceConnection` transaction codes (AIDL declaration
 /// order), for the methods this node answers.
-const CONNECTION_METHODS: [(u32, &str); 16] = [
+const CONNECTION_METHODS: [(u32, &str); 17] = [
     (1, "setServiceInfo"),
     (2, "setAttributionTag"),
     (3, "findAccessibilityNodeInfoByAccessibilityId"),
@@ -1729,7 +1764,16 @@ const CONNECTION_METHODS: [(u32, &str); 16] = [
     // switch, not the AIDL file order (MODA11Y7 `wire-map.txt`).
     (33, "dispatchGesture"),
     (37, "takeScreenshot"),
+    (50, "setAnimationScale"),
 ];
+
+fn java_float_string(value: f32) -> String {
+    if value.is_finite() && value.fract() == 0.0 {
+        format!("{value:.1}")
+    } else {
+        value.to_string()
+    }
+}
 
 /// `AccessibilityService.GLOBAL_ACTION_BACK`.
 pub const GLOBAL_ACTION_BACK: i32 = 1;
