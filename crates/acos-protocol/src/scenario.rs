@@ -860,6 +860,10 @@ pub struct SwipeStep {
     /// Gesture duration in milliseconds (default 400; 120 with `fling`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    /// Hold the finger down at `from` for this many milliseconds before moving.
+    /// A long hold lets the app's long-press handler start a drag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_ms: Option<u64>,
     /// A quick gesture: default duration 120 ms (the framework's own velocity
     /// tracker decides the fling; this only changes the timing).
     #[serde(default, skip_serializing_if = "is_false")]

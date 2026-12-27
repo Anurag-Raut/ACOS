@@ -642,6 +642,10 @@ pub struct SwipeArgs {
     #[arg(long, default_value_t = 300)]
     pub duration_ms: u64,
 
+    /// Hold the finger down at the start point for this many milliseconds before moving.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=30000))]
+    pub hold_ms: Option<u64>,
+
     /// Number of interpolated motion steps.
     #[arg(long, default_value_t = 8)]
     pub steps: usize,
@@ -662,12 +666,15 @@ pub struct SwipeArgs {
 /// Run `acos swipe`.
 pub fn swipe(args: SwipeArgs) -> ExitCode {
     if args.apk.is_none() {
-        let daemon_args = json!({
+        let mut daemon_args = json!({
             "base": daemon_base(&args.session),
             "from": {"x": args.x1, "y": args.y1},
             "to": {"x": args.x2, "y": args.y2},
             "duration_ms": args.duration_ms,
         });
+        if let Some(hold_ms) = args.hold_ms {
+            daemon_args["hold_ms"] = json!(hold_ms);
+        }
         if let Some(code) = call_running_daemon("acos_swipe", &daemon_args, args.json) {
             return code;
         }
@@ -675,6 +682,15 @@ pub fn swipe(args: SwipeArgs) -> ExitCode {
     let request_id = new_request_id();
     let session = start_session(args.timeout);
     if let Some(envelope) = maybe_launch(&session, &args.apk, &request_id) {
+        return emit(&envelope, args.json);
+    }
+    if args.hold_ms.is_some_and(|hold| hold > 0) {
+        let envelope = fail(
+            &request_id,
+            ErrorCode::UnsupportedBackend,
+            "`--hold-ms` needs the session daemon; start one or run without `ACOS_NO_DAEMON`",
+            json!({"field": "hold_ms"}),
+        );
         return emit(&envelope, args.json);
     }
     let result = session.swipe(
@@ -1160,6 +1176,9 @@ pub struct SessionSwipeArgs {
     /// Gesture duration in milliseconds (default 400; 120 with `--fling`).
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..=30000))]
     pub duration_ms: Option<u64>,
+    /// Hold the finger down at the start point for this many milliseconds before moving.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=30000))]
+    pub hold_ms: Option<u64>,
     /// A quick gesture (short duration, high velocity).
     #[arg(long)]
     pub fling: bool,
@@ -1631,6 +1650,9 @@ fn build_session_swipe_args(args: &SessionSwipeArgs) -> Result<Value, (&'static 
     let mut daemon_args = json!({"fling": args.fling});
     if let Some(duration_ms) = args.duration_ms {
         daemon_args["duration_ms"] = json!(duration_ms);
+    }
+    if let Some(hold_ms) = args.hold_ms {
+        daemon_args["hold_ms"] = json!(hold_ms);
     }
     if let (Some(x), Some(y)) = (from_x, from_y) {
         daemon_args["from"] = json!({"x": x, "y": y});
@@ -2903,6 +2925,7 @@ mod tests {
             direction: Some("up".to_string()),
             distance: None,
             duration_ms,
+            hold_ms: None,
             fling,
             settle: None,
             settle_timeout_ms: None,

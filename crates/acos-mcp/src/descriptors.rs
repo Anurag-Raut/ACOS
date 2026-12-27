@@ -415,6 +415,7 @@ fn with_action_verb_arguments(schema: &mut Value) {
             "swipe" => json!({
                 "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
                 "distance": {"type": "number", "description": "Pixels, with `direction`."},
+                "hold_ms": {"type": "integer", "minimum": 0},
                 "fling": {"type": "boolean"},
                 "until": {"type": "object", "description": "Selector to scroll to."},
                 "max_attempts": {"type": "integer", "minimum": 1},
@@ -1160,6 +1161,12 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                                     display along the direction's axis)."
                 },
                 "verbose": verbose_property(),
+                "hold_ms": {
+                    "type": "integer",
+                    "description": "Hold the finger down at `from` for this many milliseconds \
+                                    before moving (default 0). A long hold lets the app's \
+                                    long-press handler start a drag."
+                },
                 "fling": {
                     "type": "boolean",
                     "description": "A fast gesture (short duration, high velocity) instead of a slow \

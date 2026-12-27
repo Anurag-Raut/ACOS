@@ -7729,6 +7729,7 @@ impl SessionBackend for ArtSession {
         to: (f32, f32),
         duration_ms: u64,
         _fling: bool,
+        hold_ms: u64,
     ) -> Result<(), BackendError> {
         self.input_command(
             serde_json::json!({
@@ -7738,6 +7739,7 @@ impl SessionBackend for ArtSession {
                 "x2": to.0.round() as i64,
                 "y2": to.1.round() as i64,
                 "duration_ms": duration_ms.max(1),
+                "hold_ms": hold_ms,
             }),
             "input.swipe",
         )
@@ -8557,8 +8559,10 @@ impl SessionBackend for DeferredArtSession {
         to: (f32, f32),
         duration_ms: u64,
         fling: bool,
+        hold_ms: u64,
     ) -> Result<(), BackendError> {
-        self.ensure_started()?.swipe(from, to, duration_ms, fling)
+        self.ensure_started()?
+            .swipe(from, to, duration_ms, fling, hold_ms)
     }
 
     fn tap_text(&mut self, text: &str) -> Result<(), BackendError> {

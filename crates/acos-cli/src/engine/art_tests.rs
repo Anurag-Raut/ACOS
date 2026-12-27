@@ -1360,7 +1360,7 @@
         session.set_settle_mode("content");
         session.begin_input();
         session
-            .swipe((100.0, 100.0), (100.0, 200.0), 100, false)
+            .swipe((100.0, 100.0), (100.0, 200.0), 100, false, 0)
             .expect("no-op swipe settles");
         let delivery = session.last_input_delivery().expect("delivery");
         assert!(delivery.delivered);
@@ -1429,7 +1429,7 @@
         session.set_settle_mode("content");
         session.begin_input();
         session
-            .swipe((100.0, 100.0), (100.0, 200.0), 100, false)
+            .swipe((100.0, 100.0), (100.0, 200.0), 100, false, 0)
             .expect("animating no-op swipe settles");
         let delivery = session.last_input_delivery().expect("delivery");
         assert!(delivery.delivered);

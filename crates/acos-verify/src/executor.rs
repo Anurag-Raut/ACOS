@@ -1792,6 +1792,7 @@ fn execute_step(
                 from: (from.0.round() as i32, from.1.round() as i32),
                 to: (to.0.round() as i32, to.1.round() as i32),
                 duration_ms: swipe_duration(swipe.duration_ms, swipe.fling),
+                hold_ms: swipe.hold_ms.unwrap_or(0).min(30_000),
                 fling: swipe.fling,
             };
             input_step(backend, &action, caps, previous, last_frame_seq, None)

@@ -1,0 +1,47 @@
+version: 1
+name: drag-recyclerview
+description: >-
+  A long press on the alpha RecyclerView row starts a real drag. Holding and
+  moving the touch stream drags the cyan shadow onto the gamma row; gamma
+  accepts the drop with ClipData at DROP time, the local state is visible, the
+  adapter reorders to beta, gamma, alpha, and reportDropResult returns true.
+app: fixtures/build/apps/drag-recyclerview.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+animations: off
+expectation: pass
+budgets: {memory_mib: 1536, wall_ms: 120000}
+steps:
+  - launch: {activity: dev.acos.fixtures.dragrecyclerview/.MainActivity, clear_state: true}
+  - assert_text:
+      selector: {id: rv_status}
+      text: {exact: "rv idle"}
+  - record: {action: start, format: frames, max_fps: 10}
+  - swipe:
+      from: {x: 540, y: 779}
+      to: {x: 540, y: 1619}
+      hold_ms: 900
+      duration_ms: 420
+      settle: content
+      settle_timeout_ms: 15000
+  - record: {action: stop}
+  - assert_text:
+      selector: {id: rv_status}
+      text: {exact: "rv accepted: rv-payload"}
+      timeout_ms: 10000
+  - assert_log:
+      tag: AcosRvDrag
+      patterns:
+        - '^start result=true$'
+        - '^source touch_cancel$'
+        - '^row started target=alpha label=rv-label has_clip=false local=rv-token$'
+        - '^rv started label=rv-label has_clip=false local=rv-token$'
+        - '^row entered target=gamma$'
+        - '^row drop target=gamma text=rv-payload local=rv-token$'
+        - '^items=beta,gamma,alpha$'
+        - '^rv ended result=true status=rv accepted: rv-payload$'
+      timeout_ms: 10000
+  - assert_no_crash: {}

@@ -166,7 +166,8 @@ doctor → inspect → launch → status → observe_tree → tap/key/swipe → 
    tree.
 6. **Act.** `acos_tap { text }` (preferred) or `acos_tap { x, y }`;
    `acos_key { code }`; `acos_text { text }` to type into the focused editor;
-   `acos_swipe { from, to }`.
+   `acos_swipe { from, to }` (add `hold_ms` to hold first, for example to start
+   a drag from a long press).
 
    `acos_text` / `acos session text` edits the field the way a soft keyboard
    does: it finds the focused view, asks the framework for its own

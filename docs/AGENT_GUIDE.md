@@ -294,6 +294,19 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> fil
    into view. `duration_ms` defaults to 400 (120 with `fling: true`); a slow
    drag follows the finger, a fling coasts on the list's own physics.
 
+   **`hold_ms` drives a drag.** `acos_swipe` and a scenario `swipe` accept
+   `hold_ms` (default 0; CLI `acos swipe --hold-ms` and
+   `acos session swipe --hold-ms`): the pointer goes DOWN at `from`, stays
+   there for `hold_ms` milliseconds, then moves to `to` and lifts. A long hold
+   lets the app's own long-press handler call `View.startDragAndDrop`; ACOS
+   answers `IWindowSession.performDrag` with a real token, dispatches
+   `ACTION_DRAG_STARTED`/`LOCATION`/`ENTERED`/`EXITED`/`DROP`/`ENDED` through
+   `IWindow.dispatchDragEvent`, moves the drag with the held touch stream, and
+   shows the drag shadow surface in frames while the drag is live. A drop
+   calls `reportDropResult`; `cancelDragAndDrop`, `updateDragShadow` and a
+   touch cancel end or update the drag. `DRAG_FLAG_GLOBAL` across apps stays
+   `UNSUPPORTED_ANDROID_API` and the drag stays in the source window.
+
    **`until` is `scroll_until`.** With a selector, the call repeats the swipe
    (bounded by `max_attempts`, default 6, 10 with `fling`) and after **every**
    swipe takes a fresh **settled** traversal and looks for the node. `until.found`
@@ -336,7 +349,7 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> fil
    ```
 
    `swipe` takes `from`/`to` points or `direction` (+ `distance`), `duration_ms`,
-   `fling`, the per-step `settle`/`settle_timeout_ms` rules and SE1's
+   `hold_ms`, `fling`, the per-step `settle`/`settle_timeout_ms` rules and SE1's
    `expect_change`. `long_press` takes `selector` or `x`+`y`, `duration_ms`
    (default 600), the same `settle`/`settle_timeout_ms` rules and
    `expect_change`/`expect_handled`; the pointer stays down for `duration_ms`
@@ -627,6 +640,7 @@ acos session text --text "Ada" --clear --json          # replace the focused fie
 acos session text --from-file secret.txt --json        # never echoed; reports chars + masked
 acos session swipe --direction up --distance 900 --settle content --json
 acos session swipe 540 1800 540 600 --settle content --json  # positional X1 Y1 X2 Y2
+acos session swipe 540 611 540 1163 --hold-ms 900 --duration-ms 320 --settle content --json
 acos session scroll --direction up --distance 900 --settle content --json
 acos session long-press --id longclick --duration-ms 700 --json
 acos session key back --settle content --json          # names or numeric codes (67 = DEL)

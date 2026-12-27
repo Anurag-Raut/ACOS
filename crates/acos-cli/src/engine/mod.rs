@@ -639,6 +639,7 @@ pub trait SessionBackend {
         _to: (f32, f32),
         _duration_ms: u64,
         _fling: bool,
+        _hold_ms: u64,
     ) -> Result<(), BackendError> {
         Err(BackendError::unsupported(
             "input.swipe",
@@ -691,7 +692,7 @@ pub trait SessionBackend {
             acos_verify::backend::ScrollUntilMovement::new(self.scroll_until_tree()?);
         let mut last: Option<(u64, usize, Vec<String>)> = None;
         for attempt in 1..=attempts {
-            self.swipe(from, to, duration_ms, fling)?;
+            self.swipe(from, to, duration_ms, fling, 0)?;
             // REL3H2: the swipe's own delivery (`handled`) is read before the
             // traversal, which overwrites the engine's last-input record.
             let delivery = self.last_input_delivery();
@@ -1529,6 +1530,7 @@ impl Backend for EngineBackend {
                         from,
                         to,
                         duration_ms,
+                        hold_ms,
                         fling,
                     } => {
                         if !caps.swipe {
@@ -1545,6 +1547,7 @@ impl Backend for EngineBackend {
                                 (to.0 as f32, to.1 as f32),
                                 *duration_ms,
                                 *fling,
+                                *hold_ms,
                             )?;
                         }
                         self.action_result(previous, action.kind())

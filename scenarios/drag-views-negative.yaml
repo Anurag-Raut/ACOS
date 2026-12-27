@@ -1,0 +1,87 @@
+version: 1
+name: drag-views-negative
+description: >-
+  Drags that must not be accepted: Drop reject returns false on DROP and the
+  drag ends with result false, a drop on a blank view is not accepted, and
+  cancelDragAndDrop ends the drag without a drop.
+app: fixtures/build/apps/drag-views.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+animations: off
+expectation: pass
+budgets: {memory_mib: 1536, wall_ms: 150000}
+steps:
+  - launch: {activity: dev.acos.fixtures.dragviews/.MainActivity, clear_state: true}
+  - swipe:
+      from: {x: 540, y: 611}
+      to: {x: 540, y: 1552}
+      hold_ms: 900
+      duration_ms: 400
+      settle: content
+      settle_timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "rejected: drag-payload"}
+      timeout_ms: 10000
+  - assert_log:
+      tag: AcosDrag
+      patterns:
+        - '^start result=true$'
+        - '^accept started'
+        - '^root started'
+        - '^reject drop text=drag-payload$'
+        - '^accept ended result=false$'
+        - '^root ended result=false status=rejected: drag-payload$'
+      timeout_ms: 10000
+  - swipe:
+      from: {x: 540, y: 611}
+      to: {x: 540, y: 1941}
+      hold_ms: 900
+      duration_ms: 500
+      settle: content
+      settle_timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {exact: cancelled}
+      timeout_ms: 10000
+  - assert_log:
+      tag: AcosDrag
+      patterns:
+        - '^root drop$'
+        - '^root ended result=false status=cancelled$'
+      timeout_ms: 10000
+  - swipe:
+      from: {x: 540, y: 842}
+      to: {x: 540, y: 1163}
+      hold_ms: 1200
+      duration_ms: 200
+      settle: content
+      settle_timeout_ms: 15000
+  - assert_log:
+      tag: AcosDrag
+      patterns:
+        - '^start result=true$'
+        - '^cancel_called$'
+        - '^root ended result=false status=cancelled$'
+      timeout_ms: 10000
+  - swipe:
+      from: {x: 540, y: 2209}
+      to: {x: 540, y: 1163}
+      hold_ms: 900
+      duration_ms: 400
+      settle: content
+      settle_timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "accepted: drag-payload"}
+      timeout_ms: 10000
+  - assert_log:
+      tag: AcosDrag
+      patterns:
+        - '^start global result=true$'
+        - '^accept drop text=drag-payload local=local-token$'
+      timeout_ms: 10000
+  - assert_no_crash: {}

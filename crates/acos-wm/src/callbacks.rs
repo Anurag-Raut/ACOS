@@ -110,6 +110,25 @@ pub enum WmCallback {
         /// The reason string.
         reason: String,
     },
+    /// `dispatchDragEvent(DragEvent)` (code 12).
+    DispatchDragEvent {
+        /// `DragEvent.mAction`.
+        action: i32,
+        /// `DragEvent.mX` (window coordinates).
+        x: f32,
+        /// `DragEvent.mY` (window coordinates).
+        y: f32,
+        /// `DragEvent.mOffsetX`.
+        offset_x: f32,
+        /// `DragEvent.mOffsetY`.
+        offset_y: f32,
+        /// `DragEvent.mDragResult`.
+        result: bool,
+        /// Raw `ClipData.writeToParcel` body, present only on `ACTION_DROP`.
+        clip_data: Option<Vec<u8>>,
+        /// Raw `ClipDescription.writeToParcel` body.
+        clip_description: Option<Vec<u8>>,
+    },
 }
 
 impl WmCallback {
@@ -125,6 +144,7 @@ impl WmCallback {
             WmCallback::Moved { .. } => 6,
             WmCallback::DispatchAppVisibility { .. } => 7,
             WmCallback::CloseSystemDialogs { .. } => 9,
+            WmCallback::DispatchDragEvent { .. } => 12,
             WmCallback::WindowFocusChanged { .. } => 17,
         }
     }
@@ -141,6 +161,7 @@ impl WmCallback {
             WmCallback::Moved { .. } => "moved",
             WmCallback::DispatchAppVisibility { .. } => "dispatchAppVisibility",
             WmCallback::CloseSystemDialogs { .. } => "closeSystemDialogs",
+            WmCallback::DispatchDragEvent { .. } => "dispatchDragEvent",
             WmCallback::WindowFocusChanged { .. } => "windowFocusChanged",
         }
     }
@@ -226,6 +247,41 @@ impl WmCallback {
             }
             WmCallback::CloseSystemDialogs { reason } => {
                 p.write_string16(reason)?;
+                Ok(())
+            }
+            WmCallback::DispatchDragEvent {
+                action,
+                x,
+                y,
+                offset_x,
+                offset_y,
+                result,
+                clip_data,
+                clip_description,
+            } => {
+                p.write_int32(1);
+                p.write_int32(*action);
+                p.write_float(*x);
+                p.write_float(*y);
+                p.write_float(*offset_x);
+                p.write_float(*offset_y);
+                p.write_int32(i32::from(*result));
+                match clip_data {
+                    Some(bytes) => {
+                        p.write_int32(1);
+                        p.write_raw_bytes(bytes);
+                    }
+                    None => p.write_int32(0),
+                }
+                match clip_description {
+                    Some(bytes) => {
+                        p.write_int32(1);
+                        p.write_raw_bytes(bytes);
+                    }
+                    None => p.write_int32(0),
+                }
+                p.write_int32(0);
+                p.write_int32(0);
                 Ok(())
             }
             WmCallback::WindowFocusChanged { focused } => {

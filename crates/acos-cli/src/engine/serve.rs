@@ -4821,6 +4821,11 @@ fn swipe(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError> 
     reject_expect_change_without_pixel_evidence(args)?;
     reject_expect_change_for_settle(args, settle)?;
     let (from, to, duration_ms) = swipe_points(session, args)?;
+    let hold_ms = args
+        .get("hold_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(30_000);
     let fling = fling_requested(args);
     let result = if let Some(until) = args.get("until").filter(|value| !value.is_null()) {
         if settle == "fast" {
@@ -4856,7 +4861,7 @@ fn swipe(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError> 
     } else {
         session.set_settle_mode(settle);
         session.begin_input();
-        session.swipe(from, to, duration_ms, fling)?;
+        session.swipe(from, to, duration_ms, fling, hold_ms)?;
         input_result(session, "swipe", Value::Null, diff)
     };
     check_expect_change(args, session, &result)?;
