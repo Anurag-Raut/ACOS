@@ -40,6 +40,7 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Message;
 import android.os.ParcelFileDescriptor;
 import android.system.ErrnoException;
 import android.system.Os;
@@ -347,6 +348,30 @@ public final class WebViewChromiumCore {
     private volatile String mUserAgent;
     private volatile boolean mPrivateBrowsing;
     private volatile int mCacheMode = -1;
+    private volatile boolean mLastMainRequestWasPost;
+    private volatile String mLastPostUrl;
+    private volatile String mLastPostData;
+    private volatile JSONObject mLastPostHeaders;
+    private static final int MSG_FORM_DONT_RESEND = 1;
+    private static final int MSG_FORM_RESEND = 2;
+    private static final class RenderGoneDetail extends android.webkit.RenderProcessGoneDetail {
+        private final boolean mCrashed;
+
+        RenderGoneDetail(boolean crashed) {
+            mCrashed = crashed;
+        }
+
+        @Override
+        public boolean didCrash() {
+            return mCrashed;
+        }
+
+        @Override
+        public int rendererPriorityAtExit() {
+            return WebView.RENDERER_PRIORITY_IMPORTANT;
+        }
+    }
+
     private static final class LoopbackCacheEntry {
         int status;
         String reason;
@@ -1493,6 +1518,17 @@ public final class WebViewChromiumCore {
             evaluateJavascript(Uri.decode(url.substring("javascript:".length())), null);
             return;
         }
+        if ("chrome://kill".equals(url) || "chrome://crash".equals(url)) {
+            mUrl = url;
+            final boolean crashed = "chrome://crash".equals(url);
+            mUi.post(() -> {
+                WebViewClient client = mClient;
+                if (client != null && mWebView != null) {
+                    client.onRenderProcessGone(mWebView, new RenderGoneDetail(crashed));
+                }
+            });
+            return;
+        }
         int schemeEnd = url.indexOf(':');
         if (schemeEnd > 0 && !isWebViewScheme(url.substring(0, schemeEnd))) {
             mUrl = url;
@@ -1760,6 +1796,40 @@ public final class WebViewChromiumCore {
     }
 
     void reload() {
+        if (mLastMainRequestWasPost) {
+            final WebViewClient client = mClient;
+            if (client != null && mWebView != null) {
+                final String url = mLastPostUrl;
+                final String postData = mLastPostData;
+                final JSONObject headers = mLastPostHeaders;
+                Handler handler = new Handler(Looper.getMainLooper(), message -> {
+                    if (message.what == MSG_FORM_RESEND && url != null) {
+                        Map<String, String> map = new HashMap<>();
+                        if (headers != null) {
+                            java.util.Iterator<String> keys = headers.keys();
+                            while (keys.hasNext()) {
+                                String key = keys.next();
+                                map.put(key, headers.optString(key, ""));
+                            }
+                        }
+                        byte[] body = postData == null
+                                ? new byte[0] : postData.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                        loadUrl(url, map.isEmpty() ? null : map, body, false);
+                    }
+                    return true;
+                });
+                final WebViewClient target = client;
+                final WebView view = mWebView;
+                final Message dontResend = Message.obtain(handler, MSG_FORM_DONT_RESEND);
+                final Message resend = Message.obtain(handler, MSG_FORM_RESEND);
+                mUi.post(() -> {
+                    if (mClient == target && mWebView == view) {
+                        target.onFormResubmission(view, dontResend, resend);
+                    }
+                });
+                return;
+            }
+        }
         call("view.reload");
     }
 
@@ -4222,6 +4292,13 @@ public final class WebViewChromiumCore {
                 return false;
             }
             sendInput("input.key", key);
+            final android.view.KeyEvent unhandled = new android.view.KeyEvent(event);
+            final WebViewClient notifyClient = client;
+            mUi.post(() -> {
+                if (notifyClient != null && mWebView != null && mClient == notifyClient) {
+                    notifyClient.onUnhandledKeyEvent(mWebView, unhandled);
+                }
+            });
             return true;
         } catch (org.json.JSONException e) {
             throw failure("input.key", e);
@@ -5208,7 +5285,7 @@ public final class WebViewChromiumCore {
                     final boolean[] answer = new boolean[1];
                     final java.util.concurrent.CountDownLatch done =
                             new java.util.concurrent.CountDownLatch(1);
-                    mUi.post(() -> {
+                    mUi.postAtFrontOfQueue(() -> {
                         answer[0] = mWebView != null && client.shouldOverrideUrlLoading(mWebView,
                                 new AcosWebResourceRequest(url, "GET", Collections.emptyMap(),
                                         params.optBoolean("isMainFrame", true),
@@ -5276,6 +5353,18 @@ public final class WebViewChromiumCore {
          */
         private JSONObject intercept(JSONObject params) {
             String url = params.optString("url", "");
+            String method = params.optString("method", "GET");
+            if ("Document".equals(params.optString("resourceType", ""))
+                    && params.optBoolean("isForMainFrame", false)) {
+                if ("POST".equalsIgnoreCase(method)) {
+                    mLastMainRequestWasPost = true;
+                    mLastPostUrl = url;
+                    mLastPostData = params.optString("postData", "");
+                    mLastPostHeaders = params.optJSONObject("headers");
+                } else if ("GET".equalsIgnoreCase(method)) {
+                    mLastMainRequestWasPost = false;
+                }
+            }
             JSONObject result = new JSONObject();
             try {
                 if (mInterceptAll && mClient != null) {
