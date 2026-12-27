@@ -667,11 +667,11 @@ build_apk native-hostile "$HOSTILE_JNI_WORK:lib"
 # launch-extras-probe (LAUNCHEXTRAS), opaque-extras-probe (app-defined extras), jobs-probe (JOBS: JobScheduler/AlarmManager).
 for app in counter tree-cap widget-gallery todo-list multi-activity two-activity pip-probe finish-start form-validation settle-lab anim-hw-probe \
            hw-bitmap-probe thread-heavy svg-viewbox offscreen-pager looper-wake sensor-probe \
-           notif-perm-probe permissioncontroller perm-probe systemui \
+           notif-perm-probe permissioncontroller perm-probe systemui livepicker \
            launcher settings settings-probe launch-extras-probe opaque-extras-probe jobs-probe crash-button \
            theme-probe theme-config-probe emu-config-probe prefs-seed storage-probe storage-second \
            storage-bench picker-probe device-id-probe traversal-probe delayed-draw-probe app-language \
-           drag-views; do
+           drag-views wallpaper-probe; do
     build_apk "$app"
 done
 build_drag_recyclerview

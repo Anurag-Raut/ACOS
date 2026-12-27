@@ -9666,6 +9666,7 @@ public final class LaunchMain {
         setField(cls, info, "supportedModes", modes);
         setField(cls, info, "logicalDensityDpi", DENSITY_DPI);
         setField(cls, info, "state", 2);
+        setField(cls, info, "committedState", 2);
         setField(cls, info, "colorMode", 0);
         setField(cls, info, "installOrientation", 0);
         setField(cls, info, "renderFrameRate", REFRESH_RATE_HZ);

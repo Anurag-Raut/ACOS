@@ -2807,11 +2807,19 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   `PROTECTED_BROADCAST_LIST_UNAVAILABLE` and the `reason`. Run `acos doctor` and restore the
   image before you trust a broadcast result from that Session.
 
+* **Live wallpaper chooser (`system.wallpaper`).** The `real` profile stages the
+  `com.android.wallpaper.livepicker` system app to answer `LIVE_WALLPAPER_CHOOSER`,
+  `CHANGE_LIVE_WALLPAPER` and `SET_WALLPAPER`. It lists installed live wallpapers
+  and previews the real `WallpaperService.Engine`; its frames render through the
+  software window canvas (`Surface.lockHardwareCanvas()` from framework overlay
+  v4). "Set" and "Back" return Android's canceled result because no wallpaper is
+  persisted and `setWallpaperComponent` stays `UNSUPPORTED_ANDROID_API`. The
+  module auto-attaches when the app manifest declares
+  `android.software.live_wallpaper` or its DEX references a live wallpaper
+  service or intent; explicit `system.wallpaper:real` is also accepted.
 * **Other known limits (v0.12.0).** No media-projection permission screen
   (`MediaProjectionPermissionActivity`) is available, so screen-capture
-  requests fail with `ActivityNotFoundException`. No activity handles
-  `CHANGE_LIVE_WALLPAPER` or `LIVE_WALLPAPER_CHOOSER`; ACOS has no live
-  wallpaper chooser. A window drawn on the software canvas cannot call
+  requests fail with `ActivityNotFoundException`. A window drawn on the software canvas cannot call
   `Canvas.drawRenderNode`: AOSP's software `Canvas` throws
   `IllegalArgumentException: Software rendering doesn't support drawRenderNode`
   (for example, some Compose graphics layers). Guest FPCR trap bits `#0x700`

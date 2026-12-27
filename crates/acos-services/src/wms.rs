@@ -1843,6 +1843,35 @@ impl ServiceObject for WmsService {
                     },
                 ]
             }
+            "attachWindowContextToDisplayArea" => {
+                let display = args.get(2).and_then(Value::as_int).unwrap_or(0);
+                if display != state.wm.display.id {
+                    return Err(crate::error::ServiceError::BadRequest {
+                        interface: interface.to_string(),
+                        method: method.name.clone(),
+                        detail: format!("Display#{display} could not be found!"),
+                    });
+                }
+                vec![Value::TypedObject(
+                    crate::client_transaction::process_configuration(),
+                )]
+            }
+            "attachToDisplayContent" => {
+                let display = args.get(1).and_then(Value::as_int).unwrap_or(0);
+                if display != state.wm.display.id {
+                    return Err(crate::error::ServiceError::BadRequest {
+                        interface: interface.to_string(),
+                        method: method.name.clone(),
+                        detail: format!("Display#{display} could not be found!"),
+                    });
+                }
+                vec![Value::TypedObject(
+                    crate::client_transaction::process_configuration(),
+                )]
+            }
+            "attachWindowContextToWindowToken" | "detachWindowContextFromWindowContainer" => {
+                vec![]
+            }
             // `IWindowManager.openSession(IWindowSessionCallback)` creates a
             // **new** session and answers **that session's** `IWindowSession`
             // binder, exactly like stock `WindowManagerService.openSession`
