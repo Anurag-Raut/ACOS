@@ -1574,8 +1574,10 @@ impl InputHost {
             return self.collect(&token, &gesture, ack_wait);
         }
         if !lock(&self.state).touch_active(token) {
-            let gesture = crate::input_channel::Gesture { dispatches };
-            return self.collect(&token, &gesture, ack_wait);
+            return Err(ChannelError::Io(format!(
+                "swipe from ({},{}) touch ended during hold and no drag is active: move not sent",
+                from.0, from.1
+            )));
         }
         for (index, sample) in samples.iter().enumerate().skip(1) {
             let scheduled = started
@@ -3089,6 +3091,41 @@ mod swipe_stream_tests {
             gesture.acks.iter().any(|ack| !ack.handled) && gesture.acks.iter().any(|ack| ack.handled),
             "the mixed handled/unhandled acks are reported per event, not folded away"
         );
+    }
+
+    #[test]
+    fn swipe_hold_reports_when_touch_ends_during_hold_without_drag() {
+        let mut dispatch = InputDispatch::new();
+        dispatch
+            .register_window(TOKEN, "Surface(name=acos-fixture/scroll-list)/@0x31")
+            .expect("register");
+        let fd = dispatch.duplicate_client_fd(TOKEN).expect("client fd");
+        let mut guest = LoopbackConsumer::new(fd);
+        guest.recv().expect("recv").expect("registration message");
+        let state = Arc::new(Mutex::new(dispatch));
+        let host = InputHost {
+            state: Arc::clone(&state),
+            relayout_tx: None,
+            stack: None,
+        };
+        let canceller = {
+            let state = Arc::clone(&state);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(10));
+                lock(&state).cancel_touch(TOKEN).expect("cancel touch");
+            })
+        };
+        let error = host
+            .swipe_hold(
+                (100.0, 100.0),
+                (300.0, 100.0),
+                Duration::from_millis(10),
+                Duration::from_millis(60),
+                Duration::from_millis(10),
+            )
+            .expect_err("no move may be reported after the touch ended");
+        canceller.join().expect("canceller");
+        assert!(error.to_string().contains("move not sent"), "{error}");
     }
 
     #[test]
