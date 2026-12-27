@@ -6994,7 +6994,11 @@ public final class LaunchMain {
         if (v instanceof ViewGroup) {
             ViewGroup g = (ViewGroup) v;
             int n = g.getChildCount();
-            for (int i = 0; i < n; i++) {
+            int[] order = childDrawingOrder(g, n);
+            if (order == null) order = identityOrder(n);
+            for (int pos = 0; pos < order.length; pos++) {
+                int i = order[pos];
+                if (i < 0 || i >= n) continue;
                 View child = ViewChildren.childAt(g, i);
                 if (child == null) continue;
                 if (budget[0] <= 0) {

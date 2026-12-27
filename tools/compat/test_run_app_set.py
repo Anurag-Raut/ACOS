@@ -1026,7 +1026,7 @@ class WebViewPixelHonestyTest(unittest.TestCase):
             write_three_band_png(path, 300, 400, rect=(20, 20, 140, 140))
             self.assertIsNone(mod.blank_webview_outcome(nodes, path))
 
-    def test_earlier_sibling_button_with_ink_still_masks_blank_webview(self):
+    def test_earlier_sibling_button_does_not_mask_webview(self):
         tree = {"result": {"tree": {"nodes": [{
             "class": "android.widget.FrameLayout", "bounds": "[0,0][300,400]",
             "visible": True, "text": "", "children": [
@@ -1046,9 +1046,7 @@ class WebViewPixelHonestyTest(unittest.TestCase):
             path = Path(tmp) / "earlier-sibling-button.png"
             write_three_band_png(path, 300, 400, rect=(100, 100, 180, 180))
             result = mod.blank_webview_outcome(nodes, path)
-        self.assertIsNotNone(result)
-        self.assertEqual(result[0], "degraded")
-        self.assertIn(result[1], ("BLANK_WEBVIEW", "WEBVIEW_UNVERIFIED"))
+        self.assertIsNone(result)
 
     def test_later_sibling_leaf_masks_webview(self):
         tree = {"result": {"tree": {"nodes": [{
@@ -3472,6 +3470,15 @@ class MainFlowTest(unittest.TestCase):
         self.assertEqual(self._webview([dialog], [self.PAGE]), ("degraded", "WEBVIEW_UNVERIFIED"))
         image = self._node("android.widget.ImageView", "[0,0][200,300]")
         self.assertEqual(self._webview([image], [self.PAGE]), ("degraded", "WEBVIEW_UNVERIFIED"))
+
+    def test_empty_host_and_higher_dialog_content_do_not_hide_visible_page(self):
+        page = self._node("android.view.View", "[40,120][100,150]", text="Page", virtual=True)
+        web = self._node("RNCWebView", "[0,60][200,300]", webview=True, text="", children=[page])
+        host = self._node("com.example.ModalHostView", "[0,0][200,300]")
+        label = self._node("TextView", "[120,220][160,250]", window_id="w1", text="Save")
+        dialog = self._node("DecorView", "[0,0][200,300]", window_id="w1", children=[label])
+        ink = [self.PAGE, (120, 220, 160, 250)]
+        self.assertEqual(self._judge([web, host, dialog], ink)[0], ("works", "-"))
 
     SHARED = {"ACOS_ART_BOOT_IMAGE": "shared-fixed"}
 

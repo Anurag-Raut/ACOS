@@ -644,24 +644,27 @@ IMAGE_CLASS_RE = re.compile(r"(Image\w*|Surface\w*|Texture\w*|Video\w*)View$")
 PAINTING_LEAF_CLASS_RE = re.compile(r"(Image|Button|Progress|Surface|Texture)", re.IGNORECASE)
 
 
-def _is_empty_unpainted_leaf(node, has_children):
-    """Return True when `node` has no content of its own and cannot paint over a page."""
-    if has_children or node.get("virtual") is True:
-        return False
-    if _is_labelled(node) or node.get("clickable"):
-        return False
-    hint = node.get("hint")
-    if isinstance(hint, str) and hint.strip():
-        return False
-    return not PAINTING_LEAF_CLASS_RE.search(str(node.get("class") or ""))
-
-
 def _is_layout_container(node):
     """Return True for an unlabelled, non-clickable node that only groups other nodes."""
     if _is_labelled(node) or node.get("clickable") or is_webview_node(node):
         return False
-    return bool(node.get("children")) or bool(
-        LAYOUT_CLASS_RE.search(str(node.get("class") or "")))
+    if node.get("children") or LAYOUT_CLASS_RE.search(str(node.get("class") or "")):
+        return True
+    if node.get("virtual") is True or PAINTING_LEAF_CLASS_RE.search(
+            str(node.get("class") or "")):
+        return False
+    hint = node.get("hint")
+    if isinstance(hint, str) and hint.strip():
+        return False
+    return True
+
+
+def _window_has_content(nodes, window_id):
+    """Return True when a window holds a node that paints its own content."""
+    return any(
+        isinstance(other, dict) and other.get("window_id") == window_id
+        and _node_visible(other) and not _is_layout_container(other)
+        for other in nodes)
 
 
 def _contains(outer, inner):
@@ -1051,14 +1054,10 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_win
         has_parents = any(
             isinstance(other, dict) and other.get("_parent") is not None
             for other in nodes)
-        child_parents = {
-            other.get("_parent")
-            for other in nodes
-            if isinstance(other, dict) and isinstance(other.get("_parent"), int)
-        }
-        # Only nodes that paint their own content are masks. A layout container is not:
-        # a tree has many transparent ones over a painted page. Its background can still
-        # paint over part of the page, so page text there is not evidence.
+        # Only nodes drawn after the WebView can cover it. A layout container is not a
+        # mask by itself: a tree has many transparent ones over a painted page. Its
+        # background can still paint over part of the page, so page text there is not
+        # evidence.
         masks = []
         container_masks = []
         for other_index, other in enumerate(nodes):
@@ -1069,9 +1068,7 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_win
             if other.get("virtual") is True and owners.get(other_index) == index:
                 continue
             if has_parents and not _painted_after(nodes, other_index, index):
-                if _is_empty_unpainted_leaf(
-                        other, other_index in child_parents or bool(other.get("children"))):
-                    continue
+                continue
             other_rect = node_bounds(other)
             if other_rect is not None:
                 dilated = (
@@ -1084,8 +1081,13 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_win
                     continue
                 if not _is_layout_container(other):
                     masks.append(dilated)
-                elif (not _contains(other_rect, clipped)
-                        or other.get("window_id") != node.get("window_id")):
+                elif other.get("window_id") != node.get("window_id"):
+                    # A higher window's content nodes paint over the WebView; its
+                    # full-window layout containers are transparent. If the window has
+                    # no content, the container itself is the only cover.
+                    if not _window_has_content(nodes, other.get("window_id")):
+                        container_masks.append(dilated)
+                elif not _contains(other_rect, clipped):
                     container_masks.append(dilated)
         text_ok = False
         for other_index, other in enumerate(nodes):
