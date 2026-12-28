@@ -2653,7 +2653,7 @@ pub fn reference_merged_configuration_with_locale(
         compat_smallest_screen_width_dp: smallest_dp,
         window_configuration: WindowConfiguration {
             bounds: display.frame,
-            app_bounds: Some(display.window_frame()),
+            app_bounds: Some(display.app_bounds),
             max_bounds: display.frame,
             windowing_mode: 1, // WINDOWING_MODE_FULLSCREEN
             activity_type: 0,  // ACTIVITY_TYPE_UNDEFINED

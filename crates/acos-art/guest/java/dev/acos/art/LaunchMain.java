@@ -2716,7 +2716,7 @@ public final class LaunchMain {
         PANEL_W = odd ? sBasePanelH : sBasePanelW;
         PANEL_H = odd ? sBasePanelW : sBasePanelH;
         APP_W = PANEL_W;
-        APP_H = REPORT_INSETS ? PANEL_H : PANEL_H - STATUS_INSET - NAV_INSET;
+        APP_H = PANEL_H - STATUS_INSET - NAV_INSET;
     }
 
     /** U3: boot at the host's current display rotation (late-spawned process). */
@@ -9333,26 +9333,14 @@ public final class LaunchMain {
     static final float REFRESH_RATE_HZ = 60.000004f;
     static int STATUS_INSET = envInt("ACOSLAUNCH_STATUS_INSET", 128);
     static int NAV_INSET = envInt("ACOSLAUNCH_NAV_INSET", 63);
-    /**
-     * W7: the app-window inset model the host WMS is using. `carve` is the
-     * pre-W7 shim (the app area is the display minus the bars); `report` is
-     * AOSP's model (the app window is the full display and the WMS reports the
-     * bar insets, which DecorView or the app's own padding consumes).
-     *
-     * <p>The guest must derive the same `DisplayInfo.appWidth/appHeight` and
-     * `Configuration` size as the WMS frame, otherwise a `report` run would
-     * still tell the app it owns only the carved rectangle.
-     */
-    static String WM_INSETS = env("ACOSLAUNCH_WM_INSETS", "carve");
-    static boolean REPORT_INSETS = "report".equalsIgnoreCase(WM_INSETS);
     static int sUiMode = "dark".equalsIgnoreCase(env("ACOSLAUNCH_THEME", "light"))
             ? (Configuration.UI_MODE_TYPE_NORMAL | Configuration.UI_MODE_NIGHT_YES)
             : (Configuration.UI_MODE_TYPE_NORMAL | Configuration.UI_MODE_NIGHT_NO);
     /** Live display locale (`wm set-locale`), normalized BCP-47. */
     static String sLocale = env("ACOSLAUNCH_LOCALE", "en-US");
-    /** Device pixels the app area occupies (`appWidth`/`appHeight`). */
+    /** Device pixels in the display's non-decor frame (`appWidth`/`appHeight`). */
     static int APP_W = PANEL_W;
-    static int APP_H = REPORT_INSETS ? PANEL_H : PANEL_H - STATUS_INSET - NAV_INSET;
+    static int APP_H = PANEL_H - STATUS_INSET - NAV_INSET;
 
     static String env(String name, String fallback) {
         try {
@@ -9558,7 +9546,10 @@ public final class LaunchMain {
 
     /**
      * Populate display, app, and max bounds on a Configuration's
-     * WindowConfiguration from the current panel size and inset mode.
+     * WindowConfiguration from the current panel size. The root display
+     * configuration's app bounds are the non-decor frame
+     * (DisplayPolicy.DecorInsets.Info.mNonDecorFrame), independent of the
+     * window inset model.
      * Must not call rotatedConfiguration() (which calls displayConfiguration()).
      */
     static void applyDisplayBounds(Configuration cfg) {
@@ -9567,9 +9558,8 @@ public final class LaunchMain {
             return;
         }
         android.graphics.Rect bounds = new android.graphics.Rect(0, 0, PANEL_W, PANEL_H);
-        android.graphics.Rect app = REPORT_INSETS
-                ? new android.graphics.Rect(0, 0, PANEL_W, PANEL_H)
-                : new android.graphics.Rect(0, STATUS_INSET, PANEL_W, PANEL_H - NAV_INSET);
+        android.graphics.Rect app = new android.graphics.Rect(
+                0, STATUS_INSET, PANEL_W, PANEL_H - NAV_INSET);
         try {
             wc.getClass().getMethod("setBounds", android.graphics.Rect.class).invoke(wc, bounds);
             wc.getClass().getMethod("setAppBounds", android.graphics.Rect.class).invoke(wc, app);

@@ -6,9 +6,10 @@
 # `DecorView.getRootWindowInsets()` and `WindowManager.getCurrentWindowMetrics()`
 # and prints them. On the default API-34 profile the full display is
 # 1080x2400@420 with a 128 px status bar and a 63 px navigation bar, so the app
-# must own the full display and see those insets. Under the pre-W7
-# `ACOS_WM_INSETS=carve` model the frame is `[0,128][1080,2337]` and the same
-# `InsetsState` calculates to zero; this scenario is expected to fail there.
+# must own the full display and see those insets; the display metrics keep the
+# non-decor app size 1080x2209. Under the pre-W7 `ACOS_WM_INSETS=carve` model
+# the frame is `[0,128][1080,2337]` and the same `InsetsState` calculates to
+# zero; this scenario is expected to fail there.
 version: 1
 name: w7-insets-report
 # AOSP full-display window + reported InsetsState (WindowLayout.computeFrames).
@@ -33,5 +34,5 @@ steps:
   - assert_text: {selector: {id: system_bars}, text: {exact: "systemBars=128,63"}}
   - assert_text: {selector: {id: decor}, text: {exact: "decor=[0,0][1080,2400]"}}
   - assert_text: {selector: {id: frame}, text: {exact: "frame=[0,0][1080,2400]"}}
-  - assert_text: {selector: {id: display}, text: {exact: "display=1080x2400"}}
+  - assert_text: {selector: {id: display}, text: {exact: "display=1080x2209"}}
   - capture: {name: w7-insets-report, format: png, fresh: true}
