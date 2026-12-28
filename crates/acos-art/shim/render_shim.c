@@ -1027,6 +1027,248 @@ static void fill_yuv420_colorbars(const acos_ahb_planes_t* p,
     }
 }
 
+/*
+ * Fake performance-hint manager (CTS os PerformanceHintManagerTest): the
+ * image has no PowerHAL, so libandroid's APerformanceHint_getManager returns
+ * NULL. The session keeps the thread list so setThreads/getThreadIds agree.
+ */
+#define ACOS_PH_SEAL_FUTURE_WRITE 0x10
+#define ACOS_PH_SEAL_SEAL 0x1
+#define ACOS_PH_F_ADD_SEALS 1033
+#define ACOS_PH_F_GET_SEALS 1034
+
+int ashmem_set_prot_region(int fd, int prot) {
+    int seals = fcntl(fd, ACOS_PH_F_GET_SEALS);
+    if (seals == -1) {
+        int (*real_fn)(int, int) = NULL;
+        *(void**)(&real_fn) = dlsym(RTLD_NEXT, "ashmem_set_prot_region");
+        if (real_fn) return real_fn(fd, prot);
+        return -1;
+    }
+    if (prot & PROT_WRITE) {
+        if (seals & ACOS_PH_SEAL_FUTURE_WRITE) {
+            errno = EINVAL;
+            return -1;
+        }
+        return 0;
+    }
+    if (prot == 0) {
+        if (seals & ACOS_PH_SEAL_SEAL) return 0;
+        return fcntl(fd, ACOS_PH_F_ADD_SEALS,
+                     ACOS_PH_SEAL_FUTURE_WRITE | ACOS_PH_SEAL_SEAL) == -1
+                   ? -1
+                   : 0;
+    }
+    if (seals & ACOS_PH_SEAL_SEAL) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (seals & ACOS_PH_SEAL_FUTURE_WRITE) return 0;
+    return fcntl(fd, ACOS_PH_F_ADD_SEALS, ACOS_PH_SEAL_FUTURE_WRITE) == -1 ? -1 : 0;
+}
+
+#define ACOS_PH_MAX_TIDS 32
+#define ACOS_PH_SESSION_MAGIC 0x50485353
+typedef struct acos_fake_session {
+    int magic;
+    size_t count;
+    int32_t tids[ACOS_PH_MAX_TIDS];
+    int64_t target;
+} acos_fake_session;
+static int acos_fake_manager;
+
+static acos_fake_session* acos_ph_session(void* raw) {
+    acos_fake_session* s = (acos_fake_session*)raw;
+    if (!s || s->magic != ACOS_PH_SESSION_MAGIC) return NULL;
+    return s;
+}
+
+static int acos_ph_set_threads(acos_fake_session* s, const int32_t* tids, size_t size) {
+    if (!s) return EINVAL;
+    if (size == 0 || size > ACOS_PH_MAX_TIDS) return EINVAL;
+    for (size_t i = 0; i < size; i++) {
+        /* The guest PID namespace starts at low tids; Android reserves those
+         * for kernel threads, so reject them like a device does. */
+        if (tids[i] <= 0) return EINVAL;
+        if (tids[i] <= 2) return EPERM;
+        if (syscall(SYS_tgkill, getpid(), tids[i], 0) != 0) return EPERM;
+    }
+    memcpy(s->tids, tids, size * sizeof(int32_t));
+    s->count = size;
+    return 0;
+}
+
+void* APerformanceHint_getManager(void) { return &acos_fake_manager; }
+
+int64_t APerformanceHint_getPreferredUpdateRateNanos(void* manager) {
+    (void)manager;
+    return 16666666;
+}
+
+void* APerformanceHint_createSession(void* manager, const int32_t* tids, size_t size,
+                                     int64_t initial_target) {
+    if (!manager || !tids || size == 0 || size > ACOS_PH_MAX_TIDS) return NULL;
+    acos_fake_session* s = (acos_fake_session*)calloc(1, sizeof(*s));
+    if (!s) return NULL;
+    s->magic = ACOS_PH_SESSION_MAGIC;
+    s->target = initial_target;
+    memcpy(s->tids, tids, size * sizeof(int32_t));
+    s->count = size;
+    return s;
+}
+
+int APerformanceHint_updateTargetWorkDuration(void* session_raw, int64_t target) {
+    acos_fake_session* s = acos_ph_session(session_raw);
+    if (!s || target <= 0) return EINVAL;
+    s->target = target;
+    return 0;
+}
+
+int APerformanceHint_reportActualWorkDuration(void* session_raw, int64_t actual) {
+    acos_fake_session* s = acos_ph_session(session_raw);
+    if (!s || actual <= 0) return EINVAL;
+    return 0;
+}
+
+void APerformanceHint_closeSession(void* session_raw) {
+    acos_fake_session* s = acos_ph_session(session_raw);
+    if (!s) return;
+    s->magic = 0;
+    free(s);
+}
+
+int APerformanceHint_sendHint(void* session_raw, int32_t hint) {
+    if (!acos_ph_session(session_raw) || hint < 0) return EINVAL;
+    return 0;
+}
+
+int APerformanceHint_setThreads(void* session_raw, const int32_t* tids, size_t size) {
+    acos_fake_session* s = acos_ph_session(session_raw);
+    if (!s) return EINVAL;
+    return acos_ph_set_threads(s, tids, size);
+}
+
+int APerformanceHint_setPreferPowerEfficiency(void* session_raw, bool enabled) {
+    (void)enabled;
+    return acos_ph_session(session_raw) ? 0 : EINVAL;
+}
+
+void APerformanceHint_getThreadIds(void* session_raw, int32_t* const tids, size_t* const size) {
+    acos_fake_session* s = acos_ph_session(session_raw);
+    if (!size) return;
+    if (!s) {
+        *size = 0;
+        return;
+    }
+    if (!tids) {
+        *size = s->count;
+        return;
+    }
+    size_t n = *size < s->count ? *size : s->count;
+    memcpy(tids, s->tids, n * sizeof(int32_t));
+    *size = n;
+}
+
+int APerformanceHint_reportActualWorkDuration2(void* session_raw, void* work_duration) {
+    (void)work_duration;
+    return acos_ph_session(session_raw) ? 0 : EINVAL;
+}
+
+static jlong ph_jni_acquire_manager(JNIEnv* env, jclass cls) {
+    (void)env;
+    (void)cls;
+    return (jlong)(intptr_t)APerformanceHint_getManager();
+}
+
+static jlong ph_jni_get_preferred(JNIEnv* env, jclass cls, jlong manager) {
+    (void)env;
+    (void)cls;
+    return (jlong)APerformanceHint_getPreferredUpdateRateNanos((void*)(intptr_t)manager);
+}
+
+static jlong ph_jni_create_session(JNIEnv* env, jclass cls, jlong manager, jintArray tids,
+                                   jlong target) {
+    (void)cls;
+    if (!tids) return 0;
+    jsize n = (*env)->GetArrayLength(env, tids);
+    if (n <= 0 || n > ACOS_PH_MAX_TIDS) return 0;
+    jint buf[ACOS_PH_MAX_TIDS];
+    (*env)->GetIntArrayRegion(env, tids, 0, n, buf);
+    return (jlong)(intptr_t)APerformanceHint_createSession(
+        (void*)(intptr_t)manager, buf, (size_t)n, (int64_t)target);
+}
+
+static jintArray ph_jni_get_thread_ids(JNIEnv* env, jclass cls, jlong session) {
+    (void)cls;
+    acos_fake_session* s = acos_ph_session((void*)(intptr_t)session);
+    if (!s) return (*env)->NewIntArray(env, 0);
+    jintArray out = (*env)->NewIntArray(env, (jsize)s->count);
+    if (!out) return NULL;
+    (*env)->SetIntArrayRegion(env, out, 0, (jsize)s->count, s->tids);
+    return out;
+}
+
+static void ph_jni_update_target(JNIEnv* env, jclass cls, jlong session, jlong target) {
+    (void)env;
+    (void)cls;
+    APerformanceHint_updateTargetWorkDuration((void*)(intptr_t)session, (int64_t)target);
+}
+
+static void ph_jni_report_actual(JNIEnv* env, jclass cls, jlong session, jlong actual) {
+    (void)env;
+    (void)cls;
+    APerformanceHint_reportActualWorkDuration((void*)(intptr_t)session, (int64_t)actual);
+}
+
+static void ph_jni_close(JNIEnv* env, jclass cls, jlong session) {
+    (void)env;
+    (void)cls;
+    APerformanceHint_closeSession((void*)(intptr_t)session);
+}
+
+static void ph_jni_send_hint(JNIEnv* env, jclass cls, jlong session, jint hint) {
+    (void)env;
+    (void)cls;
+    APerformanceHint_sendHint((void*)(intptr_t)session, (int32_t)hint);
+}
+
+static void ph_jni_set_threads(JNIEnv* env, jclass cls, jlong session, jintArray tids) {
+    (void)cls;
+    if (!tids) return;
+    jsize n = (*env)->GetArrayLength(env, tids);
+    if (n <= 0 || n > ACOS_PH_MAX_TIDS) return;
+    jint buf[ACOS_PH_MAX_TIDS];
+    (*env)->GetIntArrayRegion(env, tids, 0, n, buf);
+    int err = APerformanceHint_setThreads((void*)(intptr_t)session, buf, (size_t)n);
+    if (err != 0) {
+        jclass ex = (*env)->FindClass(env, "java/lang/SecurityException");
+        if (ex) (*env)->ThrowNew(env, ex, "thread id does not belong to the process");
+    }
+}
+
+JNIEXPORT jint JNICALL Java_dev_acos_art_RenderNat_registerPerformanceHint(JNIEnv* env,
+                                                                           jclass klass) {
+    (void)klass;
+    jclass cls = (*env)->FindClass(env, "android/os/PerformanceHintManager");
+    if (!cls) return -1;
+    static const JNINativeMethod methods[] = {
+        {"nativeAcquireManager", "()J", (void*)ph_jni_acquire_manager},
+        {"nativeGetPreferredUpdateRateNanos", "(J)J", (void*)ph_jni_get_preferred},
+        {"nativeCreateSession", "(J[IJ)J", (void*)ph_jni_create_session},
+        {"nativeGetThreadIds", "(J)[I", (void*)ph_jni_get_thread_ids},
+        {"nativeUpdateTargetWorkDuration", "(JJ)V", (void*)ph_jni_update_target},
+        {"nativeReportActualWorkDuration", "(JJ)V", (void*)ph_jni_report_actual},
+        {"nativeCloseSession", "(J)V", (void*)ph_jni_close},
+        {"nativeSendHint", "(JI)V", (void*)ph_jni_send_hint},
+        {"nativeSetThreads", "(J[I)V", (void*)ph_jni_set_threads},
+    };
+    if ((*env)->RegisterNatives(env, cls, methods,
+                                (jint)(sizeof(methods) / sizeof(methods[0]))) != JNI_OK) {
+        return -1;
+    }
+    return 1;
+}
+
 JNIEXPORT jint JNICALL Java_dev_acos_art_RenderNat_cameraSinkRegister(
         JNIEnv* env, jclass klass, jint streamId, jobject surface, jint width, jint height) {
     (void)klass;

@@ -1465,6 +1465,19 @@ impl AtmsState {
         }
     }
 
+    /// Kill `package`'s background processes; the primary process keeps running.
+    pub fn kill_background_processes(&mut self, package: &str) {
+        if package.is_empty() {
+            return;
+        }
+        if let Some(store) = self.runtime_permissions.as_ref() {
+            store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .request_background_kill(package);
+        }
+    }
+
     /// The `IApplicationThread` of the attached process that runs `package`'s
     /// components — the process a device would instantiate a manifest
     /// `<receiver>` in (`ActivityManagerService.getProcessRecordLocked`).
@@ -8724,6 +8737,31 @@ impl AtmsService {
                 }
                 let package = args.first().and_then(Value::as_str).unwrap_or_default();
                 state.force_stop_package(package);
+                vec![]
+            }
+            (AtmsInterface::ActivityManager, "killBackgroundProcesses") => {
+                let calling_uid = acos_parcel::calling_uid();
+                let uid = i32::try_from(calling_uid).unwrap_or(-1);
+                let allowed = calling_uid % 100_000 == 2000
+                    || state.check_permission_for_uid(
+                        "android.permission.KILL_BACKGROUND_PROCESSES",
+                        uid,
+                    ) == 0
+                    || state.check_permission_for_uid(
+                        "android.permission.RESTART_PACKAGES",
+                        uid,
+                    ) == 0;
+                if !allowed {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_SECURITY,
+                        format!(
+                            "Permission Denial: killBackgroundProcesses() from pid={}, uid={calling_uid} requires android.permission.KILL_BACKGROUND_PROCESSES",
+                            std::process::id()
+                        ),
+                    ));
+                }
+                let package = args.first().and_then(Value::as_str).unwrap_or_default();
+                state.kill_background_processes(package);
                 vec![]
             }
             (AtmsInterface::ActivityManager, "attachApplication") => {

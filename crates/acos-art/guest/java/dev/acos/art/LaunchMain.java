@@ -8701,6 +8701,14 @@ public final class LaunchMain {
                 "register_android_os_MessageQueue",
                 "register_android_os_FileObserver",
                 "register_android_os_Process",
+                "register_android_os_MemoryFile",
+                // CTS os module: shared memory and HIDL blobs/binders use
+                // stock JNI; performance hints use the local fake manager.
+                "register_android_os_SharedMemory",
+                "register_android_os_HwBlob",
+                "register_android_os_HwBinder",
+                "register_android_os_HwParcel",
+                "register_android_os_HwRemoteBinder",
                 "register_android_os_GraphicsEnvironment",
                 "register_android_content_StringBlock",
                 "register_android_content_XmlBlock",
@@ -8886,6 +8894,13 @@ public final class LaunchMain {
             }
             if (rc != 1) missing.append(' ').append(n).append('=').append(rc);
         }
+        int performanceHint;
+        try {
+            performanceHint = RenderNat.registerPerformanceHint();
+        } catch (Throwable t) {
+            performanceHint = -1;
+        }
+        if (performanceHint != 1) missing.append(" PerformanceHintManager=").append(performanceHint);
         int textureView;
         try {
             textureView = RenderNat.registerTextureView();

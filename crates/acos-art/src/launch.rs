@@ -10449,7 +10449,10 @@ fn drain_permission_kills(
         for record in secondary.kill_for_permission(&kill.package, kill.uid, &kill.reason) {
             evidence.push(record);
         }
-        if secondary.targets_primary(&kill.package, kill.uid) && !primary_killed {
+        if !kill.background_only
+            && secondary.targets_primary(&kill.package, kill.uid)
+            && !primary_killed
+        {
             kill_guest(child, cgroup);
             atms.lock()
                 .unwrap_or_else(|e| e.into_inner())

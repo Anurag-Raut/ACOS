@@ -462,6 +462,8 @@ pub struct PendingProcessKill {
     pub uid: Option<u32>,
     /// The stock kill reason.
     pub reason: String,
+    /// Stop only secondary processes; the primary process keeps running.
+    pub background_only: bool,
 }
 
 /// The runtime-permission table.
@@ -955,6 +957,23 @@ impl PermissionStore {
         self.request_kill(package, "force stop");
     }
 
+    /// Queue the background process stop of `killBackgroundProcesses`. The
+    /// primary process is foreground and keeps running.
+    pub fn request_background_kill(&mut self, package: &str) {
+        let package = if package.is_empty() {
+            self.package.clone()
+        } else {
+            package.to_string()
+        };
+        let uid = self.uid_for_package(&package);
+        self.pending_kills.push(PendingProcessKill {
+            package,
+            uid,
+            reason: "kill background".to_string(),
+            background_only: true,
+        });
+    }
+
     /// Queue a stop of `package`'s process. Empty packages without a UID
     /// target nothing and are skipped.
     fn request_kill(&mut self, package: &str, reason: &str) {
@@ -971,6 +990,7 @@ impl PermissionStore {
             package,
             uid,
             reason: reason.to_string(),
+            background_only: false,
         });
     }
 
