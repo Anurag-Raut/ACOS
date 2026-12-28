@@ -531,7 +531,18 @@ pub fn read_op(parcel: &mut Parcel, op: &WireOp) -> Result<Value> {
         WireOp::FloatArray => Value::FloatArray(parcel.read_float_array()?),
         WireOp::DoubleArray => Value::DoubleArray(parcel.read_double_array()?),
         WireOp::ByteArray => Value::ByteArray(parcel.read_byte_array()?),
-        WireOp::BooleanArray => Value::Skipped,
+        WireOp::BooleanArray => {
+            let n = parcel.read_int32()?;
+            if n < 0 {
+                Value::BooleanArray(None)
+            } else {
+                let mut out = Vec::with_capacity((n as usize).min(1024));
+                for _ in 0..n {
+                    out.push(parcel.read_int32()? != 0);
+                }
+                Value::BooleanArray(Some(out))
+            }
+        }
         WireOp::CharArray => Value::Skipped,
         WireOp::StringArray => Value::StringArray(parcel.read_string16_array()?),
         WireOp::StringList => Value::StringList(parcel.read_string16_array()?),
@@ -652,7 +663,17 @@ pub fn write_op(parcel: &mut Parcel, op: &WireOp, value: &Value) -> Result<()> {
         WireOp::FloatArray => parcel.write_float_array(expect_float_array(value)?)?,
         WireOp::DoubleArray => parcel.write_double_array(expect_double_array(value)?)?,
         WireOp::ByteArray => parcel.write_byte_array(expect_byte_array(value)?)?,
-        WireOp::BooleanArray | WireOp::CharArray => {
+        WireOp::BooleanArray => match value {
+            Value::BooleanArray(None) => parcel.write_int32(-1),
+            Value::BooleanArray(Some(vals)) => {
+                parcel.write_int32(vals.len() as i32);
+                for &b in vals {
+                    parcel.write_int32(i32::from(b));
+                }
+            }
+            _ => return Err(bad("expected BooleanArray")),
+        },
+        WireOp::CharArray => {
             return Err(bad("boolean[]/char[] are not modelled"))
         }
         WireOp::StringArray | WireOp::StringList => {

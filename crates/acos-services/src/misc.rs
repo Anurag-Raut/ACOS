@@ -2489,6 +2489,44 @@ impl ServiceObject for InputService {
                 }
                 Vec::new()
             }
+            "hasKeys" => {
+                let device_id = args.first().and_then(Value::as_int).unwrap_or(0);
+                let source_mask = args.get(1).and_then(Value::as_int).unwrap_or(-1);
+                let key_codes = match args.get(2) {
+                    Some(Value::IntArray(Some(codes))) => codes.as_slice(),
+                    _ => &[],
+                };
+                let out_len = args.get(3).and_then(Value::as_int).unwrap_or(-1);
+                if out_len < 0 {
+                    vec![Value::Bool(false), Value::BooleanArray(None)]
+                } else {
+                    let count = (out_len as usize).min(key_codes.len());
+                    let maps = crate::keychars::stock();
+                    let keyboard_match =
+                        (device_id == -1 || device_id == -2) && (source_mask & 0x0000_0101) != 0;
+                    let mut exists = vec![false; out_len as usize];
+                    if keyboard_match {
+                        if let Some(kcm) = maps.virtual_keyboard.as_ref().or(maps.generic.as_ref())
+                        {
+                            for i in 0..count {
+                                let code = key_codes[i];
+                                exists[i] = kcm.keys.binary_search_by_key(&code, |k| k.key_code).is_ok();
+                            }
+                        }
+                    }
+                    vec![Value::Bool(true), Value::BooleanArray(Some(exists))]
+                }
+            }
+            "getKeyCodeForKeyLocation" => {
+                let device_id = args.first().and_then(Value::as_int).unwrap_or(0);
+                let location_key_code = args.get(1).and_then(Value::as_int).unwrap_or(0);
+                let mapped = if device_id == -1 || device_id == 0 {
+                    location_key_code
+                } else {
+                    0
+                };
+                vec![Value::Int(mapped)]
+            }
             "isMicMuted" => vec![Value::Int(0)],
             "isInTabletMode" => {
                 self.enforce(
@@ -5315,5 +5353,67 @@ mod tests {
             err,
             ServiceError::UnsupportedAndroidApi { code: 70, .. }
         ));
+    }
+
+    #[test]
+    fn input_manager_has_keys_and_key_location() {
+        let mut host = crate::host::ServiceHost::standard();
+        let binder = host.check_service("input").unwrap().unwrap();
+        let method = host
+            .method("android.hardware.input.IInputManager", "hasKeys")
+            .expect("hasKeys method")
+            .clone();
+        let mut data = crate::codec::build_request(
+            "android.hardware.input.IInputManager",
+            &method,
+            &[
+                Value::Int(-2),
+                Value::Int(-1),
+                Value::IntArray(Some(vec![29, 9999])),
+                Value::Int(2),
+            ],
+        )
+        .unwrap();
+        data.set_data_position(0);
+        let mut reply = acos_parcel::Parcel::new();
+        host.transact(binder, method.code, &mut data, &mut reply, 0)
+            .unwrap();
+        reply.set_data_position(0);
+        let decoded =
+            crate::codec::parse_reply("android.hardware.input.IInputManager", &method, &mut reply)
+                .unwrap();
+        assert_eq!(decoded[0], Value::Bool(true));
+        if let Value::BooleanArray(Some(flags)) = &decoded[1] {
+            assert_eq!(flags.len(), 2);
+            assert!(!flags[1]);
+        } else {
+            panic!("expected BooleanArray reply");
+        }
+
+        let loc_method = host
+            .method(
+                "android.hardware.input.IInputManager",
+                "getKeyCodeForKeyLocation",
+            )
+            .expect("getKeyCodeForKeyLocation method")
+            .clone();
+        let mut loc_data = crate::codec::build_request(
+            "android.hardware.input.IInputManager",
+            &loc_method,
+            &[Value::Int(-1), Value::Int(29)],
+        )
+        .unwrap();
+        loc_data.set_data_position(0);
+        let mut loc_reply = acos_parcel::Parcel::new();
+        host.transact(binder, loc_method.code, &mut loc_data, &mut loc_reply, 0)
+            .unwrap();
+        loc_reply.set_data_position(0);
+        let loc_decoded = crate::codec::parse_reply(
+            "android.hardware.input.IInputManager",
+            &loc_method,
+            &mut loc_reply,
+        )
+        .unwrap();
+        assert_eq!(loc_decoded, vec![Value::Int(29)]);
     }
 }
