@@ -7,8 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use acos_parcel::registry::{pop_calling_identity, push_calling_identity};
 use acos_parcel::{BinderId, Parcel};
-use acos_services::ams::{BroadcastSender, IntentFacts};
-use acos_services::exception::{EX_ILLEGAL_ARGUMENT, EX_SECURITY, NO_EXCEPTION};
+use acos_services::ams::{BroadcastSender, Extra, IntentFacts};
+use acos_services::exception::{
+    EX_ILLEGAL_ARGUMENT, EX_ILLEGAL_STATE, EX_SECURITY, NO_EXCEPTION,
+};
 use acos_services::host::GUEST_BINDER_TAG;
 use acos_services::package_installer::{
     PackageInstallerConfig, PackageLifecycleEvent, PACKAGE_INSTALLER_CALLBACK_DESCRIPTOR,
@@ -41,6 +43,7 @@ const TX_SESSION_COMMIT: u32 = 12;
 const TX_SESSION_ABANDON: u32 = 14;
 const TX_SESSION_SEAL: u32 = 15;
 const TX_SESSION_IS_MULTI_PACKAGE: u32 = 20;
+const TX_SESSION_REQUEST_USER_PREAPPROVAL: u32 = 27;
 
 const OWN_PACKAGE: &str = "dev.acos.fixtures.helloviews";
 const TARGET_PACKAGE: &str = "dev.acos.fixtures.counter";
@@ -291,6 +294,65 @@ fn commit_session(
     let mut reply = Parcel::new();
     host.transact(session, TX_SESSION_COMMIT, &mut commit_req, &mut reply, 0)
         .unwrap();
+}
+
+fn request_preapproval(
+    host: &mut ServiceHost,
+    session: BinderId,
+    sender: BinderId,
+    uid: u32,
+    label: &str,
+    package_name: &str,
+) {
+    let _g = CallingGuard::enter(uid, 42);
+    let mut preapproval = req(PACKAGE_INSTALLER_SESSION_DESCRIPTOR, |d| {
+        d.write_int32(1);
+        d.write_byte(0);
+        d.write_int32(1);
+        d.write_string8(label).unwrap();
+        d.write_string8("en_US").unwrap();
+        d.write_string8(package_name).unwrap();
+        d.write_int32(1);
+        d.write_strong_binder(sender);
+    });
+    let mut reply = Parcel::new();
+    host.transact(
+        session,
+        TX_SESSION_REQUEST_USER_PREAPPROVAL,
+        &mut preapproval,
+        &mut reply,
+        0,
+    )
+    .unwrap();
+}
+
+fn set_permissions_result(host: &mut ServiceHost, installer: BinderId, session_id: i32, accepted: bool) {
+    let _g = CallingGuard::enter(1000, 1);
+    let mut result = req(PACKAGE_INSTALLER_DESCRIPTOR, |d| {
+        d.write_int32(session_id);
+        d.write_int32(i32::from(accepted));
+    });
+    let mut reply = Parcel::new();
+    host.transact(installer, TX_SET_PERMISSIONS_RESULT, &mut result, &mut reply, 0)
+        .unwrap();
+}
+
+fn receiver_intents(host: &mut ServiceHost, receiver: BinderId) -> Vec<IntentFacts> {
+    let _ = host.ensure("android.app.IActivityManager");
+    let deliveries = host.take_deliveries();
+    deliveries
+        .into_iter()
+        .filter(|delivery| delivery.target == receiver && delivery.interface == "android.content.IIntentReceiver")
+        .map(|delivery| {
+            let mut data = delivery.data.clone();
+            data.set_data_position(0);
+            data.enforce_interface("android.content.IIntentReceiver")
+                .expect("performReceive token");
+            assert_eq!(data.read_int32().unwrap(), 1);
+            let intent = acos_services::parcelable::read_intent(&mut data).expect("intent");
+            IntentFacts::from_parcelable(&intent)
+        })
+        .collect()
 }
 
 fn pkg_installer_asset(name: &str) -> Option<PathBuf> {
@@ -724,6 +786,300 @@ fn user_confirmation_flow_requires_stock_installer_and_honors_consent() {
             .unwrap();
     }
     assert!(host.pms_state_snapshot_has(TARGET_PACKAGE));
+}
+
+#[test]
+fn preapproval_requires_consent_and_commit_installs_without_second_prompt() {
+    let Some(apk_bytes) = counter_apk_bytes() else {
+        acos_test_support::require_prereq(
+             false,
+            "package_installer_sessions",
+            "fixtures/build/apps/counter.apk is missing",
+        );
+        return;
+    };
+    let tmp = TempRoot::new("preapproval-ok");
+    let mut host = ServiceHost::standard();
+    host.configure_package_installer(PackageInstallerConfig {
+        stage_root: tmp.0.join("stage"),
+        installed_root: tmp.0.join("installed"),
+        installer_app_package: Some("com.google.android.packageinstaller".to_string()),
+        ..PackageInstallerConfig::default()
+    });
+    let installer = installer_binder(&mut host);
+    let own_uid = FIXTURE_UID as u32;
+    let (sid, session) = create_and_open_session(&mut host, installer, own_uid, OWN_PACKAGE, -1);
+    stage_bytes(&mut host, session, "base.apk", &apk_bytes, own_uid);
+
+    let preapproval_rx = BinderId(GUEST_BINDER_TAG | 0x9251);
+    let preapproval_sender = make_broadcast_status_sender(
+        &mut host,
+        preapproval_rx,
+        own_uid,
+        "test.PREAPPROVAL",
+    );
+    request_preapproval(
+        &mut host,
+        session,
+        preapproval_sender,
+        own_uid,
+        "Counter App",
+        TARGET_PACKAGE,
+    );
+
+    let intents = receiver_intents(&mut host, preapproval_rx);
+    assert_eq!(intents.len(), 1);
+    assert_eq!(
+        intents[0].extras.get("android.content.pm.extra.STATUS"),
+        Some(&Extra::Int(-1))
+    );
+    assert_eq!(
+        intents[0].extras.get("android.content.pm.extra.PRE_APPROVAL"),
+        Some(&Extra::Bool(true))
+    );
+    let confirm = match intents[0].extras.get("android.intent.extra.INTENT") {
+        Some(Extra::Parcelable(parcelable)) => IntentFacts::from_parcelable(parcelable),
+        other => panic!("expected confirm intent, got {other:?}"),
+    };
+    assert_eq!(
+        confirm.action.as_deref(),
+        Some("android.content.pm.action.CONFIRM_PRE_APPROVAL")
+    );
+    assert_eq!(
+        confirm.package.as_deref(),
+        Some("com.google.android.packageinstaller")
+    );
+    assert_eq!(
+        confirm.extras.get("android.content.pm.extra.SESSION_ID"),
+        Some(&Extra::Int(sid))
+    );
+    assert!(!host.pms_state_snapshot_has(TARGET_PACKAGE));
+
+    set_permissions_result(&mut host, installer, sid, true);
+    let intents = receiver_intents(&mut host, preapproval_rx);
+    assert_eq!(intents.len(), 1);
+    assert_eq!(
+        intents[0].extras.get("android.content.pm.extra.STATUS"),
+        Some(&Extra::Int(0))
+    );
+    assert_eq!(
+        intents[0].extras.get("android.content.pm.extra.LEGACY_STATUS"),
+        Some(&Extra::Int(1))
+    );
+    assert_eq!(
+        intents[0].extras.get("android.content.pm.extra.PRE_APPROVAL"),
+        Some(&Extra::Bool(true))
+    );
+    assert_eq!(
+        intents[0].extras.get("android.content.pm.extra.PACKAGE_NAME"),
+        Some(&Extra::String(TARGET_PACKAGE.to_string()))
+    );
+    assert!(!host.pms_state_snapshot_has(TARGET_PACKAGE));
+
+    let commit_rx = BinderId(GUEST_BINDER_TAG | 0x9252);
+    let commit_sender = make_broadcast_status_sender(
+        &mut host,
+        commit_rx,
+        own_uid,
+        "test.PREAPPROVAL_COMMIT",
+    );
+    commit_session(&mut host, session, commit_sender, own_uid, 10);
+    assert!(host.pms_state_snapshot_has(TARGET_PACKAGE));
+    let intents = receiver_intents(&mut host, commit_rx);
+    assert_eq!(intents.len(), 1);
+    assert_eq!(
+        intents[0].extras.get("android.content.pm.extra.STATUS"),
+        Some(&Extra::Int(0))
+    );
+    assert_eq!(
+        intents[0].extras.get("android.content.pm.extra.LEGACY_STATUS"),
+        Some(&Extra::Int(1))
+    );
+    assert_eq!(
+        intents[0].extras.get("android.content.pm.extra.PRE_APPROVAL"),
+        Some(&Extra::Bool(false))
+    );
+}
+
+#[test]
+fn preapproval_rejection_aborts_and_cleans_up_session() {
+    let Some(apk_bytes) = counter_apk_bytes() else {
+        acos_test_support::require_prereq(
+            false,
+            "package_installer_sessions",
+            "fixtures/build/apps/counter.apk is missing",
+        );
+        return;
+    };
+    let tmp = TempRoot::new("preapproval-reject");
+    let mut host = ServiceHost::standard();
+    host.configure_package_installer(PackageInstallerConfig {
+        stage_root: tmp.0.join("stage"),
+        installed_root: tmp.0.join("installed"),
+        installer_app_package: Some("com.google.android.packageinstaller".to_string()),
+        ..PackageInstallerConfig::default()
+    });
+    let installer = installer_binder(&mut host);
+    let own_uid = FIXTURE_UID as u32;
+    let (sid, session) = create_and_open_session(&mut host, installer, own_uid, OWN_PACKAGE, -1);
+    stage_bytes(&mut host, session, "base.apk", &apk_bytes, own_uid);
+    let receiver = BinderId(GUEST_BINDER_TAG | 0x9261);
+    let sender = make_broadcast_status_sender(&mut host, receiver, own_uid, "test.PREAPPROVAL_REJECT");
+    request_preapproval(&mut host, session, sender, own_uid, "Counter App", TARGET_PACKAGE);
+    assert_eq!(receiver_intents(&mut host, receiver).len(), 1);
+
+    set_permissions_result(&mut host, installer, sid, false);
+    let intents = receiver_intents(&mut host, receiver);
+    assert_eq!(intents.len(), 1);
+    assert_eq!(
+        intents[0].extras.get("android.content.pm.extra.STATUS"),
+        Some(&Extra::Int(3))
+    );
+    assert_eq!(
+        intents[0].extras.get("android.content.pm.extra.LEGACY_STATUS"),
+        Some(&Extra::Int(-115))
+    );
+    assert_eq!(
+        intents[0].extras.get("android.content.pm.extra.PRE_APPROVAL"),
+        Some(&Extra::Bool(true))
+    );
+    assert!(!host.pms_state_snapshot_has(TARGET_PACKAGE));
+    assert!(!tmp.0.join("stage").join(format!("vmdl{sid}.tmp")).exists());
+}
+
+#[test]
+fn preapproval_validates_owner_state_and_availability() {
+    let tmp = TempRoot::new("preapproval-errors");
+    let mut host = ServiceHost::standard();
+    host.configure_package_installer(PackageInstallerConfig {
+        stage_root: tmp.0.join("stage"),
+        installed_root: tmp.0.join("installed"),
+        installer_app_package: None,
+        ..PackageInstallerConfig::default()
+    });
+    let installer = installer_binder(&mut host);
+    let own_uid = FIXTURE_UID as u32;
+    let (sid, session) = create_and_open_session(&mut host, installer, own_uid, OWN_PACKAGE, -1);
+    let receiver = BinderId(GUEST_BINDER_TAG | 0x9271);
+    let sender = make_broadcast_status_sender(&mut host, receiver, own_uid, "test.PREAPPROVAL_UNAVAILABLE");
+    request_preapproval(&mut host, session, sender, own_uid, "Counter App", TARGET_PACKAGE);
+    let intents = receiver_intents(&mut host, receiver);
+    assert_eq!(intents.len(), 1);
+    assert_eq!(
+        intents[0].extras.get("android.content.pm.extra.STATUS"),
+        Some(&Extra::Int(2))
+    );
+    assert_eq!(
+        intents[0].extras.get("android.content.pm.extra.LEGACY_STATUS"),
+        Some(&Extra::Int(-129))
+    );
+    assert_eq!(
+        intents[0].extras.get("android.content.pm.extra.PRE_APPROVAL"),
+        Some(&Extra::Bool(true))
+    );
+    assert!(!host.pms_state_snapshot_has(TARGET_PACKAGE));
+
+    host.configure_package_installer(PackageInstallerConfig {
+        stage_root: tmp.0.join("stage"),
+        installed_root: tmp.0.join("installed"),
+        installer_app_package: Some("com.google.android.packageinstaller".to_string()),
+        ..PackageInstallerConfig::default()
+    });
+    let (sid_owner, session_owner) =
+        create_and_open_session(&mut host, installer, own_uid, OWN_PACKAGE, -1);
+    let foreign_uid = own_uid + 1;
+    {
+        let _g = CallingGuard::enter(foreign_uid, 41);
+        let mut preapproval = req(PACKAGE_INSTALLER_SESSION_DESCRIPTOR, |d| {
+            d.write_int32(1);
+            d.write_byte(0);
+            d.write_int32(1);
+            d.write_string8("Counter App").unwrap();
+            d.write_string8("en_US").unwrap();
+            d.write_string8(TARGET_PACKAGE).unwrap();
+            d.write_int32(1);
+            d.write_strong_binder(sender);
+        });
+        let mut reply = Parcel::new();
+        let err = host
+            .transact(
+                session_owner,
+                TX_SESSION_REQUEST_USER_PREAPPROVAL,
+                &mut preapproval,
+                &mut reply,
+                0,
+            )
+            .expect_err("foreign preapproval must fail");
+        assert_eq!(err.exception_code(), EX_SECURITY);
+    }
+    request_preapproval(
+        &mut host,
+        session_owner,
+        sender,
+        own_uid,
+        "Counter App",
+        TARGET_PACKAGE,
+    );
+    receiver_intents(&mut host, receiver);
+    {
+        let _g = CallingGuard::enter(own_uid, 42);
+        let mut preapproval = req(PACKAGE_INSTALLER_SESSION_DESCRIPTOR, |d| {
+            d.write_int32(1);
+            d.write_byte(0);
+            d.write_int32(1);
+            d.write_string8("Counter App").unwrap();
+            d.write_string8("en_US").unwrap();
+            d.write_string8(TARGET_PACKAGE).unwrap();
+            d.write_int32(1);
+            d.write_strong_binder(sender);
+        });
+        let mut reply = Parcel::new();
+        let err = host
+            .transact(
+                session_owner,
+                TX_SESSION_REQUEST_USER_PREAPPROVAL,
+                &mut preapproval,
+                &mut reply,
+                0,
+            )
+            .expect_err("duplicate preapproval must fail");
+        assert_eq!(err.exception_code(), EX_ILLEGAL_STATE);
+    }
+    assert_eq!(sid_owner, sid + 1);
+
+    let (_sid_sealed, session_sealed) =
+        create_and_open_session(&mut host, installer, own_uid, OWN_PACKAGE, -1);
+    {
+        let _g = CallingGuard::enter(own_uid, 43);
+        let mut seal = req(PACKAGE_INSTALLER_SESSION_DESCRIPTOR, |_| {});
+        let mut reply = Parcel::new();
+        host.transact(session_sealed, TX_SESSION_SEAL, &mut seal, &mut reply, 0)
+            .unwrap();
+    }
+    {
+        let _g = CallingGuard::enter(own_uid, 44);
+        let mut preapproval = req(PACKAGE_INSTALLER_SESSION_DESCRIPTOR, |d| {
+            d.write_int32(1);
+            d.write_byte(0);
+            d.write_int32(1);
+            d.write_string8("Counter App").unwrap();
+            d.write_string8("en_US").unwrap();
+            d.write_string8(TARGET_PACKAGE).unwrap();
+            d.write_int32(1);
+            d.write_strong_binder(sender);
+        });
+        let mut reply = Parcel::new();
+        let err = host
+            .transact(
+                session_sealed,
+                TX_SESSION_REQUEST_USER_PREAPPROVAL,
+                &mut preapproval,
+                &mut reply,
+                0,
+            )
+            .expect_err("sealed preapproval must fail");
+        assert_eq!(err.exception_code(), EX_SECURITY);
+    }
 }
 
 #[test]

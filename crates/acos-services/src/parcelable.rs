@@ -4019,7 +4019,7 @@ fn class_of(p: &Parcelable) -> &str {
 /// `int 0`; the zero-span shape (the framework's `SpannableString` with no
 /// spans, e.g. a saved `TextView`'s text) is decoded as its text, while any
 /// actual span is a structured refusal.
-fn read_char_sequence(parcel: &mut Parcel) -> Result<Option<String>> {
+pub(crate) fn read_char_sequence(parcel: &mut Parcel) -> Result<Option<String>> {
     match parcel.read_int32()? {
         1 => Ok(parcel.read_string8()?),
         0 => {

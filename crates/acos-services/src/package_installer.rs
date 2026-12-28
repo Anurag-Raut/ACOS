@@ -72,6 +72,7 @@ const TX_SESSION_GET_CHILD_SESSION_IDS: u32 = 21;
 const TX_SESSION_GET_PARENT_SESSION_ID: u32 = 24;
 const TX_SESSION_IS_STAGED: u32 = 25;
 const TX_SESSION_GET_INSTALL_FLAGS: u32 = 26;
+const TX_SESSION_REQUEST_USER_PREAPPROVAL: u32 = 27;
 const TX_SESSION_IS_APP_ENABLED_PERSISTENT: u32 = 28;
 const TX_SESSION_IS_REQUEST_UPDATE_OWNERSHIP: u32 = 29;
 
@@ -119,12 +120,14 @@ const INSTALL_SUCCEEDED: i32 = 1;
 const INSTALL_FAILED_INVALID_APK: i32 = -2;
 const INSTALL_FAILED_INSUFFICIENT_STORAGE: i32 = -4;
 const INSTALL_FAILED_UPDATE_INCOMPATIBLE: i32 = -7;
+const INSTALL_FAILED_INTERNAL_ERROR: i32 = -110;
 const INSTALL_FAILED_VERSION_DOWNGRADE: i32 = -25;
 const INSTALL_PARSE_FAILED_NOT_APK: i32 = -100;
 const INSTALL_PARSE_FAILED_NO_CERTIFICATES: i32 = -103;
 const INSTALL_PARSE_FAILED_INCONSISTENT_CERTIFICATES: i32 = -104;
 const INSTALL_FAILED_ABORTED: i32 = -115;
 const INSTALL_FAILED_WRONG_INSTALLED_VERSION: i32 = -121;
+const INSTALL_FAILED_PRE_APPROVAL_NOT_AVAILABLE: i32 = -129;
 
 const DELETE_SUCCEEDED: i32 = 1;
 const DELETE_FAILED_INTERNAL_ERROR: i32 = -1;
@@ -141,6 +144,7 @@ const PERMISSION_UPDATE_PACKAGES_WITHOUT_USER_ACTION: &str =
     "android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION";
 
 const ACTION_CONFIRM_INSTALL: &str = "android.content.pm.action.CONFIRM_INSTALL";
+const ACTION_CONFIRM_PRE_APPROVAL: &str = "android.content.pm.action.CONFIRM_PRE_APPROVAL";
 const ACTION_UNINSTALL_PACKAGE: &str = "android.intent.action.UNINSTALL_PACKAGE";
 const ACTION_PACKAGE_ADDED: &str = "android.intent.action.PACKAGE_ADDED";
 const ACTION_PACKAGE_REPLACED: &str = "android.intent.action.PACKAGE_REPLACED";
@@ -258,6 +262,14 @@ struct SessionParamsData {
     application_enabled_setting_persistent: bool,
 }
 
+#[derive(Debug, Clone)]
+struct PreapprovalDetailsData {
+    icon: Parcelable,
+    label: String,
+    _locale: String,
+    package_name: String,
+}
+
 struct ActiveBridge {
     server_shutdown: Option<UnixStream>,
     closed: Arc<AtomicBool>,
@@ -323,6 +335,9 @@ struct InstallSessionRecord {
     destroyed: bool,
     permissions_accepted: bool,
     pending_user_action_reason: i32,
+    preapproval_requested: bool,
+    preapproval_details: Option<PreapprovalDetailsData>,
+    preapproval_receiver: Option<u64>,
     status_receiver: Option<u64>,
     resolved_base_code_path: Option<String>,
     app_package_name: Option<String>,
@@ -676,6 +691,7 @@ impl PackageInstallerState {
         package_name: Option<&str>,
         legacy_status: i32,
         message: &str,
+        preapproval: bool,
     ) {
         let mut fill_in = IntentFacts::default();
         if let Some(pkg) = package_name {
@@ -698,6 +714,9 @@ impl PackageInstallerState {
             EXTRA_LEGACY_STATUS.to_string(),
             Extra::Int(legacy_status),
         );
+        fill_in
+            .extras
+            .insert(EXTRA_PRE_APPROVAL.to_string(), Extra::Bool(preapproval));
         self.fire_intent_sender(receiver, fill_in);
     }
 
@@ -706,6 +725,7 @@ impl PackageInstallerState {
         receiver: Option<u64>,
         session_id: i32,
         confirm_intent: &IntentFacts,
+        preapproval: bool,
     ) {
         let mut fill_in = IntentFacts::default();
         fill_in
@@ -717,7 +737,7 @@ impl PackageInstallerState {
         );
         fill_in
             .extras
-            .insert(EXTRA_PRE_APPROVAL.to_string(), Extra::Bool(false));
+            .insert(EXTRA_PRE_APPROVAL.to_string(), Extra::Bool(preapproval));
         fill_in.extras.insert(
             EXTRA_INTENT.to_string(),
             Extra::Parcelable(confirm_intent.to_parcelable()),
@@ -1080,25 +1100,38 @@ impl PackageInstallerState {
         legacy_code: i32,
         message: &str,
     ) -> Result<()> {
-        let (receiver, stage_dir) = {
+        let (receiver, preapproval, stage_dir) = {
             let mut guard = state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let Some(session) = guard.sessions.get_mut(&session_id) else {
                 return Ok(());
             };
+            let preapproval = session.preapproval_requested && !session.committed;
+            let receiver = if preapproval {
+                session.preapproval_receiver
+            } else {
+                session.status_receiver
+            };
             session.force_close_bridges();
             session.destroyed = true;
             session.session_failed = true;
             session.session_error_code = legacy_code;
             session.session_error_message = message.to_string();
-            (session.status_receiver, session.stage_dir.clone())
+            (receiver, preapproval, session.stage_dir.clone())
         };
         let _ = fs::remove_dir_all(&stage_dir);
         let mut guard = state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.send_install_status(receiver, session_id, package_name, legacy_code, message);
+        guard.send_install_status(
+            receiver,
+            session_id,
+            package_name,
+            legacy_code,
+            message,
+            preapproval,
+        );
         guard.emit_callback(
             session_id,
             TX_CALLBACK_ON_SESSION_FINISHED,
@@ -1178,6 +1211,7 @@ impl PackageInstallerState {
                 pkg.as_deref(),
                 INSTALL_FAILED_INSUFFICIENT_STORAGE,
                 &err,
+                false,
             );
             guard.emit_callback(
                 session_id,
@@ -1211,6 +1245,29 @@ impl PackageInstallerState {
                 );
             }
         };
+
+        let preapproval_mismatch = {
+            let guard = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.sessions.get(&session_id).and_then(|session| {
+                let details = session.preapproval_details.as_ref()?;
+                (session.preapproval_requested && details.package_name != validated.base.package)
+                    .then(|| details.package_name.clone())
+            })
+        };
+        if let Some(preapproval_pkg) = preapproval_mismatch {
+            return Self::fail_session_flow(
+                state,
+                session_id,
+                Some(&validated.base.package),
+                INSTALL_FAILED_INTERNAL_ERROR,
+                &format!(
+                    "PreapprovalDetails package {preapproval_pkg} inconsistent with {}",
+                    validated.base.package
+                ),
+            );
+        }
 
         let guest_staged_base = format!(
             "{}/{}",
@@ -1297,7 +1354,7 @@ impl PackageInstallerState {
             let guard = state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.send_user_action_required(receiver, session_id, &confirm);
+            guard.send_user_action_required(receiver, session_id, &confirm, false);
             return Ok(());
         }
 
@@ -1669,6 +1726,7 @@ impl PackageInstallerState {
                 Some(&validated.base.package),
                 INSTALL_SUCCEEDED,
                 "",
+                false,
             );
             let pkg_uri = format!("package:{}", validated.base.package);
             let mut added = IntentFacts::action(ACTION_PACKAGE_ADDED);
@@ -1850,9 +1908,20 @@ impl PackageInstallerState {
         parcel.write_int32(session.params.install_reason);
         parcel.write_int32(session.params.install_scenario);
         parcel.write_int64(session.params.size_bytes);
-        write_opt_str16(parcel, session.resolved_app_package_name())?;
-        write_named_parcelable_opt(parcel, &session.params.app_icon)?;
-        write_opt_str16(parcel, session.params.app_label.as_deref())?;
+        let preapproval = session.preapproval_details.as_ref();
+        let app_package_name = preapproval
+            .map(|details| details.package_name.as_str())
+            .or_else(|| session.resolved_app_package_name());
+        write_opt_str16(parcel, app_package_name)?;
+        let app_icon = preapproval
+            .map(|details| &details.icon)
+            .filter(|icon| !matches!(icon, Parcelable::Null))
+            .unwrap_or(&session.params.app_icon);
+        write_named_parcelable_opt(parcel, app_icon)?;
+        let app_label = preapproval
+            .map(|details| details.label.as_str())
+            .or(session.params.app_label.as_deref());
+        write_opt_str16(parcel, app_label)?;
         parcel.write_int32(session.params.install_location);
         write_named_parcelable_opt(parcel, &session.params.originating_uri)?;
         parcel.write_int32(session.params.originating_uid);
@@ -1897,7 +1966,7 @@ impl PackageInstallerState {
                 .then_some(session.session_error_message.as_str()),
         )?;
         parcel.write_int32(i32::from(session.committed));
-        parcel.write_int32(0);
+        parcel.write_int32(i32::from(session.preapproval_requested));
         parcel.write_int32(session.params.rollback_data_policy);
         parcel.write_int64(session.created_millis);
         parcel.write_int32(session.params.require_user_action);
@@ -2146,6 +2215,9 @@ impl ServiceObject for PackageInstallerService {
                     destroyed: false,
                     permissions_accepted: false,
                     pending_user_action_reason: REASON_UNSPECIFIED,
+                    preapproval_requested: false,
+                    preapproval_details: None,
+                    preapproval_receiver: None,
                     status_receiver: None,
                     resolved_base_code_path: None,
                     app_package_name: app_pkg,
@@ -2548,7 +2620,7 @@ impl ServiceObject for PackageInstallerService {
             TX_SET_PERMISSIONS_RESULT => {
                 let session_id = data.read_int32().map_err(bad("setPermissionsResult"))?;
                 let accepted = data.read_int32().map_err(bad("setPermissionsResult"))? != 0;
-                let (exists, pkg) = {
+                let (exists, preapproval_phase, preapproval_receiver, pkg) = {
                     let mut state = self
                         .state
                         .lock()
@@ -2571,14 +2643,47 @@ impl ServiceObject for PackageInstallerService {
                                 session.permissions_accepted = true;
                                 session.pending_user_action_reason = REASON_UNSPECIFIED;
                             }
-                            let pkg = session.resolved_app_package_name().map(str::to_string);
-                            (true, pkg)
+                            let preapproval_phase = session.preapproval_requested && !session.committed;
+                            let pkg = session
+                                .preapproval_details
+                                .as_ref()
+                                .map(|details| details.package_name.clone())
+                                .or_else(|| session.resolved_app_package_name().map(str::to_string));
+                            (
+                                true,
+                                preapproval_phase,
+                                session.preapproval_receiver,
+                                pkg,
+                            )
                         }
-                        None => (false, None),
+                        None => (false, false, None, None),
                     }
                 };
                 if exists {
-                    if accepted {
+                    if preapproval_phase {
+                        if accepted {
+                            let state = self
+                                .state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            state.send_install_status(
+                                preapproval_receiver,
+                                session_id,
+                                pkg.as_deref(),
+                                INSTALL_SUCCEEDED,
+                                "",
+                                true,
+                            );
+                        } else {
+                            PackageInstallerState::fail_session_flow(
+                                &self.state,
+                                session_id,
+                                pkg.as_deref(),
+                                INSTALL_FAILED_ABORTED,
+                                "User rejected permissions",
+                            )?;
+                        }
+                    } else if accepted {
                         PackageInstallerState::commit_session_flow(
                             &self.state,
                             session_id,
@@ -3314,6 +3419,174 @@ impl ServiceObject for PackageInstallerSessionObject {
                 reply.write_int32(flags);
                 Ok(true)
             }
+            TX_SESSION_REQUEST_USER_PREAPPROVAL => {
+                let details_present = data.read_int32().map_err(bad("requestUserPreapproval"))?;
+                if details_present == 0 {
+                    return Err(ServiceError::android(
+                        EX_NULL_POINTER,
+                        "requestUserPreapproval: details must not be null",
+                    ));
+                }
+                let icon_flag = data.read_byte().map_err(bad("requestUserPreapproval"))?;
+                let icon = if icon_flag & 0x1 != 0 {
+                    parcelable::read_bitmap(data)?
+                } else {
+                    Parcelable::Null
+                };
+                let label = parcelable::read_char_sequence(data)?
+                    .ok_or_else(|| {
+                        ServiceError::android(
+                            EX_ILLEGAL_ARGUMENT,
+                            "requestUserPreapproval: app label must not be empty",
+                        )
+                    })?;
+                if label.is_empty() {
+                    return Err(ServiceError::android(
+                        EX_ILLEGAL_ARGUMENT,
+                        "requestUserPreapproval: app label must not be empty",
+                    ));
+                }
+                let locale = data
+                    .read_string8()
+                    .map_err(bad("requestUserPreapproval"))?
+                    .unwrap_or_default();
+                if locale.is_empty() {
+                    return Err(ServiceError::android(
+                        EX_ILLEGAL_ARGUMENT,
+                        "requestUserPreapproval: locale must not be empty",
+                    ));
+                }
+                let package_name = data
+                    .read_string8()
+                    .map_err(bad("requestUserPreapproval"))?
+                    .unwrap_or_default();
+                if package_name.is_empty() {
+                    return Err(ServiceError::android(
+                        EX_ILLEGAL_ARGUMENT,
+                        "requestUserPreapproval: package name must not be empty",
+                    ));
+                }
+                let receiver_present = data.read_int32().map_err(bad("requestUserPreapproval"))?;
+                let receiver = if receiver_present != 0 {
+                    data.read_strong_binder()
+                        .map_err(bad("requestUserPreapproval"))?
+                        .filter(|id| !id.is_null())
+                        .map(|id| id.0)
+                } else {
+                    None
+                };
+                let Some(receiver) = receiver else {
+                    return Err(ServiceError::android(
+                        EX_NULL_POINTER,
+                        "requestUserPreapproval: statusReceiver must not be null",
+                    ));
+                };
+                let details = PreapprovalDetailsData {
+                    icon,
+                    label,
+                    _locale: locale,
+                    package_name,
+                };
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                {
+                    let Some(session) = state.sessions.get_mut(&self.session_id) else {
+                        return Err(ServiceError::android(
+                            EX_ILLEGAL_STATE,
+                            format!("Session {} does not exist", self.session_id),
+                        ));
+                    };
+                    if session.destroyed {
+                        return Err(ServiceError::android(
+                            EX_ILLEGAL_STATE,
+                            "Session is destroyed",
+                        ));
+                    }
+                    PackageInstallerState::enforce_session_owner(
+                        "requestUserPreapproval",
+                        caller_uid,
+                        session,
+                    )?;
+                    if session.params.is_multi_package {
+                        return Err(ServiceError::android(
+                            EX_ILLEGAL_STATE,
+                            "requestUserPreapproval on a multi-package session is not supported",
+                        ));
+                    }
+                    if session.committed {
+                        return Err(ServiceError::android(
+                            EX_SECURITY,
+                            "Session is already committed",
+                        ));
+                    }
+                    if session.sealed {
+                        return Err(ServiceError::android(
+                            EX_SECURITY,
+                            "Session is already sealed",
+                        ));
+                    }
+                    if session.preapproval_requested {
+                        return Err(ServiceError::android(
+                            EX_ILLEGAL_STATE,
+                            "Session has already requested user preapproval",
+                        ));
+                    }
+                    session.preapproval_details = Some(details.clone());
+                    session.preapproval_receiver = Some(receiver);
+                }
+                let needs_user_action = {
+                    let Some(session) = state.sessions.get(&self.session_id) else {
+                        return Ok(true);
+                    };
+                    state.should_require_user_action(session, &details.package_name, 34)
+                };
+                if needs_user_action {
+                    let installer_pkg = state.config.installer_app_package.clone();
+                    if let Some(installer_pkg) = installer_pkg {
+                        if let Some(session) = state.sessions.get_mut(&self.session_id) {
+                            session.preapproval_requested = true;
+                            session.pending_user_action_reason = REASON_CONFIRM_PACKAGE_CHANGE;
+                        }
+                        let mut confirm = IntentFacts::action(ACTION_CONFIRM_PRE_APPROVAL);
+                        confirm.package = Some(installer_pkg);
+                        confirm
+                            .extras
+                            .insert(EXTRA_SESSION_ID.to_string(), Extra::Int(self.session_id));
+                        state.send_user_action_required(
+                            Some(receiver),
+                            self.session_id,
+                            &confirm,
+                            true,
+                        );
+                    } else {
+                        state.send_install_status(
+                            Some(receiver),
+                            self.session_id,
+                            Some(&details.package_name),
+                            INSTALL_FAILED_PRE_APPROVAL_NOT_AVAILABLE,
+                            "Request user pre-approval is currently not available.",
+                            true,
+                        );
+                    }
+                } else {
+                    if let Some(session) = state.sessions.get_mut(&self.session_id) {
+                        session.preapproval_requested = true;
+                    }
+                    state.send_install_status(
+                        Some(receiver),
+                        self.session_id,
+                        Some(&details.package_name),
+                        INSTALL_SUCCEEDED,
+                        "",
+                        true,
+                    );
+                }
+                reply.reset();
+                write_no_exception(reply);
+                Ok(true)
+            }
             TX_SESSION_IS_APP_ENABLED_PERSISTENT => {
                 let state = self
                     .state
@@ -3603,6 +3876,7 @@ fn install_status_to_public(status: i32) -> i32 {
         INSTALL_FAILED_INSUFFICIENT_STORAGE => STATUS_FAILURE_STORAGE,
         INSTALL_FAILED_UPDATE_INCOMPATIBLE => STATUS_FAILURE_CONFLICT,
         INSTALL_FAILED_ABORTED => STATUS_FAILURE_ABORTED,
+        INSTALL_FAILED_PRE_APPROVAL_NOT_AVAILABLE => STATUS_FAILURE_BLOCKED,
         INSTALL_FAILED_INVALID_APK
         | INSTALL_FAILED_VERSION_DOWNGRADE
         | INSTALL_PARSE_FAILED_NOT_APK
@@ -3627,6 +3901,8 @@ fn format_install_status_message(status: i32, detail: &str) -> String {
         }
         INSTALL_FAILED_ABORTED => "INSTALL_FAILED_ABORTED",
         INSTALL_FAILED_WRONG_INSTALLED_VERSION => "INSTALL_FAILED_WRONG_INSTALLED_VERSION",
+        INSTALL_FAILED_PRE_APPROVAL_NOT_AVAILABLE => "INSTALL_FAILED_PRE_APPROVAL_NOT_AVAILABLE",
+        INSTALL_FAILED_INTERNAL_ERROR => "INSTALL_FAILED_INTERNAL_ERROR",
         _ => "INSTALL_FAILED_INTERNAL_ERROR",
     };
     if detail.is_empty() || detail == code {
