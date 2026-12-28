@@ -1315,7 +1315,13 @@ impl WindowManager {
     #[must_use]
     pub fn hit_test_candidates(&self, point: PointI) -> Vec<WindowId> {
         self.layer_stack()
-            .hit_test_candidates_in_display(point, Some(self.display.frame))
+            .hit_test_candidates_with_modal(point, |window| {
+                Some(
+                    self.task_for_window(window)
+                        .filter(TaskRecord::is_multi_window)
+                        .map_or(self.display.frame, |task| task.bounds),
+                )
+            })
     }
 
     /// Windows above `target` watching outside touches at `point`.
@@ -3664,6 +3670,9 @@ mod tests {
 
         wm.set_top_activity(Some(0x9));
         assert!(wm.layer_stack().z_of(home) < wm.layer_stack().z_of(pip));
+        wm.relayout(sess, pip, pip_params, 1).unwrap();
+        assert_eq!(wm.hit_test_candidates(PointI::new(500, 300)), vec![home]);
+        assert_eq!(wm.hit_test_candidates(PointI::new(500, 2000)), vec![pip, home]);
 
         wm.clear_task_bounds(DEFAULT_TASK_ID);
         wm.raise_task(DEFAULT_TASK_ID);
@@ -3737,6 +3746,9 @@ mod tests {
             detail_relayout.merged_configuration.override_config.window_configuration.windowing_mode,
             WINDOWING_MODE_MULTI_WINDOW
         );
+
+        assert_eq!(wm.hit_test_candidates(PointI::new(500, 300)), vec![main]);
+        assert_eq!(wm.hit_test_candidates(PointI::new(500, 2000)), vec![detail]);
 
         assert_eq!(wm.split_focus_change_at(PointI::new(500, 300)), None);
         assert_eq!(

@@ -751,19 +751,19 @@ impl WindowLayerStack {
     /// not by registration order or focus).
     #[must_use]
     pub fn hit_test_candidates(&self, p: PointI) -> Vec<WindowId> {
-        self.hit_test_candidates_in_display(p, None)
+        self.hit_test_candidates_with_modal(p, |_| None)
     }
 
     /// Every touchable window under `p` (topmost first), respecting touch-modal
-    /// windows (`!FLAG_NOT_FOCUSABLE && !FLAG_NOT_TOUCH_MODAL`) when `display_frame`
-    /// contains `p`.
+    /// windows (`!FLAG_NOT_FOCUSABLE && !FLAG_NOT_TOUCH_MODAL`). `modal_region`
+    /// gives the area in which such a window takes the touches outside its frame:
+    /// its task, or the display (AOSP `InputMonitor.populateInputWindowHandle`).
     #[must_use]
-    pub fn hit_test_candidates_in_display(
+    pub fn hit_test_candidates_with_modal(
         &self,
         p: PointI,
-        display_frame: Option<RectI>,
+        modal_region: impl Fn(WindowId) -> Option<RectI>,
     ) -> Vec<WindowId> {
-        let in_display = display_frame.is_some_and(|r| r.contains(p.x, p.y));
         let mut out = Vec::new();
         for e in self.ordered().into_iter().rev() {
             if !e.touchable() {
@@ -771,7 +771,9 @@ impl WindowLayerStack {
             }
             if e.frame.contains(p.x, p.y) {
                 out.push(e.window);
-            } else if in_display && e.is_touch_modal() {
+            } else if e.is_touch_modal()
+                && modal_region(e.window).is_some_and(|r| r.contains(p.x, p.y))
+            {
                 out.push(e.window);
                 break;
             }
@@ -1173,7 +1175,7 @@ mod tests {
         modal_popup.parent = Some(10);
         s.upsert(modal_popup);
         assert_eq!(
-            s.hit_test_candidates_in_display(PointI::new(20, 20), Some(full())),
+            s.hit_test_candidates_with_modal(PointI::new(20, 20), |_| Some(full())),
             vec![20]
         );
         assert_eq!(
@@ -1191,7 +1193,7 @@ mod tests {
         non_modal.parent = Some(10);
         s.upsert(non_modal);
         assert_eq!(
-            s.hit_test_candidates_in_display(PointI::new(20, 20), Some(full())),
+            s.hit_test_candidates_with_modal(PointI::new(20, 20), |_| Some(full())),
             vec![10]
         );
         assert_eq!(
