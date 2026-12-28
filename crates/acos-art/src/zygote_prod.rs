@@ -1436,6 +1436,14 @@ mod tests {
             text.contains("/sessions/3/peer/peer.sock\t/data/acos-launch.sock"),
             "{text}"
         );
+        assert!(
+            text.contains("/sessions/3/run/app-stage\t/data/app-stage\tro"),
+            "{text}"
+        );
+        assert!(
+            text.contains("/sessions/3/run/app-installed\t/data/app-installed\tro"),
+            "{text}"
+        );
         let view_source = format!("/session-data/{data_name}.storage/{package}");
         let guest_files = format!("/storage/emulated/0/Android/data/{package}/files");
         let guest_cache = format!("/storage/emulated/0/Android/data/{package}/cache");
@@ -1483,10 +1491,10 @@ mod tests {
             assert!(rw.contains(&guest_cache.as_str()), "{rw:?}");
             assert!(!rw.contains(&"/storage/emulated/0"), "{rw:?}");
             assert!(!rw.iter().any(|r| r.contains("com.example.zprod.sibling")), "{rw:?}");
-            assert_eq!(text.lines().count(), 13, "{text}");
+            assert_eq!(text.lines().count(), 15, "{text}");
         } else {
             assert!(!text.contains("/data/seccomp/landlock.plan"), "{text}");
-            assert_eq!(text.lines().count(), 12, "{text}");
+            assert_eq!(text.lines().count(), 14, "{text}");
         }
         drop(session_data);
         let _ = fs::remove_dir_all(&dir);
@@ -2222,13 +2230,17 @@ int main(int argc, char **argv) {
             );
         }
         for hidden in [" /sessions ", " /session-data "] {
-            let line = result
+            let lines: Vec<&str> = result
                 .lines()
-                .find(|line| line.starts_with("mountinfo=") && line.contains(hidden))
-                .unwrap_or_else(|| panic!("missing hidden mountinfo for {hidden:?}:\n{result}"));
+                .filter(|line| line.starts_with("mountinfo=") && line.contains(hidden))
+                .collect();
             assert!(
-                line.contains(" - tmpfs tmpfs "),
-                "source tree {hidden:?} must be hidden by tmpfs: {line}"
+                !lines.is_empty(),
+                "missing hidden mountinfo for {hidden:?}:\n{result}"
+            );
+            assert!(
+                lines.iter().any(|line| line.contains(" - tmpfs tmpfs ")),
+                "source tree {hidden:?} must be hidden by tmpfs: {lines:?}"
             );
         }
         // Each denial has its own exact expectation from the real mount mask:
