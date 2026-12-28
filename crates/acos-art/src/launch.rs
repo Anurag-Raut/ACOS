@@ -20435,6 +20435,32 @@ fn service_request(
                     .map(|_| serde_json::json!({}))
             })
         }
+        "shell_device_config" => {
+            let text = |key: &str| request.get(key).and_then(|v| v.as_str());
+            peer.host_mut()
+                .shell_device_config(
+                    text("verb").unwrap_or(""),
+                    text("namespace").unwrap_or(""),
+                    text("key").unwrap_or(""),
+                    text("value"),
+                )
+                .map(|value| serde_json::json!({"value": value}))
+        }
+        "shell_time_detector" => peer
+            .host_mut()
+            .shell_time_detector(&request)
+            .map(|value| serde_json::json!({"value": value})),
+        "shell_alarm_set_time" => {
+            let Some(millis) = request.get("value").and_then(|v| v.as_i64()) else {
+                return serde_json::json!({
+                    "ok": false, "cmd": "services", "op": op, "code": "BAD_REQUEST",
+                    "error": "shell_alarm_set_time needs integer `value`",
+                });
+            };
+            peer.host_mut()
+                .shell_alarm_set_time(millis)
+                .map(|()| serde_json::json!({}))
+        }
         "start_activity" | "broadcast" => {
             let intent = match shell_intent(request.get("intent")) {
                 Ok(intent) => intent,

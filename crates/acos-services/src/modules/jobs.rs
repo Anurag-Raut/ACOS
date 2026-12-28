@@ -1222,6 +1222,10 @@ impl Module for JobsModule {
                         Arc::clone(pms),
                         wiring.nodes,
                     )
+                    .with_time_control(
+                        wiring.guest_commands,
+                        wiring.guest_clock_offset_ms,
+                    )
                     .scoped_over_core(),
                 ) as Box<dyn ServiceObject>,
                 None => Box::new(AlarmService::new(Arc::clone(&reg_alarms)).scoped_over_core())

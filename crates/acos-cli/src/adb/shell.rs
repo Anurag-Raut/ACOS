@@ -87,6 +87,7 @@ pub(super) const COMMANDS: &[(&str, Handler)] = &[
     ("am", am::am),
     ("cat", files::cat),
     ("cmd", cmd),
+    ("device_config", device_config),
     ("cp", files::cp),
     ("date", date),
     ("dumpsys", dumpsys),
@@ -105,6 +106,7 @@ pub(super) const COMMANDS: &[(&str, Handler)] = &[
     ("run-as", files::run_as),
     ("screencap", screencap),
     ("settings", settings),
+    ("svc", svc),
     ("true", |_, _| Output::default()),
     ("false", |_, _| Output::exit(1)),
     ("uiautomator", uiautomator),
@@ -499,6 +501,9 @@ fn cmd(shell: &mut Shell<'_>, args: &[&str]) -> Output {
         ["uimode", "night", rest @ ..] => night_mode(shell, rest),
         ["battery", rest @ ..] => battery(shell, rest),
         ["thermalservice", rest @ ..] => thermalservice(shell, rest),
+        ["device_config", rest @ ..] => device_config(shell, rest),
+        ["time_detector", rest @ ..] => time_detector(shell, rest),
+        ["alarm", rest @ ..] => alarm(shell, rest),
         _ => unsupported("cmd", args),
     }
 }
@@ -550,6 +555,122 @@ fn thermalservice(shell: &mut Shell<'_>, args: &[&str]) -> Output {
         _ => return unsupported("cmd thermalservice", args),
     };
     service_command(shell, json!({"op": "shell_thermal", "status": status}))
+}
+
+fn service_value(shell: &mut Shell<'_>, request: serde_json::Value) -> Result<Value, String> {
+    let id = shell.session_id();
+    let reply = shell.engine.service_op(&id, request)?;
+    if reply.get("ok").and_then(Value::as_bool) == Some(false) {
+        return Err(reply
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("command failed")
+            .to_string());
+    }
+    Ok(reply.get("value").cloned().unwrap_or(Value::Null))
+}
+
+fn device_config(shell: &mut Shell<'_>, args: &[&str]) -> Output {
+    let request = match args {
+        ["get_sync_disabled_for_tests"] => {
+            return service_value(
+                shell,
+                json!({"op": "shell_device_config", "verb": "get_sync_disabled_for_tests"}),
+            )
+            .map(|value| Output::ok(format!("{}\n", value.as_str().unwrap_or(""))))
+            .unwrap_or_else(Output::fail);
+        }
+        ["set_sync_disabled_for_tests", mode] => json!({
+            "op": "shell_device_config", "verb": "set_sync_disabled_for_tests", "value": mode,
+        }),
+        ["list", namespace] => {
+            return service_value(
+                shell,
+                json!({"op": "shell_device_config", "verb": "list", "namespace": namespace}),
+            )
+            .map(|value| Output::ok(value.as_str().unwrap_or("").to_string()))
+            .unwrap_or_else(Output::fail);
+        }
+        ["put", namespace, key, value] | ["put", namespace, key, value, _] => json!({
+            "op": "shell_device_config", "verb": "put", "namespace": namespace,
+            "key": key, "value": value,
+        }),
+        ["delete", namespace, key] => json!({
+            "op": "shell_device_config", "verb": "delete", "namespace": namespace, "key": key,
+        }),
+        _ => return unsupported("cmd device_config", args),
+    };
+    service_command(shell, request)
+}
+
+fn time_detector(shell: &mut Shell<'_>, args: &[&str]) -> Output {
+    let Some((&action, rest)) = args.split_first() else {
+        return unsupported("cmd time_detector", args);
+    };
+    let mut request = json!({"op": "shell_time_detector", "action": action});
+    let mut index = 0;
+    while index + 1 < rest.len() {
+        let flag = rest[index];
+        let value = rest[index + 1];
+        let field = match flag {
+            "--elapsed_realtime" => "elapsed_realtime",
+            "--unix_epoch_time" => "unix_epoch_time",
+            "--uncertainty_millis" => "uncertainty_millis",
+            "--user_should_confirm_time" => "user_should_confirm_time",
+            _ => return Output::fail(format!("Error: unknown option {flag}")),
+        };
+        let parsed = if field == "user_should_confirm_time" {
+            match value {
+                "true" => json!(true),
+                "false" => json!(false),
+                _ => return Output::fail(format!("Error: bad boolean {value}")),
+            }
+        } else {
+            match value.parse::<i64>() {
+                Ok(number) => json!(number),
+                Err(_) => return Output::fail(format!("Error: bad number {value}")),
+            }
+        };
+        request[field] = parsed;
+        index += 2;
+    }
+    if index != rest.len() {
+        return Output::fail("Error: missing option value");
+    }
+    match action {
+        "get_network_time" | "is_auto_detection_enabled" | "get_time_state" => {
+            service_value(shell, request)
+                .map(|value| Output::ok(format!("{}\n", value.as_str().unwrap_or("null"))))
+                .unwrap_or_else(Output::fail)
+        }
+        "set_auto_detection_enabled" => {
+            let Some(value) = rest.first() else {
+                return Output::fail("Error: missing boolean");
+            };
+            let parsed = match *value {
+                "true" => true,
+                "false" => false,
+                _ => return Output::fail(format!("Error: bad boolean {value}")),
+            };
+            service_command(
+                shell,
+                json!({"op": "shell_time_detector", "action": action, "value": parsed}),
+            )
+        }
+        _ => service_command(shell, request),
+    }
+}
+
+fn alarm(shell: &mut Shell<'_>, args: &[&str]) -> Output {
+    match args {
+        ["set-time", value] => match value.parse::<i64>() {
+            Ok(millis) => {
+                service_command(shell, json!({"op": "shell_alarm_set_time", "value": millis}))
+            }
+            Err(_) => Output::fail(format!("Error: bad time {value}")),
+        },
+        _ => unsupported("cmd alarm", args),
+    }
 }
 
 fn appops(shell: &mut Shell<'_>, args: &[&str]) -> Output {
@@ -956,6 +1077,25 @@ fn keycode(name: &str) -> Option<i32> {
 }
 
 
+/// `svc power stayon`: write `Settings.Global.STAY_ON_WHILE_PLUGGED_IN`.
+fn svc(shell: &mut Shell<'_>, args: &[&str]) -> Output {
+    let value = match args {
+        ["power", "stayon", "true"] => "7",
+        ["power", "stayon", "false"] => "0",
+        ["power", "stayon", "ac"] => "1",
+        ["power", "stayon", "usb"] => "2",
+        ["power", "stayon", "wireless"] => "4",
+        _ => return unsupported("svc", args),
+    };
+    service_command(
+        shell,
+        json!({
+            "op": "shell_settings", "verb": "put", "namespace": "global",
+            "key": "stay_on_while_plugged_in", "value": value,
+        }),
+    )
+}
+
 fn wm(shell: &mut Shell<'_>, args: &[&str]) -> Output {
     let set_density = |shell: &Shell<'_>, density: u32| {
         shell.engine.set_density(&shell.session_id(), density)
@@ -991,6 +1131,7 @@ fn wm(shell: &mut Shell<'_>, args: &[&str]) -> Output {
             }),
             Err(_) => Err(format!("Error: bad number {value}")),
         },
+        ["dismiss-keyguard"] => Ok(Output::default()),
         ["size", ..] => Err("acos: the display size is fixed when a session starts; use \
                              `acos_launch {display}`"
             .into()),
@@ -1187,6 +1328,7 @@ fn escape(text: &str) -> String {
 /// The parts of `dumpsys` that common tools parse, from the live session.
 fn dumpsys(shell: &mut Shell<'_>, args: &[&str]) -> Output {
     match args {
+        ["user"] => Output::ok(dump_users()),
         ["package", name] => package::dump(shell, name),
         ["activity"] | ["activity", "activities" | "a" | "top" | "recents"] => {
             activity_stack(shell).map(|stack| Output::ok(dump_activities(&stack))).into()
@@ -1199,6 +1341,20 @@ fn dumpsys(shell: &mut Shell<'_>, args: &[&str]) -> Output {
             .into(),
         _ => unsupported("dumpsys", args),
     }
+}
+
+/// `dumpsys user` in the format Bedstead parses: the single system user and
+/// one full-system user type.
+fn dump_users() -> String {
+    "Users:\n  UserInfo{0:ACOS:4c13} serialNo=0\n    isPrimary=true\n    \
+     isAdmin=true\n    isSuperAdmin=false\n    \
+     Type: android.os.usertype.full.SYSTEM\n    State: RUNNING_UNLOCKED\n    \
+     Has profile owner: false\n\n\
+     User types (1 types):\n    \
+     android.os.usertype.full.SYSTEM\n        \
+     mName: android.os.usertype.full.SYSTEM\n        mBaseType: FULL|SYSTEM\n        \
+     mEnabled: true\n        mMaxAllowed: -1\n        mMaxAllowedPerParent: -1\n\n"
+        .to_string()
 }
 
 type Stack = Vec<(i64, Vec<String>)>;

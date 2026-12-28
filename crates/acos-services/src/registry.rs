@@ -165,6 +165,10 @@ pub const NAMES: &[(&str, &str)] = &[
         "device_identifiers",
         "android.os.IDeviceIdentifiersPolicyService",
     ),
+    (
+        "time_detector",
+        "android.app.timedetector.ITimeDetectorService",
+    ),
 ];
 
 /// Names in [`NAMES`] that are backed by an **aux** binder rather than a service
@@ -566,6 +570,10 @@ pub fn install_with_handles_and_insets(
     host.set_power_state(Some(Arc::clone(&power)));
     let thermal = Arc::new(Mutex::new(crate::extras::ThermalState::new()));
     host.set_thermal_state(Some(Arc::clone(&thermal)));
+    let time_detector = Arc::new(Mutex::new(crate::time_detector::TimeDetectorState::new()));
+    host.set_time_detector_state(Some(Arc::clone(&time_detector)));
+    let device_config = Arc::new(Mutex::new(crate::time_detector::DeviceConfigState::default()));
+    host.set_device_config_state(Some(Arc::clone(&device_config)));
     let alarm = Arc::new(Mutex::new(crate::alarm_manager::AlarmState::new()));
     let notification_for_atms = Arc::clone(&notification);
     {
@@ -838,6 +846,13 @@ pub fn install_with_handles_and_insets(
         Box::new(crate::extras::DeviceIdentifiersService::new()),
     );
     host.register_dynamic_named(
+        crate::time_detector::SERVICE_NAME,
+        crate::time_detector::DESCRIPTOR,
+        Box::new(crate::time_detector::TimeDetectorService::new(
+            time_detector,
+        )),
+    );
+    host.register_dynamic_named(
         "uri_grants",
         crate::uri_grants::DESCRIPTOR,
         Box::new(crate::uri_grants::UriGrantsService::with_store(
@@ -1037,11 +1052,14 @@ pub fn install_with_handles_and_insets(
     );
     let alarm_pms = Arc::clone(&pms_shared);
     host.register("alarm", "android.app.IAlarmManager", move |w| {
-        Box::new(crate::alarm_manager::AlarmService::with_pms_and_nodes(
-            Arc::clone(&alarm),
-            Arc::clone(&alarm_pms),
-            w.nodes,
-        )) as Box<dyn ServiceObject>
+        Box::new(
+            crate::alarm_manager::AlarmService::with_pms_and_nodes(
+                Arc::clone(&alarm),
+                Arc::clone(&alarm_pms),
+                w.nodes,
+            )
+            .with_time_control(w.guest_commands, w.guest_clock_offset_ms),
+        ) as Box<dyn ServiceObject>
     });
     // TrafficStats only needs the binder to resolve; a real network manager is
     // out of scope on a device with no network.

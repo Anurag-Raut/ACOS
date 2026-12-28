@@ -35,6 +35,7 @@ struct LiveState {
 struct LiveRunner {
     session_id: String,
     out: PathBuf,
+    shell_dir: PathBuf,
     state: Mutex<Option<LiveState>>,
 }
 
@@ -80,7 +81,7 @@ impl ShellRunner for LiveRunner {
             });
             let device = Device::standalone(
                 backend,
-                self.out.join(".shell"),
+                self.shell_dir.clone(),
                 self.session_id.clone(),
             )
             .map_err(string_error)?;
@@ -420,6 +421,7 @@ pub fn run_instrumentation(request: &InstrumentationRequest) -> Result<Report, B
     let runner = Arc::new(LiveRunner {
         session_id: session_id.clone(),
         out: out.clone(),
+        shell_dir: data.path().join(".shell"),
         state: Mutex::new(None),
     });
     let runner_handle: ShellRunnerHandle = Arc::clone(&runner) as Arc<dyn ShellRunner>;

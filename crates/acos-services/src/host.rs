@@ -520,6 +520,10 @@ pub struct Wiring {
     /// MPROC5c: how a service creates a new host node while answering a
     /// transaction (AOSP's `IWindowManager.openSession` → `new Session(...)`).
     pub nodes: NodeRegistrar,
+    /// Shared host → guest command outbox (for `IAlarmManager.setTime`).
+    pub guest_commands: Arc<Mutex<Vec<GuestCommand>>>,
+    /// Shared guest wall-clock offset (for `IAlarmManager.setTime`).
+    pub guest_clock_offset_ms: Arc<std::sync::atomic::AtomicI64>,
 }
 
 impl Default for Wiring {
@@ -535,6 +539,8 @@ impl Default for Wiring {
                 guest_services: Arc::new(Mutex::new(std::collections::HashMap::new())),
                 pending: Arc::new(Mutex::new(Vec::new())),
             },
+            guest_commands: Arc::new(Mutex::new(Vec::new())),
+            guest_clock_offset_ms: Arc::default(),
         }
     }
 }
@@ -886,6 +892,11 @@ pub struct ServiceHost {
     /// a `set_time` commits). Host services that compare or report the app's
     /// wall clock add it: RTC alarms (`system.jobs`) and fix times (`location`).
     guest_clock_offset_ms: Arc<std::sync::atomic::AtomicI64>,
+    /// Shared time detector state behind `ITimeDetectorService` and
+    /// `cmd time_detector`.
+    time_detector: Option<Arc<Mutex<crate::time_detector::TimeDetectorState>>>,
+    /// Shared `cmd device_config` shell state.
+    device_config: Option<Arc<Mutex<crate::time_detector::DeviceConfigState>>>,
     /// MULTIWIN3 (ADR-0029, 2026-11-18 amendment): the session's live window
     /// manager state (`WmsState`), published by `registry::install_*` just like
     /// `atms`, so modules such as `multiwindow` mutate the real WMS state.
@@ -894,11 +905,11 @@ pub struct ServiceHost {
     /// installs so process teardown drops the dead process's cached buffers.
     compositor: CompositorSlot,
     /// MULTIWIN3 (ADR-0029, 2026-11-18 amendment — option A): typed host → guest
-    /// commands queued by a module's `control` op. The launcher loop drains this
-    /// outbox after each `services` request, writes each command to the owning
-    /// guest process, waits for a fresh probe sample, and returns the settled
-    /// UI tree in the same control reply.
-    guest_commands: Vec<GuestCommand>,
+    /// commands queued by a module's `control` op or by `IAlarmManager.setTime`.
+    /// The launcher loop drains this outbox after each `services` request, writes
+    /// each command to the owning guest process, waits for a fresh probe sample,
+    /// and returns the settled UI tree in the same control reply.
+    guest_commands: Arc<Mutex<Vec<GuestCommand>>>,
     /// v0.6.1: on-demand capability prompts recorded when an app hits a
     /// tombstone or unhandled settings/external intent.
     prompts:
@@ -1096,7 +1107,14 @@ impl core::fmt::Debug for ServiceHost {
             .field("aux", &self.aux.len())
             .field("constructions", &self.constructions)
             .field("deliveries", &self.deliveries.len())
-            .field("guest_commands", &self.guest_commands.len())
+            .field(
+                "guest_commands",
+                &self
+                    .guest_commands
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .len(),
+            )
             .field("trace", &self.trace.is_some())
             .finish()
     }
@@ -1258,7 +1276,9 @@ impl ServiceHost {
             settings: None,
             guest_clock_offset_ms: Arc::default(),
             compositor: CompositorSlot::default(),
-            guest_commands: Vec::new(),
+            guest_commands: Arc::new(Mutex::new(Vec::new())),
+            time_detector: None,
+            device_config: None,
             prompts: None,
             jobs: None,
             job_bind: None,
@@ -3267,6 +3287,34 @@ impl ServiceHost {
         Ok(())
     }
 
+    pub fn set_time_detector_state(
+        &mut self,
+        state: Option<std::sync::Arc<std::sync::Mutex<crate::time_detector::TimeDetectorState>>>,
+    ) {
+        self.time_detector = state;
+    }
+
+    #[must_use]
+    pub fn time_detector_state(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::time_detector::TimeDetectorState>>> {
+        self.time_detector.clone()
+    }
+
+    pub fn set_device_config_state(
+        &mut self,
+        state: Option<std::sync::Arc<std::sync::Mutex<crate::time_detector::DeviceConfigState>>>,
+    ) {
+        self.device_config = state;
+    }
+
+    #[must_use]
+    pub fn device_config_state(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::time_detector::DeviceConfigState>>> {
+        self.device_config.clone()
+    }
+
     pub fn set_wifi_state(
         &mut self,
         state: Option<std::sync::Arc<std::sync::Mutex<crate::modules::wifi::WifiState>>>,
@@ -3607,18 +3655,29 @@ impl ServiceHost {
     /// owning guest process and settle to a fresh probe sample (ADR-0029,
     /// 2026-11-18 amendment — option A).
     pub fn push_guest_command(&mut self, command: GuestCommand) {
-        self.guest_commands.push(command);
+        self.guest_commands
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(command);
     }
 
     /// Drain all queued host → guest commands in FIFO order.
     pub fn drain_guest_commands(&mut self) -> Vec<GuestCommand> {
-        std::mem::take(&mut self.guest_commands)
+        std::mem::take(
+            &mut *self
+                .guest_commands
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     /// Inspect queued host → guest commands without draining them.
     #[must_use]
-    pub fn pending_guest_commands(&self) -> &[GuestCommand] {
-        &self.guest_commands
+    pub fn pending_guest_commands(&self) -> Vec<GuestCommand> {
+        self.guest_commands
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Publish this session's WebView endpoints (WV8: the launcher binds the
@@ -3837,6 +3896,8 @@ impl ServiceHost {
                     .copied()
                     .unwrap_or(BinderId(0)),
                 nodes: self.nodes.clone(),
+                guest_commands: Arc::clone(&self.guest_commands),
+                guest_clock_offset_ms: Arc::clone(&self.guest_clock_offset_ms),
             };
             let object = factory(wiring);
             self.constructions += 1;
@@ -4758,6 +4819,173 @@ impl ServiceHost {
             }
             _ => Err(refused("use get, put or list".into())),
         }
+    }
+
+    /// `cmd time_detector` shell commands and test hooks.
+    pub fn shell_time_detector(
+        &mut self,
+        request: &serde_json::Value,
+    ) -> Result<Option<String>> {
+        let action = request
+            .get("action")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let bad = |detail: String| ServiceError::BadRequest {
+            interface: "time_detector".into(),
+            method: action.to_string(),
+            detail,
+        };
+        let state = self
+            .time_detector
+            .as_ref()
+            .ok_or_else(|| ServiceError::Internal("no time detector state".into()))?;
+        let mut state = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match action {
+            "clear_system_clock_network_time" | "clear_network_time" => {
+                state.clear_network_time();
+                Ok(None)
+            }
+            "set_system_clock_network_time" => {
+                let elapsed = request
+                    .get("elapsed_realtime")
+                    .and_then(serde_json::Value::as_i64)
+                    .ok_or_else(|| bad("set_system_clock_network_time needs elapsed_realtime".into()))?;
+                let epoch = request
+                    .get("unix_epoch_time")
+                    .and_then(serde_json::Value::as_i64)
+                    .ok_or_else(|| bad("set_system_clock_network_time needs unix_epoch_time".into()))?;
+                let uncertainty = request
+                    .get("uncertainty_millis")
+                    .and_then(serde_json::Value::as_i64)
+                    .and_then(|v| i32::try_from(v).ok())
+                    .ok_or_else(|| bad("set_system_clock_network_time needs uncertainty_millis".into()))?;
+                state.set_network_time(crate::time_detector::NetworkTime {
+                    elapsed_realtime_ms: elapsed,
+                    unix_epoch_time_ms: epoch,
+                    uncertainty_ms: uncertainty,
+                });
+                Ok(None)
+            }
+            "get_network_time" => Ok(Some(state.network_time_text())),
+            "set_time_state_for_tests" => {
+                let elapsed = request
+                    .get("elapsed_realtime")
+                    .and_then(serde_json::Value::as_i64)
+                    .ok_or_else(|| bad("set_time_state_for_tests needs elapsed_realtime".into()))?;
+                let epoch = request
+                    .get("unix_epoch_time")
+                    .and_then(serde_json::Value::as_i64)
+                    .ok_or_else(|| bad("set_time_state_for_tests needs unix_epoch_time".into()))?;
+                let confirm = request
+                    .get("user_should_confirm_time")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                state.time_state = Some((elapsed, epoch, confirm));
+                Ok(None)
+            }
+            "is_auto_detection_enabled" => Ok(Some(
+                if state.auto_detection_enabled {
+                    "true"
+                } else {
+                    "false"
+                }
+                .to_string(),
+            )),
+            "get_time_state" => Ok(Some(match state.time_state {
+                Some((elapsed, epoch, confirm)) => format!(
+                    "TimeState{{mUnixEpochTime=UnixEpochTime{{mElapsedRealtimeMillis={elapsed}, mUnixEpochTimeMillis={epoch}}}, mUserShouldConfirmTime={confirm}}}"
+                ),
+                None => "null".to_string(),
+            })),
+            "set_auto_detection_enabled" => {
+                let enabled = request
+                    .get("value")
+                    .and_then(serde_json::Value::as_bool)
+                    .ok_or_else(|| bad("set_auto_detection_enabled needs a boolean".into()))?;
+                state.auto_detection_enabled = enabled;
+                Ok(None)
+            }
+            other => Err(bad(format!("unknown time_detector action {other:?}"))),
+        }
+    }
+
+    /// `cmd device_config` shell commands: namespace reads/writes and the test
+    /// sync mode.
+    pub fn shell_device_config(
+        &mut self,
+        verb: &str,
+        namespace: &str,
+        key: &str,
+        value: Option<&str>,
+    ) -> Result<Option<String>> {
+        let bad = |detail: String| ServiceError::BadRequest {
+            interface: "device_config".into(),
+            method: verb.to_string(),
+            detail,
+        };
+        let state = self
+            .device_config
+            .as_ref()
+            .ok_or_else(|| ServiceError::Internal("no device_config state".into()))?;
+        let mut state = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match verb {
+            "get_sync_disabled_for_tests" => Ok(Some(state.sync_disabled.clone())),
+            "set_sync_disabled_for_tests" => {
+                let mode = value.unwrap_or(namespace);
+                if !matches!(mode, "none" | "until_reboot" | "persistent") {
+                    return Err(bad(format!("bad sync disabled mode {mode:?}")));
+                }
+                state.sync_disabled = mode.to_string();
+                Ok(None)
+            }
+            "list" => Ok(Some(state.list(namespace))),
+            "put" => {
+                let value = value.ok_or_else(|| bad("put needs a value".into()))?;
+                state.put(namespace, key, value);
+                Ok(None)
+            }
+            "delete" => {
+                state.delete(namespace, key);
+                Ok(None)
+            }
+            other => Err(bad(format!("unknown device_config command {other:?}"))),
+        }
+    }
+
+    /// `cmd alarm set-time <millis>`: set the guest wall clock offset and queue
+    /// the guest `TIME` command. The shell is allowed; the binder `setTime`
+    /// path enforces `SET_TIME` for applications.
+    pub fn shell_alarm_set_time(&mut self, millis: i64) -> Result<()> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| ServiceError::BadRequest {
+                interface: "alarm".into(),
+                method: "set-time".into(),
+                detail: format!("host clock is before the Unix epoch: {error}"),
+            })?
+            .as_millis();
+        let now = i64::try_from(now).map_err(|_| ServiceError::BadRequest {
+            interface: "alarm".into(),
+            method: "set-time".into(),
+            detail: "host clock exceeds the i64 millisecond range".into(),
+        })?;
+        let offset = millis.checked_sub(now).ok_or_else(|| ServiceError::BadRequest {
+            interface: "alarm".into(),
+            method: "set-time".into(),
+            detail: "time is outside the representable offset range".into(),
+        })?;
+        self.guest_clock_offset_ms
+            .store(offset, std::sync::atomic::Ordering::Relaxed);
+        self.push_guest_command(GuestCommand::SetTime {
+            process: 0,
+            offset_ms: offset,
+        });
+        self.refresh_status_strip();
+        Ok(())
     }
 
     /// `cmd appops` operations on the session's live `IAppOpsService`.
