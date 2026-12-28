@@ -1334,6 +1334,12 @@ impl ServiceHost {
     /// handle through the registry, so the queue and the wake can never
     /// disagree about which session they belong to.
     pub fn set_delivery_wake(&mut self, wake: Arc<DeliveryWake>) {
+        if let Some(state) = self.package_installer.as_ref() {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .set_delivery_wake(Some(Arc::clone(&wake)));
+        }
         self.delivery_wake = Some(wake);
     }
 
@@ -3491,6 +3497,10 @@ impl ServiceHost {
         &mut self,
         state: std::sync::Arc<std::sync::Mutex<crate::package_installer::PackageInstallerState>>,
     ) {
+        state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_delivery_wake(self.delivery_wake.clone());
         self.package_installer = Some(state);
     }
 

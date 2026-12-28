@@ -1,6 +1,7 @@
 //! End-to-end wire tests for `IPackageInstaller` and `IPackageInstallerSession`.
 
 use std::io::{Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,6 +38,7 @@ const TX_SESSION_ADD_CLIENT_PROGRESS: u32 = 2;
 const TX_SESSION_GET_NAMES: u32 = 3;
 const TX_SESSION_OPEN_WRITE: u32 = 4;
 const TX_SESSION_OPEN_READ: u32 = 5;
+const TX_SESSION_WRITE: u32 = 6;
 const TX_SESSION_REMOVE_SPLIT: u32 = 10;
 const TX_SESSION_CLOSE: u32 = 11;
 const TX_SESSION_COMMIT: u32 = 12;
@@ -259,6 +261,18 @@ fn create_and_open_session_mode(
     (session_id, session_binder)
 }
 
+
+fn reverse_write_request(name: &str, fd: impl AsFd, offset: i64, length: i64) -> Parcel {
+    req(PACKAGE_INSTALLER_SESSION_DESCRIPTOR, |d| {
+        d.write_string16(name).unwrap();
+        d.write_int64(offset);
+        d.write_int64(length);
+        d.write_int32(1);
+        d.write_int32(0);
+        d.write_dup_file_descriptor(fd.as_fd()).unwrap();
+    })
+}
+
 fn stage_bytes(
     host: &mut ServiceHost,
     session: BinderId,
@@ -278,6 +292,25 @@ fn stage_bytes(
     send_via_file_bridge(&mut ow_reply, bytes);
 }
 
+fn wait_commit_idle(host: &ServiceHost) {
+    let state = host.package_installer_state().expect("package installer state");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_commit_idle()
+        {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "commit worker did not finish"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 fn commit_session(
     host: &mut ServiceHost,
     session: BinderId,
@@ -294,6 +327,7 @@ fn commit_session(
     let mut reply = Parcel::new();
     host.transact(session, TX_SESSION_COMMIT, &mut commit_req, &mut reply, 0)
         .unwrap();
+    wait_commit_idle(host);
 }
 
 fn request_preapproval(
@@ -335,6 +369,7 @@ fn set_permissions_result(host: &mut ServiceHost, installer: BinderId, session_i
     let mut reply = Parcel::new();
     host.transact(installer, TX_SET_PERMISSIONS_RESULT, &mut result, &mut reply, 0)
         .unwrap();
+    wait_commit_idle(host);
 }
 
 fn receiver_intents(host: &mut ServiceHost, receiver: BinderId) -> Vec<IntentFacts> {
@@ -785,6 +820,7 @@ fn user_confirmation_flow_requires_stock_installer_and_honors_consent() {
         host.transact(installer, TX_SET_PERMISSIONS_RESULT, &mut accept, &mut reply, 0)
             .unwrap();
     }
+    wait_commit_idle(&host);
     assert!(host.pms_state_snapshot_has(TARGET_PACKAGE));
 }
 
@@ -1564,6 +1600,106 @@ fn package_installer_rejects_invalid_manifest_package_and_split_names() {
     assert!(installed_entries.is_empty(), "bad names must not create install dirs");
 }
 
+
+#[test]
+fn reverse_mode_write_requires_shell_root_or_system() {
+    let tmp = TempRoot::new("reverse-uid");
+    let mut host = ServiceHost::standard();
+    host.configure_package_installer(PackageInstallerConfig {
+        stage_root: tmp.0.join("stage"),
+        installed_root: tmp.0.join("installed"),
+        ..PackageInstallerConfig::default()
+    });
+    let installer = installer_binder(&mut host);
+    let source = tmp.0.join("source.bin");
+    std::fs::write(&source, b"reverse-payload").unwrap();
+
+    let (sid, session) =
+        create_and_open_session(&mut host, installer, FIXTURE_UID as u32, OWN_PACKAGE, -1);
+    {
+        let file = std::fs::File::open(&source).unwrap();
+        let mut write = reverse_write_request("base.apk", &file, 0, -1);
+        let mut reply = Parcel::new();
+        let _g = CallingGuard::enter(FIXTURE_UID as u32, 42);
+        let err = host
+            .transact(session, TX_SESSION_WRITE, &mut write, &mut reply, 0)
+            .expect_err("reverse-mode write from an app uid must fail");
+        match err {
+            ServiceError::Android { code, message } => {
+                assert_eq!(code, EX_SECURITY);
+                assert_eq!(message, "Reverse mode only supported from shell or system");
+            }
+            other => panic!("expected Android security error, got {other:?}"),
+        }
+    }
+    let app_stage = tmp.0.join("stage").join(format!("vmdl{sid}.tmp"));
+    assert!(!app_stage.join("base.apk").exists());
+
+    for uid in [0u32, 1000, 2000] {
+        let (sid, session) =
+            create_and_open_session(&mut host, installer, uid, OWN_PACKAGE, -1);
+        let file = std::fs::File::open(&source).unwrap();
+        let mut write = reverse_write_request("base.apk", &file, 0, -1);
+        let mut reply = Parcel::new();
+        {
+            let _g = CallingGuard::enter(uid, 42);
+            host.transact(session, TX_SESSION_WRITE, &mut write, &mut reply, 0)
+                .unwrap_or_else(|err| panic!("uid {uid} reverse write failed: {err:?}"));
+        }
+        let staged = tmp.0.join("stage").join(format!("vmdl{sid}.tmp")).join("base.apk");
+        assert_eq!(std::fs::read(staged).unwrap(), b"reverse-payload");
+    }
+}
+
+#[test]
+fn reverse_mode_write_releases_installer_lock_while_copying() {
+    let tmp = TempRoot::new("reverse-lock");
+    let mut host = ServiceHost::standard();
+    host.configure_package_installer(PackageInstallerConfig {
+        stage_root: tmp.0.join("stage"),
+        installed_root: tmp.0.join("installed"),
+        ..PackageInstallerConfig::default()
+    });
+    let installer = installer_binder(&mut host);
+    let (sid, session) = create_and_open_session(&mut host, installer, 2000, OWN_PACKAGE, -1);
+    let state = host.package_installer_state().expect("package installer state");
+    let staged = tmp.0.join("stage").join(format!("vmdl{sid}.tmp")).join("base.apk");
+    let (reader, writer) = UnixStream::pair().unwrap();
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let _g = CallingGuard::enter(2000, 42);
+        let mut write = reverse_write_request("base.apk", &reader, 0, -1);
+        let mut reply = Parcel::new();
+        let result = host.transact(session, TX_SESSION_WRITE, &mut write, &mut reply, 0);
+        let _ = done_tx.send(());
+        result
+    });
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !staged.exists() {
+        if done_rx.try_recv().is_ok() {
+            let result = worker.join().unwrap();
+            panic!("reverse write finished before opening the staged file: {:?}", result.err());
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "reverse write did not open the staged file"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(
+        state.try_lock().is_ok(),
+        "installer state lock must be free while the fd copy blocks"
+    );
+    drop(writer);
+    worker
+        .join()
+        .unwrap()
+        .expect("reverse write result");
+    assert_eq!(std::fs::read(&staged).unwrap(), b"");
+}
+
 trait HostTestExt {
     fn pms_state_arc(&self) -> Option<std::sync::Arc<std::sync::Mutex<acos_services::pms::PmsState>>>;
     fn pms_state_snapshot_has(&self, pkg: &str) -> bool;
@@ -1599,3 +1735,4 @@ impl HostTestExt for ServiceHost {
             .unwrap_or_default()
     }
 }
+

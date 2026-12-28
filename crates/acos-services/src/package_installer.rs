@@ -22,7 +22,9 @@ use crate::error::{Result, ServiceError};
 use crate::exception::{
     write_no_exception, EX_ILLEGAL_ARGUMENT, EX_ILLEGAL_STATE, EX_NULL_POINTER, EX_SECURITY,
 };
-use crate::host::{CallResult, FireSender, NodeRegistrar, PendingDelivery, ServiceObject};
+use crate::host::{
+    CallResult, DeliveryWake, FireSender, NodeRegistrar, PendingDelivery, ServiceObject,
+};
 use crate::parcelable;
 use crate::permissions::PermissionStore;
 use crate::pms::PmsState;
@@ -274,6 +276,32 @@ struct PreapprovalDetailsData {
     package_name: String,
 }
 
+struct CommitGuard {
+    state: Arc<Mutex<PackageInstallerState>>,
+}
+
+impl CommitGuard {
+    fn new(state: Arc<Mutex<PackageInstallerState>>) -> Self {
+        Self { state }
+    }
+}
+
+impl Drop for CommitGuard {
+    fn drop(&mut self) {
+        let wake = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.active_commits = guard.active_commits.saturating_sub(1);
+            guard.delivery_wake.clone()
+        };
+        if let Some(wake) = wake {
+            wake.wake();
+        }
+    }
+}
+
 struct ActiveBridge {
     server_shutdown: Option<UnixStream>,
     closed: Arc<AtomicBool>,
@@ -329,6 +357,7 @@ struct InstallSessionRecord {
     staged_files: BTreeMap<String, PathBuf>,
     removed_splits: BTreeSet<String>,
     bridges: Vec<ActiveBridge>,
+    active_writes: usize,
     bytes_written: Arc<AtomicU64>,
     open_handles: usize,
     client_progress: f32,
@@ -442,9 +471,11 @@ pub struct PackageInstallerState {
     permissions: Option<Arc<Mutex<PermissionStore>>>,
     nodes: NodeRegistrar,
     fire: Option<FireSender>,
+    delivery_wake: Option<Arc<DeliveryWake>>,
     config: PackageInstallerConfig,
     next_session_id: i32,
     install_generation: u64,
+    active_commits: usize,
     sessions: BTreeMap<i32, InstallSessionRecord>,
     callbacks: BTreeMap<InstallerCallbackKey, i32>,
     retained: Vec<BinderId>,
@@ -471,9 +502,11 @@ impl PackageInstallerState {
             permissions,
             nodes,
             fire,
+            delivery_wake: None,
             config: PackageInstallerConfig::default(),
             next_session_id: 1,
             install_generation: 1,
+            active_commits: 0,
             sessions: BTreeMap::new(),
             callbacks: BTreeMap::new(),
             retained: Vec::new(),
@@ -491,6 +524,17 @@ impl PackageInstallerState {
     /// Set the fire-intent-sender callback after installation when created lazily.
     pub fn set_fire_sender(&mut self, fire: FireSender) {
         self.fire = Some(fire);
+    }
+
+    /// Attach the session's delivery wake for asynchronous install work.
+    pub fn set_delivery_wake(&mut self, wake: Option<Arc<DeliveryWake>>) {
+        self.delivery_wake = wake;
+    }
+
+    /// Whether no asynchronous commit worker is running.
+    #[must_use]
+    pub fn is_commit_idle(&self) -> bool {
+        self.active_commits == 0
     }
 
     /// Set the stock package installer package name once staged.
@@ -1178,7 +1222,7 @@ impl PackageInstallerState {
         status_receiver: Option<u64>,
         from_permissions_result: bool,
     ) -> Result<()> {
-        let (snapshot, bridge_error) = {
+        let (snapshot, bridge_error, async_commit) = {
             let mut guard = state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1204,7 +1248,7 @@ impl PackageInstallerState {
                         "Session is already committed",
                     ));
                 }
-                if session.has_open_bridges() {
+                if session.has_open_bridges() || session.active_writes > 0 {
                     return Err(ServiceError::android(EX_SECURITY, "Files still open"));
                 }
                 session.sealed = true;
@@ -1224,9 +1268,14 @@ impl PackageInstallerState {
                 session.session_error_code = INSTALL_FAILED_INSUFFICIENT_STORAGE;
                 session.session_error_message = err.clone();
                 let stage_dir = session.stage_dir.clone();
-                (None, Some((receiver, pkg, err, stage_dir)))
+                (None, Some((receiver, pkg, err, stage_dir)), false)
             } else {
-                (Some(session.commit_snapshot()), None)
+                let snapshot = session.commit_snapshot();
+                let async_commit = guard.config.installer_app_package.is_some();
+                if async_commit {
+                    guard.active_commits += 1;
+                }
+                (Some(snapshot), None, async_commit)
             }
         };
 
@@ -1253,6 +1302,49 @@ impl PackageInstallerState {
         }
         let snapshot = snapshot.expect("commit snapshot after bridge check");
 
+        if async_commit {
+            let worker_state = Arc::clone(state);
+            let worker_session = snapshot.session_id;
+            let spawned = std::thread::Builder::new()
+                .name("acos-pkginstall".to_string())
+                .spawn(move || {
+                    let _guard = CommitGuard::new(Arc::clone(&worker_state));
+                    if let Err(err) = Self::run_commit_flow(&worker_state, snapshot) {
+                        let message = err.to_string();
+                        let _ = Self::fail_session_flow(
+                            &worker_state,
+                            worker_session,
+                            None,
+                            INSTALL_FAILED_INTERNAL_ERROR,
+                            &message,
+                        );
+                    }
+                });
+            if let Err(err) = spawned {
+                let wake = {
+                    let mut guard = state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.active_commits = guard.active_commits.saturating_sub(1);
+                    guard.delivery_wake.clone()
+                };
+                if let Some(wake) = wake {
+                    wake.wake();
+                }
+                return Err(ServiceError::Internal(format!(
+                    "commit worker spawn: {err}"
+                )));
+            }
+            return Ok(());
+        }
+        Self::run_commit_flow(state, snapshot)
+    }
+
+    fn run_commit_flow(
+        state: &Arc<Mutex<PackageInstallerState>>,
+        snapshot: SessionCommitSnapshot,
+    ) -> Result<()> {
+        let session_id = snapshot.session_id;
         let pms = {
             let guard = state
                 .lock()
@@ -2235,6 +2327,7 @@ impl ServiceObject for PackageInstallerService {
                     staged_files: BTreeMap::new(),
                     removed_splits: BTreeSet::new(),
                     bridges: Vec::new(),
+                    active_writes: 0,
                     bytes_written: Arc::new(AtomicU64::new(0)),
                     open_handles: 0,
                     client_progress: 0.0,
@@ -3110,93 +3203,131 @@ impl ServiceObject for PackageInstallerSessionObject {
                     ));
                 }
 
+                let (path, mut dst, bytes_written, max_bytes) = {
+                    let mut state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let max_bytes = state.config.max_session_bytes;
+                    let Some(session) = state.sessions.get_mut(&self.session_id) else {
+                        return Err(ServiceError::android(
+                            EX_ILLEGAL_STATE,
+                            "Session does not exist",
+                        ));
+                    };
+                    PackageInstallerState::enforce_session_owner("write", caller_uid, session)?;
+                    if session.destroyed || session.sealed {
+                        return Err(ServiceError::android(
+                            EX_SECURITY,
+                            "Session is already sealed or destroyed",
+                        ));
+                    }
+                    if !matches!(caller_uid, SHELL_UID | ROOT_UID | SYSTEM_UID) {
+                        return Err(ServiceError::android(
+                            EX_SECURITY,
+                            "Reverse mode only supported from shell or system",
+                        ));
+                    }
+                    if offset_bytes as u64 > max_bytes
+                        || (length_bytes >= 0
+                            && (offset_bytes as u64)
+                                .saturating_add(length_bytes as u64)
+                                > max_bytes)
+                    {
+                        return Err(ServiceError::android(
+                            EX_ILLEGAL_ARGUMENT,
+                            format!(
+                                "write: offset {offset_bytes} and length {length_bytes} exceed cap {max_bytes}"
+                            ),
+                        ));
+                    }
+                    let path = session.stage_dir.join(&name);
+                    let mut opts = OpenOptions::new();
+                    opts.create(true).write(true);
+                    if offset_bytes == 0 {
+                        opts.truncate(true);
+                    }
+                    let mut dst = opts.open(&path).map_err(|e| {
+                        ServiceError::Internal(format!("write open {}: {e}", path.display()))
+                    })?;
+                    if offset_bytes > 0 {
+                        dst.seek(SeekFrom::Start(offset_bytes as u64))
+                            .map_err(|e| ServiceError::Internal(format!("write seek: {e}")))?;
+                    }
+                    session.staged_files.insert(name.clone(), path.clone());
+                    session.removed_splits.remove(&name);
+                    session.active_writes += 1;
+                    (path, dst, Arc::clone(&session.bytes_written), max_bytes)
+                };
+
+                let copy_result = (|| -> Result<()> {
+                    let mut remaining = if length_bytes >= 0 {
+                        Some(length_bytes as u64)
+                    } else {
+                        None
+                    };
+                    let mut buf = [0u8; 64 * 1024];
+                    loop {
+                        let to_read = match remaining {
+                            Some(0) => break,
+                            Some(rem) => (rem as usize).min(buf.len()),
+                            None => buf.len(),
+                        };
+                        let n = src.read(&mut buf[..to_read]).map_err(|e| {
+                            ServiceError::Internal(format!("write read source: {e}"))
+                        })?;
+                        if n == 0 {
+                            break;
+                        }
+                        if bytes_written
+                            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                                current
+                                    .checked_add(n as u64)
+                                    .filter(|total| *total <= max_bytes)
+                            })
+                            .is_err()
+                        {
+                            return Err(ServiceError::android(
+                                EX_ILLEGAL_ARGUMENT,
+                                format!("write: session exceeded cap of {max_bytes} bytes"),
+                            ));
+                        }
+                        dst.write_all(&buf[..n])
+                            .map_err(|e| ServiceError::Internal(format!("write dst: {e}")))?;
+                        if let Some(rem) = remaining.as_mut() {
+                            *rem -= n as u64;
+                        }
+                    }
+                    let _ = dst.sync_data();
+                    Ok(())
+                })();
+
                 let mut state = self
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let max_bytes = state.config.max_session_bytes;
-                let Some(session) = state.sessions.get_mut(&self.session_id) else {
+                let destroyed = match state.sessions.get_mut(&self.session_id) {
+                    Some(session) => {
+                        session.active_writes = session.active_writes.saturating_sub(1);
+                        session.destroyed
+                    }
+                    None => true,
+                };
+                if copy_result.is_err() || destroyed {
+                    if let Some(session) = state.sessions.get_mut(&self.session_id) {
+                        if session.staged_files.get(&name) == Some(&path) {
+                            session.staged_files.remove(&name);
+                        }
+                    }
+                    let _ = fs::remove_file(&path);
+                    if let Err(err) = copy_result {
+                        return Err(err);
+                    }
                     return Err(ServiceError::android(
                         EX_ILLEGAL_STATE,
-                        "Session does not exist",
-                    ));
-                };
-                if session.destroyed || session.sealed {
-                    return Err(ServiceError::android(
-                        EX_SECURITY,
-                        "Session is already sealed or destroyed",
+                        "Session is destroyed",
                     ));
                 }
-                PackageInstallerState::enforce_session_owner("write", caller_uid, session)?;
-                if offset_bytes as u64 > max_bytes
-                    || (length_bytes >= 0
-                        && (offset_bytes as u64)
-                            .saturating_add(length_bytes as u64)
-                            > max_bytes)
-                {
-                    return Err(ServiceError::android(
-                        EX_ILLEGAL_ARGUMENT,
-                        format!(
-                            "write: offset {offset_bytes} and length {length_bytes} exceed cap {max_bytes}"
-                        ),
-                    ));
-                }
-                let path = session.stage_dir.join(&name);
-                let mut opts = OpenOptions::new();
-                opts.create(true).write(true);
-                if offset_bytes == 0 {
-                    opts.truncate(true);
-                }
-                let mut dst = opts.open(&path).map_err(|e| {
-                    ServiceError::Internal(format!("write open {}: {e}", path.display()))
-                })?;
-                if offset_bytes > 0 {
-                    dst.seek(SeekFrom::Start(offset_bytes as u64))
-                        .map_err(|e| ServiceError::Internal(format!("write seek: {e}")))?;
-                }
-                let mut remaining = if length_bytes >= 0 {
-                    Some(length_bytes as u64)
-                } else {
-                    None
-                };
-                let mut buf = [0u8; 64 * 1024];
-                loop {
-                    let to_read = match remaining {
-                        Some(0) => break,
-                        Some(rem) => (rem as usize).min(buf.len()),
-                        None => buf.len(),
-                    };
-                    let n = src.read(&mut buf[..to_read]).map_err(|e| {
-                        ServiceError::Internal(format!("write read source: {e}"))
-                    })?;
-                    if n == 0 {
-                        break;
-                    }
-                    if session
-                        .bytes_written
-                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                            current
-                                .checked_add(n as u64)
-                                .filter(|total| *total <= max_bytes)
-                        })
-                        .is_err()
-                    {
-                        let _ = fs::remove_file(&path);
-                        return Err(ServiceError::android(
-                            EX_ILLEGAL_ARGUMENT,
-                            format!("write: session exceeded cap of {max_bytes} bytes"),
-                        ));
-                    }
-                    dst.write_all(&buf[..n])
-                        .map_err(|e| ServiceError::Internal(format!("write dst: {e}")))?;
-                    if let Some(rem) = remaining.as_mut() {
-                        *rem -= n as u64;
-                    }
-                }
-                let _ = dst.sync_data();
-                session.staged_files.insert(name.clone(), path);
-                session.removed_splits.remove(&name);
-
                 reply.reset();
                 write_no_exception(reply);
                 Ok(true)
@@ -3316,7 +3447,7 @@ impl ServiceObject for PackageInstallerSessionObject {
                     ));
                 }
                 PackageInstallerState::enforce_session_owner("seal", caller_uid, session)?;
-                if session.has_open_bridges() {
+                if session.has_open_bridges() || session.active_writes > 0 {
                     return Err(ServiceError::android(EX_SECURITY, "Files still open"));
                 }
                 session.sealed = true;
