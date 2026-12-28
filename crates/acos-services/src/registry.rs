@@ -390,10 +390,12 @@ pub fn install_with_handles_and_insets(
     let permissions = Arc::new(Mutex::new(crate::permissions::PermissionStore::new()));
     let locale = Arc::new(Mutex::new(crate::extras::LocaleState::new()));
     let uimode = Arc::new(Mutex::new(crate::declared::UiModeState::new()));
+    let uri_grants = Arc::new(Mutex::new(crate::uri_grants::UriGrantStore::new()));
     let mut atms_state = crate::atms::AtmsState::new();
     atms_state.uimode = Some(Arc::clone(&uimode));
     atms_state.wms = Some(Arc::clone(&wms_state));
     atms_state.runtime_permissions = Some(Arc::clone(&permissions));
+    atms_state.uri_grants = Some(Arc::clone(&uri_grants));
     atms_state.ams.runtime_permissions = Some(Arc::clone(&permissions));
     // MPROC5: ATMS publishes the foreground process tag here (`top_process`).
     atms_state.top_process = Some(Arc::clone(&top_process));
@@ -410,7 +412,6 @@ pub fn install_with_handles_and_insets(
     // Zero guest processes and zero allocations until a file is actually picked.
     let picker = Arc::new(Mutex::new(crate::picker_provider::PickerRegistry::new()));
     let shared = Arc::new(Mutex::new(crate::shared_storage::SharedStorage::default()));
-    let uri_grants = Arc::new(Mutex::new(crate::uri_grants::UriGrantStore::new()));
     let pms_shared = Arc::new(Mutex::new(crate::pms::PmsState::hello_views()));
     let atms = Arc::new(Mutex::new(atms_state));
     if let Some(sessions) = wms_install
@@ -558,6 +559,10 @@ pub fn install_with_handles_and_insets(
     let clipboard = crate::clipboard::shared();
     let appops = Arc::new(Mutex::new(crate::declared::AppOpsState::new()));
     host.set_appops_state(Arc::clone(&appops));
+    atms.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .ams
+        .appops = Some(Arc::clone(&appops));
     let permission = Arc::new(Mutex::new(crate::declared::PermissionState::new()));
     let users = Arc::new(Mutex::new(crate::declared::UserState::new()));
     let notification = Arc::new(Mutex::new(crate::declared::NotificationState::new()));

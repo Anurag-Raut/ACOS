@@ -384,3 +384,71 @@ fn the_launch_config_pre_grants_and_pre_denies() {
     );
     assert!(!store.should_show_rationale("android.permission.POST_NOTIFICATIONS"));
 }
+
+fn attribution_source(pid: i32, uid: i32, package: &str, tag: &str, token: u64) -> Value {
+    Value::Parcelable(acos_services::Parcelable::ordered(
+        "android.content.AttributionSourceState",
+        vec![
+            Value::Int(0),
+            Value::Int(pid),
+            Value::Int(uid),
+            Value::Str(Some(package.to_string())),
+            Value::Str(Some(tag.to_string())),
+            Value::Binder(Some(BinderId(token))),
+            Value::StringArray(None),
+            Value::List(None),
+        ],
+    ))
+}
+
+#[test]
+fn attribution_source_registration_is_exact_and_replaces_per_token() {
+    let mut host = ServiceHost::standard();
+    let source = attribution_source(123, 10192, "dev.acos.fixtures.helloviews", "tag1", 700);
+    call(
+        &mut host,
+        "permission",
+        PERMISSION_DESCRIPTOR,
+        "registerAttributionSource",
+        &[source.clone()],
+    )
+    .expect("register");
+    let registered = |host: &mut ServiceHost, value: Value| -> bool {
+        call(
+            host,
+            "permission",
+            PERMISSION_DESCRIPTOR,
+            "isRegisteredAttributionSource",
+            &[value],
+        )
+        .expect("isRegistered")
+        .first()
+        .and_then(Value::as_bool)
+        .expect("bool")
+    };
+    assert!(registered(&mut host, source.clone()));
+    assert!(!registered(
+        &mut host,
+        attribution_source(124, 10192, "dev.acos.fixtures.helloviews", "tag1", 700)
+    ));
+    assert!(!registered(
+        &mut host,
+        attribution_source(123, 10192, "dev.acos.fixtures.helloviews", "tag2", 700)
+    ));
+    assert!(!registered(
+        &mut host,
+        attribution_source(123, 10192, "dev.acos.fixtures.helloviews", "tag1", 701)
+    ));
+
+    let replacement = attribution_source(123, 10192, "dev.acos.fixtures.helloviews", "tag2", 700);
+    call(
+        &mut host,
+        "permission",
+        PERMISSION_DESCRIPTOR,
+        "registerAttributionSource",
+        &[replacement.clone()],
+    )
+    .expect("replace");
+    assert!(!registered(&mut host, source));
+    assert!(registered(&mut host, replacement));
+}

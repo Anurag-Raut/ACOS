@@ -1848,16 +1848,26 @@ impl ManifestDb {
     pub fn resolve_activity_start(
         &self,
         intent: &IntentFacts,
+        filter_non_exported: bool,
     ) -> Result<Option<DeclaredComponent>> {
         if intent.component.is_some() {
             // Explicit starts resolve directly: `ResolveInfo.handleAllWebDataURI`
             // is not set for them and there is no chooser.
             return self.resolve_activity(intent).map(Some);
         }
+        if intent.action.is_none() && intent.data.is_none() && intent.mime_type.is_none() {
+            return Ok(None);
+        }
         let require_default = intent.flags & REQUIRE_DEFAULT != 0;
         let require_non_browser = intent.flags & REQUIRE_NON_BROWSER != 0;
         let web = is_web_intent(intent);
-        let matches = self.matching_activities(intent);
+        let mut matches = self.matching_activities(intent);
+        if filter_non_exported {
+            matches.retain(|component| component.exported);
+            if matches.is_empty() {
+                return Ok(None);
+            }
+        }
         if matches.is_empty() {
             if require_default || (require_non_browser && web) {
                 return Ok(None);
@@ -2062,6 +2072,9 @@ impl ManifestDb {
                 .into_iter()
                 .collect();
         }
+        if intent.action.is_none() && intent.data.is_none() && intent.mime_type.is_none() {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         for package in &self.packages {
             if let Some(filter_pkg) = &intent.package {
@@ -2144,6 +2157,12 @@ impl ManifestDb {
             return Ok(component);
         }
 
+        if intent.action.is_none() && intent.data.is_none() && intent.mime_type.is_none() {
+            return Err(ServiceError::IllegalState {
+                component: "ams",
+                detail: format!("no {} matches an empty intent", kind.as_str()),
+            });
+        }
         let mut matches: Vec<DeclaredComponent> = Vec::new();
         for package in &self.packages {
             if let Some(filter_pkg) = &intent.package {
@@ -3267,6 +3286,8 @@ pub struct AmsState {
         Option<std::sync::Arc<std::sync::Mutex<crate::permissions::PermissionStore>>>,
     /// The session's package-manager state, for component enabled settings.
     pub pms: Option<std::sync::Arc<std::sync::Mutex<crate::pms::PmsState>>>,
+    /// The session's shared AppOps state, for broadcast `appOp` checks.
+    pub appops: Option<std::sync::Arc<std::sync::Mutex<crate::declared::AppOpsState>>>,
     /// Next task id.
     next_task_id: i32,
     /// Next activity token.
@@ -3562,6 +3583,35 @@ impl AmsState {
         }
     }
 
+    /// Whether `uid` resolves implicit intents only to exported components
+    /// (`IMPLICIT_INTENTS_ONLY_MATCH_EXPORTED_COMPONENTS`, enabled for
+    /// targetSdk 34+ apps).
+    fn caller_filters_non_exported_activities(&self) -> bool {
+        let uid = acos_parcel::calling_uid();
+        let app_id = uid % 100_000;
+        if app_id == 0 || app_id == crate::permissions::SYSTEM_UID {
+            return false;
+        }
+        self.package_for_uid(uid)
+            .and_then(|package| self.manifests.package(&package).map(|record| record.target_sdk))
+            .flatten()
+            .is_some_and(|sdk| sdk >= 34)
+    }
+
+    fn receiver_allowed_app_op(&self, code: i32, uid: u32, package: &str) -> bool {
+        let Some(appops) = self.appops.as_ref() else {
+            return true;
+        };
+        let store = self
+            .runtime_permissions
+            .as_ref()
+            .map(|store| store.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let state = appops
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::declared::receiver_app_op_allowed(&state, code, uid, package, store.as_deref())
+    }
+
     fn sender_for_uid(&self, uid: u32) -> BroadcastSender {
         if caller_is_system(uid) {
             return BroadcastSender::system();
@@ -3771,6 +3821,9 @@ impl AmsState {
         sender: &BroadcastSender,
         action: Option<&str>,
         required_permissions: &[String],
+        excluded_permissions: &[String],
+        app_op: Option<i32>,
+        implicit_export_required: bool,
     ) -> bool {
         let permission = receiver.required_permission.as_deref();
         if self.component_permission(permission, sender.uid, None, true)
@@ -3790,6 +3843,18 @@ impl AmsState {
                 receiver_package: receiver.package.clone(),
                 receiver_class: None,
                 permission: permission.map(str::to_string),
+            });
+            return true;
+        }
+        if implicit_export_required && !receiver_exported(receiver.flags) {
+            self.broadcast_skips.push(BroadcastSkipDiagnostic {
+                reason: "implicit broadcast to non-exported receiver".to_string(),
+                action: action.map(str::to_string),
+                sender_uid: sender.uid,
+                receiver_uid: Some(receiver.uid),
+                receiver_package: receiver.package.clone(),
+                receiver_class: None,
+                permission: None,
             });
             return true;
         }
@@ -3828,6 +3893,35 @@ impl AmsState {
             });
             return true;
         }
+        if let Some(code) = app_op {
+            if !self.receiver_allowed_app_op(code, receiver.uid, &receiver.package) {
+                self.broadcast_skips.push(BroadcastSkipDiagnostic {
+                    reason: format!("receiver app op {code} denied"),
+                    action: action.map(str::to_string),
+                    sender_uid: sender.uid,
+                    receiver_uid: Some(receiver.uid),
+                    receiver_package: receiver.package.clone(),
+                    receiver_class: None,
+                    permission: None,
+                });
+                return true;
+            }
+        }
+        if let Some(excluded) = excluded_permissions.iter().find(|permission| {
+            self.component_permission(Some(permission.as_str()), receiver.uid, None, true)
+                == crate::permissions::PERMISSION_GRANTED
+        }) {
+            self.broadcast_skips.push(BroadcastSkipDiagnostic {
+                reason: format!("excluded receiver permission {excluded}"),
+                action: action.map(str::to_string),
+                sender_uid: sender.uid,
+                receiver_uid: Some(receiver.uid),
+                receiver_package: receiver.package.clone(),
+                receiver_class: None,
+                permission: Some(excluded.clone()),
+            });
+            return true;
+        }
         false
     }
 
@@ -3837,6 +3931,9 @@ impl AmsState {
         sender: &BroadcastSender,
         action: Option<&str>,
         required_permissions: &[String],
+        excluded_permissions: &[String],
+        app_op: Option<i32>,
+        implicit_export_required: bool,
     ) -> bool {
         let owner_uid = self
             .manifests
@@ -3871,6 +3968,18 @@ impl AmsState {
                 });
                 return true;
             }
+        }
+        if implicit_export_required && !component.exported {
+            self.broadcast_skips.push(BroadcastSkipDiagnostic {
+                reason: "implicit broadcast to non-exported receiver".to_string(),
+                action: action.map(str::to_string),
+                sender_uid: sender.uid,
+                receiver_uid: Some(owner_uid),
+                receiver_package: component.package.clone(),
+                receiver_class: Some(component.class.clone()),
+                permission: None,
+            });
+            return true;
         }
         if self.component_permission(
             component.permission.as_deref(),
@@ -3911,6 +4020,35 @@ impl AmsState {
             });
             return true;
         }
+        if let Some(code) = app_op {
+            if !self.receiver_allowed_app_op(code, owner_uid, &component.package) {
+                self.broadcast_skips.push(BroadcastSkipDiagnostic {
+                    reason: format!("receiver app op {code} denied"),
+                    action: action.map(str::to_string),
+                    sender_uid: sender.uid,
+                    receiver_uid: Some(owner_uid),
+                    receiver_package: component.package.clone(),
+                    receiver_class: Some(component.class.clone()),
+                    permission: None,
+                });
+                return true;
+            }
+        }
+        if let Some(excluded) = excluded_permissions.iter().find(|permission| {
+            self.component_permission(Some(permission.as_str()), owner_uid, None, true)
+                == crate::permissions::PERMISSION_GRANTED
+        }) {
+            self.broadcast_skips.push(BroadcastSkipDiagnostic {
+                reason: format!("excluded receiver permission {excluded}"),
+                action: action.map(str::to_string),
+                sender_uid: sender.uid,
+                receiver_uid: Some(owner_uid),
+                receiver_package: component.package.clone(),
+                receiver_class: Some(component.class.clone()),
+                permission: Some(excluded.clone()),
+            });
+            return true;
+        }
         false
     }
 
@@ -3948,6 +4086,9 @@ impl AmsState {
                 &sticky.sender,
                 sticky.intent.action.as_deref(),
                 &[],
+                &[],
+                None,
+                false,
             ) {
                 allowed.push(sticky);
             }
@@ -4420,7 +4561,11 @@ impl AmsState {
         // `Intent` alone (MPROC7: `Instrumentation.execStartActivity` passes 0 in
         // `startFlags`).
         let flags = intent.flags;
-        let component = match self.manifests.resolve_activity_start(intent) {
+        let filter_non_exported = self.caller_filters_non_exported_activities();
+        let component = match self
+            .manifests
+            .resolve_activity_start(intent, filter_non_exported)
+        {
             Ok(Some(component)) => {
                 self.clear_package_stopped(&component.package);
                 component
@@ -4802,7 +4947,11 @@ impl AmsState {
     ) -> Result<i32> {
         check_start_flags(0, intent.flags)?;
         let flags = intent.flags;
-        let component = match self.manifests.resolve_activity_start(intent) {
+        let filter_non_exported = self.caller_filters_non_exported_activities();
+        let component = match self
+            .manifests
+            .resolve_activity_start(intent, filter_non_exported)
+        {
             Ok(Some(component)) => component,
             Ok(None) => return Ok(START_NOT_FOUND),
             Err(ServiceError::IllegalState { .. }) => return Ok(START_NOT_FOUND),
@@ -6069,6 +6218,8 @@ impl AmsState {
                         BroadcastOptions {
                             share_identity: options.share_identity,
                             required_permissions: &required,
+                            excluded_permissions: &[],
+                            app_op: None,
                             result_extras: None,
                         },
                     )
@@ -6705,6 +6856,17 @@ impl AmsState {
         let ordered = result_to != 0;
         let result_extras = options.result_extras.cloned();
         let exclude_stopped = intent.flags & FLAG_INCLUDE_STOPPED_PACKAGES == 0;
+        let implicit = intent.package.as_deref().is_none_or(|p| p.is_empty())
+            && intent.component.is_none();
+        let auth_can_access_unexported = sender.uid % 100_000 == 0
+            || sender.uid % 100_000 == crate::permissions::SYSTEM_UID;
+        let implicit_export_required = implicit
+            && !auth_can_access_unexported
+            && self
+                .manifests
+                .package(&sender.package)
+                .and_then(|record| record.target_sdk)
+                .is_some_and(|sdk| sdk >= 34);
         let mut targets: Vec<(i32, OrderedReceiverTarget)> = Vec::new();
 
         if !registered_only {
@@ -6730,7 +6892,15 @@ impl AmsState {
                     });
                     continue;
                 }
-                if self.skip_manifest_receiver(&component, sender, action, options.required_permissions) {
+                if self.skip_manifest_receiver(
+                    &component,
+                    sender,
+                    action,
+                    options.required_permissions,
+                    options.excluded_permissions,
+                    options.app_op,
+                    implicit_export_required,
+                ) {
                     continue;
                 }
                 let priority = self.manifests.receiver_priority(&component, intent);
@@ -6788,7 +6958,15 @@ impl AmsState {
                 });
                 continue;
             }
-            if self.skip_dynamic_receiver(&receiver, sender, action, options.required_permissions) {
+            if self.skip_dynamic_receiver(
+                &receiver,
+                sender,
+                action,
+                options.required_permissions,
+                options.excluded_permissions,
+                options.app_op,
+                implicit_export_required,
+            ) {
                 continue;
             }
             targets.push((
@@ -7101,6 +7279,7 @@ impl AmsState {
         if record.finished_receiver == 0 {
             return;
         }
+        let ordered = record.ordered;
         self.pending_receivers.push(PendingReceiver {
             receiver: record.finished_receiver,
             owner_package: String::new(),
@@ -7110,7 +7289,7 @@ impl AmsState {
             result_code: record.result_code,
             result_data: record.result_data,
             result_extras: record.result_extras,
-            ordered: false,
+            ordered,
             initial_sticky: false,
         });
     }
@@ -7669,7 +7848,7 @@ pub(crate) fn check_start_flags(start_flags: i32, intent_flags: i32) -> Result<(
         NO_ANIMATION,
         NO_USER_ACTION,
     );
-    if start_flags & !START_FLAG_ONLY_IF_NEEDED == 0 {
+    if start_flags & !(START_FLAG_ONLY_IF_NEEDED | NEW_TASK) == 0 {
         return Ok(());
     }
     let method = format!("startActivity startFlags {start_flags:#x}");
@@ -7758,6 +7937,8 @@ pub fn dispatch(
 /// explicit `caller_tag` (used by `AtmsService::call` so cross-process calls
 /// into tag 0 record the caller rather than pretending tag 0 asked itself).
 pub const BROADCAST_OPTION_FLAGS: &str = "android:broadcast.flags";
+pub const BROADCAST_OPTION_REQUIRE_ALL: &str = "android:broadcast.requireAllOfPermissions";
+pub const BROADCAST_OPTION_REQUIRE_NONE: &str = "android:broadcast.requireNoneOfPermissions";
 pub const BROADCAST_FLAG_SHARE_IDENTITY: i32 = 1 << 4;
 pub const RECEIVER_VISIBLE_TO_INSTANT_APPS: i32 = 0x1;
 pub const RECEIVER_EXPORTED: i32 = 0x2;
@@ -7774,6 +7955,12 @@ pub struct BroadcastOptions<'a> {
     /// `requiredPermissions` (`sendBroadcast(intent, receiverPermission)`): the
     /// receiving app must hold every one of them.
     pub required_permissions: &'a [String],
+    /// `excludedPermissions` (`BroadcastOptions.setRequireNoneOfPermissions`):
+    /// a receiver holding any one of them is skipped.
+    pub excluded_permissions: &'a [String],
+    /// `appOp` (`sendOrderedBroadcast(..., appOp, ...)`): each receiver must
+    /// be allowed this operation.
+    pub app_op: Option<i32>,
     /// `resultExtras` (`broadcastIntent`'s initial result extras).
     pub result_extras: Option<&'a Bundle>,
 }
@@ -7845,6 +8032,15 @@ fn broadcast_shares_identity(options: Option<&Bundle>) -> bool {
         .is_some_and(|flags| flags & BROADCAST_FLAG_SHARE_IDENTITY != 0)
 }
 
+fn bundle_string_array(bundle: Option<&Bundle>, key: &str) -> Vec<String> {
+    match bundle.and_then(|bundle| bundle.get(key)) {
+        Some(Value::StringArray(Some(items))) | Some(Value::StringList(Some(items))) => {
+            items.iter().flatten().cloned().collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
 fn ordered_broadcast_unsupported() -> ServiceError {
     ServiceError::UnsupportedAndroidApi {
         interface: "android.app.IActivityManager".into(),
@@ -7894,6 +8090,43 @@ pub fn dispatch_with_caller(
     };
 
     let reply = match method.name.as_str() {
+        "startInstrumentation" => {
+            let component = value(0)
+                .and_then(Value::as_parcelable)
+                .and_then(|parcelable| match parcelable {
+                    Parcelable::Ordered { class, values }
+                        if class == "android.content.ComponentName" =>
+                    {
+                        match (values.first().and_then(Value::as_str), values.get(1).and_then(Value::as_str)) {
+                            (Some(package), Some(class)) => {
+                                Some((package.to_string(), class.to_string()))
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                });
+            let declared = component.as_ref().is_some_and(|(package, class)| {
+                state.pms.as_ref().is_some_and(|pms| {
+                    let pms = pms.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    pms.lookup(Some(package)).is_some_and(|record| {
+                        let fq = acos_apk::manifest::fq_name(package, class);
+                        record
+                            .instrumentations
+                            .iter()
+                            .any(|inst| inst.name == *class || inst.name == fq)
+                    })
+                })
+            });
+            if declared {
+                return Err(ServiceError::UnsupportedAndroidApi {
+                    interface: interface.to_string(),
+                    code: method.code,
+                    method: "startInstrumentation (active instrumentation is not supported)".into(),
+                });
+            }
+            vec![Value::Bool(false)]
+        }
         "startActivity" | "startActivityWithFeature" | "startActivityAsUser" => {
             let positions = start_activity_args(interface, &method.name).ok_or_else(|| {
                 ServiceError::BadRequest {
@@ -8169,10 +8402,30 @@ pub fn dispatch_with_caller(
                 .and_then(Value::as_str)
                 .map(str::to_string);
             let flags = value(filter_index + 3).and_then(Value::as_int).unwrap_or(0);
+            let user_id = value(filter_index + 2)
+                .and_then(Value::as_int)
+                .unwrap_or(0);
+            let calling_uid = acos_parcel::calling_uid();
+            let caller_user = i32::try_from(calling_uid / 100_000).unwrap_or(0);
+            if user_id != caller_user
+                && state.component_permission(
+                    Some("android.permission.INTERACT_ACROSS_USERS_FULL"),
+                    calling_uid,
+                    None,
+                    true,
+                ) != crate::permissions::PERMISSION_GRANTED
+            {
+                return Err(ServiceError::android(
+                    crate::exception::EX_SECURITY,
+                    format!(
+                        "Permission Denial: registerReceiver from {package} asks to run as user {user_id} but is calling from uid {calling_uid}; this requires android.permission.INTERACT_ACROSS_USERS_FULL"
+                    ),
+                ));
+            }
             let sticky = state.install_dynamic_receiver(
                 receiver,
                 &package,
-                acos_parcel::calling_uid(),
+                calling_uid,
                 required_permission,
                 filter,
                 flags,
@@ -8211,14 +8464,29 @@ pub fn dispatch_with_caller(
                 .map(str::to_string);
             let result_extras = typed_bundle_at(args, result_index + 3);
             let sticky = matches!(value(sticky_index), Some(Value::Bool(true)));
-            let share_identity = broadcast_shares_identity(
-                value(sticky_index - 2).and_then(Value::as_bundle),
-            );
+            let app_op = value(sticky_index - 3).and_then(Value::as_int).and_then(|code| {
+                (code >= 0 && code != 96).then_some(code)
+            });
+            let options_bundle = typed_bundle_at(args, sticky_index - 2);
+            let share_identity = broadcast_shares_identity(options_bundle.as_ref());
             let sender = state.sender_for_uid(acos_parcel::calling_uid());
-            let required_permissions: Vec<String> = match value(required_index) {
+            let mut required_permissions: Vec<String> = match value(required_index) {
                 Some(Value::StringArray(Some(items))) => items.iter().flatten().cloned().collect(),
                 _ => Vec::new(),
             };
+            required_permissions.extend(bundle_string_array(
+                options_bundle.as_ref(),
+                BROADCAST_OPTION_REQUIRE_ALL,
+            ));
+            let mut excluded_permissions = bundle_string_array(
+                options_bundle.as_ref(),
+                BROADCAST_OPTION_REQUIRE_NONE,
+            );
+            if method.name == "broadcastIntentWithFeature" {
+                if let Some(Value::StringArray(Some(items))) = value(required_index + 1) {
+                    excluded_permissions.extend(items.iter().flatten().cloned());
+                }
+            }
             state.enforce_protected_broadcast(&intent, &sender)?;
             if sticky {
                 if result_to != 0 {
@@ -8242,6 +8510,8 @@ pub fn dispatch_with_caller(
                 BroadcastOptions {
                     share_identity,
                     required_permissions: &required_permissions,
+                    excluded_permissions: &excluded_permissions,
+                    app_op,
                     result_extras: result_extras.as_ref(),
                 },
             )?;

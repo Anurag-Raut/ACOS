@@ -520,6 +520,8 @@ pub struct PermissionStore {
     /// `(package, permission) -> granted`. Filled by `grant_runtime` and
     /// consulted by `check_uid_permission` before install-time grants.
     other_runtime: BTreeMap<(String, String), bool>,
+    /// Registered attribution sources: `(token binder id, source identity)`.
+    attribution_sources: Vec<(Option<u64>, String)>,
 }
 
 impl PermissionStore {
@@ -549,7 +551,23 @@ impl PermissionStore {
             persist_path: None,
             shell_identity: None,
             other_runtime: BTreeMap::new(),
+            attribution_sources: Vec::new(),
         }
+    }
+
+    /// Record an attribution source registration, replacing an existing entry
+    /// with the same token.
+    pub fn register_attribution_source(&mut self, token: Option<u64>, identity: String) {
+        self.attribution_sources.retain(|(id, _)| *id != token);
+        self.attribution_sources.push((token, identity));
+    }
+
+    /// True when `token` was registered with exactly this source identity.
+    #[must_use]
+    pub fn is_attribution_source_registered(&self, token: Option<u64>, identity: &str) -> bool {
+        self.attribution_sources
+            .iter()
+            .any(|(id, known)| *id == token && known == identity)
     }
 
     /// Load a persisted permission/app-op snapshot, then write every later

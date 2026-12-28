@@ -192,6 +192,19 @@ const LISTENER_DESCRIPTOR: &str = "android.content.IOnPrimaryClipChangedListener
 /// The package recorded as the source of a clip an agent sets.
 pub const AGENT_SOURCE: &str = "dev.acos.agent";
 
+/// `ClipDescription.CLASSIFICATION_NOT_PERFORMED`: ACOS has no
+/// `TextClassificationManager` service, so a copied clip's classification is
+/// explicitly not performed (the platform sets the same status for empty or
+/// too-long text without invoking a classifier).
+const CLASSIFICATION_NOT_PERFORMED: i32 = 2;
+
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
 /// One `IOnPrimaryClipChangedListener.onPrimaryClipChanged()` delivery.
 #[must_use]
 pub fn primary_clip_changed_delivery(target: BinderId) -> PendingDelivery {
@@ -295,10 +308,17 @@ impl ServiceObject for ClipboardService {
                 let shape = crate::parcelable::read_clip_shape(data)?;
                 let end = data.data_position();
                 let whole = data.marshall();
-                let bytes = whole
+                let mut bytes = whole
                     .get(start..end)
                     .ok_or_else(|| bad_request(&name, "clip extent is outside the parcel"))?
                     .to_vec();
+                crate::parcelable::stamp_clip_description(
+                    &mut bytes,
+                    &shape,
+                    now_millis(),
+                    CLASSIFICATION_NOT_PERFORMED,
+                )?;
+                let description_len = shape.description_len.min(bytes.len());
                 let package = read_caller(data, &name)?;
                 let source = if name == "setPrimaryClipAsPackage" {
                     data.read_string16()
@@ -317,7 +337,7 @@ impl ServiceObject for ClipboardService {
                     text: shape.text,
                     html: shape.html,
                     uri: shape.uri,
-                    description_bytes: bytes[..shape.description_len.min(bytes.len())].to_vec(),
+                    description_bytes: bytes[..description_len].to_vec(),
                 };
                 let listeners = {
                     let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -581,7 +601,7 @@ fn agent_clip_entry(clip: &AgentClip) -> Result<(Vec<u8>, ClipFacts)> {
         html,
         uri,
     )?;
-    let bytes = parcel.marshall();
+    let mut bytes = parcel.marshall();
     let mut decoded = Parcel::new();
     decoded.unmarshall(&bytes);
     let shape = crate::parcelable::read_clip_shape(&mut decoded)?;
@@ -596,7 +616,14 @@ fn agent_clip_entry(clip: &AgentClip) -> Result<(Vec<u8>, ClipFacts)> {
             ),
         });
     }
-    let description_bytes = bytes[..shape.description_len.min(bytes.len())].to_vec();
+    crate::parcelable::stamp_clip_description(
+        &mut bytes,
+        &shape,
+        now_millis(),
+        CLASSIFICATION_NOT_PERFORMED,
+    )?;
+    let description_len = shape.description_len.min(bytes.len());
+    let description_bytes = bytes[..description_len].to_vec();
     let facts = ClipFacts {
         label: shape.label,
         mime_types: shape.mime_types,

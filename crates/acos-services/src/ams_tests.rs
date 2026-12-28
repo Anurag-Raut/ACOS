@@ -626,7 +626,7 @@
             (finished[0].receiver, finished[0].result_code, finished[0].result_data.as_deref()),
             (0x99, 8, Some("updated"))
         );
-        assert!(!finished[0].ordered);
+        assert!(finished[0].ordered, "the final ordered result keeps the ordered flag");
     }
 
     #[test]
@@ -3554,17 +3554,19 @@
             .broadcast(&intent, 0, 0, None, &sender(10_300, "dev.receiver"))
             .unwrap();
         let pending = run_manifest_receivers(&mut state);
-        assert_eq!(count, 4);
+        assert_eq!(count, 3);
         assert_eq!(
             pending.iter().map(|r| r.class.as_str()).collect::<Vec<_>>(),
             vec![
                 "dev.receiver.Receiver0",
                 "dev.receiver.Receiver1",
-                "dev.receiver.Receiver2",
-                "dev.receiver.Receiver3"
+                "dev.receiver.Receiver2"
             ]
         );
-        assert!(state.broadcast_skips.is_empty());
+        assert_eq!(
+            state.broadcast_skips.last().map(|skip| skip.reason.as_str()),
+            Some("implicit broadcast to non-exported receiver")
+        );
 
         state.broadcast_skips.clear();
         let count = state
@@ -4473,6 +4475,8 @@
                 BroadcastOptions {
                     share_identity: false,
                     required_permissions: &[],
+                    excluded_permissions: &[],
+                    app_op: None,
                     result_extras: Some(&initial),
                 },
             )
@@ -4543,7 +4547,7 @@
                 finished[0].result_code,
                 finished[0].result_data.as_deref()
             ),
-            (0x99, false, 8, Some("final"))
+            (0x99, true, 8, Some("final"))
         );
         assert_eq!(finished[0].result_extras.as_ref(), Some(&last));
         assert!(state.ordered_broadcasts.is_empty());
@@ -5436,6 +5440,8 @@
                     BroadcastOptions {
                         share_identity: false,
                         required_permissions: &[],
+                        excluded_permissions: &[],
+                        app_op: None,
                         result_extras: Some(&initial),
                     },
                 )
@@ -5661,3 +5667,434 @@ fn service_process_name_keeps_the_declared_secondary_process() {
     assert_eq!(db.service_process_name("pkg", "pkg.Local"), "pkg");
     assert_eq!(db.service_process_name("pkg", "pkg.Unknown"), "pkg");
 }
+
+    #[test]
+    fn empty_intents_match_no_component() {
+        let db = db_with_fixture();
+        let empty = IntentFacts::default();
+        assert!(db.matching_activities(&empty).is_empty());
+        assert!(db.matching_receivers(&empty).is_empty());
+        assert!(db.resolve_activity(&empty).is_err());
+        assert!(
+            db.resolve_activity_start(&empty, false)
+                .expect("resolve")
+                .is_none()
+        );
+    }
+
+    fn activity_record(package: &str, uid: i32, sdk: Option<u32>) -> PackageRecord {
+        PackageRecord {
+            package: package.into(),
+            uid,
+            target_sdk: sdk,
+            ..PackageRecord::default()
+        }
+    }
+
+    fn activity_component(package: &str, class: &str, action: &str, exported: bool) -> DeclaredComponent {
+        DeclaredComponent {
+            package: package.into(),
+            class: class.into(),
+            exported,
+            launch_mode: 0,
+            filters: vec![Filter {
+                actions: vec![action.into()],
+                categories: vec!["android.intent.category.DEFAULT".into()],
+                ..Filter::default()
+            }],
+            permission: None,
+        }
+    }
+
+    #[test]
+    fn implicit_intent_filters_non_exported_activities_only_for_modern_callers() {
+        let mut db = ManifestDb::new();
+        let mut record = activity_record("app.pkg", 10_300, Some(34));
+        record
+            .activities
+            .push(activity_component("app.pkg", "app.pkg.Hidden", "x.HIDDEN", false));
+        record
+            .activities
+            .push(activity_component("app.pkg", "app.pkg.Shown", "x.SHOWN", true));
+        db.packages.push(record);
+        let hidden = IntentFacts::action("x.HIDDEN");
+        assert!(
+            db.resolve_activity_start(&hidden, false)
+                .expect("resolve")
+                .is_some(),
+            "legacy callers may still resolve non-exported activities"
+        );
+        assert!(
+            db.resolve_activity_start(&hidden, true)
+                .expect("resolve")
+                .is_none(),
+            "API 34 callers filter non-exported activities"
+        );
+        let shown = IntentFacts::action("x.SHOWN");
+        assert!(db
+            .resolve_activity_start(&shown, true)
+            .expect("resolve")
+            .is_some());
+
+        let mut state = AmsState::new();
+        state.manifests = db;
+        acos_parcel::registry::push_calling_identity(10_300, 1);
+        assert!(state.caller_filters_non_exported_activities());
+        acos_parcel::registry::pop_calling_identity();
+        acos_parcel::registry::push_calling_identity(1000, 1);
+        assert!(!state.caller_filters_non_exported_activities());
+        acos_parcel::registry::pop_calling_identity();
+    }
+
+    fn exporter(package: &str, uid: i32, action: &str, exported: bool, sdk: Option<u32>) -> PackageRecord {
+        let mut record = activity_record(package, uid, sdk);
+        record.receivers.push(DeclaredComponent {
+            package: package.into(),
+            class: format!("{package}.Receiver"),
+            exported,
+            launch_mode: 0,
+            filters: vec![Filter {
+                actions: vec![action.into()],
+                ..Filter::default()
+            }],
+            permission: None,
+        });
+        record
+    }
+
+    #[test]
+    fn excluded_permissions_and_app_op_skip_receivers() {
+        let build = || {
+            let mut state = state_with_uid_grant_sets(&[
+                (10_300, "app.sender", &["android.permission.VIBRATE"]),
+                (10_301, "app.holder", &["perm.EXCLUDED", "android.permission.VIBRATE"]),
+                (10_302, "app.other", &["android.permission.VIBRATE"]),
+            ]);
+            state
+                .manifests
+                .packages
+                .push(activity_record("app.sender", 10_300, Some(25)));
+            state.manifests.packages.push(activity_record("app.holder", 10_301, Some(25)));
+            state.manifests.packages.push(activity_record("app.other", 10_302, Some(25)));
+            state
+                .manifests
+                .packages
+                .push(exporter("app.holder", 10_301, "skip.ACTION", true, Some(25)));
+            state
+                .manifests
+                .packages
+                .push(exporter("app.other", 10_302, "skip.ACTION", true, Some(25)));
+            state
+        };
+        let sender = BroadcastSender {
+            uid: 10_300,
+            package: "app.sender".into(),
+        };
+        let intent = IntentFacts::action("skip.ACTION");
+
+        let mut state = build();
+        let excluded = vec!["perm.EXCLUDED".to_string()];
+        let count = state
+            .broadcast_with_options(
+                &intent,
+                0,
+                0,
+                None,
+                &sender,
+                BroadcastOptions {
+                    excluded_permissions: &excluded,
+                    ..BroadcastOptions::default()
+                },
+            )
+            .expect("broadcast");
+        assert_eq!(count, 1);
+        let manifest = run_manifest_receivers(&mut state);
+        assert_eq!(manifest.len(), 1);
+        assert_eq!(manifest[0].package, "app.other");
+        assert!(state
+            .broadcast_skips
+            .iter()
+            .any(|skip| skip.reason == "excluded receiver permission perm.EXCLUDED"
+                && skip.receiver_package == "app.holder"));
+
+        // The options bundle `setRequireNoneOfPermissions` reaches the same skip.
+        let mut state = build();
+        let mut bundle = Bundle::new();
+        bundle.put(
+            BROADCAST_OPTION_REQUIRE_NONE,
+            Value::StringArray(Some(vec![Some("perm.EXCLUDED".into())])),
+        );
+        let args = broadcast_args(&intent, Some(bundle), false);
+        acos_parcel::registry::push_calling_identity(10_300, 50);
+        let _ = dispatch_ok(&mut state, "broadcastIntent", &args);
+        acos_parcel::registry::pop_calling_identity();
+        let delivered = run_manifest_receivers(&mut state);
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].package, "app.other");
+
+        // WithFeature's excludedPermissions array reaches the same skip.
+        let mut state = build();
+        let mut args = broadcast_feature_args(&intent, None, false);
+        args[9] = Value::StringArray(Some(vec![Some("perm.EXCLUDED".into())]));
+        acos_parcel::registry::push_calling_identity(10_300, 51);
+        let _ = dispatch_ok(&mut state, "broadcastIntentWithFeature", &args);
+        acos_parcel::registry::pop_calling_identity();
+        let delivered = run_manifest_receivers(&mut state);
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].package, "app.other");
+
+        // Broadcast appOp (VIBRATE): a denied package-mode receiver is skipped.
+        let mut state = build();
+        let mut ops = crate::declared::AppOpsState::new();
+        ops.package_modes
+            .insert((10_302, "app.other".into(), 3), crate::declared::MODE_IGNORED);
+        state.appops = Some(std::sync::Arc::new(std::sync::Mutex::new(ops)));
+        let count = state
+            .broadcast_with_options(
+                &intent,
+                0,
+                0,
+                None,
+                &sender,
+                BroadcastOptions {
+                    app_op: Some(3),
+                    ..BroadcastOptions::default()
+                },
+            )
+            .expect("broadcast");
+        assert_eq!(count, 1, "app.holder has VIBRATE allowed, app.other denied");
+        let manifest = run_manifest_receivers(&mut state);
+        assert_eq!(manifest.len(), 1);
+        assert_eq!(manifest[0].package, "app.holder");
+        assert!(state
+            .broadcast_skips
+            .iter()
+            .any(|skip| skip.reason == "receiver app op 3 denied"
+                && skip.receiver_package == "app.other"));
+
+        // The raw broadcastIntentWithFeature appOp slot also reaches the check.
+        let mut state = build();
+        let mut ops = crate::declared::AppOpsState::new();
+        ops.package_modes
+            .insert((10_302, "app.other".into(), 3), crate::declared::MODE_IGNORED);
+        state.appops = Some(std::sync::Arc::new(std::sync::Mutex::new(ops)));
+        let mut args = broadcast_feature_args(&intent, None, false);
+        args[11] = Value::Int(3);
+        acos_parcel::registry::push_calling_identity(10_300, 52);
+        let _ = dispatch_ok(&mut state, "broadcastIntentWithFeature", &args);
+        acos_parcel::registry::pop_calling_identity();
+        let delivered = run_manifest_receivers(&mut state);
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].package, "app.holder");
+    }
+
+    #[test]
+    fn implicit_broadcasts_require_exported_receivers_for_api_34_senders() {
+        let mut state = state_with_uid_grant_sets(&[(10_300, "app.sender", &[])]);
+        state
+            .manifests
+            .packages
+            .push(activity_record("app.sender", 10_300, Some(34)));
+        state
+            .manifests
+            .packages
+            .push(exporter("app.hidden", 10_301, "exp.ACTION", false, Some(25)));
+        state
+            .manifests
+            .packages
+            .push(exporter("app.shown", 10_302, "exp.ACTION", true, Some(25)));
+        state.install_accepted_receiver(
+            0x91,
+            "app.dyn.hidden",
+            10_303,
+            None,
+            ReceiverFilter {
+                actions: vec!["exp.ACTION".into()],
+                ..ReceiverFilter::default()
+            },
+            RECEIVER_NOT_EXPORTED,
+        );
+        state.install_accepted_receiver(
+            0x92,
+            "app.dyn.shown",
+            10_304,
+            None,
+            ReceiverFilter {
+                actions: vec!["exp.ACTION".into()],
+                ..ReceiverFilter::default()
+            },
+            RECEIVER_EXPORTED,
+        );
+        let sender = BroadcastSender {
+            uid: 10_300,
+            package: "app.sender".into(),
+        };
+        let intent = IntentFacts::action("exp.ACTION");
+        let count = state
+            .broadcast_with_options(&intent, 0, 0, None, &sender, BroadcastOptions::default())
+            .expect("broadcast");
+        assert_eq!(count, 2, "only the exported manifest and dynamic receiver match");
+        let manifest = run_manifest_receivers(&mut state);
+        assert_eq!(manifest.len(), 1);
+        assert_eq!(manifest[0].package, "app.shown");
+        let dynamic: Vec<u64> = state
+            .take_pending_receivers()
+            .into_iter()
+            .map(|pending| pending.receiver)
+            .collect();
+        assert_eq!(dynamic, vec![0x92]);
+        assert_eq!(
+            state
+                .broadcast_skips
+                .iter()
+                .filter(|skip| skip.reason == "implicit broadcast to non-exported receiver")
+                .count(),
+            2
+        );
+        state.broadcast_skips.clear();
+
+        // The system sender is not filtered.
+        let count = state
+            .broadcast_with_options(
+                &intent,
+                0,
+                0,
+                None,
+                &BroadcastSender::system(),
+                BroadcastOptions::default(),
+            )
+            .expect("system broadcast");
+        assert_eq!(count, 4);
+    }
+
+    fn instrumentation_component(package: &str, class: &str) -> Value {
+        Value::Parcelable(Parcelable::ordered(
+            "android.content.ComponentName",
+            vec![
+                Value::Str(Some(package.into())),
+                Value::Str(Some(class.into())),
+            ],
+        ))
+    }
+
+    #[test]
+    fn start_instrumentation_answers_false_or_unsupported() {
+        let mut state = AmsState::new();
+        let args = |class: &str| {
+            vec![
+                instrumentation_component("dev.acos.fixtures.helloviews", class),
+                Value::Str(Some("".into())),
+                Value::Int(0),
+                Value::Parcelable(Parcelable::Null),
+                Value::Binder(None),
+                Value::Binder(None),
+                Value::Int(0),
+                Value::Str(None),
+            ]
+        };
+        assert_eq!(
+            dispatch_ok(&mut state, "startInstrumentation", &args("pkg.NoSuchRunner")),
+            vec![Value::Bool(false)]
+        );
+        let pms = crate::pms::PmsState::new();
+        let package = pms.packages[0].package.package_name.clone();
+        let runner = format!("{package}.Runner");
+        let mut pms = pms;
+        pms.packages[0]
+            .instrumentations
+            .push(acos_apk::manifest::Instrumentation {
+                name: runner.clone(),
+                target_package: package.clone(),
+                target_processes: None,
+                handle_profiling: false,
+                functional_test: false,
+            });
+        state.pms = Some(std::sync::Arc::new(std::sync::Mutex::new(pms)));
+        let error = dispatch(
+            &mut state,
+            "android.app.IActivityManager",
+            &ams_method("startInstrumentation"),
+            &args(&runner),
+        )
+        .expect_err("declared instrumentation is not active");
+        assert!(matches!(error, ServiceError::UnsupportedAndroidApi { .. }));
+    }
+
+    #[test]
+    fn register_receiver_cross_user_requires_interact_across_users_full() {
+        let mut state = state_with_uid_grant_sets(&[(10_500, "dev.reg", &[])]);
+        let legacy = |user_id: i32| {
+            vec![
+                Value::Binder(None),
+                Value::Str(Some("dev.reg".into())),
+                Value::Binder(Some(acos_parcel::BinderId(0x701))),
+                Value::Parcelable(parcelable_filter(&["cross.ACTION"])),
+                Value::Str(Some("".into())),
+                Value::Int(user_id),
+                Value::Int(RECEIVER_EXPORTED),
+            ]
+        };
+        let feature = |user_id: i32| {
+            vec![
+                Value::Binder(None),
+                Value::Str(Some("dev.reg".into())),
+                Value::Str(None),
+                Value::Str(Some("rec".into())),
+                Value::Binder(Some(acos_parcel::BinderId(0x702))),
+                Value::Parcelable(parcelable_filter(&["cross.ACTION"])),
+                Value::Str(Some("".into())),
+                Value::Int(user_id),
+                Value::Int(RECEIVER_EXPORTED),
+            ]
+        };
+        acos_parcel::registry::push_calling_identity(10_500, 200);
+        for (method, args) in [
+            ("registerReceiver", legacy(1)),
+            ("registerReceiverWithFeature", feature(1)),
+        ] {
+            let error = dispatch(
+                &mut state,
+                "android.app.IActivityManager",
+                &ams_method(method),
+                &args,
+            )
+            .expect_err("cross-user registration needs permission");
+            match error {
+                ServiceError::Android { code, message } => {
+                    assert_eq!(code, crate::exception::EX_SECURITY);
+                    assert!(message.contains("INTERACT_ACROSS_USERS_FULL"), "{message}");
+                }
+                other => panic!("unexpected error {other:?}"),
+            }
+        }
+        // Same user succeeds.
+        dispatch_ok(&mut state, "registerReceiver", &legacy(0));
+        acos_parcel::registry::pop_calling_identity();
+
+        // With INTERACT_ACROSS_USERS_FULL granted, user 1 succeeds.
+        let mut granted = state_with_uid_grant_sets(&[(
+            10_500,
+            "dev.reg",
+            &["android.permission.INTERACT_ACROSS_USERS_FULL"],
+        )]);
+        {
+            let mut store = granted
+                .runtime_permissions
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap();
+            store.package = "dev.reg".into();
+            store.grant_runtime("dev.reg", "android.permission.INTERACT_ACROSS_USERS_FULL");
+        }
+        acos_parcel::registry::push_calling_identity(10_500, 201);
+        dispatch_ok(&mut granted, "registerReceiverWithFeature", &feature(1));
+        acos_parcel::registry::pop_calling_identity();
+    }
+
+    #[test]
+    fn new_task_start_flag_is_accepted() {
+        assert!(check_start_flags(NEW_TASK, 0).is_ok());
+        assert!(check_start_flags(0, 0).is_ok());
+        assert!(check_start_flags(0x0000_0040, 0).is_err());
+    }

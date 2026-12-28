@@ -991,6 +991,21 @@ fn check_app_op_mode_value(mode: i32) -> Result<()> {
     }
 }
 
+/// Whether a broadcast receiver is allowed `code` for `uid`/`package`.
+#[must_use]
+pub fn receiver_app_op_allowed(
+    state: &AppOpsState,
+    code: i32,
+    uid: u32,
+    package: &str,
+    store: Option<&crate::permissions::PermissionStore>,
+) -> bool {
+    let Ok(uid) = i32::try_from(uid) else {
+        return false;
+    };
+    mode_for_with_state(state, code, uid, package, store) == MODE_ALLOWED
+}
+
 fn enforce_manage_app_ops_modes(
     store: Option<&crate::permissions::PermissionStore>,
 ) -> Result<()> {
@@ -1195,6 +1210,8 @@ fn caller_may_act_for(uid: i32, store: &crate::permissions::PermissionStore) -> 
 fn may_manage_modes(caller: u32, store: &crate::permissions::PermissionStore) -> bool {
     matches!(caller % 100_000, 0 | 1000 | 2000)
         || store.package_for_uid(caller).as_deref() == Some("com.android.settings")
+        || store.check_uid_permission(caller, "android.permission.MANAGE_APP_OPS_MODES")
+            == crate::permissions::PERMISSION_GRANTED
 }
 
 /// Validate the requested package against the published UID table. Root and
@@ -2009,6 +2026,25 @@ impl ServiceObject for AppOpsService {
 pub struct PermissionState {
     /// Recorded runtime-permission mutations.
     pub mutations: Vec<(String, String, i32)>,
+    /// Registered attribution sources: `(token binder id, source identity)`.
+    pub attribution_sources: Vec<(Option<u64>, String)>,
+}
+
+pub(crate) fn attribution_source_identity(
+    source: &crate::parcelable::AttributionSourceData,
+) -> String {
+    let mut identity = format!(
+        "{}|{}|{}|{}",
+        source.pid,
+        source.uid,
+        source.package_name.as_deref().unwrap_or_default(),
+        source.attribution_tag.as_deref().unwrap_or_default()
+    );
+    if let Some(next) = source.next.as_deref() {
+        identity.push('>');
+        identity.push_str(&attribution_source_identity(next));
+    }
+    identity
 }
 
 impl PermissionState {
@@ -2074,6 +2110,66 @@ impl ServiceObject for PermissionService {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .check_uid_permission(uid as u32, &permission);
                 vec![Value::Int(answer)]
+            }
+            "registerAttributionSource" => {
+                let Some(source) = args.first().map(|value| {
+                    crate::parcelable::attribution_source_state_data(value).map_err(|detail| {
+                        ServiceError::BadRequest {
+                            interface: interface.to_string(),
+                            method: method.name.clone(),
+                            detail,
+                        }
+                    })
+                }) else {
+                    return Err(unsupported(interface, method));
+                };
+                let source = source?;
+                let token = source.token.map(|binder| binder.0);
+                let identity = attribution_source_identity(&source);
+                if let Some(store) = self.store.as_ref() {
+                    store
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .register_attribution_source(token, identity);
+                } else {
+                    let mut state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.attribution_sources.retain(|(id, _)| *id != token);
+                    state.attribution_sources.push((token, identity));
+                }
+                Vec::new()
+            }
+            "isRegisteredAttributionSource" => {
+                let Some(source) = args.first().map(|value| {
+                    crate::parcelable::attribution_source_state_data(value).map_err(|detail| {
+                        ServiceError::BadRequest {
+                            interface: interface.to_string(),
+                            method: method.name.clone(),
+                            detail,
+                        }
+                    })
+                }) else {
+                    return Err(unsupported(interface, method));
+                };
+                let source = source?;
+                let token = source.token.map(|binder| binder.0);
+                let identity = attribution_source_identity(&source);
+                let registered = if let Some(store) = self.store.as_ref() {
+                    store
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .is_attribution_source_registered(token, &identity)
+                } else {
+                    self.state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .attribution_sources
+                        .iter()
+                        .any(|(id, known)| *id == token && *known == identity)
+                };
+                vec![Value::Bool(registered)]
             }
             "isPermissionRevokedByPolicy" => vec![Value::Bool(false)],
             "getAllowlistedRestrictedPermissions" => vec![Value::List(Some(Vec::new()))],

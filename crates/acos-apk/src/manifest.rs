@@ -20,7 +20,7 @@ pub const FLAG_VM_SAFE_MODE: i32 = 1 << 14;
 pub const FLAG_ALLOW_BACKUP: i32 = 1 << 15;
 pub const FLAG_SUPPORTS_XLARGE_SCREENS: i32 = 1 << 19;
 pub const FLAG_LARGE_HEAP: i32 = 1 << 20;
-pub const FLAG_MULTIARCH: i32 = 1 << 21;
+pub const FLAG_MULTIARCH: i32 = 1 << 31;
 pub const FLAG_SUPPORTS_RTL: i32 = 1 << 22;
 /// Set by the package manager on an installed package, not by `PackageParser`.
 pub const FLAG_INSTALLED: i32 = 1 << 23;
@@ -3044,5 +3044,26 @@ mod launcher_tests {
                 "android.intent.action.SCREEN_ON".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn multi_arch_uses_the_application_info_bit_31() {
+        assert_eq!(FLAG_MULTIARCH, 1 << 31);
+        let dom = XmlDocument {
+            strings: Vec::new(),
+            resource_ids: Vec::new(),
+            root: node(
+                "manifest",
+                vec![attr("package", TypedValue::String("pkg".into()))],
+                vec![node(
+                    "application",
+                    vec![attr("multiArch", TypedValue::IntDec(1))],
+                    Vec::new(),
+                )],
+            ),
+        };
+        let manifest = Manifest::parse(&dom).expect("manifest");
+        assert_eq!(manifest.application.multi_arch, Some(true));
+        assert_ne!(manifest.application_flags() & FLAG_MULTIARCH, 0);
     }
 }

@@ -447,6 +447,52 @@ impl ServiceObject for PermissionsService {
                 )]
             }
             // `isPermissionRevokedByPolicy(...)`: no device policy on ACOS.
+            "registerAttributionSource" => {
+                let source = args
+                    .first()
+                    .ok_or_else(|| ServiceError::BadRequest {
+                        interface: interface.to_string(),
+                        method: method.name.clone(),
+                        detail: "missing AttributionSourceState".to_string(),
+                    })
+                    .and_then(|value| {
+                        crate::parcelable::attribution_source_state_data(value).map_err(|detail| {
+                            ServiceError::BadRequest {
+                                interface: interface.to_string(),
+                                method: method.name.clone(),
+                                detail,
+                            }
+                        })
+                    })?;
+                let token = source.token.map(|binder| binder.0);
+                let identity = crate::declared::attribution_source_identity(&source);
+                self.store().register_attribution_source(token, identity);
+                Vec::new()
+            }
+            "isRegisteredAttributionSource" => {
+                let source = args
+                    .first()
+                    .ok_or_else(|| ServiceError::BadRequest {
+                        interface: interface.to_string(),
+                        method: method.name.clone(),
+                        detail: "missing AttributionSourceState".to_string(),
+                    })
+                    .and_then(|value| {
+                        crate::parcelable::attribution_source_state_data(value).map_err(|detail| {
+                            ServiceError::BadRequest {
+                                interface: interface.to_string(),
+                                method: method.name.clone(),
+                                detail,
+                            }
+                        })
+                    })?;
+                let token = source.token.map(|binder| binder.0);
+                let identity = crate::declared::attribution_source_identity(&source);
+                vec![WireValue::Bool(
+                    self.store()
+                        .is_attribution_source_registered(token, &identity),
+                )]
+            }
             "isPermissionRevokedByPolicy" => vec![WireValue::Bool(false)],
             "getAllowlistedRestrictedPermissions"
             | "getAutoRevokeExemptionRequestedPackages"

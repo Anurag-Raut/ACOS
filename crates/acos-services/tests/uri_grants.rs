@@ -189,3 +189,146 @@ fn granted_permissions_query_returns_entries() {
         Some("dev.acos.fixtures.helloviews")
     );
 }
+
+const ACTIVITY_MANAGER: &str = "android.app.IActivityManager";
+
+fn activity_binder(host: &mut ServiceHost) -> BinderId {
+    host.check_service("activity")
+        .expect("check_service")
+        .expect("activity service")
+}
+
+fn am_call(
+    host: &mut ServiceHost,
+    name: &str,
+    args: &[Value],
+) -> Result<Vec<Value>, acos_services::ServiceError> {
+    let method = acos_aidl::lookup_by_name(ACTIVITY_MANAGER, name)
+        .unwrap_or_else(|| panic!("{ACTIVITY_MANAGER}.{name} in table"))
+        .clone();
+    let mut data =
+        acos_services::codec::build_request(ACTIVITY_MANAGER, &method, args).expect("encode");
+    data.set_data_position(0);
+    let binder = activity_binder(host);
+    let mut reply = Parcel::new();
+    host.transact(binder, method.code, &mut data, &mut reply, 0)?;
+    reply.set_data_position(0);
+    acos_services::codec::parse_reply(ACTIVITY_MANAGER, &method, &mut reply)
+}
+
+fn uri_value(uri: &str) -> Value {
+    Value::Parcelable(acos_services::Parcelable::ordered(
+        "android.net.Uri",
+        vec![Value::Int(1), Value::Str8(Some(uri.to_string()))],
+    ))
+}
+
+fn standard_with_uid(uid: i32, package: &str) -> ServiceHost {
+    let mut host = ServiceHost::standard();
+    if let Some(pms) = host.pms_state() {
+        pms.lock().unwrap().uid_packages.push((uid, package.to_string()));
+    }
+    host
+}
+
+#[test]
+fn activity_manager_checks_grants_and_revoke_clears_them() {
+    let mut host = standard_with_uid(10100, "dev.acos.grantor");
+    if let Some(pms) = host.pms_state() {
+        pms.lock()
+            .unwrap()
+            .uid_packages
+            .push((10192, "dev.acos.fixtures.helloviews".to_string()));
+    }
+    let uri = "content://com.acos.picker/9/file.txt";
+    let args = [
+        Value::Binder(None),
+        Value::Str(Some("dev.acos.fixtures.helloviews".to_string())),
+        uri_value(uri),
+        Value::Int(1),
+        Value::Int(0),
+    ];
+    acos_parcel::push_calling_identity(10100, 200);
+    am_call(&mut host, "grantUriPermission", &args).expect("grantUriPermission");
+    acos_parcel::registry::pop_calling_identity();
+
+    let check = |host: &mut ServiceHost, uid: i32, mode: i32, user: i32| -> i32 {
+        let answer = am_call(
+            host,
+            "checkUriPermission",
+            &[
+                uri_value(uri),
+                Value::Int(200),
+                Value::Int(uid),
+                Value::Int(mode),
+                Value::Int(user),
+                Value::Binder(None),
+            ],
+        )
+        .expect("checkUriPermission");
+        answer.first().and_then(Value::as_int).expect("int")
+    };
+    assert_eq!(check(&mut host, 10192, 1, 0), 0, "read grant");
+    assert_eq!(check(&mut host, 10192, 2, 0), -1, "write not granted");
+    assert_eq!(check(&mut host, 10192, 1, 1), -1, "wrong user");
+    assert_eq!(check(&mut host, 0, 1, 0), 0, "root");
+    assert_eq!(check(&mut host, 1000, 1, 0), 0, "system");
+    assert_eq!(check(&mut host, 10999, 1, 0), -1, "unknown uid");
+
+    let revoke = [
+        Value::Binder(None),
+        Value::Str(Some("dev.acos.fixtures.helloviews".to_string())),
+        uri_value(uri),
+        Value::Int(1),
+        Value::Int(0),
+    ];
+    am_call(&mut host, "revokeUriPermission", &revoke).expect("revokeUriPermission");
+    assert_eq!(check(&mut host, 10192, 1, 0), -1, "revoked");
+}
+
+#[test]
+fn typed_uri_list_check_uses_the_codec_override() {
+    let mut host = standard_with_uid(10100, "dev.acos.grantor");
+    if let Some(pms) = host.pms_state() {
+        pms.lock()
+            .unwrap()
+            .uid_packages
+            .push((10192, "dev.acos.fixtures.helloviews".to_string()));
+    }
+    let uri = "content://com.acos.picker/11/file.txt";
+    let grant = [
+        Value::Binder(None),
+        Value::Str(Some("dev.acos.fixtures.helloviews".to_string())),
+        uri_value(uri),
+        Value::Int(1),
+        Value::Int(0),
+    ];
+    acos_parcel::push_calling_identity(10100, 200);
+    am_call(&mut host, "grantUriPermission", &grant).expect("grant");
+    acos_parcel::registry::pop_calling_identity();
+
+    let mut data = Parcel::new();
+    data.write_interface_token(ACTIVITY_MANAGER).expect("token");
+    data.write_int32(2); // list count
+    for uri in [uri, "content://com.acos.picker/12/other.txt"] {
+        data.write_int32(1);
+        data.write_int32(1); // StringUri
+        data.write_string8(uri).expect("uri");
+    }
+    data.write_int32(200); // pid
+    data.write_int32(10192); // uid
+    data.write_int32(1); // modeFlags READ
+    data.write_int32(0); // userId
+    data.write_strong_binder_opt(None);
+    data.set_data_position(0);
+    let binder = activity_binder(&mut host);
+    let mut reply = Parcel::new();
+    host.transact(binder, 54, &mut data, &mut reply, 0)
+        .expect("checkUriPermissions");
+    reply.set_data_position(0);
+    assert_eq!(reply.read_int32().expect("exception"), 0);
+    assert_eq!(
+        reply.read_int32_array().expect("int[]"),
+        Some(vec![0, -1])
+    );
+}

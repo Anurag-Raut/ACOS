@@ -64,11 +64,23 @@ pub const F_DEATH: u32 = 7;
 /// Driver -> peer: the guest dropped its last reference to a host node.
 /// `target` is the peer node id of the host binder.
 pub const F_UNREF: u32 = 8;
+/// Driver -> peer identity query, and the peer's reply (v6).
+///
+/// The driver asks once after `F_HELLO`; the peer answers on the same
+/// connection with `code` set to the host-visible pid it read from
+/// `SO_PEERCRED` (and `seq` echoed). Every guest process lives in its own PID
+/// namespace, so the namespace-local `getpid()` is the same small number in
+/// every process. The host pid is the one the system side records
+/// (`ProcessRecord.pid`) and that `Binder.getCallingPid()`/`Process.myPid()`
+/// must agree on for permission and `AttributionSource` checks. `0` means the
+/// peer has no socket identity for this connection (a test peer).
+pub const F_IDENTITY: u32 = 9;
 
 /// The wire protocol this build speaks. Bump it for every change to the frame
 /// meanings (v2: `F_HELLO` + `F_REF`; v3: the hello also names the process tag,
 /// `F_DEATH` exists; v4: the header's last 8 bytes carry the sender's pid and
-/// euid instead of being reserved; v5: `F_UNREF` exists).
+/// euid instead of being reserved; v5: `F_UNREF` exists; v6: `F_IDENTITY`
+/// lets the driver learn its host-visible pid).
 ///
 /// v4 is the BINDERPID change. The 8 bytes were `reserved` (zero) through v3,
 /// so the frame is the same size and an older peer/driver still round-trips:
@@ -80,7 +92,7 @@ pub const F_UNREF: u32 = 8;
 /// what an unknown sender always looked like. Peers newer than this build are
 /// recorded as unsupported (see `Peer::handle_tagged`'s `F_HELLO` arm) and are
 /// never assumed to know a frame this build does not.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 /// The host took one more strong reference on the node.
 pub const REF_ACQUIRE: u32 = 1;
 /// The host dropped one strong reference; at zero the node is released and the

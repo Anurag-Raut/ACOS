@@ -1017,6 +1017,30 @@ fn resolve_info_parcelable(component: Parcelable, system: i32) -> Parcelable {
     resolve_info_parcelable_with(component, system, None, -1)
 }
 
+fn synthetic_resolve_info(class: &str) -> Parcelable {
+    let mut app = AppInfo::for_package("android", 1000, "android");
+    app.flags = FLAG_SYSTEM;
+    let activity = ActivityInfo {
+        name: class.to_string(),
+        package_name: "android".to_string(),
+        launch_mode: 0,
+        document_launch_mode: 0,
+        max_recents: 0,
+        flags: 0,
+        theme: 0,
+        label_res: 0,
+        non_localized_label: None,
+        exported: true,
+        parent_activity_name: String::new(),
+        meta_data: Vec::new(),
+        declared: ActivityDeclaration::default(),
+    };
+    resolve_info_parcelable(
+        activity.to_parcelable_with_flags_and_enabled(&app, 0, true),
+        1,
+    )
+}
+
 fn resolve_info_parcelable_with(
     component: Parcelable,
     system: i32,
@@ -5556,24 +5580,50 @@ impl ServiceObject for PmsService {
                     )
                 };
                 if method.name == "resolveIntent" {
-                    // Pick the same winner ATMS starts: highest filter priority,
-                    // then highest specificity (`a host-specific deep link beats
-                    // a scheme-only browser filter`), preserving manifest order
-                    // on a full tie.
-                    let best = resolved.iter().enumerate().max_by_key(|(index, m)| {
-                        let score = m
-                            .declared
+                    let score = |m: &ResolvedActivity| -> (i32, u32, bool) {
+                        m.declared
                             .filters
                             .iter()
                             .filter(|f| f.matches(&intent))
-                            .map(|f| (f.priority, f.specificity(&intent)))
+                            .map(|f| {
+                                (
+                                    f.priority,
+                                    f.specificity(&intent),
+                                    f.categories
+                                        .iter()
+                                        .any(|c| c == "android.intent.category.DEFAULT"),
+                                )
+                            })
                             .max()
-                            .unwrap_or((0, 0));
-                        (score, std::cmp::Reverse(*index))
-                    });
-                    match best.map(|(_, m)| m) {
-                        Some(first) => vec![Value::TypedObject(to_resolve_info(first))],
-                        None => vec![Value::TypedObject(Parcelable::Null)],
+                            .unwrap_or((0, 0, false))
+                    };
+                    let synthetic = if resolved.is_empty()
+                        && intent.action.as_deref() == Some(crate::intents::ACTION_CHOOSER)
+                    {
+                        Some("com.android.internal.app.ChooserActivity")
+                    } else if resolved.len() > 1 {
+                        let top = score(resolved.first().expect("resolved is not empty"));
+                        resolved
+                            .iter()
+                            .all(|m| score(m) == top)
+                            .then_some("com.android.internal.app.ResolverActivity")
+                    } else {
+                        None
+                    };
+                    if let Some(class) = synthetic {
+                        vec![Value::TypedObject(synthetic_resolve_info(class))]
+                    } else {
+                        // Pick the same winner ATMS starts: highest filter priority,
+                        // then highest specificity (`a host-specific deep link beats
+                        // a scheme-only browser filter`), preserving manifest order
+                        // on a full tie.
+                        let best = resolved.iter().enumerate().max_by_key(|(index, m)| {
+                            (score(m), std::cmp::Reverse(*index))
+                        });
+                        match best.map(|(_, m)| m) {
+                            Some(first) => vec![Value::TypedObject(to_resolve_info(first))],
+                            None => vec![Value::TypedObject(Parcelable::Null)],
+                        }
                     }
                 } else {
                     let items: Vec<Value> = resolved

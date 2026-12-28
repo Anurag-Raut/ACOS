@@ -1082,6 +1082,9 @@ pub struct AtmsState {
     /// which case a granted permission answers from `granted_permissions`.
     pub runtime_permissions:
         Option<std::sync::Arc<std::sync::Mutex<crate::permissions::PermissionStore>>>,
+    /// Session URI permission grant table shared with `IUriGrantsManager`.
+    pub uri_grants:
+        Option<std::sync::Arc<std::sync::Mutex<crate::uri_grants::UriGrantStore>>>,
     /// SYSUI2: the result seam for a **system-UI app** (the notification
     /// shade). Published by the module that owns the app's records
     /// ([`crate::host::SystemUiResultSink`]); called from
@@ -1205,6 +1208,7 @@ impl AtmsState {
             unsupported: Vec::new(),
             granted_permissions: vec!["android.permission.INTERNET".into()],
             runtime_permissions: None,
+            uri_grants: None,
             system_ui_result_sink: crate::host::SystemUiResultSinkSlot::default(),
             process_death_hook: None,
             clock_ms: 1,
@@ -8733,6 +8737,109 @@ impl AtmsService {
                 let answer = state.check_permission_for_uid(permission, uid);
                 vec![Value::Int(answer)]
             }
+            (AtmsInterface::ActivityManager, "checkUriPermission")
+            | (AtmsInterface::ActivityManager, "checkUriPermissions") => {
+                let multiple = method.name == "checkUriPermissions";
+                let uri_text = |value: Option<&Value>| -> String {
+                    value
+                        .and_then(Value::as_parcelable)
+                        .and_then(|p| p.field(1))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string()
+                };
+                let (uid_index, mode_index, user_index) = if multiple {
+                    (2, 3, 4)
+                } else {
+                    (2, 3, 4)
+                };
+                let uid = args.get(uid_index).and_then(Value::as_int).unwrap_or(-1);
+                let mode = args.get(mode_index).and_then(Value::as_int).unwrap_or(0);
+                let user_id = args.get(user_index).and_then(Value::as_int).unwrap_or(0);
+                let package = state.ams.pms.as_ref().and_then(|pms| {
+                    pms.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .name_for_uid(uid)
+                });
+                let check_one = |value: Option<&Value>| -> i32 {
+                    let uri = uri_text(value);
+                    state.uri_grants.as_ref().map_or(
+                        if uid == 0 { 0 } else { -1 },
+                        |store| {
+                            store
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .check(uid, package.as_deref(), &uri, mode, user_id)
+                        },
+                    )
+                };
+                if multiple {
+                    let answers = match args.first() {
+                        Some(Value::List(Some(items))) => {
+                            items.iter().map(|item| check_one(Some(item))).collect()
+                        }
+                        _ => Vec::new(),
+                    };
+                    vec![Value::IntArray(Some(answers))]
+                } else {
+                    vec![Value::Int(check_one(args.first()))]
+                }
+            }
+            (AtmsInterface::ActivityManager, "grantUriPermission") => {
+                let target = args.get(1).and_then(Value::as_str).unwrap_or_default();
+                let uri = args
+                    .get(2)
+                    .and_then(Value::as_parcelable)
+                    .and_then(|p| p.field(1))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let mode = args.get(3).and_then(Value::as_int).unwrap_or(0);
+                let user_id = args.get(4).and_then(Value::as_int).unwrap_or(0);
+                if !target.is_empty() && !uri.is_empty() {
+                    let from_uid = acos_parcel::calling_uid();
+                    let from_package = state
+                        .ams
+                        .pms
+                        .as_ref()
+                        .and_then(|pms| {
+                            pms.lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .name_for_uid(i32::try_from(from_uid).unwrap_or(-1))
+                        })
+                        .unwrap_or_default();
+                    if let Some(store) = state.uri_grants.as_ref() {
+                        store
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .grant(
+                                uri.to_string(),
+                                target.to_string(),
+                                from_package,
+                                user_id,
+                                mode,
+                            );
+                    }
+                }
+                Vec::new()
+            }
+            (AtmsInterface::ActivityManager, "revokeUriPermission") => {
+                let target = args.get(1).and_then(Value::as_str);
+                let uri = args
+                    .get(2)
+                    .and_then(Value::as_parcelable)
+                    .and_then(|p| p.field(1))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let mode = args.get(3).and_then(Value::as_int).unwrap_or(0);
+                let user_id = args.get(4).and_then(Value::as_int).unwrap_or(0);
+                if let Some(store) = state.uri_grants.as_ref() {
+                    store
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .revoke(target, uri, user_id, mode);
+                }
+                Vec::new()
+            }
             (AtmsInterface::ActivityManager, "forceStopPackage")
             | (AtmsInterface::ActivityManager, "forceStopPackageEvenWhenStopping") => {
                 let calling_uid = acos_parcel::calling_uid();
@@ -8861,6 +8968,25 @@ impl AtmsService {
                     .filter(|permission| !permission.is_empty())
                     .map(str::to_string);
                 let flags = args.get(flags_index).and_then(Value::as_int).unwrap_or(0);
+                let user_id = args
+                    .get(flags_index.wrapping_sub(1))
+                    .and_then(Value::as_int)
+                    .unwrap_or(0);
+                let calling_uid = acos_parcel::calling_uid();
+                let caller_user = i32::try_from(calling_uid / 100_000).unwrap_or(0);
+                if user_id != caller_user
+                    && state.check_permission_for_uid(
+                        "android.permission.INTERACT_ACROSS_USERS_FULL",
+                        i32::try_from(calling_uid).unwrap_or(-1),
+                    ) != 0
+                {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_SECURITY,
+                        format!(
+                            "Permission Denial: registerReceiver from {package} asks to run as user {user_id} but is calling from uid {calling_uid}; this requires android.permission.INTERACT_ACROSS_USERS_FULL"
+                        ),
+                    ));
+                }
                 let mut registration = receiver_registration(
                     receiver,
                     package,
@@ -8868,7 +8994,7 @@ impl AtmsService {
                     flags,
                     filter,
                 );
-                registration.uid = acos_parcel::calling_uid();
+                registration.uid = calling_uid;
                 registration.required_permission = required_permission;
                 let sticky = state.register_receiver(registration)?;
                 state.ams.note_receiver_caller(receiver, caller);

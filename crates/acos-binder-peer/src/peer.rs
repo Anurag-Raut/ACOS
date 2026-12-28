@@ -41,7 +41,8 @@ use acos_parcel::{BinderId, BinderKind, FlatObject, Parcel};
 use acos_services::{codes, exception, registry, ServiceError, ServiceHost};
 
 use crate::protocol::{
-    Frame, F_DEATH, F_HELLO, F_REF, F_REP, F_REQ, F_RSP, F_TXN, F_UNREF, INTERFACE_TRANSACTION,
+    Frame, F_DEATH, F_HELLO, F_IDENTITY, F_REF, F_REP, F_REQ, F_RSP, F_TXN, F_UNREF,
+    INTERFACE_TRANSACTION,
     PING_TRANSACTION, PROTOCOL_VERSION, REF_RELEASE, RSP_DEAD, SUI_BRIDGE_TRANSACTION, TF_ONE_WAY,
     TF_STATUS_CODE,
 };
@@ -1410,6 +1411,20 @@ impl Peer {
                 }
                 return out;
             }
+            F_IDENTITY => {
+                // The driver's host-visible pid (v6): read from SO_PEERCRED
+                // when the serve loop admitted the connection. A peer driven
+                // directly by tests has no socket identity and answers 0.
+                let pid = self
+                    .process(tag)
+                    .map(|conn| conn.pid)
+                    .filter(|pid| *pid > 0)
+                    .map_or(0, |pid| pid as u32);
+                out.push((
+                    tag,
+                    Frame::plain(F_IDENTITY, frame.seq, pid, 0, 0, Vec::new()),
+                ));
+            }
             F_UNREF => {
                 if frame.target & NODE_TAG != 0 {
                     self.host
@@ -1761,10 +1776,9 @@ impl Peer {
         // with the *caller's* identity, exactly as the kernel would deliver it.
         // The relay is the peer's, but the sender is not: the caller's uid and
         // pid come from its own connection, so a guest -> guest call reports the
-        // real caller and not `system_server`. Each guest has its own PID
-        // namespace, so the target must see the caller's namespace-local pid
-        // (the value its driver wrote in the request), not the host pid in the
-        // process record; `AttributionSource` compares the two inside the target.
+        // real caller and not `system_server`. v6: the driver knows its
+        // host-visible pid (`F_IDENTITY`), which is what its `Process.myPid()`
+        // and header report, so both sides of the process boundary agree.
         let (caller_euid, caller_pid) = self.caller_identity(tag, frame);
         let delivered_pid = if frame.sender_pid != 0 {
             frame.sender_pid

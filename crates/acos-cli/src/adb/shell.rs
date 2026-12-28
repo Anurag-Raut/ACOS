@@ -1333,6 +1333,11 @@ fn dumpsys(shell: &mut Shell<'_>, args: &[&str]) -> Output {
         ["activity"] | ["activity", "activities" | "a" | "top" | "recents"] => {
             activity_stack(shell).map(|stack| Output::ok(dump_activities(&stack))).into()
         }
+        ["activity", "--proto", "broadcasts"] => Output {
+            stdout: broadcasts_proto(),
+            code: 0,
+            ..Output::default()
+        },
         ["window"] | ["window", "windows" | "w" | "displays" | "d"] => shell
             .guest()
             .and_then(|guest| {
@@ -1341,6 +1346,12 @@ fn dumpsys(shell: &mut Shell<'_>, args: &[&str]) -> Output {
             .into(),
         _ => unsupported("dumpsys", args),
     }
+}
+
+/// `ActivityManagerServiceDumpBroadcastsProto`: field 3 repeated
+/// `BroadcastQueueProto`, whose field 1 `queueName` is the modern queue.
+fn broadcasts_proto() -> Vec<u8> {
+    vec![0x1a, 0x08, 0x0a, 0x06, b'm', b'o', b'd', b'e', b'r', b'n']
 }
 
 /// `dumpsys user` in the format Bedstead parses: the single system user and
@@ -1473,6 +1484,15 @@ mod tests {
         );
         assert_eq!(run(&["nothing"]), (String::new(), 1));
         assert_eq!(run(&["^other$"]), (String::new(), 2));
+    }
+
+    #[test]
+    fn dumpsys_activity_broadcasts_proto_has_the_queue_field() {
+        let bytes = broadcasts_proto();
+        // field 3 (wire type 2) = 0x1a, length 8; queueName field 1 = 0x0a.
+        assert_eq!(&bytes[..2], &[0x1a, 0x08]);
+        assert_eq!(&bytes[2..4], &[0x0a, 0x06]);
+        assert_eq!(&bytes[4..], b"modern");
     }
 
     #[test]
