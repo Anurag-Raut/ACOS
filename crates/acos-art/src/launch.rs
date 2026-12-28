@@ -2931,23 +2931,38 @@ pub(crate) fn launch_session(
     fs::create_dir_all(&app_installed)?;
     let _ = fs::create_dir_all(root.data.join("app-stage"));
     let _ = fs::create_dir_all(root.data.join("app-installed"));
-    let stock_installer_apk = find_stock_package_installer_apk(root);
-    let mut stock_installer_package: Option<String> = None;
+    let installer_requested = source_manifest.uses_permissions.iter().any(|permission| {
+        matches!(
+            permission.name.as_str(),
+            "android.permission.INSTALL_PACKAGES"
+                | "android.permission.REQUEST_INSTALL_PACKAGES"
+                | "android.permission.DELETE_PACKAGES"
+                | "android.permission.REQUEST_DELETE_PACKAGES"
+        )
+    });
     let mut extra_apk_paths: Vec<PathBuf> = opts
         .extra_apks
         .iter()
         .cloned()
         .chain(acos_services::module::system_apks(&module_specs))
         .collect();
+    let fetch_installer =
+        installer_requested || std::env::var_os("ACOS_PACKAGE_INSTALLER_APK").is_some();
+    let stock_installer_apk = fetch_installer
+        .then(|| find_stock_package_installer_apk(root))
+        .flatten();
+    let mut stock_installer_package: Option<String> = None;
     if let Some(ref installer_apk) = stock_installer_apk {
         if let Ok(installer_pkg) = crate::app::apk_package(installer_apk) {
-            if installer_pkg != package
-                && !extra_apk_paths.iter().any(|p| {
-                    crate::app::apk_package(p)
-                        .ok()
-                        .is_some_and(|existing| existing == installer_pkg)
-                })
-            {
+            if installer_pkg == package {
+                stock_installer_package = Some(installer_pkg);
+            } else if extra_apk_paths.iter().any(|p| {
+                crate::app::apk_package(p)
+                    .ok()
+                    .is_some_and(|existing| existing == installer_pkg)
+            }) {
+                stock_installer_package = Some(installer_pkg);
+            } else if installer_requested {
                 extra_apk_paths.push(installer_apk.clone());
                 stock_installer_package = Some(installer_pkg);
             }
