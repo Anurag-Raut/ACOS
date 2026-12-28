@@ -3,4 +3,5 @@
     <item name="title" type="id" />
     <item name="preview_surface" type="id" />
     <item name="status" type="id" />
+    <item name="record" type="id" />
 </resources>

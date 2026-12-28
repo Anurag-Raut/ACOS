@@ -19,6 +19,7 @@ import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.TotalCaptureResult;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.media.Image;
+import android.media.MediaRecorder;
 import android.media.ImageReader;
 import android.os.Bundle;
 import android.os.Handler;
@@ -40,6 +41,7 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.io.File;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -127,6 +129,9 @@ public final class MainActivity extends Activity {
         root.addView(buttonRow(
                 button("Hold", v -> runHeldImages()),
                 button("Rebind", v -> runRebind())));
+        Button recordButton = button("Record", v -> runVideoRecord());
+        recordButton.setId(R.id.record);
+        root.addView(recordButton);
 
         status = new TextView(this);
         status.setId(R.id.status);
@@ -412,6 +417,136 @@ public final class MainActivity extends Activity {
                 }
             }
             crc.update(row, 0, width);
+        }
+    }
+
+    private void runVideoRecord() {
+        final HandlerThread bgThread = new HandlerThread("cameraprobe-record");
+        bgThread.start();
+        final Handler bgHandler = new Handler(bgThread.getLooper());
+        final File out = new File(getFilesDir(), "camera-record.mp4");
+        final MediaRecorder[] recorderRef = new MediaRecorder[1];
+        final CameraDevice[] deviceRef = new CameraDevice[1];
+        final CameraCaptureSession[] sessionRef = new CameraCaptureSession[1];
+        try {
+            if (out.exists()) out.delete();
+            MediaRecorder recorder = new MediaRecorder();
+            recorderRef[0] = recorder;
+            recorder.setVideoSource(MediaRecorder.VideoSource.SURFACE);
+            recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
+            recorder.setVideoEncoder(MediaRecorder.VideoEncoder.H264);
+            recorder.setVideoSize(CAPTURE_WIDTH, CAPTURE_HEIGHT);
+            recorder.setVideoFrameRate(15);
+            recorder.setVideoEncodingBitRate(400000);
+            recorder.setOutputFile(out.getAbsolutePath());
+            recorder.prepare();
+            recorder.start();
+            log("RECORD start");
+            final Surface surface = recorder.getSurface();
+            log("RECORD surface=" + (surface != null));
+            cameraManager.openCamera("0", new CameraDevice.StateCallback() {
+                @Override
+                public void onOpened(CameraDevice camera) {
+                    deviceRef[0] = camera;
+                    log("RECORD opened id=" + camera.getId());
+                    try {
+                        camera.createCaptureSession(
+                                Collections.singletonList(surface),
+                                new CameraCaptureSession.StateCallback() {
+                                    @Override
+                                    public void onConfigured(CameraCaptureSession session) {
+                                        sessionRef[0] = session;
+                                        try {
+                                            CaptureRequest.Builder req = camera.createCaptureRequest(
+                                                    CameraDevice.TEMPLATE_RECORD);
+                                            req.addTarget(surface);
+                                            session.setRepeatingRequest(
+                                                    req.build(),
+                                                    new CameraCaptureSession.CaptureCallback() {},
+                                                    bgHandler);
+                                            log("RECORD repeating");
+                                        } catch (Throwable t) {
+                                            log("RECORD repeating_error=" + t);
+                                        }
+                                        bgHandler.postDelayed(() -> stopVideoRecord(
+                                                deviceRef, sessionRef, recorderRef, out),
+                                                3000);
+                                    }
+
+                                    @Override
+                                    public void onConfigureFailed(CameraCaptureSession session) {
+                                        log("RECORD configure_failed");
+                                        stopVideoRecord(deviceRef, sessionRef, recorderRef, out);
+                                    }
+                                },
+                                bgHandler);
+                    } catch (Throwable t) {
+                        log("RECORD session_error=" + t.getClass().getSimpleName()
+                                + ": " + t.getMessage());
+                        stopVideoRecord(deviceRef, sessionRef, recorderRef, out);
+                    }
+                }
+
+                @Override
+                public void onClosed(CameraDevice camera) {
+                    log("RECORD closed id=" + camera.getId());
+                    bgThread.quitSafely();
+                }
+
+                @Override
+                public void onDisconnected(CameraDevice camera) {
+                    log("RECORD disconnected");
+                    camera.close();
+                }
+
+                @Override
+                public void onError(CameraDevice camera, int error) {
+                    log("RECORD device_error=" + error);
+                    camera.close();
+                }
+            }, bgHandler);
+        } catch (Throwable t) {
+            log("RECORD error=" + t.getClass().getSimpleName() + ": " + t.getMessage());
+            MediaRecorder r = recorderRef[0];
+            if (r != null) {
+                try { r.reset(); } catch (Throwable ignored) {}
+                try { r.release(); } catch (Throwable ignored) {}
+            }
+            bgThread.quitSafely();
+        }
+    }
+
+    private void stopVideoRecord(
+            CameraDevice[] deviceRef,
+            CameraCaptureSession[] sessionRef,
+            MediaRecorder[] recorderRef,
+            File out) {
+        CameraCaptureSession session = sessionRef[0];
+        sessionRef[0] = null;
+        if (session != null) {
+            try { session.stopRepeating(); } catch (Throwable ignored) {}
+            try { session.close(); } catch (Throwable ignored) {}
+        }
+        CameraDevice device = deviceRef[0];
+        deviceRef[0] = null;
+        if (device != null) {
+            try { device.close(); } catch (Throwable ignored) {}
+        }
+        MediaRecorder recorder = recorderRef[0];
+        recorderRef[0] = null;
+        try {
+            if (recorder != null) {
+                recorder.stop();
+                log("RECORD stop=ok bytes=" + out.length());
+                log("RECORD ok bytes=" + out.length());
+            }
+        } catch (Throwable t) {
+            log("RECORD stop_error=" + t.getClass().getSimpleName() + ": " + t.getMessage());
+        } finally {
+            if (recorder != null) {
+                try { recorder.reset(); } catch (Throwable ignored) {}
+                try { recorder.release(); } catch (Throwable ignored) {}
+            }
         }
     }
 

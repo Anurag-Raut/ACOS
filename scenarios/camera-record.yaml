@@ -1,0 +1,48 @@
+version: 1
+name: camera-record
+description: >-
+  Camera2 repeating capture into a MediaRecorder SURFACE records an MP4 through
+  the H.264 encoder with real camera test-pattern frames.
+app: fixtures/build/apps/camera-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities: [ui.offscreen, ui.text, input]
+services:
+  - id: system.permissions
+    profile: real
+  - id: hw.camera
+    profile: stub
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.cameraprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "READY mgr=present feat_cam=true feat_any=true"}}
+      timeout_ms: 20000
+  - service_ctl:
+      module: system.permissions
+      op: grant
+      args: {permission: "android.permission.CAMERA"}
+      expect: {ok: true}
+  - tap:
+      selector: {id: record}
+  - wait_for:
+      selector: {id: status, text: {regex: "RECORD ok bytes=[1-9][0-9]+"}}
+      timeout_ms: 30000
+  - assert_log:
+      tag: cameraprobe
+      patterns:
+        - '^RECORD start$'
+        - '^RECORD surface=true$'
+        - '^RECORD opened id=0$'
+        - '^RECORD repeating$'
+        - '^RECORD stop=ok bytes=[1-9][0-9]+$'
+        - '^RECORD ok bytes=[1-9][0-9]+$'
+        - '^RECORD closed id=0$'
+      timeout_ms: 10000
+  - assert_no_crash: {}
