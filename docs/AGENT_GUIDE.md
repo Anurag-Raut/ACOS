@@ -1030,7 +1030,11 @@ acos verify scenarios/media-codec-video-surface-real.yaml --engine art --json   
 acos verify scenarios/audio-record-tone.yaml --engine art --json           # AudioRecord hears the 440 Hz WAV
 acos verify scenarios/audio-record-mediarecorder-3gp.yaml --engine art --json   # MediaRecorder 3GP/AMR-NB decodes to the WAV tone
 acos verify scenarios/audio-record-mediarecorder-aac.yaml --engine art --json   # MediaRecorder MP4/AAC decodes to the WAV tone
+acos verify scenarios/media-projection-record.yaml --engine art --json      # screen capture recorded to H.264 MP4
+acos verify scenarios/media-projection-record-mic.yaml --engine art --json  # screen capture + microphone recorded to MP4
+acos verify scenarios/camera-record.yaml --engine art --json                # Camera2 capture recorded to H.264 MP4
 acos verify scenarios/negative/audio-record-tone-wrong.yaml --engine art --json   # must fail
+acos verify scenarios/negative/camera-record-wrong.yaml --engine art --json      # must fail
 ```
 
 Choose the microphone source through the same typed service control path:
@@ -1062,7 +1066,10 @@ the microphone never opens the Host microphone and has no speech recognizer;
 `AAudio` input keeps `UNSUPPORTED_ANDROID_API` (`media.aaudio` has no service;
 no tested recorder app needs it, because the tested apps use `AudioRecord` or
 `MediaRecorder`), and OpenSL ES input is not a separate path;
-`MediaRecorder` output formats are 3GP/AMR-NB, MP4/AAC and OGG/Opus only;
+`MediaRecorder` audio output formats are 3GP/AMR-NB, MP4/AAC and OGG/Opus, and
+video recording takes a `Surface` input (screen capture or camera) into H.264
+MP4; `VideoSource.CAMERA`, CameraX `VideoCapture` and playback audio capture
+follow the limits below;
 no real speaker, so audio is judged by
 the PCM counters, not by listening; a `TextureView` shows its video, camera or GL
 picture through a CPU copy, `isHardwareAccelerated()` is false, and a buffer
@@ -2882,9 +2889,10 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   `CHANGE_LIVE_WALLPAPER` and `SET_WALLPAPER`. It lists installed live wallpapers
   and previews the real `WallpaperService.Engine`; its frames render through the
   software window canvas (`Surface.lockHardwareCanvas()` from framework overlay
-  v4). "Set" and "Back" return Android's canceled result because no wallpaper is
-  persisted and `setWallpaperComponent` stays `UNSUPPORTED_ANDROID_API`. The
-  module auto-attaches when the app manifest declares
+  v4). "Set" stores the component, returns `RESULT_OK`, and
+  `WallpaperManager.getWallpaperInfo()` reports that component. ACOS has no
+  home-screen wallpaper to draw, so the live wallpaper does not appear behind
+  apps. The module auto-attaches when the app manifest declares
   `android.software.live_wallpaper` or its DEX references a live wallpaper
   service or intent; explicit `system.wallpaper:real` is also accepted.
 
@@ -2905,15 +2913,24 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   token can be used once (a second capture on a targetSdk 34 token stops the
   current projection and throws the `REUSE_ERROR` `SecurityException`). A
   `VirtualDisplay` surface receives the Session's composited frames through the
-  existing guest camera frame-sink path, scaled to the requested size.
-  Video recording through `MediaRecorder` is not supported: the `MediaRecorder`
-  video input-surface path aborts with SIGABRT in `CodecLooper` (`bad_weak_ptr`
-  in `libcodec2_hidl`) because there is no `IOmxStore` service
-  (`MediaRecorderService: OMX service is not available`). `MediaCodecList`
-  reports 54 codecs and `MediaCodec.createEncoderByType` succeeds for `video/avc`
-  (`c2.android.avc.encoder`), `video/hevc`, `video/mp4v-es`, `video/3gpp`,
-  `video/x-vnd.on2.vp8` and `video/x-vnd.on2.vp9`; the missing piece is the
-  MediaRecorder/OMX service, not a codec name. The module auto-attaches when the
+  existing guest camera frame-sink path, scaled to the requested size. Layers
+  with `FLAG_SECURE` composite as opaque black, `IVirtualDisplayCallback`
+  receives `onPaused`, `onResumed` and `onStopped`, and a capture with no frame
+  sink adds one `unsupported.jsonl` note. `MediaRecorder` with
+  `VideoSource.SURFACE` records the screen to an H.264 MP4, with or without
+  microphone audio (`AudioSource.MIC`); `MediaCodec.createInputSurface()` and
+  `createPersistentInputSurface()` + `setInputSurface` work with the
+  `c2.android.*` encoders. `MediaCodecList` reports 54 codecs including
+  `video/avc` (`c2.android.avc.encoder`), `video/hevc`, `video/mp4v-es`,
+  `video/3gpp`, `video/x-vnd.on2.vp8` and `video/x-vnd.on2.vp9`.
+  `MediaRecorder.VideoSource.CAMERA` stays `UNSUPPORTED_ANDROID_API` (no API-1
+  `ICameraService.connect`). CameraX `VideoCapture` binds but fails at
+  `eglCreateWindowSurface` with `0x300d` because
+  `H2BGraphicBufferProducer@2.0 getConsumerUsage` is not supported. Audio
+  playback capture is not supported: `IAudioService.registerAudioPolicy`
+  rejects `AudioPolicyConfig` (`no parcelable codec for
+  android.media.audiopolicy.AudioPolicyConfig`), so apps such as RecorderX fall
+  back to a video-only recording. The module auto-attaches when the
   manifest declares `android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION` or the
   DEX references `MediaProjection`, `MediaProjectionManager` or
   `android.media.projection.ACTION_SCREEN_CAPTURE`; explicit

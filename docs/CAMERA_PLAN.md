@@ -1,7 +1,7 @@
 # Camera2 Plan (`hw.camera`, v0.4.1+)
 
-> Status: **Slice 1 implemented** (`hw.camera` `off` tombstone + `stub` discovery & real `CameraCharacteristics`).
-> **Slice 2 stops at an architectural decision** (Section 7, Options A / B / C) for the owner before modifying `acos-binder-peer`, `gralloc_shim.c`, or introducing a guest process.
+> Status: **Slices 1–3 and CAMERAX1 implemented** (`hw.camera` `off` tombstone, `stub` discovery with real `CameraCharacteristics`, Camera2 frame delivery, and CameraX Preview/ImageAnalysis/ImageCapture).
+> Section 7 keeps the original Slice 2 option analysis as history. Camera2 recording to a `MediaRecorder` `SURFACE` works; CameraX `VideoCapture` and `MediaRecorder.VideoSource.CAMERA` have the limits in Section 4.1.
 
 ---
 
@@ -95,6 +95,29 @@ CameraX (`androidx.camera:camera-camera2` + `camera-core` + `camera-lifecycle`) 
    - `Preview` (`PRIVATE`) + `ImageAnalysis` (`YUV_420_888` / `ImageReader`)
    - `Preview` (`PRIVATE`) + `ImageAnalysis` (`YUV_420_888`) + `ImageCapture` (`JPEG`) (requires 2 non-stalling + 1 stalling streams, which `REQUEST_MAX_NUM_OUTPUT_STREAMS = [0, 3, 1]` already declares).
 4. **What works today (Slice 1)**: `ProcessCameraProvider.getInstance()` -> `Camera2CameraFactory` -> `Camera2CameraInfo` enumeration and characteristics queries work over the real AOSP `libcamera_client.so` / `libcamera_metadata.so` stack. Actual `bindToLifecycle(...)` frame capture waits for Slice 2's `connectDevice` + buffer delivery.
+
+### 4.1 Video recording (v0.12.0)
+
+Camera frame timestamps come from `CLOCK_BOOTTIME` and increase strictly per
+frame, matching AOSP `SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME`. A fixed start
+timestamp was below `GraphicBufferSource` `skip-frames-before` and made
+`MediaRecorder` drop every camera frame.
+
+- **Camera2 -> `MediaRecorder` `SURFACE` works.** A repeating capture request
+  into `MediaRecorder.getSurface()` records H.264 MP4 with the camera test
+  pattern (`scenarios/camera-record.yaml`, negative
+  `scenarios/negative/camera-record-wrong.yaml`).
+- **`MediaRecorder.VideoSource.CAMERA` is not supported.** It answers
+  `UNSUPPORTED_ANDROID_API` because ACOS has no API-1
+  `ICameraService.connect`.
+- **CameraX `VideoCapture` is blocked by the EGL window surface.** Binding
+  succeeds, but `eglCreateWindowSurface` fails with `0x300d`
+  (`H2BGraphicBufferProducer@2.0 getConsumerUsage: not supported`).
+- **Input-surface ownership and timing.** Codec2 components created in the
+  guest process keep a valid `shared_ptr` owner for `asInputSink`, and the
+  media shim normalizes `GraphicBufferSource`/codec timestamps and defers
+  reentrant `onInputBufferEmptied` to a worker thread. The same path carries
+  `MediaProjection` screen frames and `MediaCodec` input surfaces.
 
 ---
 

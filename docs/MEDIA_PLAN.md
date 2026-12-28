@@ -95,6 +95,36 @@ ACOS runs headless with no ALSA/PulseAudio/PipeWire hardware. The clean AOSP-fir
   - `DynamicsProcessing` is control-only. When it was enabled, the label is `real(swcodec,null-audio-sink,effects-unprocessed:DynamicsProcessing)`, because the measured samples are the samples before the effect. All other effects are refused by name.
   - `real` mode **must fail honestly** (`MediaCodec.CodecException` / `MediaPlayer.MEDIA_ERROR_UNKNOWN`) on corrupt bitstreams or unsupported MIME types (e.g., `video/dolby-vision`).
 
+### 2.5 Input surfaces and video recording (v0.12.0)
+
+Codec2 components are built in the Guest App Process by the in-process store.
+The `bad_weak_ptr` crash in `Component::asInputSink` happened because the
+component was not owned by a `shared_ptr`; "Cannot find an IOmxStore service"
+was only a log line on the same path. `libacos_media.so` now keeps a valid
+`shared_ptr` owner for each component, normalizes codec/`GraphicBufferSource`
+timing, and defers reentrant `GraphicBufferSource::onInputBufferEmptied` to a
+worker thread. Camera frame timestamps use `CLOCK_BOOTTIME` and increase
+strictly, above `GraphicBufferSource` `skip-frames-before`.
+
+Supported recording inputs:
+
+- `MediaCodec.createInputSurface()` and
+  `MediaCodec.createPersistentInputSurface()` + `setInputSurface` encode real
+  frames with the stock `c2.android.*` encoders.
+- `MediaRecorder` with `VideoSource.SURFACE` records H.264 MP4 from a
+  `MediaProjection` virtual display, with or without microphone AAC audio
+  (`scenarios/media-projection-record.yaml`,
+  `scenarios/media-projection-record-mic.yaml`).
+- Camera2 repeating capture into `MediaRecorder.getSurface()` records H.264
+  MP4 (`scenarios/camera-record.yaml`).
+
+Open limits: `MediaRecorder.VideoSource.CAMERA` answers
+`UNSUPPORTED_ANDROID_API` (no API-1 `ICameraService.connect`); CameraX
+`VideoCapture` fails at `eglCreateWindowSurface` (`0x300d`,
+`H2BGraphicBufferProducer getConsumerUsage` unsupported); audio playback
+capture fails because `IAudioService.registerAudioPolicy` rejects
+`AudioPolicyConfig`.
+
 ---
 
 ## 3. Recommended Design & Module Control Surface
