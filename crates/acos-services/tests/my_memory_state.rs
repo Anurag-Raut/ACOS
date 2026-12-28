@@ -208,3 +208,27 @@ fn an_unknown_pid_gets_the_untouched_out_parameter() {
     assert_eq!(int(fields, 13), 6, "PROCESS_STATE_IMPORTANT_FOREGROUND");
     assert_eq!(int(fields, 14), 0, "never focused");
 }
+
+#[test]
+fn get_running_app_processes_reports_the_live_process() {
+    let (_state, mut service) = service();
+    let method = acos_aidl::lookup_by_name("android.app.IActivityManager", "getRunningAppProcesses")
+        .expect("getRunningAppProcesses is in the image tables")
+        .clone();
+    let reply = service
+        .call("android.app.IActivityManager", &method, &[])
+        .expect("getRunningAppProcesses is answered")
+        .reply;
+    let Value::List(Some(items)) = &reply[0] else {
+        panic!("expected a list");
+    };
+    assert_eq!(items.len(), 1);
+    let fields = items[0]
+        .as_parcelable()
+        .and_then(|p| p.fields())
+        .expect("ordered RunningAppProcessInfo fields");
+    assert_eq!(fields[0].as_str(), Some(PACKAGE));
+    assert_eq!(int(fields, 1), i64::from(PRIMARY_PID));
+    assert_eq!(int(fields, 7), 400);
+    assert_eq!(int(fields, 13), 19);
+}

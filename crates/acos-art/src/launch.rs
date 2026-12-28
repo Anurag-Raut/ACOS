@@ -1900,8 +1900,10 @@ impl SecondaryPool {
 
     /// Whether a kill request names the session's primary process (tag 0).
     fn targets_primary(&self, package: &str, uid: Option<u32>) -> bool {
-        (!package.is_empty() && package == self.primary_package)
-            || (uid.is_some() && self.primary_uid == uid)
+        if !package.is_empty() {
+            return package == self.primary_package;
+        }
+        uid.is_some() && self.primary_uid == uid
     }
 
     /// Stop every secondary guest whose package or UID matches a permission
@@ -1917,9 +1919,12 @@ impl SecondaryPool {
             .guests
             .iter()
             .filter_map(|(tag, guest)| {
-                let package_match = !package.is_empty() && guest.spec.package == package;
-                let uid_match = uid.is_some() && guest.spec.uid == uid.map(|value| value as i32);
-                (package_match || uid_match).then_some(*tag)
+                let matched = if package.is_empty() {
+                    uid.is_some() && guest.spec.uid == uid.map(|value| value as i32)
+                } else {
+                    guest.spec.package == package
+                };
+                matched.then_some(*tag)
             })
             .collect();
         let mut killed = Vec::new();
@@ -20227,6 +20232,7 @@ fn service_request(
                 )
                 .map(|value| serde_json::json!({"value": value}))
         }
+        "shell_appops" => peer.host_mut().shell_appops(request),
         "start_activity" | "broadcast" => {
             let intent = match shell_intent(request.get("intent")) {
                 Ok(intent) => intent,
@@ -20305,6 +20311,20 @@ fn service_request(
             }
             Err(error) => Err(error),
         },
+        "force_stop" => {
+            let Some(package) = request.get("package").and_then(|v| v.as_str()) else {
+                return serde_json::json!({
+                    "ok": false, "cmd": "services", "op": "force_stop", "code": "BAD_REQUEST",
+                    "error": "force_stop needs a string `package`",
+                });
+            };
+            peer.host_mut().force_stop_package(package).map(|()| {
+                serde_json::json!({
+                    "package": package,
+                    "stopped": true,
+                })
+            })
+        }
         "ctl" => {
             // `acos_service_ctl` (MCP) / a scenario `service_ctl` step: a
             // module's own control op (`sensors.set_value`, `telephony.sms`, ...).

@@ -863,6 +863,14 @@ pub struct DisplayState {
     pub virtual_display_callbacks: BTreeMap<u64, i32>,
     /// Next virtual display id.
     pub next_virtual_display_id: i32,
+    /// `IDisplayManager.setRefreshRateSwitchingType` value.
+    pub refresh_rate_switching_type: i32,
+    /// User preferred display mode of the default display.
+    pub user_preferred_mode: Option<DisplayMode>,
+    /// System preferred display mode of the default display.
+    pub system_preferred_mode: Option<DisplayMode>,
+    /// `setShouldAlwaysRespectAppRequestedMode` value.
+    pub always_respect_app_requested_mode: bool,
 }
 
 impl DisplayState {
@@ -875,6 +883,10 @@ impl DisplayState {
             virtual_displays: BTreeMap::new(),
             virtual_display_callbacks: BTreeMap::new(),
             next_virtual_display_id: 2,
+            refresh_rate_switching_type: 1,
+            user_preferred_mode: None,
+            system_preferred_mode: None,
+            always_respect_app_requested_mode: false,
         }
     }
 
@@ -913,6 +925,7 @@ fn parse_surface(value: Option<&Value>) -> Option<(String, Option<u64>)> {
 pub struct DisplayService {
     state: Arc<Mutex<DisplayState>>,
     projection: Option<Arc<crate::projection::ProjectionState>>,
+    permissions: Option<Arc<Mutex<crate::permissions::PermissionStore>>>,
 }
 
 impl DisplayService {
@@ -922,7 +935,18 @@ impl DisplayService {
         Self {
             state,
             projection: None,
+            permissions: None,
         }
+    }
+
+    /// Attach the session permission table for permission checks.
+    #[must_use]
+    pub fn with_permissions(
+        mut self,
+        permissions: Arc<Mutex<crate::permissions::PermissionStore>>,
+    ) -> Self {
+        self.permissions = Some(permissions);
+        self
     }
 
     /// Wrap shared display state with the session's MediaProjection state.
@@ -934,6 +958,29 @@ impl DisplayService {
         Self {
             state,
             projection: Some(projection),
+            permissions: None,
+        }
+    }
+
+    fn enforce_permission(&self, permission: &str, method: &str) -> Result<()> {
+        let caller = acos_parcel::calling_uid();
+        let allowed = match &self.permissions {
+            Some(store) => {
+                store
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .check_uid_permission(caller, permission)
+                    == crate::permissions::PERMISSION_GRANTED
+            }
+            None => matches!(caller % 100_000, 0 | 1000 | 2000),
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(ServiceError::android(
+                crate::exception::EX_SECURITY,
+                format!("{method}: uid {caller} does not have {permission}"),
+            ))
         }
     }
 }
@@ -949,6 +996,124 @@ impl ServiceObject for DisplayService {
         }
         let mut state = self.state.lock().unwrap();
         let reply = match method.name.as_str() {
+            "getRefreshRateSwitchingType" => vec![Value::Int(state.refresh_rate_switching_type)],
+            "setRefreshRateSwitchingType" => {
+                self.enforce_permission(
+                    "android.permission.MODIFY_REFRESH_RATE_SWITCHING_TYPE",
+                    "setRefreshRateSwitchingType",
+                )?;
+                let value = args.first().and_then(Value::as_int).unwrap_or(-1);
+                if !(0..=3).contains(&value) {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        format!("Invalid refresh rate switching type {value}"),
+                    ));
+                }
+                state.refresh_rate_switching_type = value;
+                Vec::new()
+            }
+            "setUserPreferredDisplayMode" => {
+                self.enforce_permission(
+                    "android.permission.MODIFY_USER_PREFERRED_DISPLAY_MODE",
+                    "setUserPreferredDisplayMode",
+                )?;
+                let display_id = args.first().and_then(Value::as_int).unwrap_or(-1);
+                if display_id != 0 {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        format!("Invalid display id {display_id}"),
+                    ));
+                }
+                let mode = match args.get(1) {
+                    Some(Value::TypedObject(Parcelable::Null)) | None => None,
+                    Some(Value::TypedObject(p)) => match DisplayMode::from_parcelable(p) {
+                        Some(mode) => Some(mode),
+                        None => {
+                            return Err(ServiceError::android(
+                                crate::exception::EX_ILLEGAL_ARGUMENT,
+                                "Invalid display mode".to_string(),
+                            ))
+                        }
+                    },
+                    _ => {
+                        return Err(ServiceError::android(
+                            crate::exception::EX_ILLEGAL_ARGUMENT,
+                            "Invalid display mode".to_string(),
+                        ))
+                    }
+                };
+                match mode {
+                    None => {
+                        state.user_preferred_mode = None;
+                        state.default_display.user_preferred_mode_id = 0;
+                    }
+                    Some(requested) => {
+                        let matched = state
+                            .default_display
+                            .supported_modes
+                            .iter()
+                            .find(|mode| {
+                                (requested.mode_id != 0 && mode.mode_id == requested.mode_id)
+                                    || (mode.width == requested.width
+                                        && mode.height == requested.height
+                                        && (mode.refresh_rate - requested.refresh_rate).abs()
+                                            < 0.01)
+                            })
+                            .cloned();
+                        let Some(matched) = matched else {
+                            return Err(ServiceError::android(
+                                crate::exception::EX_ILLEGAL_ARGUMENT,
+                                "Unsupported display mode".to_string(),
+                            ));
+                        };
+                        state.default_display.user_preferred_mode_id = matched.mode_id;
+                        state.user_preferred_mode = Some(matched);
+                    }
+                }
+                Vec::new()
+            }
+            "getUserPreferredDisplayMode" => {
+                let display_id = args.first().and_then(Value::as_int).unwrap_or(-1);
+                if display_id != 0 {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        format!("Invalid display id {display_id}"),
+                    ));
+                }
+                vec![Value::TypedObject(
+                    match &state.user_preferred_mode {
+                        Some(mode) => mode.to_parcelable(),
+                        None => Parcelable::Null,
+                    },
+                )]
+            }
+            "getSystemPreferredDisplayMode" => {
+                let display_id = args.first().and_then(Value::as_int).unwrap_or(-1);
+                if display_id != 0 {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        format!("Invalid display id {display_id}"),
+                    ));
+                }
+                vec![Value::TypedObject(
+                    match &state.system_preferred_mode {
+                        Some(mode) => mode.to_parcelable(),
+                        None => Parcelable::Null,
+                    },
+                )]
+            }
+            "setShouldAlwaysRespectAppRequestedMode" => {
+                self.enforce_permission(
+                    "android.permission.OVERRIDE_DISPLAY_MODE_REQUESTS",
+                    "setShouldAlwaysRespectAppRequestedMode",
+                )?;
+                state.always_respect_app_requested_mode =
+                    matches!(args.first(), Some(Value::Bool(true)));
+                Vec::new()
+            }
+            "shouldAlwaysRespectAppRequestedMode" => {
+                vec![Value::Bool(state.always_respect_app_requested_mode)]
+            }
             "getPreferredWideGamutColorSpaceId" => vec![Value::Int(1)], // ColorSpace SRGB
             // `new WifiDisplayStatus()`: DisplayManagerService's answer without a
             // Wi-Fi display adapter (FEATURE_STATE_UNAVAILABLE).

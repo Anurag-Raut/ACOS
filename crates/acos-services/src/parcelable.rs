@@ -3280,6 +3280,119 @@ fn write_sync_noted_app_op(parcel: &mut Parcel, value: &Parcelable) -> Result<()
     Ok(())
 }
 
+/// `android.app.AppOpsManager$PackageOps`: the reply of AppOps query methods.
+pub const PACKAGE_OPS_CLASS: &str = "android.app.AppOpsManager$PackageOps";
+/// `android.app.AppOpsManager$OpEntry`: one operation row in a `PackageOps`.
+pub const OP_ENTRY_CLASS: &str = "android.app.AppOpsManager$OpEntry";
+
+/// Build a `PackageOps` parcelable with mode-only `OpEntry` rows.
+#[must_use]
+pub fn app_ops_package_ops(
+    package_name: Option<&str>,
+    uid: i32,
+    entries: &[(i32, i32)],
+) -> Parcelable {
+    let entries = entries
+        .iter()
+        .map(|(op, mode)| {
+            Value::Parcelable(Parcelable::ordered(
+                OP_ENTRY_CLASS,
+                vec![
+                    Value::Int(*op),
+                    Value::Int(*mode),
+                    Value::Map(Some(Vec::new())),
+                ],
+            ))
+        })
+        .collect();
+    Parcelable::ordered(
+        PACKAGE_OPS_CLASS,
+        vec![
+            Value::Str(package_name.map(str::to_string)),
+            Value::Int(uid),
+            Value::List(Some(entries)),
+        ],
+    )
+}
+
+fn read_app_ops_package_ops(parcel: &mut Parcel) -> Result<Parcelable> {
+    let package_name = parcel.read_string16()?;
+    let uid = parcel.read_int32()?;
+    let count = parcel.read_int32()?;
+    if count < 0 {
+        return Err(bad(format!("PackageOps has negative op count {count}")));
+    }
+    let mut entries = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let op = parcel.read_int32()?;
+        let mode = parcel.read_int32()?;
+        let map_count = parcel.read_int32()?;
+        if map_count != 0 {
+            return Err(bad(format!(
+                "PackageOps attributed op entries are not supported (map count {map_count})"
+            )));
+        }
+        entries.push(Value::Parcelable(Parcelable::ordered(
+            OP_ENTRY_CLASS,
+            vec![
+                Value::Int(op),
+                Value::Int(mode),
+                Value::Map(Some(Vec::new())),
+            ],
+        )));
+    }
+    Ok(Parcelable::ordered(
+        PACKAGE_OPS_CLASS,
+        vec![
+            Value::Str(package_name),
+            Value::Int(uid),
+            Value::List(Some(entries)),
+        ],
+    ))
+}
+
+fn write_app_ops_package_ops(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
+    let Parcelable::Ordered { class, values } = value else {
+        return Err(bad("PackageOps payload is not an ordered parcelable"));
+    };
+    if class != PACKAGE_OPS_CLASS || values.len() != 3 {
+        return Err(bad(format!(
+            "expected {PACKAGE_OPS_CLASS} with 3 fields, got {class} with {}",
+            values.len()
+        )));
+    }
+    let package_name = expect_str(&values[0])?;
+    let uid = expect_int(&values[1])?;
+    let Value::List(Some(entries)) = &values[2] else {
+        return Err(bad("PackageOps entries must be a list"));
+    };
+    parcel.write_string16_opt(package_name)?;
+    parcel.write_int32(uid);
+    parcel.write_int32(
+        i32::try_from(entries.len()).map_err(|_| bad("PackageOps has too many ops"))?,
+    );
+    for entry in entries {
+        let Some(Parcelable::Ordered { class, values }) = entry.as_parcelable() else {
+            return Err(bad("PackageOps entry is not an ordered parcelable"));
+        };
+        if class != OP_ENTRY_CLASS || values.len() != 3 {
+            return Err(bad(format!(
+                "expected {OP_ENTRY_CLASS} with 3 fields, got {class} with {}",
+                values.len()
+            )));
+        }
+        let op = expect_int(&values[0])?;
+        let mode = expect_int(&values[1])?;
+        if !matches!(&values[2], Value::Map(Some(entries)) if entries.is_empty()) {
+            return Err(bad("PackageOps attributed op entries are not supported"));
+        }
+        parcel.write_int32(op);
+        parcel.write_int32(mode);
+        parcel.write_int32(0);
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // `android.media.AudioAttributes` (MODNOTIF3 transcription, corrected)
 // ---------------------------------------------------------------------------
@@ -3638,6 +3751,9 @@ fn read_known_payload(class: &str, parcel: &mut Parcel) -> Result<Option<Parcela
     if class == SYNC_NOTED_APP_OP_CLASS {
         return read_sync_noted_app_op(parcel).map(Some);
     }
+    if class == PACKAGE_OPS_CLASS {
+        return read_app_ops_package_ops(parcel).map(Some);
+    }
     if class == SIZE_CONFIGURATION_BUCKETS_CLASS {
         return read_size_configuration_buckets(parcel).map(Some);
     }
@@ -3861,6 +3977,9 @@ pub fn write_payload(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
     }
     if class == SYNC_NOTED_APP_OP_CLASS {
         return write_sync_noted_app_op(parcel, value);
+    }
+    if class == PACKAGE_OPS_CLASS {
+        return write_app_ops_package_ops(parcel, value);
     }
     if class == SIZE_CONFIGURATION_BUCKETS_CLASS {
         return write_size_configuration_buckets(parcel, values);

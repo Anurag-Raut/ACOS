@@ -1315,6 +1315,56 @@ impl AtmsState {
         removed
     }
 
+    /// Force-stop `package`: remove its runtime state and queue its process kill.
+    pub fn force_stop_package(&mut self, package: &str) {
+        if package.is_empty() {
+            return;
+        }
+        let removed = self.ams.force_stop_package(package);
+        let uid = self
+            .runtime_permissions
+            .as_ref()
+            .and_then(|store| {
+                store
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .uid_for_package(package)
+            })
+            .or_else(|| {
+                self.processes
+                    .iter()
+                    .find(|process| process.package_name == package)
+                    .and_then(|process| u32::try_from(process.uid).ok())
+            });
+        for receiver in removed {
+            self.receiver_registrations
+                .retain(|registration| registration.receiver != receiver);
+            if receiver != 0 {
+                self.refs.release(acos_parcel::BinderId(receiver));
+            }
+        }
+        let registrations: Vec<u64> = self
+            .receiver_registrations
+            .iter()
+            .filter(|registration| {
+                registration.package == package
+                    || (uid.is_some()
+                        && registration.package.is_empty()
+                        && Some(registration.uid) == uid)
+            })
+            .map(|registration| registration.receiver)
+            .collect();
+        for receiver in registrations {
+            self.unregister_receiver(receiver);
+        }
+        if let Some(store) = self.runtime_permissions.as_ref() {
+            store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .request_force_stop_kill(package);
+        }
+    }
+
     /// The `IApplicationThread` of the attached process that runs `package`'s
     /// components — the process a device would instantiate a manifest
     /// `<receiver>` in (`ActivityManagerService.getProcessRecordLocked`).
@@ -3108,9 +3158,17 @@ impl AtmsState {
 
     fn publish_top_activity_to_wms(&mut self, token: u64) {
         if let Some(wms) = &self.wms {
+            let mut wms = wms.lock().unwrap_or_else(|e| e.into_inner());
+            wms.set_top_activity(Some(token));
+            wms.set_activity_visible(token, true);
+        }
+    }
+
+    fn set_activity_window_visible(&mut self, token: u64, visible: bool) {
+        if let Some(wms) = &self.wms {
             wms.lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .set_top_activity(Some(token));
+                .set_activity_visible(token, visible);
         }
     }
 
@@ -4122,6 +4180,16 @@ impl AtmsState {
             // records).
             self.resume_below_after_finish(token);
         }
+        if let Some(next) = next_below {
+            let alive = self
+                .activities
+                .iter()
+                .any(|a| a.token == next && !a.finished && a.lifecycle != ActivityLifecycle::Destroyed);
+            if alive {
+                self.publish_top_activity_to_wms(next);
+            }
+        }
+        self.set_activity_window_visible(token, false);
         self.recompute_orientation_for_top();
         Ok(())
     }
@@ -7987,6 +8055,27 @@ impl AtmsService {
                 let answer = state.check_permission_for_uid(permission, uid);
                 vec![Value::Int(answer)]
             }
+            (AtmsInterface::ActivityManager, "forceStopPackage")
+            | (AtmsInterface::ActivityManager, "forceStopPackageEvenWhenStopping") => {
+                let calling_uid = acos_parcel::calling_uid();
+                let allowed = calling_uid % 100_000 == 2000
+                    || state.check_permission_for_uid(
+                        "android.permission.FORCE_STOP_PACKAGES",
+                        i32::try_from(calling_uid).unwrap_or(-1),
+                    ) == 0;
+                if !allowed {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_SECURITY,
+                        format!(
+                            "Permission Denial: forceStopPackage() from pid={}, uid={calling_uid} requires android.permission.FORCE_STOP_PACKAGES",
+                            std::process::id()
+                        ),
+                    ));
+                }
+                let package = args.first().and_then(Value::as_str).unwrap_or_default();
+                state.force_stop_package(package);
+                vec![]
+            }
             (AtmsInterface::ActivityManager, "attachApplication") => {
                 let app_thread = args.first().and_then(Value::as_binder).map(|b| b.0);
                 let seq = args.get(1).and_then(Value::as_long).unwrap_or(0);
@@ -8448,6 +8537,15 @@ impl AtmsService {
             }
             (AtmsInterface::ActivityManager, "getProcessesInErrorState") => {
                 vec![Value::List(None)]
+            }
+            (AtmsInterface::ActivityManager, "getRunningAppProcesses") => {
+                let mut processes: Vec<_> = state.processes.iter().filter(|p| p.pid > 0).collect();
+                processes.sort_by_key(|p| p.tag);
+                let infos = processes
+                    .into_iter()
+                    .map(|p| Value::Parcelable(state.running_app_process_info(Some(p))))
+                    .collect();
+                vec![Value::List(Some(infos))]
             }
             (AtmsInterface::ActivityManager, "getMyMemoryState") => {
                 let pid = acos_parcel::calling_pid();

@@ -823,11 +823,31 @@ fn force_stop(shell: &mut Shell<'_>, args: &[&str]) -> Output {
     stopped.map(|()| Output::default()).into()
 }
 
-/// Stop the guest when it runs `package`. The packages of one Session run in one
-/// guest, so they stop together.
+/// Stop `package`: the primary package ends its guest, and another package in
+/// the running guest is force-stopped in place.
 fn force_stop_package(device: &Device, package: &str) -> Result<(), String> {
-    if device.runs(package)? {
+    let engine = device.backend()?;
+    let id = device.session_id();
+    let Some(guest) = engine.guest_view(&id) else {
+        return Ok(());
+    };
+    if !device.runs(package)? {
+        return Ok(());
+    }
+    if guest.package == package {
         device.stop_guest()?;
+        return Ok(());
+    }
+    let reply = engine.service_op(
+        &id,
+        json!({"op": "force_stop", "package": package}),
+    )?;
+    if reply.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
+        return Err(reply
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("force-stop failed")
+            .to_string());
     }
     Ok(())
 }

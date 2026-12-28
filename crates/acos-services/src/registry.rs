@@ -537,6 +537,7 @@ pub fn install_with_handles_and_insets(
     let ime = crate::ime::shared();
     let clipboard = crate::clipboard::shared();
     let appops = Arc::new(Mutex::new(crate::declared::AppOpsState::new()));
+    host.set_appops_state(Arc::clone(&appops));
     let permission = Arc::new(Mutex::new(crate::declared::PermissionState::new()));
     let users = Arc::new(Mutex::new(crate::declared::UserState::new()));
     let notification = Arc::new(Mutex::new(crate::declared::NotificationState::new()));
@@ -547,10 +548,15 @@ pub fn install_with_handles_and_insets(
     let jobs = Arc::new(Mutex::new(crate::job_scheduler::JobState::new()));
     let power = Arc::new(Mutex::new(crate::extras::PowerState::new()));
     let alarm = Arc::new(Mutex::new(crate::alarm_manager::AlarmState::new()));
-    atms.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .ams
-        .alarm = Some(Arc::clone(&alarm));
+    let notification_for_atms = Arc::clone(&notification);
+    {
+        let mut guard = atms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.ams.alarm = Some(Arc::clone(&alarm));
+        guard.ams.jobs = Some(Arc::clone(&jobs));
+        guard.ams.notification = Some(notification_for_atms);
+    }
     host.set_alarm_state(Arc::clone(&alarm));
     host.set_job_state(Arc::clone(&jobs));
 
@@ -654,14 +660,18 @@ pub fn install_with_handles_and_insets(
         ))),
     );
     let display_projection = Arc::clone(&projection);
+    let permissions_for_display = Arc::clone(&permissions);
     host.register(
         "display",
         "android.hardware.display.IDisplayManager",
         move |_w| {
-            Box::new(crate::display::DisplayService::new_with_projection(
-                Arc::clone(&display),
-                Arc::clone(&display_projection),
-            )) as Box<dyn ServiceObject>
+            Box::new(
+                crate::display::DisplayService::new_with_projection(
+                    Arc::clone(&display),
+                    Arc::clone(&display_projection),
+                )
+                .with_permissions(Arc::clone(&permissions_for_display)),
+            ) as Box<dyn ServiceObject>
         },
     );
     host.register(

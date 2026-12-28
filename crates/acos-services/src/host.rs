@@ -665,6 +665,7 @@ pub struct RegistrationScope {
     binder_descriptors: HashMap<u64, &'static str>,
     notification: Option<std::sync::Arc<std::sync::Mutex<crate::declared::NotificationState>>>,
     permission_store: Option<std::sync::Arc<std::sync::Mutex<crate::permissions::PermissionStore>>>,
+    appops_state: Option<std::sync::Arc<std::sync::Mutex<crate::declared::AppOpsState>>>,
     pending_intent_fire: Option<FireSender>,
     jobs: Option<std::sync::Arc<std::sync::Mutex<crate::job_scheduler::JobState>>>,
     alarm: Option<std::sync::Arc<std::sync::Mutex<crate::alarm_manager::AlarmState>>>,
@@ -690,6 +691,7 @@ impl core::fmt::Debug for RegistrationScope {
             .field("binder_descriptors", &self.binder_descriptors.len())
             .field("notification", &self.notification.is_some())
             .field("permission_store", &self.permission_store.is_some())
+            .field("appops_state", &self.appops_state.is_some())
             .field("pending_intent_fire", &self.pending_intent_fire.is_some())
             .field("depth", &self.depth)
             .finish()
@@ -833,6 +835,9 @@ pub struct ServiceHost {
     /// (`crate::permissions`). Modules that own the name share it through this
     /// slot, exactly like the notification state.
     permission_store: Option<std::sync::Arc<std::sync::Mutex<crate::permissions::PermissionStore>>>,
+    /// The session's one AppOps mode table, shared with the permission
+    /// checker and the `appops` service.
+    appops_state: Option<std::sync::Arc<std::sync::Mutex<crate::declared::AppOpsState>>>,
     /// MPROC8: this session runs **real app processes**, so the host performs
     /// AOSP's `ActiveServices` work for a guest `bindService` (create/bind the
     /// service in its own process, answer `IServiceConnection.connected` on
@@ -1236,6 +1241,7 @@ impl ServiceHost {
             a11y_connection: None,
             a11y_window_token: None,
             permission_store: None,
+            appops_state: None,
             pending_intent_fire: None,
             atms: None,
             projection: None,
@@ -1850,6 +1856,7 @@ impl ServiceHost {
             binder_descriptors: self.binder_descriptors.clone(),
             notification: self.notification.as_ref().map(std::sync::Arc::clone),
             permission_store: self.permission_store.as_ref().map(std::sync::Arc::clone),
+            appops_state: self.appops_state.as_ref().map(std::sync::Arc::clone),
             pending_intent_fire: self.pending_intent_fire.as_ref().map(std::sync::Arc::clone),
             jobs: self.jobs.as_ref().map(std::sync::Arc::clone),
             alarm: self.alarm.as_ref().map(std::sync::Arc::clone),
@@ -2014,6 +2021,13 @@ impl ServiceHost {
                 .is_some_and(|now| std::sync::Arc::ptr_eq(before, now))
         }) {
             self.permission_store = scope.permission_store.clone();
+        }
+        if !scope.appops_state.as_ref().is_some_and(|before| {
+            self.appops_state
+                .as_ref()
+                .is_some_and(|now| std::sync::Arc::ptr_eq(before, now))
+        }) {
+            self.appops_state = scope.appops_state.clone();
         }
         if !scope.pending_intent_fire.as_ref().is_some_and(|before| {
             self.pending_intent_fire
@@ -3417,6 +3431,22 @@ impl ServiceHost {
         self.permission_store.as_ref().map(std::sync::Arc::clone)
     }
 
+    /// Publish the session's one AppOps mode table.
+    pub fn set_appops_state(
+        &mut self,
+        state: std::sync::Arc<std::sync::Mutex<crate::declared::AppOpsState>>,
+    ) {
+        self.appops_state = Some(state);
+    }
+
+    /// The AppOps mode table, when core or a module published one.
+    #[must_use]
+    pub fn appops_state(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::declared::AppOpsState>>> {
+        self.appops_state.as_ref().map(std::sync::Arc::clone)
+    }
+
     /// Publish the session's activity manager (called by
     /// [`crate::registry::install`]).
     ///
@@ -3825,6 +3855,23 @@ impl ServiceHost {
                 "IActivityTaskManager is not AtmsService".into(),
             ))?;
         atms.launch_home()
+    }
+
+    /// Force-stop the package: clear its runtime state, mark it stopped and
+    /// queue its process kill.
+    pub fn force_stop_package(&mut self, package: &str) -> Result<()> {
+        let state = if let Some(atms) = self.atms() {
+            atms
+        } else {
+            self.synthetic_atms_state().ok_or(ServiceError::Internal(
+                "force_stop_package needs the activity task manager".into(),
+            ))?
+        };
+        state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .force_stop_package(package);
+        Ok(())
     }
 
     /// Whether any installed activity in this session answers `ACTION_MAIN` +
@@ -4620,6 +4667,164 @@ impl ServiceHost {
             }
             _ => Err(refused("use get, put or list".into())),
         }
+    }
+
+    /// `cmd appops` operations on the session's live `IAppOpsService`.
+    pub fn shell_appops(
+        &mut self,
+        request: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        const IFACE: &str = "com.android.internal.app.IAppOpsService";
+        let action = request
+            .get("action")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let bad = |detail: String| ServiceError::BadRequest {
+            interface: "appops".into(),
+            method: action.to_string(),
+            detail,
+        };
+        let number = |key: &str| {
+            request
+                .get(key)
+                .and_then(serde_json::Value::as_i64)
+                .and_then(|value| i32::try_from(value).ok())
+        };
+        let target = |host: &mut Self, spec: &str| -> Result<(i32, Option<String>)> {
+            if let Ok(uid) = spec.parse::<i32>() {
+                return Ok((uid, None));
+            }
+            let uid = host
+                .permission_store()
+                .and_then(|store| {
+                    store
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .uid_for_package(spec)
+                })
+                .and_then(|uid| i32::try_from(uid).ok())
+                .or_else(|| host.package_uid(spec))
+                .ok_or_else(|| bad(format!("No UID for {spec} in user 0")))?;
+            Ok((uid, Some(spec.to_string())))
+        };
+        let (method_name, args): (&str, Vec<crate::value::Value>) = match action {
+            "set" => {
+                let spec = request
+                    .get("target")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| bad("set needs a string `target`".into()))?;
+                let code = number("code").ok_or_else(|| bad("set needs integer `code`".into()))?;
+                let mode = number("mode").ok_or_else(|| bad("set needs integer `mode`".into()))?;
+                let uid_mode = request
+                    .get("uid_mode")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let (uid, package) = target(self, spec)?;
+                if uid_mode || package.is_none() {
+                    (
+                        "setUidMode",
+                        vec![
+                            crate::value::Value::Int(code),
+                            crate::value::Value::Int(uid),
+                            crate::value::Value::Int(mode),
+                        ],
+                    )
+                } else {
+                    (
+                        "setMode",
+                        vec![
+                            crate::value::Value::Int(code),
+                            crate::value::Value::Int(uid),
+                            crate::value::Value::Str(package),
+                            crate::value::Value::Int(mode),
+                        ],
+                    )
+                }
+            }
+            "get" => {
+                let spec = request
+                    .get("target")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| bad("get needs a string `target`".into()))?;
+                let (uid, package) = target(self, spec)?;
+                let ops = number("code").map(|op| vec![op]);
+                let op_arg = || match &ops {
+                    Some(ops) => crate::value::Value::IntArray(Some(ops.clone())),
+                    None => crate::value::Value::IntArray(None),
+                };
+                let mut collected = Vec::new();
+                if let Some(package) = package {
+                    let uid_reply = self.call_appops(
+                        "getUidOps",
+                        &[crate::value::Value::Int(uid), op_arg()],
+                    )?;
+                    collected.extend(app_ops_package_ops_json(uid_reply));
+                    let pkg_reply = self.call_appops(
+                        "getOpsForPackage",
+                        &[
+                            crate::value::Value::Int(uid),
+                            crate::value::Value::Str(Some(package)),
+                            op_arg(),
+                        ],
+                    )?;
+                    collected.extend(app_ops_package_ops_json(pkg_reply));
+                } else {
+                    let uid_reply = self.call_appops(
+                        "getUidOps",
+                        &[crate::value::Value::Int(uid), op_arg()],
+                    )?;
+                    collected.extend(app_ops_package_ops_json(uid_reply));
+                }
+                return Ok(serde_json::json!({ "ops": collected }));
+            }
+            "query-op" => {
+                let code = number("code").ok_or_else(|| bad("query-op needs integer `code`".into()))?;
+                let reply = self.call_appops(
+                    "getPackagesForOps",
+                    &[crate::value::Value::IntArray(Some(vec![code]))],
+                )?;
+                let ops = app_ops_package_ops_json(reply);
+                return Ok(serde_json::json!({ "ops": ops }));
+            }
+            "reset" => {
+                let user = number("user").unwrap_or(-2);
+                let package = request
+                    .get("package")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
+                (
+                    "resetAllModes",
+                    vec![
+                        crate::value::Value::Int(user),
+                        crate::value::Value::Str(package),
+                    ],
+                )
+            }
+            other => return Err(bad(format!("unknown appops action {other:?}"))),
+        };
+        self.call_appops(method_name, &args)?;
+        Ok(serde_json::json!({ "ok": true }))
+    }
+
+    fn call_appops(
+        &mut self,
+        method_name: &str,
+        args: &[crate::value::Value],
+    ) -> Result<Vec<crate::value::Value>> {
+        const IFACE: &str = "com.android.internal.app.IAppOpsService";
+        let method = acos_aidl::lookup_by_name(IFACE, method_name).ok_or_else(|| {
+            ServiceError::UnsupportedAndroidApi {
+                interface: IFACE.to_string(),
+                code: 0,
+                method: method_name.to_string(),
+            }
+        })?;
+        acos_parcel::registry::push_calling_identity(crate::ams::SHELL_UID, 100);
+        let result = self
+            .ensure(IFACE)
+            .and_then(|object| object.call(IFACE, method, args).map(|call| call.reply));
+        let _ = acos_parcel::registry::pop_calling_identity();
+        result
     }
 
     fn atms_service(&mut self) -> Result<&mut crate::atms::AtmsService> {
@@ -6211,3 +6416,47 @@ pub fn not_owned(interface: &str, method: &str, owner: &'static str) -> ServiceE
 
 /// A stable error code used in tests.
 pub const ERR_UNKNOWN: &str = codes::UNSUPPORTED_ANDROID_API;
+
+fn app_ops_package_ops_json(reply: Vec<crate::value::Value>) -> Vec<serde_json::Value> {
+    use crate::value::{Parcelable, Value};
+    let mut out = Vec::new();
+    for value in reply {
+        let Value::List(Some(items)) = value else {
+            continue;
+        };
+        for item in items {
+            let Some(Parcelable::Ordered { class, values }) = item.as_parcelable() else {
+                continue;
+            };
+            if class != crate::parcelable::PACKAGE_OPS_CLASS || values.len() != 3 {
+                continue;
+            }
+            let package = match &values[0] {
+                Value::Str(name) => name.clone(),
+                _ => None,
+            };
+            let uid = values[1].as_int().unwrap_or(0);
+            let mut entries = Vec::new();
+            if let Value::List(Some(rows)) = &values[2] {
+                for row in rows {
+                    let Some(Parcelable::Ordered { class, values }) = row.as_parcelable() else {
+                        continue;
+                    };
+                    if class != crate::parcelable::OP_ENTRY_CLASS || values.len() != 3 {
+                        continue;
+                    }
+                    entries.push(serde_json::json!({
+                        "op": values[0].as_int().unwrap_or(0),
+                        "mode": values[1].as_int().unwrap_or(0),
+                    }));
+                }
+            }
+            out.push(serde_json::json!({
+                "package": package,
+                "uid": uid,
+                "entries": entries,
+            }));
+        }
+    }
+    out
+}

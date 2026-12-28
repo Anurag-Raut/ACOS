@@ -48,6 +48,7 @@
 //! * `IConnectivityManager` lives in [`crate::connectivity`] (NET1): the
 //!   default-network state machine and the `NetworkCallback` protocol.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use acos_aidl::MethodInfo;
@@ -65,8 +66,10 @@ pub const MODE_ALLOWED: i32 = 0;
 pub const MODE_IGNORED: i32 = 1;
 /// `AppOpsManager.MODE_ERRORED`.
 pub const MODE_ERRORED: i32 = 2;
-/// `AppOpsManager.MODE_DEFAULT` (kept for `startIfModeDefault` semantics).
-const MODE_DEFAULT: i32 = 3;
+/// `AppOpsManager.MODE_DEFAULT`.
+pub const MODE_DEFAULT: i32 = 3;
+/// `AppOpsManager.MODE_FOREGROUND`.
+pub const MODE_FOREGROUND: i32 = 4;
 
 /// `PackageManager.PERMISSION_GRANTED`.
 pub const PERMISSION_GRANTED: i32 = 0;
@@ -398,6 +401,155 @@ const APP_OPS: [AppOpMeta; 148] = [
     op(None, -1, 0, false), // 146 OP_UNARCHIVAL_CONFIRMATION
     op(Some("android.permission.LOCATION_BYPASS"), -1, 3, false), // 147 OP_EMERGENCY_LOCATION
 ];
+
+const APP_OP_SIMPLE_NAMES: [&str; 148] = [
+    "COARSE_LOCATION", "FINE_LOCATION", "GPS", "VIBRATE",
+    "READ_CONTACTS", "WRITE_CONTACTS", "READ_CALL_LOG", "WRITE_CALL_LOG",
+    "READ_CALENDAR", "WRITE_CALENDAR", "WIFI_SCAN", "POST_NOTIFICATION",
+    "NEIGHBORING_CELLS", "CALL_PHONE", "READ_SMS", "WRITE_SMS",
+    "RECEIVE_SMS", "RECEIVE_EMERGENCY_BROADCAST", "RECEIVE_MMS", "RECEIVE_WAP_PUSH",
+    "SEND_SMS", "READ_ICC_SMS", "WRITE_ICC_SMS", "WRITE_SETTINGS",
+    "SYSTEM_ALERT_WINDOW", "ACCESS_NOTIFICATIONS", "CAMERA", "RECORD_AUDIO",
+    "PLAY_AUDIO", "READ_CLIPBOARD", "WRITE_CLIPBOARD", "TAKE_MEDIA_BUTTONS",
+    "TAKE_AUDIO_FOCUS", "AUDIO_MASTER_VOLUME", "AUDIO_VOICE_VOLUME", "AUDIO_RING_VOLUME",
+    "AUDIO_MEDIA_VOLUME", "AUDIO_ALARM_VOLUME", "AUDIO_NOTIFICATION_VOLUME", "AUDIO_BLUETOOTH_VOLUME",
+    "WAKE_LOCK", "MONITOR_LOCATION", "MONITOR_HIGH_POWER_LOCATION", "GET_USAGE_STATS",
+    "MUTE_MICROPHONE", "TOAST_WINDOW", "PROJECT_MEDIA", "ACTIVATE_VPN",
+    "WRITE_WALLPAPER", "ASSIST_STRUCTURE", "ASSIST_SCREENSHOT", "READ_PHONE_STATE",
+    "ADD_VOICEMAIL", "USE_SIP", "PROCESS_OUTGOING_CALLS", "USE_FINGERPRINT",
+    "BODY_SENSORS", "READ_CELL_BROADCASTS", "MOCK_LOCATION", "READ_EXTERNAL_STORAGE",
+    "WRITE_EXTERNAL_STORAGE", "TURN_SCREEN_ON", "GET_ACCOUNTS", "RUN_IN_BACKGROUND",
+    "AUDIO_ACCESSIBILITY_VOLUME", "READ_PHONE_NUMBERS", "REQUEST_INSTALL_PACKAGES", "PICTURE_IN_PICTURE",
+    "INSTANT_APP_START_FOREGROUND", "ANSWER_PHONE_CALLS", "RUN_ANY_IN_BACKGROUND", "CHANGE_WIFI_STATE",
+    "REQUEST_DELETE_PACKAGES", "BIND_ACCESSIBILITY_SERVICE", "ACCEPT_HANDOVER", "MANAGE_IPSEC_TUNNELS",
+    "START_FOREGROUND", "BLUETOOTH_SCAN", "USE_BIOMETRIC", "ACTIVITY_RECOGNITION",
+    "SMS_FINANCIAL_TRANSACTIONS", "READ_MEDIA_AUDIO", "WRITE_MEDIA_AUDIO", "READ_MEDIA_VIDEO",
+    "WRITE_MEDIA_VIDEO", "READ_MEDIA_IMAGES", "WRITE_MEDIA_IMAGES", "LEGACY_STORAGE",
+    "ACCESS_ACCESSIBILITY", "READ_DEVICE_IDENTIFIERS", "ACCESS_MEDIA_LOCATION", "QUERY_ALL_PACKAGES",
+    "MANAGE_EXTERNAL_STORAGE", "INTERACT_ACROSS_PROFILES", "ACTIVATE_PLATFORM_VPN", "LOADER_USAGE_STATS",
+    "", "AUTO_REVOKE_PERMISSIONS_IF_UNUSED", "AUTO_REVOKE_MANAGED_BY_INSTALLER", "NO_ISOLATED_STORAGE",
+    "PHONE_CALL_MICROPHONE", "PHONE_CALL_CAMERA", "RECORD_AUDIO_HOTWORD", "MANAGE_ONGOING_CALLS",
+    "MANAGE_CREDENTIALS", "USE_ICC_AUTH_WITH_DEVICE_IDENTIFIER", "RECORD_AUDIO_OUTPUT", "SCHEDULE_EXACT_ALARM",
+    "FINE_LOCATION_SOURCE", "COARSE_LOCATION_SOURCE", "MANAGE_MEDIA", "BLUETOOTH_CONNECT",
+    "UWB_RANGING", "ACTIVITY_RECOGNITION_SOURCE", "BLUETOOTH_ADVERTISE", "RECORD_INCOMING_PHONE_AUDIO",
+    "NEARBY_WIFI_DEVICES", "ESTABLISH_VPN_SERVICE", "ESTABLISH_VPN_MANAGER", "ACCESS_RESTRICTED_SETTINGS",
+    "RECEIVE_SOUNDTRIGGER_AUDIO", "RECEIVE_EXPLICIT_USER_INTERACTION_AUDIO", "RUN_USER_INITIATED_JOBS", "READ_MEDIA_VISUAL_USER_SELECTED",
+    "SYSTEM_EXEMPT_FROM_SUSPENSION", "SYSTEM_EXEMPT_FROM_DISMISSIBLE_NOTIFICATIONS", "READ_WRITE_HEALTH_DATA", "FOREGROUND_SERVICE_SPECIAL_USE",
+    "SYSTEM_EXEMPT_FROM_POWER_RESTRICTIONS", "SYSTEM_EXEMPT_FROM_HIBERNATION", "SYSTEM_EXEMPT_FROM_ACTIVITY_BG_START_RESTRICTION", "CAPTURE_CONSENTLESS_BUGREPORT_ON_USERDEBUG_BUILD",
+    "DEPRECATED_2", "USE_FULL_SCREEN_INTENT", "CAMERA_SANDBOXED", "RECORD_AUDIO_SANDBOXED",
+    "RECEIVE_SANDBOX_TRIGGER_AUDIO", "RECEIVE_SANDBOXED_DETECTION_TRAINING_DATA", "CREATE_ACCESSIBILITY_OVERLAY", "MEDIA_ROUTING_CONTROL",
+    "ENABLE_MOBILE_DATA_BY_USER", "OP_RESERVED_FOR_TESTING", "RAPID_CLEAR_NOTIFICATIONS_BY_LISTENER", "READ_SYSTEM_GRAMMATICAL_GENDER",
+    "RUN_BACKUP_JOBS", "ARCHIVE_ICON_OVERLAY", "UNARCHIVAL_CONFIRMATION", "EMERGENCY_LOCATION",
+];
+
+const APP_OP_STR_NAMES: [&str; 148] = [
+    "android:coarse_location", "android:fine_location", "android:gps", "android:vibrate",
+    "android:read_contacts", "android:write_contacts", "android:read_call_log", "android:write_call_log",
+    "android:read_calendar", "android:write_calendar", "android:wifi_scan", "android:post_notification",
+    "android:neighboring_cells", "android:call_phone", "android:read_sms", "android:write_sms",
+    "android:receive_sms", "android:receive_emergency_broadcast", "android:receive_mms", "android:receive_wap_push",
+    "android:send_sms", "android:read_icc_sms", "android:write_icc_sms", "android:write_settings",
+    "android:system_alert_window", "android:access_notifications", "android:camera", "android:record_audio",
+    "android:play_audio", "android:read_clipboard", "android:write_clipboard", "android:take_media_buttons",
+    "android:take_audio_focus", "android:audio_master_volume", "android:audio_voice_volume", "android:audio_ring_volume",
+    "android:audio_media_volume", "android:audio_alarm_volume", "android:audio_notification_volume", "android:audio_bluetooth_volume",
+    "android:wake_lock", "android:monitor_location", "android:monitor_location_high_power", "android:get_usage_stats",
+    "android:mute_microphone", "android:toast_window", "android:project_media", "android:activate_vpn",
+    "android:write_wallpaper", "android:assist_structure", "android:assist_screenshot", "android:read_phone_state",
+    "android:add_voicemail", "android:use_sip", "android:process_outgoing_calls", "android:use_fingerprint",
+    "android:body_sensors", "android:read_cell_broadcasts", "android:mock_location", "android:read_external_storage",
+    "android:write_external_storage", "android:turn_screen_on", "android:get_accounts", "android:run_in_background",
+    "android:audio_accessibility_volume", "android:read_phone_numbers", "android:request_install_packages", "android:picture_in_picture",
+    "android:instant_app_start_foreground", "android:answer_phone_calls", "android:run_any_in_background", "android:change_wifi_state",
+    "android:request_delete_packages", "android:bind_accessibility_service", "android:accept_handover", "android:manage_ipsec_tunnels",
+    "android:start_foreground", "android:bluetooth_scan", "android:use_biometric", "android:activity_recognition",
+    "android:sms_financial_transactions", "android:read_media_audio", "android:write_media_audio", "android:read_media_video",
+    "android:write_media_video", "android:read_media_images", "android:write_media_images", "android:legacy_storage",
+    "android:access_accessibility", "android:read_device_identifiers", "android:access_media_location", "android:query_all_packages",
+    "android:manage_external_storage", "android:interact_across_profiles", "android:activate_platform_vpn", "android:loader_usage_stats",
+    "", "android:auto_revoke_permissions_if_unused", "android:auto_revoke_managed_by_installer", "android:no_isolated_storage",
+    "android:phone_call_microphone", "android:phone_call_camera", "android:record_audio_hotword", "android:manage_ongoing_calls",
+    "android:manage_credentials", "android:use_icc_auth_with_device_identifier", "android:record_audio_output", "android:schedule_exact_alarm",
+    "android:fine_location_source", "android:coarse_location_source", "android:manage_media", "android:bluetooth_connect",
+    "android:uwb_ranging", "android:activity_recognition_source", "android:bluetooth_advertise", "android:record_incoming_phone_audio",
+    "android:nearby_wifi_devices", "android:establish_vpn_service", "android:establish_vpn_manager", "android:access_restricted_settings",
+    "android:receive_ambient_trigger_audio", "android:receive_explicit_user_interaction_audio", "android:run_user_initiated_jobs", "android:read_media_visual_user_selected",
+    "android:system_exempt_from_suspension", "android:system_exempt_from_dismissible_notifications", "android:read_write_health_data", "android:foreground_service_special_use",
+    "android:system_exempt_from_power_restrictions", "android:system_exempt_from_hibernation", "android:system_exempt_from_activity_bg_start_restriction", "android:capture_consentless_bugreport_on_userdebug_build",
+    "android:deprecated_2", "android:use_full_screen_intent", "android:camera_sandboxed", "android:record_audio_sandboxed",
+    "android:receive_sandbox_trigger_audio", "android:RECEIVE_SANDBOXED_DETECTION_TRAINING_DATA", "android:create_accessibility_overlay", "android:media_routing_control",
+    "android:enable_mobile_data_by_user", "android:reserved_for_testing", "android:rapid_clear_notifications_by_listener", "android:read_system_grammatical_gender",
+    "android:run_backup_jobs", "android:archive_icon_overlay", "android:unarchival_support", "android:emergency_location",
+];
+
+/// Resolve an AppOps operation name, `android:` op string, or numeric code.
+#[must_use]
+pub fn appops_op_code(name: &str) -> Option<i32> {
+    if let Ok(code) = name.parse::<i32>() {
+        return (0..OP_COUNT).contains(&code).then_some(code);
+    }
+    if let Some(index) = APP_OP_SIMPLE_NAMES
+        .iter()
+        .position(|candidate| !candidate.is_empty() && *candidate == name)
+    {
+        return i32::try_from(index).ok();
+    }
+    APP_OP_STR_NAMES
+        .iter()
+        .position(|candidate| !candidate.is_empty() && *candidate == name)
+        .and_then(|index| i32::try_from(index).ok())
+}
+
+/// The simple operation name for `cmd appops`.
+#[must_use]
+pub fn appops_op_name(code: i32) -> String {
+    if code == 96 {
+        return "NONE".to_string();
+    }
+    if !(0..OP_COUNT).contains(&code) {
+        return format!("Unknown({code})");
+    }
+    let name = APP_OP_SIMPLE_NAMES[code as usize];
+    if name.is_empty() {
+        format!("Unknown({code})")
+    } else {
+        name.to_string()
+    }
+}
+
+/// The mode name for `cmd appops`.
+#[must_use]
+pub fn appops_mode_name(mode: i32) -> String {
+    match mode {
+        MODE_ALLOWED => "allow".to_string(),
+        MODE_IGNORED => "ignore".to_string(),
+        MODE_ERRORED => "deny".to_string(),
+        MODE_DEFAULT => "default".to_string(),
+        MODE_FOREGROUND => "foreground".to_string(),
+        other => format!("mode={other}"),
+    }
+}
+
+/// Parse a mode name or integer for `cmd appops`.
+#[must_use]
+pub fn appops_mode_code(name: &str) -> Option<i32> {
+    match name {
+        "allow" => Some(MODE_ALLOWED),
+        "ignore" => Some(MODE_IGNORED),
+        "deny" => Some(MODE_ERRORED),
+        "default" => Some(MODE_DEFAULT),
+        "foreground" => Some(MODE_FOREGROUND),
+        other => other.parse::<i32>().ok(),
+    }
+}
+
+/// The default mode of an AppOps operation.
+#[must_use]
+pub fn appops_default_mode(code: i32) -> Option<i32> {
+    (0..OP_COUNT)
+        .contains(&code)
+        .then(|| APP_OPS[code as usize].default_mode)
+}
 
 fn check_operation_range(code: i32) -> Result<()> {
     if (0..OP_COUNT).contains(&code) {
@@ -739,6 +891,10 @@ pub struct AppOpsState {
     pub active_starts: Vec<AppOpStart>,
     /// Explicit `setMode`/`setUidMode` requests.
     pub mode_changes: Vec<(i32, i32, i32, String)>,
+    /// UID app-op mode overrides keyed by `(uid, switch op)`.
+    pub uid_modes: BTreeMap<(i32, i32), i32>,
+    /// Package app-op mode overrides keyed by `(uid, package, switch op)`.
+    pub package_modes: BTreeMap<(i32, String, i32), i32>,
     /// Legacy standalone grant list. The standard registry attaches the live
     /// [`crate::permissions::PermissionStore`] with [`AppOpsService::with_store`]
     /// and never reads this list; it remains only for direct standalone
@@ -756,6 +912,138 @@ impl AppOpsState {
     fn legacy_granted(&self, permission: &str) -> bool {
         self.granted_permissions.iter().any(|p| p == permission)
     }
+}
+
+fn mode_for_with_state(
+    state: &AppOpsState,
+    code: i32,
+    uid: i32,
+    package: &str,
+    store: Option<&crate::permissions::PermissionStore>,
+) -> i32 {
+    let switch = AppOpsService::effective_switch(code);
+    let stored = state
+        .uid_modes
+        .get(&(uid, switch))
+        .or_else(|| {
+            state
+                .package_modes
+                .get(&(uid, package.to_string(), switch))
+        })
+        .copied()
+        .filter(|mode| *mode != MODE_DEFAULT);
+    if matches!(switch, OP_LEGACY_STORAGE | OP_MANAGE_EXTERNAL_STORAGE) {
+        if let Some(mode) = stored {
+            return if mode == MODE_ALLOWED {
+                MODE_ALLOWED
+            } else {
+                MODE_ERRORED
+            };
+        }
+        let granted = match store {
+            Some(store) => {
+                let caller = crate::shared_storage::StorageCaller::for_uid(store, uid as u32);
+                if switch == OP_LEGACY_STORAGE {
+                    caller.legacy
+                } else {
+                    caller.all_files
+                }
+            }
+            None => {
+                switch == OP_MANAGE_EXTERNAL_STORAGE
+                    && state.legacy_granted(crate::permissions::MANAGE_EXTERNAL_STORAGE)
+            }
+        };
+        return if granted { MODE_ALLOWED } else { MODE_ERRORED };
+    }
+    if let Some(mode) = stored {
+        return match mode {
+            MODE_FOREGROUND => MODE_ALLOWED,
+            other => other,
+        };
+    }
+    let meta = &APP_OPS[switch as usize];
+    if let Some(permission) = meta.permission {
+        let granted = match store {
+            Some(store) => {
+                store.check_uid_permission(uid as u32, permission)
+                    == crate::permissions::PERMISSION_GRANTED
+            }
+            None => state.legacy_granted(permission),
+        };
+        return if granted { MODE_ALLOWED } else { MODE_ERRORED };
+    }
+    match meta.default_mode {
+        MODE_IGNORED => MODE_IGNORED,
+        MODE_ERRORED => MODE_ERRORED,
+        _ => MODE_ALLOWED,
+    }
+}
+
+fn check_app_op_mode_value(mode: i32) -> Result<()> {
+    if (0..=MODE_FOREGROUND).contains(&mode) {
+        Ok(())
+    } else {
+        Err(ServiceError::android(
+            crate::exception::EX_ILLEGAL_ARGUMENT,
+            format!("Bad mode {mode}"),
+        ))
+    }
+}
+
+fn enforce_manage_app_ops_modes(
+    store: Option<&crate::permissions::PermissionStore>,
+) -> Result<()> {
+    let caller = acos_parcel::calling_uid();
+    let allowed = match store {
+        Some(store) => may_manage_modes(caller, store),
+        None => matches!(caller % 100_000, 0 | 1000 | 2000),
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(ServiceError::android(
+            crate::exception::EX_SECURITY,
+            format!("uid {caller} does not have android.permission.MANAGE_APP_OPS_MODES."),
+        ))
+    }
+}
+
+fn caller_has_get_app_ops_stats(
+    store: Option<&crate::permissions::PermissionStore>,
+) -> bool {
+    let caller = acos_parcel::calling_uid();
+    if matches!(caller % 100_000, 0 | 1000 | 2000) {
+        return true;
+    }
+    match store {
+        Some(store) => {
+            store.check_uid_permission(caller, "android.permission.GET_APP_OPS_STATS")
+                == crate::permissions::PERMISSION_GRANTED
+                || store.check_uid_permission(caller, UPDATE_APP_OPS_STATS)
+                    == crate::permissions::PERMISSION_GRANTED
+                || may_manage_modes(caller, store)
+        }
+        None => true,
+    }
+}
+
+fn app_ops_security_error(caller: u32, permission: &str) -> ServiceError {
+    ServiceError::android(
+        crate::exception::EX_SECURITY,
+        format!("uid {caller} does not have {permission}."),
+    )
+}
+
+fn query_int_array_arg(args: &[Value], index: usize) -> Option<Vec<i32>> {
+    match args.get(index) {
+        Some(Value::IntArray(Some(values))) => Some(values.clone()),
+        _ => None,
+    }
+}
+
+fn ops_filter_permits(ops: Option<&[i32]>, code: i32) -> bool {
+    ops.map_or(true, |ops| ops.contains(&code))
 }
 
 /// `IAppOpsService` handler.
@@ -825,55 +1113,21 @@ impl AppOpsService {
         &self,
         code: i32,
         uid: i32,
+        package: &str,
         store: Option<&crate::permissions::PermissionStore>,
     ) -> i32 {
-        if matches!(code, OP_LEGACY_STORAGE | OP_MANAGE_EXTERNAL_STORAGE) {
-            let granted = match store {
-                Some(store) => {
-                    let caller = crate::shared_storage::StorageCaller::for_uid(store, uid as u32);
-                    if code == OP_LEGACY_STORAGE {
-                        caller.legacy
-                    } else {
-                        caller.all_files
-                    }
-                }
-                None => {
-                    code == OP_MANAGE_EXTERNAL_STORAGE
-                        && self
-                            .state
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .legacy_granted(crate::permissions::MANAGE_EXTERNAL_STORAGE)
-                }
-            };
-            return if granted { MODE_ALLOWED } else { MODE_ERRORED };
-        }
-        let meta = &APP_OPS[Self::effective_switch(code) as usize];
-        if let Some(permission) = meta.permission {
-            let granted = match store {
-                Some(store) => {
-                    store.check_uid_permission(uid as u32, permission)
-                        == crate::permissions::PERMISSION_GRANTED
-                }
-                None => self
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .legacy_granted(permission),
-            };
-            return if granted { MODE_ALLOWED } else { MODE_ERRORED };
-        }
-        match meta.default_mode {
-            MODE_IGNORED => MODE_IGNORED,
-            MODE_ERRORED => MODE_ERRORED,
-            _ => MODE_ALLOWED,
-        }
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        mode_for_with_state(&state, code, uid, package, store)
     }
 
     /// The mode of one app op for `IPermissionChecker.checkOp`, which runs in the
     /// system server and so does not test who the caller is.
     pub(crate) fn mode_for_checker(
         store: &crate::permissions::PermissionStore,
+        state: Option<&AppOpsState>,
         code: i32,
         uid: i32,
         package: &str,
@@ -882,7 +1136,13 @@ impl AppOpsService {
         if !package_valid_for_uid(store, uid, package) {
             return Ok(MODE_ERRORED);
         }
-        Ok(Self::new(Arc::default()).mode_for(code, uid, Some(store)))
+        Ok(match state {
+            Some(state) => mode_for_with_state(state, code, uid, package, Some(store)),
+            None => {
+                let empty = AppOpsState::new();
+                mode_for_with_state(&empty, code, uid, package, Some(store))
+            }
+        })
     }
 
     fn check_mode(&self, code: i32, uid: i32, package: &str) -> i32 {
@@ -898,7 +1158,7 @@ impl AppOpsService {
                 return MODE_ERRORED;
             }
         }
-        self.mode_for(code, uid, store)
+        self.mode_for(code, uid, package, store)
     }
 
     fn check_package(&self, uid: i32, package: &str) -> i32 {
@@ -1134,8 +1394,10 @@ impl ServiceObject for AppOpsService {
                             source.package_name.clone().unwrap_or_default();
                         let proxied_package =
                             proxied.package_name.clone().unwrap_or_default();
-                        let proxy_mode = self.mode_for(code, source.uid, store);
-                        let proxied_mode = self.mode_for(code, proxied.uid, store);
+                        let proxy_mode =
+                            self.mode_for(code, source.uid, &proxy_package, store);
+                        let proxied_mode =
+                            self.mode_for(code, proxied.uid, &proxied_package, store);
                         if skip {
                             Some((
                                 proxied_mode,
@@ -1241,8 +1503,18 @@ impl ServiceObject for AppOpsService {
                             source.package_name.clone().unwrap_or_default();
                         let proxied_package_key =
                             proxied.package_name.clone().unwrap_or_default();
-                        let proxy_mode = self.mode_for(code, source.uid, store);
-                        let proxied_mode = self.mode_for(code, proxied.uid, store);
+                        let proxy_mode = self.mode_for(
+                            code,
+                            source.uid,
+                            &proxy_package_key,
+                            store,
+                        );
+                        let proxied_mode = self.mode_for(
+                            code,
+                            proxied.uid,
+                            &proxied_package_key,
+                            store,
+                        );
                         if skip {
                             let should_start = should_start_for_mode(
                                 proxied_mode,
@@ -1436,47 +1708,286 @@ impl ServiceObject for AppOpsService {
                     ],
                 ))]
             }
+            "getUidOps" => {
+                let uid = int_arg(args, 0);
+                let ops = query_int_array_arg(args, 1);
+                let guard = self
+                    .store
+                    .as_ref()
+                    .map(|store| store.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+                let store = guard.as_deref();
+                if !caller_has_get_app_ops_stats(store) {
+                    return Err(app_ops_security_error(
+                        acos_parcel::calling_uid(),
+                        "android.permission.GET_APP_OPS_STATS",
+                    ));
+                }
+                let entries = {
+                    let state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state
+                        .uid_modes
+                        .iter()
+                        .filter(|((entry_uid, op), _)| {
+                            *entry_uid == uid && ops_filter_permits(ops.as_deref(), *op)
+                        })
+                        .map(|((_, op), mode)| (*op, *mode))
+                        .collect::<Vec<_>>()
+                };
+                if entries.is_empty() {
+                    vec![Value::List(None)]
+                } else {
+                    vec![Value::List(Some(vec![Value::Parcelable(
+                        crate::parcelable::app_ops_package_ops(None, uid, &entries),
+                    )]))]
+                }
+            }
+            "getOpsForPackage" => {
+                let uid = int_arg(args, 0);
+                let package = str_arg(args, 1);
+                let ops = query_int_array_arg(args, 2);
+                let guard = self
+                    .store
+                    .as_ref()
+                    .map(|store| store.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+                let store = guard.as_deref();
+                let caller = acos_parcel::calling_uid();
+                let own = caller == uid as u32
+                    && match store {
+                        Some(store) => package_valid_for_uid(store, uid, &package),
+                        None => !package.is_empty(),
+                    };
+                if !own && !caller_has_get_app_ops_stats(store) {
+                    return Err(app_ops_security_error(
+                        caller,
+                        "android.permission.GET_APP_OPS_STATS",
+                    ));
+                }
+                let entries = {
+                    let state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state
+                        .package_modes
+                        .iter()
+                        .filter(|((entry_uid, entry_package, op), _)| {
+                            *entry_uid == uid
+                                && entry_package == &package
+                                && ops_filter_permits(ops.as_deref(), *op)
+                        })
+                        .map(|((_, _, op), mode)| (*op, *mode))
+                        .collect::<Vec<_>>()
+                };
+                if entries.is_empty() {
+                    vec![Value::List(None)]
+                } else {
+                    vec![Value::List(Some(vec![Value::Parcelable(
+                        crate::parcelable::app_ops_package_ops(Some(&package), uid, &entries),
+                    )]))]
+                }
+            }
+            "getPackagesForOps" => {
+                let ops = query_int_array_arg(args, 0);
+                let guard = self
+                    .store
+                    .as_ref()
+                    .map(|store| store.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+                let store = guard.as_deref();
+                let has_all = caller_has_get_app_ops_stats(store);
+                let caller = acos_parcel::calling_uid();
+                let groups = {
+                    let state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut grouped: BTreeMap<(i32, String), Vec<(i32, i32)>> = BTreeMap::new();
+                    for ((uid, package, op), mode) in &state.package_modes {
+                        if !has_all && *uid as u32 != caller {
+                            continue;
+                        }
+                        if !ops_filter_permits(ops.as_deref(), *op) {
+                            continue;
+                        }
+                        grouped
+                            .entry((*uid, package.clone()))
+                            .or_default()
+                            .push((*op, *mode));
+                    }
+                    grouped
+                        .into_iter()
+                        .map(|((uid, package), entries)| {
+                            Value::Parcelable(crate::parcelable::app_ops_package_ops(
+                                Some(&package),
+                                uid,
+                                &entries,
+                            ))
+                        })
+                        .collect::<Vec<_>>()
+                };
+                if groups.is_empty() {
+                    vec![Value::List(None)]
+                } else {
+                    vec![Value::List(Some(groups))]
+                }
+            }
             "setMode" | "setUidMode" => {
                 let code = int_arg(args, 0);
                 let uid = int_arg(args, 1);
-                let (named, mode) = if method.name == "setMode" {
+                let is_set_mode = method.name == "setMode";
+                let (named, mode) = if is_set_mode {
                     (Some(str_arg(args, 2)), int_arg(args, 3))
                 } else {
                     (None, int_arg(args, 2))
                 };
-                if code != OP_MANAGE_EXTERNAL_STORAGE {
-                    return Err(unsupported(interface, method));
+                check_operation_range(code)?;
+                check_app_op_mode_value(mode)?;
+                let switch = Self::effective_switch(code);
+                let mut guard = self.store.as_ref().map(|store| {
+                    store
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                });
+                let package_for_record;
+                let packages_for_uid;
+                {
+                    let store = guard.as_deref();
+                    enforce_manage_app_ops_modes(store)?;
+                    if is_set_mode {
+                        let package = named.unwrap_or_default();
+                        let valid = match store {
+                            Some(store) => package_valid_for_uid(store, uid, &package),
+                            None => !package.is_empty(),
+                        };
+                        if !valid {
+                            return Err(ServiceError::android(
+                                crate::exception::EX_SECURITY,
+                                format!("Package {package} does not belong to {uid}"),
+                            ));
+                        }
+                        package_for_record = package;
+                        packages_for_uid = Vec::new();
+                    } else {
+                        let packages = store
+                            .map(|store| store.packages_for_uid(uid as u32))
+                            .unwrap_or_default();
+                        let record = packages
+                            .first()
+                            .cloned()
+                            .or_else(|| store.and_then(|store| store.package_for_uid(uid as u32)))
+                            .unwrap_or_default();
+                        package_for_record = record;
+                        packages_for_uid = packages;
+                    }
                 }
-                let Some(store) = &self.store else {
-                    return Err(unsupported(interface, method));
+                if switch == OP_MANAGE_EXTERNAL_STORAGE {
+                    if let Some(store) = guard.as_deref_mut() {
+                        if is_set_mode {
+                            store
+                                .set_all_files_access(&package_for_record, mode == MODE_ALLOWED);
+                        } else if packages_for_uid.is_empty() {
+                            if let Some(package) = store.package_for_uid(uid as u32) {
+                                store.set_all_files_access(&package, mode == MODE_ALLOWED);
+                            }
+                        } else {
+                            for package in &packages_for_uid {
+                                store.set_all_files_access(package, mode == MODE_ALLOWED);
+                            }
+                        }
+                    }
+                }
+                {
+                    let mut state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if is_set_mode {
+                        let key = (uid, package_for_record.clone(), switch);
+                        if mode == MODE_DEFAULT {
+                            state.package_modes.remove(&key);
+                        } else {
+                            state.package_modes.insert(key, mode);
+                        }
+                    } else {
+                        let key = (uid, switch);
+                        if mode == MODE_DEFAULT {
+                            state.uid_modes.remove(&key);
+                        } else {
+                            state.uid_modes.insert(key, mode);
+                        }
+                    }
+                    state
+                        .mode_changes
+                        .push((code, uid, mode, package_for_record));
+                }
+                Vec::new()
+            }
+            "resetAllModes" => {
+                let req_user = int_arg(args, 0);
+                let req_package = match args.get(1) {
+                    Some(Value::Str(opt)) | Some(Value::Str8(opt)) => opt.clone(),
+                    _ => None,
                 };
-                let mut store = store
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let caller = acos_parcel::calling_uid();
-                if !may_manage_modes(caller, &store) {
+                if !matches!(req_user, -2 | -1 | 0) {
                     return Err(ServiceError::android(
-                        crate::exception::EX_SECURITY,
-                        format!(
-                            "uid {caller} does not have android.permission.MANAGE_APP_OPS_MODES."
-                        ),
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        format!("Bad user #{req_user}"),
                     ));
                 }
-                let package = named
-                    .or_else(|| store.package_for_uid(uid as u32))
-                    .unwrap_or_default();
-                if !package_valid_for_uid(&store, uid, &package) {
-                    return Err(ServiceError::android(
-                        crate::exception::EX_SECURITY,
-                        format!("Package {package} does not belong to {uid}"),
-                    ));
+                let package_filter = req_package.filter(|name| !name.is_empty());
+                let user_filter = (req_user != -1).then_some(0);
+                let mut guard = self.store.as_ref().map(|store| {
+                    store
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                });
+                {
+                    let store = guard.as_deref();
+                    enforce_manage_app_ops_modes(store)?;
                 }
-                store.set_all_files_access(&package, mode == MODE_ALLOWED);
-                self.state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .mode_changes
-                    .push((code, uid, mode, package));
+                let uid_filter = package_filter
+                    .as_deref()
+                    .and_then(|package| {
+                        guard
+                            .as_deref()
+                            .and_then(|store| store.uid_for_package(package))
+                    })
+                    .and_then(|uid| i32::try_from(uid).ok());
+                if let Some(store) = guard.as_deref_mut() {
+                    match package_filter.as_deref() {
+                        Some(package) => {
+                            if store.all_files_access(package) {
+                                store.set_all_files_access(package, false);
+                            }
+                        }
+                        None => store.clear_all_files_access(),
+                    }
+                }
+                {
+                    let mut state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let user_matches = |uid: i32| {
+                        user_filter.map_or(true, |user| uid.div_euclid(100_000) == user)
+                    };
+                    match package_filter.as_deref() {
+                        Some(package) => {
+                            state.package_modes.retain(|(uid, name, _), _| {
+                                !(name == package && user_matches(*uid))
+                            });
+                            if let Some(uid) = uid_filter {
+                                state.uid_modes.retain(|(entry_uid, _), _| *entry_uid != uid);
+                            }
+                        }
+                        None => {
+                            state.package_modes.retain(|(uid, _, _), _| !user_matches(*uid));
+                            state.uid_modes.retain(|(uid, _), _| !user_matches(*uid));
+                        }
+                    }
+                }
                 Vec::new()
             }
             _ => return Err(unsupported(interface, method)),
