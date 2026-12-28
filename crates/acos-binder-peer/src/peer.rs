@@ -235,6 +235,7 @@ pub struct ProcessConn {
     served: bool,
     /// The verified app uid bound by the launcher authority, when present.
     verified_uid: Option<u32>,
+    guest_pid: u32,
     launch: LaunchState,
 }
 
@@ -248,8 +249,14 @@ impl ProcessConn {
             pid: 0,
             served: false,
             verified_uid: None,
+            guest_pid: 0,
             launch: LaunchState::default(),
         }
+    }
+
+    fn set_pid(&mut self, pid: i32) {
+        self.pid = pid;
+        self.guest_pid = guest_namespace_pid(pid).unwrap_or(0);
     }
 
     /// Driver wire handle -> service name registered with `addService`.
@@ -1031,7 +1038,7 @@ impl Peer {
                         conn.name = resolved_name.clone();
                     }
                     if pid != 0 {
-                        conn.pid = pid;
+                        conn.set_pid(pid);
                     }
                     if let Some(auth) = &auth {
                         conn.verified_uid = Some(auth.uid);
@@ -1047,7 +1054,7 @@ impl Peer {
                     "acos-binder-peer: process tag {tag} connected ({resolved_name}, host pid {pid})"
                 );
                 let mut conn = ProcessConn::new(tag, resolved_name.clone());
-                conn.pid = pid;
+                conn.set_pid(pid);
                 if let Some(auth) = &auth {
                     conn.verified_uid = Some(auth.uid);
                 }
@@ -1073,7 +1080,7 @@ impl Peer {
             return;
         }
         if let Some(conn) = self.conns.get_mut(tag as usize).and_then(Option::as_mut) {
-            conn.pid = pid;
+            conn.set_pid(pid);
             let package = conn.name.clone();
             self.record_process_started(tag, &package, pid);
         }
@@ -1762,7 +1769,11 @@ impl Peer {
         // pid come from its own connection, so a guest -> guest call reports the
         // real caller and not `system_server`.
         let (caller_euid, caller_pid) = self.caller_identity(tag, frame);
-        let relayed_pid = guest_namespace_pid(caller_pid).unwrap_or_else(|| caller_pid.max(0) as u32);
+        let relayed_pid = match self.process(tag) {
+            Some(conn) if conn.guest_pid != 0 => conn.guest_pid,
+            Some(conn) if conn.pid > 0 => caller_pid.max(0) as u32,
+            _ => guest_namespace_pid(caller_pid).unwrap_or_else(|| caller_pid.max(0) as u32),
+        };
         let base = Frame {
             ty: F_TXN,
             seq,
