@@ -2072,6 +2072,58 @@ impl InputHost {
             .map_err(|err| (err, true))
     }
 
+    pub fn key_longpress_checked(
+        &self,
+        code: i32,
+        meta_state: i32,
+        device_id: i32,
+        down_time: i64,
+        ack_wait: Duration,
+    ) -> std::result::Result<InjectedGesture, (ChannelError, bool)> {
+        const FLAG_LONG_PRESS: i32 = 0x80;
+        const LONG_PRESS_NS: i64 = 500_000_000;
+        let make = |action, repeat_count, flags, event_time| crate::input_channel::KeyEvent {
+            event_id: 0,
+            device_id,
+            source: crate::input_channel::SOURCE_KEYBOARD,
+            display_id: 0,
+            action,
+            flags,
+            key_code: code,
+            scan_code: 0,
+            meta_state,
+            repeat_count,
+            down_time,
+            event_time,
+            hmac: [0u8; 32],
+        };
+        let down = make(crate::input_channel::KEY_ACTION_DOWN, 0, 0, down_time);
+        let repeat = make(
+            crate::input_channel::KEY_ACTION_DOWN,
+            1,
+            FLAG_LONG_PRESS,
+            down_time.saturating_add(LONG_PRESS_NS),
+        );
+        let up = make(
+            crate::input_channel::KEY_ACTION_UP,
+            0,
+            0,
+            down_time.saturating_add(LONG_PRESS_NS + 50_000_000),
+        );
+        let (token, gesture) = lock(&self.state)
+            .publish_on_focused(|dispatch, token| {
+                let mut g = dispatch.publish_key_event(token, down)?;
+                let g2 = dispatch.publish_key_event(token, repeat)?;
+                g.dispatches.extend(g2.dispatches);
+                let g3 = dispatch.publish_key_event(token, up)?;
+                g.dispatches.extend(g3.dispatches);
+                Ok(g)
+            })
+            .map_err(|err| (err, false))?;
+        self.collect(&token, &gesture, ack_wait)
+            .map_err(|err| (err, true))
+    }
+
     /// Publish `text` as a real key stroke per character on the focused window
     /// (falling back to the newest live one) and collect every `FINISHED`
     /// reply.

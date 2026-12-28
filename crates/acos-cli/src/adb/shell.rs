@@ -888,8 +888,11 @@ fn input(shell: &mut Shell<'_>, args: &[&str]) -> Output {
                 .map(|()| Output::default())
                 .into()
         }
+        ["keyevent", "--longpress", keys @ ..] if !keys.is_empty() => {
+            keyevent(shell, keys, true)
+        }
         ["keyevent", keys @ ..] if !keys.is_empty() && !keys[0].starts_with('-') => {
-            keyevent(shell, keys)
+            keyevent(shell, keys, false)
         }
         _ => unsupported("input", args),
     }
@@ -928,7 +931,7 @@ fn touch(shell: &Shell<'_>, from: (f32, f32), to: (f32, f32), duration_ms: u64) 
     result.map(|()| Output::default()).into()
 }
 
-fn keyevent(shell: &Shell<'_>, keys: &[&str]) -> Output {
+fn keyevent(shell: &Shell<'_>, keys: &[&str], longpress: bool) -> Output {
     let mut codes = Vec::new();
     for key in keys {
         match keycode(key) {
@@ -940,10 +943,11 @@ fn keyevent(shell: &Shell<'_>, keys: &[&str]) -> Output {
         }
     }
     let id = shell.session_id();
+    let event_type = if longpress { "longpress" } else { "press" };
     let result = (|| {
         for code in codes {
             if code != KEYCODE_WAKEUP {
-                shell.engine.panel_key(&id, code, "press", 0, 0, None)?;
+                shell.engine.panel_key(&id, code, event_type, 0, 0, None)?;
             }
         }
         Ok::<(), String>(())

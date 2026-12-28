@@ -17030,6 +17030,13 @@ fn interactive_serve(
                 let now_ns = acos_services::input_channel::monotonic_nanos();
                 let key_wait = Duration::from_millis(250);
                 let res = match event_type {
+                    "longpress" => live.input.key_longpress_checked(
+                        code,
+                        meta_state,
+                        device_id,
+                        now_ns,
+                        key_wait,
+                    ),
                     "down" => live.input.key_event_checked(
                         acos_services::input_channel::KEY_ACTION_DOWN,
                         code,
