@@ -471,8 +471,11 @@ impl AppInfo {
                 Value::Int(0), // compatibleWidthLimitDp
                 Value::Int(0), // largestWidthLimitDp
                 Value::Cond {
-                    present: false,
-                    values: Vec::new(),
+                    present: true,
+                    values: vec![
+                        Value::Long(0x4121_7664_9172_527a),
+                        Value::Long(-5488_2192_4914_8527_255),
+                    ],
                 }, // storageUuid
                 Value::Str8(Some(self.source_dir.clone())), // scanSourceDir
                 Value::Str8(Some(self.public_source_dir.clone())), // scanPublicSourceDir
@@ -2726,8 +2729,8 @@ fn synthetic_system_record(package: &str, uid: i32, privileged: bool) -> Install
 fn synthetic_shell_record() -> InstalledPackage {
     let mut record = synthetic_system_record(SHELL_PACKAGE, crate::ams::SHELL_UID as i32, true);
     for app in [&mut record.app, &mut record.package.application] {
-        app.source_dir = "/system/framework/Shell.apk".into();
-        app.public_source_dir = "/system/framework/Shell.apk".into();
+        app.source_dir = PLATFORM_GUEST_APK.into();
+        app.public_source_dir = PLATFORM_GUEST_APK.into();
     }
     record.package.requested_permissions = crate::shell_permissions::SHELL_PERMISSIONS
         .iter()
@@ -6333,6 +6336,55 @@ mod tests {
                 .requested_permissions
                 .iter()
                 .any(|permission| permission == "android.permission.INTERACT_ACROSS_USERS_FULL")
+        );
+
+        let mut svc = PmsService::new(
+            std::sync::Arc::new(std::sync::Mutex::new(PmsState::new())),
+            crate::host::Wiring::default(),
+        );
+        let method = acos_aidl::lookup_by_name(
+            "android.content.pm.IPackageManager",
+            "getPackageInfo",
+        )
+        .expect("method");
+        let reply = svc
+            .call(
+                "android.content.pm.IPackageManager",
+                method,
+                &[
+                    Value::Str(Some(SHELL_PACKAGE.into())),
+                    Value::Long(0),
+                    Value::Int(0),
+                ],
+            )
+            .expect("getPackageInfo");
+        let Some(Value::TypedObject(info)) = reply.reply.first() else {
+            panic!("expected PackageInfo, got {reply:?}");
+        };
+        assert_eq!(info.class(), Some("android.content.pm.PackageInfo"));
+    }
+
+    #[test]
+    fn application_info_reports_the_default_storage_uuid_and_shell_resources() {
+        let state = PmsState::new();
+        let shell = state
+            .query_package(Some(SHELL_PACKAGE))
+            .expect("the shell package is a synthetic system package");
+        assert_eq!(shell.app.source_dir, PLATFORM_GUEST_APK);
+        assert_eq!(shell.app.public_source_dir, PLATFORM_GUEST_APK);
+        let parcel = shell.app.to_parcelable();
+        let fields = parcel.fields().expect("ordered fields");
+        assert!(
+            fields.iter().any(|field| matches!(
+                field,
+                Value::Cond { present: true, values }
+                    if values
+                        == &vec![
+                            Value::Long(0x4121_7664_9172_527a),
+                            Value::Long(-5488_2192_4914_8527_255),
+                        ]
+            )),
+            "storageUuid must carry StorageManager.UUID_DEFAULT: {fields:?}"
         );
     }
 

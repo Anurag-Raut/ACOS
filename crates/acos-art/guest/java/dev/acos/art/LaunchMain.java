@@ -876,6 +876,12 @@ public final class LaunchMain {
         int runtime = initAndroidRuntime(sPkg);
         if (runtime < 0) throw new IllegalStateException("initAndroidRuntime -> " + runtime);
         System.out.println("ACOSLAUNCH MARK android-runtime ready rc=" + runtime);
+        try {
+            android.system.Os.prctl(
+                    android.system.OsConstants.PR_SET_DUMPABLE, 0, 0, 0, 0);
+        } catch (Throwable t) {
+            System.out.println("ACOSLAUNCH WARN set-dumpable failed " + unwrap(t));
+        }
         if ("1".equals(System.getenv("ACOSLAUNCH_WAIT_FOR_DEBUGGER"))) {
             System.out.println("ACOSLAUNCH MARK wait-for-debugger");
             System.out.flush();
@@ -9040,7 +9046,9 @@ public final class LaunchMain {
         ai.publicSourceDir = sApk;
         set(ai, "scanSourceDir", sApk);
         set(ai, "scanPublicSourceDir", sApk);
-        ai.dataDir = "/data/app-data/" + sPkg;
+        ai.dataDir = "/data/user/0/" + sPkg;
+        ai.storageUuid = new java.util.UUID(
+                0x412176649172527aL, 0xb3d5edabb50a7d69L);
         // W17: the per-run extracted `lib/<abi>` tree (installd's
         // `nativeLibraryDir`); `LoadedApk` adds it to the class loader's
         // native search path. An empty directory is bound too, so the path
@@ -9106,7 +9114,7 @@ public final class LaunchMain {
         // does not ask for it is the software ViewRootImpl path, which is the
         // only drawing route a surface-less ACOS window can serve at all
         // (P4b.md §4).
-        set(ai, "deviceProtectedDataDir", "/data/app-data/.device-protected/" + sPkg);
+        set(ai, "deviceProtectedDataDir", "/data/user_de/0/" + sPkg);
         set(ai, "credentialProtectedDataDir", ai.dataDir);
         // K3d: the `<application>` `<meta-data>` `PackageParser` stores off to
         // the side (`Package.mAppMetaData`). `ActivityThread` hands

@@ -490,7 +490,7 @@ impl Props {
             ("ro.build.flavor", "acos_art-x86_64"),
             ("ro.debuggable", "1"),
             ("ro.secure", "0"),
-            ("ro.adb.secure", "0"),
+            ("ro.adb.secure", "1"),
             ("ro.product.cpu.abi", "x86_64"),
             ("ro.product.cpu.abilist", "x86_64"),
             ("ro.product.cpu.abilist64", "x86_64"),

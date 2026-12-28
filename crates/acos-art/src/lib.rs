@@ -2166,6 +2166,18 @@ impl<'a> Sandbox<'a> {
                 a.push("--bind".into());
                 a.push(app_data.clone().into());
                 a.push("/data/app-data".into());
+                a.push("--dir".into());
+                a.push("/data/cache".into());
+                a.push("--dir".into());
+                a.push("/data/user".into());
+                a.push("--symlink".into());
+                a.push("/data/app-data".into());
+                a.push("/data/user/0".into());
+                a.push("--dir".into());
+                a.push("/data/user_de".into());
+                a.push("--symlink".into());
+                a.push("/data/app-data/.device-protected".into());
+                a.push("/data/user_de/0".into());
                 if self.seccomp_guest || zygote_session_launcher {
                     let package = process_package.clone().ok_or_else(|| {
                         Error::Layout(
@@ -2270,7 +2282,7 @@ impl<'a> Sandbox<'a> {
         a.push("--ro-bind".into());
         a.push("/sys".into());
         a.push("/sys".into());
-        let mut fixed_dirs = vec!["/vendor", "/product", "/system_ext"];
+        let mut fixed_dirs = vec!["/vendor", "/product", "/system_ext", "/cache"];
         if run_root.is_none() {
             // Present only in the shared-tree layout; a run gets /data/tmp from
             // its own root instead (`--dir` over a bind would be redundant).
@@ -4382,6 +4394,24 @@ mod tests {
         assert!(
             !has_pair(&argv, "--bind", &view, "/storage/emulated/0"),
             "the volume parent must be read-only: {argv:?}"
+        );
+        assert!(
+            has_pair(&argv, "--symlink", "/data/app-data", "/data/user/0"),
+            "the CE package path must resolve to app-data: {argv:?}"
+        );
+        assert!(
+            has_pair(
+                &argv,
+                "--symlink",
+                "/data/app-data/.device-protected",
+                "/data/user_de/0"
+            ),
+            "the DE package path must resolve to app-data: {argv:?}"
+        );
+        assert!(
+            argv.windows(2)
+                .any(|pair| pair[0] == "--dir" && pair[1] == "/data/cache"),
+            "the download cache directory must exist: {argv:?}"
         );
         let parent = crate::session_data::storage_root_for(&app_data);
         let sibling_view = sibling.view_root.to_string_lossy().to_string();
