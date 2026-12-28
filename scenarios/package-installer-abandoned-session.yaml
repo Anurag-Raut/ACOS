@@ -1,0 +1,44 @@
+version: 1
+name: package-installer-abandoned-session
+app: fixtures/build/apps/pkg-installer-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+animations: off
+services:
+  - id: system.permissions
+    profile: real
+  - id: system.settings
+    profile: real
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets: {memory_mib: 1536, wall_ms: 240000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.pkginstallerprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {exact: "Abandon Session"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Abandon Session"}}
+  - wait_for:
+      selector: {text: {contains: "ABANDONED sid=1 infoNull=true"}}
+      timeout_ms: 20000
+  - assert_log:
+      tag: PkgProbe
+      patterns:
+        - "ABANDONED sid=1 infoNull=true"
+        - "CALLBACK finished:1:false"
+      timeout_ms: 5000
+  - tap:
+      selector: {text: {exact: "Install v1"}}
+  - wait_for:
+      selector: {text: {contains: "allowed to install unknown apps"}}
+      timeout_ms: 20000
+  - capture: {name: after_abandon_new_session}

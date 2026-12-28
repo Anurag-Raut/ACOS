@@ -1,0 +1,72 @@
+version: 1
+name: package-installer-wrong-key
+app: fixtures/build/apps/pkg-installer-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+animations: off
+services:
+  - id: system.permissions
+    profile: real
+  - id: system.settings
+    profile: real
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets: {memory_mib: 1536, wall_ms: 240000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.pkginstallerprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {exact: "Install v1"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Install v1"}}
+  - wait_for:
+      selector: {text: {contains: "allowed to install unknown apps"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Settings"}}
+  - wait_for:
+      selector: {id: settings_unknown_sources_switch}
+      timeout_ms: 20000
+  - assert_state:
+      selector: {id: settings_unknown_sources_switch}
+      checked: false
+  - tap:
+      selector: {id: settings_unknown_sources_switch}
+  - assert_state:
+      selector: {id: settings_unknown_sources_switch}
+      checked: true
+  - wait_for:
+      selector: {text: {exact: "Install"}}
+      timeout_ms: 15000
+  - tap:
+      selector: {text: {exact: "Install"}}
+  - wait_for:
+      selector: {text: {contains: "INSTALL_STATUS=0"}}
+      timeout_ms: 30000
+  - tap:
+      selector: {text: {exact: "Install Wrong Key"}}
+  - wait_for:
+      selector: {text: {contains: "INSTALL_STATUS=5"}}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {text: {contains: "INSTALL_STATUS=5"}}
+      text: {contains: "INSTALL_STATUS=5 legacy=-7 pkg=dev.acos.fixtures.pkgtarget"}
+  - assert_log:
+      tag: PkgProbe
+      patterns:
+        - "CALLBACK finished:2:false"
+        - "RESULT action=dev.acos.fixtures.pkginstallerprobe.INSTALL_RESULT status=5 legacy=-7 sid=2 pkg=dev.acos.fixtures.pkgtarget msg=INSTALL_FAILED_UPDATE_INCOMPATIBLE: Package dev.acos.fixtures.pkgtarget signatures do not match previously installed version"
+      timeout_ms: 5000
+  - tap:
+      selector: {text: {exact: "Check State"}}
+  - wait_for:
+      selector: {text: {contains: "STATE canInstall=true target=INSTALLED code=1"}}
+      timeout_ms: 10000
