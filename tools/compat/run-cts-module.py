@@ -74,10 +74,13 @@ def run_acos(args):
     cmd = [
         str(REPO / "tools/guard/guarded.sh"), "--mem", args.memory, "--time", str(args.timeout + 50), "--",
         args.acos, "test", "--json", "--test", args.apk,
-        "-e", "package", args.package,
         "--timeout", str(args.timeout),
         "--artifacts", str(artifacts),
     ]
+    if args.classes:
+        cmd += ["-e", "class", ",".join(args.classes)]
+    else:
+        cmd += ["-e", "package", args.package]
     if args.app:
         cmd += ["--app", args.app]
     if args.runner:
@@ -149,10 +152,11 @@ def run_emulator(args):
             (artifacts / "result.json").write_text(json.dumps(result, indent=2) + "\n")
             return result
     runner = args.runner or f"{args.package}/androidx.test.runner.AndroidJUnitRunner"
+    selector = ["-e", "class", ",".join(args.classes)] if args.classes else ["-e", "package", args.package]
     started = time.time()
     try:
         rc, stdout, stderr = adb(
-            ["shell", "am", "instrument", "-w", "-r", "-e", "package", args.package, runner],
+            ["shell", "am", "instrument", "-w", "-r"] + selector + [runner],
             args.adb_port, args.serial, args.timeout + 30)
     except subprocess.TimeoutExpired as exc:
         stdout = (exc.stdout or b"").decode("utf-8", "replace")
@@ -184,6 +188,7 @@ def main():
     parser.add_argument("--apk", required=True)
     parser.add_argument("--app")
     parser.add_argument("--package", required=True)
+    parser.add_argument("--class", dest="classes", action="append", default=[])
     parser.add_argument("--runner")
     parser.add_argument("--extra-apk", action="append", default=[])
     parser.add_argument("--timeout", type=int, default=570)

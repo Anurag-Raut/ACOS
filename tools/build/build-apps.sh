@@ -571,6 +571,8 @@ if [ -n "${ACOS_APP_ONLY:-}" ]; then
             "$ROOT/tools/build/build-appcompat-probe.sh"
         elif [ "$app" = "compose-layer-probe" ]; then
             "$ROOT/tools/build/build-compose-layer-probe.sh"
+        elif [ "$app" = "compose-instrumented" ]; then
+            "$ROOT/tools/build/build-compose-instrumented.sh"
         elif [ "$app" = "time-probe" ]; then
             build_time_probe
         elif [ "$app" = "split-lab" ]; then
@@ -783,6 +785,13 @@ elif [ -z "${ACOS_BUILD_ONLY:-}" ] && [ -d "$ROOT/.cache/maven-compose" ]; then
     "$ROOT/tools/build/build-compose-layer-probe.sh"
 elif [ -z "${ACOS_BUILD_ONLY:-}" ]; then
     echo "build-apps: skipping compose-layer-probe (.cache/maven-compose not present; run tools/build/build-compose-layer-probe.sh)"
+fi
+if [ "${ACOS_BUILD_ONLY:-}" = "compose-instrumented" ]; then
+    "$ROOT/tools/build/build-compose-instrumented.sh"
+elif [ -z "${ACOS_BUILD_ONLY:-}" ] && [ -d "$ROOT/.cache/maven-compose-instrumented" ]; then
+    "$ROOT/tools/build/build-compose-instrumented.sh"
+elif [ -z "${ACOS_BUILD_ONLY:-}" ]; then
+    echo "build-apps: skipping compose-instrumented (.cache/maven-compose-instrumented not present; run tools/build/build-compose-instrumented.sh)"
 fi
 # MPROC4: the two-process pair (proc-a starts/binds components of proc-b).
 build_apk proc-a

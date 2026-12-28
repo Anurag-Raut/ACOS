@@ -294,14 +294,31 @@ adb shell am instrument -w -r \
   dev.acos.fixtures.testlab.test/androidx.test.runner.AndroidJUnitRunner
 ```
 
-Status: **NOT RUN**. Host live runs were blocked by the live-run gate.
 `am instrument` needs `-w`, does not implement protobuf output (`-m`, `-f`) or
-runtime profiling (`-p`), and refuses those options by name. UiAutomation and
-UiAutomator are
-refused by the Session Controller with `UNSUPPORTED_ANDROID_API`; ActivityScenario,
-Espresso, and Instrumentation input work without them. The Compose test rule
-was not built because the local dependency cache has no `ui-test-junit4` or
-`ui-test-manifest`.
+runtime profiling (`-p`), and refuses those options by name.
+
+UiAutomation is served by the Session Controller for the test process: the
+`IUiAutomationConnection` lifecycle (`connect`, `disconnect`, `shutdown`),
+accessibility tree/windows/events, input injection, screenshots, shell
+commands (`executeShellCommand`, `executeShellCommandRw`, `executeShellCommandRwe`),
+rotation, animation scales, runtime permission grant/revoke for installed
+packages, and `adoptShellPermissionIdentity`. The test process gets no
+permissions beyond the shell emulator identity; non-instrumented apps cannot
+connect. `getWindowContentFrameStats` and `clearWindowContentFrameStats` answer
+`UNSUPPORTED_ANDROID_API`; the animation frame stats methods return an empty
+stats object.
+
+`UiAutomator`, `GrantPermissionRule`, ActivityScenario, Espresso and Compose
+`ui-test` work on this seam. The Compose fixture comes from
+`tools/build/build-compose-instrumented.sh`:
+
+```bash
+tools/build/build-compose-instrumented.sh
+acos test --json --app fixtures/build/apps/compose-instrumented.apk \
+  --test fixtures/build/apps/compose-instrumented-android-test.apk \
+  --artifacts out/compose --timeout 240 \
+  -e class dev.acos.fixtures.composeinstrumented.ComposeUiTest
+```
 
 ## Extension points
 

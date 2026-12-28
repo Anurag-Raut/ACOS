@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use acos_apk::manifest::Manifest;
 use acos_services::ams::ManifestDb;
@@ -14,8 +15,7 @@ use acos_services::permissions::PermissionStore;
 use serde_json::json;
 
 use super::shell::{Output, Shell};
-use super::{am, files, Device};
-use crate::engine::serve::ServeEngine;
+use super::{am, files, AdbBackend, Device};
 
 /// The device's API level.
 const SDK: u32 = 34;
@@ -159,10 +159,10 @@ impl Device {
 
     /// Stop the running app and keep its log and data. `false` when none ran.
     pub(super) fn stop_guest(&self) -> Result<bool, String> {
-        let engine = self.engine()?;
+        let engine = self.backend()?;
         let id = self.session_id();
         self.keep_granted_permissions(&engine, &id);
-        let Some((token, log)) = engine.park_guest(&id) else {
+        let Some((token, log)) = engine.park_guest(&id)? else {
             return Ok(false);
         };
         self.state().log.archive(&token, log);
@@ -171,13 +171,14 @@ impl Device {
 
     /// Carry the runtime permissions that were granted while the app ran (its
     /// permission dialog, an agent) over to the next launch, as a device does.
-    fn keep_granted_permissions(&self, engine: &ServeEngine, id: &str) {
-        let Ok(table) = engine.with_guest(id, |session| {
-            session.service_op(json!({
+    fn keep_granted_permissions(&self, engine: &Arc<dyn AdbBackend>, id: &str) {
+        let Ok(table) = engine.service_op(
+            id,
+            json!({
                 "op": "ctl", "id": acos_services::modules::permissions::MODULE_ID,
                 "ctl_op": "state",
-            }))
-        }) else {
+            }),
+        ) else {
             return;
         };
         let granted: Vec<&str> = table["permissions"]
@@ -203,7 +204,7 @@ impl Device {
 
     /// Whether the running guest was started with `package` installed.
     pub(super) fn runs(&self, package: &str) -> Result<bool, String> {
-        let engine = self.engine()?;
+        let engine = self.backend()?;
         let id = self.session_id();
         let Some(guest) = engine.guest_view(&id) else {
             return Ok(false);
@@ -235,7 +236,7 @@ impl Device {
     /// view of shared storage.
     pub(super) fn data_dirs(&self, package: &str) -> Result<[PathBuf; 2], String> {
         acos_art::session_data::validate_package_name(package).map_err(|e| e.to_string())?;
-        let data = self.engine()?.adb_data_dir(&self.session_id())?;
+        let data = self.backend()?.data_dir(&self.session_id())?;
         let storage = acos_art::session_data::storage_root_for(&data);
         Ok([data.join(package), storage.join(package)])
     }
@@ -983,7 +984,7 @@ fn uninstall(shell: &mut Shell<'_>, args: &[&str]) -> Output {
 /// Delete a package's private data and its directories on shared storage. The
 /// whole storage view goes with an uninstall: no other package can see it.
 fn remove_data(device: &Device, name: &str, uninstall: bool) -> Result<(), String> {
-    if !device.engine()?.has_adb_data(&device.session_id()) {
+    if !device.backend()?.has_data(&device.session_id()) {
         return Ok(());
     }
     let [data, storage] = device.data_dirs(name)?;
@@ -1134,12 +1135,13 @@ fn set_permission(shell: &mut Shell<'_>, args: &[&str], grant: bool) -> Output {
         let set = if grant {
             shell
                 .engine
-                .with_guest(&shell.session_id(), |session| {
-                    session.service_op(json!({
+                .service_op(
+                    &shell.session_id(),
+                    json!({
                         "op": "ctl", "id": acos_services::modules::permissions::MODULE_ID,
                         "ctl_op": "grant", "args": {"permission": permission},
-                    }))
-                })
+                    }),
+                )
                 .map(|_| ())
         } else {
             device.stop_guest().map(|_| ())

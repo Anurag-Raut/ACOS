@@ -1,6 +1,7 @@
 package dev.acos.fixtures.testlab;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.os.Bundle;
 import android.widget.EditText;
 import android.widget.LinearLayout;
@@ -26,5 +27,11 @@ public final class MainActivity extends Activity {
         findViewById(R.id.greet).setOnClickListener(
                 view -> result.setText(Greeter.greet(name.getText().toString())));
         findViewById(R.id.finish).setOnClickListener(view -> result.setText("Finished"));
+        findViewById(R.id.dialog).setOnClickListener(
+                view -> new AlertDialog.Builder(this)
+                        .setTitle(R.string.dialog_title)
+                        .setMessage(R.string.dialog_message)
+                        .setPositiveButton(R.string.dialog_ok, null)
+                        .show());
     }
 }

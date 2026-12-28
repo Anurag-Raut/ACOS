@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use super::shell::{Output, Shell};
 use super::wire::Stream;
-use super::Device;
-use crate::engine::serve::{ServeEngine, NO_APP};
+use super::{AdbBackend, Device};
+use crate::engine::serve::NO_APP;
 
 const MAX_CAT_BYTES: u64 = 64 * 1024 * 1024;
 const SYNC_DATA_MAX: usize = 64 * 1024;
@@ -376,7 +376,7 @@ pub(super) fn components(raw: &str) -> Result<Vec<String>, String> {
 
 fn resolve(
     device: &Arc<Device>,
-    engine: &ServeEngine,
+    engine: &Arc<dyn AdbBackend>,
     id: &str,
     raw: &str,
     private: Option<&str>,
@@ -1149,7 +1149,7 @@ fn sync_okay(stream: &mut Stream) -> io::Result<()> {
 
 /// The sync v1 service: `STAT`, `LIST`, `SEND`, `RECV` and `QUIT`.
 pub(super) fn sync(device: &Arc<Device>, stream: &mut Stream) -> io::Result<()> {
-    let engine = match device.engine() {
+    let engine = match device.backend() {
         Ok(engine) => engine,
         Err(error) => {
             let _ = sync_fail(stream, &error);
@@ -1207,7 +1207,7 @@ pub(super) fn sync(device: &Arc<Device>, stream: &mut Stream) -> io::Result<()> 
 fn sync_lstat(
     stream: &mut Stream,
     device: &Arc<Device>,
-    engine: &ServeEngine,
+    engine: &Arc<dyn AdbBackend>,
     id: &str,
     path: &str,
 ) -> io::Result<()> {
@@ -1229,7 +1229,7 @@ fn sync_lstat(
 fn sync_list(
     stream: &mut Stream,
     device: &Arc<Device>,
-    engine: &ServeEngine,
+    engine: &Arc<dyn AdbBackend>,
     id: &str,
     path: &str,
 ) -> io::Result<bool> {
@@ -1275,7 +1275,7 @@ pub(super) fn sync_send_spec(spec: &str) -> Option<(&str, u32)> {
 fn sync_send(
     stream: &mut Stream,
     device: &Arc<Device>,
-    engine: &ServeEngine,
+    engine: &Arc<dyn AdbBackend>,
     id: &str,
     spec: &str,
 ) -> io::Result<()> {
@@ -1346,7 +1346,7 @@ fn sync_send(
 fn sync_recv(
     stream: &mut Stream,
     device: &Arc<Device>,
-    engine: &ServeEngine,
+    engine: &Arc<dyn AdbBackend>,
     id: &str,
     path: &str,
 ) -> io::Result<bool> {

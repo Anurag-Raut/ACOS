@@ -1409,6 +1409,44 @@ impl SurfaceState {
         }
     }
 
+    /// Capture the newest visible buffer of `root` or one of its descendants.
+    ///
+    /// A window's `SurfaceControl` usually has no buffer of its own: the BLAST
+    /// child layer it parents holds the drawn pixels.
+    pub fn capture_window_layer(
+        &self,
+        root: BinderId,
+    ) -> Result<FrameCapture, CompositeError> {
+        let mut queue = vec![root.0];
+        let mut seen = std::collections::HashSet::new();
+        let mut chosen: Option<&LayerRecord> = None;
+        let mut index = 0;
+        while index < queue.len() && seen.len() < MAX_COMPOSITE_LAYERS {
+            let handle = queue[index];
+            index += 1;
+            if !seen.insert(handle) {
+                continue;
+            }
+            let Some(record) = self.layers.get(&handle) else {
+                continue;
+            };
+            for child in self.layers.values() {
+                if child.parent == Some(record.handle) {
+                    queue.push(child.handle.0);
+                }
+            }
+            if record.hidden || record.latest.is_none() {
+                continue;
+            }
+            if chosen.map_or(true, |best| record.latest_generation > best.latest_generation) {
+                chosen = Some(record);
+            }
+        }
+        let record = chosen.ok_or(CompositeError::NoFrame)?;
+        let buffer = record.latest.as_ref().ok_or(CompositeError::NoFrame)?;
+        Self::capture_layer(record, buffer, self.composite_revision)
+    }
+
     /// The frame the app shows: **every visible layer in z-order**, composited.
     ///
     /// W35 replaces the W10/W32 "newest buffer of one layer" rule. A dialog,
@@ -1930,6 +1968,44 @@ impl SurfaceState {
         self.layers
             .values()
             .any(|layer| layer.placement.is_some_and(|placement| placement.secure) && !layer.hidden)
+    }
+
+    /// `true` when `root`, an ancestor, or a descendant layer is a visible
+    /// `FLAG_SECURE` window layer.
+    #[must_use]
+    pub fn layer_is_secure(&self, root: BinderId) -> bool {
+        let secure = |record: &LayerRecord| {
+            record.placement.is_some_and(|placement| placement.secure) && !record.hidden
+        };
+        let mut current = Some(root);
+        for _ in 0..8 {
+            let Some(record) = current.and_then(|handle| self.layers.get(&handle.0)) else {
+                break;
+            };
+            if secure(record) {
+                return true;
+            }
+            current = record.parent;
+        }
+        let mut queue = vec![root.0];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(handle) = queue.pop() {
+            if !seen.insert(handle) {
+                continue;
+            }
+            let Some(record) = self.layers.get(&handle) else {
+                continue;
+            };
+            if secure(record) {
+                return true;
+            }
+            for child in self.layers.values() {
+                if child.parent == Some(record.handle) {
+                    queue.push(child.handle.0);
+                }
+            }
+        }
+        false
     }
 
     /// The status bar chrome bits of `layer` or its nearest ancestor window

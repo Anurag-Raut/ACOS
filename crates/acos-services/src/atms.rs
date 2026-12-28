@@ -2669,6 +2669,29 @@ impl AtmsState {
         self.stage_orientation_target_resolved(token, requested, rotation);
     }
 
+    /// `UiAutomationConnection.setRotation`: update the user rotation state
+    /// (`Some(rotation)` locks rotation to it, `None` unfreezes) and stage the
+    /// top live activity's resolved target into the shared launcher queue.
+    pub fn apply_automation_rotation(&mut self, rotation: Option<u8>) {
+        match rotation {
+            Some(rotation) => {
+                self.accelerometer_rotation = false;
+                self.user_rotation = rotation % 4;
+            }
+            None => {
+                self.accelerometer_rotation = true;
+            }
+        }
+        self.recompute_orientation_for_top();
+        let pending = std::mem::take(&mut self.pending_orientation_targets);
+        if !pending.is_empty() {
+            self.orientation_targets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(pending);
+        }
+    }
+
     /// `IActivityClientController.setRequestedOrientation(IBinder token, int)`.
     ///
     /// Validates the caller identity and the API 34 constant, saves the
@@ -6809,6 +6832,68 @@ pub(crate) struct BroadcastCandidates {
     pub waiting: Vec<crate::ams::PendingManifestReceiver>,
 }
 
+impl AtmsState {
+    /// Host-initiated HOME launch (`ACTION_MAIN` + `CATEGORY_HOME`): starts the
+    /// installed HOME activity, pauses a displaced foreground activity with
+    /// `userLeaving=true`, and queues the pending resumes.
+    pub fn launch_home(&mut self) -> Result<i32> {
+        let intent = crate::ams::IntentFacts {
+            action: Some("android.intent.action.MAIN".into()),
+            categories: vec!["android.intent.category.HOME".into()],
+            ..Default::default()
+        };
+        let home_component = self.ams.manifests.resolve_activity(&intent).ok();
+        let top = self.foreground_activity_index();
+        let code = self
+            .ams
+            .start_activity_from_host(&intent, 0x1020_0000, 0, 0)?;
+        self.home_leave_target = None;
+        let top_displaced = top.filter(|index| {
+            let record = &self.activities[*index];
+            if record.finished
+                || !matches!(
+                    record.lifecycle,
+                    ActivityLifecycle::Resumed | ActivityLifecycle::Started
+                )
+            {
+                return false;
+            }
+            !home_component.as_ref().is_some_and(|home| {
+                self.package_for_activity(record) == home.package
+                    && record.activity == home.class
+            })
+        });
+        let mut auto_entered = false;
+        if let Some(index) = top_displaced {
+            let token = self.activities[index].token;
+            let auto_enter = (self.activities[index].resumed
+                || self.activities[index].lifecycle == ActivityLifecycle::Resumed)
+                && self.can_auto_enter_pip(index, token);
+            if auto_enter {
+                let params = self
+                    .pip
+                    .params
+                    .get(&token)
+                    .cloned()
+                    .unwrap_or_else(PipParams::empty);
+                auto_entered =
+                    self.pin_activity_in_picture_in_picture(index, token, &params, true, true)?;
+            }
+            if !auto_entered
+                && !self
+                    .pip
+                    .pinned
+                    .as_ref()
+                    .is_some_and(|pinned| pinned.token == token)
+            {
+                self.home_leave_target = Some(token);
+            }
+        }
+        self.enqueue_pending_resumes();
+        Ok(code)
+    }
+}
+
 /// `IActivityManager` / `IActivityTaskManager` / `IActivityClientController`.
 pub struct AtmsService {
     interface: AtmsInterface,
@@ -7087,64 +7172,9 @@ impl AtmsService {
     /// `onPictureInPictureRequested` may enter PiP, then stops normally.
     /// Fails honestly (`IllegalState`) when no HOME activity is installed.
     pub fn launch_home(&mut self) -> Result<i32> {
-        let mut state = self.state.lock().unwrap();
-        let intent = crate::ams::IntentFacts {
-            action: Some("android.intent.action.MAIN".into()),
-            categories: vec!["android.intent.category.HOME".into()],
-            ..Default::default()
-        };
-        let home_component = state.ams.manifests.resolve_activity(&intent).ok();
-        let top = state.foreground_activity_index();
-        // Start HOME first so a missing HOME handler fails before any PiP
-        // mutation. The launch is asynchronous; the old top is still foreground
-        // in ATMS until HOME reports `activityResumed`.
-        let code = state
-            .ams
-            .start_activity_from_host(&intent, 0x1020_0000, 0, 0)?;
-        state.home_leave_target = None;
-        let top_displaced = top.filter(|index| {
-            let record = &state.activities[*index];
-            if record.finished
-                || !matches!(
-                    record.lifecycle,
-                    ActivityLifecycle::Resumed | ActivityLifecycle::Started
-                )
-            {
-                return false;
-            }
-            !home_component.as_ref().is_some_and(|home| {
-                state.package_for_activity(record) == home.package
-                    && record.activity == home.class
-            })
-        });
-        let mut auto_entered = false;
-        if let Some(index) = top_displaced {
-            let token = state.activities[index].token;
-            let auto_enter = (state.activities[index].resumed
-                || state.activities[index].lifecycle == ActivityLifecycle::Resumed)
-                && state.can_auto_enter_pip(index, token);
-            if auto_enter {
-                let params = state
-                    .pip
-                    .params
-                    .get(&token)
-                    .cloned()
-                    .unwrap_or_else(PipParams::empty);
-                auto_entered =
-                    state.pin_activity_in_picture_in_picture(index, token, &params, true, true)?;
-            }
-            if !auto_entered
-                && !state
-                    .pip
-                    .pinned
-                    .as_ref()
-                    .is_some_and(|pinned| pinned.token == token)
-            {
-                state.home_leave_target = Some(token);
-            }
-        }
-        state.enqueue_pending_resumes();
-        Ok(code)
+        let state = self.shared_state();
+        let mut state = state.lock().unwrap();
+        state.launch_home()
     }
 
     /// Whether any installed activity resolves `ACTION_MAIN` + `CATEGORY_HOME`.

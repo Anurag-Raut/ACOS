@@ -148,6 +148,19 @@ evidence on disk: `verdict.json`, `steps/NN-*.json` and the referenced frames â€
 and `expect_change: true` on the taps whose point is to change the screen is
 what makes the pass mean something.
 
+**Run instrumented tests.** `acos test` installs the app APK and its androidTest
+APK in a fresh Session and runs the runner through the stock framework:
+`acos test --json --app fixtures/build/apps/testlab.apk --test fixtures/build/apps/testlab-android-test.apk --artifacts out/testlab --timeout 240 -e class dev.acos.fixtures.testlab.UiAutomationTest`.
+It reports one record per test, the counts, the outcome and the raw
+`am instrument -w -r` text; a crash, a time limit, zero tests or a missing
+result is never a pass. Use `-e class <class>[#<method>]` to select tests and
+`--extra-apk` to install helper APKs. UiAutomation, UiAutomator,
+`GrantPermissionRule`, Espresso, ActivityScenario and Compose `ui-test` work
+(see `docs/ADB.md`); unimplemented UiAutomation methods fail with
+`UNSUPPORTED_ANDROID_API` instead of returning a fake result. The Compose
+fixture builds with `tools/build/build-compose-instrumented.sh`. `UiDevice.pressHome`
+needs the guest launcher: pass `--service system.launcher:real`.
+
 **Launch arguments.** Paths must be **absolute**: the server's cwd is not your
 shell's, and a relative path is `INVALID_ARGUMENT` with
 `details.resolved_path`. Each launch rung carries `ms`, and `acos_launch` gives
@@ -665,6 +678,7 @@ acos session files shared-rm Download/report.txt --json
 acos session reload --session s_cli --apk fixtures/build/apps/hot-reload-body.apk --json   # new build, same process
 acos session reset --json
 acos session destroy --json
+acos test --json --app fixtures/build/apps/testlab.apk --test fixtures/build/apps/testlab-android-test.apk --artifacts out/testlab --timeout 240 -e class dev.acos.fixtures.testlab.UiAutomationTest
 acos verify scenarios/counter.yaml --artifacts out/counter --json
 acos verify scenarios/counter.yaml --artifacts out/counter --overwrite --json  # replace a prior run's evidence
 acos verify scenarios/form-validation.yaml --engine art --json
