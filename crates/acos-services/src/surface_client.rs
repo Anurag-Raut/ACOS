@@ -1320,19 +1320,12 @@ impl SurfaceState {
         layers.into_iter().nth(replaced)
     }
 
-    /// The newest UI layer from `replaced` on that already holds a buffer.
+    /// The newest UI layer of the window that already holds a buffer.
     #[must_use]
-    pub fn window_surface_drawn_layer(
-        &self,
-        root: BinderId,
-        replaced: usize,
-    ) -> Option<&LayerRecord> {
+    pub fn window_surface_drawn_layer(&self, root: BinderId) -> Option<&LayerRecord> {
         let mut layers: Vec<_> = self.window_ui_layers(root).collect();
         layers.sort_by_key(|layer| std::cmp::Reverse(layer.layer_id));
-        layers
-            .into_iter()
-            .skip(replaced)
-            .find(|layer| layer.latest.is_some())
+        layers.into_iter().find(|layer| layer.latest.is_some())
     }
 
     /// C1's monotonic buffer store counter (0 = no frame has landed yet).

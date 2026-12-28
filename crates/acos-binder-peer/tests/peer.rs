@@ -8,7 +8,7 @@ use acos_binder_peer::{
 use acos_parcel::{BinderId, Parcel};
 use acos_services::codec;
 use acos_services::value::{Parcelable, Value};
-use acos_services::{ServiceError, ServiceHost};
+use acos_services::{ServiceError, ServiceHost, UnsupportedNote};
 
 /// Build a request frame the way the driver delivers one: binder arguments a
 /// Java process wrote arrive as `BINDER_TYPE_HANDLE(W)`, and the Java id is
@@ -191,55 +191,25 @@ fn soft_unsupported_note_is_logged_as_an_unsupported_record() {
     ));
     let _ = std::fs::remove_file(&path);
     let mut host = ServiceHost::standard();
+    host.extend_unsupported_notes(vec![UnsupportedNote {
+        interface: "android.view.IWindowSession".into(),
+        code: 12,
+        method: "performDrag".into(),
+        message: "a soft note".into(),
+    }]);
     let window = host
         .binder_for_descriptor("android.view.IWindowManager")
         .expect("window manager");
-    let mut open = Parcel::new();
-    open.write_interface_token("android.view.IWindowManager")
-        .unwrap();
-    open.write_strong_binder_opt(None);
-    open.set_data_position(0);
-    let mut open_reply = Parcel::new();
-    host.transact(window, 4, &mut open, &mut open_reply, 0)
-        .expect("openSession");
-    host.install_pending_nodes();
-    open_reply.set_data_position(0);
-    assert_eq!(
-        open_reply.read_int32().expect("exception"),
-        acos_services::exception::NO_EXCEPTION
-    );
-    let session = open_reply
-        .read_strong_binder()
-        .expect("session binder")
-        .expect("non-null session");
     let mut peer = Peer::with_host(host, Some(path.clone()));
-    let mut data = Parcel::new();
-    data.write_interface_token("android.view.IWindowSession")
-        .unwrap();
-    data.write_strong_binder_opt(Some(BinderId(0x6001)));
-    data.write_int32(0);
-    data.write_int32(0);
-    data.write_int32(0);
-    for _ in 0..4 {
-        data.write_float(0.0);
-    }
-    data.set_data_position(0);
-    let req = Frame {
-        ty: F_REQ,
-        seq: 13,
-        code: 12,
-        flags: 0,
-        target: NODE_TAG | session.0,
-        data: data.marshall(),
-        offs: vec![],
-        fds: vec![],
-        sender_pid: 0,
-        sender_euid: 0,
-    };
-    let (mut reply, _) = read_reply(&mut peer, req);
+    let request = request(
+        NODE_TAG | window.0,
+        "android.view.IWindowManager",
+        "isRotationFrozen",
+        &[],
+        0,
+    );
+    let (reply, _) = read_reply(&mut peer, request);
     assert_eq!(exception_code(&reply), 0);
-    reply.set_data_position(4);
-    assert_eq!(reply.read_strong_binder().expect("drag token"), None);
     assert_eq!(peer.unsupported.len(), 1);
     let record = &peer.unsupported[0];
     assert_eq!(record.descriptor, "android.view.IWindowSession");

@@ -2403,6 +2403,15 @@
           ],
           "description": "Gesture start (finger down), in display pixels."
         },
+        "hold_ms": {
+          "description": "Hold the finger down at `from` for this many milliseconds before moving. A long hold lets the app's long-press handler start a drag.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "settle": {
           "anyOf": [
             {

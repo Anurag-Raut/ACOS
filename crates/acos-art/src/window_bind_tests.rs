@@ -810,6 +810,25 @@ fn a_replaced_surface_without_a_redraw_keeps_the_last_frame() {
 }
 
 #[test]
+fn a_replaced_surface_on_the_same_layer_keeps_the_last_frame() {
+    for mode in BOTH {
+        let mut s = Scene::new();
+        let app = s.session(0);
+        let mut a = s.first_screen(app);
+        let tap = s.act();
+        s.draw(&mut a);
+        a.replaced = 1;
+        s.sample(0, "same layer", &[&a]);
+        s.binds(mode, &tap, "same layer");
+
+        let next = s.act();
+        a.queued += 1;
+        s.sample(0, "newer draw not stored", &[&a]);
+        s.blocked(mode, &next, WINDOW_FRAME_BEHIND);
+    }
+}
+
+#[test]
 fn a_window_without_a_recorded_draw_binds_its_newest_drawn_ui_layer() {
     for mode in BOTH {
         let mut s = Scene::new();
