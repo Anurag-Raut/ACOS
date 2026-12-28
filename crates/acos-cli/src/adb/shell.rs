@@ -994,6 +994,28 @@ fn wm(shell: &mut Shell<'_>, args: &[&str]) -> Output {
         ["size", ..] => Err("acos: the display size is fixed when a session starts; use \
                              `acos_launch {display}`"
             .into()),
+        ["get-ignore-orientation-request"]
+        | ["get-ignore-orientation-request", "-d", "0"]
+        | ["get-ignore-orientation-request", "--display", "0"] => {
+            let ignored = shell.device.state().ignore_orientation_request;
+            Ok(Output::ok(format!(
+                "ignoreOrientationRequest {ignored} for displayId=0\n"
+            )))
+        }
+        ["set-ignore-orientation-request", value]
+        | ["set-ignore-orientation-request", "-d", "0", value]
+        | ["set-ignore-orientation-request", "--display", "0", value] => match *value {
+            "true" | "1" => {
+                shell.device.state().ignore_orientation_request = true;
+                Ok(Output::default())
+            }
+            "false" | "0" => {
+                shell.device.state().ignore_orientation_request = false;
+                Ok(Output::default())
+            }
+            _ => Err(format!("Error: bad boolean {value}")),
+        },
+        ["dismiss-keyguard"] => Ok(Output::default()),
         _ => return unsupported("wm", args),
     };
     result.into()

@@ -140,6 +140,7 @@ struct DeviceState {
     animations: Option<&'static str>,
     /// The density of the guest with this token before `wm density <n>`.
     density: Option<(String, u32)>,
+    ignore_orientation_request: bool,
     /// Generation of the launch currently in flight in the background.
     pending_launch: Option<u64>,
     next_launch_generation: u64,
