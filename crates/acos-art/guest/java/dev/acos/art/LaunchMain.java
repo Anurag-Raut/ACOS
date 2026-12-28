@@ -858,8 +858,40 @@ public final class LaunchMain {
         });
     }
 
+    private static void initSystemFontMapSharedMemory() {
+        try {
+            Class<?> tf = android.graphics.Typeface.class;
+            java.lang.reflect.Field shmField = tf.getDeclaredField("sSystemFontMapSharedMemory");
+            shmField.setAccessible(true);
+            if (shmField.get(null) != null) {
+                return;
+            }
+            Method loadPreinstalled = tf.getDeclaredMethod("loadPreinstalledSystemFontMap");
+            loadPreinstalled.setAccessible(true);
+            loadPreinstalled.invoke(null);
+            Method getMap = tf.getDeclaredMethod("getSystemFontMap");
+            getMap.setAccessible(true);
+            Object map = getMap.invoke(null);
+            if (!(map instanceof java.util.Map) || ((java.util.Map<?, ?>) map).isEmpty()) {
+                return;
+            }
+            Method serialize = tf.getDeclaredMethod("serializeFontMap", java.util.Map.class);
+            serialize.setAccessible(true);
+            Object shm = serialize.invoke(null, map);
+            if (shm == null) {
+                return;
+            }
+            Method setMap = tf.getDeclaredMethod("setSystemFontMap", android.os.SharedMemory.class);
+            setMap.setAccessible(true);
+            setMap.invoke(null, shm);
+        } catch (Throwable t) {
+            System.out.println("ACOSLAUNCH WARN initSystemFontMapSharedMemory: " + unwrap(t));
+        }
+    }
+
     static void run(long t0) throws Throwable {
         registerNatives();
+        initSystemFontMapSharedMemory();
         initInitialRotation();
         installRuntimeDiagnostics();
         disableWindowRenderer();
