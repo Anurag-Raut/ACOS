@@ -200,7 +200,7 @@ pub(super) fn encoding_name(pcm_type: i8) -> &'static str {
     }
 }
 
-fn encode_sample(out: &mut Vec<u8>, value: f32, pcm_type: i8) {
+pub(super) fn encode_sample(out: &mut Vec<u8>, value: f32, pcm_type: i8) {
     let v = if value.is_finite() {
         value.clamp(-1.0, 1.0)
     } else {
@@ -452,6 +452,10 @@ pub(super) struct AudioRecordRecord {
     pub(super) frames_read: u64,
     pub(super) overruns: u64,
     pub(super) timestamp_seq: u32,
+    pub(super) capture_address: Option<String>,
+    pub(super) capture_pcm: VecDeque<u8>,
+    pub(super) capture_dropped_bytes: u64,
+    pub(super) capture_phases: BTreeMap<u32, f64>,
 }
 
 impl AudioRecordRecord {
@@ -531,6 +535,9 @@ impl AudioRecordRecord {
         self.frames_read = 0;
         self.overruns = 0;
         self.credit = 0.0;
+        self.capture_pcm.clear();
+        self.capture_dropped_bytes = 0;
+        self.capture_phases.clear();
         self.last_tick = Some(now);
         self.state = RecordState::Recording;
         self.wake_client();
@@ -548,6 +555,9 @@ impl AudioRecordRecord {
         self.frames_produced = 0;
         self.frames_read = 0;
         self.overruns = 0;
+        self.capture_pcm.clear();
+        self.capture_dropped_bytes = 0;
+        self.capture_phases.clear();
         self.front_seen = self.read_cblk_u32(CBLK_OFF_FRONT);
     }
 
@@ -561,6 +571,8 @@ impl AudioRecordRecord {
         self.state = RecordState::Released;
         self.last_tick = None;
         self.credit = 0.0;
+        self.capture_pcm.clear();
+        self.capture_phases.clear();
     }
 
     pub(super) fn pump(&mut self, source: &RecordSource, now: Instant) {
@@ -589,14 +601,23 @@ impl AudioRecordRecord {
         let take = usize::try_from(due).unwrap_or(usize::MAX).min(available);
         let mut written = 0usize;
         if take > 0 {
-            if let Some(file) = self.cblk_file.as_ref() {
-                let pcm = source.render_pcm(
+            let pcm = if self.capture_address.is_some() {
+                let frame_bytes = self.frame_size.max(1);
+                let available = (self.capture_pcm.len() / frame_bytes).min(take) * frame_bytes;
+                let mut pcm: Vec<u8> = self.capture_pcm.drain(..available).collect();
+                let silence_byte = if self.pcm_type == 0 { 0x80 } else { 0x00 };
+                pcm.resize(take * frame_bytes, silence_byte);
+                pcm
+            } else {
+                source.render_pcm(
                     self.sample_rate.max(1) as u32,
                     self.channels,
                     self.pcm_type,
                     self.timeline,
                     take,
-                );
+                )
+            };
+            if let Some(file) = self.cblk_file.as_ref() {
                 let rear = self.read_cblk_u32(CBLK_OFF_REAR);
                 let ring = self.ring_frames();
                 let at = rear as usize & (ring - 1);
@@ -673,6 +694,9 @@ impl AudioRecordRecord {
             "frames_read": self.frames_read,
             "frames_produced": self.frames_produced,
             "overruns": self.overruns,
+            "playback_capture": self.capture_address.is_some(),
+            "capture_address": self.capture_address,
+            "capture_dropped_bytes": self.capture_dropped_bytes,
             "live_fds": self.live_fds(),
         })
     }
@@ -829,6 +853,10 @@ mod tests {
             frames_read: 0,
             overruns: 0,
             timestamp_seq: 0,
+            capture_address: None,
+            capture_pcm: VecDeque::new(),
+            capture_dropped_bytes: 0,
+            capture_phases: BTreeMap::new(),
         };
         rec.init_cblk();
         let t0 = Instant::now();

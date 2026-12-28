@@ -800,6 +800,21 @@ impl ProjectionState {
         std::mem::take(&mut self.inner().pending_deliveries)
     }
 
+    pub(crate) fn can_project_audio(&self, projection: BinderId) -> bool {
+        if projection.is_null() {
+            return false;
+        }
+        let inner = self.inner();
+        let Some(token) = inner.tokens.get(&projection.0) else {
+            return false;
+        };
+        inner.current == Some(projection.0)
+            && matches!(
+                token.grant_type,
+                TYPE_MIRRORING | TYPE_PRESENTATION | TYPE_SCREEN_CAPTURE
+            )
+    }
+
     pub(crate) fn drain_retained(&self) -> Vec<BinderId> {
         self.inner().drain_retained()
     }

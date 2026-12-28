@@ -7,6 +7,11 @@ import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioPlaybackCaptureConfiguration;
+import android.media.AudioRecord;
+import android.media.AudioTrack;
 import android.media.Image;
 import android.media.ImageReader;
 import android.media.MediaCodec;
@@ -49,6 +54,7 @@ public class MainActivity extends Activity {
     private String lastFrameLog = "";
     private boolean recordMode;
     private boolean recordAudio;
+    private boolean playbackCaptureMode;
     private View swatch;
     private MediaRecorder screenRecorder;
     private int recordWidth = 160;
@@ -91,6 +97,7 @@ public class MainActivity extends Activity {
         addButton(root, R.id.rec_camera, "Probe recorder camera", this::probeRecorderCamera);
         addButton(root, R.id.record_screen, "Record screen", () -> requestScreenRecord(false));
         addButton(root, R.id.record_mic, "Record screen with mic", () -> requestScreenRecord(true));
+        addButton(root, R.id.record_playback, "Capture playback audio", this::requestPlaybackCapture);
         addButton(root, R.id.rec_seq, "Probe sequential recorders", this::probeRecorderSequential);
         addButton(root, R.id.rec_par, "Probe parallel recorders", this::probeRecorderParallel);
 
@@ -185,7 +192,11 @@ public class MainActivity extends Activity {
             Log.i(TAG, "callback registered");
         }
         if (recordMode) {
-            startScreenRecording();
+            if (playbackCaptureMode) {
+                startPlaybackCapture();
+            } else {
+                startScreenRecording();
+            }
             return;
         }
         try {
@@ -200,6 +211,7 @@ public class MainActivity extends Activity {
     private void requestScreenRecord(boolean withMic) {
         recordMode = true;
         recordAudio = withMic;
+        playbackCaptureMode = false;
         try {
             Intent intent = manager.createScreenCaptureIntent();
             setStatus(withMic ? "requesting mic" : "requesting video");
@@ -284,6 +296,169 @@ public class MainActivity extends Activity {
             }
             Log.i(TAG, tag + " done");
         }, "screen-record").start();
+    }
+
+    private void requestPlaybackCapture() {
+        recordMode = true;
+        recordAudio = false;
+        playbackCaptureMode = true;
+        try {
+            Intent intent = manager.createScreenCaptureIntent();
+            setStatus("requesting playback");
+            startActivityForResult(intent, REQUEST_CAPTURE);
+        } catch (Throwable t) {
+            Log.i(TAG, "AUDIOCAP request err=" + errOf(t));
+            setStatus("AUDIOCAP err=" + t.getClass().getSimpleName());
+        }
+    }
+
+    private static short[] generateSine440Stereo(int sampleRate, int frameCount) {
+        short[] pcm = new short[frameCount * 2];
+        for (int i = 0; i < frameCount; i++) {
+            double angle = 2.0 * Math.PI * 440.0 * i / sampleRate;
+            short v = (short) Math.round(Math.sin(angle) * 16000.0);
+            pcm[i * 2] = v;
+            pcm[i * 2 + 1] = v;
+        }
+        return pcm;
+    }
+
+    private void startPlaybackCapture() {
+        Log.i(TAG, "AUDIOCAP start");
+        setStatus("AUDIOCAP starting");
+        new Thread(() -> {
+            AudioRecord record = null;
+            AudioTrack track = null;
+            try {
+                int sampleRate = 48000;
+                int channels = 1;
+                AudioPlaybackCaptureConfiguration config =
+                        new AudioPlaybackCaptureConfiguration.Builder(projection)
+                                .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                                .build();
+                AudioFormat format = new AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                        .build();
+                int minRec = AudioRecord.getMinBufferSize(sampleRate,
+                        AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+                int recBuf = Math.max(minRec * 2, sampleRate * 2);
+                record = new AudioRecord.Builder()
+                        .setAudioFormat(format)
+                        .setBufferSizeInBytes(recBuf)
+                        .setAudioPlaybackCaptureConfig(config)
+                        .build();
+                int state = record.getState();
+                Log.i(TAG, "AUDIOCAP record state=" + state + " minBuf=" + minRec
+                        + " buf=" + recBuf);
+                if (state != AudioRecord.STATE_INITIALIZED) {
+                    throw new IllegalStateException("AudioRecord state=" + state);
+                }
+
+                int minTrack = AudioTrack.getMinBufferSize(sampleRate,
+                        AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+                short[] block = generateSine440Stereo(sampleRate, 2400);
+                int trackBuf = Math.max(minTrack, block.length * 4);
+                track = new AudioTrack.Builder()
+                        .setAudioAttributes(new AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                                .build())
+                        .setAudioFormat(new AudioFormat.Builder()
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                .setSampleRate(sampleRate)
+                                .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                                .build())
+                        .setBufferSizeInBytes(trackBuf)
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+                        .build();
+
+                final AudioRecord frecord = record;
+                final AudioTrack ftrack = track;
+                final int fRate = sampleRate;
+                Thread player = new Thread(() -> {
+                    try {
+                        ftrack.play();
+                        Log.i(TAG, "AUDIOCAP track state=" + ftrack.getState()
+                                + " playing=true");
+                        for (int i = 0; i < 30; i++) {
+                            int w = ftrack.write(block, 0, block.length);
+                            if (w <= 0) {
+                                Log.i(TAG, "AUDIOCAP track write=" + w + " loop=" + i);
+                                break;
+                            }
+                            Thread.sleep(45);
+                        }
+                        ftrack.stop();
+                    } catch (Throwable t) {
+                        Log.i(TAG, "AUDIOCAP track err=" + errOf(t));
+                    }
+                }, "capture-tone");
+
+                record.startRecording();
+                player.start();
+                int want = fRate;
+                short[] pcm = new short[want];
+                int got = 0;
+                int errors = 0;
+                long deadline = System.currentTimeMillis() + 2500;
+                while (got < pcm.length && System.currentTimeMillis() < deadline) {
+                    int n = frecord.read(pcm, got, Math.min(pcm.length - got, fRate / 10));
+                    if (n < 0) {
+                        errors++;
+                        Log.i(TAG, "AUDIOCAP read err=" + n);
+                        break;
+                    }
+                    got += n;
+                }
+                player.join(4000);
+                frecord.stop();
+                int frames = got / channels;
+                int peak = 0;
+                double sumSq = 0.0;
+                double re = 0.0;
+                double im = 0.0;
+                double omega = 2.0 * Math.PI * 440.0 / fRate;
+                int n = Math.min(frames, fRate * 2);
+                for (int i = 0; i < frames; i++) {
+                    int v = pcm[i * channels];
+                    int a = Math.abs(v);
+                    if (a > peak) {
+                        peak = a;
+                    }
+                    if (i < n) {
+                        sumSq += (double) v * (double) v;
+                        re += v * Math.cos(omega * i);
+                        im += v * Math.sin(omega * i);
+                    }
+                }
+                double rms = n > 0 ? Math.sqrt(sumSq / n) : 0.0;
+                double amp440 = n > 0 ? 2.0 * Math.sqrt(re * re + im * im) / n : 0.0;
+                double ratio = rms > 0.0 ? amp440 / rms : 0.0;
+                boolean tone = amp440 >= 1000.0 && ratio >= 0.5;
+                long durMs = frames * 1000L / fRate;
+                Log.i(TAG, String.format(Locale.US,
+                        "AUDIOCAP state=%d sr=%d ch=%d frames=%d dur_ms=%d rms=%.1f peak=%d "
+                                + "amp440=%.1f ratio=%.2f tone=%s errors=%d",
+                        state, fRate, channels, frames, durMs, rms, peak, amp440,
+                        ratio, tone, errors));
+                String statusLine = "AUDIOCAP ok frames=" + frames + " tone=" + tone;
+                setStatus(statusLine);
+            } catch (Throwable t) {
+                Log.i(TAG, "AUDIOCAP err=" + errOf(t));
+                setStatus("AUDIOCAP err=" + t.getClass().getSimpleName());
+            } finally {
+                if (record != null) {
+                    try { record.release(); } catch (Throwable ignored) {}
+                }
+                if (track != null) {
+                    try { track.release(); } catch (Throwable ignored) {}
+                }
+                try { projection.stop(); } catch (Throwable ignored) {}
+            }
+            Log.i(TAG, "AUDIOCAP done");
+        }, "playback-capture").start();
     }
 
     private int recordSurfaceFile(File out, int baseColor, int durationMs,
