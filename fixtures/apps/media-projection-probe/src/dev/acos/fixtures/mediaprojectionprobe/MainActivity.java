@@ -2,6 +2,7 @@ package dev.acos.fixtures.mediaprojectionprobe;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.hardware.display.DisplayManager;
@@ -45,6 +46,11 @@ public class MainActivity extends Activity {
     private int frameCount;
     private boolean reuseTried;
     private String lastFrameLog = "";
+    private boolean recordMode;
+    private boolean recordAudio;
+    private MediaRecorder screenRecorder;
+    private int recordWidth = 160;
+    private int recordHeight = 284;
 
     private final MediaProjection.Callback projectionCallback = new MediaProjection.Callback() {
         @Override
@@ -81,6 +87,8 @@ public class MainActivity extends Activity {
         addButton(root, R.id.bytebuf, "Probe byte buffer", this::probeByteBuffer);
         addButton(root, R.id.rec_surface, "Probe recorder surface", this::probeRecorderSurface);
         addButton(root, R.id.rec_camera, "Probe recorder camera", this::probeRecorderCamera);
+        addButton(root, R.id.record_screen, "Record screen", () -> requestScreenRecord(false));
+        addButton(root, R.id.record_mic, "Record screen with mic", () -> requestScreenRecord(true));
 
         View swatch = new View(this);
         swatch.setId(R.id.swatch);
@@ -168,6 +176,10 @@ public class MainActivity extends Activity {
             projection.registerCallback(projectionCallback, mainHandler);
             Log.i(TAG, "callback registered");
         }
+        if (recordMode) {
+            startScreenRecording();
+            return;
+        }
         try {
             createDisplay();
         } catch (Throwable t) {
@@ -175,6 +187,76 @@ public class MainActivity extends Activity {
             setStatus((skipCallback ? "NOCALLBACK" : "DISPLAY") + " err="
                     + t.getClass().getSimpleName());
         }
+    }
+
+    private void requestScreenRecord(boolean withMic) {
+        recordMode = true;
+        recordAudio = withMic;
+        try {
+            Intent intent = manager.createScreenCaptureIntent();
+            setStatus(withMic ? "requesting mic" : "requesting video");
+            startActivityForResult(intent, REQUEST_CAPTURE);
+        } catch (Throwable t) {
+            Log.i(TAG, "RECORD request err=" + errOf(t));
+            setStatus("RECORD err=" + t.getClass().getSimpleName());
+        }
+    }
+
+    private void startScreenRecording() {
+        Log.i(TAG, "RECORD start audio=" + recordAudio);
+        setStatus("RECORD starting");
+        new Thread(() -> {
+            String tag = recordAudio ? "RECORDMIC" : "RECORD";
+            File out = new File(getFilesDir(), recordAudio ? "screen-mic.mp4" : "screen.mp4");
+            try {
+                if (out.exists()) out.delete();
+                MediaRecorder recorder = new MediaRecorder();
+                screenRecorder = recorder;
+                if (recordAudio) {
+                    recorder.setAudioSource(MediaRecorder.AudioSource.MIC);
+                }
+                recorder.setVideoSource(MediaRecorder.VideoSource.SURFACE);
+                recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
+                if (recordAudio) {
+                    recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
+                    recorder.setAudioSamplingRate(44100);
+                    recorder.setAudioChannels(1);
+                    recorder.setAudioEncodingBitRate(64000);
+                }
+                recorder.setVideoEncoder(MediaRecorder.VideoEncoder.H264);
+                recorder.setVideoSize(recordWidth, recordHeight);
+                recorder.setVideoFrameRate(15);
+                recorder.setVideoEncodingBitRate(400000);
+                recorder.setOutputFile(out.getAbsolutePath());
+                recorder.prepare();
+                Log.i(TAG, tag + " prepare=ok");
+                recorder.start();
+                Log.i(TAG, tag + " start=ok");
+                Surface surface = recorder.getSurface();
+                Log.i(TAG, tag + " surface=" + (surface != null));
+                VirtualDisplay vd = projection.createVirtualDisplay("ScreenRecord",
+                        recordWidth, recordHeight, 320,
+                        DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                        surface, null, mainHandler);
+                virtualDisplay = vd;
+                Log.i(TAG, tag + " display=" + (vd != null));
+                Thread.sleep(3000);
+                vd.release();
+                recorder.stop();
+                Log.i(TAG, tag + " stop=ok bytes=" + out.length());
+                setStatus(tag + " ok bytes=" + out.length());
+            } catch (Throwable t) {
+                Log.i(TAG, tag + " err=" + errOf(t));
+                setStatus(tag + " err=" + t.getClass().getSimpleName());
+            } finally {
+                if (screenRecorder != null) {
+                    try { screenRecorder.reset(); } catch (Throwable ignored) {}
+                    try { screenRecorder.release(); } catch (Throwable ignored) {}
+                }
+                try { projection.stop(); } catch (Throwable ignored) {}
+            }
+            Log.i(TAG, tag + " done");
+        }, "screen-record").start();
     }
 
     private void createDisplay() {
@@ -545,8 +627,20 @@ public class MainActivity extends Activity {
                 Log.i(TAG, "ENCODER mediarecorder prepare=ok");
                 recorder.start();
                 Log.i(TAG, "ENCODER mediarecorder start=ok");
+                Surface surface = recorder.getSurface();
+                Log.i(TAG, "ENCODER mediarecorder surface=" + (surface != null));
+                for (int i = 0; i < 3; i++) {
+                    Canvas canvas = surface.lockCanvas(null);
+                    if (canvas == null) {
+                        Log.i(TAG, "ENCODER mediarecorder lock=null");
+                        break;
+                    }
+                    canvas.drawColor(Color.rgb(0x33, 0x66, 0x99));
+                    surface.unlockCanvasAndPost(canvas);
+                    Thread.sleep(100);
+                }
                 recorder.stop();
-                Log.i(TAG, "ENCODER mediarecorder stop=ok");
+                Log.i(TAG, "ENCODER mediarecorder stop=ok bytes=" + out.length());
             } catch (Throwable t) {
                 Log.i(TAG, "ENCODER mediarecorder err=" + errOf(t));
             } finally {

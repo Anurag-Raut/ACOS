@@ -1,0 +1,56 @@
+version: 1
+name: media-projection-record
+description: >-
+  MediaProjection screen capture recorded to an MP4 through MediaRecorder and
+  the H.264 encoder, with real Session frames delivered to the recorder Surface.
+app: fixtures/build/apps/media-projection-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities: [ui.offscreen, ui.text, input]
+services:
+  - id: core
+    profile: real
+  - id: system.media-projection
+    profile: real
+expectation: pass
+budgets: {memory_mib: 1536, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.mediaprojectionprobe/.MainActivity
+      extras:
+        fgs: true
+      clear_state: true
+  - assert_log:
+      tag: AcosMpFgs
+      patterns: ['^started type=32$']
+      timeout_ms: 20000
+  - tap:
+      selector: {id: record_screen}
+      settle: content
+      settle_timeout_ms: 10000
+  - wait_for:
+      selector: {id: media_projection_start}
+      timeout_ms: 20000
+      settle: content
+  - tap:
+      selector: {id: media_projection_start}
+      settle: content
+      settle_timeout_ms: 15000
+  - wait_for:
+      selector: {id: status, text: {regex: "RECORD ok bytes=[1-9][0-9]+"}}
+      timeout_ms: 12000
+      settle: content
+  - assert_log:
+      tag: AcosMpProbe
+      patterns:
+        - '^RECORD start audio=false$'
+        - '^RECORD prepare=ok$'
+        - '^RECORD start=ok$'
+        - '^RECORD surface=true$'
+        - '^RECORD display=true$'
+        - '^RECORD stop=ok bytes=[1-9][0-9]+$'
+      timeout_ms: 10000
+  - assert_no_crash: {}

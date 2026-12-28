@@ -1,6 +1,6 @@
 version: 1
 name: media-projection-encoder
-description: MediaCodec lists video encoders and createEncoderByType succeeds for every probed video MIME type
+description: MediaCodec lists video encoders, createEncoderByType succeeds for every probed video MIME type, and MediaRecorder records an MP4 from its input Surface
 app: fixtures/build/apps/media-projection-probe.apk
 engine: art
 fallback: forbid
@@ -16,6 +16,8 @@ budgets: {memory_mib: 1536, wall_ms: 120000}
 steps:
   - launch:
       activity: dev.acos.fixtures.mediaprojectionprobe/.MainActivity
+      extras:
+        mediarecorder: true
       clear_state: true
   - wait_for:
       selector: {id: status, text: {contains: "READY mediaprojectionprobe"}}
@@ -38,7 +40,10 @@ steps:
         - '^ENCODER create mime=video/3gpp ok name=c2\.android\.h263\.encoder$'
         - '^ENCODER create mime=video/x-vnd\.on2\.vp8 ok name=c2\.android\.vp8\.encoder$'
         - '^ENCODER create mime=video/x-vnd\.on2\.vp9 ok name=c2\.android\.vp9\.encoder$'
-        - '^ENCODER mediarecorder skipped$'
+        - '^ENCODER mediarecorder prepare=ok$'
+        - '^ENCODER mediarecorder start=ok$'
+        - '^ENCODER mediarecorder surface=true$'
+        - '^ENCODER mediarecorder stop=ok bytes=[1-9][0-9]+$'
         - '^ENCODER done$'
       timeout_ms: 10000
   - assert_no_crash: {}

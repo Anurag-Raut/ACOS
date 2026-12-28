@@ -10,5 +10,7 @@
     <item name="bytebuf" type="id" />
     <item name="rec_surface" type="id" />
     <item name="rec_camera" type="id" />
+    <item name="record_screen" type="id" />
+    <item name="record_mic" type="id" />
     <item name="swatch" type="id" />
 </resources>
