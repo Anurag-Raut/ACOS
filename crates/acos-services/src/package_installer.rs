@@ -931,13 +931,6 @@ impl PackageInstallerState {
                     format!("Failed to parse {stage_name}: {e}"),
                 )
             })?;
-            crate::modules::gms::verify_apk_signature(&apk).map_err(|e| {
-                (
-                    INSTALL_PARSE_FAILED_NO_CERTIFICATES,
-                    None,
-                    format!("Signature verification failed for {stage_name}: {e}"),
-                )
-            })?;
             let manifest = apk.manifest().map_err(|e| {
                 (
                     INSTALL_PARSE_FAILED_NOT_APK,
@@ -961,6 +954,14 @@ impl PackageInstallerState {
                     )
                 })?;
             }
+            let target_sdk = manifest.target_sdk.or(manifest.min_sdk).unwrap_or(0);
+            let verified = crate::apk_verify::verify_apk(&apk, target_sdk).map_err(|e| {
+                (
+                    INSTALL_PARSE_FAILED_NO_CERTIFICATES,
+                    None,
+                    format!("Signature verification failed for {stage_name}: {e}"),
+                )
+            })?;
             let long_version = ((manifest.version_code_major.unwrap_or(0) as u64) << 32) as i64
                 | (manifest.version_code.unwrap_or(0) as u32 as i64);
             let item = ValidatedApk {
@@ -969,8 +970,8 @@ impl PackageInstallerState {
                 package: manifest.package.clone(),
                 split: manifest.split.clone(),
                 version_code: long_version,
-                target_sdk: manifest.target_sdk.unwrap_or(0),
-                signatures: apk.signing_certificates.clone(),
+                target_sdk,
+                signatures: verified.signers,
             };
             if let Some(split_name) = item.split.as_ref() {
                 if !seen_splits.insert(split_name.clone()) {

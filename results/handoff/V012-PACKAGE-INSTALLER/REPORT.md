@@ -11,6 +11,7 @@
 | F-Droid-style store | Done | Real F-Droid 2.0.3 installs Organic Maps through its own screen; repo fixture `pkg-store` and `package-installer-store` pass. |
 | Docs and report | Done | `docs/AGENT_GUIDE.md` names the package manager path and limits; `docs/MODULES.md` regenerated. Release note line added. |
 | Tests | Pass | `acos-apk` 86, `acos-binder-peer` 104, `acos-services` 1960, `acos-art` 479; 4 doc-check suites pass. |
+| Signature schemes (part 2) | Done | Generic verifier in `crates/acos-services/src/apk_verify.rs` supports v1, v2, v3, v3.1, RSA/PSS/ECDSA/DSA, verity digests and POR; 5 new integration tests pass; 200/200 real APKs verify. |
 
 ## Implementation
 
@@ -18,7 +19,7 @@
 - `crates/acos-services/src/pms.rs`: runtime package state changes use package manager paths. `install_prepared_extra_package` installs a prebuilt `InstalledPackage` record. `rebind_uid` updates UIDs for an update. `can_request_package_installs` throws `SecurityException` when the caller does not declare `REQUEST_INSTALL_PACKAGES`, matching AOSP `throwIfPermNotDeclared=true`.
 - `crates/acos-art/src/launch.rs`: per-session `/data/app-stage` and `/data/app-installed` mounts, stock `com.google.android.packageinstaller` staging, live secondary process lifecycle events. The stock installer stages only for manifests that declare install/delete permissions, or when `ACOS_PACKAGE_INSTALLER_APK` is set.
 - Staging is untrusted input: file names are limited to 255 UTF-16 units and refuse `/` and `..`; offsets, lengths and total bytes are capped at 512 MiB; rejected writes do not increase byte counters; bridges close on abandon, commit failure and drop; stage and install directories are removed on session close. All staged APKs, including inherited splits and base APKs, pass signature verification.
-- Signature verification accepts v2, v3 and v3.1; it refuses v1-only JAR signatures, duplicate signers, trailing bytes, unknown algorithms and failed digests. Tampered APK failures return status 4, legacy -103, `INSTALL_PARSE_FAILED_NO_CERTIFICATES`, `pkg=null`.
+- Signature verification lives in `crates/acos-services/src/apk_verify.rs`. It verifies v2, v3 and v3.1 with RSA/PKCS#1, RSA-PSS, ECDSA P-256/P-384/P-521, DSA, fs-verity digests, v3 min/max SDK selection, v3.1 proof-of-rotation, and the v2 stripped-v3 attribute. It also verifies v1 JAR signatures (RSA, DSA, ECDSA; MD5, SHA-1, SHA-2; with or without signed attributes) and enforces the `X-Android-APK-Signed` rollback check. A v1-only APK is refused when target SDK is 30 or more. Unknown algorithm IDs are skipped when a supported signature verifies; tampered content, tampered signatures, mismatched keys, unsigned entries, duplicate signers and trailing bytes fail. Tampered APK failures return status 4, legacy -103, `INSTALL_PARSE_FAILED_NO_CERTIFICATES`, `pkg=null`.
 - User confirmation: without `INSTALL_PACKAGES`, commit checks `REQUEST_INSTALL_PACKAGES` and its app op. It sends `STATUS_PENDING_USER_ACTION` to the stock installer for consent. Deny returns status 3, legacy -115, `INSTALL_FAILED_ABORTED`. Accepted consent installs through the same package manager path.
 - Preapproval: `requestUserPreapproval` validates details, owner, receiver and session state. It shows the stock `CONFIRM_PRE_APPROVAL` screen, returns preapproval status with `EXTRA_PRE_APPROVAL=true`, checks the package name at commit, and installs on commit without a second prompt.
 - App ops: `IAppOpsService` retains mode watchers and delivers `opChanged(int op, int uid, String package)` on mode changes. The Settings fixture handles `android.settings.MANAGE_UNKNOWN_APP_SOURCES` with the per-package `request_install_packages` switch.
@@ -79,6 +80,43 @@ I o.f.u.d.AppDetailsViewModel: Install result was: Installed(...)
 
 The final screen showed the Organic Maps page with `Open` and `Installed`. Verdict: pass. The repeatable repository fixture `fixtures/apps/pkg-store` reproduces the same preapproval flow with local assets, no network and no private APK.
 
+## Signature verification (part 2)
+
+| Area | Coverage |
+|---|---|
+| v2/v3/v3.1 algorithms | RSA PKCS#1 and PSS (SHA-256/512), ECDSA P-256/P-384/P-521 (SHA-256/512), DSA SHA-256, fs-verity RSA/ECDSA/DSA variants. Each algorithm has positive and negative tests: changed content, changed signature, other key in certificate. |
+| v3/v3.1 rules | min/max SDK selection, v3.1 fallback to v3 and v2, unsupported v3 does not fall back to v2, rotation min SDK attribute, dev-release attribute, stripping protection `0xbeeff00d`, proof-of-rotation chain and terminal certificate check, duplicate POR rejection. |
+| v1 JAR rules | Manifest and `.SF` digests, PKCS#7 signer for RSA/DSA/ECDSA and MD5/SHA-1/SHA-2, signed attributes and bare signatures, unsigned entry rejection, changed entry rejection, target SDK >= 30 refusal, `X-Android-APK-Signed` rollback check. |
+| microG | Uses the generic verifier, requires v2 or newer and exactly one signer, and keeps the pinned release signer SHA-256. |
+
+Real APK check (read-only `wt-v012-apps/.cache/set2-apks` and `set3-apks`, 200 APKs):
+all 200 verified with the Rust verifier (68 selected v2, 132 selected v3). Counts by scheme and key type:
+
+| Schemes | Key type | Count |
+|---|---|---|
+| v2 | RSA | 54 |
+| v2 | ECDSA | 2 |
+| v2+v1 | RSA | 12 |
+| v2+v3 | RSA | 8 |
+| v2+v3+v1 | RSA | 123 |
+| v2+v3+v1 | ECDSA | 1 |
+| v1 only | none | 0 |
+
+RustCrypto crates:
+
+| Crate | Version | Licence |
+|---|---|---|
+| `rsa` | 0.9.10 | MIT OR Apache-2.0 |
+| `p256` | 0.13.2 | Apache-2.0 OR MIT |
+| `p384` | 0.13.1 | Apache-2.0 OR MIT |
+| `p521` | 0.13.3 | Apache-2.0 OR MIT |
+| `dsa` | 0.6.3 | Apache-2.0 OR MIT |
+| `md-5` | 0.10.6 | MIT OR Apache-2.0 |
+| `sha1` | 0.10.7 | MIT OR Apache-2.0 |
+| `sha2` | 0.10.9 | MIT OR Apache-2.0 |
+
+Build and size measurement on this host (`-j 8`, cache off): isolated release build of the RustCrypto dependency tree 2.75 s, debug 1.88 s. Release `verify_probe` example of `acos-services` built in 86 s with the shared compiler cache. Stripping the release example: 2,088,288 bytes with `verify_apk` vs 716,240 bytes without it (delta 1,372,048 bytes); unstripped 2,917,768 vs 915,464 bytes (delta 2,002,304 bytes). The test suite makes all APKs and keys at test time with `openssl`; no APK binaries are committed.
+
 ## Tests and checks
 
 | Check | Result |
@@ -94,7 +132,7 @@ The final screen showed the Organic Maps page with `Open` and `Installed`. Verdi
 
 ## Limits and open points
 
-- v1-only JAR signatures are refused because ACOS cannot verify them. v2, v3 and v3.1 signatures are verified.
+- v1-only JAR signatures install only when target SDK is below 30, matching Android 11+.
 - Staged sessions (`setStaged`) and multi-package sessions return `UNSUPPORTED_ANDROID_API` at `createSession`.
 - User confirmation and uninstall confirmation need the stock `com.google.android.packageinstaller` APK. If it is absent, commit or uninstall answers `UNSUPPORTED_ANDROID_API` and installs nothing.
 - Installer session state is in memory only and does not survive a Session restart.
