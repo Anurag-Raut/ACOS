@@ -884,6 +884,7 @@ impl WindowManager {
     pub fn set_top_activity(&mut self, token: Option<u64>) {
         self.top_activity = token;
         self.raise_top_activity_windows();
+        self.raise_pinned_task_windows();
         self.renumber_z();
         self.publish_focus_transition();
     }
@@ -3555,6 +3556,7 @@ mod tests {
         wm.bind_task_activity(DEFAULT_TASK_ID, "dev.acos.app.PipActivity");
         let mut home_params = app_params();
         home_params.title = Some("com.acos.launcher/com.acos.launcher.LauncherActivity".to_string());
+        home_params.token = Some(BinderId(0x9));
         let home = wm
             .add_to_display_as_user(sess, BinderId(0x200), home_params, 0)
             .unwrap()
@@ -3567,6 +3569,9 @@ mod tests {
         assert_eq!(wm.window_task.get(&pip), Some(&DEFAULT_TASK_ID));
         assert_eq!(wm.window_task.get(&home), None);
         assert_eq!(wm.focus_target(), Some(home));
+
+        wm.set_top_activity(Some(0x9));
+        assert!(wm.layer_stack().z_of(home) < wm.layer_stack().z_of(pip));
 
         wm.clear_task_bounds(DEFAULT_TASK_ID);
         wm.raise_task(DEFAULT_TASK_ID);

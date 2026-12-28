@@ -5469,6 +5469,10 @@ public final class LaunchMain {
             sb.append(",\"token\":\"").append(Integer.toHexString(System.identityHashCode(token)))
               .append('"');
         }
+        Object windowConfig = get(root.getResources().getConfiguration(), "windowConfiguration");
+        if (Integer.valueOf(2).equals(get(windowConfig, "mWindowingMode"))) {
+            sb.append(",\"pinned\":true");
+        }
         // FLAG_NOT_TOUCHABLE (0x10): the same bit the WMS reads.
         sb.append(",\"touch\":").append((flags & 0x10) == 0);
         String nodes = renderNodeState(root);
