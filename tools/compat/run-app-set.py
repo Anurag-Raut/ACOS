@@ -1506,7 +1506,10 @@ def _endless_animation_node(nodes, index, width, height):
         return clipped, rect, node
     if short == "ProgressBar":
         return clipped, rect, node
-    if short == "View" and not descendants:
+    if (short.endswith("View")
+            and not LAYOUT_CLASS_RE.search(cls)
+            and not is_webview_node(node)
+            and not descendants):
         return clipped, rect, node
     return None
 
