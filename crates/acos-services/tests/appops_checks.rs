@@ -11,10 +11,10 @@ use std::sync::{Arc, Mutex};
 use acos_aidl::MethodInfo;
 use acos_parcel::Parcel;
 use acos_services::declared::{
-    should_collect_notes_with, AppOpsService, AppOpsState, MODE_ALLOWED, MODE_ERRORED,
-    MODE_IGNORED,
+    should_collect_notes_with, AppOpsService, AppOpsState, MODE_ALLOWED, MODE_DEFAULT,
+    MODE_ERRORED, MODE_IGNORED,
 };
-use acos_services::exception::EX_ILLEGAL_ARGUMENT;
+use acos_services::exception::{EX_ILLEGAL_ARGUMENT, EX_SECURITY};
 use acos_services::host::{ServiceHost, ServiceObject};
 use acos_services::permissions::PermissionStore;
 use acos_services::value::Value;
@@ -459,8 +459,6 @@ fn malformed_operation_codes_raise_illegal_argument() {
 fn unsupported_operations_are_rejected_explicitly() {
     let mut svc = AppOpsService::new(Arc::new(Mutex::new(AppOpsState::new())));
     for name in [
-        "setMode",
-        "setUidMode",
         "startWatchingMode",
         "startWatchingModeWithFlags",
         "startWatchingNoted",
@@ -528,4 +526,234 @@ fn missing_permission_metadata_collects_no_notes_and_invalid_codes_fail() {
             other => panic!("shouldCollectNotes({bad}) was {other:?}"),
         }
     }
+}
+
+#[test]
+fn explicit_modes_override_permission_checks_and_queries() {
+    let mut host = session();
+    assert_eq!(check_mode(&mut host, 26, APP_UID, PKG), MODE_ERRORED);
+    {
+        let _system = IdentityGuard::system();
+        call(
+            &mut host,
+            "setMode",
+            &[
+                Value::Int(26),
+                Value::Int(APP_UID),
+                Value::Str(Some(PKG.to_string())),
+                Value::Int(MODE_IGNORED),
+            ],
+        )
+        .expect("setMode replies");
+    }
+    assert_eq!(check_mode(&mut host, 26, APP_UID, PKG), MODE_IGNORED);
+    {
+        let _system = IdentityGuard::system();
+        call(
+            &mut host,
+            "setUidMode",
+            &[Value::Int(26), Value::Int(APP_UID), Value::Int(MODE_ALLOWED)],
+        )
+        .expect("setUidMode replies");
+    }
+    assert_eq!(check_mode(&mut host, 26, APP_UID, PKG), MODE_ALLOWED);
+
+    let package_ops = call(
+        &mut host,
+        "getOpsForPackage",
+        &[
+            Value::Int(APP_UID),
+            Value::Str(Some(PKG.to_string())),
+            Value::IntArray(Some(vec![26])),
+        ],
+    )
+    .expect("getOpsForPackage replies");
+    let Some(Value::List(Some(items))) = package_ops.first() else {
+        panic!("getOpsForPackage must return a list: {package_ops:?}");
+    };
+    assert_eq!(items.len(), 1);
+    let Some(acos_services::value::Parcelable::Ordered { values, .. }) = items[0].as_parcelable()
+    else {
+        panic!("expected PackageOps parcelable");
+    };
+    assert_eq!(values[0], Value::Str(Some(PKG.to_string())));
+    let Value::List(Some(entries)) = &values[2] else {
+        panic!("expected entries");
+    };
+    assert_eq!(entries.len(), 1);
+    let Some(acos_services::value::Parcelable::Ordered { values, .. }) = entries[0].as_parcelable()
+    else {
+        panic!("expected OpEntry parcelable");
+    };
+    assert_eq!(values[0], Value::Int(26));
+    assert_eq!(values[1], Value::Int(MODE_IGNORED));
+
+    let uid_ops = call(
+        &mut host,
+        "getUidOps",
+        &[Value::Int(APP_UID), Value::IntArray(Some(vec![26]))],
+    )
+    .expect("getUidOps replies");
+    let Some(Value::List(Some(items))) = uid_ops.first() else {
+        panic!("getUidOps must return a list: {uid_ops:?}");
+    };
+    let Some(acos_services::value::Parcelable::Ordered { values, .. }) = items[0].as_parcelable()
+    else {
+        panic!("expected uid PackageOps");
+    };
+    assert_eq!(values[0], Value::Str(None));
+
+    let packages = call(
+        &mut host,
+        "getPackagesForOps",
+        &[Value::IntArray(Some(vec![26]))],
+    )
+    .expect("getPackagesForOps replies");
+    let Some(Value::List(Some(items))) = packages.first() else {
+        panic!("getPackagesForOps must return a list: {packages:?}");
+    };
+    assert_eq!(items.len(), 1);
+
+    {
+        let _system = IdentityGuard::system();
+        call(
+            &mut host,
+            "resetAllModes",
+            &[Value::Int(0), Value::Str(Some(PKG.to_string()))],
+        )
+        .expect("resetAllModes replies");
+    }
+    assert_eq!(check_mode(&mut host, 26, APP_UID, PKG), MODE_ERRORED);
+    let cleared = call(
+        &mut host,
+        "getOpsForPackage",
+        &[
+            Value::Int(APP_UID),
+            Value::Str(Some(PKG.to_string())),
+            Value::IntArray(None),
+        ],
+    )
+    .expect("getOpsForPackage after reset");
+    assert_eq!(cleared, vec![Value::List(None)]);
+}
+
+#[test]
+fn explicit_modes_reject_unprivileged_callers_and_bad_arguments() {
+    let mut host = session();
+    let _app = IdentityGuard::app();
+    let denied = call(
+        &mut host,
+        "setMode",
+        &[
+            Value::Int(26),
+            Value::Int(APP_UID),
+            Value::Str(Some(PKG.to_string())),
+            Value::Int(MODE_IGNORED),
+        ],
+    )
+    .expect_err("an app cannot set an app-op mode");
+    match denied {
+        ServiceError::Android { code, .. } => assert_eq!(code, EX_SECURITY),
+        other => panic!("unexpected error {other:?}"),
+    }
+    {
+        let _system = IdentityGuard::system();
+        let bad_mode = call(
+            &mut host,
+            "setUidMode",
+            &[Value::Int(26), Value::Int(APP_UID), Value::Int(9)],
+        )
+        .expect_err("bad mode is rejected");
+        match bad_mode {
+            ServiceError::Android { code, .. } => assert_eq!(code, EX_ILLEGAL_ARGUMENT),
+            other => panic!("unexpected error {other:?}"),
+        }
+        let bad_op = call(
+            &mut host,
+            "setMode",
+            &[
+                Value::Int(200),
+                Value::Int(APP_UID),
+                Value::Str(Some(PKG.to_string())),
+                Value::Int(MODE_DEFAULT),
+            ],
+        )
+        .expect_err("bad op is rejected");
+        match bad_op {
+            ServiceError::Android { code, .. } => assert_eq!(code, EX_ILLEGAL_ARGUMENT),
+            other => panic!("unexpected error {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn shell_appops_drives_set_get_query_and_reset() {
+    let mut host = session();
+    let set = host
+        .shell_appops(&serde_json::json!({
+            "action": "set", "target": PKG, "uid_mode": false, "code": 26, "mode": MODE_IGNORED,
+        }))
+        .expect("shell appops set");
+    assert_eq!(set["ok"], true);
+    host.shell_appops(&serde_json::json!({
+        "action": "set", "target": PKG, "uid_mode": true, "code": 26, "mode": MODE_ALLOWED,
+    }))
+    .expect("shell appops set uid");
+    let get = host
+        .shell_appops(&serde_json::json!({
+            "action": "get", "target": PKG, "code": 26,
+        }))
+        .expect("shell appops get");
+    let ops = get["ops"].as_array().expect("ops array");
+    assert!(ops.iter().any(|entry| entry["package"] == PKG));
+    assert!(ops.iter().any(|entry| entry["package"].is_null()));
+    let query = host
+        .shell_appops(&serde_json::json!({
+            "action": "query-op", "code": 26, "mode": MODE_IGNORED,
+        }))
+        .expect("shell appops query-op");
+    assert_eq!(query["ops"][0]["package"], PKG);
+    host.shell_appops(&serde_json::json!({
+        "action": "reset", "user": 0, "package": PKG,
+    }))
+    .expect("shell appops reset");
+    let get = host
+        .shell_appops(&serde_json::json!({
+            "action": "get", "target": PKG, "code": 26,
+        }))
+        .expect("shell appops get after reset");
+    assert!(get["ops"].as_array().is_some_and(|ops| ops.is_empty()));
+}
+
+#[test]
+fn reset_all_modes_revokes_all_files_access_with_one_kill() {
+    let mut host = session();
+    const ALL_FILES: &str = "android.permission.MANAGE_EXTERNAL_STORAGE";
+    {
+        let _system = IdentityGuard::system();
+        call(
+            &mut host,
+            "setMode",
+            &[
+                Value::Int(92),
+                Value::Int(APP_UID),
+                Value::Str(Some(PKG.to_string())),
+                Value::Int(MODE_ALLOWED),
+            ],
+        )
+        .expect("grant all files");
+        call(
+            &mut host,
+            "resetAllModes",
+            &[Value::Int(0), Value::Str(None)],
+        )
+        .expect("reset all modes");
+    }
+    assert_eq!(check_mode(&mut host, 92, APP_UID, PKG), MODE_ERRORED);
+    let store = store_of(&host);
+    let mut store = store.lock().unwrap();
+    assert!(!store.entry(ALL_FILES).is_some_and(|entry| entry.granted));
+    let kills = store.take_pending_kills();
+    assert_eq!(kills.len(), 1);
+    assert_eq!(kills[0].package, PKG);
 }

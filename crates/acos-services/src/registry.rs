@@ -537,6 +537,7 @@ pub fn install_with_handles_and_insets(
     let ime = crate::ime::shared();
     let clipboard = crate::clipboard::shared();
     let appops = Arc::new(Mutex::new(crate::declared::AppOpsState::new()));
+    host.set_appops_state(Arc::clone(&appops));
     let permission = Arc::new(Mutex::new(crate::declared::PermissionState::new()));
     let users = Arc::new(Mutex::new(crate::declared::UserState::new()));
     let notification = Arc::new(Mutex::new(crate::declared::NotificationState::new()));

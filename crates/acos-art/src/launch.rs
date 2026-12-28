@@ -20232,6 +20232,7 @@ fn service_request(
                 )
                 .map(|value| serde_json::json!({"value": value}))
         }
+        "shell_appops" => peer.host_mut().shell_appops(request),
         "start_activity" | "broadcast" => {
             let intent = match shell_intent(request.get("intent")) {
                 Ok(intent) => intent,
