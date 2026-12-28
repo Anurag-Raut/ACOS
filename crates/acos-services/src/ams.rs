@@ -3403,10 +3403,13 @@ impl AmsState {
         self.pending_binds.retain(|bind| bind.package != package);
         self.pending_manifest_receivers
             .retain(|receiver| receiver.package != package);
+        let owner_uid = self.package_uid(package);
         let removed_receivers: BTreeSet<u64> = self
             .receivers
             .iter()
-            .filter(|receiver| receiver.package == package || receiver.uid == self.package_uid(package))
+            .filter(|receiver| {
+                receiver.package == package || (owner_uid != 0 && receiver.uid == owner_uid)
+            })
             .map(|receiver| receiver.receiver)
             .collect();
         self.receivers
@@ -3415,7 +3418,6 @@ impl AmsState {
             .retain(|receiver, _| !removed_receivers.contains(receiver));
         self.pending_receivers
             .retain(|receiver| !removed_receivers.contains(&receiver.receiver));
-        let owner_uid = self.package_uid(package);
         self.process_died(None, (owner_uid != 0).then_some(owner_uid));
         for record in &mut self.ordered_broadcasts {
             record.targets.retain(|target| match target {
