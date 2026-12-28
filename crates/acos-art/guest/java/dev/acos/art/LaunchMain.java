@@ -8766,6 +8766,18 @@ public final class LaunchMain {
                 // wall as W4's InputEventReceiver gap).
                 "register_android_view_MotionEvent",
                 "register_android_view_KeyEvent",
+                "register_android_view_SurfaceControlHdrLayerInfoListener",
+                "register_android_view_InputApplicationHandle",
+                "register_android_view_InputWindowHandle",
+                "register_android_view_CompositionSamplingListener",
+                "register_android_view_TunnelModeEnabledListener",
+                "register_android_view_MotionPredictor",
+                "register_android_view_PointerIcon",
+                "register_android_view_VerifiedKeyEvent",
+                "register_android_view_VerifiedMotionEvent",
+                "register_android_window_WindowInfosListener",
+                "register_android_window_ScreenCapture",
+                "register_jni_common",
                 // `ViewRootImpl.performTraversals` -> `dispatchAttachedToWindow`
                 // -> `TextView.drawableStateChanged` -> `StateListAnimator` runs
                 // an `ObjectAnimator`, whose `PropertyValuesHolder` setup uses
