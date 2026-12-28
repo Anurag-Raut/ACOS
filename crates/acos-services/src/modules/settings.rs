@@ -173,7 +173,7 @@ impl Module for SettingsModule {
         let mut report = ModuleReport::of(manifest_ref(), self.profile);
         if self.profile.is_attached() {
             report.reason = Some(format!(
-                "real guest Settings app `{SETTINGS_PACKAGE}` staged for SETTINGS / APPLICATION_DETAILS_SETTINGS / WIFI_SETTINGS / ACCESSIBILITY_SETTINGS / MANAGE_OVERLAY_PERMISSION / APP_NOTIFICATION_SETTINGS / all-files access / MANAGE_DEFAULT_APPS_SETTINGS"
+                "real guest Settings app `{SETTINGS_PACKAGE}` staged for SETTINGS / APPLICATION_DETAILS_SETTINGS / WIFI_SETTINGS / ACCESSIBILITY_SETTINGS / MANAGE_OVERLAY_PERMISSION / APP_NOTIFICATION_SETTINGS / all-files access / MANAGE_UNKNOWN_APP_SOURCES / MANAGE_DEFAULT_APPS_SETTINGS"
             ));
         }
         report

@@ -44,6 +44,7 @@ import java.util.Set;
 public class SettingsActivity extends Activity {
     private static final String TAG = "AcosSettings";
     private static final String OP_MANAGE_EXTERNAL_STORAGE = "android:manage_external_storage";
+    private static final String OP_REQUEST_INSTALL_PACKAGES = "android:request_install_packages";
 
     private TextView titleView;
     private TextView actionView;
@@ -104,6 +105,10 @@ public class SettingsActivity extends Activity {
             title = "All files access";
             String pkg = data != null ? data.getSchemeSpecificPart() : null;
             detail = renderAllFilesAccess(pkg, false);
+        } else if (Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES.equals(action)) {
+            title = "Install unknown apps";
+            String pkg = data != null ? data.getSchemeSpecificPart() : null;
+            detail = renderUnknownSources(pkg);
         } else if (Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION.equals(action)) {
             title = "All files access";
             detail = renderAllFilesAccess(null, true);
@@ -235,6 +240,61 @@ public class SettingsActivity extends Activity {
             return "Package: " + packageName + " (not found)";
         }
         addAllFilesSwitch(appOps, packageName, uid, true);
+        return "Package: " + packageName + " uid=" + uid;
+    }
+
+    private String renderUnknownSources(String packageName) {
+        final AppOpsManager appOps = (AppOpsManager) getSystemService(Context.APP_OPS_SERVICE);
+        final PackageManager pm = getPackageManager();
+        if (appOps == null || pm == null) {
+            return "AppOpsManager or PackageManager unavailable";
+        }
+        if (packageName == null || packageName.isEmpty()) {
+            return "Package: (none)";
+        }
+        int uid;
+        try {
+            ApplicationInfo info = pm.getApplicationInfo(packageName, 0);
+            uid = info.uid;
+        } catch (Throwable t) {
+            Log.w(TAG, "getApplicationInfo failed: " + t);
+            return "Package: " + packageName + " (not found)";
+        }
+        final Switch toggle = new Switch(this);
+        toggle.setId(R.id.settings_unknown_sources_switch);
+        boolean enabled = false;
+        try {
+            enabled = appOps.checkOpNoThrow(OP_REQUEST_INSTALL_PACKAGES, uid, packageName)
+                    == AppOpsManager.MODE_ALLOWED;
+        } catch (Throwable t) {
+            Log.w(TAG, "checkOpNoThrow request install packages failed: " + t);
+        }
+        toggle.setText(packageName + " (uid " + uid + ")");
+        toggle.setTextSize(16f);
+        toggle.setPadding(0, 16, 0, 16);
+        toggle.setChecked(enabled);
+        toggle.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                try {
+                    Method setMode = AppOpsManager.class.getMethod(
+                            "setMode", String.class, int.class, String.class, int.class);
+                    setMode.invoke(
+                            appOps,
+                            OP_REQUEST_INSTALL_PACKAGES,
+                            uid,
+                            packageName,
+                            isChecked ? AppOpsManager.MODE_ALLOWED : AppOpsManager.MODE_ERRORED);
+                    int now = appOps.checkOpNoThrow(
+                            OP_REQUEST_INSTALL_PACKAGES, uid, packageName);
+                    Log.i(TAG, "ACOSPROBE settings_unknown_sources package=" + packageName
+                            + " uid=" + uid + " enabled=" + isChecked + " mode=" + now);
+                } catch (Throwable t) {
+                    Log.w(TAG, "setMode request install packages failed: " + t);
+                }
+            }
+        });
+        dynamicContainer.addView(toggle);
         return "Package: " + packageName + " uid=" + uid;
     }
 
