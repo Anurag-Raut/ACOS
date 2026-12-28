@@ -825,7 +825,7 @@ impl PackageInstallerState {
     fn validate_staged_apks(
         pms: &Arc<Mutex<PmsState>>,
         session: &SessionCommitSnapshot,
-    ) -> std::result::Result<ValidatedPackageSet, (i32, String)> {
+    ) -> std::result::Result<ValidatedPackageSet, (i32, Option<String>, String)> {
         let mut candidate_files: Vec<(String, PathBuf)> = Vec::new();
         for (name, path) in &session.staged_files {
             if session.removed_splits.contains(name) {
@@ -837,6 +837,7 @@ impl PackageInstallerState {
         if candidate_files.is_empty() && session.params.mode != MODE_INHERIT_EXISTING {
             return Err((
                 INSTALL_FAILED_INVALID_APK,
+                None,
                 "No APK files were staged in session".to_string(),
             ));
         }
@@ -856,12 +857,14 @@ impl PackageInstallerState {
             let pkg_name = target_pkg.ok_or_else(|| {
                 (
                     INSTALL_FAILED_INVALID_APK,
+                    None,
                     "MODE_INHERIT_EXISTING requires an installed package".to_string(),
                 )
             })?;
             let existing = existing_package_facts(pms, &pkg_name).ok_or_else(|| {
                 (
                     INSTALL_FAILED_INVALID_APK,
+                    Some(pkg_name.clone()),
                     format!("Package {pkg_name} is not installed"),
                 )
             })?;
@@ -903,18 +906,21 @@ impl PackageInstallerState {
             let apk = Apk::open(&path).map_err(|e| {
                 (
                     INSTALL_PARSE_FAILED_NOT_APK,
+                    None,
                     format!("Failed to parse {stage_name}: {e}"),
                 )
             })?;
             crate::modules::gms::verify_apk_signature(&apk).map_err(|e| {
                 (
                     INSTALL_PARSE_FAILED_NO_CERTIFICATES,
+                    None,
                     format!("Signature verification failed for {stage_name}: {e}"),
                 )
             })?;
             let manifest = apk.manifest().map_err(|e| {
                 (
                     INSTALL_PARSE_FAILED_NOT_APK,
+                    None,
                     format!("Failed to read manifest of {stage_name}: {e}"),
                 )
             })?;
@@ -933,6 +939,7 @@ impl PackageInstallerState {
                 if !seen_splits.insert(split_name.clone()) {
                     return Err((
                         INSTALL_FAILED_INVALID_APK,
+                        Some(item.package.clone()),
                         format!("Duplicate split {split_name}"),
                     ));
                 }
@@ -941,6 +948,7 @@ impl PackageInstallerState {
                 if base.is_some() {
                     return Err((
                         INSTALL_FAILED_INVALID_APK,
+                        Some(item.package.clone()),
                         "Multiple base APKs in session".to_string(),
                     ));
                 }
@@ -951,6 +959,7 @@ impl PackageInstallerState {
         let base = base.ok_or_else(|| {
             (
                 INSTALL_FAILED_INVALID_APK,
+                None,
                 "Session is missing a base APK".to_string(),
             )
         })?;
@@ -959,6 +968,7 @@ impl PackageInstallerState {
             if !expected_pkg.is_empty() && expected_pkg != base.package {
                 return Err((
                     INSTALL_FAILED_INVALID_APK,
+                    Some(base.package.clone()),
                     format!(
                         "APK package {} does not match session package {expected_pkg}",
                         base.package
@@ -971,6 +981,7 @@ impl PackageInstallerState {
             if split.package != base.package {
                 return Err((
                     INSTALL_FAILED_INVALID_APK,
+                    Some(base.package.clone()),
                     format!(
                         "Split {} package {} does not match base {}",
                         split.stage_name, split.package, base.package
@@ -980,6 +991,7 @@ impl PackageInstallerState {
             if split.version_code != base.version_code {
                 return Err((
                     INSTALL_FAILED_INVALID_APK,
+                    Some(base.package.clone()),
                     format!(
                         "Split {} version {} does not match base {}",
                         split.stage_name, split.version_code, base.version_code
@@ -989,6 +1001,7 @@ impl PackageInstallerState {
             if !certificates_equal(&base.signatures, &split.signatures) {
                 return Err((
                     INSTALL_PARSE_FAILED_INCONSISTENT_CERTIFICATES,
+                    Some(base.package.clone()),
                     format!(
                         "Split {} certificates do not match base APK",
                         split.stage_name
@@ -1003,6 +1016,7 @@ impl PackageInstallerState {
             if existing.is_primary {
                 return Err((
                     INSTALL_FAILED_UPDATE_INCOMPATIBLE,
+                    Some(base.package.clone()),
                     format!("Cannot replace active primary package {}", base.package),
                 ));
             }
@@ -1012,6 +1026,7 @@ impl PackageInstallerState {
             {
                 return Err((
                     INSTALL_FAILED_WRONG_INSTALLED_VERSION,
+                    Some(base.package.clone()),
                     format!(
                         "Required installed version {} does not match existing {}",
                         session.params.required_installed_version_code, existing_version
@@ -1021,6 +1036,7 @@ impl PackageInstallerState {
             if !certificates_equal(&existing.signatures, &base.signatures) {
                 return Err((
                     INSTALL_FAILED_UPDATE_INCOMPATIBLE,
+                    Some(base.package.clone()),
                     format!(
                         "Package {} signatures do not match previously installed version",
                         base.package
@@ -1032,6 +1048,7 @@ impl PackageInstallerState {
             {
                 return Err((
                     INSTALL_FAILED_VERSION_DOWNGRADE,
+                    Some(base.package.clone()),
                     format!(
                         "Version {} is older than installed version {}",
                         base.version_code, existing_version
@@ -1041,6 +1058,7 @@ impl PackageInstallerState {
         } else if session.params.required_installed_version_code != VERSION_CODE_HIGHEST {
             return Err((
                 INSTALL_FAILED_WRONG_INSTALLED_VERSION,
+                Some(base.package.clone()),
                 format!(
                     "Package {} is not installed (required version {})",
                     base.package, session.params.required_installed_version_code
@@ -1179,11 +1197,11 @@ impl PackageInstallerState {
         };
         let validated = match Self::validate_staged_apks(&pms, &snapshot) {
             Ok(validated) => validated,
-            Err((legacy_code, msg)) => {
-                let pkg = snapshot
+            Err((legacy_code, package_name, msg)) => {
+                let pkg = package_name.as_deref().or(snapshot
                     .app_package_name
                     .as_deref()
-                    .or(snapshot.params.app_package_name.as_deref());
+                    .or(snapshot.params.app_package_name.as_deref()));
                 return Self::fail_session_flow(
                     state,
                     session_id,
