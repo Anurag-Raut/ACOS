@@ -67,6 +67,8 @@ pub const FLAG_NOT_FOCUSABLE: i32 = 0x0000_0008;
 pub const FLAG_NOT_TOUCHABLE: i32 = 0x0000_0010;
 /// `WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL`.
 pub const FLAG_NOT_TOUCH_MODAL: i32 = 0x0000_0020;
+/// `WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH`.
+pub const FLAG_WATCH_OUTSIDE_TOUCH: i32 = 0x0004_0000;
 
 /// `WindowManager.LayoutParams.FIRST_APPLICATION_WINDOW`.
 pub const FIRST_APPLICATION_WINDOW: i32 = 1;
@@ -579,6 +581,18 @@ impl LayerEntry {
         not_touch_modal(self.flags)
     }
 
+    /// `WindowManager.LayoutParams.isModal()`: focusable and touch-modal.
+    #[must_use]
+    pub const fn is_touch_modal(&self) -> bool {
+        self.focusable() && !self.not_touch_modal()
+    }
+
+    /// `FLAG_WATCH_OUTSIDE_TOUCH`: receives `ACTION_OUTSIDE` on touches outside its frame.
+    #[must_use]
+    pub const fn watches_outside_touch(&self) -> bool {
+        self.flags & FLAG_WATCH_OUTSIDE_TOUCH != 0
+    }
+
     /// `FLAG_DIM_BEHIND`: a dim layer is drawn below this window.
     #[must_use]
     pub const fn dims_behind(&self) -> bool {
@@ -737,12 +751,48 @@ impl WindowLayerStack {
     /// not by registration order or focus).
     #[must_use]
     pub fn hit_test_candidates(&self, p: PointI) -> Vec<WindowId> {
-        self.ordered()
-            .into_iter()
-            .rev()
-            .filter(|e| e.touchable() && e.frame.contains(p.x, p.y))
-            .map(|e| e.window)
-            .collect()
+        self.hit_test_candidates_in_display(p, None)
+    }
+
+    /// Every touchable window under `p` (topmost first), respecting touch-modal
+    /// windows (`!FLAG_NOT_FOCUSABLE && !FLAG_NOT_TOUCH_MODAL`) when `display_frame`
+    /// contains `p`.
+    #[must_use]
+    pub fn hit_test_candidates_in_display(
+        &self,
+        p: PointI,
+        display_frame: Option<RectI>,
+    ) -> Vec<WindowId> {
+        let in_display = display_frame.is_some_and(|r| r.contains(p.x, p.y));
+        let mut out = Vec::new();
+        for e in self.ordered().into_iter().rev() {
+            if !e.touchable() {
+                continue;
+            }
+            if e.frame.contains(p.x, p.y) {
+                out.push(e.window);
+            } else if in_display && e.is_touch_modal() {
+                out.push(e.window);
+                break;
+            }
+        }
+        out
+    }
+
+    /// Touchable windows above `target` that have `FLAG_WATCH_OUTSIDE_TOUCH`
+    /// and do not contain `p` (AOSP `InputDispatcher` `ACTION_OUTSIDE` targets).
+    #[must_use]
+    pub fn outside_touch_watchers(&self, p: PointI, target: Option<WindowId>) -> Vec<WindowId> {
+        let mut out = Vec::new();
+        for e in self.ordered().into_iter().rev() {
+            if Some(e.window) == target {
+                break;
+            }
+            if e.touchable() && !e.frame.contains(p.x, p.y) && e.watches_outside_touch() {
+                out.push(e.window);
+            }
+        }
+        out
     }
 
     /// The window that takes focus: the topmost focusable, visible window,
@@ -1107,6 +1157,47 @@ mod tests {
         assert_eq!(s.hit_test(PointI::new(400, 400)), Some(10));
         // Outside the display: nothing.
         assert_eq!(s.hit_test(PointI::new(5000, 5000)), None);
+    }
+
+    #[test]
+    fn modal_and_outside_touch_routing_match_input_dispatcher() {
+        let mut s = WindowLayerStack::new();
+        s.upsert(entry(10, TYPE_APPLICATION, 0, full(), 1));
+        let mut modal_popup = entry(
+            20,
+            TYPE_APPLICATION_PANEL,
+            0,
+            RectI::new(100, 200, 400, 500),
+            2,
+        );
+        modal_popup.parent = Some(10);
+        s.upsert(modal_popup);
+        assert_eq!(
+            s.hit_test_candidates_in_display(PointI::new(20, 20), Some(full())),
+            vec![20]
+        );
+        assert_eq!(
+            s.outside_touch_watchers(PointI::new(20, 20), Some(20)),
+            Vec::<WindowId>::new()
+        );
+
+        let mut non_modal = entry(
+            20,
+            TYPE_APPLICATION_PANEL,
+            FLAG_NOT_TOUCH_MODAL | FLAG_WATCH_OUTSIDE_TOUCH,
+            RectI::new(100, 200, 400, 500),
+            2,
+        );
+        non_modal.parent = Some(10);
+        s.upsert(non_modal);
+        assert_eq!(
+            s.hit_test_candidates_in_display(PointI::new(20, 20), Some(full())),
+            vec![10]
+        );
+        assert_eq!(
+            s.outside_touch_watchers(PointI::new(20, 20), Some(10)),
+            vec![20]
+        );
     }
 
     #[test]

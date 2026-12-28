@@ -1395,6 +1395,45 @@ impl InputHost {
         None
     }
 
+    /// Live windows above `primary` that watch outside touches at `(x, y)`.
+    #[must_use]
+    pub fn outside_touch_targets(
+        &self,
+        x: f32,
+        y: f32,
+        primary: BinderId,
+    ) -> Vec<(BinderId, (i32, i32))> {
+        let Some(stack) = self.stack.as_ref() else {
+            return Vec::new();
+        };
+        let point = acos_wm::geom::PointI::new(x as i32, y as i32);
+        let candidates = {
+            let wms = stack
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            wms.wm
+                .outside_touch_watchers(point, Some(primary.0))
+                .into_iter()
+                .map(|window| {
+                    let origin = wms
+                        .wm
+                        .windows
+                        .get(&window)
+                        .map(|record| (record.frame.left, record.frame.top))
+                        .unwrap_or((0, 0));
+                    (window, origin)
+                })
+                .collect::<Vec<_>>()
+        };
+        candidates
+            .into_iter()
+            .filter_map(|(window, origin)| {
+                let token = BinderId(window);
+                self.is_live(token).then_some((token, origin))
+            })
+            .collect()
+    }
+
     /// The live window tokens (`{:#x}` strings), for diagnostics.
     #[must_use]
     pub fn live_tokens(&self) -> Vec<String> {
@@ -1926,12 +1965,32 @@ impl InputHost {
             let Some(target) = self.touch_target(hit_x, hit_y) else {
                 return Err((no_touch_target(hit_x, hit_y), false));
             };
+            let watchers = if (action & 0xff) == crate::input_channel::ACTION_DOWN {
+                self.outside_touch_targets(hit_x, hit_y, target.token)
+            } else {
+                Vec::new()
+            };
             let local: Vec<(i32, f32, f32)> = pointers
                 .iter()
                 .map(|&(id, x, y)| (id, x - target.origin.0 as f32, y - target.origin.1 as f32))
                 .collect();
             let gesture = {
                 let mut dispatch = lock(&self.state);
+                for (watcher_token, watcher_origin) in watchers {
+                    let watcher_local = [(
+                        pointers[0].0,
+                        pointers[0].1 - watcher_origin.0 as f32,
+                        pointers[0].2 - watcher_origin.1 as f32,
+                    )];
+                    dispatch.raw_origin = (watcher_origin.0 as f32, watcher_origin.1 as f32);
+                    let _ = dispatch.inject_motion_frame(
+                        watcher_token,
+                        crate::input_channel::ACTION_OUTSIDE,
+                        down_time,
+                        event_time,
+                        &watcher_local,
+                    );
+                }
                 dispatch.raw_origin = (target.origin.0 as f32, target.origin.1 as f32);
                 let gesture = dispatch.inject_motion_frame(
                     target.token,

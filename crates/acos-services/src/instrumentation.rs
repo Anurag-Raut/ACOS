@@ -988,6 +988,15 @@ impl Injector {
         request: &InjectRequest,
         (token, origin): (BinderId, (i32, i32)),
     ) -> Injected {
+        let watchers = match &request.event {
+            InjectedEvent::Motion(samples)
+                if !samples.is_empty() && (samples[0].action & 0xff) == ACTION_DOWN =>
+            {
+                self.input
+                    .outside_touch_targets(samples[0].x(0), samples[0].y(0), token)
+            }
+            _ => Vec::new(),
+        };
         let published = {
             let mut dispatch = self
                 .input
@@ -997,6 +1006,13 @@ impl Injector {
             match &request.event {
                 InjectedEvent::Key(event) => dispatch.publish_key_event(token, *event),
                 InjectedEvent::Motion(samples) => {
+                    for (watcher_token, watcher_origin) in watchers {
+                        let mut outside = samples[0].clone();
+                        outside.action = crate::input_channel::ACTION_OUTSIDE;
+                        outside.transform.tx = -watcher_origin.0 as f32;
+                        outside.transform.ty = -watcher_origin.1 as f32;
+                        let _ = dispatch.inject_motion_series(watcher_token, &[outside]);
+                    }
                     let events: Vec<_> = samples
                         .iter()
                         .map(|sample| {

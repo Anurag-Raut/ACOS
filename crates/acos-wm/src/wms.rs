@@ -420,14 +420,22 @@ impl WindowManager {
                 self.window_task.insert(window.0, parent_task);
             }
         }
+        let attached_frame = if kind == crate::layers::WindowKind::SubWindow {
+            params
+                .token
+                .and_then(|parent| self.windows.get(&parent.0).map(|w| w.frame))
+        } else {
+            None
+        };
         let task = self.task_for_new_window(window.0, kind);
-        let frame = compute_frame_for_requested_in_task(
+        let frame = compute_frame_for_requested_attached(
             &self.display,
             &params,
             UNSPECIFIED_LENGTH,
             UNSPECIFIED_LENGTH,
             task.as_ref(),
             false,
+            attached_frame,
         );
         let display_frame = task
             .filter(|t| t.is_multi_window())
@@ -599,6 +607,15 @@ impl WindowManager {
             self.ui_mode,
             app_locale.as_deref().or(self.locale.as_deref()),
         );
+        let attached_frame = if crate::layers::WindowKind::of(params.type_)
+            == crate::layers::WindowKind::SubWindow
+        {
+            params
+                .token
+                .and_then(|parent| self.windows.get(&parent.0).map(|w| w.frame))
+        } else {
+            None
+        };
         let record = self
             .windows
             .get_mut(&window)
@@ -613,13 +630,14 @@ impl WindowManager {
         record.params = params;
         record.last_requested_width = requested_width;
         record.last_requested_height = requested_height;
-        record.frame = compute_frame_for_requested_in_task(
+        record.frame = compute_frame_for_requested_attached(
             &display,
             &record.params,
             requested_width,
             requested_height,
             task.as_ref(),
             ime_visible,
+            attached_frame,
         );
         record.display_frame = task
             .filter(|t| t.is_multi_window())
@@ -1296,7 +1314,18 @@ impl WindowManager {
     /// search order; the input host skips the ones with no live input channel).
     #[must_use]
     pub fn hit_test_candidates(&self, point: PointI) -> Vec<WindowId> {
-        self.layer_stack().hit_test_candidates(point)
+        self.layer_stack()
+            .hit_test_candidates_in_display(point, Some(self.display.frame))
+    }
+
+    /// Windows above `target` watching outside touches at `point`.
+    #[must_use]
+    pub fn outside_touch_watchers(
+        &self,
+        point: PointI,
+        target: Option<WindowId>,
+    ) -> Vec<WindowId> {
+        self.layer_stack().outside_touch_watchers(point, target)
     }
 
     /// The window that may take focus: the topmost focusable fullscreen
@@ -1805,16 +1834,48 @@ pub fn compute_frame_for_requested_in_task(
     task: Option<&TaskRecord>,
     ime_visible: bool,
 ) -> RectI {
+    compute_frame_for_requested_attached(
+        display,
+        params,
+        requested_width,
+        requested_height,
+        task,
+        ime_visible,
+        None,
+    )
+}
+
+#[must_use]
+pub fn compute_frame_for_requested_attached(
+    display: &DisplaySpec,
+    params: &LayoutParams,
+    requested_width: i32,
+    requested_height: i32,
+    task: Option<&TaskRecord>,
+    ime_visible: bool,
+    attached_frame: Option<RectI>,
+) -> RectI {
+    const FLAG_LAYOUT_IN_SCREEN: i32 = 0x0000_0100;
+    const FLAG_LAYOUT_NO_LIMITS: i32 = 0x0000_0200;
+    const TYPE_SYSTEM_ERROR: i32 = 2010;
+    let in_multi_window = task.is_some_and(TaskRecord::is_multi_window);
     let window_bounds = match task {
         Some(t) if t.is_multi_window() => t.window_frame(display.insets_mode),
         _ => display.window_frame(),
     };
-    let out_display_frame = match display.insets_mode {
+    let mut out_display_frame = match display.insets_mode {
         InsetsMode::Carve => window_bounds,
         InsetsMode::Report => fit_insets_frame(display, params, window_bounds, ime_visible),
     };
-    let mut out_parent_frame = out_display_frame;
-    if ime_visible && (params.private_flags & PRIVATE_FLAG_INSET_PARENT_FRAME_BY_IME) != 0 {
+    let layout_in_screen = (params.flags & FLAG_LAYOUT_IN_SCREEN) == FLAG_LAYOUT_IN_SCREEN;
+    let mut out_parent_frame = match attached_frame {
+        Some(af) if !layout_in_screen => af,
+        _ => out_display_frame,
+    };
+    if attached_frame.is_none()
+        && ime_visible
+        && (params.private_flags & PRIVATE_FLAG_INSET_PARENT_FRAME_BY_IME) != 0
+    {
         apply_bar_inset(
             display.bars.ime_visible,
             out_parent_frame,
@@ -1823,6 +1884,12 @@ pub fn compute_frame_for_requested_in_task(
         );
         out_parent_frame.right = out_parent_frame.right.max(out_parent_frame.left);
         out_parent_frame.bottom = out_parent_frame.bottom.max(out_parent_frame.top);
+    }
+    if (params.flags & FLAG_LAYOUT_NO_LIMITS) != 0
+        && params.type_ != TYPE_SYSTEM_ERROR
+        && !in_multi_window
+    {
+        out_display_frame = RectI::new(-100_000, -100_000, 100_000, 100_000);
     }
     let pw = out_parent_frame.width();
     let ph = out_parent_frame.height();
