@@ -2925,6 +2925,18 @@ pub static SPECS: &[ParcelableSpec] = &[
         ],
         verification: Verification::Full,
     },
+    // `android.os.ParcelDuration(Parcel)` (`ParcelDuration.java:60-63`):
+    // `mSeconds = readLong()`, then `mNanos = readInt()`; `writeToParcel`
+    // writes the same two fields. `IPowerManager` uses it for the battery
+    // discharge prediction.
+    ParcelableSpec {
+        class: "android.os.ParcelDuration",
+        fields: &[
+            FieldOp::Long, // mSeconds
+            FieldOp::Int,  // mNanos
+        ],
+        verification: Verification::Full,
+    },
     ParcelableSpec {
         class: "android.media.AudioAttributes",
         fields: &[

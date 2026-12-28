@@ -563,6 +563,9 @@ pub fn install_with_handles_and_insets(
     let shortcuts = Arc::new(Mutex::new(crate::extras::ShortcutState::new()));
     let jobs = Arc::new(Mutex::new(crate::job_scheduler::JobState::new()));
     let power = Arc::new(Mutex::new(crate::extras::PowerState::new()));
+    host.set_power_state(Some(Arc::clone(&power)));
+    let thermal = Arc::new(Mutex::new(crate::extras::ThermalState::new()));
+    host.set_thermal_state(Some(Arc::clone(&thermal)));
     let alarm = Arc::new(Mutex::new(crate::alarm_manager::AlarmState::new()));
     let notification_for_atms = Arc::clone(&notification);
     {
@@ -1001,8 +1004,14 @@ pub fn install_with_handles_and_insets(
             Arc::clone(&jobs_pms),
         )) as Box<dyn ServiceObject>
     });
+    let power_permissions = Arc::clone(&permissions);
+    let power_settings = Arc::clone(&settings);
     host.register("power", "android.os.IPowerManager", move |_w| {
-        Box::new(crate::extras::PowerService::new(Arc::clone(&power))) as Box<dyn ServiceObject>
+        Box::new(crate::extras::PowerService::with_dependencies(
+            Arc::clone(&power),
+            Arc::clone(&power_permissions),
+            Arc::clone(&power_settings),
+        )) as Box<dyn ServiceObject>
     });
     let account_service = Arc::clone(&account_state);
     host.register("account", "android.accounts.IAccountManager", move |_w| {
@@ -1010,8 +1019,11 @@ pub fn install_with_handles_and_insets(
             &account_service,
         ))) as Box<dyn ServiceObject>
     });
+    let thermal_state = Arc::clone(&thermal);
     host.register("thermalservice", "android.os.IThermalService", move |_w| {
-        Box::new(crate::extras::ThermalService::new()) as Box<dyn ServiceObject>
+        Box::new(crate::extras::ThermalService::with_state(Arc::clone(
+            &thermal_state,
+        ))) as Box<dyn ServiceObject>
     });
     let widget_pms = Arc::clone(&pms_shared);
     host.register(

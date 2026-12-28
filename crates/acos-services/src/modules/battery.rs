@@ -480,6 +480,17 @@ fn state_of(shared: &Arc<Mutex<BatteryState>>) -> std::sync::MutexGuard<'_, Batt
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Keep `IPowerManager`'s battery presence, plug state and discharge prediction
+/// in step with the scripted battery module.
+fn sync_power_state(host: &ServiceHost, present: bool, charging: bool) {
+    if let Some(power) = host.power_state() {
+        power
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_battery(present, charging);
+    }
+}
+
 fn ensure_empty_args(op: &str, args: &Value) -> Result<()> {
     match args {
         Value::Null => Ok(()),
@@ -1010,6 +1021,7 @@ impl Module for BatteryModule {
         host.set_battery_state(Some(Arc::clone(&state)));
         {
             let mut guard = state_of(&state);
+            sync_power_state(host, true, guard.charging);
             let _ = publish_state_and_transitions(host, &mut guard, None)?;
         }
         host.refresh_status_strip();
@@ -1024,6 +1036,7 @@ impl Module for BatteryModule {
             let _ = host.remove_sticky_broadcast(ACTION_DEVICE_STORAGE_LOW);
         }
         host.set_battery_state(None);
+        sync_power_state(host, false, false);
         if let Some(state) = self.state.take() {
             let mut guard = state_of(&state);
             *guard = BatteryState::default();
@@ -1055,6 +1068,7 @@ impl Module for BatteryModule {
                     let previous = snapshot_of(&state);
                     apply_fields(&mut state, map)?;
                     state.sequence = state.sequence.saturating_add(1);
+                    sync_power_state(host, true, state.charging);
                     let (dispatched, matched_receivers) =
                         publish_state_and_transitions(host, &mut state, Some(previous))?;
                     (state.to_json(), dispatched, matched_receivers)
@@ -1079,6 +1093,7 @@ impl Module for BatteryModule {
                         sent_low: state.sent_low,
                         ..BatteryState::default()
                     };
+                    sync_power_state(host, true, state.charging);
                     let (dispatched, matched_receivers) =
                         publish_state_and_transitions(host, &mut state, Some(previous))?;
                     (state.to_json(), dispatched, matched_receivers)

@@ -911,6 +911,8 @@ pub struct ServiceHost {
     picker: Option<std::sync::Arc<std::sync::Mutex<crate::picker_provider::PickerRegistry>>>,
     shared_storage: Option<std::sync::Arc<std::sync::Mutex<crate::shared_storage::SharedStorage>>>,
     battery: Option<std::sync::Arc<std::sync::Mutex<crate::modules::battery::BatteryState>>>,
+    power: Option<std::sync::Arc<std::sync::Mutex<crate::extras::PowerState>>>,
+    thermal: Option<std::sync::Arc<std::sync::Mutex<crate::extras::ThermalState>>>,
     wifi: Option<std::sync::Arc<std::sync::Mutex<crate::modules::wifi::WifiState>>>,
     status_strip: Option<
         std::sync::Arc<std::sync::Mutex<crate::status_strip::StatusStripState>>,
@@ -1266,6 +1268,8 @@ impl ServiceHost {
             picker: None,
             shared_storage: None,
             battery: None,
+            power: None,
+            thermal: None,
             wifi: None,
             status_strip: None,
             status_strip_timezone: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -3215,6 +3219,52 @@ impl ServiceHost {
         &self,
     ) -> Option<std::sync::Arc<std::sync::Mutex<crate::modules::battery::BatteryState>>> {
         self.battery.clone()
+    }
+
+    pub fn set_power_state(
+        &mut self,
+        state: Option<std::sync::Arc<std::sync::Mutex<crate::extras::PowerState>>>,
+    ) {
+        self.power = state;
+    }
+
+    #[must_use]
+    pub fn power_state(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::extras::PowerState>>> {
+        self.power.clone()
+    }
+
+    pub fn set_thermal_state(
+        &mut self,
+        state: Option<std::sync::Arc<std::sync::Mutex<crate::extras::ThermalState>>>,
+    ) {
+        self.thermal = state;
+    }
+
+    #[must_use]
+    pub fn thermal_state(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::extras::ThermalState>>> {
+        self.thermal.clone()
+    }
+
+    /// `cmd thermalservice override-status` / `reset`: update the shared status
+    /// and queue one `IThermalStatusListener.onStatusChange` per listener.
+    pub fn shell_thermal_status(&mut self, status: i32) -> Result<()> {
+        let Some(thermal) = self.thermal.as_ref() else {
+            return Err(ServiceError::Internal(
+                "no thermal service state in this session".into(),
+            ));
+        };
+        let deliveries = thermal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_status(status);
+        for delivery in deliveries {
+            self.queue_delivery(delivery);
+        }
+        Ok(())
     }
 
     pub fn set_wifi_state(

@@ -497,8 +497,59 @@ fn cmd(shell: &mut Shell<'_>, args: &[&str]) -> Output {
         ["appops", rest @ ..] => appops(shell, rest),
         ["input", rest @ ..] => input(shell, rest),
         ["uimode", "night", rest @ ..] => night_mode(shell, rest),
+        ["battery", rest @ ..] => battery(shell, rest),
+        ["thermalservice", rest @ ..] => thermalservice(shell, rest),
         _ => unsupported("cmd", args),
     }
+}
+
+/// Run a `services` control request whose successful answer prints nothing.
+fn service_command(shell: &mut Shell<'_>, request: serde_json::Value) -> Output {
+    let id = shell.session_id();
+    match shell.engine.service_op(&id, request) {
+        Ok(reply) if reply.get("ok").and_then(serde_json::Value::as_bool) != Some(false) => {
+            Output::default()
+        }
+        Ok(reply) => Output::fail(
+            reply
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("command failed"),
+        ),
+        Err(error) => Output::fail(error),
+    }
+}
+
+fn battery(shell: &mut Shell<'_>, args: &[&str]) -> Output {
+    let request = match args {
+        ["unplug"] => json!({"op": "shell_battery", "action": "unplug"}),
+        ["reset"] => json!({"op": "shell_battery", "action": "reset"}),
+        ["set", "ac", value] => match *value {
+            "0" => json!({"op": "shell_battery", "action": "set_ac", "value": 0}),
+            "1" => json!({"op": "shell_battery", "action": "set_ac", "value": 1}),
+            _ => return Output::fail(format!("Error: invalid ac state {value}")),
+        },
+        ["set", "level", value] => match value.parse::<i32>() {
+            Ok(level) if (0..=100).contains(&level) => {
+                json!({"op": "shell_battery", "action": "set_level", "value": level})
+            }
+            _ => return Output::fail(format!("Error: invalid battery level {value}")),
+        },
+        _ => return unsupported("cmd battery", args),
+    };
+    service_command(shell, request)
+}
+
+fn thermalservice(shell: &mut Shell<'_>, args: &[&str]) -> Output {
+    let status = match args {
+        ["override-status", value] => match value.parse::<i32>() {
+            Ok(status) if (0..=6).contains(&status) => status,
+            _ => return Output::fail(format!("Error: invalid thermal status {value}")),
+        },
+        ["reset"] => 0,
+        _ => return unsupported("cmd thermalservice", args),
+    };
+    service_command(shell, json!({"op": "shell_thermal", "status": status}))
 }
 
 fn appops(shell: &mut Shell<'_>, args: &[&str]) -> Output {

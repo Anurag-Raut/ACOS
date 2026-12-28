@@ -20371,6 +20371,70 @@ fn service_request(
                 .map(|value| serde_json::json!({"value": value}))
         }
         "shell_appops" => peer.host_mut().shell_appops(request),
+        "shell_thermal" => {
+            let status = request
+                .get("status")
+                .and_then(|value| value.as_i64())
+                .and_then(|value| i32::try_from(value).ok());
+            let Some(status) = status else {
+                return serde_json::json!({
+                    "ok": false, "cmd": "services", "op": op, "code": "BAD_REQUEST",
+                    "error": "shell_thermal needs integer `status`",
+                });
+            };
+            peer.host_mut()
+                .shell_thermal_status(status)
+                .map(|()| serde_json::json!({}))
+        }
+        "shell_battery" => {
+            let action = request.get("action").and_then(|value| value.as_str()).unwrap_or("");
+            let bad = |detail: String| acos_services::ServiceError::BadRequest {
+                interface: "battery".into(),
+                method: action.to_string(),
+                detail,
+            };
+            let number = request.get("value").and_then(|value| value.as_i64());
+            let control = match action {
+                "unplug" => Ok(("set", serde_json::json!({"charging": false}))),
+                "reset" => Ok(("reset", serde_json::Value::Null)),
+                "set_ac" => match number {
+                    Some(0) => Ok(("set", serde_json::json!({"charging": false}))),
+                    Some(1) => Ok(("set", serde_json::json!({"charging": true}))),
+                    _ => Err(bad("set ac needs 0 or 1".into())),
+                },
+                "set_level" => match number {
+                    Some(level) if (0..=100).contains(&level) => {
+                        Ok(("set", serde_json::json!({"level": level})))
+                    }
+                    _ => Err(bad("set level needs an integer in 0..=100".into())),
+                },
+                other => Err(bad(format!(
+                    "unknown battery action {other:?}; use unplug, reset, set ac 0|1, set level N"
+                ))),
+            };
+            control.and_then(|(control_op, args)| {
+                let attached = modules
+                    .attached()
+                    .iter()
+                    .any(|(id, _)| *id == acos_services::modules::battery::MODULE_ID);
+                if !attached {
+                    modules.attach_live(
+                        peer.host_mut(),
+                        acos_services::modules::battery::MODULE_ID,
+                        acos_services::module::Profile::Scripted,
+                        &acos_services::module::ModuleConfig::default(),
+                    )?;
+                }
+                modules
+                    .control(
+                        peer.host_mut(),
+                        acos_services::modules::battery::MODULE_ID,
+                        control_op,
+                        &args,
+                    )
+                    .map(|_| serde_json::json!({}))
+            })
+        }
         "start_activity" | "broadcast" => {
             let intent = match shell_intent(request.get("intent")) {
                 Ok(intent) => intent,

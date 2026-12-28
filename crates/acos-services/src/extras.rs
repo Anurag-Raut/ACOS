@@ -26,15 +26,20 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use acos_aidl::MethodInfo;
+use acos_parcel::{BinderId, Parcel};
 use rustix::fs::{FileType, Mode, OFlags};
 use rustix::io::Errno;
 
-use crate::ams::{Extra, HostBroadcast, IntentFacts};
+use crate::ams::{Extra, HostBroadcast, IntentFacts, FLAG_RECEIVER_REGISTERED_ONLY};
 use crate::error::{Result, ServiceError};
-use crate::exception::{write_exception, write_no_exception, EX_ILLEGAL_ARGUMENT, EX_SECURITY};
-use crate::host::{CallResult, ServiceObject};
+use crate::exception::{
+    write_exception, write_no_exception, EX_ILLEGAL_ARGUMENT, EX_ILLEGAL_STATE, EX_SECURITY,
+};
+use crate::host::{CallResult, PendingDelivery, ServiceObject};
 use crate::permissions::PermissionStore;
 use crate::pms::PmsState;
+use crate::provider::{Namespace, SettingsState};
+use crate::refs::GuestRefs;
 use crate::value::{Parcelable, Value};
 use crate::wms::WmsState;
 
@@ -570,17 +575,77 @@ impl ServiceObject for StorageService {
 // IThermalService ("thermalservice")
 // ---------------------------------------------------------------------------
 
-/// `IThermalService` handler: a cool device. `PowerManager`'s constructor
-/// fetches this binder, so a null here fails resolution of `PowerManager`
-/// itself (`com.fsck.k9`'s Koin graph).
-#[derive(Debug, Default)]
-pub struct ThermalService;
+/// Descriptor of `android.os.IThermalStatusListener`.
+pub const THERMAL_STATUS_LISTENER_DESCRIPTOR: &str = "android.os.IThermalStatusListener";
 
-impl ThermalService {
-    /// New handler.
+/// `IThermalService` shared state: the current thermal status and the
+/// registered status listeners (`PowerManager.addThermalStatusListener`).
+#[derive(Debug, Default)]
+pub struct ThermalState {
+    /// `PowerManager.THERMAL_STATUS_NONE` until overridden by shell control.
+    pub status: i32,
+    /// Registered listeners, in registration order.
+    listeners: Vec<BinderId>,
+    refs: GuestRefs,
+}
+
+impl ThermalState {
+    /// New state at `THERMAL_STATUS_NONE`.
     #[must_use]
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Current status.
+    #[must_use]
+    pub fn status(&self) -> i32 {
+        self.status
+    }
+
+    /// One `IThermalStatusListener.onStatusChange(int)` delivery.
+    fn status_delivery(&self, listener: BinderId) -> PendingDelivery {
+        let mut data = Parcel::new();
+        data.write_interface_token(THERMAL_STATUS_LISTENER_DESCRIPTOR)
+            .expect("parcel token");
+        data.write_int32(self.status);
+        PendingDelivery {
+            target: listener,
+            interface: THERMAL_STATUS_LISTENER_DESCRIPTOR.to_string(),
+            code: 1,
+            method: "onStatusChange".to_string(),
+            data,
+        }
+    }
+
+    /// Set the status and return one callback per registered listener.
+    pub fn set_status(&mut self, status: i32) -> Vec<PendingDelivery> {
+        self.status = status;
+        self.listeners
+            .iter()
+            .map(|listener| self.status_delivery(*listener))
+            .collect()
+    }
+}
+
+/// `IThermalService` handler: a cool device whose status can be overridden by
+/// the shell (`cmd thermalservice override-status`). `PowerManager`'s
+/// constructor fetches this binder, so a null here fails resolution of
+/// `PowerManager` itself (`com.fsck.k9`'s Koin graph).
+pub struct ThermalService {
+    state: Arc<Mutex<ThermalState>>,
+}
+
+impl ThermalService {
+    /// New handler over a private state.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_state(Arc::new(Mutex::new(ThermalState::new())))
+    }
+
+    /// Wrap the session's shared thermal state.
+    #[must_use]
+    pub fn with_state(state: Arc<Mutex<ThermalState>>) -> Self {
+        Self { state }
     }
 }
 
@@ -589,14 +654,22 @@ impl ServiceObject for ThermalService {
         &mut self,
         interface: &str,
         method: &MethodInfo,
-        _args: &[Value],
+        args: &[Value],
     ) -> Result<CallResult> {
         if interface != "android.os.IThermalService" {
             return Err(unsupported(interface, method));
         }
+        let mut deliveries = Vec::new();
         let reply = match method.name.as_str() {
             // `PowerManager.THERMAL_STATUS_NONE`.
-            "getCurrentThermalStatus" => vec![Value::Int(0)],
+            "getCurrentThermalStatus" => {
+                let status = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .status;
+                vec![Value::Int(status)]
+            }
             "getThermalHeadroom" => vec![Value::Float(1.0)],
             "getCurrentTemperatures" | "getCurrentTemperaturesWithType" => {
                 vec![Value::List(Some(Vec::new()))]
@@ -604,17 +677,62 @@ impl ServiceObject for ThermalService {
             "getCurrentCoolingDevices" | "getCurrentCoolingDevicesWithType" => {
                 vec![Value::List(Some(Vec::new()))]
             }
+            "registerThermalStatusListener" => {
+                let Some(listener) = args.first().and_then(Value::as_binder) else {
+                    return Ok(CallResult {
+                        reply: vec![Value::Bool(false)],
+                        deliveries,
+                    });
+                };
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.refs.hold(listener);
+                if !state.listeners.contains(&listener) {
+                    state.listeners.push(listener);
+                }
+                deliveries.push(state.status_delivery(listener));
+                vec![Value::Bool(true)]
+            }
+            "unregisterThermalStatusListener" => {
+                let Some(listener) = args.first().and_then(Value::as_binder) else {
+                    return Ok(CallResult {
+                        reply: vec![Value::Bool(false)],
+                        deliveries,
+                    });
+                };
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.listeners.retain(|id| *id != listener);
+                vec![Value::Bool(state.refs.release(listener))]
+            }
             "registerThermalEventListener"
             | "registerThermalEventListenerWithType"
-            | "unregisterThermalEventListener"
-            | "registerThermalStatusListener"
-            | "unregisterThermalStatusListener" => vec![Value::Bool(true)],
+            | "unregisterThermalEventListener" => vec![Value::Bool(true)],
             _ => return Err(unsupported(interface, method)),
         };
-        Ok(CallResult {
-            reply,
-            deliveries: Vec::new(),
-        })
+        Ok(CallResult { reply, deliveries })
+    }
+
+    fn drain_retained(&mut self) -> Vec<BinderId> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .refs
+            .drain_retained()
+    }
+
+    fn drain_released(&mut self) -> Vec<BinderId> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .refs
+            .drain_released()
+    }
+
+    fn release_all_refs(&mut self) -> Vec<BinderId> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .refs
+            .release_all()
     }
 }
 
@@ -944,6 +1062,19 @@ impl ServiceObject for ShortcutService {
 // IPowerManager ("power")
 // ---------------------------------------------------------------------------
 
+/// Descriptor of `android.os.IWakeLockCallback`.
+pub const WAKE_LOCK_CALLBACK_DESCRIPTOR: &str = "android.os.IWakeLockCallback";
+/// `PowerManager.ACTION_ENHANCED_DISCHARGE_PREDICTION_CHANGED`.
+pub const ACTION_ENHANCED_DISCHARGE_PREDICTION_CHANGED: &str =
+    "android.os.action.ENHANCED_DISCHARGE_PREDICTION_CHANGED";
+/// Fallback estimate for an unplugged device before an app sets a prediction
+/// (4 hours).
+const DEFAULT_DISCHARGE_PREDICTION: (i64, i32) = (4 * 60 * 60, 0);
+const PERMISSION_REBOOT: &str = "android.permission.REBOOT";
+const PERMISSION_DEVICE_POWER: &str = "android.permission.DEVICE_POWER";
+const PERMISSION_BATTERY_PREDICTION: &str = "android.permission.BATTERY_PREDICTION";
+const PERMISSION_POWER_SAVER: &str = "android.permission.POWER_SAVER";
+
 /// `IPowerManager` handler: the power state of an awake, mains-powered,
 /// non-idle device. Wake locks are recorded and never actually suspend the
 /// host.
@@ -951,6 +1082,19 @@ impl ServiceObject for ShortcutService {
 pub struct PowerState {
     /// Wake locks acquired by the app: `(tag, level_and_flags)`.
     pub wake_locks: Vec<(String, i32)>,
+    /// Whether the battery is plugged in (from the battery module).
+    pub charging: bool,
+    /// Whether the device has a battery (false until `system.battery` attaches).
+    pub battery_present: bool,
+    /// The app's battery discharge prediction `(seconds, nanos)`.
+    pub discharge_prediction: Option<(i64, i32)>,
+    /// Whether the stored prediction is personalized.
+    pub discharge_prediction_personalized: bool,
+    /// Wake lock token (`IBinder` id) -> current `IWakeLockCallback` binder.
+    wake_lock_callbacks: HashMap<u64, BinderId>,
+    /// Wake lock tokens currently held (state `true` has been delivered).
+    held_wake_locks: std::collections::HashSet<u64>,
+    refs: GuestRefs,
 }
 
 impl PowerState {
@@ -959,18 +1103,123 @@ impl PowerState {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Sync the battery module's presence and plug state into the power state.
+    pub fn set_battery(&mut self, present: bool, charging: bool) {
+        self.battery_present = present;
+        self.charging = present && charging;
+        if !present {
+            self.discharge_prediction = None;
+            self.discharge_prediction_personalized = false;
+        }
+    }
+}
+
+fn wake_lock_delivery(target: BinderId, enabled: bool) -> PendingDelivery {
+    let mut data = Parcel::new();
+    data.write_interface_token(WAKE_LOCK_CALLBACK_DESCRIPTOR)
+        .expect("parcel token");
+    data.write_bool(enabled);
+    PendingDelivery {
+        target,
+        interface: WAKE_LOCK_CALLBACK_DESCRIPTOR.to_string(),
+        code: 1,
+        method: "onStateChanged".to_string(),
+        data,
+    }
 }
 
 /// `IPowerManager` handler.
 pub struct PowerService {
     state: std::sync::Arc<std::sync::Mutex<PowerState>>,
+    permissions: Option<std::sync::Arc<std::sync::Mutex<PermissionStore>>>,
+    settings: Option<std::sync::Arc<std::sync::Mutex<SettingsState>>>,
+    pending_broadcasts: Vec<IntentFacts>,
 }
 
 impl PowerService {
-    /// Wrap shared state.
+    /// Wrap shared state without permission or settings tables.
     #[must_use]
     pub fn new(state: std::sync::Arc<std::sync::Mutex<PowerState>>) -> Self {
-        Self { state }
+        Self {
+            state,
+            permissions: None,
+            settings: None,
+            pending_broadcasts: Vec::new(),
+        }
+    }
+
+    /// Wrap shared state with the session's permission and settings tables.
+    #[must_use]
+    pub fn with_dependencies(
+        state: std::sync::Arc<std::sync::Mutex<PowerState>>,
+        permissions: std::sync::Arc<std::sync::Mutex<PermissionStore>>,
+        settings: std::sync::Arc<std::sync::Mutex<SettingsState>>,
+    ) -> Self {
+        Self {
+            state,
+            permissions: Some(permissions),
+            settings: Some(settings),
+            pending_broadcasts: Vec::new(),
+        }
+    }
+
+    fn has_permission(&self, permission: &str) -> bool {
+        let Some(permissions) = self.permissions.as_ref() else {
+            return false;
+        };
+        let store = permissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        store.check_uid_permission(acos_parcel::calling_uid(), permission)
+            == crate::permissions::PERMISSION_GRANTED
+    }
+
+    fn require_permission(&self, call: &str, permission: &str) -> Result<()> {
+        if self.has_permission(permission) {
+            return Ok(());
+        }
+        Err(ServiceError::android(
+            EX_SECURITY,
+            permission_denied_message(call, acos_parcel::calling_uid(), permission),
+        ))
+    }
+
+    fn require_any_permission(&self, call: &str, permissions: &[&str]) -> Result<()> {
+        if permissions.iter().any(|permission| self.has_permission(permission)) {
+            return Ok(());
+        }
+        let permission = permissions.first().copied().unwrap_or("");
+        Err(ServiceError::android(
+            EX_SECURITY,
+            permission_denied_message(call, acos_parcel::calling_uid(), permission),
+        ))
+    }
+
+    fn global_int(&self, key: &str, default: i32) -> Result<i32> {
+        let settings = self
+            .settings
+            .as_ref()
+            .ok_or_else(|| ServiceError::Internal("no settings provider state".into()))?;
+        let settings = settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(settings
+            .get(Namespace::Global, key)
+            .and_then(|value| value.parse::<i32>().ok())
+            .unwrap_or(default))
+    }
+
+    fn set_global_int(&self, key: &str, value: i32) -> Result<()> {
+        let settings = self
+            .settings
+            .as_ref()
+            .ok_or_else(|| ServiceError::Internal("no settings provider state".into()))?;
+        settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .put(Namespace::Global, key, &value.to_string());
+        Ok(())
     }
 }
 
@@ -979,33 +1228,113 @@ impl ServiceObject for PowerService {
         if interface != "android.os.IPowerManager" {
             return Err(unsupported(interface, method));
         }
+        let mut deliveries = Vec::new();
         let reply = match method.name.as_str() {
-            "acquireWakeLock" | "acquireWakeLockAsync" => {
+            "acquireWakeLock" | "acquireWakeLockAsync" | "acquireWakeLockWithUid" => {
                 let tag = str_arg(args, 2).unwrap_or_default();
                 let level = int_arg(args, 1);
-                self.state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .wake_locks
-                    .push((tag, level));
+                let has_callback_arg = matches!(
+                    method.name.as_str(),
+                    "acquireWakeLock" | "acquireWakeLockWithUid"
+                );
+                let callback = if !has_callback_arg {
+                    None
+                } else if method.name == "acquireWakeLockWithUid" {
+                    args.get(6).and_then(Value::as_binder)
+                } else {
+                    args.get(7).and_then(Value::as_binder)
+                };
+                let token = args
+                    .first()
+                    .and_then(Value::as_binder)
+                    .map_or(0, |binder| binder.0);
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut notify = false;
+                if token != 0 {
+                    let newly_held = state.held_wake_locks.insert(token);
+                    if has_callback_arg {
+                        let previous = state.wake_lock_callbacks.get(&token).copied();
+                        let changed = previous != callback;
+                        if changed {
+                            if let Some(old) = previous {
+                                state.refs.release(old);
+                            }
+                            if let Some(new) = callback {
+                                state.refs.hold(new);
+                            }
+                            match callback {
+                                Some(new) => {
+                                    state.wake_lock_callbacks.insert(token, new);
+                                }
+                                None => {
+                                    state.wake_lock_callbacks.remove(&token);
+                                }
+                            }
+                        }
+                        notify = callback.is_some() && (newly_held || changed);
+                    }
+                } else if has_callback_arg && callback.is_some() {
+                    notify = true;
+                }
+                state.wake_locks.push((tag, level));
+                if let Some(callback) = callback {
+                    if notify {
+                        deliveries.push(wake_lock_delivery(callback, true));
+                    }
+                }
                 Vec::new()
             }
-            "acquireWakeLockWithUid" => {
-                let tag = str_arg(args, 2).unwrap_or_default();
-                let level = int_arg(args, 1);
-                self.state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .wake_locks
-                    .push((tag, level));
+            "releaseWakeLock" | "releaseWakeLockAsync" => {
+                let token = args
+                    .first()
+                    .and_then(Value::as_binder)
+                    .map_or(0, |binder| binder.0);
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if token != 0 {
+                    state.held_wake_locks.remove(&token);
+                    if let Some(callback) = state.wake_lock_callbacks.remove(&token) {
+                        state.refs.release(callback);
+                        deliveries.push(wake_lock_delivery(callback, false));
+                    }
+                }
                 Vec::new()
             }
-            "releaseWakeLock"
-            | "releaseWakeLockAsync"
-            | "updateWakeLockUids"
+            "updateWakeLockCallback" => {
+                let token = args
+                    .first()
+                    .and_then(Value::as_binder)
+                    .map_or(0, |binder| binder.0);
+                let callback = args.get(1).and_then(Value::as_binder);
+                if token != 0 {
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let previous = state.wake_lock_callbacks.get(&token).copied();
+                    if previous != callback {
+                        if let Some(old) = previous {
+                            state.refs.release(old);
+                        }
+                        if let Some(new) = callback {
+                            state.refs.hold(new);
+                        }
+                        match callback {
+                            Some(new) => {
+                                state.wake_lock_callbacks.insert(token, new);
+                            }
+                            None => {
+                                state.wake_lock_callbacks.remove(&token);
+                            }
+                        }
+                    }
+                    if let Some(callback) = callback {
+                        if state.held_wake_locks.contains(&token) {
+                            deliveries.push(wake_lock_delivery(callback, true));
+                        }
+                    }
+                }
+                Vec::new()
+            }
+            "updateWakeLockUids"
             | "updateWakeLockUidsAsync"
             | "updateWakeLockWorkSource"
-            | "updateWakeLockCallback"
             | "boostScreenBrightness"
             | "userActivity" => Vec::new(),
             // `PowerManager.isWakeLockLevelSupported` on an always-awake host:
@@ -1024,22 +1353,87 @@ impl ServiceObject for PowerService {
             | "isExemptFromLowPowerStandby"
             | "isScreenBrightnessBoosted"
             | "isAmbientDisplayAvailable"
-            | "isAmbientDisplaySuppressed"
-            | "isBatteryDischargePredictionPersonalized" => {
-                vec![Value::Bool(false)]
-            }
+            | "isAmbientDisplaySuppressed" => vec![Value::Bool(false)],
             // Apps commonly ask whether they are exempt from battery
             // optimisations; on a device with no whitelist the answer is no.
             "isIgnoringBatteryOptimizations" => vec![Value::Bool(false)],
             "getBrightnessConstraint" => vec![Value::Float(0.0)],
-            "getPowerSaveModeTrigger" | "getLastShutdownReason" | "getLastSleepReason" => {
-                vec![Value::Int(0)]
+            "getPowerSaveModeTrigger" => {
+                vec![Value::Int(self.global_int("automatic_power_save_mode", 0)?)]
             }
+            "getLastShutdownReason" | "getLastSleepReason" => vec![Value::Int(0)],
             "getPowerSaveState" => vec![typed_null()],
-            "setPowerModeChecked"
-            | "setPowerSaveModeEnabled"
-            | "setDynamicPowerSaveHint"
-            | "setAdaptivePowerSaveEnabled" => vec![Value::Bool(false)],
+            "setPowerModeChecked" | "setPowerSaveModeEnabled" | "setAdaptivePowerSaveEnabled" => {
+                vec![Value::Bool(false)]
+            }
+            "setDynamicPowerSaveHint" => {
+                self.require_permission("setDynamicPowerSaveHint", PERMISSION_POWER_SAVER)?;
+                let hint = args.first().and_then(Value::as_bool).unwrap_or(false);
+                let threshold = int_arg(args, 1);
+                self.set_global_int("dynamic_power_savings_enabled", i32::from(hint))?;
+                self.set_global_int("dynamic_power_savings_disable_threshold", threshold)?;
+                vec![Value::Bool(true)]
+            }
+            "setBatteryDischargePrediction" => {
+                self.require_any_permission(
+                    "setBatteryDischargePrediction",
+                    &[PERMISSION_BATTERY_PREDICTION, PERMISSION_DEVICE_POWER],
+                )?;
+                let duration = args.first().and_then(Value::as_parcelable);
+                let Some(duration) = duration else {
+                    return Err(ServiceError::android(
+                        EX_ILLEGAL_ARGUMENT,
+                        "time remaining must not be null",
+                    ));
+                };
+                let seconds = duration.field(0).and_then(Value::as_long).unwrap_or(-1);
+                let nanos = duration.field(1).and_then(Value::as_int).unwrap_or(-1);
+                if seconds < 0 || !(0..1_000_000_000).contains(&nanos) {
+                    return Err(ServiceError::android(
+                        EX_ILLEGAL_ARGUMENT,
+                        "time remaining must be a non-negative duration",
+                    ));
+                }
+                let personalized = args.get(1).and_then(Value::as_bool).unwrap_or(false);
+                {
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.charging {
+                        return Err(ServiceError::android(
+                            EX_ILLEGAL_STATE,
+                            "Device is currently charging",
+                        ));
+                    }
+                    state.discharge_prediction = Some((seconds, nanos));
+                    state.discharge_prediction_personalized = personalized;
+                }
+                self.pending_broadcasts.push(IntentFacts {
+                    action: Some(ACTION_ENHANCED_DISCHARGE_PREDICTION_CHANGED.to_string()),
+                    flags: FLAG_RECEIVER_REGISTERED_ONLY,
+                    ..IntentFacts::default()
+                });
+                Vec::new()
+            }
+            "getBatteryDischargePrediction" => {
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if !state.battery_present || state.charging {
+                    vec![typed_null()]
+                } else {
+                    let (seconds, nanos) =
+                        state.discharge_prediction.unwrap_or(DEFAULT_DISCHARGE_PREDICTION);
+                    vec![Value::TypedObject(Parcelable::ordered(
+                        "android.os.ParcelDuration",
+                        vec![Value::Long(seconds), Value::Int(nanos)],
+                    ))]
+                }
+            }
+            "isBatteryDischargePredictionPersonalized" => {
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                vec![Value::Bool(state.discharge_prediction_personalized)]
+            }
+            "reboot" | "rebootSafeMode" => {
+                self.require_permission(method.name.as_str(), PERMISSION_REBOOT)?;
+                return Err(unsupported(interface, method));
+            }
             "setPowerBoost"
             | "setPowerMode"
             | "setStayOnSetting"
@@ -1051,10 +1445,34 @@ impl ServiceObject for PowerService {
             // not something a guest may perform.
             _ => return Err(unsupported(interface, method)),
         };
-        Ok(CallResult {
-            reply,
-            deliveries: Vec::new(),
-        })
+        Ok(CallResult { reply, deliveries })
+    }
+
+    fn drain_retained(&mut self) -> Vec<BinderId> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .refs
+            .drain_retained()
+    }
+
+    fn drain_released(&mut self) -> Vec<BinderId> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .refs
+            .drain_released()
+    }
+
+    fn release_all_refs(&mut self) -> Vec<BinderId> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.wake_lock_callbacks.clear();
+        state.held_wake_locks.clear();
+        state.refs.release_all()
+    }
+
+    fn drain_broadcasts(&mut self) -> Vec<IntentFacts> {
+        std::mem::take(&mut self.pending_broadcasts)
     }
 }
 
@@ -3424,5 +3842,331 @@ mod tests {
         )));
         let reply = call(&mut power, "android.os.IPowerManager", "isInteractive", &[]);
         assert_eq!(reply, vec![Value::Bool(true)]);
+    }
+
+    fn decode_wake_lock(delivery: PendingDelivery) -> (u64, bool) {
+        assert_eq!(delivery.interface, WAKE_LOCK_CALLBACK_DESCRIPTOR);
+        assert_eq!(delivery.code, 1);
+        assert_eq!(delivery.method, "onStateChanged");
+        let mut parcel = delivery.data;
+        parcel.set_data_position(0);
+        parcel
+            .enforce_interface(WAKE_LOCK_CALLBACK_DESCRIPTOR)
+            .expect("token");
+        let enabled = parcel.read_bool().expect("enabled");
+        (delivery.target.0, enabled)
+    }
+
+    #[test]
+    fn power_prediction_settings_and_permissions() {
+        let settings = Arc::new(Mutex::new(SettingsState::new()));
+        let permissions = Arc::new(Mutex::new(PermissionStore::new()));
+        let state = Arc::new(Mutex::new(PowerState::new()));
+        let mut power = PowerService::with_dependencies(
+            Arc::clone(&state),
+            Arc::clone(&permissions),
+            Arc::clone(&settings),
+        );
+        let iface = "android.os.IPowerManager";
+
+        let _guard = CallingGuard::enter(10123, 77);
+        let err = power
+            .call(
+                iface,
+                method(iface, "reboot"),
+                &[
+                    Value::Bool(false),
+                    Value::Str(Some("test".into())),
+                    Value::Bool(false),
+                ],
+            )
+            .expect_err("reboot without REBOOT must fail");
+        assert_eq!(err.exception_code(), EX_SECURITY);
+        let err = power
+            .call(
+                iface,
+                method(iface, "setDynamicPowerSaveHint"),
+                &[Value::Bool(true), Value::Int(80)],
+            )
+            .expect_err("setDynamicPowerSaveHint without POWER_SAVER must fail");
+        assert_eq!(err.exception_code(), EX_SECURITY);
+        let err = power
+            .call(
+                iface,
+                method(iface, "setBatteryDischargePrediction"),
+                &[
+                    Value::TypedObject(Parcelable::ordered(
+                        "android.os.ParcelDuration",
+                        vec![Value::Long(2), Value::Int(0)],
+                    )),
+                    Value::Bool(false),
+                ],
+            )
+            .expect_err("setBatteryDischargePrediction without permission must fail");
+        assert_eq!(err.exception_code(), EX_SECURITY);
+        assert!(matches!(
+            call(&mut power, iface, "getBatteryDischargePrediction", &[])[0],
+            Value::TypedObject(Parcelable::Null)
+        ));
+
+        permissions
+            .lock()
+            .unwrap()
+            .adopt_shell_identity(10123, "com.android.shell".into(), None);
+        assert_eq!(
+            call(
+                &mut power,
+                iface,
+                "setDynamicPowerSaveHint",
+                &[Value::Bool(true), Value::Int(80)]
+            ),
+            vec![Value::Bool(true)]
+        );
+        assert_eq!(
+            settings
+                .lock()
+                .unwrap()
+                .get(Namespace::Global, "dynamic_power_savings_enabled")
+                .as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            settings
+                .lock()
+                .unwrap()
+                .get(Namespace::Global, "dynamic_power_savings_disable_threshold")
+                .as_deref(),
+            Some("80")
+        );
+        assert_eq!(
+            call(&mut power, iface, "getPowerSaveModeTrigger", &[]),
+            vec![Value::Int(0)]
+        );
+        settings
+            .lock()
+            .unwrap()
+            .put(Namespace::Global, "automatic_power_save_mode", "1");
+        assert_eq!(
+            call(&mut power, iface, "getPowerSaveModeTrigger", &[]),
+            vec![Value::Int(1)]
+        );
+
+        state.lock().unwrap().set_battery(true, false);
+        let reply = call(&mut power, iface, "getBatteryDischargePrediction", &[]);
+        let prediction = reply[0].as_parcelable().expect("ParcelDuration");
+        assert_eq!(prediction.class(), Some("android.os.ParcelDuration"));
+        assert_eq!(prediction.field(0), Some(&Value::Long(14_400)));
+        assert_eq!(prediction.field(1), Some(&Value::Int(0)));
+
+        let duration = Value::TypedObject(Parcelable::ordered(
+            "android.os.ParcelDuration",
+            vec![Value::Long(2), Value::Int(0)],
+        ));
+        assert!(call(
+            &mut power,
+            iface,
+            "setBatteryDischargePrediction",
+            &[duration.clone(), Value::Bool(true)]
+        )
+        .is_empty());
+        assert_eq!(
+            call(
+                &mut power,
+                iface,
+                "isBatteryDischargePredictionPersonalized",
+                &[]
+            ),
+            vec![Value::Bool(true)]
+        );
+        let reply = call(&mut power, iface, "getBatteryDischargePrediction", &[]);
+        let prediction = reply[0].as_parcelable().expect("ParcelDuration");
+        assert_eq!(prediction.field(0), Some(&Value::Long(2)));
+        let broadcasts = power.drain_broadcasts();
+        assert_eq!(broadcasts.len(), 1);
+        assert_eq!(
+            broadcasts[0].action.as_deref(),
+            Some(ACTION_ENHANCED_DISCHARGE_PREDICTION_CHANGED)
+        );
+        assert_eq!(
+            broadcasts[0].flags & FLAG_RECEIVER_REGISTERED_ONLY,
+            FLAG_RECEIVER_REGISTERED_ONLY
+        );
+
+        state.lock().unwrap().set_battery(true, true);
+        assert!(matches!(
+            call(&mut power, iface, "getBatteryDischargePrediction", &[])[0],
+            Value::TypedObject(Parcelable::Null)
+        ));
+        let err = power
+            .call(
+                iface,
+                method(iface, "setBatteryDischargePrediction"),
+                &[duration, Value::Bool(false)],
+            )
+            .expect_err("set while charging must fail");
+        assert_eq!(err.exception_code(), EX_ILLEGAL_STATE);
+    }
+
+    #[test]
+    fn power_wake_lock_callbacks_follow_acquire_update_release() {
+        let mut power = PowerService::new(Arc::new(Mutex::new(PowerState::new())));
+        let iface = "android.os.IPowerManager";
+        let token = Value::Binder(Some(BinderId(0x100)));
+        let cb1 = BinderId(0x200);
+        let cb2 = BinderId(0x300);
+        let acquire_args = |callback: Option<BinderId>| {
+            vec![
+                token.clone(),
+                Value::Int(1),
+                Value::Str(Some("tag".into())),
+                Value::Str(Some("pkg".into())),
+                Value::TypedObject(Parcelable::Null),
+                Value::Str(None),
+                Value::Int(0),
+                Value::Binder(callback),
+            ]
+        };
+
+        let result = power
+            .call(iface, method(iface, "acquireWakeLock"), &acquire_args(Some(cb1)))
+            .expect("acquire");
+        assert_eq!(
+            result.deliveries.into_iter().map(decode_wake_lock).collect::<Vec<_>>(),
+            vec![(cb1.0, true)]
+        );
+        assert_eq!(power.drain_retained(), vec![cb1]);
+
+        let result = power
+            .call(
+                iface,
+                method(iface, "updateWakeLockCallback"),
+                &[token.clone(), Value::Binder(Some(cb2))],
+            )
+            .expect("update callback");
+        assert_eq!(
+            result.deliveries.into_iter().map(decode_wake_lock).collect::<Vec<_>>(),
+            vec![(cb2.0, true)]
+        );
+        assert_eq!(power.drain_retained(), vec![cb2]);
+        assert_eq!(power.drain_released(), vec![cb1]);
+
+        let result = power
+            .call(
+                iface,
+                method(iface, "releaseWakeLock"),
+                &[token.clone(), Value::Int(0)],
+            )
+            .expect("release");
+        assert_eq!(
+            result.deliveries.into_iter().map(decode_wake_lock).collect::<Vec<_>>(),
+            vec![(cb2.0, false)]
+        );
+        assert_eq!(power.drain_released(), vec![cb2]);
+
+        let result = power
+            .call(iface, method(iface, "acquireWakeLock"), &acquire_args(Some(cb2)))
+            .expect("re-acquire");
+        assert_eq!(
+            result.deliveries.into_iter().map(decode_wake_lock).collect::<Vec<_>>(),
+            vec![(cb2.0, true)]
+        );
+        assert_eq!(power.drain_retained(), vec![cb2]);
+        let result = power
+            .call(iface, method(iface, "acquireWakeLock"), &acquire_args(Some(cb2)))
+            .expect("acquire while held");
+        assert!(result.deliveries.is_empty());
+        let result = power
+            .call(
+                iface,
+                method(iface, "updateWakeLockCallback"),
+                &[token.clone(), Value::Binder(Some(cb2))],
+            )
+            .expect("update to same callback while held");
+        assert_eq!(
+            result.deliveries.into_iter().map(decode_wake_lock).collect::<Vec<_>>(),
+            vec![(cb2.0, true)]
+        );
+        let result = power
+            .call(
+                iface,
+                method(iface, "updateWakeLockCallback"),
+                &[token.clone(), Value::Binder(None)],
+            )
+            .expect("clear callback");
+        assert!(result.deliveries.is_empty());
+        assert_eq!(power.drain_released(), vec![cb2]);
+        let result = power
+            .call(
+                iface,
+                method(iface, "releaseWakeLock"),
+                &[token, Value::Int(0)],
+            )
+            .expect("release after clearing callback");
+        assert!(result.deliveries.is_empty());
+    }
+
+    fn decode_thermal_status(delivery: PendingDelivery) -> (u64, i32) {
+        assert_eq!(delivery.interface, THERMAL_STATUS_LISTENER_DESCRIPTOR);
+        assert_eq!(delivery.code, 1);
+        assert_eq!(delivery.method, "onStatusChange");
+        let mut parcel = delivery.data;
+        parcel.set_data_position(0);
+        parcel
+            .enforce_interface(THERMAL_STATUS_LISTENER_DESCRIPTOR)
+            .expect("token");
+        let status = parcel.read_int32().expect("status");
+        (delivery.target.0, status)
+    }
+
+    #[test]
+    fn thermal_status_listeners_receive_current_and_override_status() {
+        let state = Arc::new(Mutex::new(ThermalState::new()));
+        let mut thermal = ThermalService::with_state(Arc::clone(&state));
+        let iface = "android.os.IThermalService";
+        let listener = BinderId(0x400);
+        let result = thermal
+            .call(
+                iface,
+                method(iface, "registerThermalStatusListener"),
+                &[Value::Binder(Some(listener))],
+            )
+            .expect("register");
+        assert_eq!(result.reply, vec![Value::Bool(true)]);
+        assert_eq!(
+            result
+                .deliveries
+                .into_iter()
+                .map(decode_thermal_status)
+                .collect::<Vec<_>>(),
+            vec![(listener.0, 0)]
+        );
+        assert_eq!(thermal.drain_retained(), vec![listener]);
+
+        let mut host = crate::host::ServiceHost::new();
+        host.set_thermal_state(Some(Arc::clone(&state)));
+        host.shell_thermal_status(3).expect("override status");
+        assert_eq!(
+            host.take_deliveries()
+                .into_iter()
+                .map(decode_thermal_status)
+                .collect::<Vec<_>>(),
+            vec![(listener.0, 3)]
+        );
+        assert_eq!(
+            call(&mut thermal, iface, "getCurrentThermalStatus", &[]),
+            vec![Value::Int(3)]
+        );
+
+        let result = thermal
+            .call(
+                iface,
+                method(iface, "unregisterThermalStatusListener"),
+                &[Value::Binder(Some(listener))],
+            )
+            .expect("unregister");
+        assert_eq!(result.reply, vec![Value::Bool(true)]);
+        assert_eq!(thermal.drain_released(), vec![listener]);
+        host.shell_thermal_status(1).expect("override after unregister");
+        assert!(host.take_deliveries().is_empty());
     }
 }
