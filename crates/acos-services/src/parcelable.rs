@@ -798,6 +798,26 @@ pub static SPECS: &[ParcelableSpec] = &[
         ],
         verification: Verification::Full,
     },
+    // `WallpaperInfo.writeToParcel` (API 34, `WallpaperInfo.java`): the
+    // scalar metadata fields, then the `ResolveInfo` of the service.
+    ParcelableSpec {
+        class: "android.app.WallpaperInfo",
+        fields: &[
+            FieldOp::Str16,                                    // mSettingsActivityName
+            FieldOp::Int,                                      // mThumbnailResource
+            FieldOp::Int,                                      // mAuthorResource
+            FieldOp::Int,                                      // mDescriptionResource
+            FieldOp::Int,                                      // mContextUriResource
+            FieldOp::Int,                                      // mContextDescriptionResource
+            FieldOp::Bool,                                     // mShowMetadataInPreview
+            FieldOp::Bool,                                     // mSupportsAmbientMode
+            FieldOp::Str16,                                    // mSettingsSliceUri
+            FieldOp::Bool,                                     // mSupportMultipleDisplays
+            FieldOp::Bool,                                     // mShouldUseDefaultUnfoldTransition
+            FieldOp::Nested("android.content.pm.ResolveInfo"), // mService
+        ],
+        verification: Verification::Full,
+    },
     // `FeatureInfo.writeToParcel` (API 34, `FeatureInfo.java`):
     // `writeString8(name); writeInt(version); writeInt(reqGlEsVersion);
     // writeInt(flags)`.
