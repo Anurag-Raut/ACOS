@@ -8515,19 +8515,33 @@ fn resolve_process_pid(pid: i32) -> Option<i32> {
 
 /// Build `Debug.MemoryInfo` from the target process's real `/proc` counters.
 fn process_memory_info_parcelable(host_pid: Option<i32>) -> crate::value::Parcelable {
-    let mut pss = 0i64;
-    let mut pss_file = 0i64;
-    let mut rss = 0i64;
-    let mut private_dirty = 0i64;
-    let mut shared_dirty = 0i64;
-    let mut private_clean = 0i64;
-    let mut shared_clean = 0i64;
-    let mut swap = 0i64;
-    let mut swap_pss = 0i64;
+    let mut categories = [[0i64; 9]; 3];
     let mut has_swap_pss = false;
     if let Some(pid) = host_pid {
-        if let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) {
+        if let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/smaps")) {
+            let mut category = 2usize;
             for line in text.lines() {
+                if line.as_bytes().first().is_some_and(u8::is_ascii_hexdigit) {
+                    let lower = line.to_ascii_lowercase();
+                    category = if lower.contains("dalvik")
+                        || lower.contains(".dex")
+                        || lower.contains(".vdex")
+                        || lower.contains(".oat")
+                        || lower.contains(".art")
+                    {
+                        0
+                    } else if lower.contains(".so")
+                        || lower.contains("[heap]")
+                        || lower.contains("libc_malloc")
+                        || lower.contains("jemalloc")
+                        || lower.contains("scudo")
+                    {
+                        1
+                    } else {
+                        2
+                    };
+                    continue;
+                }
                 let Some((key, rest)) = line.split_once(':') else {
                     continue;
                 };
@@ -8538,39 +8552,42 @@ fn process_memory_info_parcelable(host_pid: Option<i32>) -> crate::value::Parcel
                 else {
                     continue;
                 };
-                match key {
-                    "Pss" => pss = kb,
-                    "Pss_File" => pss_file = kb,
-                    "Rss" => rss = kb,
-                    "Private_Dirty" => private_dirty = kb,
-                    "Shared_Dirty" => shared_dirty = kb,
-                    "Private_Clean" => private_clean = kb,
-                    "Shared_Clean" => shared_clean = kb,
-                    "Swap" => swap = kb,
+                let slot = match key {
+                    "Pss" => 0,
+                    "Rss" => 2,
+                    "Private_Dirty" => 3,
+                    "Shared_Dirty" => 4,
+                    "Private_Clean" => 5,
+                    "Shared_Clean" => 6,
+                    "Swap" => 7,
                     "SwapPss" => {
-                        swap_pss = kb;
                         has_swap_pss = true;
+                        8
                     }
-                    _ => {}
-                }
+                    _ => continue,
+                };
+                categories[category][slot] += kb;
             }
         }
     }
     let int = |value: i64| Value::Int(i32::try_from(value).unwrap_or(i32::MAX));
-    let mut fields = vec![Value::Int(0); 18];
-    fields.extend([
-        int(pss),
-        int(pss_file),
-        int(rss),
-        int(private_dirty),
-        int(shared_dirty),
-        int(private_clean),
-        int(shared_clean),
-        int(swap),
-        Value::Int(i32::from(has_swap_pss)),
-        int(swap_pss),
-        Value::IntArray(Some(vec![0; 288])),
-    ]);
+    let mut fields = Vec::with_capacity(29);
+    for category in &categories[..2] {
+        fields.push(int(category[0]));
+        fields.push(int(0));
+        for slot in 2..9 {
+            fields.push(int(category[slot]));
+        }
+    }
+    let other = &categories[2];
+    fields.push(int(other[0]));
+    fields.push(int(0));
+    for slot in 2..8 {
+        fields.push(int(other[slot]));
+    }
+    fields.push(Value::Int(i32::from(has_swap_pss)));
+    fields.push(int(other[8]));
+    fields.push(Value::IntArray(Some(vec![0; 288])));
     crate::value::Parcelable::ordered("android.os.Debug$MemoryInfo", fields)
 }
 

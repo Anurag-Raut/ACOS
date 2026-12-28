@@ -910,10 +910,10 @@ fn wm(shell: &mut Shell<'_>, args: &[&str]) -> Output {
         shell.engine.set_density(&shell.session_id(), density)
     };
     let result = match args {
-        ["size"] => shell.guest().map(|guest| {
+        ["size"] | ["size", "-d", "0"] | ["size", "--display", "0"] => shell.guest().map(|guest| {
             Output::ok(format!("Physical size: {}x{}\n", guest.natural.0, guest.natural.1))
         }),
-        ["density"] => shell.guest().map(|guest| {
+        ["density"] | ["density", "-d", "0"] | ["density", "--display", "0"] => shell.guest().map(|guest| {
             let physical = shell.device.state().density_before(&guest.token);
             Output::ok(match physical {
                 Some(physical) if physical != guest.density => {

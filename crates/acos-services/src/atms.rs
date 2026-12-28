@@ -8538,6 +8538,15 @@ impl AtmsService {
             (AtmsInterface::ActivityManager, "getProcessesInErrorState") => {
                 vec![Value::List(None)]
             }
+            (AtmsInterface::ActivityManager, "getRunningAppProcesses") => {
+                let mut processes: Vec<_> = state.processes.iter().filter(|p| p.pid > 0).collect();
+                processes.sort_by_key(|p| p.tag);
+                let infos = processes
+                    .into_iter()
+                    .map(|p| Value::Parcelable(state.running_app_process_info(Some(p))))
+                    .collect();
+                vec![Value::List(Some(infos))]
+            }
             (AtmsInterface::ActivityManager, "getMyMemoryState") => {
                 let pid = acos_parcel::calling_pid();
                 let process = if pid == 0 {
