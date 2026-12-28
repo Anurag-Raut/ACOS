@@ -6905,12 +6905,12 @@ public final class LaunchMain {
                 }
             }
         }
-        // TREE1: the node's semantic fields come from the framework's own
+        // TREE1: the node's semantic fields match the framework's own
         // AccessibilityNodeInfo for this View -- the object UiAutomator and every
-        // accessibility service read. createAccessibilityNodeInfo() runs the
-        // View's accessibility delegate (React Native installs
-        // ReactAccessibilityDelegate on every node) and TextView's/EditText's
-        // own rules, so an EditText reports what the platform reports:
+        // accessibility service read. A View with an accessibility delegate
+        // (React Native installs ReactAccessibilityDelegate) is queried through
+        // createAccessibilityNodeInfo(); all other Views use their own getters
+        // so the periodic probe does not invoke View accessibility overrides:
         //   text  = getText() ?: getHint()   (TextView.getTextForAccessibility)
         //   hint  = getHint()                (TextView sets setHintText(mHint))
         //   desc  = getContentDescription()  (the app's accessibilityLabel)
@@ -6922,32 +6922,34 @@ public final class LaunchMain {
         boolean fromNode = false;
         boolean passwordUnknown = false;
         AccessibilityNodeInfo accessibilityNode = null;
-        try {
-            AccessibilityNodeInfo info = v.createAccessibilityNodeInfo();
-            accessibilityNode = info;
-            if (info != null) {
-                CharSequence cs = info.getText();
-                text = cs == null ? "" : cs.toString();
-                CharSequence h = info.getHintText();
-                hint = h == null ? "" : h.toString();
-                CharSequence cd = info.getContentDescription();
-                contentDescription = cd == null ? "" : cd.toString();
-                // AOSP API 34 TextView.onInitializeAccessibilityNodeInfoInternal sets
-                // the text unconditionally -- getTextForAccessibility() -- and only
-                // *flags* the node with setPassword(true). So a device (and
-                // `uiautomator dump`) exposes a password field's characters and the
-                // flag. ACOS mirrors that and publishes the flag; redacting the text
-                // here would invent a tree the platform never exposes (and did: it
-                // broke refapp-lesson's typed-token assertion).
-                password = info.isPassword();
-                fromNode = true;
+        if (get(v, "mAccessibilityDelegate") != null) {
+            try {
+                AccessibilityNodeInfo info = v.createAccessibilityNodeInfo();
+                accessibilityNode = info;
+                if (info != null) {
+                    CharSequence cs = info.getText();
+                    text = cs == null ? "" : cs.toString();
+                    CharSequence h = info.getHintText();
+                    hint = h == null ? "" : h.toString();
+                    CharSequence cd = info.getContentDescription();
+                    contentDescription = cd == null ? "" : cd.toString();
+                    // AOSP API 34 TextView.onInitializeAccessibilityNodeInfoInternal sets
+                    // the text unconditionally -- getTextForAccessibility() -- and only
+                    // *flags* the node with setPassword(true). So a device (and
+                    // `uiautomator dump`) exposes a password field's characters and the
+                    // flag. ACOS mirrors that and publishes the flag; redacting the text
+                    // here would invent a tree the platform never exposes (and did: it
+                    // broke refapp-lesson's typed-token assertion).
+                    password = info.isPassword();
+                    fromNode = true;
+                }
+            } catch (Throwable ignored) {
             }
-        } catch (Throwable ignored) {
         }
         if (!fromNode) {
-            // No node info (a detached/hostile View): fall back to the View's own
-            // fields, keeping TextView's accessibility text rule explicit rather
-            // than inventing a value the platform would not expose.
+            // No accessibility delegate (or a detached/hostile View): use the
+            // View's own fields, keeping TextView's accessibility text rule
+            // explicit rather than inventing a value the platform would not expose.
             try {
                 if (v instanceof TextView) {
                     CharSequence cs = ((TextView) v).getText();
