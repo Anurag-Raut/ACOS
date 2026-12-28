@@ -509,6 +509,31 @@ pub static SPECS: &[ParcelableSpec] = &[
     // out of string payload bytes and threw
     // `OutOfMemoryError: Failed to allocate a 7676737936 byte allocation at
     // Parcel.createString8Array` for `getPackageInfo(pkg, 0x100024c0)`.
+    // `android.content.pm.UserInfo.writeToParcel` (API 34,
+    // `UserInfo.java:558`): 15 calls, including the API-34 `userType` string,
+    // timestamps and profile fields. `IUserManager.getUsers` returns a
+    // `List<UserInfo>`, and Bedstead's permission bootstrap needs it.
+    ParcelableSpec {
+        class: "android.content.pm.UserInfo",
+        fields: &[
+            FieldOp::Int,    // id
+            FieldOp::Str8,   // name
+            FieldOp::Str8,   // iconPath
+            FieldOp::Int,    // flags
+            FieldOp::Str8,   // userType
+            FieldOp::Int,    // serialNumber
+            FieldOp::Long,   // creationTime
+            FieldOp::Long,   // lastLoggedInTime
+            FieldOp::Str8,   // lastLoggedInFingerprint
+            FieldOp::Bool,   // partial
+            FieldOp::Bool,   // preCreated
+            FieldOp::Int,    // profileGroupId
+            FieldOp::Bool,   // guestToRemove
+            FieldOp::Int,    // restrictedProfileParentId
+            FieldOp::Int,    // profileBadge
+        ],
+        verification: Verification::Full,
+    },
     ParcelableSpec {
         class: "android.content.pm.PackageInfo",
         fields: &[

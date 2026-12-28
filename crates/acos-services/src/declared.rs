@@ -2138,16 +2138,35 @@ impl UserState {
         }
     }
 
-    fn user_info(&self) -> Value {
-        // `android.content.pm.UserInfo.writeToParcel`: id, name, flags, iconPath,
-        // (optional) userType, (optional) restricted profile parent.
+    /// The single user's `UserInfo` parcelable value.
+    pub(crate) fn user_info(&self) -> Value {
+        // Single full system user: FLAG_PRIMARY | FLAG_ADMIN | FLAG_INITIALIZED
+        // | FLAG_FULL | FLAG_SYSTEM | FLAG_MAIN, matching
+        // `UserTypeFactory.getDefaultTypeFullSystem`.
+        const USER_FLAGS: i32 = 0x0000_0001
+            | 0x0000_0002
+            | 0x0000_0010
+            | 0x0000_0400
+            | 0x0000_0800
+            | 0x0000_4000;
         Value::TypedObject(crate::value::Parcelable::ordered(
             "android.content.pm.UserInfo",
             vec![
                 Value::Int(self.user_id),
                 Value::Str8(Some(self.name.clone())),
-                Value::Int(0),
                 Value::Str8(None),
+                Value::Int(USER_FLAGS),
+                Value::Str8(Some("android.os.usertype.full.SYSTEM".to_string())),
+                Value::Int(0),
+                Value::Long(0),
+                Value::Long(0),
+                Value::Str8(None),
+                Value::Bool(false),
+                Value::Bool(false),
+                Value::Int(-10000),
+                Value::Bool(false),
+                Value::Int(-10000),
+                Value::Int(0),
             ],
         ))
     }

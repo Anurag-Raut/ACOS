@@ -8683,6 +8683,21 @@ impl AtmsService {
                 }
                 vec![Value::List(Some(tasks))]
             }
+            (AtmsInterface::ActivityTaskManager, "removeRootTasksWithActivityTypes") => {
+                // Every ACOS activity is a standard activity in a root task.
+                let types = match args.first() {
+                    Some(Value::IntArray(Some(types))) => types.clone(),
+                    _ => Vec::new(),
+                };
+                if types.contains(&1) {
+                    let task_ids: Vec<i32> =
+                        state.ams.tasks.iter().map(|task| task.id).collect();
+                    for task_id in task_ids {
+                        state.remove_task(task_id);
+                    }
+                }
+                Vec::new()
+            }
             (AtmsInterface::ActivityTaskManager, "getTasks")
             | (AtmsInterface::ActivityManager, "getTasks") => {
                 let max_num = args.first().and_then(Value::as_int).unwrap_or(0);
@@ -9330,6 +9345,16 @@ impl AtmsService {
                     ));
                 }
                 vec![Value::Bool(false)]
+            }
+            (AtmsInterface::ActivityManager, "setStopUserOnSwitch") => {
+                // ACOS has one user and never switches users.
+                Vec::new()
+            }
+            (AtmsInterface::ActivityManager, "getCurrentUser") => {
+                vec![crate::declared::UserState::new().user_info()]
+            }
+            (AtmsInterface::ActivityManager, "getCurrentUserId") => {
+                vec![Value::Int(crate::declared::USER_SYSTEM)]
             }
             (AtmsInterface::ActivityManager, "getServices") => {
                 let max_num = args.first().and_then(Value::as_int).unwrap_or(0);
@@ -10604,5 +10629,38 @@ mod get_mime_type_filter_tests {
             .unwrap()
             .expect("empty bundle");
         assert!(bundle.entries.is_empty());
+    }
+
+    #[test]
+    fn current_user_is_the_single_system_user() {
+        let state = Arc::new(Mutex::new(AtmsState::new()));
+        let mut service = AtmsService::new(
+            AtmsInterface::ActivityManager,
+            state,
+            Wiring::default(),
+        );
+        let id_method = acos_aidl::lookup_by_name(
+            "android.app.IActivityManager",
+            "getCurrentUserId",
+        )
+        .expect("method");
+        let id = service
+            .call("android.app.IActivityManager", id_method, &[])
+            .expect("call");
+        assert_eq!(id.reply, vec![Value::Int(0)]);
+
+        let user_method = acos_aidl::lookup_by_name(
+            "android.app.IActivityManager",
+            "getCurrentUser",
+        )
+        .expect("method");
+        let user = service
+            .call("android.app.IActivityManager", user_method, &[])
+            .expect("call");
+        let Value::TypedObject(parcelable) = &user.reply[0] else {
+            panic!("getCurrentUser must return a UserInfo parcelable");
+        };
+        assert_eq!(parcelable.class(), Some("android.content.pm.UserInfo"));
+        assert_eq!(parcelable.field(0), Some(&Value::Int(0)));
     }
 }

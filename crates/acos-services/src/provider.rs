@@ -326,6 +326,9 @@ pub struct SettingsState {
     /// `HashMap` (`DeviceConfig.getProperties` reads the reply through
     /// `Bundle.getSerializable`).
     pub config: BTreeMap<String, String>,
+    /// `Settings.Config` sync-disabled mode (`0` none, `1` persistent,
+    /// `2` until reboot).
+    pub sync_disabled_mode: i32,
     /// The generation counter backing.
     pub generation: Box<dyn GenerationBacking>,
     /// The namespaces whose generation fd has already been handed out.
@@ -396,6 +399,7 @@ impl SettingsState {
             secure: defaults.secure,
             system: defaults.system,
             config: defaults.config,
+            sync_disabled_mode: 0,
             generation: Box::new(MemfdGeneration::new()),
             generation_sent: [false; 3],
             observers: Vec::new(),
@@ -485,6 +489,65 @@ impl SettingsState {
         }
         if method == "GET_config" {
             return self.get_config(arg);
+        }
+        if method == "PUT_config" {
+            let value = extras
+                .and_then(|b| b.get("value"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if !arg.is_empty() {
+                self.config.insert(arg.to_string(), value);
+            }
+            return Ok(Bundle::new());
+        }
+        if method == "DELETE_config" {
+            if arg.is_empty() {
+                self.config.clear();
+            } else {
+                self.config.remove(arg);
+            }
+            return Ok(Bundle::new());
+        }
+        if method == "RESET_config" {
+            let prefix = extras
+                .and_then(|b| b.get("_prefix"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            self.config.retain(|key, _| !key.starts_with(prefix));
+            return Ok(Bundle::new());
+        }
+        if method == "SET_ALL_config" {
+            let prefix = extras
+                .and_then(|b| b.get("_prefix"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            self.config.retain(|key, _| !key.starts_with(prefix));
+            if let Some(Value::Map(Some(entries))) = extras.and_then(|b| b.get("_flags")) {
+                for (key, value) in entries {
+                    let DynamicValue::String(Some(key)) = key else { continue };
+                    let DynamicValue::String(Some(value)) = value else { continue };
+                    self.config.insert(key.clone(), value.clone());
+                }
+            }
+            let mut bundle = Bundle::new();
+            bundle.put("config_set_all_return", Value::Int(1));
+            return Ok(bundle);
+        }
+        if method == "SET_SYNC_DISABLED_MODE_config" {
+            self.sync_disabled_mode = extras
+                .and_then(|b| b.get("_disabled_mode"))
+                .and_then(Value::as_int)
+                .unwrap_or(0);
+            return Ok(Bundle::new());
+        }
+        if method == "GET_SYNC_DISABLED_MODE_config" {
+            let mut bundle = Bundle::new();
+            bundle.put(
+                "config_get_sync_disabled_mode_return",
+                Value::Int(self.sync_disabled_mode),
+            );
+            return Ok(bundle);
         }
         let Some((is_put, namespace)) = Namespace::from_method(method) else {
             return Err(ServiceError::UnsupportedAndroidApi {
@@ -1498,6 +1561,37 @@ mod tests {
             entries[0].0,
             crate::value::DynamicValue::String(Some("textclassifier/foo".into()))
         );
+    }
+
+    #[test]
+    fn config_put_delete_and_sync_mode_round_trip() {
+        let mut state = SettingsState::new();
+        let mut extras = Bundle::new();
+        extras.put("value", Value::Str(Some("1".into())));
+        state
+            .call("PUT_config", "namespace/key", Some(&extras))
+            .unwrap();
+        let bundle = state.call("GET_config", "namespace/key", None).unwrap();
+        assert_eq!(
+            bundle.get("value"),
+            Some(&Value::Str(Some("1".into())))
+        );
+
+        let mut sync = Bundle::new();
+        sync.put("_disabled_mode", Value::Int(2));
+        state
+            .call("SET_SYNC_DISABLED_MODE_config", "", Some(&sync))
+            .unwrap();
+        let bundle = state
+            .call("GET_SYNC_DISABLED_MODE_config", "", None)
+            .unwrap();
+        assert_eq!(
+            bundle.get("config_get_sync_disabled_mode_return"),
+            Some(&Value::Int(2))
+        );
+
+        state.call("DELETE_config", "namespace/key", None).unwrap();
+        assert!(!state.config.contains_key("namespace/key"));
     }
 
     #[test]
