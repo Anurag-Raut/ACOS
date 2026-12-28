@@ -1656,6 +1656,7 @@ struct SecondaryPool {
     package_installer: Option<
         Arc<std::sync::Mutex<acos_services::package_installer::PackageInstallerState>>,
     >,
+    pending_package_cleanup: Vec<(String, PathBuf)>,
 }
 
 fn build_secondary_spec(
@@ -1835,6 +1836,18 @@ impl SecondaryPool {
             next_tag,
             next_instance: 0,
             package_installer,
+            pending_package_cleanup: Vec::new(),
+        }
+    }
+
+    fn cleanup_pending_package_dirs(&mut self) {
+        let pending = std::mem::take(&mut self.pending_package_cleanup);
+        for (package, dir) in pending {
+            if self.guests.values().any(|guest| guest.spec.package == package) {
+                self.pending_package_cleanup.push((package, dir));
+            } else {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
         }
     }
 
@@ -1859,6 +1872,7 @@ impl SecondaryPool {
                     layout,
                     replacing,
                     dont_kill_app,
+                    old_install_dir,
                 } => {
                     if replacing && !dont_kill_app {
                         let tags: Vec<u32> = self
@@ -1906,6 +1920,17 @@ impl SecondaryPool {
                             self.next_tag += 1;
                             allocated
                         });
+                    if let Some(old_dir) = old_install_dir {
+                        if self
+                            .guests
+                            .values()
+                            .any(|guest| guest.spec.package == package)
+                        {
+                            self.pending_package_cleanup.push((package.clone(), old_dir));
+                        } else {
+                            let _ = std::fs::remove_dir_all(&old_dir);
+                        }
+                    }
                     self.specs.retain(|s| s.package != package);
                     let spec = build_secondary_spec(tag, &extra, &self.run_root, &self.out_dir);
                     self.specs.push(spec);
@@ -1917,6 +1942,7 @@ impl SecondaryPool {
                 }
             }
         }
+        self.cleanup_pending_package_dirs();
     }
 
     /// Whether a package already has a registered secondary spec.
@@ -2526,6 +2552,7 @@ impl SecondaryPool {
                 .unwrap_or_else(|e| e.into_inner())
                 .process_died(*tag);
         }
+        self.cleanup_pending_package_dirs();
         exited
     }
 
@@ -3667,6 +3694,8 @@ pub(crate) fn launch_session(
                 installed_root: app_installed.clone(),
                 abi_policy: abi_policy.clone(),
                 installer_app_package: stock_installer_package.clone(),
+                app_data_root: Some(app_data.clone()),
+                storage_root: Some(crate::session_data::storage_root_for(&app_data)),
                 ..acos_services::package_installer::PackageInstallerConfig::default()
             },
         );

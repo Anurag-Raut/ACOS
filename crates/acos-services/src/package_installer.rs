@@ -156,6 +156,9 @@ const ACTION_PACKAGE_ADDED: &str = "android.intent.action.PACKAGE_ADDED";
 const ACTION_PACKAGE_REPLACED: &str = "android.intent.action.PACKAGE_REPLACED";
 const ACTION_MY_PACKAGE_REPLACED: &str = "android.intent.action.MY_PACKAGE_REPLACED";
 const ACTION_PACKAGE_REMOVED: &str = "android.intent.action.PACKAGE_REMOVED";
+const ACTION_PACKAGE_FULLY_REMOVED: &str = "android.intent.action.PACKAGE_FULLY_REMOVED";
+const ACTION_PACKAGE_REMOVED_INTERNAL: &str = "android.intent.action.PACKAGE_REMOVED_INTERNAL";
+const ACTION_UID_REMOVED: &str = "android.intent.action.UID_REMOVED";
 
 const EXTRA_SESSION_ID: &str = "android.content.pm.extra.SESSION_ID";
 const EXTRA_STATUS: &str = "android.content.pm.extra.STATUS";
@@ -169,6 +172,11 @@ const EXTRA_INTENT: &str = "android.intent.extra.INTENT";
 const EXTRA_UID: &str = "android.intent.extra.UID";
 const EXTRA_REPLACING: &str = "android.intent.extra.REPLACING";
 const EXTRA_DATA_REMOVED: &str = "android.intent.extra.DATA_REMOVED";
+const EXTRA_SYSTEM_UPDATE_UNINSTALL: &str = "android.intent.extra.SYSTEM_UPDATE_UNINSTALL";
+const EXTRA_DONT_KILL_APP: &str = "android.intent.extra.DONT_KILL_APP";
+const EXTRA_USER_INITIATED: &str = "android.intent.extra.USER_INITIATED";
+const EXTRA_REMOVED_FOR_ALL_USERS: &str = "android.intent.extra.REMOVED_FOR_ALL_USERS";
+const PLATFORM_PACKAGE_NAME: &str = "android";
 
 const FILE_BRIDGE_CMD_WRITE: i32 = 1;
 const FILE_BRIDGE_CMD_FSYNC: i32 = 2;
@@ -193,6 +201,7 @@ pub enum PackageLifecycleEvent {
         layout: crate::native_libs::NativeLibLayout,
         replacing: bool,
         dont_kill_app: bool,
+        old_install_dir: Option<PathBuf>,
     },
     Removed {
         package: String,
@@ -209,6 +218,8 @@ pub struct PackageInstallerConfig {
     pub guest_installed_root: String,
     pub abi_policy: AbiPolicy,
     pub installer_app_package: Option<String>,
+    pub app_data_root: Option<PathBuf>,
+    pub storage_root: Option<PathBuf>,
     pub max_session_bytes: u64,
 }
 
@@ -226,6 +237,8 @@ impl Default for PackageInstallerConfig {
             guest_installed_root: "/data/app-installed".to_string(),
             abi_policy: AbiPolicy::x86_64_only(),
             installer_app_package: None,
+            app_data_root: None,
+            storage_root: None,
             max_session_bytes: DEFAULT_MAX_SESSION_BYTES,
         }
     }
@@ -272,7 +285,7 @@ struct SessionParamsData {
 struct PreapprovalDetailsData {
     icon: Parcelable,
     label: String,
-    _locale: String,
+    locale: String,
     package_name: String,
 }
 
@@ -444,6 +457,52 @@ impl InstallSessionRecord {
             app_package_name: self.app_package_name.clone(),
         }
     }
+}
+
+const MAX_SAFE_LABEL_LENGTH: usize = 1000;
+
+fn normalize_app_label(raw: &str) -> String {
+    raw.trim().chars().take(MAX_SAFE_LABEL_LENGTH).collect()
+}
+
+fn apk_app_label(apk: &Apk, label_ref: u32, fallback: &str, locale: &str) -> String {
+    let label = if label_ref != 0 {
+        apk.resources()
+            .ok()
+            .flatten()
+            .and_then(|table| table.resolve_string_with_locale(label_ref, locale))
+            .map(|text| text.trim().to_string())
+    } else {
+        None
+    };
+    normalize_app_label(label.as_deref().unwrap_or(fallback))
+}
+
+fn installed_package_app_label(pms: &Arc<Mutex<PmsState>>, package: &str) -> Option<String> {
+    let (literal, label_res, apk_path) = {
+        let guard = pms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let record = guard.lookup(Some(package))?;
+        (
+            record.app.non_localized_label.clone(),
+            record.app.label_res,
+            record.apk_path.clone(),
+        )
+    };
+    if let Some(label) = literal {
+        return Some(normalize_app_label(&label));
+    }
+    if label_res != 0 {
+        let resolved = Apk::open(&apk_path)
+            .ok()
+            .and_then(|apk| apk.resources().ok().flatten())
+            .and_then(|table| table.resolve_string(label_res as u32));
+        if let Some(label) = resolved {
+            return Some(normalize_app_label(&label));
+        }
+    }
+    Some(package.to_string())
 }
 
 fn existing_package_facts(
@@ -841,6 +900,162 @@ impl PackageInstallerState {
             &BroadcastSender::system(),
             options,
         );
+    }
+
+    fn broadcast_package_event_targeted(
+        &self,
+        intent: &IntentFacts,
+        target_package: &str,
+        target_uid: Option<u32>,
+    ) {
+        let Some(uid) = target_uid.or_else(|| {
+            if target_package == PLATFORM_PACKAGE_NAME {
+                Some(SYSTEM_UID)
+            } else {
+                self.pms
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .lookup(Some(target_package))
+                    .and_then(|record| u32::try_from(record.app.uid).ok())
+            }
+        }) else {
+            return;
+        };
+        let mut allowed = BTreeSet::new();
+        allowed.insert(uid);
+        let mut targeted = intent.clone();
+        targeted.package = Some(target_package.to_string());
+        self.broadcast_package_event(&targeted, &allowed);
+    }
+
+    fn insert_removed_extras(
+        intent: &mut IntentFacts,
+        uid: i32,
+        data_removed: bool,
+        dont_kill_app: bool,
+        replacing: bool,
+        removed_for_all_users: bool,
+    ) {
+        intent.extras.insert(EXTRA_UID.to_string(), Extra::Int(uid));
+        intent
+            .extras
+            .insert(EXTRA_DATA_REMOVED.to_string(), Extra::Bool(data_removed));
+        intent.extras.insert(
+            EXTRA_SYSTEM_UPDATE_UNINSTALL.to_string(),
+            Extra::Bool(false),
+        );
+        intent.extras.insert(
+            EXTRA_DONT_KILL_APP.to_string(),
+            Extra::Bool(dont_kill_app),
+        );
+        intent
+            .extras
+            .insert(EXTRA_USER_INITIATED.to_string(), Extra::Bool(true));
+        if replacing {
+            intent
+                .extras
+                .insert(EXTRA_REPLACING.to_string(), Extra::Bool(true));
+        }
+        intent.extras.insert(
+            EXTRA_REMOVED_FOR_ALL_USERS.to_string(),
+            Extra::Bool(removed_for_all_users),
+        );
+    }
+
+    fn send_removed_broadcasts(
+        &self,
+        package: &str,
+        uid: i32,
+        installer_package: Option<&str>,
+        installer_uid: Option<u32>,
+        visible_uids: &BTreeSet<u32>,
+        data_removed: bool,
+        dont_kill_app: bool,
+        replacing: bool,
+        removed_for_all_users: bool,
+    ) {
+        let pkg_uri = format!("package:{package}");
+        let mut removed = IntentFacts::action(ACTION_PACKAGE_REMOVED);
+        removed.data = Some(pkg_uri.clone());
+        Self::insert_removed_extras(
+            &mut removed,
+            uid,
+            data_removed,
+            dont_kill_app,
+            replacing,
+            removed_for_all_users,
+        );
+        if let Some(installer) = installer_package {
+            self.broadcast_package_event_targeted(&removed, installer, installer_uid);
+        }
+        self.broadcast_package_event(&removed, visible_uids);
+        let mut internal = IntentFacts::action(ACTION_PACKAGE_REMOVED_INTERNAL);
+        internal.data = Some(pkg_uri);
+        Self::insert_removed_extras(
+            &mut internal,
+            uid,
+            data_removed,
+            dont_kill_app,
+            replacing,
+            removed_for_all_users,
+        );
+        self.broadcast_package_event_targeted(&internal, PLATFORM_PACKAGE_NAME, None);
+        if data_removed && !replacing {
+            let mut fully = IntentFacts::action(ACTION_PACKAGE_FULLY_REMOVED);
+            fully.data = Some(format!("package:{package}"));
+            Self::insert_removed_extras(
+                &mut fully,
+                uid,
+                data_removed,
+                dont_kill_app,
+                replacing,
+                removed_for_all_users,
+            );
+            self.broadcast_package_event(&fully, visible_uids);
+            let mut uid_removed = IntentFacts::action(ACTION_UID_REMOVED);
+            Self::insert_removed_extras(
+                &mut uid_removed,
+                uid,
+                data_removed,
+                dont_kill_app,
+                replacing,
+                removed_for_all_users,
+            );
+            self.broadcast_package_event(&uid_removed, visible_uids);
+        }
+    }
+
+    fn cleanup_uninstalled_package_files(&self, package: &str) {
+        if let Some(root) = self.config.app_data_root.as_ref() {
+            let _ = fs::remove_dir_all(root.join(package));
+            let _ = fs::remove_dir_all(root.join(".device-protected").join(package));
+        }
+        if let Some(root) = self.config.storage_root.as_ref() {
+            let _ = fs::remove_dir_all(root.join(package));
+        }
+        let installed_root = &self.config.installed_root;
+        let prefix = format!("{package}-");
+        if let Ok(entries) = fs::read_dir(installed_root) {
+            for entry in entries.flatten() {
+                let is_dir = entry
+                    .file_type()
+                    .map(|kind| kind.is_dir() && !kind.is_symlink())
+                    .unwrap_or(false);
+                if !is_dir {
+                    continue;
+                }
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                let Some(suffix) = name.strip_prefix(&prefix) else {
+                    continue;
+                };
+                if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
+            }
+        }
     }
 
     fn should_require_user_action(
@@ -1368,27 +1583,117 @@ impl PackageInstallerState {
             }
         };
 
-        let preapproval_mismatch = {
+        let preapproval = {
             let guard = state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.sessions.get(&session_id).and_then(|session| {
-                let details = session.preapproval_details.as_ref()?;
-                (session.preapproval_requested && details.package_name != validated.base.package)
-                    .then(|| details.package_name.clone())
+                (session.preapproval_requested)
+                    .then(|| session.preapproval_details.clone())
+                    .flatten()
             })
         };
-        if let Some(preapproval_pkg) = preapproval_mismatch {
-            return Self::fail_session_flow(
-                state,
-                session_id,
-                Some(&validated.base.package),
-                INSTALL_FAILED_INTERNAL_ERROR,
-                &format!(
-                    "PreapprovalDetails package {preapproval_pkg} inconsistent with {}",
-                    validated.base.package
-                ),
-            );
+        if let Some(details) = preapproval {
+            if details.package_name != validated.base.package {
+                return Self::fail_session_flow(
+                    state,
+                    session_id,
+                    Some(&validated.base.package),
+                    INSTALL_FAILED_INTERNAL_ERROR,
+                    &format!(
+                        "PreapprovalDetails package {} inconsistent with {}",
+                        details.package_name, validated.base.package
+                    ),
+                );
+            }
+            let existing_label =
+                installed_package_app_label(&pms, &validated.base.package);
+            let mut label_matched =
+                existing_label.as_deref() == Some(details.label.as_str());
+            if !label_matched {
+                let base_apk = match Apk::open(&validated.base.path) {
+                    Ok(apk) => apk,
+                    Err(err) => {
+                        return Self::fail_session_flow(
+                            state,
+                            session_id,
+                            Some(&validated.base.package),
+                            INSTALL_FAILED_INVALID_APK,
+                            &format!(
+                                "Failure to obtain package info from APK files: {err}"
+                            ),
+                        );
+                    }
+                };
+                let base_manifest = match base_apk.manifest() {
+                    Ok(manifest) => manifest,
+                    Err(err) => {
+                        return Self::fail_session_flow(
+                            state,
+                            session_id,
+                            Some(&validated.base.package),
+                            INSTALL_FAILED_INVALID_APK,
+                            &format!(
+                                "Failure to obtain package info from APK files: {err}"
+                            ),
+                        );
+                    }
+                };
+                let label_ref = base_manifest.application.label_ref.unwrap_or(0);
+                let fallback = base_manifest
+                    .application
+                    .label
+                    .clone()
+                    .unwrap_or_else(|| base_manifest.package.clone());
+                let mut paths: Vec<&PathBuf> = vec![&validated.base.path];
+                for split in &validated.splits {
+                    paths.push(&split.path);
+                }
+                for path in paths.into_iter().rev() {
+                    if path == &validated.base.path {
+                        if apk_app_label(&base_apk, label_ref, &fallback, &details.locale)
+                            == details.label
+                        {
+                            label_matched = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    let apk = match Apk::open(path) {
+                        Ok(apk) => apk,
+                        Err(err) => {
+                            return Self::fail_session_flow(
+                                state,
+                                session_id,
+                                Some(&validated.base.package),
+                                INSTALL_FAILED_INVALID_APK,
+                                &format!(
+                                    "Failure to get resources from package archive {}: {err}",
+                                    path.display()
+                                ),
+                            );
+                        }
+                    };
+                    if apk_app_label(&apk, label_ref, &fallback, &details.locale)
+                        == details.label
+                    {
+                        label_matched = true;
+                        break;
+                    }
+                }
+            }
+            if !label_matched {
+                return Self::fail_session_flow(
+                    state,
+                    session_id,
+                    Some(&validated.base.package),
+                    INSTALL_FAILED_INTERNAL_ERROR,
+                    &format!(
+                        "PreapprovalDetails label {} inconsistent with app label",
+                        details.label
+                    ),
+                );
+            }
         }
 
         let guest_staged_base = format!(
@@ -1502,6 +1807,24 @@ impl PackageInstallerState {
                 Arc::clone(&guard.pms),
                 guard.atms.clone(),
             )
+        };
+        let (old_install_dir, prior_installer_package) = if validated.replacing {
+            let guard = pms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .lookup(Some(&validated.base.package))
+                .map(|record| {
+                    let old_dir = record
+                        .apk_path
+                        .parent()
+                        .map(|parent| parent.to_path_buf())
+                        .filter(|dir| !dir.as_os_str().is_empty() && dir.starts_with(&installed_root));
+                    (old_dir, record.installer_package.clone())
+                })
+                .unwrap_or((None, None))
+        } else {
+            (None, None)
         };
         let dir_name = format!("{}-{gen}", validated.base.package);
         let install_dir = installed_root.join(&dir_name);
@@ -1802,6 +2125,24 @@ impl PackageInstallerState {
             }
         }
 
+        let old_install_dir = match old_install_dir {
+            Some(dir) => {
+                let has_process = atms.as_ref().is_some_and(|atms| {
+                    atms.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .processes
+                        .iter()
+                        .any(|process| process.package_name == validated.base.package)
+                });
+                if has_process {
+                    Some(dir)
+                } else {
+                    let _ = fs::remove_dir_all(&dir);
+                    None
+                }
+            }
+            None => None,
+        };
         let _ = fs::remove_dir_all(&snapshot.stage_dir);
         {
             let mut guard = state
@@ -1829,6 +2170,7 @@ impl PackageInstallerState {
                     layout,
                     replacing: validated.replacing,
                     dont_kill_app: (snapshot.params.install_flags & INSTALL_DONT_KILL_APP) != 0,
+                    old_install_dir: old_install_dir.clone(),
                 });
             guard.emit_callback(
                 snapshot.session_id,
@@ -1836,20 +2178,20 @@ impl PackageInstallerState {
                 "onSessionProgressChanged",
                 CallbackPayload::Float(1.0),
             );
-            guard.emit_callback(
-                snapshot.session_id,
-                TX_CALLBACK_ON_SESSION_FINISHED,
-                "onSessionFinished",
-                CallbackPayload::Bool(true),
-            );
-            guard.send_install_status(
-                snapshot.status_receiver,
-                snapshot.session_id,
-                Some(&validated.base.package),
-                INSTALL_SUCCEEDED,
-                "",
-                false,
-            );
+            let dont_kill_app = (snapshot.params.install_flags & INSTALL_DONT_KILL_APP) != 0;
+            if validated.replacing {
+                guard.send_removed_broadcasts(
+                    &validated.base.package,
+                    uid,
+                    prior_installer_package.as_deref(),
+                    None,
+                    &visible_uids,
+                    false,
+                    dont_kill_app,
+                    true,
+                    false,
+                );
+            }
             let pkg_uri = format!("package:{}", validated.base.package);
             let mut added = IntentFacts::action(ACTION_PACKAGE_ADDED);
             added.data = Some(pkg_uri.clone());
@@ -1860,17 +2202,45 @@ impl PackageInstallerState {
                     .insert(EXTRA_REPLACING.to_string(), Extra::Bool(true));
             }
             guard.broadcast_package_event(&added, &visible_uids);
+            if let Some(installer) = snapshot.installer_package_name.as_deref() {
+                guard.broadcast_package_event_targeted(&added, installer, None);
+            }
+            if let Some(required) = guard.config.installer_app_package.clone() {
+                guard.broadcast_package_event_targeted(&added, &required, None);
+            }
             if validated.replacing {
                 let mut replaced = IntentFacts::action(ACTION_PACKAGE_REPLACED);
                 replaced.data = Some(pkg_uri);
                 replaced.extras.insert(EXTRA_UID.to_string(), Extra::Int(uid));
+                replaced
+                    .extras
+                    .insert(EXTRA_REPLACING.to_string(), Extra::Bool(true));
                 guard.broadcast_package_event(&replaced, &visible_uids);
+                if let Some(installer) = snapshot.installer_package_name.as_deref() {
+                    guard.broadcast_package_event_targeted(&replaced, installer, None);
+                }
                 let mut my_replaced = IntentFacts::action(ACTION_MY_PACKAGE_REPLACED);
                 my_replaced.package = Some(validated.base.package.clone());
-                let mut self_only = BTreeSet::new();
-                self_only.insert(uid as u32);
-                guard.broadcast_package_event(&my_replaced, &self_only);
+                guard.broadcast_package_event_targeted(
+                    &my_replaced,
+                    &validated.base.package,
+                    Some(uid as u32),
+                );
             }
+            guard.send_install_status(
+                snapshot.status_receiver,
+                snapshot.session_id,
+                Some(&validated.base.package),
+                INSTALL_SUCCEEDED,
+                "",
+                false,
+            );
+            guard.emit_callback(
+                snapshot.session_id,
+                TX_CALLBACK_ON_SESSION_FINISHED,
+                "onSessionFinished",
+                CallbackPayload::Bool(true),
+            );
         }
         Ok(())
     }
@@ -1887,16 +2257,25 @@ impl PackageInstallerState {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             pms.lookup(Some(package_name)).map(|rec| {
+                let installer_package = rec.installer_package.clone();
+                let installer_uid = installer_package
+                    .as_deref()
+                    .and_then(|package| pms.lookup(Some(package)))
+                    .and_then(|record| u32::try_from(record.app.uid).ok());
                 (
                     rec.app.uid,
                     pms.long_version_code(package_name).unwrap_or(0),
                     rec.package.package_name == pms.primary().package.package_name,
                     pms.visible_uids_for_package(package_name, None, rec.force_queryable),
+                    installer_package,
+                    installer_uid,
                 )
             })
         };
 
-        let Some((uid, existing_version, is_primary, visible_uids)) = lookup else {
+        let Some((uid, existing_version, is_primary, visible_uids, installer_package, installer_uid)) =
+            lookup
+        else {
             self.send_delete_status(
                 status_receiver,
                 package_name,
@@ -1939,12 +2318,20 @@ impl PackageInstallerState {
             return;
         }
         if let Some(atms) = self.atms.as_ref() {
-            atms.lock()
+            let mut guard = atms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.force_stop_package(package_name);
+            guard.ams.clear_package_stopped(package_name);
+            guard.ams.manifests.remove_package(package_name);
+        }
+        if let Some(permissions) = self.permissions.as_ref() {
+            permissions
+                .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .ams
-                .manifests
                 .remove_package(package_name);
         }
+        self.cleanup_uninstalled_package_files(package_name);
 
         self.lifecycle_events
             .push_back(PackageLifecycleEvent::Removed {
@@ -1954,18 +2341,17 @@ impl PackageInstallerState {
 
         self.send_delete_status(status_receiver, package_name, DELETE_SUCCEEDED, "");
 
-        let mut removed_intent = IntentFacts::action(ACTION_PACKAGE_REMOVED);
-        removed_intent.data = Some(format!("package:{package_name}"));
-        removed_intent
-            .extras
-            .insert(EXTRA_UID.to_string(), Extra::Int(uid));
-        removed_intent
-            .extras
-            .insert(EXTRA_DATA_REMOVED.to_string(), Extra::Bool(true));
-        removed_intent
-            .extras
-            .insert(EXTRA_REPLACING.to_string(), Extra::Bool(false));
-        self.broadcast_package_event(&removed_intent, &visible_uids);
+        self.send_removed_broadcasts(
+            package_name,
+            uid,
+            installer_package.as_deref(),
+            installer_uid,
+            &visible_uids,
+            true,
+            false,
+            false,
+            true,
+        );
     }
 
     fn abandon_session_inner(&mut self, caller_uid: u32, session_id: i32) -> Result<()> {
@@ -3645,7 +4031,7 @@ impl ServiceObject for PackageInstallerSessionObject {
                 let details = PreapprovalDetailsData {
                     icon,
                     label,
-                    _locale: locale,
+                    locale,
                     package_name,
                 };
                 let mut state = self

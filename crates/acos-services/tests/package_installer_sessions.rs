@@ -8,7 +8,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use acos_parcel::registry::{pop_calling_identity, push_calling_identity};
 use acos_parcel::{BinderId, Parcel};
-use acos_services::ams::{BroadcastSender, Extra, IntentFacts};
+use acos_services::alarm_manager::AlarmRecord;
+use acos_services::ams::{BroadcastSender, Extra, IntentFacts, ReceiverFilter};
+use acos_services::extras::ShortcutState;
+use acos_services::job_info::JobInfoFacts;
+use acos_services::job_scheduler::JobRecord;
 use acos_services::exception::{
     EX_ILLEGAL_ARGUMENT, EX_ILLEGAL_STATE, EX_SECURITY, NO_EXCEPTION,
 };
@@ -17,6 +21,7 @@ use acos_services::package_installer::{
     PackageInstallerConfig, PackageLifecycleEvent, PACKAGE_INSTALLER_CALLBACK_DESCRIPTOR,
     PACKAGE_INSTALLER_DESCRIPTOR, PACKAGE_INSTALLER_SESSION_DESCRIPTOR,
 };
+use acos_services::permissions::{PERMISSION_DENIED, PERMISSION_GRANTED};
 use acos_services::pms::FIXTURE_UID;
 use acos_services::{ServiceError, ServiceHost};
 
@@ -373,11 +378,19 @@ fn set_permissions_result(host: &mut ServiceHost, installer: BinderId, session_i
 }
 
 fn receiver_intents(host: &mut ServiceHost, receiver: BinderId) -> Vec<IntentFacts> {
+    drain_all_receiver_intents(host)
+        .into_iter()
+        .filter(|(target, _)| *target == receiver)
+        .map(|(_, intent)| intent)
+        .collect()
+}
+
+fn drain_all_receiver_intents(host: &mut ServiceHost) -> Vec<(BinderId, IntentFacts)> {
     let _ = host.ensure("android.app.IActivityManager");
     let deliveries = host.take_deliveries();
     deliveries
         .into_iter()
-        .filter(|delivery| delivery.target == receiver && delivery.interface == "android.content.IIntentReceiver")
+        .filter(|delivery| delivery.interface == "android.content.IIntentReceiver")
         .map(|delivery| {
             let mut data = delivery.data.clone();
             data.set_data_position(0);
@@ -385,9 +398,75 @@ fn receiver_intents(host: &mut ServiceHost, receiver: BinderId) -> Vec<IntentFac
                 .expect("performReceive token");
             assert_eq!(data.read_int32().unwrap(), 1);
             let intent = acos_services::parcelable::read_intent(&mut data).expect("intent");
-            IntentFacts::from_parcelable(&intent)
+            (delivery.target, IntentFacts::from_parcelable(&intent))
         })
         .collect()
+}
+
+
+fn register_test_receiver(
+    host: &mut ServiceHost,
+    binder: BinderId,
+    package: &str,
+    uid: u32,
+    actions: &[&str],
+) {
+    register_test_receiver_with_schemes(host, binder, package, uid, actions, &["package"]);
+}
+
+fn register_test_receiver_with_schemes(
+    host: &mut ServiceHost,
+    binder: BinderId,
+    package: &str,
+    uid: u32,
+    actions: &[&str],
+    schemes: &[&str],
+) {
+    let atms = host.atms().expect("atms");
+    let mut guard = atms.lock().unwrap();
+    guard.ams.install_accepted_receiver(
+        binder.0,
+        package,
+        uid,
+        None,
+        ReceiverFilter {
+            actions: actions.iter().map(|action| (*action).to_string()).collect(),
+            schemes: schemes.iter().map(|scheme| (*scheme).to_string()).collect(),
+            ..ReceiverFilter::default()
+        },
+        0,
+    );
+}
+
+fn package_actions() -> &'static [&'static str] {
+    &[
+        "android.intent.action.PACKAGE_ADDED",
+        "android.intent.action.PACKAGE_REMOVED",
+        "android.intent.action.PACKAGE_REPLACED",
+        "android.intent.action.PACKAGE_FULLY_REMOVED",
+        "android.intent.action.PACKAGE_REMOVED_INTERNAL",
+        "android.intent.action.MY_PACKAGE_REPLACED",
+        "android.intent.action.UID_REMOVED",
+    ]
+}
+
+fn package_owner_uid(host: &ServiceHost, package: &str) -> u32 {
+    host.pms_state_arc()
+        .expect("pms")
+        .lock()
+        .unwrap()
+        .lookup(Some(package))
+        .map(|record| record.app.uid as u32)
+        .expect("package owner uid")
+}
+
+fn install_counter(host: &mut ServiceHost, installer: BinderId, bytes: &[u8]) -> (i32, BinderId) {
+    let (sid, session) = create_and_open_session(host, installer, 1000, OWN_PACKAGE, bytes.len() as i64);
+    stage_bytes(host, session, "base.apk", bytes, 1000);
+    let receiver = BinderId(GUEST_BINDER_TAG | 0x9f10);
+    let sender = make_broadcast_status_sender(host, receiver, 1000, "test.INSTALL");
+    commit_session(host, session, sender, 1000, 10);
+    (sid, session)
 }
 
 fn pkg_installer_asset(name: &str) -> Option<PathBuf> {
@@ -859,7 +938,7 @@ fn preapproval_requires_consent_and_commit_installs_without_second_prompt() {
         session,
         preapproval_sender,
         own_uid,
-        "Counter App",
+        "Counter",
         TARGET_PACKAGE,
     );
 
@@ -961,7 +1040,7 @@ fn preapproval_rejection_aborts_and_cleans_up_session() {
     stage_bytes(&mut host, session, "base.apk", &apk_bytes, own_uid);
     let receiver = BinderId(GUEST_BINDER_TAG | 0x9261);
     let sender = make_broadcast_status_sender(&mut host, receiver, own_uid, "test.PREAPPROVAL_REJECT");
-    request_preapproval(&mut host, session, sender, own_uid, "Counter App", TARGET_PACKAGE);
+    request_preapproval(&mut host, session, sender, own_uid, "Counter", TARGET_PACKAGE);
     assert_eq!(receiver_intents(&mut host, receiver).len(), 1);
 
     set_permissions_result(&mut host, installer, sid, false);
@@ -983,6 +1062,124 @@ fn preapproval_rejection_aborts_and_cleans_up_session() {
     assert!(!tmp.0.join("stage").join(format!("vmdl{sid}.tmp")).exists());
 }
 
+
+#[test]
+fn preapproval_rejects_mismatched_label_and_package_at_commit() {
+    let Some(apk_bytes) = counter_apk_bytes() else {
+        acos_test_support::require_prereq(
+            false,
+            "package_installer_sessions",
+            "fixtures/build/apps/counter.apk is missing",
+        );
+        return;
+    };
+    let tmp = TempRoot::new("preapproval-mismatch");
+    let mut host = ServiceHost::standard();
+    host.configure_package_installer(PackageInstallerConfig {
+        stage_root: tmp.0.join("stage"),
+        installed_root: tmp.0.join("installed"),
+        installer_app_package: Some("com.google.android.packageinstaller".to_string()),
+        ..PackageInstallerConfig::default()
+    });
+    let installer = installer_binder(&mut host);
+    let own_uid = FIXTURE_UID as u32;
+
+    let (sid, session) = create_and_open_session(&mut host, installer, own_uid, OWN_PACKAGE, -1);
+    stage_bytes(&mut host, session, "base.apk", &apk_bytes, own_uid);
+    let preapproval_rx = BinderId(GUEST_BINDER_TAG | 0x9281);
+    let preapproval_sender = make_broadcast_status_sender(
+        &mut host,
+        preapproval_rx,
+        own_uid,
+        "test.PREAPPROVAL_BAD_LABEL",
+    );
+    request_preapproval(
+        &mut host,
+        session,
+        preapproval_sender,
+        own_uid,
+        "Not Counter",
+        TARGET_PACKAGE,
+    );
+    assert_eq!(receiver_intents(&mut host, preapproval_rx).len(), 1);
+    set_permissions_result(&mut host, installer, sid, true);
+    receiver_intents(&mut host, preapproval_rx);
+    let commit_rx = BinderId(GUEST_BINDER_TAG | 0x9282);
+    let commit_sender = make_broadcast_status_sender(
+        &mut host,
+        commit_rx,
+        own_uid,
+        "test.PREAPPROVAL_BAD_LABEL_COMMIT",
+    );
+    commit_session(&mut host, session, commit_sender, own_uid, 10);
+    assert!(!host.pms_state_snapshot_has(TARGET_PACKAGE));
+    let intents = receiver_intents(&mut host, commit_rx);
+    assert_eq!(intents.len(), 1);
+    assert_eq!(
+        intents[0].extras.get("android.content.pm.extra.STATUS"),
+        Some(&Extra::Int(1))
+    );
+    assert_eq!(
+        intents[0].extras.get("android.content.pm.extra.LEGACY_STATUS"),
+        Some(&Extra::Int(-110))
+    );
+    match intents[0].extras.get("android.content.pm.extra.STATUS_MESSAGE") {
+        Some(Extra::String(message)) => assert!(
+            message.contains(
+                "PreapprovalDetails label Not Counter inconsistent with app label"
+            ),
+            "unexpected status message: {message}"
+        ),
+        other => panic!("expected status message, got {other:?}"),
+    }
+
+    let (sid_bad_pkg, session_bad_pkg) =
+        create_and_open_session(&mut host, installer, own_uid, OWN_PACKAGE, -1);
+    stage_bytes(&mut host, session_bad_pkg, "base.apk", &apk_bytes, own_uid);
+    let pkg_rx = BinderId(GUEST_BINDER_TAG | 0x9283);
+    let pkg_sender = make_broadcast_status_sender(
+        &mut host,
+        pkg_rx,
+        own_uid,
+        "test.PREAPPROVAL_BAD_PACKAGE",
+    );
+    request_preapproval(
+        &mut host,
+        session_bad_pkg,
+        pkg_sender,
+        own_uid,
+        "Counter",
+        "dev.acos.fixtures.other",
+    );
+    assert_eq!(receiver_intents(&mut host, pkg_rx).len(), 1);
+    set_permissions_result(&mut host, installer, sid_bad_pkg, true);
+    receiver_intents(&mut host, pkg_rx);
+    let pkg_commit_rx = BinderId(GUEST_BINDER_TAG | 0x9284);
+    let pkg_commit_sender = make_broadcast_status_sender(
+        &mut host,
+        pkg_commit_rx,
+        own_uid,
+        "test.PREAPPROVAL_BAD_PACKAGE_COMMIT",
+    );
+    commit_session(&mut host, session_bad_pkg, pkg_commit_sender, own_uid, 10);
+    assert!(!host.pms_state_snapshot_has(TARGET_PACKAGE));
+    let intents = receiver_intents(&mut host, pkg_commit_rx);
+    assert_eq!(intents.len(), 1);
+    assert_eq!(
+        intents[0].extras.get("android.content.pm.extra.LEGACY_STATUS"),
+        Some(&Extra::Int(-110))
+    );
+    match intents[0].extras.get("android.content.pm.extra.STATUS_MESSAGE") {
+        Some(Extra::String(message)) => assert!(
+            message.contains(
+                "PreapprovalDetails package dev.acos.fixtures.other inconsistent with dev.acos.fixtures.counter"
+            ),
+            "unexpected status message: {message}"
+        ),
+        other => panic!("expected status message, got {other:?}"),
+    }
+}
+
 #[test]
 fn preapproval_validates_owner_state_and_availability() {
     let tmp = TempRoot::new("preapproval-errors");
@@ -998,7 +1195,7 @@ fn preapproval_validates_owner_state_and_availability() {
     let (sid, session) = create_and_open_session(&mut host, installer, own_uid, OWN_PACKAGE, -1);
     let receiver = BinderId(GUEST_BINDER_TAG | 0x9271);
     let sender = make_broadcast_status_sender(&mut host, receiver, own_uid, "test.PREAPPROVAL_UNAVAILABLE");
-    request_preapproval(&mut host, session, sender, own_uid, "Counter App", TARGET_PACKAGE);
+    request_preapproval(&mut host, session, sender, own_uid, "Counter", TARGET_PACKAGE);
     let intents = receiver_intents(&mut host, receiver);
     assert_eq!(intents.len(), 1);
     assert_eq!(
@@ -1030,7 +1227,7 @@ fn preapproval_validates_owner_state_and_availability() {
             d.write_int32(1);
             d.write_byte(0);
             d.write_int32(1);
-            d.write_string8("Counter App").unwrap();
+            d.write_string8("Counter").unwrap();
             d.write_string8("en_US").unwrap();
             d.write_string8(TARGET_PACKAGE).unwrap();
             d.write_int32(1);
@@ -1053,7 +1250,7 @@ fn preapproval_validates_owner_state_and_availability() {
         session_owner,
         sender,
         own_uid,
-        "Counter App",
+        "Counter",
         TARGET_PACKAGE,
     );
     receiver_intents(&mut host, receiver);
@@ -1063,7 +1260,7 @@ fn preapproval_validates_owner_state_and_availability() {
             d.write_int32(1);
             d.write_byte(0);
             d.write_int32(1);
-            d.write_string8("Counter App").unwrap();
+            d.write_string8("Counter").unwrap();
             d.write_string8("en_US").unwrap();
             d.write_string8(TARGET_PACKAGE).unwrap();
             d.write_int32(1);
@@ -1098,7 +1295,7 @@ fn preapproval_validates_owner_state_and_availability() {
             d.write_int32(1);
             d.write_byte(0);
             d.write_int32(1);
-            d.write_string8("Counter App").unwrap();
+            d.write_string8("Counter").unwrap();
             d.write_string8("en_US").unwrap();
             d.write_string8(TARGET_PACKAGE).unwrap();
             d.write_int32(1);
@@ -1698,6 +1895,485 @@ fn reverse_mode_write_releases_installer_lock_while_copying() {
         .unwrap()
         .expect("reverse write result");
     assert_eq!(std::fs::read(&staged).unwrap(), b"");
+}
+
+
+#[test]
+fn uninstall_cleans_state_and_sends_aosp_broadcasts() {
+    let Some(apk_bytes) = counter_apk_bytes() else {
+        acos_test_support::require_prereq(
+            false,
+            "package_installer_sessions",
+            "fixtures/build/apps/counter.apk is missing",
+        );
+        return;
+    };
+    let tmp = TempRoot::new("uninstall-clean");
+    let app_data = tmp.0.join("data");
+    let storage = tmp.0.join("storage");
+    let installed = tmp.0.join("installed");
+    let mut host = ServiceHost::standard();
+    host.configure_package_installer(PackageInstallerConfig {
+        stage_root: tmp.0.join("stage"),
+        installed_root: installed.clone(),
+        app_data_root: Some(app_data.clone()),
+        storage_root: Some(storage.clone()),
+        ..PackageInstallerConfig::default()
+    });
+    let installer = installer_binder(&mut host);
+    install_counter(&mut host, installer, &apk_bytes);
+    host.drain_package_lifecycle_events();
+    let target_uid = package_owner_uid(&host, TARGET_PACKAGE);
+    let owner_uid = package_owner_uid(&host, OWN_PACKAGE);
+
+    let marker = app_data.join(TARGET_PACKAGE).join("files").join("state.txt");
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    std::fs::write(&marker, b"state").unwrap();
+    let dp_marker = app_data
+        .join(".device-protected")
+        .join(TARGET_PACKAGE)
+        .join("prefs.txt");
+    std::fs::create_dir_all(dp_marker.parent().unwrap()).unwrap();
+    std::fs::write(&dp_marker, b"prefs").unwrap();
+    let storage_marker = storage
+        .join(TARGET_PACKAGE)
+        .join("Android/data")
+        .join(TARGET_PACKAGE)
+        .join("files/data.txt");
+    std::fs::create_dir_all(storage_marker.parent().unwrap()).unwrap();
+    std::fs::write(&storage_marker, b"data").unwrap();
+    let stale_dir = installed.join(format!("{TARGET_PACKAGE}-77"));
+    std::fs::create_dir_all(&stale_dir).unwrap();
+    let decoy = installed.join("decoy.package-1");
+    std::fs::create_dir_all(&decoy).unwrap();
+
+    {
+        let store = host.permission_store().expect("permission store");
+        let mut guard = store.lock().unwrap();
+        guard.grant_runtime(TARGET_PACKAGE, "android.permission.CAMERA");
+        guard.set_all_files_access(TARGET_PACKAGE, true);
+        assert_eq!(
+            guard.check_uid_permission(target_uid, "android.permission.CAMERA"),
+            PERMISSION_GRANTED
+        );
+        assert!(guard.all_files_access(TARGET_PACKAGE));
+    }
+    let atms = host.atms().expect("atms");
+    {
+        let mut guard = atms.lock().unwrap();
+        guard.ams.shortcuts = Some(std::sync::Arc::new(std::sync::Mutex::new(ShortcutState {
+            shortcuts: vec![(TARGET_PACKAGE.into(), "dynamic".into())],
+            immutable_shortcuts: vec![(TARGET_PACKAGE.into(), "manifest".into())],
+        })));
+    }
+    host.alarm_state()
+        .expect("alarm state")
+        .lock()
+        .unwrap()
+        .alarms
+        .push(AlarmRecord {
+            package: TARGET_PACKAGE.into(),
+            uid: target_uid as i32,
+            kind: 0,
+            trigger_at_ms: 1234,
+            window_ms: 0,
+            interval_ms: 0,
+            flags: 0,
+            sender: None,
+            listener: None,
+            listener_process_tag: None,
+            listener_tag: None,
+            alarm_clock: None,
+            has_work_source: false,
+            set_at_ms: 0,
+            seq: 0,
+        });
+    host.job_state()
+        .expect("job state")
+        .lock()
+        .unwrap()
+        .jobs
+        .push(JobRecord {
+            namespace: None,
+            uid: target_uid as i32,
+            package: TARGET_PACKAGE.into(),
+            facts: JobInfoFacts::default(),
+            raw: Vec::new(),
+            work_items: 0,
+            scheduled_at_ms: 0,
+            seq: 0,
+            attempt: 0,
+            reschedule_in_ms: None,
+            eligible_at_ms: None,
+        });
+    let notification = host.notification_state().expect("notification state");
+    notification
+        .lock()
+        .unwrap()
+        .posted
+        .push((TARGET_PACKAGE.into(), 1));
+
+    let visible_rx = BinderId(GUEST_BINDER_TAG | 0x9401);
+    let targeted_rx = BinderId(GUEST_BINDER_TAG | 0x9402);
+    let internal_rx = BinderId(GUEST_BINDER_TAG | 0x9403);
+    let uid_rx = BinderId(GUEST_BINDER_TAG | 0x9405);
+    register_test_receiver(&mut host, visible_rx, "test.visible", 1000, package_actions());
+    register_test_receiver_with_schemes(
+        &mut host,
+        uid_rx,
+        "test.visible",
+        1000,
+        &["android.intent.action.UID_REMOVED"],
+        &[],
+    );
+    register_test_receiver(&mut host, targeted_rx, OWN_PACKAGE, owner_uid, package_actions());
+    register_test_receiver(
+        &mut host,
+        internal_rx,
+        "android",
+        1000,
+        &["android.intent.action.PACKAGE_REMOVED_INTERNAL"],
+    );
+
+    let uninstall_rx = BinderId(GUEST_BINDER_TAG | 0x9404);
+    let uninstall_sender =
+        make_broadcast_status_sender(&mut host, uninstall_rx, 1000, "test.UNINSTALL");
+    {
+        let _g = CallingGuard::enter(1000, 10);
+        let mut uninst = req(PACKAGE_INSTALLER_DESCRIPTOR, |d| {
+            d.write_int32(1);
+            d.write_string8(TARGET_PACKAGE).unwrap();
+            d.write_int64(-1);
+            d.write_string16(OWN_PACKAGE).unwrap();
+            d.write_int32(0);
+            d.write_int32(1);
+            d.write_strong_binder(uninstall_sender);
+            d.write_int32(USER_SYSTEM);
+        });
+        let mut reply = Parcel::new();
+        host.transact(installer, TX_UNINSTALL, &mut uninst, &mut reply, 0)
+            .unwrap();
+    }
+    assert!(!host.pms_state_snapshot_has(TARGET_PACKAGE));
+    assert!(!marker.exists(), "package data must be removed");
+    assert!(!dp_marker.exists(), "device-protected data must be removed");
+    assert!(!storage_marker.exists(), "emulated storage must be removed");
+    assert!(!stale_dir.exists(), "stale install generation must be removed");
+    assert!(decoy.exists(), "unrelated package directory must survive");
+    {
+        let store = host.permission_store().expect("permission store");
+        let guard = store.lock().unwrap();
+        assert!(!guard.all_files_access(TARGET_PACKAGE));
+        assert_eq!(
+            guard.check_uid_permission(target_uid, "android.permission.CAMERA"),
+            PERMISSION_DENIED
+        );
+    }
+    {
+        let guard = atms.lock().unwrap();
+        let shortcuts = guard.ams.shortcuts.as_ref().unwrap().lock().unwrap();
+        assert!(shortcuts.shortcuts.is_empty());
+        assert!(shortcuts.immutable_shortcuts.is_empty());
+        assert!(!guard.ams.is_package_stopped(TARGET_PACKAGE));
+    }
+    assert!(host
+        .alarm_state()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .alarms
+        .is_empty());
+    assert_eq!(
+        host.job_state()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .count_for_uid(target_uid as i32),
+        0
+    );
+    assert!(notification.lock().unwrap().posted.is_empty());
+    assert!(host
+        .permission_store()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .take_pending_kills()
+        .iter()
+        .any(|kill| kill.package == TARGET_PACKAGE));
+
+    let drained = drain_all_receiver_intents(&mut host);
+    let intents_for = |receiver: BinderId| -> Vec<IntentFacts> {
+        drained
+            .iter()
+            .filter(|(target, _)| *target == receiver)
+            .map(|(_, intent)| intent.clone())
+            .collect()
+    };
+    let expected = [
+        "android.intent.action.PACKAGE_REMOVED",
+        "android.intent.action.PACKAGE_FULLY_REMOVED",
+    ];
+    let visible = intents_for(visible_rx);
+    let visible_actions: Vec<_> = visible.iter().filter_map(|i| i.action.clone()).collect();
+    assert_eq!(visible_actions, expected);
+    let uid_removed = intents_for(uid_rx);
+    assert_eq!(uid_removed.len(), 1);
+    assert_eq!(
+        uid_removed[0].action.as_deref(),
+        Some("android.intent.action.UID_REMOVED")
+    );
+    assert!(uid_removed[0].data.is_none(), "UID_REMOVED carries no package data");
+    assert!(!uid_removed[0].extras.contains_key("android.intent.extra.PACKAGE_NAME"));
+    let mut all_visible = visible.clone();
+    all_visible.push(uid_removed[0].clone());
+    for intent in &all_visible {
+        assert_eq!(intent.extras.get("android.intent.extra.UID"), Some(&Extra::Int(target_uid as i32)));
+        assert_eq!(intent.extras.get("android.intent.extra.DATA_REMOVED"), Some(&Extra::Bool(true)));
+        assert_eq!(
+            intent.extras.get("android.intent.extra.SYSTEM_UPDATE_UNINSTALL"),
+            Some(&Extra::Bool(false))
+        );
+        assert_eq!(intent.extras.get("android.intent.extra.DONT_KILL_APP"), Some(&Extra::Bool(false)));
+        assert_eq!(intent.extras.get("android.intent.extra.USER_INITIATED"), Some(&Extra::Bool(true)));
+        assert_eq!(
+            intent.extras.get("android.intent.extra.REMOVED_FOR_ALL_USERS"),
+            Some(&Extra::Bool(true))
+        );
+        assert!(!intent.extras.contains_key("android.intent.extra.REPLACING"));
+    }
+
+    let targeted: Vec<_> = intents_for(targeted_rx)
+        .into_iter()
+        .filter(|intent| intent.package.as_deref() == Some(OWN_PACKAGE))
+        .collect();
+    assert_eq!(targeted.len(), 1);
+    assert_eq!(
+        targeted[0].action.as_deref(),
+        Some("android.intent.action.PACKAGE_REMOVED")
+    );
+    assert_eq!(
+        targeted[0].extras.get("android.intent.extra.REPLACING"),
+        None
+    );
+    let internal = intents_for(internal_rx);
+    assert_eq!(internal.len(), 1);
+    assert_eq!(
+        internal[0].action.as_deref(),
+        Some("android.intent.action.PACKAGE_REMOVED_INTERNAL")
+    );
+
+    install_counter(&mut host, installer, &apk_bytes);
+    assert!(host.pms_state_snapshot_has(TARGET_PACKAGE));
+    assert!(!app_data.join(TARGET_PACKAGE).exists(), "reinstall starts clean");
+    let guard = atms.lock().unwrap();
+    assert!(!guard.ams.is_package_stopped(TARGET_PACKAGE));
+}
+
+#[test]
+fn update_preserves_data_and_grants_and_sends_aosp_broadcasts() {
+    let Some(apk_path) = acos_services::workspace_path("fixtures/build/apps/camera-probe.apk")
+        .filter(|path| path.is_file())
+    else {
+        acos_test_support::require_prereq(
+            false,
+            "package_installer_sessions",
+            "fixtures/build/apps/camera-probe.apk is missing",
+        );
+        return;
+    };
+    let apk_bytes = std::fs::read(&apk_path).expect("camera probe apk");
+    let package = "dev.acos.fixtures.cameraprobe";
+    let tmp = TempRoot::new("update-preserve");
+    let app_data = tmp.0.join("data");
+    let storage = tmp.0.join("storage");
+    let mut host = ServiceHost::standard();
+    host.configure_package_installer(PackageInstallerConfig {
+        stage_root: tmp.0.join("stage"),
+        installed_root: tmp.0.join("installed"),
+        app_data_root: Some(app_data.clone()),
+        storage_root: Some(storage.clone()),
+        ..PackageInstallerConfig::default()
+    });
+    let installer = installer_binder(&mut host);
+    install_counter(&mut host, installer, &apk_bytes);
+    let events = host.drain_package_lifecycle_events();
+    let old_dir = match events.as_slice() {
+        [PackageLifecycleEvent::Installed {
+            package: installed_package,
+            base_apk,
+            old_install_dir,
+            ..
+        }] => {
+            assert_eq!(installed_package, package);
+            assert!(old_install_dir.is_none());
+            base_apk.parent().unwrap().to_path_buf()
+        }
+        other => panic!("expected initial install event, got {other:?}"),
+    };
+    assert!(old_dir.exists());
+    let target_uid = package_owner_uid(&host, package);
+    let owner_uid = package_owner_uid(&host, OWN_PACKAGE);
+    let marker = app_data.join(package).join("files/keep.txt");
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    std::fs::write(&marker, b"keep").unwrap();
+    let storage_marker = storage.join(package).join("Android/data").join(package).join("files/keep.txt");
+    std::fs::create_dir_all(storage_marker.parent().unwrap()).unwrap();
+    std::fs::write(&storage_marker, b"keep").unwrap();
+
+    host.pms_state_arc()
+        .expect("pms")
+        .lock()
+        .unwrap()
+        .grant_package_permissions(package, &["android.permission.CAMERA"]);
+    host.permission_store()
+        .expect("permission store")
+        .lock()
+        .unwrap()
+        .grant_runtime(package, "android.permission.CAMERA");
+    host.permission_store()
+        .expect("permission store")
+        .lock()
+        .unwrap()
+        .grant_runtime(package, "android.permission.RECORD_AUDIO");
+    {
+        let store = host.permission_store().unwrap();
+        let guard = store.lock().unwrap();
+        assert_eq!(
+            guard.check_uid_permission(target_uid, "android.permission.CAMERA"),
+            PERMISSION_GRANTED
+        );
+        assert_eq!(
+            guard.check_uid_permission(target_uid, "android.permission.RECORD_AUDIO"),
+            PERMISSION_GRANTED
+        );
+    }
+
+    let visible_rx = BinderId(GUEST_BINDER_TAG | 0x9501);
+    let targeted_rx = BinderId(GUEST_BINDER_TAG | 0x9502);
+    let internal_rx = BinderId(GUEST_BINDER_TAG | 0x9503);
+    let my_rx = BinderId(GUEST_BINDER_TAG | 0x9504);
+    register_test_receiver(&mut host, visible_rx, "test.visible", 1000, package_actions());
+    register_test_receiver(&mut host, targeted_rx, OWN_PACKAGE, owner_uid, package_actions());
+    register_test_receiver(
+        &mut host,
+        internal_rx,
+        "android",
+        1000,
+        &["android.intent.action.PACKAGE_REMOVED_INTERNAL"],
+    );
+    register_test_receiver_with_schemes(
+        &mut host,
+        my_rx,
+        package,
+        target_uid,
+        &["android.intent.action.MY_PACKAGE_REPLACED"],
+        &[],
+    );
+
+    install_counter(&mut host, installer, &apk_bytes);
+    let events = host.drain_package_lifecycle_events();
+    match events.as_slice() {
+        [PackageLifecycleEvent::Installed {
+            package: installed_package,
+            replacing,
+            old_install_dir,
+            base_apk,
+            ..
+        }] => {
+            assert_eq!(installed_package, package);
+            assert!(*replacing);
+            assert!(old_install_dir.is_none(), "old install dir was deleted immediately");
+            assert_ne!(base_apk.parent().unwrap(), old_dir.as_path());
+        }
+        other => panic!("expected update install event, got {other:?}"),
+    }
+    assert!(!old_dir.exists(), "old install generation must be deleted");
+    assert!(marker.exists(), "package data must survive update");
+    assert!(storage_marker.exists(), "emulated storage must survive update");
+    {
+        let pms = host.pms_state_arc().unwrap();
+        let guard = pms.lock().unwrap();
+        let record = guard.lookup(Some(package)).unwrap();
+        assert!(record
+            .package
+            .requested_permissions
+            .iter()
+            .any(|permission| permission == "android.permission.CAMERA"));
+        assert!(record
+            .granted_permissions
+            .iter()
+            .any(|permission| permission == "android.permission.CAMERA"));
+    }
+    {
+        let store = host.permission_store().unwrap();
+        let guard = store.lock().unwrap();
+        assert_eq!(
+            guard.check_uid_permission(target_uid, "android.permission.CAMERA"),
+            PERMISSION_GRANTED
+        );
+        assert_eq!(
+            guard.check_uid_permission(target_uid, "android.permission.RECORD_AUDIO"),
+            PERMISSION_GRANTED
+        );
+    }
+
+    let drained = drain_all_receiver_intents(&mut host);
+    let intents_for = |receiver: BinderId| -> Vec<IntentFacts> {
+        drained
+            .iter()
+            .filter(|(target, _)| *target == receiver)
+            .map(|(_, intent)| intent.clone())
+            .collect()
+    };
+    let visible = intents_for(visible_rx);
+    let visible_actions: Vec<_> = visible.iter().filter_map(|i| i.action.clone()).collect();
+    assert_eq!(
+        visible_actions,
+        [
+            "android.intent.action.PACKAGE_REMOVED",
+            "android.intent.action.PACKAGE_ADDED",
+            "android.intent.action.PACKAGE_REPLACED",
+        ]
+    );
+    let removed = &visible[0];
+    assert_eq!(removed.data.as_deref(), Some("package:dev.acos.fixtures.cameraprobe"));
+    assert_eq!(removed.extras.get("android.intent.extra.DATA_REMOVED"), Some(&Extra::Bool(false)));
+    assert_eq!(removed.extras.get("android.intent.extra.DONT_KILL_APP"), Some(&Extra::Bool(false)));
+    assert_eq!(removed.extras.get("android.intent.extra.REPLACING"), Some(&Extra::Bool(true)));
+    assert_eq!(
+        removed.extras.get("android.intent.extra.REMOVED_FOR_ALL_USERS"),
+        Some(&Extra::Bool(false))
+    );
+    assert_eq!(removed.extras.get("android.intent.extra.USER_INITIATED"), Some(&Extra::Bool(true)));
+    let added = &visible[1];
+    assert_eq!(added.extras.get("android.intent.extra.REPLACING"), Some(&Extra::Bool(true)));
+    assert_eq!(added.extras.get("android.intent.extra.UID"), Some(&Extra::Int(target_uid as i32)));
+    let replaced = &visible[2];
+    assert_eq!(replaced.extras.get("android.intent.extra.REPLACING"), Some(&Extra::Bool(true)));
+
+    let targeted: Vec<_> = intents_for(targeted_rx)
+        .into_iter()
+        .filter(|intent| intent.package.as_deref() == Some(OWN_PACKAGE))
+        .collect();
+    let targeted_actions: Vec<_> = targeted.iter().filter_map(|i| i.action.clone()).collect();
+    assert_eq!(targeted_actions, visible_actions);
+    for (target, visible_intent) in targeted.iter().zip(visible.iter()) {
+        assert_eq!(target.extras, visible_intent.extras);
+    }
+    let internal = intents_for(internal_rx);
+    assert_eq!(internal.len(), 1);
+    assert_eq!(
+        internal[0].action.as_deref(),
+        Some("android.intent.action.PACKAGE_REMOVED_INTERNAL")
+    );
+    let my = intents_for(my_rx);
+    assert_eq!(my.len(), 1);
+    assert_eq!(
+        my[0].action.as_deref(),
+        Some("android.intent.action.MY_PACKAGE_REPLACED")
+    );
+    assert!(my[0].data.is_none());
+    assert!(my[0].extras.is_empty());
 }
 
 trait HostTestExt {

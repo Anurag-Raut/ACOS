@@ -953,6 +953,18 @@ impl PermissionStore {
         self.request_kill(package, reason.unwrap_or(KILL_REASON_PERMISSIONS_REVOKED));
     }
 
+    /// Drop all permission state owned by an uninstalled package.
+    pub fn remove_package(&mut self, package: &str) {
+        self.other_runtime
+            .retain(|(entry_package, _), _| entry_package != package);
+        self.all_files.remove(package);
+        if self.package == package {
+            self.entries.clear();
+            self.install_time.clear();
+        }
+        self.persist_state();
+    }
+
     /// Queue the process stop of a force-stopped package.
     pub fn request_force_stop_kill(&mut self, package: &str) {
         self.request_kill(package, "force stop");

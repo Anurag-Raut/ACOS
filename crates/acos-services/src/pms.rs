@@ -297,7 +297,7 @@ impl AppInfo {
         // hand-computed bits (`0x10800004`: no debuggable, no backup, no RTL,
         // and — the measured wall — no cleartext), so a manifest-correct app
         // behaved differently from its own declaration.
-        let flags = manifest.application_flags();
+        let flags = manifest.application_flags_installed();
         Self {
             package_name: package.clone(),
             name: String::new(),
@@ -3571,6 +3571,15 @@ impl PmsState {
             None
         };
         if let Some(idx) = replacing_idx {
+            let requested = record.package.requested_permissions.clone();
+            let prior = std::mem::take(&mut self.packages[idx].granted_permissions);
+            for permission in prior {
+                if requested.iter().any(|name| name == &permission)
+                    && !record.granted_permissions.iter().any(|name| name == &permission)
+                {
+                    record.granted_permissions.push(permission);
+                }
+            }
             self.packages[idx] = record;
         } else {
             self.uid_packages.push((uid, package));
@@ -3729,6 +3738,15 @@ impl PmsState {
             None
         };
         if let Some(idx) = replacing_idx {
+            let requested = record.package.requested_permissions.clone();
+            let prior = std::mem::take(&mut self.packages[idx].granted_permissions);
+            for permission in prior {
+                if requested.iter().any(|name| name == &permission)
+                    && !record.granted_permissions.iter().any(|name| name == &permission)
+                {
+                    record.granted_permissions.push(permission);
+                }
+            }
             self.packages[idx] = record;
         } else {
             self.uid_packages.push((uid, package));

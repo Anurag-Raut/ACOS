@@ -3289,6 +3289,8 @@ pub struct AmsState {
     /// Attached notifications-module store, for force-stop cleanup.
     pub notification_store:
         Option<std::sync::Arc<std::sync::Mutex<crate::modules::notifications::NotificationStore>>>,
+    /// Shortcut service state, for force-stop cleanup.
+    pub shortcuts: Option<std::sync::Arc<std::sync::Mutex<crate::extras::ShortcutState>>>,
     /// Packages currently in the stopped state (`ApplicationInfo.FLAG_STOPPED`).
     pub stopped_packages: BTreeSet<String>,
     /// Active process state summaries (`AppExitInfoTracker.mActiveAppStateSummary`),
@@ -3458,6 +3460,12 @@ impl AmsState {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .cancel_all(package);
+        }
+        if let Some(shortcuts) = self.shortcuts.as_ref() {
+            shortcuts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove_package(package);
         }
         removed_receivers.into_iter().collect()
     }
