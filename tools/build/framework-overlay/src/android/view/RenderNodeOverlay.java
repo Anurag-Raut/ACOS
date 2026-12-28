@@ -34,7 +34,7 @@ import java.util.WeakHashMap;
  * A switched window stays switched until it closes. When the native part does not
  * know the libhwui build, no window switches and the stock exception stays.
  */
-public final class RenderNodeOverlay {
+public final class RenderNodeOverlay implements Runnable {
     private static final int PFLAG_DRAWN = 0x20;
     private static final int PFLAG_DRAWING_CACHE_VALID = 0x8000;
     private static final int PFLAG_INVALIDATED = 0x80000000;
@@ -48,6 +48,10 @@ public final class RenderNodeOverlay {
     private static final Field ANIMATING = field(ATTACH_INFO.getType(), "mPendingAnimatingRenderNodes");
     private static final Field WINDOW_LEFT = field(ATTACH_INFO.getType(), "mWindowLeft");
     private static final Field WINDOW_TOP = field(ATTACH_INFO.getType(), "mWindowTop");
+    private static final Field TREE_OBSERVER = field(ATTACH_INFO.getType(), "mTreeObserver");
+    private static final Field HANDLER = field(ATTACH_INFO.getType(), "mHandler");
+    private static final Method CAPTURE_FRAME_COMMIT = method(
+            ViewTreeObserver.class, "captureFrameCommitCallbacks");
     private static final Field NODE_POINTER = field(RenderNode.class, "mNativeRenderNode");
     private static final Field EFFECT_POINTER = field(RenderEffect.class, "mNativeRenderEffect");
     private static final Method SET_EFFECT = method(
@@ -70,8 +74,22 @@ public final class RenderNodeOverlay {
     private long replay;
     private final float[] light = new float[5];
     private DisplayMetrics display;
+    private List<Runnable> commitCallbacks;
 
     private RenderNodeOverlay() {}
+
+    private RenderNodeOverlay(List<Runnable> commitCallbacks) {
+        this.commitCallbacks = commitCallbacks;
+    }
+
+    @Override
+    public void run() {
+        List<Runnable> callbacks = commitCallbacks;
+        if (callbacks == null) return;
+        for (int i = 0; i < callbacks.size(); i++) {
+            callbacks.get(i).run();
+        }
+    }
 
     private static native boolean nAvailable();
 
@@ -141,6 +159,22 @@ public final class RenderNodeOverlay {
             RenderNodeOverlay window = WINDOWS.get(view);
             return window == null ? null : window.replay != 0 ? "replay" : "lost";
         }
+    }
+
+    /**
+     * Drain and dispatch {@code ViewTreeObserver.registerFrameCommitCallback} listeners
+     * after {@code Surface.unlockCanvasAndPost} commits a software frame.
+     */
+    public static void onSoftwareFrameCommitted(Object attachInfo) {
+        if (attachInfo == null) return;
+        Object observer = get(TREE_OBSERVER, attachInfo);
+        if (observer == null) return;
+        @SuppressWarnings("unchecked")
+        List<Runnable> callbacks = (List<Runnable>) call(CAPTURE_FRAME_COMMIT, observer);
+        if (callbacks == null || callbacks.isEmpty()) return;
+        android.os.Handler handler = (android.os.Handler) get(HANDLER, attachInfo);
+        if (handler == null) return;
+        handler.postAtFrontOfQueue(new RenderNodeOverlay(callbacks));
     }
 
     /**

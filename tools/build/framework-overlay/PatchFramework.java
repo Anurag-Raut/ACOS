@@ -266,22 +266,42 @@ public final class PatchFramework {
         return b.getMethodImplementation();
     }
 
-    /** Replace {@code mView.draw(canvas)} in {@code drawSoftware}. */
+    /**
+     * Replace {@code mView.draw(canvas)} in {@code drawSoftware} and invoke
+     * {@code RenderNodeOverlay.onSoftwareFrameCommitted(attachInfo)} right after
+     * {@code surface.unlockCanvasAndPost(canvas)} succeeds.
+     */
     private static MethodImplementation drawWindowWithHelper(MethodImplementation original) {
         MutableMethodImplementation impl = new MutableMethodImplementation(original);
+        boolean patchedDraw = false;
+        boolean patchedCommit = false;
+        int attachInfoReg = impl.getRegisterCount() - 6;
         List<? extends Instruction> instructions = impl.getInstructions();
-        for (int i = 0; i < instructions.size(); i++) {
+        for (int i = instructions.size() - 1; i >= 0; i--) {
             MethodReference called = calledMethod(instructions.get(i));
-            if (called != null && called.getDefiningClass().equals(VIEW)
+            if (called == null) continue;
+            if (called.getDefiningClass().equals(SURFACE)
+                    && called.getName().equals("unlockCanvasAndPost")) {
+                impl.addInstruction(i + 1, new BuilderInstruction3rc(
+                        Opcode.INVOKE_STATIC_RANGE, attachInfoReg, 1,
+                        replayHelper("onSoftwareFrameCommitted", "V", OBJECT)));
+                patchedCommit = true;
+            } else if (!patchedDraw && called.getDefiningClass().equals(VIEW)
                     && called.getName().equals("draw")) {
                 FiveRegisterInstruction call = (FiveRegisterInstruction) instructions.get(i);
                 impl.replaceInstruction(i, new BuilderInstruction35c(Opcode.INVOKE_STATIC, 2,
                         call.getRegisterC(), call.getRegisterD(), 0, 0, 0,
                         replayHelper("drawWindow", "V", VIEW, CANVAS)));
-                return impl;
+                patchedDraw = true;
             }
         }
-        throw new IllegalStateException("drawSoftware View.draw not found");
+        if (!patchedDraw) {
+            throw new IllegalStateException("drawSoftware View.draw not found");
+        }
+        if (!patchedCommit) {
+            throw new IllegalStateException("drawSoftware unlockCanvasAndPost not found");
+        }
+        return impl;
     }
 
     /** Ask the helper instead of {@code isHardwareAccelerated()}; null without such a call. */

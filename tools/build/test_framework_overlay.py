@@ -307,6 +307,7 @@ public class VerifyOverlay {
         boolean surface = false;
         boolean invalidateNoCheckThread = false;
         boolean requestLayoutKeepsCheckThread = false;
+        boolean frameCommitFollowsPost = false;
         for (String path : args) {
             DexBackedDexFile dex = new DexBackedDexFile(
                     Opcodes.forApi(34), Files.readAllBytes(Paths.get(path)));
@@ -385,8 +386,10 @@ public class VerifyOverlay {
                         continue;
                     }
                     boolean prevDensity = false;
+                    boolean prevUnlockPost = false;
                     for (Instruction ins : im.getInstructions()) {
                         boolean density = false;
+                        boolean unlockPost = false;
                         if (ins instanceof ReferenceInstruction) {
                             Reference ref = ((ReferenceInstruction) ins).getReference();
                             if (ref instanceof MethodReference) {
@@ -400,9 +403,19 @@ public class VerifyOverlay {
                                         && prevDensity) {
                                     follows = true;
                                 }
+                                if (mr.getDefiningClass().equals("Landroid/view/Surface;")
+                                        && mr.getName().equals("unlockCanvasAndPost")) {
+                                    unlockPost = true;
+                                }
+                                if (mr.getDefiningClass().equals("Landroid/view/RenderNodeOverlay;")
+                                        && mr.getName().equals("onSoftwareFrameCommitted")
+                                        && prevUnlockPost) {
+                                    frameCommitFollowsPost = true;
+                                }
                             }
                         }
                         prevDensity = density;
+                        prevUnlockPost = unlockPost;
                     }
                 }
             }
@@ -411,9 +424,11 @@ public class VerifyOverlay {
                 "helper=" + helper + " viewRoot=" + viewRoot + " follows=" + follows
                 + " surface=" + surface
                 + " invalidateNoCheckThread=" + invalidateNoCheckThread
-                + " requestLayoutKeepsCheckThread=" + requestLayoutKeepsCheckThread);
+                + " requestLayoutKeepsCheckThread=" + requestLayoutKeepsCheckThread
+                + " frameCommitFollowsPost=" + frameCommitFollowsPost);
         if (!helper || !viewRoot || !follows || !surface
-                || !invalidateNoCheckThread || !requestLayoutKeepsCheckThread) {
+                || !invalidateNoCheckThread || !requestLayoutKeepsCheckThread
+                || !frameCommitFollowsPost) {
             System.exit(1);
         }
     }
@@ -446,7 +461,8 @@ public class VerifyOverlay {
             self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
             self.assertIn(
                 "helper=true viewRoot=true follows=true surface=true"
-                " invalidateNoCheckThread=true requestLayoutKeepsCheckThread=true",
+                " invalidateNoCheckThread=true requestLayoutKeepsCheckThread=true"
+                " frameCommitFollowsPost=true",
                 verify.stdout,
             )
 
