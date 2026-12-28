@@ -2936,6 +2936,8 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   `android.media.projection.ACTION_SCREEN_CAPTURE`; explicit
   `system.media-projection:real` is also accepted.
 
+* **Package installer (`PackageInstaller`).** `IPackageInstaller` sessions stage APK files under the Session and verify signatures. Installs go through the package manager (`install_prepared_extra_package`), not a second path. Split APKs in one session, updates, uninstall and `requestUserPreapproval` work. Without `INSTALL_PACKAGES`, commit sends `STATUS_PENDING_USER_ACTION` to the stock `com.google.android.packageinstaller` screen. The caller must declare `REQUEST_INSTALL_PACKAGES`, and `system.settings` answers `MANAGE_UNKNOWN_APP_SOURCES`. Limits: the staging cap is 512 MiB per session, staged and multi-package sessions answer `UNSUPPORTED_ANDROID_API`, and v1-only JAR signatures are refused. Installer session state is in memory only. Preapproval checks the package name at commit and does not check label or locale.
+
 * **Other known limits (v0.12.0).** Guest FPCR trap bits `#0x700`
   can map to host MXCSR unmasked bits and crash SwiftShader with `FPE_FLTINV`;
   an app that sets them (for example a camera light-meter preview) can fail.
