@@ -4007,7 +4007,10 @@ impl PmsState {
             .iter()
             .any(|p| p == "android.permission.REQUEST_INSTALL_PACKAGES");
         if !declared {
-            return Ok(false);
+            return Err(ServiceError::android(
+                crate::exception::EX_SECURITY,
+                "Need to declare android.permission.REQUEST_INSTALL_PACKAGES to call this api",
+            ));
         }
         let Some(appops) = self.appops.as_ref() else {
             return Ok(false);

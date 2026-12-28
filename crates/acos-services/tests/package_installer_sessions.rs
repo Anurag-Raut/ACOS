@@ -803,7 +803,8 @@ fn can_request_package_installs_checks_permission_and_app_op() {
     let pms = host.pms_state_arc().expect("pms");
     {
         let guard = pms.lock().unwrap();
-        assert!(!guard.can_request_package_installs(OWN_PACKAGE, uid).unwrap());
+        let err = guard.can_request_package_installs(OWN_PACKAGE, uid).unwrap_err();
+        assert_eq!(err.exception_code(), EX_SECURITY);
     }
     {
         let mut guard = pms.lock().unwrap();

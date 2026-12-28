@@ -60,8 +60,12 @@ public class MainActivity extends Activity {
         Button checkBtn = new Button(this);
         checkBtn.setText("Check CanInstall");
         checkBtn.setOnClickListener(v -> {
-            boolean can = getPackageManager().canRequestPackageInstalls();
-            lastResult = "CAN_INSTALL=" + can;
+            try {
+                boolean can = getPackageManager().canRequestPackageInstalls();
+                lastResult = "CAN_INSTALL=" + can;
+            } catch (Throwable t) {
+                lastResult = "CAN_INSTALL_EXC=" + t.getClass().getSimpleName() + ":" + t.getMessage();
+            }
             Log.i(TAG, lastResult);
             refresh();
         });
