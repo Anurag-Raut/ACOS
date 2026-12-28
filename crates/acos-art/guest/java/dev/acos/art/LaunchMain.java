@@ -9575,6 +9575,15 @@ public final class LaunchMain {
 
     static Configuration displayConfiguration() {
         Configuration cfg = new Configuration();
+        cfg.mcc = 310;
+        cfg.mnc = 260;
+        cfg.touchscreen = Configuration.TOUCHSCREEN_FINGER;
+        cfg.keyboard = Configuration.KEYBOARD_QWERTY;
+        cfg.keyboardHidden = Configuration.KEYBOARDHIDDEN_NO;
+        cfg.hardKeyboardHidden = Configuration.HARDKEYBOARDHIDDEN_NO;
+        cfg.navigation = Configuration.NAVIGATION_NONAV;
+        cfg.navigationHidden = Configuration.NAVIGATIONHIDDEN_NO;
+        cfg.fontWeightAdjustment = 0;
         cfg.densityDpi = DENSITY_DPI;
         int wDp = dp(PANEL_W);
         int hDp = dp(PANEL_H);
