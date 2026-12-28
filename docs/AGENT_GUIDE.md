@@ -1082,8 +1082,9 @@ no tested recorder app needs it, because the tested apps use `AudioRecord` or
 `MediaRecorder`), and OpenSL ES input is not a separate path;
 `MediaRecorder` audio output formats are 3GP/AMR-NB, MP4/AAC and OGG/Opus, and
 video recording takes a `Surface` input (screen capture or camera) into H.264
-MP4; `VideoSource.CAMERA`, CameraX `VideoCapture` and playback audio capture
-follow the limits below;
+MP4; CameraX `VideoCapture` records through the camera path and playback audio
+capture records the allowed playback mix; `VideoSource.CAMERA` keeps the limit
+below;
 no real speaker, so audio is judged by
 the PCM counters, not by listening; a `TextureView` shows its video, camera or GL
 picture through a CPU copy, `isHardwareAccelerated()` is false, and a buffer
@@ -2940,14 +2941,21 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   `c2.android.*` encoders. `MediaCodecList` reports 54 codecs including
   `video/avc` (`c2.android.avc.encoder`), `video/hevc`, `video/mp4v-es`,
   `video/3gpp`, `video/x-vnd.on2.vp8` and `video/x-vnd.on2.vp9`.
-  `MediaRecorder.VideoSource.CAMERA` stays `UNSUPPORTED_ANDROID_API` (no API-1
-  `ICameraService.connect`). CameraX `VideoCapture` binds but fails at
-  `eglCreateWindowSurface` with `0x300d` because
-  `H2BGraphicBufferProducer@2.0 getConsumerUsage` is not supported. Audio
-  playback capture is not supported: `IAudioService.registerAudioPolicy`
-  rejects `AudioPolicyConfig` (`no parcelable codec for
-  android.media.audiopolicy.AudioPolicyConfig`), so apps such as RecorderX fall
-  back to a video-only recording. The module auto-attaches when the
+  CameraX `VideoCapture` records H.264 MP4 from Camera2 frames; the known
+  `libgui` build answers `H2BGraphicBufferProducer@2.0 getConsumerUsage` and
+  the guest registers the `EGLExt` JNI natives.
+  `MediaRecorder.VideoSource.CAMERA` stays unsupported: `prepare()` succeeds,
+  then `start()` fails with
+  `RuntimeException: start failed.` because API-1 `ICameraService.connect`
+  answers `UNSUPPORTED_OPERATION` (`hw.camera: connect (API-1 camera)`).
+  Playback audio capture works: `IAudioService.registerAudioPolicy` accepts
+  `AudioPolicyConfig` (`AudioMix` and `AudioMixingRule`), enforces the
+  registration permissions, and holds callback references. `AudioRecord`
+  playback-capture sources receive the mixed PCM of matching active
+  `AudioTrack`s, honour usage, `ALLOW_CAPTURE_BY_*` policy and
+  `forceRemoteSubmixFullVolume`, and release their policy on stop. RecorderX
+  with internal sound records H.264 video with AAC audio. The module
+  auto-attaches when the
   manifest declares `android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION` or the
   DEX references `MediaProjection`, `MediaProjectionManager` or
   `android.media.projection.ACTION_SCREEN_CAPTURE`; explicit

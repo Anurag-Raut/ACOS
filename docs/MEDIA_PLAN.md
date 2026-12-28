@@ -117,13 +117,24 @@ Supported recording inputs:
   `scenarios/media-projection-record-mic.yaml`).
 - Camera2 repeating capture into `MediaRecorder.getSurface()` records H.264
   MP4 (`scenarios/camera-record.yaml`).
+- CameraX `VideoCapture` records H.264 MP4 from Camera2 frames
+  (`scenarios/camerax-video-record.yaml`). The known `libgui` build answers
+  `H2BGraphicBufferProducer@2.0 getConsumerUsage` and the guest registers the
+  `EGLExt` JNI natives.
+- Playback audio capture: `IAudioService.registerAudioPolicy` accepts
+  `AudioPolicyConfig` (`AudioMix` and `AudioMixingRule`), enforces the
+  registration permissions, and holds callback references. Playback-capture
+  `AudioRecord` sources receive the mixed PCM of matching active `AudioTrack`s,
+  honour usage, `ALLOW_CAPTURE_BY_*` policy and `forceRemoteSubmixFullVolume`
+  (`scenarios/media-projection-playback-capture.yaml`). RecorderX with internal
+  sound records H.264 video with AAC audio.
 
 Open limits: `MediaRecorder.VideoSource.CAMERA` answers
-`UNSUPPORTED_ANDROID_API` (no API-1 `ICameraService.connect`); CameraX
-`VideoCapture` fails at `eglCreateWindowSurface` (`0x300d`,
-`H2BGraphicBufferProducer getConsumerUsage` unsupported); audio playback
-capture fails because `IAudioService.registerAudioPolicy` rejects
-`AudioPolicyConfig`.
+`UNSUPPORTED_ANDROID_API` because ACOS has no API-1 `ICameraService.connect`;
+`prepare()` succeeds, then `start()` fails with `RuntimeException: start
+failed.` and logcat shows `Status(-7, EX_UNSUPPORTED_OPERATION)` naming
+`hw.camera: connect (API-1 camera)`
+(`scenarios/media-projection-recorder-camera-legacy.yaml`).
 
 ---
 

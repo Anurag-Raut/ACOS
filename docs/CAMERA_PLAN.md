@@ -1,7 +1,7 @@
 # Camera2 Plan (`hw.camera`, v0.4.1+)
 
 > Status: **Slices 1–3 and CAMERAX1 implemented** (`hw.camera` `off` tombstone, `stub` discovery with real `CameraCharacteristics`, Camera2 frame delivery, and CameraX Preview/ImageAnalysis/ImageCapture).
-> Section 7 keeps the original Slice 2 option analysis as history. Camera2 recording to a `MediaRecorder` `SURFACE` works; CameraX `VideoCapture` and `MediaRecorder.VideoSource.CAMERA` have the limits in Section 4.1.
+> Section 7 keeps the original Slice 2 option analysis as history. Camera2 recording to a `MediaRecorder` `SURFACE` works; CameraX `VideoCapture` records H.264 MP4. `MediaRecorder.VideoSource.CAMERA` has the limit in Section 4.1.
 
 ---
 
@@ -109,10 +109,14 @@ timestamp was below `GraphicBufferSource` `skip-frames-before` and made
   `scenarios/negative/camera-record-wrong.yaml`).
 - **`MediaRecorder.VideoSource.CAMERA` is not supported.** It answers
   `UNSUPPORTED_ANDROID_API` because ACOS has no API-1
-  `ICameraService.connect`.
-- **CameraX `VideoCapture` is blocked by the EGL window surface.** Binding
-  succeeds, but `eglCreateWindowSurface` fails with `0x300d`
-  (`H2BGraphicBufferProducer@2.0 getConsumerUsage: not supported`).
+  `ICameraService.connect`. `prepare()` succeeds, then `start()` fails with
+  `RuntimeException: start failed.` after the connect call answers
+  `UNSUPPORTED_OPERATION` naming `hw.camera: connect (API-1 camera)`
+  (`scenarios/media-projection-recorder-camera-legacy.yaml`).
+- **CameraX `VideoCapture` works.** The known `libgui` build answers
+  `H2BGraphicBufferProducer@2.0 getConsumerUsage` and the guest registers the
+  `EGLExt` JNI natives. `VideoCapture` records H.264 MP4 from Camera2 frames
+  (`scenarios/camerax-video-record.yaml`).
 - **Input-surface ownership and timing.** Codec2 components created in the
   guest process keep a valid `shared_ptr` owner for `asInputSink`, and the
   media shim normalizes `GraphicBufferSource`/codec timestamps and defers
