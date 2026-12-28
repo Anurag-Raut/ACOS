@@ -337,6 +337,48 @@ impl ResourceTable {
         }
     }
 
+    /// Resolve a resource id to a string for a locale such as `en_US`,
+    /// preferring language and country, then language, then the default.
+    pub fn resolve_string_with_locale(&self, id: u32, locale: &str) -> Option<String> {
+        let mut current = id;
+        for _ in 0..=16 {
+            if current == 0 {
+                return None;
+            }
+            let entry = self.resolve_with_locale(current, locale)?;
+            match &entry.value {
+                ResValue::Reference(next) => current = *next,
+                ResValue::String(value) => return Some(value.clone()),
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn resolve_with_locale(&self, id: u32, locale: &str) -> Option<&ResourceEntry> {
+        let pkg_id = id >> 24;
+        let type_id = ((id >> 16) & 0xff) as u8;
+        let entry_id = (id & 0xffff) as u16;
+        let pkg = self.packages.iter().find(|p| p.id == pkg_id)?;
+        let (language, country) = parse_locale(locale);
+        if language.is_empty() {
+            return self.resolve(id);
+        }
+        let mut best: Option<(u8, &ResourceEntry)> = None;
+        for entry in &pkg.entries {
+            if entry.type_id != type_id || entry.entry_id != entry_id {
+                continue;
+            }
+            let Some(score) = locale_match_score(&entry.config, &language, &country) else {
+                continue;
+            };
+            if best.is_none_or(|(best_score, _)| score > best_score) {
+                best = Some((score, entry));
+            }
+        }
+        best.map(|(_, entry)| entry).or_else(|| self.resolve(id))
+    }
+
     /// Summary of resource types, `(type_name, entry_count)` sorted by name.
     pub fn type_summary(&self) -> Vec<(String, usize)> {
         let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
@@ -635,6 +677,38 @@ fn parse_config(data: &[u8], at: usize, size: usize) -> Result<Config> {
     })
 }
 
+fn parse_locale(locale: &str) -> (String, String) {
+    let normalized = locale.replace('-', "_");
+    let mut parts = normalized.split('_');
+    let language = parts.next().unwrap_or_default().to_ascii_lowercase();
+    let mut country = String::new();
+    for part in parts {
+        if (part.len() == 2 && part.bytes().all(|b| b.is_ascii_alphabetic()))
+            || (part.len() == 3 && part.bytes().all(|b| b.is_ascii_digit()))
+        {
+            country = part.to_ascii_uppercase();
+            break;
+        }
+    }
+    (language, country)
+}
+
+fn locale_match_score(config: &Config, language: &str, country: &str) -> Option<u8> {
+    if config.language.is_empty() {
+        return config.country.is_empty().then_some(1);
+    }
+    if !config.language.eq_ignore_ascii_case(language) {
+        return None;
+    }
+    if config.country.is_empty() {
+        return Some(2);
+    }
+    if !country.is_empty() && config.country.eq_ignore_ascii_case(country) {
+        return Some(3);
+    }
+    None
+}
+
 fn decode_locale_part(a: u8, b: u8, base: u8) -> String {
     if a == 0 && b == 0 {
         return String::new();
@@ -661,4 +735,75 @@ fn read_utf16_fixed(data: &[u8], at: usize, units: usize) -> Result<String> {
         out.push(v);
     }
     Ok(String::from_utf16_lossy(&out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn string_entry(entry_id: u16, language: &str, country: &str, value: &str) -> ResourceEntry {
+        ResourceEntry {
+            id: 0x7f01_0000 | entry_id as u32,
+            type_id: 1,
+            entry_id,
+            type_name: "string".to_string(),
+            key: format!("key_{entry_id}"),
+            config: Config {
+                language: language.to_string(),
+                country: country.to_string(),
+                density: 0,
+                raw: Vec::new(),
+            },
+            value: ResValue::String(value.to_string()),
+        }
+    }
+
+    #[test]
+    fn locale_string_resolution_prefers_country_then_language_then_default() {
+        let table = ResourceTable {
+            packages: vec![ResourcePackage {
+                id: 0x7f,
+                name: "test".to_string(),
+                type_names: vec!["string".to_string()],
+                key_names: Vec::new(),
+                type_specs: Vec::new(),
+                entries: vec![
+                    string_entry(1, "", "", "Default"),
+                    string_entry(1, "en", "", "English"),
+                    string_entry(1, "en", "US", "English US"),
+                    string_entry(1, "fr", "", "French"),
+                    ResourceEntry {
+                        id: 0x7f01_0002,
+                        type_id: 1,
+                        entry_id: 2,
+                        type_name: "string".to_string(),
+                        key: "alias".to_string(),
+                        config: Config::default(),
+                        value: ResValue::Reference(0x7f01_0001),
+                    },
+                ],
+            }],
+            global_strings: Vec::new(),
+        };
+        assert_eq!(
+            table.resolve_string_with_locale(0x7f01_0001, "en_US").as_deref(),
+            Some("English US")
+        );
+        assert_eq!(
+            table.resolve_string_with_locale(0x7f01_0001, "en-GB").as_deref(),
+            Some("English")
+        );
+        assert_eq!(
+            table.resolve_string_with_locale(0x7f01_0001, "fr_FR").as_deref(),
+            Some("French")
+        );
+        assert_eq!(
+            table.resolve_string_with_locale(0x7f01_0001, "de_DE").as_deref(),
+            Some("Default")
+        );
+        assert_eq!(
+            table.resolve_string_with_locale(0x7f01_0002, "en_US").as_deref(),
+            Some("English US")
+        );
+    }
 }
