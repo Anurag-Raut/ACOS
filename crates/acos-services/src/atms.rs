@@ -1856,6 +1856,16 @@ impl AtmsState {
             .map(|a| process_tag_of(a.token))
     }
 
+    /// Whether `uid` owns the process hosting the focused activity
+    /// (`WindowManagerService.isUidFocused`).
+    #[must_use]
+    pub fn is_uid_focused(&self, uid: i32) -> bool {
+        let Some(tag) = self.top_process_tag() else {
+            return false;
+        };
+        self.process(tag).is_some_and(|process| process.uid == uid)
+    }
+
     /// `ProcessList.fillInProcMemInfoLOSP` for `process`, or the
     /// default-constructed `RunningAppProcessInfo` when there is none.
     ///

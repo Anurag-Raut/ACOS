@@ -1741,6 +1741,7 @@ impl Default for FeatureTable {
             ("android.software.picture_in_picture", false, 0),
             ("android.software.app_widgets", false, 0),
             ("android.software.input_methods", false, 0),
+            ("android.software.autofill", true, 0),
         ] {
             t.features.push((name.into(), enabled, version));
         }

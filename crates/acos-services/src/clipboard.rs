@@ -20,13 +20,17 @@
 //! [`ServiceError::UnsupportedAndroidApi`] when a caller asks for another user.
 
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use acos_parcel::binder::BinderId;
 use acos_parcel::Parcel;
 use serde_json::{json, Value as JsonValue};
 
+use crate::atms::AtmsState;
 use crate::error::{Result, ServiceError};
 use crate::host::{CallResult, PendingDelivery, ServiceHost, ServiceObject};
+use crate::permissions::PermissionStore;
+use crate::provider::{Namespace, SettingsState};
 use crate::value::Value;
 
 /// The facts the runtime read from the real `ClipData` object.
@@ -93,6 +97,11 @@ pub struct ClipboardState {
     pub primary: Option<ClipEntry>,
     /// Registered `IOnPrimaryClipChangedListener` binders.
     pub listeners: Vec<BinderId>,
+    /// `(listener, uid, package)` recorded by `addPrimaryClipChangedListener`;
+    /// listeners added directly (without an owner) bypass the read check.
+    pub listener_owners: Vec<(BinderId, u32, String)>,
+    /// When the auto-clear timer fires, if one is scheduled.
+    pub auto_clear_at: Option<Instant>,
     /// `setPrimaryClip*` calls recorded.
     pub sets: Vec<String>,
     /// `getPrimaryClip` calls recorded.
@@ -111,6 +120,7 @@ impl ClipboardState {
     /// `setPrimaryClip(bytes, facts, source)`.
     pub fn set_primary_clip(&mut self, bytes: Vec<u8>, facts: ClipFacts, source: String) {
         self.sets.push(source.clone());
+        self.auto_clear_at = None;
         self.primary = Some(ClipEntry {
             bytes,
             facts,
@@ -128,6 +138,7 @@ impl ClipboardState {
     /// `clearPrimaryClip()`.
     pub fn clear(&mut self) {
         self.primary = None;
+        self.auto_clear_at = None;
     }
 
     /// `hasPrimaryClip()`.
@@ -157,11 +168,45 @@ impl ClipboardState {
         }
     }
 
+    /// Record the caller that registered `listener`.
+    pub fn add_listener_with_owner(
+        &mut self,
+        listener: Option<BinderId>,
+        uid: u32,
+        package: String,
+    ) {
+        let Some(listener) = listener else {
+            return;
+        };
+        if !self.listeners.contains(&listener) {
+            self.listeners.push(listener);
+        }
+        self.listener_owners.retain(|(l, _, _)| *l != listener);
+        self.listener_owners.push((listener, uid, package));
+    }
+
     /// `removePrimaryClipChangedListener`.
     pub fn remove_listener(&mut self, listener: Option<BinderId>) {
         if let Some(l) = listener {
             self.listeners.retain(|x| *x != l);
+            self.listener_owners.retain(|(x, _, _)| *x != l);
         }
+    }
+
+    /// Registered listeners and the owner recorded for each, when known.
+    #[must_use]
+    pub fn listener_targets(&self) -> Vec<(BinderId, Option<(u32, String)>)> {
+        self.listeners
+            .iter()
+            .map(|listener| {
+                let owner = self
+                    .listener_owners
+                    .iter()
+                    .find(|(l, _, _)| l == listener)
+                    .map(|(_, uid, package)| (*uid, package.clone()));
+                (*listener, owner)
+            })
+            .collect()
     }
 }
 
@@ -184,6 +229,13 @@ pub struct ClipboardService {
     state: Arc<Mutex<ClipboardState>>,
     /// `onPrimaryClipChanged` deliveries a raw clip transaction queued.
     pending: Vec<crate::host::PendingDelivery>,
+    /// Runtime permission table; absent in standalone unit tests (reads then
+    /// keep the old allow-all behavior).
+    permissions: Option<Arc<Mutex<PermissionStore>>>,
+    /// Activity manager state supplying the focused uid.
+    atms: Option<Arc<Mutex<AtmsState>>>,
+    /// Settings table holding the default IME and clipboard DeviceConfig.
+    settings: Option<Arc<Mutex<SettingsState>>>,
 }
 
 /// `IOnPrimaryClipChangedListener`.
@@ -226,16 +278,144 @@ impl ClipboardService {
         Self {
             state,
             pending: Vec::new(),
+            permissions: None,
+            atms: None,
+            settings: None,
         }
     }
 
-    /// Queue `onPrimaryClipChanged()` for every registered listener.
-    fn notify_listeners(&mut self, listeners: &[BinderId]) {
-        for listener in listeners {
-            self.pending.push(primary_clip_changed_delivery(*listener));
+    /// Gate reads on the session's runtime permission table.
+    #[must_use]
+    pub fn with_permissions(mut self, permissions: Arc<Mutex<PermissionStore>>) -> Self {
+        self.permissions = Some(permissions);
+        self
+    }
+
+    /// Resolve the focused uid from the activity manager state.
+    #[must_use]
+    pub fn with_atms(mut self, atms: Arc<Mutex<AtmsState>>) -> Self {
+        self.atms = Some(atms);
+        self
+    }
+
+    /// Read the default IME and clipboard DeviceConfig values from settings.
+    #[must_use]
+    pub fn with_settings(mut self, settings: Arc<Mutex<SettingsState>>) -> Self {
+        self.settings = Some(settings);
+        self
+    }
+
+    /// AOSP `clipboardAccessAllowed(OP_READ_CLIPBOARD)`: the background
+    /// permission, the default IME, or the focused uid grants read access.
+    fn read_allowed(&self, uid: u32, package: &str) -> bool {
+        if self.permissions.is_none() && self.atms.is_none() {
+            return true;
+        }
+        if let Some(permissions) = &self.permissions {
+            let store = permissions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if store.check_uid_permission(uid, READ_CLIPBOARD_IN_BACKGROUND)
+                == crate::permissions::PERMISSION_GRANTED
+            {
+                return true;
+            }
+            if !package.is_empty()
+                && store.shell_identity_allows_package(package, READ_CLIPBOARD_IN_BACKGROUND)
+            {
+                return true;
+            }
+        }
+        if self.is_default_ime(package) {
+            return true;
+        }
+        if let Some(atms) = &self.atms {
+            let focused = atms
+                .lock()
+                .map(|state| state.is_uid_focused(uid as i32))
+                .unwrap_or(false);
+            if focused {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_default_ime(&self, package: &str) -> bool {
+        if package.is_empty() {
+            return false;
+        }
+        let Some(settings) = &self.settings else {
+            return false;
+        };
+        let default = settings
+            .lock()
+            .ok()
+            .and_then(|state| state.get(Namespace::Secure, "default_input_method"))
+            .unwrap_or_default();
+        let Some((ime_package, _)) = default.split_once('/') else {
+            return false;
+        };
+        !ime_package.is_empty() && ime_package == package
+    }
+
+    /// The DeviceConfig clipboard auto-clear delay, or `None` when disabled.
+    fn auto_clear_delay(&self) -> Option<Duration> {
+        let (enabled, timeout_ms) = match &self.settings {
+            Some(settings) => {
+                let state = settings
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let enabled = state
+                    .config
+                    .get("clipboard/auto_clear_enabled")
+                    .map_or(true, |value| value.eq_ignore_ascii_case("true"));
+                let timeout_ms = state
+                    .config
+                    .get("clipboard/auto_clear_timeout")
+                    .and_then(|value| value.parse::<i64>().ok())
+                    .unwrap_or(DEFAULT_CLIPBOARD_TIMEOUT_MS);
+                (enabled, timeout_ms)
+            }
+            None => (true, DEFAULT_CLIPBOARD_TIMEOUT_MS),
+        };
+        enabled.then(|| Duration::from_millis(timeout_ms.max(0).cast_unsigned()))
+    }
+
+    /// Clear the primary clip and notify allowed listeners once the deadline
+    /// has passed.
+    fn expire_auto_clear(&mut self, now: Instant) {
+        let targets = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !state.auto_clear_at.is_some_and(|at| now >= at) {
+                return;
+            }
+            state.clear();
+            state.listener_targets()
+        };
+        self.notify_listeners(&targets);
+    }
+
+    /// Queue `onPrimaryClipChanged()` for every registered listener whose
+    /// caller is still allowed to read the clipboard.
+    fn notify_listeners(&mut self, targets: &[(BinderId, Option<(u32, String)>)]) {
+        for (listener, owner) in targets {
+            let allowed = match owner {
+                Some((uid, package)) => self.read_allowed(*uid, package),
+                None => true,
+            };
+            if allowed {
+                self.pending.push(primary_clip_changed_delivery(*listener));
+            }
         }
     }
 }
+
+const READ_CLIPBOARD_IN_BACKGROUND: &str = "android.permission.READ_CLIPBOARD_IN_BACKGROUND";
+const DEFAULT_CLIPBOARD_TIMEOUT_MS: i64 = 3_600_000;
 
 fn bad_request(method: &str, error: impl std::fmt::Display) -> ServiceError {
     ServiceError::BadRequest {
@@ -298,6 +478,9 @@ impl ServiceObject for ClipboardService {
             return Ok(false);
         };
         let name = method.name.clone();
+        let now = Instant::now();
+        self.expire_auto_clear(now);
+        let uid = acos_parcel::calling_uid();
         match name.as_str() {
             "setPrimaryClip" | "setPrimaryClipAsPackage" => {
                 let present = data.read_int32().map_err(|e| bad_request(&name, e))?;
@@ -339,35 +522,56 @@ impl ServiceObject for ClipboardService {
                     uri: shape.uri,
                     description_bytes: bytes[..description_len].to_vec(),
                 };
-                let listeners = {
-                    let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let delay = self.auto_clear_delay();
+                let targets = {
+                    let mut state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     state.set_primary_clip(bytes, facts, source);
-                    state.listeners.clone()
+                    state.auto_clear_at = delay.map(|delay| now + delay);
+                    state.listener_targets()
                 };
-                self.notify_listeners(&listeners);
+                self.notify_listeners(&targets);
                 crate::exception::write_no_exception(reply);
                 Ok(true)
             }
             "clearPrimaryClip" => {
                 let _ = read_caller(data, &name)?;
-                let listeners = {
-                    let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let targets = {
+                    let mut state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     let had = state.has_primary_clip();
                     state.clear();
-                    if had { state.listeners.clone() } else { Vec::new() }
+                    if had {
+                        state.listener_targets()
+                    } else {
+                        Vec::new()
+                    }
                 };
-                self.notify_listeners(&listeners);
+                self.notify_listeners(&targets);
                 crate::exception::write_no_exception(reply);
                 Ok(true)
             }
             "getPrimaryClip" => {
-                let _ = read_caller(data, &name)?;
-                let entry = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .get_primary_clip()
-                    .cloned();
+                let package = read_caller(data, &name)?;
+                let entry = if self.read_allowed(uid, &package) {
+                    let delay = self.auto_clear_delay();
+                    let mut state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(delay) = delay {
+                        if state.has_primary_clip() {
+                            state.auto_clear_at = Some(now + delay);
+                        }
+                    }
+                    state.get_primary_clip().cloned()
+                } else {
+                    None
+                };
                 crate::exception::write_no_exception(reply);
                 match entry {
                     Some(entry) => {
@@ -379,13 +583,16 @@ impl ServiceObject for ClipboardService {
                 Ok(true)
             }
             "getPrimaryClipDescription" => {
-                let _ = read_caller(data, &name)?;
-                let facts = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .description()
-                    .cloned();
+                let package = read_caller(data, &name)?;
+                let facts = if self.read_allowed(uid, &package) {
+                    self.state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .description()
+                        .cloned()
+                } else {
+                    None
+                };
                 crate::exception::write_no_exception(reply);
                 match facts {
                     Some(facts) if !facts.description_bytes.is_empty() => {
@@ -409,70 +616,125 @@ impl ServiceObject for ClipboardService {
         if interface != "android.content.IClipboard" {
             return Err(unsupported(interface, method));
         }
-        let mut state = self.state.lock().unwrap();
-        let reply = match method.name.as_str() {
-            // The reply is the stored marshalled clip; only the runtime
-            // wire path (`clipboard_java`) can emit it verbatim. Answering
-            // with a generic codec here would hand the client bytes that
-            // `ClipData.CREATOR` misreads, so it is a structured error.
-            "getPrimaryClip" => return Err(unsupported(interface, method)),
-            "getPrimaryClipDescription" => {
-                let facts = state.description().cloned();
-                match facts {
-                    Some(f) => vec![Value::TypedObject(crate::value::Parcelable::ordered(
-                        "android.content.ClipDescription",
-                        vec![
-                            Value::Str8(Some(f.label.clone())),
-                            Value::StringArray(Some(
-                                f.mime_types.iter().cloned().map(Some).collect(),
-                            )),
-                        ],
-                    ))],
-                    None => vec![Value::TypedObject(crate::value::Parcelable::Null)],
-                }
-            }
-            "hasPrimaryClip" => vec![Value::Bool(state.has_primary_clip())],
-            "hasClipboardText" => vec![Value::Bool(state.has_clipboard_text())],
-            "getPrimaryClipSource" => vec![Value::Str8(
-                state.primary.as_ref().map(|e| e.source.clone()),
-            )],
-            "clearPrimaryClip" => {
-                state.clear();
-                Vec::new()
-            }
-            "addPrimaryClipChangedListener" => {
-                let listener = args.first().and_then(Value::as_binder);
-                state.add_listener(listener);
-                Vec::new()
-            }
-            "removePrimaryClipChangedListener" => {
-                let listener = args.first().and_then(Value::as_binder);
-                state.remove_listener(listener);
-                Vec::new()
-            }
-            "areClipboardAccessNotificationsEnabledForUser" => {
-                vec![Value::Bool(state.access_notifications)]
-            }
-            "setClipboardAccessNotificationsEnabledForUser" => {
-                state.access_notifications = args
-                    .first()
-                    .and_then(|v| match v {
-                        Value::Bool(b) => Some(*b),
-                        _ => None,
-                    })
-                    .unwrap_or(false);
-                Vec::new()
-            }
-            // Needs the real `ClipData` reader; handled on the wire path.
-            "setPrimaryClip" | "setPrimaryClipAsPackage" => {
-                return Err(unsupported(interface, method))
-            }
-            _ => return Err(unsupported(interface, method)),
+        let now = Instant::now();
+        self.expire_auto_clear(now);
+        let method_name = method.name.as_str();
+        // The reply is the stored marshalled clip; only the runtime wire path
+        // (`clipboard_java`) can emit it verbatim. Answering with a generic
+        // codec here would hand the client bytes that `ClipData.CREATOR`
+        // misreads, so it is a structured error.
+        if method_name == "getPrimaryClip" {
+            return Err(unsupported(interface, method));
+        }
+        let package = match method_name {
+            "addPrimaryClipChangedListener" | "removePrimaryClipChangedListener" => args
+                .get(1)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            "getPrimaryClipDescription"
+            | "hasPrimaryClip"
+            | "hasClipboardText"
+            | "getPrimaryClipSource"
+            | "clearPrimaryClip" => args
+                .first()
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            _ => String::new(),
         };
-        Ok(CallResult {
-            reply,
-            deliveries: Vec::new(),
-        })
+        let uid = acos_parcel::calling_uid();
+        let allowed = self.read_allowed(uid, &package);
+        let mut clear_targets = Vec::new();
+        let reply = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match method_name {
+                "getPrimaryClipDescription" => {
+                    let facts = if allowed {
+                        state.description().cloned()
+                    } else {
+                        None
+                    };
+                    match facts {
+                        Some(f) => vec![Value::TypedObject(crate::value::Parcelable::ordered(
+                            "android.content.ClipDescription",
+                            vec![
+                                Value::Str8(Some(f.label.clone())),
+                                Value::StringArray(Some(
+                                    f.mime_types.iter().cloned().map(Some).collect(),
+                                )),
+                            ],
+                        ))],
+                        None => vec![Value::TypedObject(crate::value::Parcelable::Null)],
+                    }
+                }
+                "hasPrimaryClip" => vec![Value::Bool(allowed && state.has_primary_clip())],
+                "hasClipboardText" => vec![Value::Bool(allowed && state.has_clipboard_text())],
+                "getPrimaryClipSource" => {
+                    let source = if allowed {
+                        state.primary.as_ref().map(|e| e.source.clone())
+                    } else {
+                        None
+                    };
+                    vec![Value::Str8(source)]
+                }
+                "clearPrimaryClip" => {
+                    let had = state.has_primary_clip();
+                    state.clear();
+                    if had {
+                        clear_targets = state.listener_targets();
+                    }
+                    Vec::new()
+                }
+                "addPrimaryClipChangedListener" => {
+                    let listener = args.first().and_then(Value::as_binder);
+                    state.add_listener_with_owner(listener, uid, package);
+                    Vec::new()
+                }
+                "removePrimaryClipChangedListener" => {
+                    let listener = args.first().and_then(Value::as_binder);
+                    state.remove_listener(listener);
+                    Vec::new()
+                }
+                "areClipboardAccessNotificationsEnabledForUser" => {
+                    vec![Value::Bool(state.access_notifications)]
+                }
+                "setClipboardAccessNotificationsEnabledForUser" => {
+                    state.access_notifications = args
+                        .first()
+                        .and_then(|v| match v {
+                            Value::Bool(b) => Some(*b),
+                            _ => None,
+                        })
+                        .unwrap_or(false);
+                    Vec::new()
+                }
+                // Needs the real `ClipData` reader; handled on the wire path.
+                "setPrimaryClip" | "setPrimaryClipAsPackage" => {
+                    return Err(unsupported(interface, method))
+                }
+                _ => return Err(unsupported(interface, method)),
+            }
+        };
+        if !clear_targets.is_empty() {
+            self.notify_listeners(&clear_targets);
+        }
+        let deliveries = std::mem::take(&mut self.pending);
+        Ok(CallResult { reply, deliveries })
+    }
+
+    fn next_delivery_deadline(&self) -> Option<Instant> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|state| state.auto_clear_at)
+    }
+
+    fn advance_timed(&mut self, now: Instant) {
+        self.expire_auto_clear(now);
     }
 }
 

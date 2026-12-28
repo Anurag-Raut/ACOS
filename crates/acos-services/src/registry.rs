@@ -922,11 +922,19 @@ pub fn install_with_handles_and_insets(
         },
     );
 
-    // T-39: clipboard + the declared service set.
+    // T-39: clipboard + the declared service set. Read access needs the
+    // permission table, the focused uid and the default IME; auto-clear reads
+    // the clipboard DeviceConfig namespace from the settings state.
+    let clipboard_permissions = Arc::clone(&permissions);
+    let clipboard_atms = Arc::clone(&atms);
+    let clipboard_settings = Arc::clone(&settings);
     host.register("clipboard", "android.content.IClipboard", move |_w| {
-        Box::new(crate::clipboard::ClipboardService::new(Arc::clone(
-            &clipboard,
-        ))) as Box<dyn ServiceObject>
+        Box::new(
+            crate::clipboard::ClipboardService::new(Arc::clone(&clipboard))
+                .with_permissions(Arc::clone(&clipboard_permissions))
+                .with_atms(Arc::clone(&clipboard_atms))
+                .with_settings(Arc::clone(&clipboard_settings)),
+        ) as Box<dyn ServiceObject>
     });
     host.register(
         "appops",

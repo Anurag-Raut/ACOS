@@ -6629,6 +6629,11 @@ impl ServiceHost {
     /// into [`Self::take_deliveries`].
     pub fn take_timed_deliveries(&mut self) -> Vec<PendingDelivery> {
         let now = std::time::Instant::now();
+        for entry in self.entries.values_mut() {
+            if let Some(object) = entry.object.as_mut() {
+                object.advance_timed(now);
+            }
+        }
         for object in self.dynamic.values_mut() {
             object.advance_timed(now);
         }
@@ -6649,6 +6654,11 @@ impl ServiceHost {
             );
         }
         let mut out = std::mem::take(&mut self.deliveries);
+        for entry in self.entries.values_mut() {
+            if let Some(object) = entry.object.as_mut() {
+                out.append(&mut object.drain_raw_deliveries());
+            }
+        }
         for object in self.dynamic.values_mut() {
             out.append(&mut object.drain_raw_deliveries());
         }
@@ -6671,6 +6681,12 @@ impl ServiceHost {
             .values()
             .filter_map(|object| object.next_delivery_deadline())
             .min();
+        let entries = self
+            .entries
+            .values()
+            .filter_map(|entry| entry.object.as_ref())
+            .filter_map(|object| object.next_delivery_deadline())
+            .min();
         let ordered = self
             .entries
             .get("android.app.IActivityManager")
@@ -6684,10 +6700,7 @@ impl ServiceHost {
                     state.ams.next_ordered_broadcast_deadline()
                 })
             });
-        match (modules, ordered) {
-            (Some(modules), Some(ordered)) => Some(modules.min(ordered)),
-            (modules, ordered) => modules.or(ordered),
-        }
+        [modules, entries, ordered].into_iter().flatten().min()
     }
 
     /// Drain lifecycle/log events from every constructed service.
