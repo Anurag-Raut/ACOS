@@ -858,6 +858,8 @@ pub struct ServiceHost {
     /// The session's MediaProjection state shared by the manager node, each
     /// projection token and the display service.
     projection: Option<std::sync::Arc<crate::projection::ProjectionState>>,
+    package_installer:
+        Option<std::sync::Arc<std::sync::Mutex<crate::package_installer::PackageInstallerState>>>,
     /// The host paths of this session's WebView endpoints, published by the
     /// launcher (WV8 `webview` module). The module answers `status` from them
     /// instead of recomputing a path the launcher already decided, so the two
@@ -1245,6 +1247,7 @@ impl ServiceHost {
             pending_intent_fire: None,
             atms: None,
             projection: None,
+            package_installer: None,
             webview_gate: None,
             overwrites: Vec::new(),
             dynamic_overwrites: Vec::new(),
@@ -3481,6 +3484,48 @@ impl ServiceHost {
     #[must_use]
     pub fn projection_state(&self) -> Option<std::sync::Arc<crate::projection::ProjectionState>> {
         self.projection.as_ref().map(std::sync::Arc::clone)
+    }
+
+    /// Publish the session's `PackageInstaller` state.
+    pub fn set_package_installer_state(
+        &mut self,
+        state: std::sync::Arc<std::sync::Mutex<crate::package_installer::PackageInstallerState>>,
+    ) {
+        self.package_installer = Some(state);
+    }
+
+    /// The session's `PackageInstaller` state, when installed.
+    #[must_use]
+    pub fn package_installer_state(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::package_installer::PackageInstallerState>>> {
+        self.package_installer.as_ref().map(std::sync::Arc::clone)
+    }
+
+    /// Configure the session's `PackageInstaller` staging and install paths.
+    pub fn configure_package_installer(
+        &self,
+        config: crate::package_installer::PackageInstallerConfig,
+    ) {
+        if let Some(state) = self.package_installer.as_ref() {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .configure(config);
+        }
+    }
+
+    /// Drain runtime package lifecycle events produced by `PackageInstaller`.
+    pub fn drain_package_lifecycle_events(
+        &self,
+    ) -> Vec<crate::package_installer::PackageLifecycleEvent> {
+        let Some(state) = self.package_installer.as_ref() else {
+            return Vec::new();
+        };
+        state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain_lifecycle_events()
     }
 
     /// Publish the session's live window manager state (called by

@@ -479,14 +479,16 @@ pub fn install_with_handles_and_insets(
         .pms = Some(Arc::clone(&pms_shared));
     // S3: the package manager counts its Google Play services probes in the
     // session's capability-prompt state (`gms_probed`).
-    pms_shared
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .prompts = Some(Arc::clone(&prompts));
-    pms_shared
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .runtime_permissions = Some(Arc::clone(&permissions));
+    let appops = Arc::new(Mutex::new(crate::declared::AppOpsState::new()));
+    host.set_appops_state(Arc::clone(&appops));
+    {
+        let mut pms_guard = pms_shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pms_guard.prompts = Some(Arc::clone(&prompts));
+        pms_guard.runtime_permissions = Some(Arc::clone(&permissions));
+        pms_guard.appops = Some(Arc::clone(&appops));
+    }
     let projection = crate::projection::ProjectionState::new(
         Arc::clone(&pms_shared),
         Arc::clone(&atms),
@@ -494,11 +496,22 @@ pub fn install_with_handles_and_insets(
         host.node_registrar(),
     );
     host.set_projection_state(Arc::clone(&projection));
+    let package_installer_state = Arc::new(Mutex::new(
+        crate::package_installer::PackageInstallerState::new(
+            Arc::clone(&pms_shared),
+            Some(Arc::clone(&atms)),
+            Some(Arc::clone(&appops)),
+            Some(Arc::clone(&permissions)),
+            host.node_registrar(),
+            host.pending_intent_fire(),
+        ),
+    ));
+    host.set_package_installer_state(Arc::clone(&package_installer_state));
     let package_installer = host.register_dynamic(
         crate::pms::PACKAGE_INSTALLER_DESCRIPTOR,
-        Box::new(crate::pms::PackageInstallerService::new(Arc::clone(
-            &pms_shared,
-        ))),
+        Box::new(crate::package_installer::PackageInstallerService::with_state(
+            Arc::clone(&package_installer_state),
+        )),
     );
     {
         let mut a11y_state = a11y
@@ -536,8 +549,6 @@ pub fn install_with_handles_and_insets(
     let future = Arc::new(Mutex::new(crate::misc::FutureState::new()));
     let ime = crate::ime::shared();
     let clipboard = crate::clipboard::shared();
-    let appops = Arc::new(Mutex::new(crate::declared::AppOpsState::new()));
-    host.set_appops_state(Arc::clone(&appops));
     let permission = Arc::new(Mutex::new(crate::declared::PermissionState::new()));
     let users = Arc::new(Mutex::new(crate::declared::UserState::new()));
     let notification = Arc::new(Mutex::new(crate::declared::NotificationState::new()));

@@ -2705,6 +2705,11 @@ pub static SPECS: &[ParcelableSpec] = &[
         fields: &[FieldOp::Binder],
         verification: Verification::Full,
     },
+    ParcelableSpec {
+        class: "android.content.pm.PackageManager$UninstallCompleteCallback",
+        fields: &[FieldOp::Binder],
+        verification: Verification::Full,
+    },
     // `AlarmManager$AlarmClockInfo.writeToParcel` (image dex): the trigger time,
     // then `writeParcelable(mShowIntent)` (class name or null, then the
     // `PendingIntent` binder). `setAlarmClock` sends it as `IAlarmManager.set`'s

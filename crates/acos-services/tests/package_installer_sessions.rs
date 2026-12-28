@@ -1,0 +1,795 @@
+//! End-to-end wire tests for `IPackageInstaller` and `IPackageInstallerSession`.
+
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use acos_parcel::registry::{pop_calling_identity, push_calling_identity};
+use acos_parcel::{BinderId, Parcel};
+use acos_services::ams::{BroadcastSender, IntentFacts};
+use acos_services::exception::{EX_ILLEGAL_ARGUMENT, EX_SECURITY, NO_EXCEPTION};
+use acos_services::host::GUEST_BINDER_TAG;
+use acos_services::package_installer::{
+    PackageInstallerConfig, PackageLifecycleEvent, PACKAGE_INSTALLER_CALLBACK_DESCRIPTOR,
+    PACKAGE_INSTALLER_DESCRIPTOR, PACKAGE_INSTALLER_SESSION_DESCRIPTOR,
+};
+use acos_services::pms::FIXTURE_UID;
+use acos_services::{ServiceError, ServiceHost};
+
+const IPACKAGE_MANAGER: &str = "android.content.pm.IPackageManager";
+const CODE_GET_PACKAGE_INSTALLER: u32 = 133;
+const TX_CREATE_SESSION: u32 = 1;
+const TX_UPDATE_SESSION_APP_LABEL: u32 = 3;
+const TX_ABANDON_SESSION: u32 = 4;
+const TX_OPEN_SESSION: u32 = 5;
+const TX_GET_SESSION_INFO: u32 = 6;
+const TX_GET_ALL_SESSIONS: u32 = 7;
+const TX_GET_MY_SESSIONS: u32 = 8;
+const TX_REGISTER_CALLBACK: u32 = 10;
+const TX_UNINSTALL: u32 = 12;
+const TX_SET_PERMISSIONS_RESULT: u32 = 15;
+
+const TX_SESSION_SET_CLIENT_PROGRESS: u32 = 1;
+const TX_SESSION_ADD_CLIENT_PROGRESS: u32 = 2;
+const TX_SESSION_GET_NAMES: u32 = 3;
+const TX_SESSION_OPEN_WRITE: u32 = 4;
+const TX_SESSION_OPEN_READ: u32 = 5;
+const TX_SESSION_REMOVE_SPLIT: u32 = 10;
+const TX_SESSION_CLOSE: u32 = 11;
+const TX_SESSION_COMMIT: u32 = 12;
+const TX_SESSION_ABANDON: u32 = 14;
+const TX_SESSION_IS_MULTI_PACKAGE: u32 = 20;
+
+const OWN_PACKAGE: &str = "dev.acos.fixtures.helloviews";
+const TARGET_PACKAGE: &str = "dev.acos.fixtures.counter";
+const USER_SYSTEM: i32 = 0;
+
+static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
+
+struct CallingGuard;
+
+impl CallingGuard {
+    fn enter(uid: u32, pid: i32) -> Self {
+        push_calling_identity(uid, pid);
+        Self
+    }
+}
+
+impl Drop for CallingGuard {
+    fn drop(&mut self) {
+        let _ = pop_calling_identity();
+    }
+}
+
+struct TempRoot(PathBuf);
+
+impl TempRoot {
+    fn new(tag: &str) -> Self {
+        let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("acos-pi-test-{tag}-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp root");
+        Self(dir)
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn req(descriptor: &str, build: impl FnOnce(&mut Parcel)) -> Parcel {
+    let mut p = Parcel::new();
+    p.write_interface_token(descriptor).expect("token");
+    build(&mut p);
+    p.set_data_position(0);
+    p
+}
+
+fn counter_apk_bytes() -> Option<Vec<u8>> {
+    let path = acos_services::workspace_path("fixtures/build/apps/counter.apk")?;
+    std::fs::read(path).ok()
+}
+
+fn write_session_params(p: &mut Parcel, mode: i32, app_pkg: Option<&str>, size_bytes: i64) {
+    p.write_int32(1);
+    p.write_int32(mode);
+    p.write_int32(0);
+    p.write_int32(0);
+    p.write_int32(0);
+    p.write_int32(0);
+    p.write_int64(size_bytes);
+    match app_pkg {
+        Some(s) => p.write_string16(s).unwrap(),
+        None => p.write_int32(-1),
+    }
+    p.write_int32(-1);
+    p.write_int32(-1);
+    p.write_int32(-1);
+    p.write_int32(-1);
+    p.write_int32(-1);
+    p.write_int32(-1);
+    p.write_int32(-1);
+    p.write_int32(-1);
+    p.write_int32(-1);
+    p.write_int32(3);
+    p.write_int32(-1);
+    p.write_int32(0);
+    p.write_int32(0);
+    p.write_int32(0);
+    p.write_int64(-1);
+    p.write_int32(-1);
+    p.write_int32(0);
+    p.write_int32(0);
+    p.write_int32(0);
+    p.write_int32(0);
+}
+
+fn installer_binder(host: &mut ServiceHost) -> BinderId {
+    let pms = host
+        .binder_for_descriptor(IPACKAGE_MANAGER)
+        .expect("IPackageManager");
+    let mut data = req(IPACKAGE_MANAGER, |_| {});
+    let mut reply = Parcel::new();
+    host.transact(pms, CODE_GET_PACKAGE_INSTALLER, &mut data, &mut reply, 0)
+        .expect("getPackageInstaller");
+    reply.set_data_position(0);
+    assert_eq!(reply.read_int32().unwrap(), NO_EXCEPTION);
+    reply.read_strong_binder().unwrap().unwrap()
+}
+
+fn make_broadcast_status_sender(
+    host: &mut ServiceHost,
+    receiver: BinderId,
+    _uid: u32,
+    action: &str,
+) -> BinderId {
+    let atms = host.atms().expect("atms");
+    let mut guard = atms.lock().unwrap();
+    let _ = guard.ams.register_receiver(
+        receiver.0,
+        OWN_PACKAGE,
+        vec![action.to_string()],
+        Vec::new(),
+        0,
+    );
+    let intent = IntentFacts::action(action);
+    let sender = guard
+        .ams
+        .intent_senders
+        .get_intent_sender(
+            1,
+            OWN_PACKAGE,
+            0,
+            0,
+            vec![intent],
+            vec![None],
+            None,
+            BroadcastSender::system(),
+        )
+        .expect("get_intent_sender")
+        .expect("sender handle");
+    drop(guard);
+    host.install_pending_nodes();
+    BinderId(sender)
+}
+
+fn send_via_file_bridge(reply: &mut Parcel, bytes: &[u8]) {
+    reply.set_data_position(0);
+    assert_eq!(reply.read_int32().unwrap(), NO_EXCEPTION);
+    assert_eq!(reply.read_int32().unwrap(), 1);
+    assert_eq!(reply.read_int32().unwrap(), 0);
+    let raw_fd = reply.read_file_descriptor().unwrap().expect("fd");
+    let owned = reply
+        .borrowed_file_descriptor(raw_fd)
+        .expect("borrowed fd")
+        .try_clone_to_owned()
+        .expect("dup fd");
+    let mut stream = UnixStream::from(owned);
+    for chunk in bytes.chunks(16 * 1024) {
+        let mut hdr = [0u8; 8];
+        hdr[0..4].copy_from_slice(&1i32.to_be_bytes());
+        hdr[4..8].copy_from_slice(&(chunk.len() as i32).to_be_bytes());
+        stream.write_all(&hdr).unwrap();
+        stream.write_all(chunk).unwrap();
+    }
+    let mut fsync_hdr = [0u8; 8];
+    fsync_hdr[0..4].copy_from_slice(&2i32.to_be_bytes());
+    stream.write_all(&fsync_hdr).unwrap();
+    let mut ack = [0u8; 8];
+    stream.read_exact(&mut ack).unwrap();
+    assert_eq!(ack, fsync_hdr);
+
+    let mut close_hdr = [0u8; 8];
+    close_hdr[0..4].copy_from_slice(&3i32.to_be_bytes());
+    stream.write_all(&close_hdr).unwrap();
+    stream.read_exact(&mut ack).unwrap();
+    assert_eq!(ack, close_hdr);
+}
+
+fn create_and_open_session(
+    host: &mut ServiceHost,
+    installer: BinderId,
+    uid: u32,
+    installer_pkg: &str,
+    size_bytes: i64,
+) -> (i32, BinderId) {
+    let _g = CallingGuard::enter(uid, 42);
+    let mut data = req(PACKAGE_INSTALLER_DESCRIPTOR, |d| {
+        write_session_params(d, 1, None, size_bytes);
+        d.write_string16(installer_pkg).unwrap();
+        d.write_int32(-1);
+        d.write_int32(USER_SYSTEM);
+    });
+    let mut reply = Parcel::new();
+    host.transact(installer, TX_CREATE_SESSION, &mut data, &mut reply, 0)
+        .expect("createSession");
+    reply.set_data_position(0);
+    assert_eq!(reply.read_int32().unwrap(), NO_EXCEPTION);
+    let session_id = reply.read_int32().unwrap();
+    assert!(session_id > 0);
+
+    let mut open_data = req(PACKAGE_INSTALLER_DESCRIPTOR, |d| {
+        d.write_int32(session_id);
+    });
+    let mut open_reply = Parcel::new();
+    host.transact(installer, TX_OPEN_SESSION, &mut open_data, &mut open_reply, 0)
+        .expect("openSession");
+    open_reply.set_data_position(0);
+    assert_eq!(open_reply.read_int32().unwrap(), NO_EXCEPTION);
+    let session_binder = open_reply.read_strong_binder().unwrap().unwrap();
+    (session_id, session_binder)
+}
+
+#[test]
+fn full_privileged_install_update_and_uninstall_lifecycle() {
+    let Some(apk_bytes) = counter_apk_bytes() else {
+        acos_test_support::require_prereq(
+        false,
+        "package_installer_sessions",
+        "fixtures/build/apps/counter.apk is missing",
+    );
+        return;
+    };
+    let tmp = TempRoot::new("lifecycle");
+    let mut host = ServiceHost::standard();
+    host.configure_package_installer(PackageInstallerConfig {
+        stage_root: tmp.0.join("stage"),
+        installed_root: tmp.0.join("installed"),
+        ..PackageInstallerConfig::default()
+    });
+    let installer = installer_binder(&mut host);
+    let cb = BinderId(GUEST_BINDER_TAG | 0x9001);
+    {
+        let _g = CallingGuard::enter(1000, 10);
+        let mut reg = req(PACKAGE_INSTALLER_DESCRIPTOR, |d| {
+            d.write_strong_binder(cb);
+            d.write_int32(USER_SYSTEM);
+        });
+        let mut reply = Parcel::new();
+        host.transact(installer, TX_REGISTER_CALLBACK, &mut reg, &mut reply, 0)
+            .unwrap();
+    }
+
+    let (session_id, session) =
+        create_and_open_session(&mut host, installer, 1000, OWN_PACKAGE, apk_bytes.len() as i64);
+
+    {
+        let _g = CallingGuard::enter(1000, 10);
+        let mut label_req = req(PACKAGE_INSTALLER_DESCRIPTOR, |d| {
+            d.write_int32(session_id);
+            d.write_string16("Counter App").unwrap();
+        });
+        let mut reply = Parcel::new();
+        host.transact(installer, TX_UPDATE_SESSION_APP_LABEL, &mut label_req, &mut reply, 0)
+            .unwrap();
+
+        let mut prog = req(PACKAGE_INSTALLER_SESSION_DESCRIPTOR, |d| {
+            d.write_float(0.25);
+        });
+        host.transact(session, TX_SESSION_SET_CLIENT_PROGRESS, &mut prog, &mut reply, 0)
+            .unwrap();
+
+        let mut add_prog = req(PACKAGE_INSTALLER_SESSION_DESCRIPTOR, |d| {
+            d.write_float(0.25);
+        });
+        host.transact(session, TX_SESSION_ADD_CLIENT_PROGRESS, &mut add_prog, &mut reply, 0)
+            .unwrap();
+
+        let mut ow = req(PACKAGE_INSTALLER_SESSION_DESCRIPTOR, |d| {
+            d.write_string16("base.apk").unwrap();
+            d.write_int64(0);
+            d.write_int64(apk_bytes.len() as i64);
+        });
+        let mut ow_reply = Parcel::new();
+        host.transact(session, TX_SESSION_OPEN_WRITE, &mut ow, &mut ow_reply, 0)
+            .unwrap();
+        send_via_file_bridge(&mut ow_reply, &apk_bytes);
+
+        let mut names_req = req(PACKAGE_INSTALLER_SESSION_DESCRIPTOR, |_| {});
+        let mut names_reply = Parcel::new();
+        host.transact(session, TX_SESSION_GET_NAMES, &mut names_req, &mut names_reply, 0)
+            .unwrap();
+        names_reply.set_data_position(0);
+        assert_eq!(names_reply.read_int32().unwrap(), NO_EXCEPTION);
+        assert_eq!(names_reply.read_int32().unwrap(), 1);
+        assert_eq!(names_reply.read_string16().unwrap().as_deref(), Some("base.apk"));
+
+        let mut or_req = req(PACKAGE_INSTALLER_SESSION_DESCRIPTOR, |d| {
+            d.write_string16("base.apk").unwrap();
+        });
+        let mut or_reply = Parcel::new();
+        host.transact(session, TX_SESSION_OPEN_READ, &mut or_req, &mut or_reply, 0)
+            .unwrap();
+        or_reply.set_data_position(0);
+        assert_eq!(or_reply.read_int32().unwrap(), NO_EXCEPTION);
+        assert_eq!(or_reply.read_int32().unwrap(), 1);
+        assert_eq!(or_reply.read_int32().unwrap(), 0);
+        let read_raw = or_reply.read_file_descriptor().unwrap().unwrap();
+        let mut read_file = std::fs::File::from(
+            or_reply
+                .borrowed_file_descriptor(read_raw)
+                .unwrap()
+                .try_clone_to_owned()
+                .unwrap(),
+        );
+        let mut roundtrip = Vec::new();
+        read_file.read_to_end(&mut roundtrip).unwrap();
+        assert_eq!(roundtrip, apk_bytes);
+
+        let mut multi_req = req(PACKAGE_INSTALLER_SESSION_DESCRIPTOR, |_| {});
+        let mut multi_reply = Parcel::new();
+        host.transact(session, TX_SESSION_IS_MULTI_PACKAGE, &mut multi_req, &mut multi_reply, 0)
+            .unwrap();
+        multi_reply.set_data_position(0);
+        assert_eq!(multi_reply.read_int32().unwrap(), NO_EXCEPTION);
+        assert_eq!(multi_reply.read_int32().unwrap(), 0);
+
+        let mut info_req = req(PACKAGE_INSTALLER_DESCRIPTOR, |d| {
+            d.write_int32(session_id);
+        });
+        let mut info_reply = Parcel::new();
+        host.transact(installer, TX_GET_SESSION_INFO, &mut info_req, &mut info_reply, 0)
+            .unwrap();
+        info_reply.set_data_position(0);
+        assert_eq!(info_reply.read_int32().unwrap(), NO_EXCEPTION);
+        assert_eq!(info_reply.read_int32().unwrap(), 1);
+        assert_eq!(info_reply.read_int32().unwrap(), session_id);
+
+        let mut all_req = req(PACKAGE_INSTALLER_DESCRIPTOR, |d| {
+            d.write_int32(USER_SYSTEM);
+        });
+        let mut all_reply = Parcel::new();
+        host.transact(installer, TX_GET_ALL_SESSIONS, &mut all_req, &mut all_reply, 0)
+            .unwrap();
+        all_reply.set_data_position(0);
+        assert_eq!(all_reply.read_int32().unwrap(), NO_EXCEPTION);
+        assert_eq!(all_reply.read_int32().unwrap(), 1);
+        assert_eq!(all_reply.read_int32().unwrap(), 1);
+    }
+
+    let status_rcv = BinderId(GUEST_BINDER_TAG | 0x9002);
+    let sender = make_broadcast_status_sender(&mut host, status_rcv, 1000, "test.INSTALL_STATUS");
+    {
+        let _g = CallingGuard::enter(1000, 10);
+        let mut commit_req = req(PACKAGE_INSTALLER_SESSION_DESCRIPTOR, |d| {
+            d.write_int32(1);
+            d.write_strong_binder(sender);
+            d.write_int32(0);
+        });
+        let mut reply = Parcel::new();
+        host.transact(session, TX_SESSION_COMMIT, &mut commit_req, &mut reply, 0)
+            .unwrap();
+    }
+
+    let events = host.drain_package_lifecycle_events();
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        PackageLifecycleEvent::Installed {
+            package, replacing, ..
+        } => {
+            assert_eq!(package, TARGET_PACKAGE);
+            assert!(!replacing);
+        }
+        other => panic!("expected Installed, got {other:?}"),
+    }
+
+    let deliveries = host.take_deliveries();
+    assert!(
+        deliveries.iter().any(|d| d.interface == PACKAGE_INSTALLER_CALLBACK_DESCRIPTOR
+            && d.method == "onSessionFinished"),
+        "expected onSessionFinished callback delivery"
+    );
+
+    let installed = host.pms_state_snapshot_has(TARGET_PACKAGE);
+    assert!(installed, "target package must be installed in PMS");
+
+    let uninst_sender =
+        make_broadcast_status_sender(&mut host, status_rcv, 1000, "test.UNINSTALL_STATUS");
+    {
+        let _g = CallingGuard::enter(1000, 10);
+        let mut uninst = req(PACKAGE_INSTALLER_DESCRIPTOR, |d| {
+            d.write_int32(1);
+            d.write_string8(TARGET_PACKAGE).unwrap();
+            d.write_int64(-1);
+            d.write_string16(OWN_PACKAGE).unwrap();
+            d.write_int32(0);
+            d.write_int32(1);
+            d.write_strong_binder(uninst_sender);
+            d.write_int32(USER_SYSTEM);
+        });
+        let mut reply = Parcel::new();
+        host.transact(installer, TX_UNINSTALL, &mut uninst, &mut reply, 0)
+            .unwrap();
+    }
+    let removed_events = host.drain_package_lifecycle_events();
+    assert!(matches!(
+        removed_events.as_slice(),
+        [PackageLifecycleEvent::Removed { package, .. }] if package == TARGET_PACKAGE
+    ));
+    assert!(!host.pms_state_snapshot_has(TARGET_PACKAGE));
+}
+
+#[test]
+fn rejects_path_traversal_oversized_writes_and_tampered_signatures() {
+    let Some(mut tampered) = counter_apk_bytes() else {
+        acos_test_support::require_prereq(
+        false,
+        "package_installer_sessions",
+        "fixtures/build/apps/counter.apk is missing",
+    );
+        return;
+    };
+    let tmp = TempRoot::new("security");
+    let mut host = ServiceHost::standard();
+    host.configure_package_installer(PackageInstallerConfig {
+        stage_root: tmp.0.join("stage"),
+        installed_root: tmp.0.join("installed"),
+        max_session_bytes: 1024 * 1024,
+        ..PackageInstallerConfig::default()
+    });
+    let installer = installer_binder(&mut host);
+    let (_session_id, session) = create_and_open_session(&mut host, installer, 1000, OWN_PACKAGE, -1);
+
+    for bad_name in ["../evil.apk", "sub/base.apk", "..", ".", "", "a\\b.apk"] {
+        let _g = CallingGuard::enter(1000, 10);
+        let mut ow = req(PACKAGE_INSTALLER_SESSION_DESCRIPTOR, |d| {
+            d.write_string16(bad_name).unwrap();
+            d.write_int64(0);
+            d.write_int64(10);
+        });
+        let mut reply = Parcel::new();
+        let err = host
+            .transact(session, TX_SESSION_OPEN_WRITE, &mut ow, &mut reply, 0)
+            .expect_err(&format!("bad name {bad_name} must fail"));
+        assert_eq!(err.exception_code(), EX_ILLEGAL_ARGUMENT);
+    }
+
+    {
+        let _g = CallingGuard::enter(1000, 10);
+        let mut huge = req(PACKAGE_INSTALLER_SESSION_DESCRIPTOR, |d| {
+            d.write_string16("base.apk").unwrap();
+            d.write_int64(0);
+            d.write_int64(2 * 1024 * 1024);
+        });
+        let mut reply = Parcel::new();
+        let err = host
+            .transact(session, TX_SESSION_OPEN_WRITE, &mut huge, &mut reply, 0)
+            .expect_err("oversized write must fail");
+        assert_eq!(err.exception_code(), EX_ILLEGAL_ARGUMENT);
+    }
+
+    tampered[64] ^= 0xff;
+    {
+        let _g = CallingGuard::enter(1000, 10);
+        let mut ow = req(PACKAGE_INSTALLER_SESSION_DESCRIPTOR, |d| {
+            d.write_string16("base.apk").unwrap();
+            d.write_int64(0);
+            d.write_int64(tampered.len() as i64);
+        });
+        let mut ow_reply = Parcel::new();
+        host.transact(session, TX_SESSION_OPEN_WRITE, &mut ow, &mut ow_reply, 0)
+            .unwrap();
+        send_via_file_bridge(&mut ow_reply, &tampered);
+
+        let sender = make_broadcast_status_sender(
+            &mut host,
+            BinderId(GUEST_BINDER_TAG | 0x9101),
+            1000,
+            "test.BAD_SIG",
+        );
+        let mut commit_req = req(PACKAGE_INSTALLER_SESSION_DESCRIPTOR, |d| {
+            d.write_int32(1);
+            d.write_strong_binder(sender);
+            d.write_int32(0);
+        });
+        let mut reply = Parcel::new();
+        host.transact(session, TX_SESSION_COMMIT, &mut commit_req, &mut reply, 0)
+            .unwrap();
+    }
+    assert!(host.drain_package_lifecycle_events().is_empty());
+    assert!(!host.pms_state_snapshot_has(TARGET_PACKAGE));
+}
+
+#[test]
+fn user_confirmation_flow_requires_stock_installer_and_honors_consent() {
+    let Some(apk_bytes) = counter_apk_bytes() else {
+        acos_test_support::require_prereq(
+        false,
+        "package_installer_sessions",
+        "fixtures/build/apps/counter.apk is missing",
+    );
+        return;
+    };
+    let tmp = TempRoot::new("consent");
+    let mut host = ServiceHost::standard();
+    host.configure_package_installer(PackageInstallerConfig {
+        stage_root: tmp.0.join("stage"),
+        installed_root: tmp.0.join("installed"),
+        installer_app_package: None,
+        ..PackageInstallerConfig::default()
+    });
+    let installer = installer_binder(&mut host);
+    let own_uid = FIXTURE_UID as u32;
+
+    let (_sid0, s0) = create_and_open_session(&mut host, installer, own_uid, OWN_PACKAGE, -1);
+    let sender0 = make_broadcast_status_sender(
+        &mut host,
+        BinderId(GUEST_BINDER_TAG | 0x9201),
+        own_uid,
+        "test.NO_INSTALLER_UI",
+    );
+    {
+        let _g = CallingGuard::enter(own_uid, 20);
+        let mut ow = req(PACKAGE_INSTALLER_SESSION_DESCRIPTOR, |d| {
+            d.write_string16("base.apk").unwrap();
+            d.write_int64(0);
+            d.write_int64(apk_bytes.len() as i64);
+        });
+        let mut ow_reply = Parcel::new();
+        host.transact(s0, TX_SESSION_OPEN_WRITE, &mut ow, &mut ow_reply, 0)
+            .unwrap();
+        send_via_file_bridge(&mut ow_reply, &apk_bytes);
+
+        let mut commit_req = req(PACKAGE_INSTALLER_SESSION_DESCRIPTOR, |d| {
+            d.write_int32(1);
+            d.write_strong_binder(sender0);
+            d.write_int32(0);
+        });
+        let mut reply = Parcel::new();
+        let err = host
+            .transact(s0, TX_SESSION_COMMIT, &mut commit_req, &mut reply, 0)
+            .expect_err("without installer app, commit must answer unsupported");
+        assert!(matches!(err, ServiceError::UnsupportedAndroidApi { .. }));
+    }
+
+    host.configure_package_installer(PackageInstallerConfig {
+        stage_root: tmp.0.join("stage"),
+        installed_root: tmp.0.join("installed"),
+        installer_app_package: Some("com.google.android.packageinstaller".to_string()),
+        ..PackageInstallerConfig::default()
+    });
+
+    let (sid_deny, s_deny) =
+        create_and_open_session(&mut host, installer, own_uid, OWN_PACKAGE, -1);
+    let sender_deny = make_broadcast_status_sender(
+        &mut host,
+        BinderId(GUEST_BINDER_TAG | 0x9202),
+        own_uid,
+        "test.DENY",
+    );
+    {
+        let _g = CallingGuard::enter(own_uid, 20);
+        let mut ow = req(PACKAGE_INSTALLER_SESSION_DESCRIPTOR, |d| {
+            d.write_string16("base.apk").unwrap();
+            d.write_int64(0);
+            d.write_int64(apk_bytes.len() as i64);
+        });
+        let mut ow_reply = Parcel::new();
+        host.transact(s_deny, TX_SESSION_OPEN_WRITE, &mut ow, &mut ow_reply, 0)
+            .unwrap();
+        send_via_file_bridge(&mut ow_reply, &apk_bytes);
+
+        let mut commit_req = req(PACKAGE_INSTALLER_SESSION_DESCRIPTOR, |d| {
+            d.write_int32(1);
+            d.write_strong_binder(sender_deny);
+            d.write_int32(0);
+        });
+        let mut reply = Parcel::new();
+        host.transact(s_deny, TX_SESSION_COMMIT, &mut commit_req, &mut reply, 0)
+            .unwrap();
+    }
+    assert!(!host.pms_state_snapshot_has(TARGET_PACKAGE));
+
+    {
+        let _g = CallingGuard::enter(own_uid, 20);
+        let mut unpriv = req(PACKAGE_INSTALLER_DESCRIPTOR, |d| {
+            d.write_int32(sid_deny);
+            d.write_int32(1);
+        });
+        let mut reply = Parcel::new();
+        let err = host
+            .transact(installer, TX_SET_PERMISSIONS_RESULT, &mut unpriv, &mut reply, 0)
+            .expect_err("unprivileged setPermissionsResult must fail");
+        assert_eq!(err.exception_code(), EX_SECURITY);
+    }
+
+    {
+        let _g = CallingGuard::enter(1000, 1);
+        let mut deny = req(PACKAGE_INSTALLER_DESCRIPTOR, |d| {
+            d.write_int32(sid_deny);
+            d.write_int32(0);
+        });
+        let mut reply = Parcel::new();
+        host.transact(installer, TX_SET_PERMISSIONS_RESULT, &mut deny, &mut reply, 0)
+            .unwrap();
+    }
+    assert!(!host.pms_state_snapshot_has(TARGET_PACKAGE));
+
+    let (sid_ok, s_ok) = create_and_open_session(&mut host, installer, own_uid, OWN_PACKAGE, -1);
+    let sender_ok = make_broadcast_status_sender(
+        &mut host,
+        BinderId(GUEST_BINDER_TAG | 0x9203),
+        own_uid,
+        "test.ACCEPT",
+    );
+    {
+        let _g = CallingGuard::enter(own_uid, 20);
+        let mut ow = req(PACKAGE_INSTALLER_SESSION_DESCRIPTOR, |d| {
+            d.write_string16("base.apk").unwrap();
+            d.write_int64(0);
+            d.write_int64(apk_bytes.len() as i64);
+        });
+        let mut ow_reply = Parcel::new();
+        host.transact(s_ok, TX_SESSION_OPEN_WRITE, &mut ow, &mut ow_reply, 0)
+            .unwrap();
+        send_via_file_bridge(&mut ow_reply, &apk_bytes);
+
+        let mut commit_req = req(PACKAGE_INSTALLER_SESSION_DESCRIPTOR, |d| {
+            d.write_int32(1);
+            d.write_strong_binder(sender_ok);
+            d.write_int32(0);
+        });
+        let mut reply = Parcel::new();
+        host.transact(s_ok, TX_SESSION_COMMIT, &mut commit_req, &mut reply, 0)
+            .unwrap();
+    }
+    assert!(!host.pms_state_snapshot_has(TARGET_PACKAGE));
+    {
+        let _g = CallingGuard::enter(1000, 1);
+        let mut accept = req(PACKAGE_INSTALLER_DESCRIPTOR, |d| {
+            d.write_int32(sid_ok);
+            d.write_int32(1);
+        });
+        let mut reply = Parcel::new();
+        host.transact(installer, TX_SET_PERMISSIONS_RESULT, &mut accept, &mut reply, 0)
+            .unwrap();
+    }
+    assert!(host.pms_state_snapshot_has(TARGET_PACKAGE));
+}
+
+#[test]
+fn abandon_session_cleans_up_stage_and_hides_session_info() {
+    let tmp = TempRoot::new("abandon");
+    let mut host = ServiceHost::standard();
+    host.configure_package_installer(PackageInstallerConfig {
+        stage_root: tmp.0.join("stage"),
+        installed_root: tmp.0.join("installed"),
+        ..PackageInstallerConfig::default()
+    });
+    let installer = installer_binder(&mut host);
+    let own_uid = FIXTURE_UID as u32;
+
+    let (sid, session) = create_and_open_session(&mut host, installer, own_uid, OWN_PACKAGE, -1);
+    let stage_dir = tmp.0.join("stage").join(format!("vmdl{sid}.tmp"));
+    assert!(stage_dir.exists());
+
+    {
+        let _g = CallingGuard::enter(own_uid, 20);
+        let mut remove_split = req(PACKAGE_INSTALLER_SESSION_DESCRIPTOR, |d| {
+            d.write_string16("split_foo").unwrap();
+        });
+        let mut reply = Parcel::new();
+        host.transact(session, TX_SESSION_REMOVE_SPLIT, &mut remove_split, &mut reply, 0)
+            .unwrap();
+
+        let mut close_req = req(PACKAGE_INSTALLER_SESSION_DESCRIPTOR, |_| {});
+        host.transact(session, TX_SESSION_CLOSE, &mut close_req, &mut reply, 0)
+            .unwrap();
+
+        let mut abandon_req = req(PACKAGE_INSTALLER_DESCRIPTOR, |d| {
+            d.write_int32(sid);
+        });
+        host.transact(installer, TX_ABANDON_SESSION, &mut abandon_req, &mut reply, 0)
+            .unwrap();
+
+        let mut info_req = req(PACKAGE_INSTALLER_DESCRIPTOR, |d| {
+            d.write_int32(sid);
+        });
+        let mut info_reply = Parcel::new();
+        host.transact(installer, TX_GET_SESSION_INFO, &mut info_req, &mut info_reply, 0)
+            .unwrap();
+        info_reply.set_data_position(0);
+        assert_eq!(info_reply.read_int32().unwrap(), NO_EXCEPTION);
+        assert_eq!(info_reply.read_int32().unwrap(), 0);
+    }
+    assert!(!stage_dir.exists());
+
+    let (sid2, session2) = create_and_open_session(&mut host, installer, own_uid, OWN_PACKAGE, -1);
+    {
+        let _g = CallingGuard::enter(own_uid, 20);
+        let mut abandon_req = req(PACKAGE_INSTALLER_SESSION_DESCRIPTOR, |_| {});
+        let mut reply = Parcel::new();
+        host.transact(session2, TX_SESSION_ABANDON, &mut abandon_req, &mut reply, 0)
+            .unwrap();
+        let mut my_req = req(PACKAGE_INSTALLER_DESCRIPTOR, |d| {
+            d.write_string16(OWN_PACKAGE).unwrap();
+            d.write_int32(USER_SYSTEM);
+        });
+        let mut my_reply = Parcel::new();
+        host.transact(installer, TX_GET_MY_SESSIONS, &mut my_req, &mut my_reply, 0)
+            .unwrap();
+        my_reply.set_data_position(0);
+        assert_eq!(my_reply.read_int32().unwrap(), NO_EXCEPTION);
+        assert_eq!(my_reply.read_int32().unwrap(), 1);
+        assert_eq!(my_reply.read_int32().unwrap(), 0);
+    }
+    assert!(!tmp.0.join("stage").join(format!("vmdl{sid2}.tmp")).exists());
+}
+
+#[test]
+fn can_request_package_installs_checks_permission_and_app_op() {
+    let host = ServiceHost::standard();
+    let appops = host.appops_state().expect("appops");
+    let uid = FIXTURE_UID as u32;
+    let pms = host.pms_state_arc().expect("pms");
+    {
+        let guard = pms.lock().unwrap();
+        assert!(!guard.can_request_package_installs(OWN_PACKAGE, uid).unwrap());
+    }
+    {
+        let mut guard = pms.lock().unwrap();
+        guard
+            .primary_mut()
+            .package
+            .requested_permissions
+            .push("android.permission.REQUEST_INSTALL_PACKAGES".to_string());
+        assert!(!guard.can_request_package_installs(OWN_PACKAGE, uid).unwrap());
+    }
+    {
+        let mut ops = appops.lock().unwrap();
+        ops.uid_modes.insert((uid as i32, 66), 0);
+    }
+    {
+        let guard = pms.lock().unwrap();
+        assert!(guard.can_request_package_installs(OWN_PACKAGE, uid).unwrap());
+    }
+    {
+        let mut ops = appops.lock().unwrap();
+        ops.uid_modes.insert((uid as i32, 66), 2);
+    }
+    {
+        let guard = pms.lock().unwrap();
+        assert!(!guard.can_request_package_installs(OWN_PACKAGE, uid).unwrap());
+    }
+}
+
+trait HostTestExt {
+    fn pms_state_arc(&self) -> Option<std::sync::Arc<std::sync::Mutex<acos_services::pms::PmsState>>>;
+    fn pms_state_snapshot_has(&self, pkg: &str) -> bool;
+}
+
+impl HostTestExt for ServiceHost {
+    fn pms_state_arc(&self) -> Option<std::sync::Arc<std::sync::Mutex<acos_services::pms::PmsState>>> {
+        let atms = self.atms()?;
+        let guard = atms.lock().unwrap();
+        guard.ams.pms.clone()
+    }
+
+    fn pms_state_snapshot_has(&self, pkg: &str) -> bool {
+        self.pms_state_arc()
+            .is_some_and(|p| p.lock().unwrap().lookup(Some(pkg)).is_some())
+    }
+}

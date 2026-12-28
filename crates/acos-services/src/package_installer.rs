@@ -1,0 +1,3419 @@
+//! `IPackageInstaller` and `IPackageInstallerSession` services.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::Shutdown;
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use acos_aidl::MethodInfo;
+use acos_apk::{AbiPolicy, Apk};
+use acos_parcel::{BinderId, Parcel};
+
+use crate::ams::{BroadcastOptions, BroadcastSender, Extra, IntentFacts};
+use crate::atms::AtmsState;
+use crate::declared::{AppOpsState, USER_SYSTEM};
+use crate::error::{Result, ServiceError};
+use crate::exception::{
+    write_no_exception, EX_ILLEGAL_ARGUMENT, EX_ILLEGAL_STATE, EX_NULL_POINTER, EX_SECURITY,
+};
+use crate::host::{CallResult, FireSender, NodeRegistrar, PendingDelivery, ServiceObject};
+use crate::parcelable;
+use crate::permissions::PermissionStore;
+use crate::pms::PmsState;
+use crate::value::{Parcelable, Value};
+
+/// AIDL descriptor for `android.content.pm.IPackageInstaller`.
+pub const PACKAGE_INSTALLER_DESCRIPTOR: &str = "android.content.pm.IPackageInstaller";
+
+/// AIDL descriptor for `android.content.pm.IPackageInstallerSession`.
+pub const PACKAGE_INSTALLER_SESSION_DESCRIPTOR: &str =
+    "android.content.pm.IPackageInstallerSession";
+
+/// AIDL descriptor for `android.content.pm.IPackageInstallerCallback`.
+pub const PACKAGE_INSTALLER_CALLBACK_DESCRIPTOR: &str =
+    "android.content.pm.IPackageInstallerCallback";
+
+/// AIDL descriptor for `android.content.pm.IPackageDeleteObserver2`.
+pub const PACKAGE_DELETE_OBSERVER2_DESCRIPTOR: &str = "android.content.pm.IPackageDeleteObserver2";
+
+const TX_CREATE_SESSION: u32 = 1;
+const TX_UPDATE_SESSION_APP_ICON: u32 = 2;
+const TX_UPDATE_SESSION_APP_LABEL: u32 = 3;
+const TX_ABANDON_SESSION: u32 = 4;
+const TX_OPEN_SESSION: u32 = 5;
+const TX_GET_SESSION_INFO: u32 = 6;
+const TX_GET_ALL_SESSIONS: u32 = 7;
+const TX_GET_MY_SESSIONS: u32 = 8;
+const TX_REGISTER_CALLBACK: u32 = 10;
+const TX_UNREGISTER_CALLBACK: u32 = 11;
+const TX_UNINSTALL: u32 = 12;
+const TX_SET_PERMISSIONS_RESULT: u32 = 15;
+
+const TX_SESSION_SET_CLIENT_PROGRESS: u32 = 1;
+const TX_SESSION_ADD_CLIENT_PROGRESS: u32 = 2;
+const TX_SESSION_GET_NAMES: u32 = 3;
+const TX_SESSION_OPEN_WRITE: u32 = 4;
+const TX_SESSION_OPEN_READ: u32 = 5;
+const TX_SESSION_WRITE: u32 = 6;
+const TX_SESSION_REMOVE_SPLIT: u32 = 10;
+const TX_SESSION_CLOSE: u32 = 11;
+const TX_SESSION_COMMIT: u32 = 12;
+const TX_SESSION_ABANDON: u32 = 14;
+const TX_SESSION_SEAL: u32 = 15;
+const TX_SESSION_FETCH_PACKAGE_NAMES: u32 = 16;
+const TX_SESSION_IS_MULTI_PACKAGE: u32 = 20;
+const TX_SESSION_GET_CHILD_SESSION_IDS: u32 = 21;
+const TX_SESSION_GET_PARENT_SESSION_ID: u32 = 24;
+const TX_SESSION_IS_STAGED: u32 = 25;
+const TX_SESSION_GET_INSTALL_FLAGS: u32 = 26;
+const TX_SESSION_IS_APP_ENABLED_PERSISTENT: u32 = 28;
+const TX_SESSION_IS_REQUEST_UPDATE_OWNERSHIP: u32 = 29;
+
+const TX_CALLBACK_ON_SESSION_CREATED: u32 = 1;
+const TX_CALLBACK_ON_SESSION_BADGING_CHANGED: u32 = 2;
+const TX_CALLBACK_ON_SESSION_ACTIVE_CHANGED: u32 = 3;
+const TX_CALLBACK_ON_SESSION_PROGRESS_CHANGED: u32 = 4;
+const TX_CALLBACK_ON_SESSION_FINISHED: u32 = 5;
+
+const TX_DELETE_OBSERVER_ON_USER_ACTION_REQUIRED: u32 = 1;
+const TX_DELETE_OBSERVER_ON_PACKAGE_DELETED: u32 = 2;
+
+const USER_ID_MULTIPLIER: u32 = 100_000;
+const ROOT_UID: u32 = 0;
+const SYSTEM_UID: u32 = 1000;
+const SHELL_UID: u32 = 2000;
+
+const MODE_FULL_INSTALL: i32 = 1;
+const MODE_INHERIT_EXISTING: i32 = 2;
+
+const INVALID_SESSION_ID: i32 = -1;
+const VERSION_CODE_HIGHEST: i64 = -1;
+
+const USER_ACTION_REQUIRED: i32 = 1;
+const USER_ACTION_NOT_REQUIRED: i32 = 2;
+
+const REASON_UNSPECIFIED: i32 = 0;
+const REASON_CONFIRM_PACKAGE_CHANGE: i32 = 1;
+
+const INSTALL_ALLOW_DOWNGRADE: i32 = 0x0000_0080;
+const INSTALL_DONT_KILL_APP: i32 = 0x0000_1000;
+const INSTALL_FORCE_PERMISSION_PROMPT: i32 = 0x0000_0400;
+const INSTALL_GRANT_ALL_REQUESTED_PERMISSIONS: i32 = 0x0000_0100;
+
+const STATUS_PENDING_USER_ACTION: i32 = -1;
+const STATUS_SUCCESS: i32 = 0;
+const STATUS_FAILURE: i32 = 1;
+const STATUS_FAILURE_BLOCKED: i32 = 2;
+const STATUS_FAILURE_ABORTED: i32 = 3;
+const STATUS_FAILURE_INVALID: i32 = 4;
+const STATUS_FAILURE_CONFLICT: i32 = 5;
+const STATUS_FAILURE_STORAGE: i32 = 6;
+
+const INSTALL_SUCCEEDED: i32 = 1;
+const INSTALL_FAILED_INVALID_APK: i32 = -2;
+const INSTALL_FAILED_INSUFFICIENT_STORAGE: i32 = -4;
+const INSTALL_FAILED_UPDATE_INCOMPATIBLE: i32 = -7;
+const INSTALL_FAILED_VERSION_DOWNGRADE: i32 = -25;
+const INSTALL_PARSE_FAILED_NOT_APK: i32 = -100;
+const INSTALL_PARSE_FAILED_NO_CERTIFICATES: i32 = -103;
+const INSTALL_PARSE_FAILED_INCONSISTENT_CERTIFICATES: i32 = -104;
+const INSTALL_FAILED_ABORTED: i32 = -115;
+const INSTALL_FAILED_WRONG_INSTALLED_VERSION: i32 = -121;
+
+const DELETE_SUCCEEDED: i32 = 1;
+const DELETE_FAILED_INTERNAL_ERROR: i32 = -1;
+const DELETE_FAILED_ABORTED: i32 = -5;
+
+const PERMISSION_INSTALL_PACKAGES: &str = "android.permission.INSTALL_PACKAGES";
+const PERMISSION_DELETE_PACKAGES: &str = "android.permission.DELETE_PACKAGES";
+const PERMISSION_REQUEST_DELETE_PACKAGES: &str = "android.permission.REQUEST_DELETE_PACKAGES";
+const PERMISSION_READ_INSTALL_SESSIONS: &str = "android.permission.READ_INSTALL_SESSIONS";
+const PERMISSION_READ_INSTALLED_SESSION_PATHS: &str =
+    "android.permission.READ_INSTALLED_SESSION_PATHS";
+const PERMISSION_QUERY_ALL_PACKAGES: &str = "android.permission.QUERY_ALL_PACKAGES";
+const PERMISSION_UPDATE_PACKAGES_WITHOUT_USER_ACTION: &str =
+    "android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION";
+
+const ACTION_CONFIRM_INSTALL: &str = "android.content.pm.action.CONFIRM_INSTALL";
+const ACTION_UNINSTALL_PACKAGE: &str = "android.intent.action.UNINSTALL_PACKAGE";
+const ACTION_PACKAGE_ADDED: &str = "android.intent.action.PACKAGE_ADDED";
+const ACTION_PACKAGE_REPLACED: &str = "android.intent.action.PACKAGE_REPLACED";
+const ACTION_MY_PACKAGE_REPLACED: &str = "android.intent.action.MY_PACKAGE_REPLACED";
+const ACTION_PACKAGE_REMOVED: &str = "android.intent.action.PACKAGE_REMOVED";
+
+const EXTRA_SESSION_ID: &str = "android.content.pm.extra.SESSION_ID";
+const EXTRA_STATUS: &str = "android.content.pm.extra.STATUS";
+const EXTRA_STATUS_MESSAGE: &str = "android.content.pm.extra.STATUS_MESSAGE";
+const EXTRA_LEGACY_STATUS: &str = "android.content.pm.extra.LEGACY_STATUS";
+const EXTRA_PACKAGE_NAME: &str = "android.content.pm.extra.PACKAGE_NAME";
+const EXTRA_PRE_APPROVAL: &str = "android.content.pm.extra.PRE_APPROVAL";
+const EXTRA_CALLBACK: &str = "android.content.pm.extra.CALLBACK";
+const EXTRA_DELETE_FLAGS: &str = "android.content.pm.extra.DELETE_FLAGS";
+const EXTRA_INTENT: &str = "android.intent.extra.INTENT";
+const EXTRA_UID: &str = "android.intent.extra.UID";
+const EXTRA_REPLACING: &str = "android.intent.extra.REPLACING";
+const EXTRA_DATA_REMOVED: &str = "android.intent.extra.DATA_REMOVED";
+
+const FILE_BRIDGE_CMD_WRITE: i32 = 1;
+const FILE_BRIDGE_CMD_FSYNC: i32 = 2;
+const FILE_BRIDGE_CMD_CLOSE: i32 = 3;
+
+const DEFAULT_MAX_SESSION_BYTES: u64 = 512 * 1024 * 1024;
+const SESSION_INFO_CLASS: &str = "android.content.pm.PackageInstaller$SessionInfo";
+const UNINSTALL_CALLBACK_CLASS: &str = "android.content.pm.PackageManager$UninstallCompleteCallback";
+
+static NEXT_FALLBACK_DIR_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Runtime package lifecycle event emitted for the launcher's secondary pool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackageLifecycleEvent {
+    Installed {
+        package: String,
+        uid: i32,
+        base_apk: PathBuf,
+        guest_base_apk: String,
+        splits: Vec<(PathBuf, String)>,
+        replacing: bool,
+        dont_kill_app: bool,
+    },
+    Removed {
+        package: String,
+        uid: i32,
+    },
+}
+
+/// Configuration for session staging, permanent install storage, and confirm UI.
+#[derive(Debug, Clone)]
+pub struct PackageInstallerConfig {
+    pub stage_root: PathBuf,
+    pub installed_root: PathBuf,
+    pub guest_stage_root: String,
+    pub guest_installed_root: String,
+    pub abi_policy: AbiPolicy,
+    pub installer_app_package: Option<String>,
+    pub max_session_bytes: u64,
+}
+
+impl Default for PackageInstallerConfig {
+    fn default() -> Self {
+        let id = NEXT_FALLBACK_DIR_ID.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "acos-pkginst-{}-{id}",
+            std::process::id()
+        ));
+        Self {
+            stage_root: root.join("stage"),
+            installed_root: root.join("installed"),
+            guest_stage_root: "/data/app-stage".to_string(),
+            guest_installed_root: "/data/app-installed".to_string(),
+            abi_policy: AbiPolicy::x86_64_only(),
+            installer_app_package: None,
+            max_session_bytes: DEFAULT_MAX_SESSION_BYTES,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct InstallerCallbackKey {
+    uid: u32,
+    pid: i32,
+    binder: u64,
+}
+
+#[derive(Debug, Clone)]
+struct SessionParamsData {
+    mode: i32,
+    install_flags: i32,
+    install_location: i32,
+    install_reason: i32,
+    install_scenario: i32,
+    size_bytes: i64,
+    app_package_name: Option<String>,
+    app_icon: Parcelable,
+    app_label: Option<String>,
+    originating_uri: Parcelable,
+    originating_uid: i32,
+    referrer_uri: Parcelable,
+    _abi_override: Option<String>,
+    _volume_uuid: Option<String>,
+    permission_states: BTreeMap<String, i32>,
+    whitelisted_restricted_permissions: Option<Vec<String>>,
+    auto_revoke_permissions_mode: i32,
+    installer_package_name: Option<String>,
+    is_multi_package: bool,
+    is_staged: bool,
+    force_queryable_override: bool,
+    required_installed_version_code: i64,
+    rollback_data_policy: i32,
+    require_user_action: i32,
+    package_source: i32,
+    application_enabled_setting_persistent: bool,
+}
+
+struct ActiveBridge {
+    server_shutdown: Option<UnixStream>,
+    closed: Arc<AtomicBool>,
+    error: Arc<Mutex<Option<String>>>,
+}
+
+impl ActiveBridge {
+    fn is_open(&self) -> bool {
+        !self.closed.load(Ordering::Acquire)
+    }
+
+    fn force_close(&mut self) {
+        if let Some(stream) = self.server_shutdown.take() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+struct InstallSessionRecord {
+    session_id: i32,
+    user_id: i32,
+    installer_uid: u32,
+    installer_package_name: Option<String>,
+    initiating_package_name: Option<String>,
+    installer_attribution_tag: Option<String>,
+    params: SessionParamsData,
+    stage_dir: PathBuf,
+    guest_stage_dir: String,
+    staged_files: BTreeMap<String, PathBuf>,
+    removed_splits: BTreeSet<String>,
+    bridges: Vec<ActiveBridge>,
+    bytes_written: Arc<AtomicU64>,
+    open_handles: usize,
+    client_progress: f32,
+    internal_progress: f32,
+    reported_progress: f32,
+    sealed: bool,
+    committed: bool,
+    destroyed: bool,
+    permissions_accepted: bool,
+    pending_user_action_reason: i32,
+    status_receiver: Option<u64>,
+    resolved_base_code_path: Option<String>,
+    app_package_name: Option<String>,
+    created_millis: i64,
+    session_applied: bool,
+    session_ready: bool,
+    session_failed: bool,
+    session_error_code: i32,
+    session_error_message: String,
+}
+
+impl InstallSessionRecord {
+    fn compute_progress(&self) -> f32 {
+        (self.client_progress.clamp(0.0, 1.0) * 0.8
+            + self.internal_progress.clamp(0.0, 1.0) * 0.2)
+            .clamp(0.0, 1.0)
+    }
+
+    fn has_open_bridges(&self) -> bool {
+        self.bridges.iter().any(ActiveBridge::is_open)
+    }
+
+    fn take_bridge_error(&self) -> Option<String> {
+        for bridge in &self.bridges {
+            let guard = bridge
+                .error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(err) = guard.as_ref() {
+                return Some(err.clone());
+            }
+        }
+        None
+    }
+
+    fn force_close_bridges(&mut self) {
+        for bridge in &mut self.bridges {
+            bridge.force_close();
+        }
+        self.bridges.clear();
+    }
+
+    fn prune_closed_bridges(&mut self) {
+        self.bridges.retain(|b| {
+            b.is_open()
+                || b.error
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_some()
+        });
+    }
+
+    fn resolved_app_package_name(&self) -> Option<&str> {
+        self.app_package_name
+            .as_deref()
+            .or(self.params.app_package_name.as_deref())
+    }
+}
+
+/// Shared state behind `IPackageInstaller`, active sessions, and delete observers.
+pub struct PackageInstallerState {
+    pms: Arc<Mutex<PmsState>>,
+    atms: Option<Arc<Mutex<AtmsState>>>,
+    _appops: Option<Arc<Mutex<AppOpsState>>>,
+    permissions: Option<Arc<Mutex<PermissionStore>>>,
+    nodes: NodeRegistrar,
+    fire: Option<FireSender>,
+    config: PackageInstallerConfig,
+    next_session_id: i32,
+    install_generation: u64,
+    sessions: BTreeMap<i32, InstallSessionRecord>,
+    callbacks: BTreeMap<InstallerCallbackKey, i32>,
+    retained: Vec<BinderId>,
+    released: Vec<BinderId>,
+    deliveries: Vec<PendingDelivery>,
+    lifecycle_events: VecDeque<PackageLifecycleEvent>,
+}
+
+impl PackageInstallerState {
+    /// Construct shared state with the session's service handles.
+    #[must_use]
+    pub fn new(
+        pms: Arc<Mutex<PmsState>>,
+        atms: Option<Arc<Mutex<AtmsState>>>,
+        appops: Option<Arc<Mutex<AppOpsState>>>,
+        permissions: Option<Arc<Mutex<PermissionStore>>>,
+        nodes: NodeRegistrar,
+        fire: Option<FireSender>,
+    ) -> Self {
+        Self {
+            pms,
+            atms,
+            _appops: appops,
+            permissions,
+            nodes,
+            fire,
+            config: PackageInstallerConfig::default(),
+            next_session_id: 1,
+            install_generation: 1,
+            sessions: BTreeMap::new(),
+            callbacks: BTreeMap::new(),
+            retained: Vec::new(),
+            released: Vec::new(),
+            deliveries: Vec::new(),
+            lifecycle_events: VecDeque::new(),
+        }
+    }
+
+    /// Replace the staging, install storage, ABI policy, and installer-app configuration.
+    pub fn configure(&mut self, config: PackageInstallerConfig) {
+        self.config = config;
+    }
+
+    /// Set the fire-intent-sender callback after installation when created lazily.
+    pub fn set_fire_sender(&mut self, fire: FireSender) {
+        self.fire = Some(fire);
+    }
+
+    /// Set the stock package installer package name once staged.
+    pub fn set_installer_app_package(&mut self, package: Option<String>) {
+        self.config.installer_app_package = package;
+    }
+
+    /// Current configuration.
+    #[must_use]
+    pub fn config(&self) -> &PackageInstallerConfig {
+        &self.config
+    }
+
+    /// Drain queued lifecycle events for the live runtime.
+    pub fn drain_lifecycle_events(&mut self) -> Vec<PackageLifecycleEvent> {
+        self.lifecycle_events.drain(..).collect()
+    }
+
+    fn drain_deliveries(&mut self) -> Vec<PendingDelivery> {
+        std::mem::take(&mut self.deliveries)
+    }
+
+    fn is_privileged_uid(uid: u32) -> bool {
+        matches!(uid, ROOT_UID | SYSTEM_UID | SHELL_UID)
+    }
+
+    fn has_uid_permission(&self, uid: u32, permission: &str) -> bool {
+        if Self::is_privileged_uid(uid) {
+            return true;
+        }
+        if let Some(store) = self.permissions.as_ref() {
+            let guard = store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.check_uid_permission(uid, permission)
+                == crate::permissions::PERMISSION_GRANTED
+            {
+                return true;
+            }
+        }
+        self.pms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .has_uid_permission(uid, permission)
+    }
+
+    fn enforce_system_user(method: &str, caller_uid: u32, user_id: i32) -> Result<()> {
+        if user_id != USER_SYSTEM
+            || caller_uid / USER_ID_MULTIPLIER != USER_SYSTEM as u32
+        {
+            return Err(ServiceError::android(
+                EX_SECURITY,
+                format!(
+                    "{method}: cross-user access denied for uid {caller_uid} and user {user_id}"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_package_belongs_to_uid(
+        &self,
+        method: &str,
+        caller_uid: u32,
+        package: Option<&str>,
+    ) -> Result<String> {
+        let pkg = package.filter(|p| !p.is_empty()).ok_or_else(|| {
+            ServiceError::android(
+                EX_SECURITY,
+                format!("{method}: installerPackageName must not be empty"),
+            )
+        })?;
+        let uid_i32 = i32::try_from(caller_uid).map_err(|_| {
+            ServiceError::android(
+                EX_SECURITY,
+                format!("Package {pkg} does not belong to calling uid {caller_uid}"),
+            )
+        })?;
+        let owned = self
+            .pms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .packages_for_uid(uid_i32)
+            .iter()
+            .any(|name| name == pkg);
+        if !owned {
+            return Err(ServiceError::android(
+                EX_SECURITY,
+                format!("Package {pkg} does not belong to calling uid {caller_uid}"),
+            ));
+        }
+        Ok(pkg.to_string())
+    }
+
+    fn can_view_session(&self, caller_uid: u32, session: &InstallSessionRecord) -> bool {
+        if session.destroyed {
+            return false;
+        }
+        if caller_uid == session.installer_uid
+            || self.has_uid_permission(caller_uid, PERMISSION_INSTALL_PACKAGES)
+            || self.has_uid_permission(caller_uid, PERMISSION_READ_INSTALL_SESSIONS)
+            || self.has_uid_permission(caller_uid, PERMISSION_QUERY_ALL_PACKAGES)
+        {
+            return true;
+        }
+        if let Some(pkg) = session.resolved_app_package_name() {
+            return self
+                .pms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .can_query_package(caller_uid, pkg, None, false);
+        }
+        false
+    }
+
+    fn can_read_session_paths(&self, caller_uid: u32, session: &InstallSessionRecord) -> bool {
+        caller_uid == session.installer_uid
+            || self.has_uid_permission(caller_uid, PERMISSION_INSTALL_PACKAGES)
+            || self.has_uid_permission(caller_uid, PERMISSION_READ_INSTALLED_SESSION_PATHS)
+    }
+
+    fn enforce_session_owner(
+        method: &str,
+        caller_uid: u32,
+        session: &InstallSessionRecord,
+    ) -> Result<()> {
+        if caller_uid == session.installer_uid
+            || matches!(caller_uid, ROOT_UID | SYSTEM_UID)
+        {
+            return Ok(());
+        }
+        Err(ServiceError::android(
+            EX_SECURITY,
+            format!(
+                "{method}: caller uid {caller_uid} does not own session {}",
+                session.session_id
+            ),
+        ))
+    }
+
+    fn emit_callback(&mut self, session_id: i32, code: u32, method: &str, extra: CallbackPayload) {
+        let Some(session) = self.sessions.get(&session_id) else {
+            return;
+        };
+        let installer_uid = session.installer_uid;
+        let app_pkg = session.resolved_app_package_name().map(str::to_string);
+        let recipients: Vec<BinderId> = self
+            .callbacks
+            .keys()
+            .filter(|key| {
+                if key.uid == installer_uid
+                    || self.has_uid_permission(key.uid, PERMISSION_INSTALL_PACKAGES)
+                    || self.has_uid_permission(key.uid, PERMISSION_QUERY_ALL_PACKAGES)
+                {
+                    return true;
+                }
+                if let Some(pkg) = app_pkg.as_deref() {
+                    return self
+                        .pms
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .can_query_package(key.uid, pkg, None, false);
+                }
+                false
+            })
+            .map(|key| BinderId(key.binder))
+            .collect();
+
+        for target in recipients {
+            let mut data = Parcel::new();
+            let _ = data.write_interface_token(PACKAGE_INSTALLER_CALLBACK_DESCRIPTOR);
+            data.write_int32(session_id);
+            match extra {
+                CallbackPayload::None => {}
+                CallbackPayload::Bool(v) => data.write_int32(i32::from(v)),
+                CallbackPayload::Float(v) => data.write_float(v),
+            }
+            self.deliveries.push(PendingDelivery {
+                target,
+                interface: PACKAGE_INSTALLER_CALLBACK_DESCRIPTOR.to_string(),
+                code,
+                method: method.to_string(),
+                data,
+            });
+        }
+    }
+
+    fn fire_intent_sender(&self, binder: Option<u64>, fill_in: IntentFacts) {
+        let Some(handle) = binder.filter(|id| *id != 0) else {
+            return;
+        };
+        let Some(fire) = self.fire.as_ref() else {
+            return;
+        };
+        let _ = fire(handle, 0, Some(fill_in));
+    }
+
+    fn send_install_status(
+        &self,
+        receiver: Option<u64>,
+        session_id: i32,
+        package_name: Option<&str>,
+        legacy_status: i32,
+        message: &str,
+    ) {
+        let mut fill_in = IntentFacts::default();
+        if let Some(pkg) = package_name {
+            fill_in
+                .extras
+                .insert(EXTRA_PACKAGE_NAME.to_string(), Extra::String(pkg.to_string()));
+        }
+        fill_in
+            .extras
+            .insert(EXTRA_SESSION_ID.to_string(), Extra::Int(session_id));
+        fill_in.extras.insert(
+            EXTRA_STATUS.to_string(),
+            Extra::Int(install_status_to_public(legacy_status)),
+        );
+        fill_in.extras.insert(
+            EXTRA_STATUS_MESSAGE.to_string(),
+            Extra::String(format_install_status_message(legacy_status, message)),
+        );
+        fill_in.extras.insert(
+            EXTRA_LEGACY_STATUS.to_string(),
+            Extra::Int(legacy_status),
+        );
+        self.fire_intent_sender(receiver, fill_in);
+    }
+
+    fn send_user_action_required(
+        &self,
+        receiver: Option<u64>,
+        session_id: i32,
+        confirm_intent: &IntentFacts,
+    ) {
+        let mut fill_in = IntentFacts::default();
+        fill_in
+            .extras
+            .insert(EXTRA_SESSION_ID.to_string(), Extra::Int(session_id));
+        fill_in.extras.insert(
+            EXTRA_STATUS.to_string(),
+            Extra::Int(STATUS_PENDING_USER_ACTION),
+        );
+        fill_in
+            .extras
+            .insert(EXTRA_PRE_APPROVAL.to_string(), Extra::Bool(false));
+        fill_in.extras.insert(
+            EXTRA_INTENT.to_string(),
+            Extra::Parcelable(confirm_intent.to_parcelable()),
+        );
+        self.fire_intent_sender(receiver, fill_in);
+    }
+
+    fn send_delete_status(
+        &self,
+        receiver: Option<u64>,
+        package_name: &str,
+        legacy_status: i32,
+        message: &str,
+    ) {
+        let mut fill_in = IntentFacts::default();
+        fill_in.extras.insert(
+            EXTRA_PACKAGE_NAME.to_string(),
+            Extra::String(package_name.to_string()),
+        );
+        fill_in.extras.insert(
+            EXTRA_STATUS.to_string(),
+            Extra::Int(delete_status_to_public(legacy_status)),
+        );
+        fill_in.extras.insert(
+            EXTRA_STATUS_MESSAGE.to_string(),
+            Extra::String(format_delete_status_message(legacy_status, message)),
+        );
+        fill_in.extras.insert(
+            EXTRA_LEGACY_STATUS.to_string(),
+            Extra::Int(legacy_status),
+        );
+        self.fire_intent_sender(receiver, fill_in);
+    }
+
+    fn broadcast_package_event(&self, intent: &IntentFacts, allowed_uids: &BTreeSet<u32>) {
+        let Some(atms) = self.atms.as_ref() else {
+            return;
+        };
+        let mut guard = atms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let options = BroadcastOptions {
+            share_identity: false,
+            required_permissions: &[],
+            result_extras: None,
+            allowed_uids: Some(allowed_uids),
+        };
+        let _ = guard.ams.broadcast_with_options(
+            intent,
+            0,
+            0,
+            None,
+            &BroadcastSender::system(),
+            options,
+        );
+    }
+
+    fn should_require_user_action(
+        &self,
+        session: &InstallSessionRecord,
+        target_package: &str,
+        target_sdk: u32,
+    ) -> bool {
+        if session.permissions_accepted {
+            return false;
+        }
+        let force_prompt = (session.params.install_flags & INSTALL_FORCE_PERMISSION_PROMPT) != 0
+            || session.params.require_user_action == USER_ACTION_REQUIRED;
+        let caller_uid = session.installer_uid;
+        if matches!(caller_uid, ROOT_UID | SYSTEM_UID | SHELL_UID)
+            || self.has_uid_permission(caller_uid, PERMISSION_INSTALL_PACKAGES)
+        {
+            return force_prompt;
+        }
+        if force_prompt {
+            return true;
+        }
+        if session.params.require_user_action == USER_ACTION_NOT_REQUIRED
+            && self.has_uid_permission(caller_uid, PERMISSION_UPDATE_PACKAGES_WITHOUT_USER_ACTION)
+            && target_sdk >= 31
+        {
+            let pms = self
+                .pms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = pms.lookup(Some(target_package)) {
+                let installer_match = existing.installer_package.is_some()
+                    && existing.installer_package == session.installer_package_name;
+                let self_update = existing.app.uid as u32 == caller_uid;
+                let can_install = session
+                    .installer_package_name
+                    .as_deref()
+                    .is_some_and(|pkg| {
+                        pms.can_request_package_installs(pkg, caller_uid)
+                            .unwrap_or(false)
+                    });
+                if can_install && (installer_match || self_update) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn validate_staged_apks(
+        &self,
+        session: &InstallSessionRecord,
+    ) -> std::result::Result<ValidatedPackageSet, (i32, String)> {
+        let mut candidate_files: Vec<(String, PathBuf, bool)> = Vec::new();
+        for (name, path) in &session.staged_files {
+            if session.removed_splits.contains(name) {
+                continue;
+            }
+            candidate_files.push((name.clone(), path.clone(), true));
+        }
+
+        if candidate_files.is_empty() && session.params.mode != MODE_INHERIT_EXISTING {
+            return Err((
+                INSTALL_FAILED_INVALID_APK,
+                "No APK files were staged in session".to_string(),
+            ));
+        }
+
+        if session.params.mode == MODE_INHERIT_EXISTING {
+            let mut target_pkg = session.params.app_package_name.clone();
+            if target_pkg.is_none() {
+                for (_, path, _) in &candidate_files {
+                    if let Ok(apk) = Apk::open(path) {
+                        if let Ok(manifest) = apk.manifest() {
+                            target_pkg = Some(manifest.package);
+                            break;
+                        }
+                    }
+                }
+            }
+            let pkg_name = target_pkg.ok_or_else(|| {
+                (
+                    INSTALL_FAILED_INVALID_APK,
+                    "MODE_INHERIT_EXISTING requires an installed package".to_string(),
+                )
+            })?;
+            let pms = self
+                .pms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let existing = pms.lookup(Some(&pkg_name)).ok_or_else(|| {
+                (
+                    INSTALL_FAILED_INVALID_APK,
+                    format!("Package {pkg_name} is not installed"),
+                )
+            })?;
+            let mut staged_split_names: BTreeSet<Option<String>> = BTreeSet::new();
+            for (_, path, _) in &candidate_files {
+                if let Ok(apk) = Apk::open(path) {
+                    if let Ok(manifest) = apk.manifest() {
+                        staged_split_names.insert(manifest.split);
+                    }
+                }
+            }
+            if !staged_split_names.contains(&None) {
+                let base_path = PathBuf::from(&existing.app.source_dir);
+                if base_path.exists() {
+                    candidate_files.push(("base.apk".to_string(), base_path, false));
+                }
+            }
+            for (split_name, host_path) in existing
+                .app
+                .split_names
+                .iter()
+                .zip(existing.app.split_source_dirs.iter())
+            {
+                if session.removed_splits.contains(split_name)
+                    || staged_split_names.contains(&Some(split_name.clone()))
+                {
+                    continue;
+                }
+                let p = PathBuf::from(host_path);
+                if p.exists() {
+                    candidate_files.push((format!("split_{split_name}.apk"), p, false));
+                }
+            }
+        }
+
+        let mut base: Option<ValidatedApk> = None;
+        let mut splits: Vec<ValidatedApk> = Vec::new();
+        let mut seen_splits: BTreeSet<String> = BTreeSet::new();
+
+        for (stage_name, path, is_staged) in candidate_files {
+            let apk = Apk::open(&path).map_err(|e| {
+                (
+                    INSTALL_PARSE_FAILED_NOT_APK,
+                    format!("Failed to parse {stage_name}: {e}"),
+                )
+            })?;
+            if is_staged {
+                crate::modules::gms::verify_apk_signature(&apk).map_err(|e| {
+                    (
+                        INSTALL_PARSE_FAILED_NO_CERTIFICATES,
+                        format!("Signature verification failed for {stage_name}: {e}"),
+                    )
+                })?;
+            }
+            let manifest = apk.manifest().map_err(|e| {
+                (
+                    INSTALL_PARSE_FAILED_NOT_APK,
+                    format!("Failed to read manifest of {stage_name}: {e}"),
+                )
+            })?;
+            let long_version = ((manifest.version_code_major.unwrap_or(0) as u64) << 32) as i64
+                | (manifest.version_code.unwrap_or(0) as u32 as i64);
+            let item = ValidatedApk {
+                stage_name,
+                path,
+                package: manifest.package.clone(),
+                split: manifest.split.clone(),
+                version_code: long_version,
+                target_sdk: manifest.target_sdk.unwrap_or(0),
+                signatures: apk.signing_certificates.clone(),
+            };
+            if let Some(split_name) = item.split.as_ref() {
+                if !seen_splits.insert(split_name.clone()) {
+                    return Err((
+                        INSTALL_FAILED_INVALID_APK,
+                        format!("Duplicate split {split_name}"),
+                    ));
+                }
+                splits.push(item);
+            } else {
+                if base.is_some() {
+                    return Err((
+                        INSTALL_FAILED_INVALID_APK,
+                        "Multiple base APKs in session".to_string(),
+                    ));
+                }
+                base = Some(item);
+            }
+        }
+
+        let base = base.ok_or_else(|| {
+            (
+                INSTALL_FAILED_INVALID_APK,
+                "Session is missing a base APK".to_string(),
+            )
+        })?;
+
+        if let Some(expected_pkg) = session.params.app_package_name.as_deref() {
+            if !expected_pkg.is_empty() && expected_pkg != base.package {
+                return Err((
+                    INSTALL_FAILED_INVALID_APK,
+                    format!(
+                        "APK package {} does not match session package {expected_pkg}",
+                        base.package
+                    ),
+                ));
+            }
+        }
+
+        for split in &splits {
+            if split.package != base.package {
+                return Err((
+                    INSTALL_FAILED_INVALID_APK,
+                    format!(
+                        "Split {} package {} does not match base {}",
+                        split.stage_name, split.package, base.package
+                    ),
+                ));
+            }
+            if split.version_code != base.version_code {
+                return Err((
+                    INSTALL_FAILED_INVALID_APK,
+                    format!(
+                        "Split {} version {} does not match base {}",
+                        split.stage_name, split.version_code, base.version_code
+                    ),
+                ));
+            }
+            if !certificates_equal(&base.signatures, &split.signatures) {
+                return Err((
+                    INSTALL_PARSE_FAILED_INCONSISTENT_CERTIFICATES,
+                    format!(
+                        "Split {} certificates do not match base APK",
+                        split.stage_name
+                    ),
+                ));
+            }
+        }
+
+        let pms = self
+            .pms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut replacing = false;
+        if let Some(existing) = pms.lookup(Some(&base.package)) {
+            replacing = true;
+            if existing.package.package_name == pms.primary().package.package_name {
+                return Err((
+                    INSTALL_FAILED_UPDATE_INCOMPATIBLE,
+                    format!("Cannot replace active primary package {}", base.package),
+                ));
+            }
+            let existing_version = pms.long_version_code(&base.package).unwrap_or(0);
+            if session.params.required_installed_version_code != VERSION_CODE_HIGHEST
+                && session.params.required_installed_version_code != existing_version
+            {
+                return Err((
+                    INSTALL_FAILED_WRONG_INSTALLED_VERSION,
+                    format!(
+                        "Required installed version {} does not match existing {}",
+                        session.params.required_installed_version_code, existing_version
+                    ),
+                ));
+            }
+            if !certificates_equal(&existing.package.signatures, &base.signatures) {
+                return Err((
+                    INSTALL_FAILED_UPDATE_INCOMPATIBLE,
+                    format!(
+                        "Package {} signatures do not match previously installed version",
+                        base.package
+                    ),
+                ));
+            }
+            if base.version_code < existing_version
+                && (session.params.install_flags & INSTALL_ALLOW_DOWNGRADE) == 0
+            {
+                return Err((
+                    INSTALL_FAILED_VERSION_DOWNGRADE,
+                    format!(
+                        "Version {} is older than installed version {}",
+                        base.version_code, existing_version
+                    ),
+                ));
+            }
+        } else if session.params.required_installed_version_code != VERSION_CODE_HIGHEST {
+            return Err((
+                INSTALL_FAILED_WRONG_INSTALLED_VERSION,
+                format!(
+                    "Package {} is not installed (required version {})",
+                    base.package, session.params.required_installed_version_code
+                ),
+            ));
+        }
+
+        Ok(ValidatedPackageSet {
+            base,
+            splits,
+            replacing,
+        })
+    }
+
+    fn execute_commit(&mut self, session_id: i32) -> Result<()> {
+        let Some(session) = self.sessions.get_mut(&session_id) else {
+            return Err(ServiceError::android(
+                EX_ILLEGAL_STATE,
+                format!("Session {session_id} does not exist"),
+            ));
+        };
+        if session.destroyed {
+            return Err(ServiceError::android(
+                EX_ILLEGAL_STATE,
+                format!("Session {session_id} is destroyed"),
+            ));
+        }
+        session.prune_closed_bridges();
+        if let Some(err) = session.take_bridge_error() {
+            let receiver = session.status_receiver;
+            let pkg = session.resolved_app_package_name().map(str::to_string);
+            session.destroyed = true;
+            session.session_failed = true;
+            session.session_error_code = INSTALL_FAILED_INSUFFICIENT_STORAGE;
+            session.session_error_message = err.clone();
+            let stage_dir = session.stage_dir.clone();
+            let _ = fs::remove_dir_all(&stage_dir);
+            self.send_install_status(
+                receiver,
+                session_id,
+                pkg.as_deref(),
+                INSTALL_FAILED_INSUFFICIENT_STORAGE,
+                &err,
+            );
+            self.emit_callback(
+                session_id,
+                TX_CALLBACK_ON_SESSION_FINISHED,
+                "onSessionFinished",
+                CallbackPayload::Bool(false),
+            );
+            return Ok(());
+        }
+
+        let validated = {
+            let session = self.sessions.get(&session_id).unwrap();
+            self.validate_staged_apks(session)
+        };
+
+        let validated = match validated {
+            Ok(v) => v,
+            Err((legacy_code, msg)) => {
+                let (receiver, pkg, stage_dir) = {
+                    let s = self.sessions.get_mut(&session_id).unwrap();
+                    s.force_close_bridges();
+                    s.destroyed = true;
+                    s.session_failed = true;
+                    s.session_error_code = legacy_code;
+                    s.session_error_message = msg.clone();
+                    (
+                        s.status_receiver,
+                        s.resolved_app_package_name().map(str::to_string),
+                        s.stage_dir.clone(),
+                    )
+                };
+                let _ = fs::remove_dir_all(&stage_dir);
+                self.send_install_status(receiver, session_id, pkg.as_deref(), legacy_code, &msg);
+                self.emit_callback(
+                    session_id,
+                    TX_CALLBACK_ON_SESSION_FINISHED,
+                    "onSessionFinished",
+                    CallbackPayload::Bool(false),
+                );
+                return Ok(());
+            }
+        };
+
+        let guest_staged_base = format!(
+            "{}/{}",
+            self.sessions
+                .get(&session_id)
+                .unwrap()
+                .guest_stage_dir
+                .trim_end_matches('/'),
+            validated
+                .base
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("base.apk")
+        );
+        {
+            let s = self.sessions.get_mut(&session_id).unwrap();
+            s.app_package_name = Some(validated.base.package.clone());
+            s.resolved_base_code_path = Some(guest_staged_base);
+        }
+
+        let needs_user_action = {
+            let s = self.sessions.get(&session_id).unwrap();
+            self.should_require_user_action(s, &validated.base.package, validated.base.target_sdk)
+        };
+
+        if needs_user_action {
+            let Some(installer_pkg) = self.config.installer_app_package.clone() else {
+                let stage_dir = {
+                    let s = self.sessions.get_mut(&session_id).unwrap();
+                    s.force_close_bridges();
+                    s.destroyed = true;
+                    s.session_failed = true;
+                    s.stage_dir.clone()
+                };
+                let _ = fs::remove_dir_all(&stage_dir);
+                return Err(ServiceError::UnsupportedAndroidApi {
+                    interface: PACKAGE_INSTALLER_SESSION_DESCRIPTOR.to_string(),
+                    code: TX_SESSION_COMMIT,
+                    method: "commit (user confirmation requires stock PackageInstaller app)"
+                        .to_string(),
+                });
+            };
+            let receiver = {
+                let s = self.sessions.get_mut(&session_id).unwrap();
+                s.pending_user_action_reason = REASON_CONFIRM_PACKAGE_CHANGE;
+                s.status_receiver
+            };
+            let mut confirm = IntentFacts::action(ACTION_CONFIRM_INSTALL);
+            confirm.package = Some(installer_pkg);
+            confirm
+                .extras
+                .insert(EXTRA_SESSION_ID.to_string(), Extra::Int(session_id));
+            self.send_user_action_required(receiver, session_id, &confirm);
+            return Ok(());
+        }
+
+        self.install_validated_session(session_id, validated)
+    }
+
+    fn install_validated_session(
+        &mut self,
+        session_id: i32,
+        validated: ValidatedPackageSet,
+    ) -> Result<()> {
+        let gen = self.install_generation;
+        self.install_generation += 1;
+        let dir_name = format!("{}-{gen}", validated.base.package);
+        let install_dir = self.config.installed_root.join(&dir_name);
+        let guest_dir = format!(
+            "{}/{}",
+            self.config.guest_installed_root.trim_end_matches('/'),
+            dir_name
+        );
+        if let Err(err) = fs::create_dir_all(&install_dir) {
+            return self.fail_session(
+                session_id,
+                Some(&validated.base.package),
+                INSTALL_FAILED_INSUFFICIENT_STORAGE,
+                &format!("Cannot create install dir: {err}"),
+            );
+        }
+
+        let base_dest = install_dir.join("base.apk");
+        let guest_base = format!("{guest_dir}/base.apk");
+        if let Err(err) = fs::copy(&validated.base.path, &base_dest) {
+            let _ = fs::remove_dir_all(&install_dir);
+            return self.fail_session(
+                session_id,
+                Some(&validated.base.package),
+                INSTALL_FAILED_INSUFFICIENT_STORAGE,
+                &format!("Cannot copy base APK: {err}"),
+            );
+        }
+
+        let mut split_pairs: Vec<(PathBuf, String)> = Vec::with_capacity(validated.splits.len());
+        for split in &validated.splits {
+            let split_name = split.split.as_deref().unwrap_or("split");
+            let file_name = format!("split_{split_name}.apk");
+            let dest = install_dir.join(&file_name);
+            let guest_split = format!("{guest_dir}/{file_name}");
+            if let Err(err) = fs::copy(&split.path, &dest) {
+                let _ = fs::remove_dir_all(&install_dir);
+                return self.fail_session(
+                    session_id,
+                    Some(&validated.base.package),
+                    INSTALL_FAILED_INSUFFICIENT_STORAGE,
+                    &format!("Cannot copy split APK {split_name}: {err}"),
+                );
+            }
+            split_pairs.push((dest, guest_split));
+        }
+
+        let (
+            initiating_pkg,
+            installer_pkg,
+            installer_uid,
+            package_source,
+            force_queryable,
+            install_flags,
+            permission_states,
+            receiver,
+            stage_dir,
+        ) = {
+            let s = self.sessions.get(&session_id).unwrap();
+            (
+                s.initiating_package_name.clone(),
+                s.installer_package_name.clone(),
+                s.installer_uid,
+                s.params.package_source,
+                s.params.force_queryable_override,
+                s.params.install_flags,
+                s.params.permission_states.clone(),
+                s.status_receiver,
+                s.stage_dir.clone(),
+            )
+        };
+
+        let install_res = {
+            let mut pms = self
+                .pms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let uid = pms.install_extra_with_splits_layout_replace(
+                &base_dest,
+                Some(&guest_base),
+                None,
+                &split_pairs,
+                &self.config.abi_policy,
+                None,
+                validated.replacing,
+            )?;
+            pms.set_install_source(
+                &validated.base.package,
+                initiating_pkg.clone(),
+                installer_pkg.clone(),
+                package_source,
+                force_queryable,
+            );
+            if (install_flags & INSTALL_GRANT_ALL_REQUESTED_PERMISSIONS) != 0 {
+                if let Some(rec) = pms.lookup(Some(&validated.base.package)) {
+                    let req: Vec<String> = rec.package.requested_permissions.clone();
+                    let req_refs: Vec<&str> = req.iter().map(String::as_str).collect();
+                    pms.grant_package_permissions(&validated.base.package, &req_refs);
+                }
+            }
+            let explicit_grants: Vec<String> = permission_states
+                .iter()
+                .filter_map(|(perm, state)| (*state == 1).then_some(perm.clone()))
+                .collect();
+            if !explicit_grants.is_empty() {
+                let refs: Vec<&str> = explicit_grants.iter().map(String::as_str).collect();
+                pms.grant_package_permissions(&validated.base.package, &refs);
+            }
+            let visible = pms.visible_uids_for_package(
+                &validated.base.package,
+                Some(installer_uid),
+                force_queryable,
+            );
+            Ok::<(i32, BTreeSet<u32>), ServiceError>((uid, visible))
+        };
+
+        let (uid, visible_uids) = match install_res {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&install_dir);
+                return self.fail_session(
+                    session_id,
+                    Some(&validated.base.package),
+                    INSTALL_FAILED_INVALID_APK,
+                    &err.to_string(),
+                );
+            }
+        };
+
+        if let Some(atms) = self.atms.as_ref() {
+            let split_paths: Vec<PathBuf> = split_pairs.iter().map(|(p, _)| p.clone()).collect();
+            let mut guard = atms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = guard
+                .ams
+                .manifests
+                .add_package_apks(&base_dest, &split_paths, uid);
+        }
+
+        if let Some(s) = self.sessions.get_mut(&session_id) {
+            s.force_close_bridges();
+            s.internal_progress = 1.0;
+            s.client_progress = 1.0;
+            s.reported_progress = 1.0;
+            s.session_applied = true;
+            s.session_ready = true;
+            s.destroyed = true;
+            s.resolved_base_code_path = Some(guest_base.clone());
+        }
+        let _ = fs::remove_dir_all(&stage_dir);
+
+        self.lifecycle_events
+            .push_back(PackageLifecycleEvent::Installed {
+                package: validated.base.package.clone(),
+                uid,
+                base_apk: base_dest,
+                guest_base_apk: guest_base,
+                splits: split_pairs,
+                replacing: validated.replacing,
+                dont_kill_app: (install_flags & INSTALL_DONT_KILL_APP) != 0,
+            });
+
+        self.emit_callback(
+            session_id,
+            TX_CALLBACK_ON_SESSION_PROGRESS_CHANGED,
+            "onSessionProgressChanged",
+            CallbackPayload::Float(1.0),
+        );
+        self.emit_callback(
+            session_id,
+            TX_CALLBACK_ON_SESSION_FINISHED,
+            "onSessionFinished",
+            CallbackPayload::Bool(true),
+        );
+        self.send_install_status(
+            receiver,
+            session_id,
+            Some(&validated.base.package),
+            INSTALL_SUCCEEDED,
+            "",
+        );
+
+        let pkg_uri = format!("package:{}", validated.base.package);
+        let mut added = IntentFacts::action(ACTION_PACKAGE_ADDED);
+        added.data = Some(pkg_uri.clone());
+        added.extras.insert(EXTRA_UID.to_string(), Extra::Int(uid));
+        if validated.replacing {
+            added
+                .extras
+                .insert(EXTRA_REPLACING.to_string(), Extra::Bool(true));
+        }
+        self.broadcast_package_event(&added, &visible_uids);
+
+        if validated.replacing {
+            let mut replaced = IntentFacts::action(ACTION_PACKAGE_REPLACED);
+            replaced.data = Some(pkg_uri);
+            replaced
+                .extras
+                .insert(EXTRA_UID.to_string(), Extra::Int(uid));
+            self.broadcast_package_event(&replaced, &visible_uids);
+
+            let mut my_replaced = IntentFacts::action(ACTION_MY_PACKAGE_REPLACED);
+            my_replaced.package = Some(validated.base.package.clone());
+            let mut self_only = BTreeSet::new();
+            self_only.insert(uid as u32);
+            self.broadcast_package_event(&my_replaced, &self_only);
+        }
+
+        Ok(())
+    }
+
+    fn fail_session(
+        &mut self,
+        session_id: i32,
+        package_name: Option<&str>,
+        legacy_code: i32,
+        message: &str,
+    ) -> Result<()> {
+        let (receiver, stage_dir) = {
+            let s = self.sessions.get_mut(&session_id).unwrap();
+            s.force_close_bridges();
+            s.destroyed = true;
+            s.session_failed = true;
+            s.session_error_code = legacy_code;
+            s.session_error_message = message.to_string();
+            (s.status_receiver, s.stage_dir.clone())
+        };
+        let _ = fs::remove_dir_all(&stage_dir);
+        self.send_install_status(receiver, session_id, package_name, legacy_code, message);
+        self.emit_callback(
+            session_id,
+            TX_CALLBACK_ON_SESSION_FINISHED,
+            "onSessionFinished",
+            CallbackPayload::Bool(false),
+        );
+        Ok(())
+    }
+
+    fn perform_uninstall(
+        &mut self,
+        package_name: &str,
+        version_code: i64,
+        status_receiver: Option<u64>,
+    ) {
+        let lookup = {
+            let pms = self
+                .pms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pms.lookup(Some(package_name)).map(|rec| {
+                (
+                    rec.app.uid,
+                    pms.long_version_code(package_name).unwrap_or(0),
+                    rec.package.package_name == pms.primary().package.package_name,
+                    pms.visible_uids_for_package(package_name, None, rec.force_queryable),
+                )
+            })
+        };
+
+        let Some((uid, existing_version, is_primary, visible_uids)) = lookup else {
+            self.send_delete_status(
+                status_receiver,
+                package_name,
+                DELETE_FAILED_INTERNAL_ERROR,
+                "Package not found",
+            );
+            return;
+        };
+        if is_primary {
+            self.send_delete_status(
+                status_receiver,
+                package_name,
+                DELETE_FAILED_INTERNAL_ERROR,
+                "Cannot uninstall active primary package",
+            );
+            return;
+        }
+        if version_code != VERSION_CODE_HIGHEST && version_code != existing_version {
+            self.send_delete_status(
+                status_receiver,
+                package_name,
+                DELETE_FAILED_INTERNAL_ERROR,
+                "Installed version code does not match",
+            );
+            return;
+        }
+
+        let removed = self
+            .pms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove_package(package_name);
+        if !removed {
+            self.send_delete_status(
+                status_receiver,
+                package_name,
+                DELETE_FAILED_INTERNAL_ERROR,
+                "Failed to remove package",
+            );
+            return;
+        }
+        if let Some(atms) = self.atms.as_ref() {
+            atms.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .ams
+                .manifests
+                .remove_package(package_name);
+        }
+
+        self.lifecycle_events
+            .push_back(PackageLifecycleEvent::Removed {
+                package: package_name.to_string(),
+                uid,
+            });
+
+        self.send_delete_status(status_receiver, package_name, DELETE_SUCCEEDED, "");
+
+        let mut removed_intent = IntentFacts::action(ACTION_PACKAGE_REMOVED);
+        removed_intent.data = Some(format!("package:{package_name}"));
+        removed_intent
+            .extras
+            .insert(EXTRA_UID.to_string(), Extra::Int(uid));
+        removed_intent
+            .extras
+            .insert(EXTRA_DATA_REMOVED.to_string(), Extra::Bool(true));
+        removed_intent
+            .extras
+            .insert(EXTRA_REPLACING.to_string(), Extra::Bool(false));
+        self.broadcast_package_event(&removed_intent, &visible_uids);
+    }
+
+    fn abandon_session_inner(&mut self, caller_uid: u32, session_id: i32) -> Result<()> {
+        let (stage_dir, already_destroyed) = {
+            let Some(session) = self.sessions.get_mut(&session_id) else {
+                return Err(ServiceError::android(
+                    EX_SECURITY,
+                    format!("Session {session_id} does not exist"),
+                ));
+            };
+            Self::enforce_session_owner("abandonSession", caller_uid, session)?;
+            let was_destroyed = session.destroyed;
+            session.force_close_bridges();
+            session.destroyed = true;
+            session.session_failed = true;
+            (session.stage_dir.clone(), was_destroyed)
+        };
+        let _ = fs::remove_dir_all(&stage_dir);
+        if !already_destroyed {
+            self.emit_callback(
+                session_id,
+                TX_CALLBACK_ON_SESSION_FINISHED,
+                "onSessionFinished",
+                CallbackPayload::Bool(false),
+            );
+        }
+        Ok(())
+    }
+
+    fn write_session_info(
+        &self,
+        parcel: &mut Parcel,
+        caller_uid: u32,
+        session: &InstallSessionRecord,
+    ) -> Result<()> {
+        let include_paths = self.can_read_session_paths(caller_uid, session);
+        parcel.write_int32(session.session_id);
+        parcel.write_int32(session.user_id);
+        write_opt_str16(parcel, session.installer_package_name.as_deref())?;
+        write_opt_str16(parcel, session.installer_attribution_tag.as_deref())?;
+        write_opt_str16(
+            parcel,
+            if include_paths {
+                session.resolved_base_code_path.as_deref()
+            } else {
+                None
+            },
+        )?;
+        parcel.write_float(session.compute_progress());
+        parcel.write_int32(i32::from(session.sealed));
+        parcel.write_int32(i32::from(session.open_handles > 0));
+        parcel.write_int32(session.params.mode);
+        parcel.write_int32(session.params.install_reason);
+        parcel.write_int32(session.params.install_scenario);
+        parcel.write_int64(session.params.size_bytes);
+        write_opt_str16(parcel, session.resolved_app_package_name())?;
+        write_named_parcelable_opt(parcel, &session.params.app_icon)?;
+        write_opt_str16(parcel, session.params.app_label.as_deref())?;
+        parcel.write_int32(session.params.install_location);
+        write_named_parcelable_opt(parcel, &session.params.originating_uri)?;
+        parcel.write_int32(session.params.originating_uid);
+        write_named_parcelable_opt(parcel, &session.params.referrer_uri)?;
+        let granted_perms: Vec<String> = session
+            .params
+            .permission_states
+            .iter()
+            .filter_map(|(p, st)| (*st == 1).then_some(p.clone()))
+            .collect();
+        if granted_perms.is_empty() {
+            parcel.write_int32(-1);
+        } else {
+            parcel.write_int32(granted_perms.len() as i32);
+            for perm in &granted_perms {
+                parcel.write_string16(perm)?;
+            }
+        }
+        match session.params.whitelisted_restricted_permissions.as_ref() {
+            None => parcel.write_int32(-1),
+            Some(list) => {
+                parcel.write_int32(list.len() as i32);
+                for item in list {
+                    parcel.write_string16(item)?;
+                }
+            }
+        }
+        parcel.write_int32(session.params.auto_revoke_permissions_mode);
+        parcel.write_int32(session.params.install_flags);
+        parcel.write_int32(i32::from(session.params.is_multi_package));
+        parcel.write_int32(i32::from(session.params.is_staged));
+        parcel.write_int32(i32::from(session.params.force_queryable_override));
+        parcel.write_int32(INVALID_SESSION_ID);
+        parcel.write_int32(0);
+        parcel.write_int32(i32::from(session.session_applied));
+        parcel.write_int32(i32::from(session.session_ready));
+        parcel.write_int32(i32::from(session.session_failed));
+        parcel.write_int32(session.session_error_code);
+        write_opt_str16(
+            parcel,
+            (!session.session_error_message.is_empty())
+                .then_some(session.session_error_message.as_str()),
+        )?;
+        parcel.write_int32(i32::from(session.committed));
+        parcel.write_int32(0);
+        parcel.write_int32(session.params.rollback_data_policy);
+        parcel.write_int64(session.created_millis);
+        parcel.write_int32(session.params.require_user_action);
+        parcel.write_int32(session.installer_uid as i32);
+        parcel.write_int32(session.params.package_source);
+        parcel.write_int32(i32::from(
+            session.params.application_enabled_setting_persistent,
+        ));
+        parcel.write_int32(session.pending_user_action_reason);
+        Ok(())
+    }
+
+    fn write_session_list(
+        &self,
+        parcel: &mut Parcel,
+        caller_uid: u32,
+        ids: &[i32],
+    ) -> Result<()> {
+        parcel.write_int32(1);
+        parcel.write_int32(ids.len() as i32);
+        if !ids.is_empty() {
+            parcel.write_string16(SESSION_INFO_CLASS)?;
+            for id in ids {
+                if let Some(session) = self.sessions.get(id) {
+                    parcel.write_int32(1);
+                    self.write_session_info(parcel, caller_uid, session)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CallbackPayload {
+    None,
+    Bool(bool),
+    Float(f32),
+}
+
+struct ValidatedApk {
+    stage_name: String,
+    path: PathBuf,
+    package: String,
+    split: Option<String>,
+    version_code: i64,
+    target_sdk: u32,
+    signatures: Vec<Vec<u8>>,
+}
+
+struct ValidatedPackageSet {
+    base: ValidatedApk,
+    splits: Vec<ValidatedApk>,
+    replacing: bool,
+}
+
+/// Service object serving `android.content.pm.IPackageInstaller`.
+pub struct PackageInstallerService {
+    state: Arc<Mutex<PackageInstallerState>>,
+}
+
+impl PackageInstallerService {
+    /// Construct an `IPackageInstaller` service backed by shared state.
+    #[must_use]
+    pub fn with_state(state: Arc<Mutex<PackageInstallerState>>) -> Self {
+        Self { state }
+    }
+
+    /// Construct a standalone `IPackageInstaller` service backed only by `pms`.
+    #[must_use]
+    pub fn new(pms: Arc<Mutex<PmsState>>) -> Self {
+        let nodes = crate::host::Wiring::default().nodes;
+        Self {
+            state: Arc::new(Mutex::new(PackageInstallerState::new(
+                pms, None, None, None, nodes, None,
+            ))),
+        }
+    }
+
+    /// Access the underlying shared state.
+    #[must_use]
+    pub fn state(&self) -> Arc<Mutex<PackageInstallerState>> {
+        Arc::clone(&self.state)
+    }
+}
+
+impl ServiceObject for PackageInstallerService {
+    fn call(
+        &mut self,
+        interface: &str,
+        method: &MethodInfo,
+        _args: &[Value],
+    ) -> Result<CallResult> {
+        Err(ServiceError::UnsupportedAndroidApi {
+            interface: interface.to_string(),
+            code: method.code,
+            method: method.name.clone(),
+        })
+    }
+
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn raw_transact(
+        &mut self,
+        interface: &str,
+        code: u32,
+        data: &mut Parcel,
+        reply: &mut Parcel,
+    ) -> Result<bool> {
+        if interface != PACKAGE_INSTALLER_DESCRIPTOR {
+            return Ok(false);
+        }
+        let caller_uid = acos_parcel::calling_uid();
+        let caller_pid = acos_parcel::calling_pid();
+        let bad = |method: &'static str| {
+            move |err: acos_parcel::ParcelError| ServiceError::BadRequest {
+                interface: PACKAGE_INSTALLER_DESCRIPTOR.into(),
+                method: method.into(),
+                detail: err.to_string(),
+            }
+        };
+
+        match code {
+            TX_CREATE_SESSION => {
+                let present = data.read_int32().map_err(bad("createSession"))?;
+                if present == 0 {
+                    return Err(ServiceError::android(
+                        EX_NULL_POINTER,
+                        "createSession: params must not be null",
+                    ));
+                }
+                let params = read_session_params(data)?;
+                let installer_package_name =
+                    data.read_string16().map_err(bad("createSession"))?;
+                let attribution_tag = data.read_string16().map_err(bad("createSession"))?;
+                let user_id = data.read_int32().map_err(bad("createSession"))?;
+                PackageInstallerState::enforce_system_user("createSession", caller_uid, user_id)?;
+                if params.mode != MODE_FULL_INSTALL && params.mode != MODE_INHERIT_EXISTING {
+                    return Err(ServiceError::android(
+                        EX_ILLEGAL_ARGUMENT,
+                        format!("createSession: invalid mode {}", params.mode),
+                    ));
+                }
+                if params.is_staged {
+                    return Err(ServiceError::UnsupportedAndroidApi {
+                        interface: PACKAGE_INSTALLER_DESCRIPTOR.to_string(),
+                        code,
+                        method: "createSession (staged sessions)".to_string(),
+                    });
+                }
+                if params.is_multi_package {
+                    return Err(ServiceError::UnsupportedAndroidApi {
+                        interface: PACKAGE_INSTALLER_DESCRIPTOR.to_string(),
+                        code,
+                        method: "createSession (multi-package sessions)".to_string(),
+                    });
+                }
+
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let initiating_pkg = if PackageInstallerState::is_privileged_uid(caller_uid) {
+                    installer_package_name.clone()
+                } else {
+                    Some(state.check_package_belongs_to_uid(
+                        "createSession",
+                        caller_uid,
+                        installer_package_name.as_deref(),
+                    )?)
+                };
+                let effective_installer = if state.has_uid_permission(
+                    caller_uid,
+                    PERMISSION_INSTALL_PACKAGES,
+                ) {
+                    params
+                        .installer_package_name
+                        .clone()
+                        .or_else(|| initiating_pkg.clone())
+                } else {
+                    initiating_pkg.clone()
+                };
+                if params.size_bytes > 0 && params.size_bytes as u64 > state.config.max_session_bytes
+                {
+                    return Err(ServiceError::android(
+                        EX_ILLEGAL_ARGUMENT,
+                        format!(
+                            "createSession: sizeBytes {} exceeds cap {}",
+                            params.size_bytes, state.config.max_session_bytes
+                        ),
+                    ));
+                }
+
+                let session_id = state.next_session_id;
+                state.next_session_id = state.next_session_id.saturating_add(1);
+                let stage_name = format!("vmdl{session_id}.tmp");
+                let stage_dir = state.config.stage_root.join(&stage_name);
+                fs::create_dir_all(&stage_dir).map_err(|e| {
+                    ServiceError::Internal(format!(
+                        "createSession: create stage dir {}: {e}",
+                        stage_dir.display()
+                    ))
+                })?;
+                let guest_stage_dir = format!(
+                    "{}/{}",
+                    state.config.guest_stage_root.trim_end_matches('/'),
+                    stage_name
+                );
+                let app_pkg = params.app_package_name.clone();
+                let record = InstallSessionRecord {
+                    session_id,
+                    user_id,
+                    installer_uid: caller_uid,
+                    installer_package_name: effective_installer,
+                    initiating_package_name: initiating_pkg,
+                    installer_attribution_tag: attribution_tag,
+                    params,
+                    stage_dir,
+                    guest_stage_dir,
+                    staged_files: BTreeMap::new(),
+                    removed_splits: BTreeSet::new(),
+                    bridges: Vec::new(),
+                    bytes_written: Arc::new(AtomicU64::new(0)),
+                    open_handles: 0,
+                    client_progress: 0.0,
+                    internal_progress: 0.0,
+                    reported_progress: 0.0,
+                    sealed: false,
+                    committed: false,
+                    destroyed: false,
+                    permissions_accepted: false,
+                    pending_user_action_reason: REASON_UNSPECIFIED,
+                    status_receiver: None,
+                    resolved_base_code_path: None,
+                    app_package_name: app_pkg,
+                    created_millis: now_millis(),
+                    session_applied: false,
+                    session_ready: false,
+                    session_failed: false,
+                    session_error_code: 0,
+                    session_error_message: String::new(),
+                };
+                state.sessions.insert(session_id, record);
+                state.emit_callback(
+                    session_id,
+                    TX_CALLBACK_ON_SESSION_CREATED,
+                    "onSessionCreated",
+                    CallbackPayload::None,
+                );
+                reply.reset();
+                write_no_exception(reply);
+                reply.write_int32(session_id);
+                Ok(true)
+            }
+            TX_UPDATE_SESSION_APP_ICON => {
+                let session_id = data.read_int32().map_err(bad("updateSessionAppIcon"))?;
+                let present = data.read_int32().map_err(bad("updateSessionAppIcon"))?;
+                let icon = if present != 0 {
+                    parcelable::read_payload(parcelable::BITMAP_CLASS, data)?
+                } else {
+                    Parcelable::Null
+                };
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                {
+                    let Some(session) = state.sessions.get_mut(&session_id) else {
+                        return Err(ServiceError::android(
+                            EX_SECURITY,
+                            format!("Session {session_id} does not exist"),
+                        ));
+                    };
+                    if session.destroyed {
+                        return Err(ServiceError::android(
+                            EX_SECURITY,
+                            format!("Session {session_id} is destroyed"),
+                        ));
+                    }
+                    PackageInstallerState::enforce_session_owner("updateSessionAppIcon", caller_uid, session)?;
+                    session.params.app_icon = icon;
+                }
+                state.emit_callback(
+                    session_id,
+                    TX_CALLBACK_ON_SESSION_BADGING_CHANGED,
+                    "onSessionBadgingChanged",
+                    CallbackPayload::None,
+                );
+                reply.reset();
+                write_no_exception(reply);
+                Ok(true)
+            }
+            TX_UPDATE_SESSION_APP_LABEL => {
+                let session_id = data.read_int32().map_err(bad("updateSessionAppLabel"))?;
+                let label = data.read_string16().map_err(bad("updateSessionAppLabel"))?;
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                {
+                    let Some(session) = state.sessions.get_mut(&session_id) else {
+                        return Err(ServiceError::android(
+                            EX_SECURITY,
+                            format!("Session {session_id} does not exist"),
+                        ));
+                    };
+                    if session.destroyed {
+                        return Err(ServiceError::android(
+                            EX_SECURITY,
+                            format!("Session {session_id} is destroyed"),
+                        ));
+                    }
+                    PackageInstallerState::enforce_session_owner("updateSessionAppLabel", caller_uid, session)?;
+                    session.params.app_label = label;
+                }
+                state.emit_callback(
+                    session_id,
+                    TX_CALLBACK_ON_SESSION_BADGING_CHANGED,
+                    "onSessionBadgingChanged",
+                    CallbackPayload::None,
+                );
+                reply.reset();
+                write_no_exception(reply);
+                Ok(true)
+            }
+            TX_ABANDON_SESSION => {
+                let session_id = data.read_int32().map_err(bad("abandonSession"))?;
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.abandon_session_inner(caller_uid, session_id)?;
+                reply.reset();
+                write_no_exception(reply);
+                Ok(true)
+            }
+            TX_OPEN_SESSION => {
+                let session_id = data.read_int32().map_err(bad("openSession"))?;
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let became_active = {
+                    let Some(session) = state.sessions.get_mut(&session_id) else {
+                        return Err(ServiceError::android(
+                            EX_SECURITY,
+                            format!("Session {session_id} does not exist"),
+                        ));
+                    };
+                    if session.destroyed {
+                        return Err(ServiceError::android(
+                            EX_SECURITY,
+                            format!("Session {session_id} is destroyed"),
+                        ));
+                    }
+                    PackageInstallerState::enforce_session_owner("openSession", caller_uid, session)?;
+                    let was_zero = session.open_handles == 0;
+                    session.open_handles += 1;
+                    was_zero
+                };
+                if became_active {
+                    state.emit_callback(
+                        session_id,
+                        TX_CALLBACK_ON_SESSION_ACTIVE_CHANGED,
+                        "onSessionActiveChanged",
+                        CallbackPayload::Bool(true),
+                    );
+                }
+                let shared = Arc::clone(&self.state);
+                let session_binder = state.nodes.register(
+                    PACKAGE_INSTALLER_SESSION_DESCRIPTOR,
+                    Box::new(PackageInstallerSessionObject::new(shared, session_id)),
+                );
+                reply.reset();
+                write_no_exception(reply);
+                reply.write_strong_binder(session_binder);
+                Ok(true)
+            }
+            TX_GET_SESSION_INFO => {
+                let session_id = data.read_int32().map_err(bad("getSessionInfo"))?;
+                let state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                reply.reset();
+                write_no_exception(reply);
+                if let Some(session) = state
+                    .sessions
+                    .get(&session_id)
+                    .filter(|s| state.can_view_session(caller_uid, s))
+                {
+                    reply.write_int32(1);
+                    state.write_session_info(reply, caller_uid, session)?;
+                } else {
+                    reply.write_int32(0);
+                }
+                Ok(true)
+            }
+            TX_GET_ALL_SESSIONS => {
+                let user_id = data.read_int32().map_err(bad("getAllSessions"))?;
+                PackageInstallerState::enforce_system_user("getAllSessions", caller_uid, user_id)?;
+                let state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let ids: Vec<i32> = state
+                    .sessions
+                    .values()
+                    .filter(|s| s.user_id == user_id && state.can_view_session(caller_uid, s))
+                    .map(|s| s.session_id)
+                    .collect();
+                reply.reset();
+                write_no_exception(reply);
+                state.write_session_list(reply, caller_uid, &ids)?;
+                Ok(true)
+            }
+            TX_GET_MY_SESSIONS => {
+                let package = data.read_string16().map_err(bad("getMySessions"))?;
+                let user_id = data.read_int32().map_err(bad("getMySessions"))?;
+                PackageInstallerState::enforce_system_user("getMySessions", caller_uid, user_id)?;
+                let state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let pkg = state.check_package_belongs_to_uid(
+                    "getMySessions",
+                    caller_uid,
+                    package.as_deref(),
+                )?;
+                let ids: Vec<i32> = state
+                    .sessions
+                    .values()
+                    .filter(|s| {
+                        !s.destroyed
+                            && s.user_id == user_id
+                            && s.installer_package_name.as_deref() == Some(pkg.as_str())
+                    })
+                    .map(|s| s.session_id)
+                    .collect();
+                reply.reset();
+                write_no_exception(reply);
+                state.write_session_list(reply, caller_uid, &ids)?;
+                Ok(true)
+            }
+            TX_REGISTER_CALLBACK => {
+                let callback = data.read_strong_binder().map_err(bad("registerCallback"))?;
+                let user_id = data.read_int32().map_err(bad("registerCallback"))?;
+                let Some(binder) = callback.filter(|id| !id.is_null()) else {
+                    return Err(ServiceError::android(
+                        EX_NULL_POINTER,
+                        "registerCallback: callback must not be null",
+                    ));
+                };
+                PackageInstallerState::enforce_system_user(
+                    "registerCallback",
+                    caller_uid,
+                    user_id,
+                )?;
+                let key = InstallerCallbackKey {
+                    uid: caller_uid,
+                    pid: caller_pid,
+                    binder: binder.0,
+                };
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if state
+                    .callbacks
+                    .keys()
+                    .any(|existing| existing.binder == binder.0 && existing != &key)
+                {
+                    return Err(ServiceError::android(
+                        EX_SECURITY,
+                        "registerCallback: callback binder belongs to a different caller",
+                    ));
+                }
+                if state.callbacks.insert(key, user_id).is_none() {
+                    state.retained.push(binder);
+                }
+                reply.reset();
+                write_no_exception(reply);
+                Ok(true)
+            }
+            TX_UNREGISTER_CALLBACK => {
+                let callback = data
+                    .read_strong_binder()
+                    .map_err(bad("unregisterCallback"))?;
+                let Some(binder) = callback.filter(|id| !id.is_null()) else {
+                    return Err(ServiceError::android(
+                        EX_NULL_POINTER,
+                        "unregisterCallback: callback must not be null",
+                    ));
+                };
+                let key = InstallerCallbackKey {
+                    uid: caller_uid,
+                    pid: caller_pid,
+                    binder: binder.0,
+                };
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if state.callbacks.remove(&key).is_some() {
+                    state.released.push(binder);
+                }
+                reply.reset();
+                write_no_exception(reply);
+                Ok(true)
+            }
+            TX_UNINSTALL => {
+                let vp_present = data.read_int32().map_err(bad("uninstall"))?;
+                if vp_present == 0 {
+                    return Err(ServiceError::android(
+                        EX_NULL_POINTER,
+                        "uninstall: versionedPackage must not be null",
+                    ));
+                }
+                let target_pkg = data
+                    .read_string8()
+                    .map_err(bad("uninstall"))?
+                    .unwrap_or_default();
+                let target_version = data.read_int64().map_err(bad("uninstall"))?;
+                let caller_pkg = data.read_string16().map_err(bad("uninstall"))?;
+                let flags = data.read_int32().map_err(bad("uninstall"))?;
+                let status_present = data.read_int32().map_err(bad("uninstall"))?;
+                let status_receiver = if status_present != 0 {
+                    data.read_strong_binder()
+                        .map_err(bad("uninstall"))?
+                        .filter(|id| !id.is_null())
+                        .map(|id| id.0)
+                } else {
+                    None
+                };
+                let user_id = data.read_int32().map_err(bad("uninstall"))?;
+                PackageInstallerState::enforce_system_user("uninstall", caller_uid, user_id)?;
+                if target_pkg.is_empty() {
+                    return Err(ServiceError::android(
+                        EX_ILLEGAL_ARGUMENT,
+                        "uninstall: package name must not be empty",
+                    ));
+                }
+
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !PackageInstallerState::is_privileged_uid(caller_uid) {
+                    let _ = state.check_package_belongs_to_uid(
+                        "uninstall",
+                        caller_uid,
+                        caller_pkg.as_deref(),
+                    )?;
+                }
+
+                if state.has_uid_permission(caller_uid, PERMISSION_DELETE_PACKAGES) {
+                    state.perform_uninstall(&target_pkg, target_version, status_receiver);
+                } else {
+                    let target_sdk = {
+                        let pms = state
+                            .pms
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        caller_pkg
+                            .as_deref()
+                            .and_then(|p| pms.lookup(Some(p)))
+                            .map(|r| r.app.target_sdk)
+                            .unwrap_or(34)
+                    };
+                    if target_sdk >= 28
+                        && !state.has_uid_permission(caller_uid, PERMISSION_REQUEST_DELETE_PACKAGES)
+                    {
+                        return Err(ServiceError::android(
+                            EX_SECURITY,
+                            format!(
+                                "uninstall: uid {caller_uid} lacks {PERMISSION_REQUEST_DELETE_PACKAGES}"
+                            ),
+                        ));
+                    }
+                    let Some(installer_pkg) = state.config.installer_app_package.clone() else {
+                        return Err(ServiceError::UnsupportedAndroidApi {
+                            interface: PACKAGE_INSTALLER_DESCRIPTOR.to_string(),
+                            code,
+                            method: "uninstall (user confirmation requires stock PackageInstaller app)"
+                                .to_string(),
+                        });
+                    };
+                    let observer = state.nodes.register(
+                        PACKAGE_DELETE_OBSERVER2_DESCRIPTOR,
+                        Box::new(PackageDeleteObserverObject {
+                            state: Arc::clone(&self.state),
+                            target_package: target_pkg.clone(),
+                            status_receiver,
+                            done: false,
+                        }),
+                    );
+                    let mut confirm = IntentFacts::action(ACTION_UNINSTALL_PACKAGE);
+                    confirm.data = Some(format!("package:{target_pkg}"));
+                    confirm.package = Some(installer_pkg);
+                    confirm.extras.insert(
+                        EXTRA_CALLBACK.to_string(),
+                        Extra::Parcelable(Parcelable::ordered(
+                            UNINSTALL_CALLBACK_CLASS,
+                            vec![Value::Binder(Some(observer))],
+                        )),
+                    );
+                    if flags != 0 {
+                        confirm
+                            .extras
+                            .insert(EXTRA_DELETE_FLAGS.to_string(), Extra::Int(flags));
+                    }
+                    let mut fill_in = IntentFacts::default();
+                    fill_in.extras.insert(
+                        EXTRA_PACKAGE_NAME.to_string(),
+                        Extra::String(target_pkg),
+                    );
+                    fill_in.extras.insert(
+                        EXTRA_STATUS.to_string(),
+                        Extra::Int(STATUS_PENDING_USER_ACTION),
+                    );
+                    fill_in.extras.insert(
+                        EXTRA_INTENT.to_string(),
+                        Extra::Parcelable(confirm.to_parcelable()),
+                    );
+                    state.fire_intent_sender(status_receiver, fill_in);
+                }
+
+                reply.reset();
+                write_no_exception(reply);
+                Ok(true)
+            }
+            TX_SET_PERMISSIONS_RESULT => {
+                let session_id = data.read_int32().map_err(bad("setPermissionsResult"))?;
+                let accepted = data.read_int32().map_err(bad("setPermissionsResult"))? != 0;
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !state.has_uid_permission(caller_uid, PERMISSION_INSTALL_PACKAGES) {
+                    return Err(ServiceError::android(
+                        EX_SECURITY,
+                        format!(
+                            "setPermissionsResult: uid {caller_uid} lacks {PERMISSION_INSTALL_PACKAGES}"
+                        ),
+                    ));
+                }
+                let exists = state
+                    .sessions
+                    .get(&session_id)
+                    .is_some_and(|s| !s.destroyed);
+                if exists {
+                    if accepted {
+                        if let Some(s) = state.sessions.get_mut(&session_id) {
+                            s.permissions_accepted = true;
+                            s.pending_user_action_reason = REASON_UNSPECIFIED;
+                        }
+                        state.execute_commit(session_id)?;
+                    } else {
+                        let pkg = state
+                            .sessions
+                            .get(&session_id)
+                            .and_then(|s| s.resolved_app_package_name().map(str::to_string));
+                        state.fail_session(
+                            session_id,
+                            pkg.as_deref(),
+                            INSTALL_FAILED_ABORTED,
+                            "User rejected permissions",
+                        )?;
+                    }
+                }
+                reply.reset();
+                write_no_exception(reply);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn drain_raw_deliveries(&mut self) -> Vec<PendingDelivery> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain_deliveries()
+    }
+
+    fn drain_retained(&mut self) -> Vec<BinderId> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut state.retained)
+    }
+
+    fn drain_released(&mut self) -> Vec<BinderId> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut state.released)
+    }
+
+    fn release_all_refs(&mut self) -> Vec<BinderId> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let refs: Vec<BinderId> = state
+            .callbacks
+            .keys()
+            .map(|key| BinderId(key.binder))
+            .collect();
+        state.callbacks.clear();
+        state.retained.clear();
+        state.released.clear();
+        refs
+    }
+
+    fn process_died(&mut self, pid: i32) -> Vec<BinderId> {
+        if pid <= 0 {
+            return Vec::new();
+        }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut released = Vec::new();
+        state.callbacks.retain(|key, _| {
+            if key.pid == pid {
+                released.push(BinderId(key.binder));
+                false
+            } else {
+                true
+            }
+        });
+        released
+    }
+}
+
+struct PackageInstallerSessionObject {
+    state: Arc<Mutex<PackageInstallerState>>,
+    session_id: i32,
+    closed: bool,
+}
+
+impl PackageInstallerSessionObject {
+    fn new(state: Arc<Mutex<PackageInstallerState>>, session_id: i32) -> Self {
+        Self {
+            state,
+            session_id,
+            closed: false,
+        }
+    }
+}
+
+impl ServiceObject for PackageInstallerSessionObject {
+    fn call(
+        &mut self,
+        interface: &str,
+        method: &MethodInfo,
+        _args: &[Value],
+    ) -> Result<CallResult> {
+        Err(ServiceError::UnsupportedAndroidApi {
+            interface: interface.to_string(),
+            code: method.code,
+            method: method.name.clone(),
+        })
+    }
+
+    fn finished(&self) -> bool {
+        self.closed
+    }
+
+    fn raw_transact(
+        &mut self,
+        interface: &str,
+        code: u32,
+        data: &mut Parcel,
+        reply: &mut Parcel,
+    ) -> Result<bool> {
+        if interface != PACKAGE_INSTALLER_SESSION_DESCRIPTOR {
+            return Ok(false);
+        }
+        let caller_uid = acos_parcel::calling_uid();
+        let bad = |method: &'static str| {
+            move |err: acos_parcel::ParcelError| ServiceError::BadRequest {
+                interface: PACKAGE_INSTALLER_SESSION_DESCRIPTOR.into(),
+                method: method.into(),
+                detail: err.to_string(),
+            }
+        };
+
+        match code {
+            TX_SESSION_SET_CLIENT_PROGRESS | TX_SESSION_ADD_CLIENT_PROGRESS => {
+                let value = data.read_float().map_err(bad("setClientProgress"))?;
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let maybe_progress = {
+                    let Some(session) = state.sessions.get_mut(&self.session_id) else {
+                        return Err(ServiceError::android(
+                            EX_ILLEGAL_STATE,
+                            "Session does not exist",
+                        ));
+                    };
+                    if session.destroyed {
+                        return Err(ServiceError::android(
+                            EX_ILLEGAL_STATE,
+                            "Session is destroyed",
+                        ));
+                    }
+                    if code == TX_SESSION_SET_CLIENT_PROGRESS {
+                        session.client_progress = value.clamp(0.0, 1.0);
+                    } else {
+                        session.client_progress = (session.client_progress + value).clamp(0.0, 1.0);
+                    }
+                    let next = session.compute_progress();
+                    if (next - session.reported_progress).abs() >= 0.01 {
+                        session.reported_progress = next;
+                        Some(next)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(p) = maybe_progress {
+                    state.emit_callback(
+                        self.session_id,
+                        TX_CALLBACK_ON_SESSION_PROGRESS_CHANGED,
+                        "onSessionProgressChanged",
+                        CallbackPayload::Float(p),
+                    );
+                }
+                reply.reset();
+                write_no_exception(reply);
+                Ok(true)
+            }
+            TX_SESSION_GET_NAMES => {
+                let state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(session) = state.sessions.get(&self.session_id) else {
+                    return Err(ServiceError::android(
+                        EX_ILLEGAL_STATE,
+                        "Session does not exist",
+                    ));
+                };
+                if session.destroyed {
+                    return Err(ServiceError::android(
+                        EX_ILLEGAL_STATE,
+                        "Session is destroyed",
+                    ));
+                }
+                let names: Vec<&str> = session.staged_files.keys().map(String::as_str).collect();
+                reply.reset();
+                write_no_exception(reply);
+                reply.write_int32(names.len() as i32);
+                for name in names {
+                    reply.write_string16(name)?;
+                }
+                Ok(true)
+            }
+            TX_SESSION_OPEN_WRITE => {
+                let name = data
+                    .read_string16()
+                    .map_err(bad("openWrite"))?
+                    .unwrap_or_default();
+                let offset_bytes = data.read_int64().map_err(bad("openWrite"))?;
+                let length_bytes = data.read_int64().map_err(bad("openWrite"))?;
+                validate_stage_name("openWrite", &name)?;
+                if offset_bytes < 0 || length_bytes < -1 {
+                    return Err(ServiceError::android(
+                        EX_ILLEGAL_ARGUMENT,
+                        "openWrite: negative offset or invalid length",
+                    ));
+                }
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let max_bytes = state.config.max_session_bytes;
+                let (file, bytes_counter) = {
+                    let Some(session) = state.sessions.get_mut(&self.session_id) else {
+                        return Err(ServiceError::android(
+                            EX_ILLEGAL_STATE,
+                            "Session does not exist",
+                        ));
+                    };
+                    if session.destroyed || session.sealed {
+                        return Err(ServiceError::android(
+                            EX_SECURITY,
+                            "Session is already sealed or destroyed",
+                        ));
+                    }
+                    if length_bytes > 0
+                        && (offset_bytes as u64).saturating_add(length_bytes as u64) > max_bytes
+                    {
+                        return Err(ServiceError::android(
+                            EX_ILLEGAL_ARGUMENT,
+                            format!("openWrite: length {length_bytes} exceeds cap {max_bytes}"),
+                        ));
+                    }
+                    let path = session.stage_dir.join(&name);
+                    let mut opts = OpenOptions::new();
+                    opts.create(true).write(true);
+                    if offset_bytes == 0 {
+                        opts.truncate(true);
+                    }
+                    let mut file = opts.open(&path).map_err(|e| {
+                        ServiceError::Internal(format!("openWrite {}: {e}", path.display()))
+                    })?;
+                    if offset_bytes > 0 {
+                        file.seek(SeekFrom::Start(offset_bytes as u64)).map_err(|e| {
+                            ServiceError::Internal(format!("openWrite seek: {e}"))
+                        })?;
+                    }
+                    session.staged_files.insert(name.clone(), path);
+                    session.removed_splits.remove(&name);
+                    (file, Arc::clone(&session.bytes_written))
+                };
+
+                let (server_sock, client_sock) = UnixStream::pair().map_err(|e| {
+                    ServiceError::Internal(format!("openWrite socketpair: {e}"))
+                })?;
+                let shutdown_handle = server_sock.try_clone().ok();
+                let closed_flag = Arc::new(AtomicBool::new(false));
+                let error_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+                spawn_file_bridge(
+                    server_sock,
+                    file,
+                    bytes_counter,
+                    max_bytes,
+                    Arc::clone(&closed_flag),
+                    Arc::clone(&error_slot),
+                )?;
+
+                if let Some(session) = state.sessions.get_mut(&self.session_id) {
+                    session.bridges.push(ActiveBridge {
+                        server_shutdown: shutdown_handle,
+                        closed: closed_flag,
+                        error: error_slot,
+                    });
+                }
+
+                reply.reset();
+                write_no_exception(reply);
+                reply.write_int32(1);
+                reply.write_int32(0);
+                reply
+                    .write_dup_file_descriptor(client_sock.as_fd())
+                    .map_err(|e| {
+                        ServiceError::Internal(format!("openWrite write_dup_fd: {e}"))
+                    })?;
+                Ok(true)
+            }
+            TX_SESSION_OPEN_READ => {
+                let name = data
+                    .read_string16()
+                    .map_err(bad("openRead"))?
+                    .unwrap_or_default();
+                validate_stage_name("openRead", &name)?;
+                let state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(session) = state.sessions.get(&self.session_id) else {
+                    return Err(ServiceError::android(
+                        EX_ILLEGAL_STATE,
+                        "Session does not exist",
+                    ));
+                };
+                if session.destroyed {
+                    return Err(ServiceError::android(
+                        EX_ILLEGAL_STATE,
+                        "Session is destroyed",
+                    ));
+                }
+                let Some(path) = session.staged_files.get(&name) else {
+                    return Err(ServiceError::android(
+                        EX_ILLEGAL_ARGUMENT,
+                        format!("openRead: file {name} does not exist"),
+                    ));
+                };
+                let file = File::open(path).map_err(|e| {
+                    ServiceError::android(EX_ILLEGAL_ARGUMENT, format!("openRead {name}: {e}"))
+                })?;
+                reply.reset();
+                write_no_exception(reply);
+                reply.write_int32(1);
+                reply.write_int32(0);
+                reply
+                    .write_dup_file_descriptor(file.as_fd())
+                    .map_err(|e| ServiceError::Internal(format!("openRead write_dup_fd: {e}")))?;
+                Ok(true)
+            }
+            TX_SESSION_WRITE => {
+                let name = data
+                    .read_string16()
+                    .map_err(bad("write"))?
+                    .unwrap_or_default();
+                let offset_bytes = data.read_int64().map_err(bad("write"))?;
+                let length_bytes = data.read_int64().map_err(bad("write"))?;
+                let pfd_present = data.read_int32().map_err(bad("write"))?;
+                if pfd_present == 0 {
+                    return Err(ServiceError::android(
+                        EX_NULL_POINTER,
+                        "write: ParcelFileDescriptor must not be null",
+                    ));
+                }
+                let has_comm = data.read_int32().map_err(bad("write"))?;
+                let raw_fd = data
+                    .read_file_descriptor()
+                    .map_err(bad("write"))?
+                    .ok_or_else(|| {
+                        ServiceError::android(EX_ILLEGAL_ARGUMENT, "write: missing file descriptor")
+                    })?;
+                if has_comm != 0 {
+                    let _ = data.read_file_descriptor();
+                }
+                let owned_fd = data
+                    .borrowed_file_descriptor(raw_fd)
+                    .ok_or_else(|| {
+                        ServiceError::android(EX_ILLEGAL_ARGUMENT, "write: invalid file descriptor")
+                    })?
+                    .try_clone_to_owned()
+                    .map_err(|e| ServiceError::Internal(format!("write dup fd: {e}")))?;
+                let mut src = File::from(owned_fd);
+
+                validate_stage_name("write", &name)?;
+                if offset_bytes < 0 || length_bytes < -1 {
+                    return Err(ServiceError::android(
+                        EX_ILLEGAL_ARGUMENT,
+                        "write: negative offset or invalid length",
+                    ));
+                }
+
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let max_bytes = state.config.max_session_bytes;
+                let Some(session) = state.sessions.get_mut(&self.session_id) else {
+                    return Err(ServiceError::android(
+                        EX_ILLEGAL_STATE,
+                        "Session does not exist",
+                    ));
+                };
+                if session.destroyed || session.sealed {
+                    return Err(ServiceError::android(
+                        EX_SECURITY,
+                        "Session is already sealed or destroyed",
+                    ));
+                }
+                let path = session.stage_dir.join(&name);
+                let mut opts = OpenOptions::new();
+                opts.create(true).write(true);
+                if offset_bytes == 0 {
+                    opts.truncate(true);
+                }
+                let mut dst = opts.open(&path).map_err(|e| {
+                    ServiceError::Internal(format!("write open {}: {e}", path.display()))
+                })?;
+                if offset_bytes > 0 {
+                    dst.seek(SeekFrom::Start(offset_bytes as u64))
+                        .map_err(|e| ServiceError::Internal(format!("write seek: {e}")))?;
+                }
+                let mut remaining = if length_bytes >= 0 {
+                    Some(length_bytes as u64)
+                } else {
+                    None
+                };
+                let mut buf = [0u8; 64 * 1024];
+                loop {
+                    let to_read = match remaining {
+                        Some(0) => break,
+                        Some(rem) => (rem as usize).min(buf.len()),
+                        None => buf.len(),
+                    };
+                    let n = src.read(&mut buf[..to_read]).map_err(|e| {
+                        ServiceError::Internal(format!("write read source: {e}"))
+                    })?;
+                    if n == 0 {
+                        break;
+                    }
+                    let new_total = session
+                        .bytes_written
+                        .fetch_add(n as u64, Ordering::AcqRel)
+                        .saturating_add(n as u64);
+                    if new_total > max_bytes {
+                        let _ = fs::remove_file(&path);
+                        return Err(ServiceError::android(
+                            EX_ILLEGAL_ARGUMENT,
+                            format!("write: session exceeded cap of {max_bytes} bytes"),
+                        ));
+                    }
+                    dst.write_all(&buf[..n])
+                        .map_err(|e| ServiceError::Internal(format!("write dst: {e}")))?;
+                    if let Some(rem) = remaining.as_mut() {
+                        *rem -= n as u64;
+                    }
+                }
+                let _ = dst.sync_data();
+                session.staged_files.insert(name.clone(), path);
+                session.removed_splits.remove(&name);
+
+                reply.reset();
+                write_no_exception(reply);
+                Ok(true)
+            }
+            TX_SESSION_REMOVE_SPLIT => {
+                let split_name = data
+                    .read_string16()
+                    .map_err(bad("removeSplit"))?
+                    .unwrap_or_default();
+                validate_stage_name("removeSplit", &split_name)?;
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(session) = state.sessions.get_mut(&self.session_id) else {
+                    return Err(ServiceError::android(
+                        EX_ILLEGAL_STATE,
+                        "Session does not exist",
+                    ));
+                };
+                if session.destroyed || session.sealed {
+                    return Err(ServiceError::android(
+                        EX_SECURITY,
+                        "Session is already sealed or destroyed",
+                    ));
+                }
+                if let Some(removed_path) = session.staged_files.remove(&split_name) {
+                    let _ = fs::remove_file(removed_path);
+                }
+                session.removed_splits.insert(split_name);
+                reply.reset();
+                write_no_exception(reply);
+                Ok(true)
+            }
+            TX_SESSION_CLOSE => {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let became_inactive = if let Some(session) = state.sessions.get_mut(&self.session_id)
+                {
+                    if session.open_handles > 0 {
+                        session.open_handles -= 1;
+                    }
+                    session.open_handles == 0 && !session.destroyed
+                } else {
+                    false
+                };
+                if became_inactive {
+                    state.emit_callback(
+                        self.session_id,
+                        TX_CALLBACK_ON_SESSION_ACTIVE_CHANGED,
+                        "onSessionActiveChanged",
+                        CallbackPayload::Bool(false),
+                    );
+                }
+                self.closed = true;
+                reply.reset();
+                write_no_exception(reply);
+                Ok(true)
+            }
+            TX_SESSION_COMMIT => {
+                let sender_present = data.read_int32().map_err(bad("commit"))?;
+                let status_receiver = if sender_present != 0 {
+                    data.read_strong_binder()
+                        .map_err(bad("commit"))?
+                        .filter(|id| !id.is_null())
+                        .map(|id| id.0)
+                } else {
+                    None
+                };
+                let _for_transfer = data.read_int32().map_err(bad("commit"))? != 0;
+                if status_receiver.is_none() {
+                    return Err(ServiceError::android(
+                        EX_NULL_POINTER,
+                        "commit: statusReceiver must not be null",
+                    ));
+                }
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                {
+                    let Some(session) = state.sessions.get_mut(&self.session_id) else {
+                        return Err(ServiceError::android(
+                            EX_ILLEGAL_STATE,
+                            "Session does not exist",
+                        ));
+                    };
+                    if session.destroyed {
+                        return Err(ServiceError::android(
+                            EX_ILLEGAL_STATE,
+                            "Session is destroyed",
+                        ));
+                    }
+                    if session.committed {
+                        return Err(ServiceError::android(
+                            EX_SECURITY,
+                            "Session is already committed",
+                        ));
+                    }
+                    if session.has_open_bridges() {
+                        return Err(ServiceError::android(
+                            EX_SECURITY,
+                            "Files still open",
+                        ));
+                    }
+                    session.sealed = true;
+                    session.committed = true;
+                    session.status_receiver = status_receiver;
+                    if session.open_handles > 0 {
+                        session.open_handles -= 1;
+                    }
+                }
+                state.execute_commit(self.session_id)?;
+                self.closed = true;
+                reply.reset();
+                write_no_exception(reply);
+                Ok(true)
+            }
+            TX_SESSION_ABANDON => {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.abandon_session_inner(caller_uid, self.session_id)?;
+                self.closed = true;
+                reply.reset();
+                write_no_exception(reply);
+                Ok(true)
+            }
+            TX_SESSION_SEAL => {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(session) = state.sessions.get_mut(&self.session_id) else {
+                    return Err(ServiceError::android(
+                        EX_ILLEGAL_STATE,
+                        "Session does not exist",
+                    ));
+                };
+                if session.destroyed {
+                    return Err(ServiceError::android(
+                        EX_ILLEGAL_STATE,
+                        "Session is destroyed",
+                    ));
+                }
+                if session.has_open_bridges() {
+                    return Err(ServiceError::android(EX_SECURITY, "Files still open"));
+                }
+                session.sealed = true;
+                reply.reset();
+                write_no_exception(reply);
+                Ok(true)
+            }
+            TX_SESSION_FETCH_PACKAGE_NAMES => {
+                let state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(session) = state.sessions.get(&self.session_id) else {
+                    return Err(ServiceError::android(
+                        EX_ILLEGAL_STATE,
+                        "Session does not exist",
+                    ));
+                };
+                let pkg = session.resolved_app_package_name().map(str::to_string);
+                reply.reset();
+                write_no_exception(reply);
+                match pkg {
+                    Some(p) => {
+                        reply.write_int32(1);
+                        reply.write_string16(&p)?;
+                    }
+                    None => reply.write_int32(0),
+                }
+                Ok(true)
+            }
+            TX_SESSION_IS_MULTI_PACKAGE => {
+                let state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let is_multi = state
+                    .sessions
+                    .get(&self.session_id)
+                    .is_some_and(|s| s.params.is_multi_package);
+                reply.reset();
+                write_no_exception(reply);
+                reply.write_int32(i32::from(is_multi));
+                Ok(true)
+            }
+            TX_SESSION_GET_CHILD_SESSION_IDS => {
+                reply.reset();
+                write_no_exception(reply);
+                reply.write_int32(0);
+                Ok(true)
+            }
+            TX_SESSION_GET_PARENT_SESSION_ID => {
+                reply.reset();
+                write_no_exception(reply);
+                reply.write_int32(INVALID_SESSION_ID);
+                Ok(true)
+            }
+            TX_SESSION_IS_STAGED => {
+                let state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let is_staged = state
+                    .sessions
+                    .get(&self.session_id)
+                    .is_some_and(|s| s.params.is_staged);
+                reply.reset();
+                write_no_exception(reply);
+                reply.write_int32(i32::from(is_staged));
+                Ok(true)
+            }
+            TX_SESSION_GET_INSTALL_FLAGS => {
+                let state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let flags = state
+                    .sessions
+                    .get(&self.session_id)
+                    .map(|s| s.params.install_flags)
+                    .unwrap_or(0);
+                reply.reset();
+                write_no_exception(reply);
+                reply.write_int32(flags);
+                Ok(true)
+            }
+            TX_SESSION_IS_APP_ENABLED_PERSISTENT => {
+                let state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let persistent = state
+                    .sessions
+                    .get(&self.session_id)
+                    .is_some_and(|s| s.params.application_enabled_setting_persistent);
+                reply.reset();
+                write_no_exception(reply);
+                reply.write_int32(i32::from(persistent));
+                Ok(true)
+            }
+            TX_SESSION_IS_REQUEST_UPDATE_OWNERSHIP => {
+                reply.reset();
+                write_no_exception(reply);
+                reply.write_int32(0);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn drain_raw_deliveries(&mut self) -> Vec<PendingDelivery> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain_deliveries()
+    }
+}
+
+struct PackageDeleteObserverObject {
+    state: Arc<Mutex<PackageInstallerState>>,
+    target_package: String,
+    status_receiver: Option<u64>,
+    done: bool,
+}
+
+impl ServiceObject for PackageDeleteObserverObject {
+    fn call(
+        &mut self,
+        interface: &str,
+        method: &MethodInfo,
+        _args: &[Value],
+    ) -> Result<CallResult> {
+        Err(ServiceError::UnsupportedAndroidApi {
+            interface: interface.to_string(),
+            code: method.code,
+            method: method.name.clone(),
+        })
+    }
+
+    fn finished(&self) -> bool {
+        self.done
+    }
+
+    fn raw_transact(
+        &mut self,
+        interface: &str,
+        code: u32,
+        data: &mut Parcel,
+        reply: &mut Parcel,
+    ) -> Result<bool> {
+        if interface != PACKAGE_DELETE_OBSERVER2_DESCRIPTOR {
+            return Ok(false);
+        }
+        let bad = |method: &'static str| {
+            move |err: acos_parcel::ParcelError| ServiceError::BadRequest {
+                interface: PACKAGE_DELETE_OBSERVER2_DESCRIPTOR.into(),
+                method: method.into(),
+                detail: err.to_string(),
+            }
+        };
+        match code {
+            TX_DELETE_OBSERVER_ON_USER_ACTION_REQUIRED => {
+                let present = data.read_int32().map_err(bad("onUserActionRequired"))?;
+                if present != 0 {
+                    let intent_parcelable =
+                        parcelable::read_payload("android.content.Intent", data)?;
+                    let mut fill_in = IntentFacts::default();
+                    fill_in.extras.insert(
+                        EXTRA_PACKAGE_NAME.to_string(),
+                        Extra::String(self.target_package.clone()),
+                    );
+                    fill_in.extras.insert(
+                        EXTRA_STATUS.to_string(),
+                        Extra::Int(STATUS_PENDING_USER_ACTION),
+                    );
+                    fill_in.extras.insert(
+                        EXTRA_INTENT.to_string(),
+                        Extra::Parcelable(intent_parcelable),
+                    );
+                    let state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.fire_intent_sender(self.status_receiver, fill_in);
+                }
+                reply.reset();
+                write_no_exception(reply);
+                Ok(true)
+            }
+            TX_DELETE_OBSERVER_ON_PACKAGE_DELETED => {
+                let pkg = data
+                    .read_string16()
+                    .map_err(bad("onPackageDeleted"))?
+                    .unwrap_or_else(|| self.target_package.clone());
+                let return_code = data.read_int32().map_err(bad("onPackageDeleted"))?;
+                let msg = data
+                    .read_string16()
+                    .map_err(bad("onPackageDeleted"))?
+                    .unwrap_or_default();
+                let state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.send_delete_status(self.status_receiver, &pkg, return_code, &msg);
+                self.done = true;
+                reply.reset();
+                write_no_exception(reply);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn drain_raw_deliveries(&mut self) -> Vec<PendingDelivery> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain_deliveries()
+    }
+}
+
+fn spawn_file_bridge(
+    mut sock: UnixStream,
+    mut file: File,
+    bytes_written: Arc<AtomicU64>,
+    max_bytes: u64,
+    closed: Arc<AtomicBool>,
+    error_slot: Arc<Mutex<Option<String>>>,
+) -> Result<()> {
+    std::thread::Builder::new()
+        .name("acos-filebridge".to_string())
+        .spawn(move || {
+            let mut header = [0u8; 8];
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                if sock.read_exact(&mut header).is_err() {
+                    break;
+                }
+                let cmd = i32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+                let arg = i32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+                match cmd {
+                    FILE_BRIDGE_CMD_WRITE => {
+                        if arg < 0 {
+                            *error_slot
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                Some("FileBridge negative write length".to_string());
+                            break;
+                        }
+                        let mut remaining = arg as usize;
+                        let new_total = bytes_written
+                            .fetch_add(remaining as u64, Ordering::AcqRel)
+                            .saturating_add(remaining as u64);
+                        if new_total > max_bytes {
+                            *error_slot
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(
+                                format!("Session write exceeded cap of {max_bytes} bytes"),
+                            );
+                            break;
+                        }
+                        let mut failed = false;
+                        while remaining > 0 {
+                            let chunk = remaining.min(buf.len());
+                            if let Err(e) = sock.read_exact(&mut buf[..chunk]) {
+                                *error_slot
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                    Some(format!("FileBridge read error: {e}"));
+                                failed = true;
+                                break;
+                            }
+                            if let Err(e) = file.write_all(&buf[..chunk]) {
+                                *error_slot
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                    Some(format!("FileBridge write error: {e}"));
+                                failed = true;
+                                break;
+                            }
+                            remaining -= chunk;
+                        }
+                        if failed {
+                            break;
+                        }
+                    }
+                    FILE_BRIDGE_CMD_FSYNC => {
+                        if let Err(e) = file.sync_data() {
+                            *error_slot
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                Some(format!("FileBridge fsync error: {e}"));
+                            break;
+                        }
+                        if sock.write_all(&header).is_err() {
+                            break;
+                        }
+                    }
+                    FILE_BRIDGE_CMD_CLOSE => {
+                        let _ = file.sync_all();
+                        closed.store(true, Ordering::Release);
+                        let _ = sock.write_all(&header);
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            closed.store(true, Ordering::Release);
+        })
+        .map_err(|e| ServiceError::Internal(format!("spawn FileBridge thread: {e}")))?;
+    Ok(())
+}
+
+fn validate_stage_name(method: &str, name: &str) -> Result<()> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name.contains("..")
+    {
+        return Err(ServiceError::android(
+            EX_ILLEGAL_ARGUMENT,
+            format!("{method}: invalid file name '{name}'"),
+        ));
+    }
+    Ok(())
+}
+
+fn certificates_equal(a: &[Vec<u8>], b: &[Vec<u8>]) -> bool {
+    if a.is_empty() || a.len() != b.len() {
+        return false;
+    }
+    let set_a: BTreeSet<&[u8]> = a.iter().map(Vec::as_slice).collect();
+    let set_b: BTreeSet<&[u8]> = b.iter().map(Vec::as_slice).collect();
+    set_a == set_b
+}
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn install_status_to_public(status: i32) -> i32 {
+    match status {
+        INSTALL_SUCCEEDED => STATUS_SUCCESS,
+        INSTALL_FAILED_INSUFFICIENT_STORAGE => STATUS_FAILURE_STORAGE,
+        INSTALL_FAILED_UPDATE_INCOMPATIBLE => STATUS_FAILURE_CONFLICT,
+        INSTALL_FAILED_ABORTED => STATUS_FAILURE_ABORTED,
+        INSTALL_FAILED_INVALID_APK
+        | INSTALL_FAILED_VERSION_DOWNGRADE
+        | INSTALL_PARSE_FAILED_NOT_APK
+        | INSTALL_PARSE_FAILED_NO_CERTIFICATES
+        | INSTALL_PARSE_FAILED_INCONSISTENT_CERTIFICATES
+        | INSTALL_FAILED_WRONG_INSTALLED_VERSION => STATUS_FAILURE_INVALID,
+        _ => STATUS_FAILURE,
+    }
+}
+
+fn format_install_status_message(status: i32, detail: &str) -> String {
+    let code = match status {
+        INSTALL_SUCCEEDED => "INSTALL_SUCCEEDED",
+        INSTALL_FAILED_INVALID_APK => "INSTALL_FAILED_INVALID_APK",
+        INSTALL_FAILED_INSUFFICIENT_STORAGE => "INSTALL_FAILED_INSUFFICIENT_STORAGE",
+        INSTALL_FAILED_UPDATE_INCOMPATIBLE => "INSTALL_FAILED_UPDATE_INCOMPATIBLE",
+        INSTALL_FAILED_VERSION_DOWNGRADE => "INSTALL_FAILED_VERSION_DOWNGRADE",
+        INSTALL_PARSE_FAILED_NOT_APK => "INSTALL_PARSE_FAILED_NOT_APK",
+        INSTALL_PARSE_FAILED_NO_CERTIFICATES => "INSTALL_PARSE_FAILED_NO_CERTIFICATES",
+        INSTALL_PARSE_FAILED_INCONSISTENT_CERTIFICATES => {
+            "INSTALL_PARSE_FAILED_INCONSISTENT_CERTIFICATES"
+        }
+        INSTALL_FAILED_ABORTED => "INSTALL_FAILED_ABORTED",
+        INSTALL_FAILED_WRONG_INSTALLED_VERSION => "INSTALL_FAILED_WRONG_INSTALLED_VERSION",
+        _ => "INSTALL_FAILED_INTERNAL_ERROR",
+    };
+    if detail.is_empty() {
+        code.to_string()
+    } else {
+        format!("{code}: {detail}")
+    }
+}
+
+fn delete_status_to_public(status: i32) -> i32 {
+    match status {
+        DELETE_SUCCEEDED => STATUS_SUCCESS,
+        DELETE_FAILED_ABORTED => STATUS_FAILURE_ABORTED,
+        -4..=-2 => STATUS_FAILURE_BLOCKED,
+        _ => STATUS_FAILURE,
+    }
+}
+
+fn format_delete_status_message(status: i32, detail: &str) -> String {
+    let code = match status {
+        DELETE_SUCCEEDED => "DELETE_SUCCEEDED",
+        DELETE_FAILED_ABORTED => "DELETE_FAILED_ABORTED",
+        _ => "DELETE_FAILED_INTERNAL_ERROR",
+    };
+    if detail.is_empty() {
+        code.to_string()
+    } else {
+        format!("{code}: {detail}")
+    }
+}
+
+fn write_opt_str16(parcel: &mut Parcel, value: Option<&str>) -> Result<()> {
+    match value {
+        Some(s) => parcel.write_string16(s)?,
+        None => parcel.write_int32(-1),
+    }
+    Ok(())
+}
+
+fn read_named_parcelable_opt(parcel: &mut Parcel) -> Result<Parcelable> {
+    let class = parcel.read_string16()?;
+    let Some(class) = class else {
+        return Ok(Parcelable::Null);
+    };
+    if class == "android.content.pm.DataLoaderParamsParcel" {
+        let start = parcel.data_position();
+        let size = parcel.read_int32()? as usize;
+        if size < 4 {
+            return Err(ServiceError::BadRequest {
+                interface: PACKAGE_INSTALLER_DESCRIPTOR.into(),
+                method: "createSession".into(),
+                detail: "invalid DataLoaderParamsParcel size".into(),
+            });
+        }
+        let target = start.saturating_add(size);
+        if target > parcel.data_size() {
+            return Err(ServiceError::BadRequest {
+                interface: PACKAGE_INSTALLER_DESCRIPTOR.into(),
+                method: "createSession".into(),
+                detail: "truncated DataLoaderParamsParcel".into(),
+            });
+        }
+        parcel.set_data_position(target);
+        return Ok(Parcelable::Null);
+    }
+    parcelable::read_payload(&class, parcel)
+}
+
+fn write_named_parcelable_opt(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
+    match value {
+        Parcelable::Null => {
+            parcel.write_int32(-1);
+            Ok(())
+        }
+        Parcelable::Ordered { class, .. } => {
+            parcel.write_string16(class)?;
+            parcelable::write_payload(parcel, value)
+        }
+        Parcelable::Opaque { body, .. } => {
+            parcel.write_raw_bytes(body);
+            Ok(())
+        }
+        Parcelable::Fd(_) => {
+            parcel.write_int32(-1);
+            Ok(())
+        }
+    }
+}
+
+fn read_permission_states_map(parcel: &mut Parcel) -> Result<BTreeMap<String, i32>> {
+    let mut out = BTreeMap::new();
+    let count = parcel.read_int32()?;
+    if count <= 0 {
+        return Ok(out);
+    }
+    for _ in 0..count {
+        let key_tag = parcel.read_int32()?;
+        let key = if key_tag == 0 {
+            parcel.read_string16()?
+        } else if key_tag == -1 {
+            None
+        } else {
+            return Err(ServiceError::BadRequest {
+                interface: PACKAGE_INSTALLER_DESCRIPTOR.into(),
+                method: "createSession".into(),
+                detail: format!("unexpected permissionStates key tag {key_tag}"),
+            });
+        };
+        let val_tag = parcel.read_int32()?;
+        let val = if val_tag == 1 {
+            parcel.read_int32()?
+        } else if val_tag == -1 {
+            0
+        } else {
+            return Err(ServiceError::BadRequest {
+                interface: PACKAGE_INSTALLER_DESCRIPTOR.into(),
+                method: "createSession".into(),
+                detail: format!("unexpected permissionStates value tag {val_tag}"),
+            });
+        };
+        if let Some(k) = key {
+            out.insert(k, val);
+        }
+    }
+    Ok(out)
+}
+
+fn read_string_list_opt(parcel: &mut Parcel) -> Result<Option<Vec<String>>> {
+    let count = parcel.read_int32()?;
+    if count < 0 {
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        if let Some(s) = parcel.read_string16()? {
+            out.push(s);
+        }
+    }
+    Ok(Some(out))
+}
+
+fn read_session_params(parcel: &mut Parcel) -> Result<SessionParamsData> {
+    let bad = |err: acos_parcel::ParcelError| ServiceError::BadRequest {
+        interface: PACKAGE_INSTALLER_DESCRIPTOR.into(),
+        method: "createSession".into(),
+        detail: err.to_string(),
+    };
+    let mode = parcel.read_int32().map_err(bad)?;
+    let install_flags = parcel.read_int32().map_err(bad)?;
+    let install_location = parcel.read_int32().map_err(bad)?;
+    let install_reason = parcel.read_int32().map_err(bad)?;
+    let install_scenario = parcel.read_int32().map_err(bad)?;
+    let size_bytes = parcel.read_int64().map_err(bad)?;
+    let app_package_name = parcel.read_string16().map_err(bad)?;
+    let app_icon = read_named_parcelable_opt(parcel)?;
+    let app_label = parcel.read_string16().map_err(bad)?;
+    let originating_uri = read_named_parcelable_opt(parcel)?;
+    let originating_uid = parcel.read_int32().map_err(bad)?;
+    let referrer_uri = read_named_parcelable_opt(parcel)?;
+    let abi_override = parcel.read_string16().map_err(bad)?;
+    let volume_uuid = parcel.read_string16().map_err(bad)?;
+    let permission_states = read_permission_states_map(parcel)?;
+    let whitelisted_restricted_permissions = read_string_list_opt(parcel)?;
+    let auto_revoke_permissions_mode = parcel.read_int32().map_err(bad)?;
+    let installer_package_name = parcel.read_string16().map_err(bad)?;
+    let is_multi_package = parcel.read_int32().map_err(bad)? != 0;
+    let is_staged = parcel.read_int32().map_err(bad)? != 0;
+    let force_queryable_override = parcel.read_int32().map_err(bad)? != 0;
+    let required_installed_version_code = parcel.read_int64().map_err(bad)?;
+    let _data_loader_params = read_named_parcelable_opt(parcel)?;
+    let rollback_data_policy = parcel.read_int32().map_err(bad)?;
+    let require_user_action = parcel.read_int32().map_err(bad)?;
+    let package_source = parcel.read_int32().map_err(bad)?;
+    let application_enabled_setting_persistent = parcel.read_int32().map_err(bad)? != 0;
+
+    Ok(SessionParamsData {
+        mode,
+        install_flags,
+        install_location,
+        install_reason,
+        install_scenario,
+        size_bytes,
+        app_package_name,
+        app_icon,
+        app_label,
+        originating_uri,
+        originating_uid,
+        referrer_uri,
+        _abi_override: abi_override,
+        _volume_uuid: volume_uuid,
+        permission_states,
+        whitelisted_restricted_permissions,
+        auto_revoke_permissions_mode,
+        installer_package_name,
+        is_multi_package,
+        is_staged,
+        force_queryable_override,
+        required_installed_version_code,
+        rollback_data_policy,
+        require_user_action,
+        package_source,
+        application_enabled_setting_persistent,
+    })
+}

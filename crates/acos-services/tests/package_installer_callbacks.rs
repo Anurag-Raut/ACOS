@@ -19,13 +19,6 @@ use acos_services::{ServiceError, ServiceHost};
 const IPACKAGE_MANAGER: &str = "android.content.pm.IPackageManager";
 const IPACKAGE_INSTALLER: &str = "android.content.pm.IPackageInstaller";
 const CODE_GET_PACKAGE_INSTALLER: u32 = 133;
-const CODE_CREATE_SESSION: u32 = 1;
-const CODE_UPDATE_SESSION_APP_ICON: u32 = 2;
-const CODE_UPDATE_SESSION_APP_LABEL: u32 = 3;
-const CODE_ABANDON_SESSION: u32 = 4;
-const CODE_OPEN_SESSION: u32 = 5;
-const CODE_GET_SESSION_INFO: u32 = 6;
-const CODE_GET_ALL_SESSIONS: u32 = 7;
 const CODE_GET_MY_SESSIONS: u32 = 8;
 const CODE_GET_STAGED_SESSIONS: u32 = 9;
 const CODE_REGISTER_CALLBACK: u32 = 10;
@@ -358,14 +351,12 @@ fn mutations_and_unhandled_codes_remain_unsupported() {
     let _caller = CallingGuard::enter(FIXTURE_UID as u32, 2);
 
     for code in [
-        CODE_CREATE_SESSION,
-        CODE_UPDATE_SESSION_APP_ICON,
-        CODE_UPDATE_SESSION_APP_LABEL,
-        CODE_ABANDON_SESSION,
-        CODE_OPEN_SESSION,
-        CODE_GET_SESSION_INFO,
-        CODE_GET_ALL_SESSIONS,
         CODE_GET_STAGED_SESSIONS,
+        13,
+        14,
+        16,
+        21,
+        22,
     ] {
         let mut data = request(IPACKAGE_INSTALLER, |_| {});
         let mut reply = Parcel::new();

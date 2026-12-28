@@ -4467,6 +4467,7 @@
                     share_identity: false,
                     required_permissions: &[],
                     result_extras: Some(&initial),
+                    allowed_uids: None,
                 },
             )
             .expect("ordered broadcast");
@@ -5430,6 +5431,7 @@
                         share_identity: false,
                         required_permissions: &[],
                         result_extras: Some(&initial),
+                        allowed_uids: None,
                     },
                 )
                 .expect("chain ordered"),

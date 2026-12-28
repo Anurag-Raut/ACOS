@@ -6024,6 +6024,7 @@ impl AmsState {
                             share_identity: options.share_identity,
                             required_permissions: &required,
                             result_extras: None,
+                            allowed_uids: None,
                         },
                     )
                 }
@@ -8197,6 +8198,7 @@ pub fn dispatch_with_caller(
                     share_identity,
                     required_permissions: &required_permissions,
                     result_extras: result_extras.as_ref(),
+                    allowed_uids: None,
                 },
             )?;
             vec![Value::Int(count)]

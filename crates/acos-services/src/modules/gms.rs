@@ -746,6 +746,46 @@ fn verify_apk_v2_signature(bytes: &[u8]) -> std::result::Result<Vec<u8>, String>
     Ok(leaf_cert.to_vec())
 }
 
+fn rsa_pkcs1_sha512_verify(
+    spki: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> std::result::Result<(), String> {
+    use sha2::Sha512;
+    const DIGEST_INFO_PREFIX: &[u8] = &[
+        0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03,
+        0x05, 0x00, 0x04, 0x40,
+    ];
+    let (modulus, exponent) = parse_rsa_spki(spki)?;
+    let key_len = limbs_byte_len(&modulus);
+    if key_len < 64 || signature.len() != key_len {
+        return Err("RSA signature length does not match the public key".to_string());
+    }
+    let signature_limbs = limbs_from_be(signature);
+    if signature_limbs.len() > modulus.len()
+        || limbs_cmp(&signature_limbs, &modulus) != Ordering::Less
+    {
+        return Err("RSA signature is not a valid residue".to_string());
+    }
+    let recovered = limbs_pow_mod(&signature_limbs, &exponent, &modulus);
+    let recovered_bytes = limbs_to_be(&recovered, key_len);
+    let digest = Sha512::digest(message);
+    let mut expected = Vec::with_capacity(key_len);
+    expected.push(0x00);
+    expected.push(0x01);
+    let padding_len = key_len
+        .checked_sub(3 + DIGEST_INFO_PREFIX.len() + digest.len())
+        .ok_or_else(|| "RSA key is too short for SHA-512 PKCS#1 v1.5".to_string())?;
+    expected.extend(std::iter::repeat_n(0xff, padding_len));
+    expected.push(0x00);
+    expected.extend_from_slice(DIGEST_INFO_PREFIX);
+    expected.extend_from_slice(&digest);
+    if recovered_bytes != expected {
+        return Err("RSA signature did not verify".to_string());
+    }
+    Ok(())
+}
+
 fn chunk_digest_sha512(sections: &[&[u8]]) -> [u8; 64] {
     use sha2::Sha512;
     const CHUNK_SIZE: usize = 1024 * 1024;
@@ -909,21 +949,29 @@ pub(crate) fn verify_apk_signature(apk: &Apk) -> std::result::Result<(), String>
         }
 
         let mut sig_pos = 0;
-        let mut sig_count = 0usize;
+        let mut verified_sig = false;
         while sig_pos < signatures.len() {
             let record = read_lp(signatures, &mut sig_pos)?;
             let mut rp = 0;
             let algorithm = read_u32_le(record, rp)?;
             rp += 4;
             let sig_bytes = read_lp(record, &mut rp)?;
-            sig_count += 1;
-            if algorithm == SIG_RSA_PKCS1_SHA256 {
-                rsa_pkcs1_sha256_verify(public_key, signed_data, sig_bytes)
-                    .map_err(|e| format!("APK signature did not verify: {e}"))?;
+            match algorithm {
+                SIG_RSA_PKCS1_SHA256 => {
+                    rsa_pkcs1_sha256_verify(public_key, signed_data, sig_bytes)
+                        .map_err(|e| format!("APK signature did not verify: {e}"))?;
+                    verified_sig = true;
+                }
+                SIG_RSA_PKCS1_SHA512 => {
+                    rsa_pkcs1_sha512_verify(public_key, signed_data, sig_bytes)
+                        .map_err(|e| format!("APK signature did not verify: {e}"))?;
+                    verified_sig = true;
+                }
+                _ => {}
             }
         }
-        if sig_count == 0 {
-            return Err("APK signer has no signatures".to_string());
+        if !verified_sig {
+            return Err("APK signer has no verifiable signature".to_string());
         }
 
         let mut dpos = 0;
