@@ -87,8 +87,6 @@ pub const NO_IN_FLIGHT_REPEATING_FRAMES: i64 = -1;
 
 /// Default frame interval for repeating requests (30 fps = 33.333 ms).
 pub const FRAME_DURATION_NS: i64 = 33_333_333;
-/// Initial deterministic sensor timestamp (1 s).
-pub const INITIAL_TIMESTAMP_NS: i64 = 1_000_000_000;
 
 /// `ICameraService.CAMERA_TYPE_BACKWARD_COMPATIBLE`.
 pub const CAMERA_TYPE_BACKWARD_COMPATIBLE: i32 = 0;
@@ -1435,6 +1433,7 @@ struct CameraDeviceUser {
     streams: BTreeMap<i32, ConfiguredStream>,
     next_request_id: i32,
     next_frame_number: i64,
+    last_timestamp_ns: i64,
     last_completed_regular_frame: i64,
     repeating: Option<RepeatingRequest>,
     audio_restriction: i32,
@@ -1466,6 +1465,7 @@ impl CameraDeviceUser {
             streams: BTreeMap::new(),
             next_request_id: 1,
             next_frame_number: 0,
+            last_timestamp_ns: 0,
             last_completed_regular_frame: NO_IN_FLIGHT_REPEATING_FRAMES,
             repeating: None,
             audio_restriction: 0,
@@ -1656,7 +1656,10 @@ impl CameraDeviceUser {
     ) -> i64 {
         let frame_number = self.next_frame_number;
         self.next_frame_number += 1;
-        let timestamp_ns = INITIAL_TIMESTAMP_NS + frame_number * FRAME_DURATION_NS;
+        let ts = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+        let now_ns = ts.tv_sec as i64 * 1_000_000_000 + ts.tv_nsec as i64;
+        let timestamp_ns = now_ns.max(self.last_timestamp_ns + 1);
+        self.last_timestamp_ns = timestamp_ns;
         let prev_completed = self.last_completed_regular_frame;
 
         let targets = self.resolve_target_streams(req);
