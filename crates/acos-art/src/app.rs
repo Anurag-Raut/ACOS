@@ -1580,7 +1580,7 @@ pub fn build_media_shim(root: &ArtRoot, dir: &Path) -> Result<PathBuf> {
         "_LIBCPP_ABI_NAMESPACE __1",
     );
     let key = crate::build_cache::digest(&[
-        b"acos-art/media-shim/v2",
+        b"acos-art/media-shim/v3",
         MEDIA_SHIM_SOURCE.as_bytes(),
         patched_site.as_bytes(),
         crate::build_cache::file_id(&clangxx).as_bytes(),

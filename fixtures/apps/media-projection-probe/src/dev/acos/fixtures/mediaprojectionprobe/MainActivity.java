@@ -90,6 +90,8 @@ public class MainActivity extends Activity {
         addButton(root, R.id.rec_camera, "Probe recorder camera", this::probeRecorderCamera);
         addButton(root, R.id.record_screen, "Record screen", () -> requestScreenRecord(false));
         addButton(root, R.id.record_mic, "Record screen with mic", () -> requestScreenRecord(true));
+        addButton(root, R.id.rec_seq, "Probe sequential recorders", this::probeRecorderSequential);
+        addButton(root, R.id.rec_par, "Probe parallel recorders", this::probeRecorderParallel);
 
         View swatch = new View(this);
         swatch.setId(R.id.swatch);
@@ -262,6 +264,128 @@ public class MainActivity extends Activity {
             }
             Log.i(TAG, tag + " done");
         }, "screen-record").start();
+    }
+
+    private int recordSurfaceFile(File out, int baseColor, int durationMs,
+            java.util.concurrent.CountDownLatch ready,
+            java.util.concurrent.CountDownLatch go) throws Exception {
+        if (out.exists()) out.delete();
+        MediaRecorder recorder = new MediaRecorder();
+        try {
+            recorder.setVideoSource(MediaRecorder.VideoSource.SURFACE);
+            recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
+            recorder.setVideoEncoder(MediaRecorder.VideoEncoder.H264);
+            recorder.setVideoSize(64, 64);
+            recorder.setVideoFrameRate(15);
+            recorder.setVideoEncodingBitRate(300000);
+            recorder.setOutputFile(out.getAbsolutePath());
+            recorder.prepare();
+            recorder.start();
+            Surface surface = recorder.getSurface();
+            if (ready != null) {
+                ready.countDown();
+                go.await();
+            }
+            long end = System.currentTimeMillis() + durationMs;
+            int frame = 0;
+            while (System.currentTimeMillis() < end) {
+                Canvas canvas = surface.lockCanvas(null);
+                if (canvas != null) {
+                    canvas.drawColor(baseColor);
+                    int x = (frame * 6) % 52;
+                    int y = (frame * 4) % 52;
+                    android.graphics.Paint p = new android.graphics.Paint();
+                    p.setColor(Color.WHITE);
+                    canvas.drawRect(x, y, x + 12, y + 12, p);
+                    surface.unlockCanvasAndPost(canvas);
+                    frame++;
+                }
+                Thread.sleep(60);
+            }
+            Thread.sleep(120);
+            recorder.stop();
+            return (int) out.length();
+        } finally {
+            try { recorder.reset(); } catch (Throwable ignored) {}
+            try { recorder.release(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private void logRecorderVideo(String label, File out, int baseColor) {
+        int[][] pts = {{4, 20}, {60, 4}, {4, 60}, {60, 60}, {32, 32}};
+        int[] expected = {baseColor, baseColor, baseColor, baseColor};
+        MpCheck.probeVideo(TAG, out, label, pts, expected, 40);
+    }
+
+    private void probeRecorderSequential() {
+        Log.i(TAG, "RECSEQ start");
+        setStatus("RECSEQ probing");
+        new Thread(() -> {
+            try {
+                File a = new File(getFilesDir(), "seq-a.mp4");
+                File b = new File(getFilesDir(), "seq-b.mp4");
+                int ab = recordSurfaceFile(a, Color.rgb(0x33, 0x66, 0x99), 1000, null, null);
+                log("RECSEQ a_bytes=" + ab);
+                int bb = recordSurfaceFile(b, Color.rgb(0x99, 0x33, 0x66), 1000, null, null);
+                log("RECSEQ b_bytes=" + bb);
+                logRecorderVideo("seq_a", a, Color.rgb(0x33, 0x66, 0x99));
+                logRecorderVideo("seq_b", b, Color.rgb(0x99, 0x33, 0x66));
+                log("RECSEQ done ok=" + (ab > 0 && bb > 0));
+                setStatus("RECSEQ ok a=" + ab + " b=" + bb);
+            } catch (Throwable t) {
+                log("RECSEQ err=" + errOf(t));
+                setStatus("RECSEQ err=" + t.getClass().getSimpleName());
+            }
+        }, "probe-rec-seq").start();
+    }
+
+    private void probeRecorderParallel() {
+        Log.i(TAG, "RECPAR start");
+        setStatus("RECPAR probing");
+        new Thread(() -> {
+            File a = new File(getFilesDir(), "par-a.mp4");
+            File b = new File(getFilesDir(), "par-b.mp4");
+            java.util.concurrent.CountDownLatch ready = new java.util.concurrent.CountDownLatch(2);
+            java.util.concurrent.CountDownLatch go = new java.util.concurrent.CountDownLatch(1);
+            final int[] sizes = new int[2];
+            final Throwable[] errors = new Throwable[2];
+            Thread ta = new Thread(() -> {
+                try {
+                    sizes[0] = recordSurfaceFile(a, Color.rgb(0x33, 0x66, 0x99), 1000, ready, go);
+                } catch (Throwable t) {
+                    errors[0] = t;
+                    ready.countDown();
+                }
+            }, "rec-par-a");
+            Thread tb = new Thread(() -> {
+                try {
+                    sizes[1] = recordSurfaceFile(b, Color.rgb(0x99, 0x33, 0x66), 1000, ready, go);
+                } catch (Throwable t) {
+                    errors[1] = t;
+                    ready.countDown();
+                }
+            }, "rec-par-b");
+            try {
+                ta.start();
+                tb.start();
+                ready.await();
+                go.countDown();
+                ta.join(15000);
+                tb.join(15000);
+                log("RECPAR a_bytes=" + sizes[0] + " b_bytes=" + sizes[1]);
+                if (errors[0] != null) log("RECPAR a_err=" + errOf(errors[0]));
+                if (errors[1] != null) log("RECPAR b_err=" + errOf(errors[1]));
+                logRecorderVideo("par_a", a, Color.rgb(0x33, 0x66, 0x99));
+                logRecorderVideo("par_b", b, Color.rgb(0x99, 0x33, 0x66));
+                boolean ok = errors[0] == null && errors[1] == null
+                        && sizes[0] > 0 && sizes[1] > 0;
+                log("RECPAR done ok=" + ok);
+                setStatus("RECPAR ok a=" + sizes[0] + " b=" + sizes[1]);
+            } catch (Throwable t) {
+                log("RECPAR err=" + errOf(t));
+                setStatus("RECPAR err=" + t.getClass().getSimpleName());
+            }
+        }, "probe-rec-par").start();
     }
 
     private void createDisplay() {

@@ -12,5 +12,7 @@
     <item name="rec_camera" type="id" />
     <item name="record_screen" type="id" />
     <item name="record_mic" type="id" />
+    <item name="rec_seq" type="id" />
+    <item name="rec_par" type="id" />
     <item name="swatch" type="id" />
 </resources>

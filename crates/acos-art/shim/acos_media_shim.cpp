@@ -19,7 +19,8 @@
 
 enum c2_status_t : int32_t {
     C2_OK = 0,
-    C2_NOT_FOUND = -2,
+    C2_NOT_FOUND = 2,
+    C2_CANNOT_DO = 95,
 };
 
 namespace android {
@@ -144,6 +145,96 @@ inc_strong_fn_t g_inc_strong = nullptr;
 dec_strong_fn_t g_dec_strong = nullptr;
 
 bool g_dl_helpers_ready = false;
+
+struct MediaLibAbi {
+    const char* name;
+    const char* build_id;
+};
+
+const MediaLibAbi kSystemAbis[] = {
+    {"libcodec2_client.so", "e73680f47016c57340f8d24dc276209f"},
+    {"libsfplugin_ccodec.so", "319c37bf945aceae1478959dc0b6d49c"},
+    {"libstagefright.so", "6c214aca8dacd25bd90c7c47ffbe7eda"},
+};
+
+const MediaLibAbi kApexAbis[] = {
+    {"libcodec2_hidl@1.2.so", "1275d38a752c323bb16c52b95743dd74"},
+};
+
+bool g_system_abi_ok = false;
+bool g_abi_apex_checked = false;
+bool g_abi_ok = false;
+
+bool elf_build_id(uintptr_t base, char* out, size_t size) {
+    const Elf64_Ehdr* elf = reinterpret_cast<const Elf64_Ehdr*>(base);
+    const Elf64_Phdr* segments =
+        reinterpret_cast<const Elf64_Phdr*>(base + elf->e_phoff);
+    for (int i = 0; i < elf->e_phnum; ++i) {
+        if (segments[i].p_type != PT_NOTE) continue;
+        uintptr_t at = base + segments[i].p_vaddr;
+        uintptr_t end = at + segments[i].p_memsz;
+        while (at + sizeof(Elf64_Nhdr) <= end) {
+            const Elf64_Nhdr* note = reinterpret_cast<const Elf64_Nhdr*>(at);
+            const char* name = reinterpret_cast<const char*>(note + 1);
+            const uint8_t* id = reinterpret_cast<const uint8_t*>(name) +
+                                ((note->n_namesz + 3) & ~3u);
+            if (note->n_type == NT_GNU_BUILD_ID && note->n_namesz == 4 &&
+                memcmp(name, "GNU", 4) == 0 && note->n_descsz * 2 < size) {
+                for (uint32_t k = 0; k < note->n_descsz; ++k) {
+                    sprintf(out + 2 * k, "%02x", id[k]);
+                }
+                return true;
+            }
+            at = reinterpret_cast<uintptr_t>(id) +
+                 ((note->n_descsz + 3) & ~3u);
+        }
+    }
+    return false;
+}
+
+struct BuildIdSearch {
+    const char* name;
+    char* out;
+    size_t size;
+    bool found;
+};
+
+bool find_loaded_build_id(const char* name, char* out, size_t size) {
+    BuildIdSearch search{name, out, size, false};
+    dl_iterate_phdr(
+        [](struct dl_phdr_info* info, size_t, void* data) -> int {
+            BuildIdSearch* s = static_cast<BuildIdSearch*>(data);
+            if (!info->dlpi_name) return 0;
+            const char* base = strrchr(info->dlpi_name, '/');
+            base = base ? base + 1 : info->dlpi_name;
+            if (strcmp(base, s->name) != 0) return 0;
+            if (elf_build_id(info->dlpi_addr, s->out, s->size)) {
+                s->found = true;
+                return 1;
+            }
+            return 0;
+        },
+        &search);
+    return search.found;
+}
+
+bool check_abi_list(const MediaLibAbi* list, size_t count) {
+    bool ok = true;
+    for (size_t i = 0; i < count; ++i) {
+        char id[65];
+        if (!find_loaded_build_id(list[i].name, id, sizeof(id))) {
+            __android_log_print(ANDROID_LOG_ERROR, "AcosMedia",
+                                "unsupported: %s is not loaded", list[i].name);
+            ok = false;
+        } else if (strcmp(id, list[i].build_id) != 0) {
+            __android_log_print(ANDROID_LOG_ERROR, "AcosMedia",
+                                "unsupported: %s build %s (expected %s)",
+                                list[i].name, id, list[i].build_id);
+            ok = false;
+        }
+    }
+    return ok;
+}
 
 inc_strong_fn_t inc_strong_fn() {
     return __atomic_load_n(&g_inc_strong, __ATOMIC_ACQUIRE);
@@ -283,21 +374,48 @@ struct WeakComponentBase {
 struct WeakComponent : WeakComponentBase,
                        std::enable_shared_from_this<WeakComponent> {};
 
+struct WeakComponentEntry {
+    void* component;
+    std::shared_ptr<WeakComponent> keep;
+};
+
 pthread_mutex_t g_weak_component_lock = PTHREAD_MUTEX_INITIALIZER;
-std::vector<std::shared_ptr<WeakComponent>>* g_weak_components = nullptr;
+std::vector<WeakComponentEntry>* g_weak_components = nullptr;
 
 void enable_component_shared_from_this(void* component) {
     if (!component) return;
     pthread_mutex_lock(&g_weak_component_lock);
     if (!g_weak_components) {
-        g_weak_components =
-            new std::vector<std::shared_ptr<WeakComponent>>();
+        g_weak_components = new std::vector<WeakComponentEntry>();
     }
-    auto* kept = new std::shared_ptr<WeakComponent>(
+    for (const auto& entry : *g_weak_components) {
+        if (entry.component == component) {
+            pthread_mutex_unlock(&g_weak_component_lock);
+            return;
+        }
+    }
+    std::shared_ptr<WeakComponent> kept(
         reinterpret_cast<WeakComponent*>(component),
         [](WeakComponent*) {});
-    g_weak_components->push_back(*kept);
-    delete kept;
+    g_weak_components->push_back(WeakComponentEntry{component, kept});
+    pthread_mutex_unlock(&g_weak_component_lock);
+}
+
+void drop_component_shared_from_this(void* client_component) {
+    if (!client_component) return;
+    void* server_component =
+        *reinterpret_cast<void**>(static_cast<char*>(client_component) + 0x20);
+    if (!server_component) return;
+    pthread_mutex_lock(&g_weak_component_lock);
+    if (g_weak_components) {
+        auto& entries = *g_weak_components;
+        for (auto it = entries.begin(); it != entries.end(); ++it) {
+            if (it->component == server_component) {
+                entries.erase(it);
+                break;
+            }
+        }
+    }
     pthread_mutex_unlock(&g_weak_component_lock);
 }
 
@@ -380,6 +498,18 @@ void ensure_registered() {
         return;
     }
     preload_swcodec_apex();
+    if (!g_abi_apex_checked) {
+        g_abi_apex_checked = true;
+        g_abi_ok = g_system_abi_ok &&
+                   check_abi_list(kApexAbis, sizeof(kApexAbis) / sizeof(kApexAbis[0]));
+    }
+    if (!g_abi_ok) {
+        __android_log_print(ANDROID_LOG_ERROR, "AcosMedia",
+                            "media bridge disabled: unsupported library build");
+        __atomic_store_n(&g_codec2_ready, true, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&g_init_lock);
+        return;
+    }
 
     auto reg_fn = reinterpret_cast<register_codec_services_fn_t>(
         dlsym(RTLD_DEFAULT, "RegisterCodecServices"));
@@ -667,6 +797,9 @@ c2_status_t Codec2Client::ForAllServices(
     size_t,
     std::function<c2_status_t(const std::shared_ptr<Codec2Client>&)> fn) {
     ensure_registered();
+    if (!g_abi_ok) {
+        return C2_CANNOT_DO;
+    }
     if (!g_client_sp || !*g_client_sp) {
         return C2_NOT_FOUND;
     }
@@ -675,6 +808,10 @@ c2_status_t Codec2Client::ForAllServices(
 
 const std::vector<Codec2Client::ComponentTraits>& Codec2Client::ListComponents() {
     ensure_registered();
+    static std::vector<ComponentTraits>* empty_link = new std::vector<ComponentTraits>();
+    if (!g_abi_ok) {
+        return *empty_link;
+    }
     pthread_mutex_lock(&g_traits_lock);
     if (!g_traits_cache) {
         auto* list = new std::vector<ComponentTraits>();
@@ -714,10 +851,16 @@ int32_t Codec2Client::CreateComponentByName(
     std::shared_ptr<Codec2Client>* outputClient,
     size_t) {
     ensure_registered();
-    if (!g_client_sp || !*g_client_sp || !componentName) return -2;
+    if (!g_abi_ok) {
+        __android_log_print(ANDROID_LOG_ERROR, "AcosMedia",
+                            "createComponent(%s) refused: unsupported library build",
+                            componentName ? componentName : "?");
+        return C2_CANNOT_DO;
+    }
+    if (!g_client_sp || !*g_client_sp || !componentName) return C2_NOT_FOUND;
     auto fn = reinterpret_cast<client_create_comp_fn_t>(
         dlsym(RTLD_DEFAULT, "_ZN7android12Codec2Client15createComponentERKNSt3__112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEERKNS1_10shared_ptrINS0_8ListenerEEEPNSA_INS0_9ComponentEEE"));
-    if (!fn) return -2;
+    if (!fn) return C2_CANNOT_DO;
     if (outputClient) {
         *outputClient = *g_client_sp;
     }
@@ -752,7 +895,7 @@ std::shared_ptr<Codec2Client::Interface> Codec2Client::CreateInterfaceByName(
 std::shared_ptr<Codec2Client::InputSurface> Codec2Client::CreateInputSurface(const char*) {
     ensure_registered();
     std::shared_ptr<InputSurface> surface;
-    if (!g_client_sp || !*g_client_sp) return surface;
+    if (!g_abi_ok || !g_client_sp || !*g_client_sp) return surface;
     auto fn = reinterpret_cast<client_create_input_surf_fn_t>(
         dlsym(RTLD_DEFAULT, "_ZN7android12Codec2Client18createInputSurfaceEPNSt3__110shared_ptrINS0_12InputSurfaceEEE"));
     if (!fn) return surface;
@@ -855,7 +998,69 @@ extern "C" int acos_gbs_on_input_emptied(void* self, int buffer_id, int fence_fd
     return fn ? fn(self, buffer_id, fence_fd) : -999;
 }
 
-static void* g_gbs_self = nullptr;
+static pthread_mutex_t g_gbs_binding_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_create_surface_lock = PTHREAD_MUTEX_INITIALIZER;
+static void* g_pending_media_codec = nullptr;
+
+struct GbsBinding {
+    void* media_codec;
+    void* gbs;
+};
+
+static std::vector<GbsBinding>* g_gbs_bindings = nullptr;
+
+static void bind_pending_gbs(void* gbs) {
+    void* media_codec =
+        __atomic_load_n(&g_pending_media_codec, __ATOMIC_ACQUIRE);
+    if (!media_codec || !gbs) return;
+    pthread_mutex_lock(&g_gbs_binding_lock);
+    if (!g_gbs_bindings) {
+        g_gbs_bindings = new std::vector<GbsBinding>();
+    }
+    bool updated = false;
+    for (auto& binding : *g_gbs_bindings) {
+        if (binding.media_codec == media_codec) {
+            binding.gbs = gbs;
+            updated = true;
+            break;
+        }
+    }
+    if (!updated) {
+        g_gbs_bindings->push_back(GbsBinding{media_codec, gbs});
+    }
+    pthread_mutex_unlock(&g_gbs_binding_lock);
+}
+
+static void unbind_gbs(void* gbs) {
+    if (!gbs) return;
+    pthread_mutex_lock(&g_gbs_binding_lock);
+    if (g_gbs_bindings) {
+        auto& bindings = *g_gbs_bindings;
+        for (auto it = bindings.begin(); it != bindings.end();) {
+            if (it->gbs == gbs) {
+                it = bindings.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_gbs_binding_lock);
+}
+
+static void* gbs_for_media_codec(void* media_codec) {
+    void* gbs = nullptr;
+    pthread_mutex_lock(&g_gbs_binding_lock);
+    if (g_gbs_bindings) {
+        for (const auto& binding : *g_gbs_bindings) {
+            if (binding.media_codec == media_codec) {
+                gbs = binding.gbs;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_gbs_binding_lock);
+    return gbs;
+}
 
 extern "C" int acos_gbs_start(void* self)
     __asm__("_ZN7android19GraphicBufferSource5startEv");
@@ -863,7 +1068,7 @@ extern "C" int acos_gbs_start(void* self) {
     typedef int (*fn_t)(void*);
     static fn_t fn = reinterpret_cast<fn_t>(
         dlsym(RTLD_NEXT, "_ZN7android19GraphicBufferSource5startEv"));
-    __atomic_store_n(&g_gbs_self, self, __ATOMIC_RELEASE);
+    bind_pending_gbs(self);
     return fn ? fn(self) : -999;
 }
 
@@ -873,8 +1078,28 @@ extern "C" int acos_gbs_on_input_buffer_added(void* self, int buffer_id) {
     typedef int (*fn_t)(void*, int);
     static fn_t fn = reinterpret_cast<fn_t>(
         dlsym(RTLD_NEXT, "_ZN7android19GraphicBufferSource18onInputBufferAddedEi"));
-    __atomic_store_n(&g_gbs_self, self, __ATOMIC_RELEASE);
+    bind_pending_gbs(self);
     return fn ? fn(self, buffer_id) : -999;
+}
+
+extern "C" int acos_gbs_stop(void* self)
+    __asm__("_ZN7android19GraphicBufferSource4stopEv");
+extern "C" int acos_gbs_stop(void* self) {
+    typedef int (*fn_t)(void*);
+    static fn_t fn = reinterpret_cast<fn_t>(
+        dlsym(RTLD_NEXT, "_ZN7android19GraphicBufferSource4stopEv"));
+    unbind_gbs(self);
+    return fn ? fn(self) : -999;
+}
+
+extern "C" int acos_gbs_release(void* self)
+    __asm__("_ZN7android19GraphicBufferSource7releaseEv");
+extern "C" int acos_gbs_release(void* self) {
+    typedef int (*fn_t)(void*);
+    static fn_t fn = reinterpret_cast<fn_t>(
+        dlsym(RTLD_NEXT, "_ZN7android19GraphicBufferSource7releaseEv"));
+    unbind_gbs(self);
+    return fn ? fn(self) : -999;
 }
 
 extern "C" int acos_gbs_submit_buffer(void* self, const void* item)
@@ -910,7 +1135,7 @@ static int g_ccodec_hook_count;
 extern "C" void acos_ccodec_on_work_done(void* self, std::unique_ptr<C2Work> work, const void* format, const void* initData)
     __asm__("_ZN7android19CCodecBufferChannel10onWorkDoneENSt3__110unique_ptrI6C2WorkNS1_14default_deleteIS3_EEEERKNS_2spINS_8AMessageEEEPKN13C2StreamParamI6C2Info19C2SimpleValueStructIA_hELi2057EvE6outputE");
 extern "C" void acos_ccodec_on_work_done(void* self, std::unique_ptr<C2Work> work, const void* format, const void* initData) {
-    if (work) {
+    if (work && g_abi_ok) {
         uint64_t* words = reinterpret_cast<uint64_t*>(work.get());
         uint64_t ts = words[3];
         uint64_t co = words[5];
@@ -940,6 +1165,10 @@ extern "C" void acos_ccodec_on_work_done(void* self, std::unique_ptr<C2Work> wor
 }
 
 static uintptr_t g_set_parameters_real;
+static uintptr_t g_create_input_surface_real;
+static uintptr_t g_component_dtor_real;
+static uintptr_t g_set_parameters_symbol;
+static uintptr_t g_create_input_surface_symbol;
 
 extern "C" int32_t acos_media_codec_set_parameters(void* self, const void* params) {
     if (params) {
@@ -953,7 +1182,7 @@ extern "C" int32_t acos_media_codec_set_parameters(void* self, const void* param
             }
             int64_t start_us = -1;
             if (find_int64 && find_int64(msg, "skip-frames-before", &start_us) && start_us >= 0) {
-                void* gbs = __atomic_load_n(&g_gbs_self, __ATOMIC_ACQUIRE);
+                void* gbs = gbs_for_media_codec(self);
                 if (gbs) {
                     typedef int32_t (*set_start_fn_t)(void*, int64_t);
                     static set_start_fn_t set_start = nullptr;
@@ -977,15 +1206,56 @@ extern "C" int32_t acos_media_codec_set_parameters(void* self, const void* param
     return -1;
 }
 
+extern "C" int32_t acos_media_codec_create_input_surface(void* self, void* out_producer) {
+    uintptr_t real = __atomic_load_n(&g_create_input_surface_real, __ATOMIC_ACQUIRE);
+    if (!real) return -1;
+    pthread_mutex_lock(&g_create_surface_lock);
+    __atomic_store_n(&g_pending_media_codec, self, __ATOMIC_RELEASE);
+    typedef int32_t (*fn_t)(void*, void*);
+    int32_t res = reinterpret_cast<fn_t>(real)(self, out_producer);
+    __atomic_store_n(&g_pending_media_codec, nullptr, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_create_surface_lock);
+    return res;
+}
+
+extern "C" void acos_client_component_dtor(void* self) {
+    drop_component_shared_from_this(self);
+    uintptr_t real = __atomic_load_n(&g_component_dtor_real, __ATOMIC_ACQUIRE);
+    if (real) {
+        typedef void (*fn_t)(void*);
+        reinterpret_cast<fn_t>(real)(self);
+    }
+}
+
+static const char kMediaCodecCreateInputSurface[] =
+    "_ZN7android10MediaCodec18createInputSurfaceEPNS_2spINS_22IGraphicBufferProducerEEE";
+static const char kComponentDtor[] =
+    "_ZN7android12Codec2Client9ComponentD1Ev";
+
+static void patch_got_slot(uintptr_t slot, uintptr_t replacement,
+                           uintptr_t relro_start, uintptr_t relro_end) {
+    long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0) {
+        page_size = 4096;
+    }
+    uintptr_t page = slot & ~(static_cast<uintptr_t>(page_size) - 1);
+    if (mprotect(reinterpret_cast<void*>(page), static_cast<size_t>(page_size),
+                 PROT_READ | PROT_WRITE) == 0) {
+        *reinterpret_cast<uintptr_t*>(slot) = replacement;
+        bool in_relro = slot >= relro_start && slot < relro_end;
+        mprotect(reinterpret_cast<void*>(page), static_cast<size_t>(page_size),
+                 in_relro ? PROT_READ : (PROT_READ | PROT_WRITE));
+    }
+}
+
 static int patch_ccodec_module(struct dl_phdr_info* info, size_t, void*) {
     if (!info->dlpi_name) {
         return 0;
     }
-    bool is_sfplugin = strstr(info->dlpi_name, "libsfplugin_ccodec.so") != nullptr;
-    bool is_stagefright = strstr(info->dlpi_name, "libstagefright.so") != nullptr;
-    if (!is_sfplugin && !is_stagefright) {
-        return 0;
-    }
+    const char* base_name = strrchr(info->dlpi_name, '/');
+    base_name = base_name ? base_name + 1 : info->dlpi_name;
+    bool is_sfplugin = strcmp(base_name, "libsfplugin_ccodec.so") == 0;
+    bool is_client = strcmp(base_name, "libcodec2_client.so") == 0;
     uintptr_t base = info->dlpi_addr;
     const Elf64_Dyn* dyn = nullptr;
     uintptr_t relro_start = 0;
@@ -1040,38 +1310,68 @@ static int patch_ccodec_module(struct dl_phdr_info* info, size_t, void*) {
         const Elf64_Sym& sym = symtab[ELF64_R_SYM(r.r_info)];
         const char* name = strtab + sym.st_name;
         uintptr_t replacement = 0;
+        int kind = 0;
         if (is_sfplugin && strcmp(name, kCCodecOnWorkDone) == 0) {
             replacement = reinterpret_cast<uintptr_t>(&acos_ccodec_on_work_done);
-        } else if (is_stagefright && strcmp(name, kMediaCodecSetParameters) == 0) {
+            kind = 1;
+        } else if (strcmp(name, kMediaCodecSetParameters) == 0) {
             replacement = reinterpret_cast<uintptr_t>(&acos_media_codec_set_parameters);
+            kind = 2;
+        } else if (strcmp(name, kMediaCodecCreateInputSurface) == 0) {
+            replacement = reinterpret_cast<uintptr_t>(&acos_media_codec_create_input_surface);
+            kind = 3;
+        } else if (is_client && strcmp(name, kComponentDtor) == 0) {
+            replacement = reinterpret_cast<uintptr_t>(&acos_client_component_dtor);
+            kind = 4;
         } else {
             continue;
         }
+        uintptr_t real = 0;
+        if (sym.st_value != 0) {
+            real = base + sym.st_value;
+        } else if (strcmp(name, kMediaCodecSetParameters) == 0) {
+            real = __atomic_load_n(&g_set_parameters_symbol, __ATOMIC_ACQUIRE);
+        } else if (strcmp(name, kMediaCodecCreateInputSurface) == 0) {
+            real = __atomic_load_n(&g_create_input_surface_symbol, __ATOMIC_ACQUIRE);
+        }
+        if (!real) {
+            continue;
+        }
         uintptr_t slot = base + r.r_offset;
-        uintptr_t real = base + sym.st_value;
-        if (replacement == reinterpret_cast<uintptr_t>(&acos_ccodec_on_work_done)) {
+        if (kind == 1) {
             if (g_ccodec_hook_count < 8) {
                 g_ccodec_hooks[g_ccodec_hook_count].base = base;
                 g_ccodec_hooks[g_ccodec_hook_count].real = real;
                 ++g_ccodec_hook_count;
             }
-        } else {
+        } else if (kind == 2) {
             __atomic_store_n(&g_set_parameters_real, real, __ATOMIC_RELEASE);
+        } else if (kind == 3) {
+            __atomic_store_n(&g_create_input_surface_real, real, __ATOMIC_RELEASE);
+        } else {
+            __atomic_store_n(&g_component_dtor_real, real, __ATOMIC_RELEASE);
         }
-        long page_size = sysconf(_SC_PAGESIZE);
-        if (page_size <= 0) {
-            page_size = 4096;
-        }
-        uintptr_t page = slot & ~(static_cast<uintptr_t>(page_size) - 1);
-        if (mprotect(reinterpret_cast<void*>(page), static_cast<size_t>(page_size), PROT_READ | PROT_WRITE) == 0) {
-            *reinterpret_cast<uintptr_t*>(slot) = replacement;
-            bool in_relro = slot >= relro_start && slot < relro_end;
-            mprotect(reinterpret_cast<void*>(page), static_cast<size_t>(page_size), in_relro ? PROT_READ : (PROT_READ | PROT_WRITE));
-        }
+        patch_got_slot(slot, replacement, relro_start, relro_end);
     }
     return 0;
 }
 
-__attribute__((constructor)) static void acos_media_shim_ctor() {
+static void patch_loaded_media_modules() {
+    __atomic_store_n(
+        &g_set_parameters_symbol,
+        reinterpret_cast<uintptr_t>(dlsym(RTLD_DEFAULT, kMediaCodecSetParameters)),
+        __ATOMIC_RELEASE);
+    __atomic_store_n(
+        &g_create_input_surface_symbol,
+        reinterpret_cast<uintptr_t>(dlsym(RTLD_DEFAULT, kMediaCodecCreateInputSurface)),
+        __ATOMIC_RELEASE);
     dl_iterate_phdr(patch_ccodec_module, nullptr);
+}
+
+__attribute__((constructor)) static void acos_media_shim_ctor() {
+    g_system_abi_ok =
+        check_abi_list(kSystemAbis, sizeof(kSystemAbis) / sizeof(kSystemAbis[0]));
+    if (g_system_abi_ok) {
+        patch_loaded_media_modules();
+    }
 }
