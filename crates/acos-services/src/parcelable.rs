@@ -809,11 +809,11 @@ pub static SPECS: &[ParcelableSpec] = &[
             FieldOp::Int,                                      // mDescriptionResource
             FieldOp::Int,                                      // mContextUriResource
             FieldOp::Int,                                      // mContextDescriptionResource
-            FieldOp::Bool,                                     // mShowMetadataInPreview
-            FieldOp::Bool,                                     // mSupportsAmbientMode
+            FieldOp::Int,                                      // mShowMetadataInPreview ? 1 : 0
+            FieldOp::Int,                                      // mSupportsAmbientMode ? 1 : 0
             FieldOp::Str16,                                    // mSettingsSliceUri
-            FieldOp::Bool,                                     // mSupportMultipleDisplays
-            FieldOp::Bool,                                     // mShouldUseDefaultUnfoldTransition
+            FieldOp::Int,                                      // mSupportMultipleDisplays ? 1 : 0
+            FieldOp::Int,                                      // mShouldUseDefaultUnfoldTransition ? 1 : 0
             FieldOp::Nested("android.content.pm.ResolveInfo"), // mService
         ],
         verification: Verification::Full,
