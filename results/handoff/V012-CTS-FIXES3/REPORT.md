@@ -115,7 +115,15 @@ recorded v0.13.0 loss and notes that 40 pairs did not confirm it.
 - AppOps targeted tests (pass counts above)
 - `cargo test -p acos-services --test display_mode_settings` (3 pass)
 - `cargo test -p acos-services ui_automation` (18 pass)
+- `cargo test -p acos-services --test my_memory_state` (7 pass)
+- `cargo test -p acos-services --test sdk_gap_queries` (7 pass)
+- `cargo test -p acos-services --lib`: 676 pass, 1 unrelated failure
+  (`modules::media_projection::tests::systemui_fixture_declares_the_consent_activity`,
+  missing SystemUI fixture in this worktree)
+- `cargo test -p acos-cli`: 488 pass in the bin target when `ACOS_ART_SYSROOT` is not
+  exported; the other integration test targets pass with `ACOS_ART_WARM_DATA` set (the ART
+  test needs that cache)
 - ACOS `AnimatorLeakTest` 2/2 pass
-- `tools/verify/check-layout.sh` (see final command)
+- `tools/verify/check-layout.sh` passed
 
 No push was done.
