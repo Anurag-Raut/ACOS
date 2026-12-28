@@ -17,7 +17,7 @@ use crate::exception::{
     write_exception, write_no_exception, EX_ILLEGAL_ARGUMENT, EX_ILLEGAL_STATE,
     EX_SECURITY, EX_UNSUPPORTED_OPERATION,
 };
-use crate::host::{CallResult, PendingDelivery, ServiceObject};
+use crate::host::{CallResult, PendingDelivery, ServiceObject, UnsupportedNote};
 use crate::misc::{A11yAutomation, A11yState};
 use crate::shell::{PfdShellIo, ShellRunnerHandle};
 use crate::value::{Parcelable, Value};
@@ -126,6 +126,8 @@ pub struct UiAutomationConnection {
     pending: Vec<PendingDelivery>,
     status: Arc<Mutex<ConnectionState>>,
     runner: Option<ShellRunnerHandle>,
+    unsupported_notes: Vec<UnsupportedNote>,
+    animation_stats_noted: bool,
 }
 
 impl UiAutomationConnection {
@@ -160,6 +162,8 @@ impl UiAutomationConnection {
             pending: Vec::new(),
             status,
             runner: None,
+            unsupported_notes: Vec::new(),
+            animation_stats_noted: false,
         }
     }
 
@@ -471,14 +475,20 @@ impl UiAutomationConnection {
             } else {
                 "executeShellCommand"
             };
-            return Self::write_exception(
-                reply,
-                EX_UNSUPPORTED_OPERATION,
-                &format!(
-                    "UNSUPPORTED_ANDROID_API: UiAutomation.{method} is not available in this \
-                     Session"
-                ),
+            let message = format!(
+                "UNSUPPORTED_ANDROID_API: UiAutomation.{method} is not available in this \
+                 Session"
             );
+            self.note_unsupported(
+                if include_stderr {
+                    EXECUTE_SHELL_COMMAND_WITH_STDERR
+                } else {
+                    EXECUTE_SHELL_COMMAND
+                },
+                method,
+                &message,
+            );
+            return Self::write_exception(reply, EX_UNSUPPORTED_OPERATION, &message);
         };
         let io = PfdShellIo::new(sink, source, stderr_sink);
         let spawned = std::thread::Builder::new()
@@ -490,11 +500,22 @@ impl UiAutomationConnection {
                 }
             });
         if let Err(error) = spawned {
-            return Self::write_exception(
-                reply,
-                EX_UNSUPPORTED_OPERATION,
-                &format!("UNSUPPORTED_ANDROID_API: cannot start shell command: {error}"),
+            let method = if include_stderr {
+                "executeShellCommandWithStderr"
+            } else {
+                "executeShellCommand"
+            };
+            let message = format!("UNSUPPORTED_ANDROID_API: cannot start shell command: {error}");
+            self.note_unsupported(
+                if include_stderr {
+                    EXECUTE_SHELL_COMMAND_WITH_STDERR
+                } else {
+                    EXECUTE_SHELL_COMMAND
+                },
+                method,
+                &message,
             );
+            return Self::write_exception(reply, EX_UNSUPPORTED_OPERATION, &message);
         }
         write_no_exception(reply);
         Ok(true)
@@ -522,7 +543,7 @@ impl UiAutomationConnection {
             (state.windows.clone(), state.atms.clone())
         };
         let Some(windows) = windows else {
-            return Self::unsupported(reply, "setRotation");
+            return self.unsupported(reply, SET_ROTATION, "setRotation");
         };
         if rotation == UI_AUTOMATION_ROTATION_UNFREEZE {
             windows
@@ -566,7 +587,12 @@ impl UiAutomationConnection {
         if !self.check_callable(reply)? {
             return Ok(true);
         }
-        Self::unsupported(reply, method)
+        let code = if method == "clearWindowContentFrameStats" {
+            CLEAR_WINDOW_CONTENT_FRAME_STATS
+        } else {
+            GET_WINDOW_CONTENT_FRAME_STATS
+        };
+        self.unsupported(reply, code, method)
     }
 
     fn clear_window_animation_frame_stats(&mut self, reply: &mut Parcel) -> Result<bool> {
@@ -580,6 +606,15 @@ impl UiAutomationConnection {
     fn get_window_animation_frame_stats(&mut self, reply: &mut Parcel) -> Result<bool> {
         if !self.check_callable(reply)? {
             return Ok(true);
+        }
+        if !self.animation_stats_noted {
+            self.animation_stats_noted = true;
+            self.note_unsupported(
+                GET_WINDOW_ANIMATION_FRAME_STATS,
+                "getWindowAnimationFrameStats",
+                "UNSUPPORTED_ANDROID_API: UiAutomation.getWindowAnimationFrameStats returns \
+                 empty statistics after an animation in this Session",
+            );
         }
         write_no_exception(reply);
         reply.write_int32(1);
@@ -613,7 +648,15 @@ impl UiAutomationConnection {
             (state.pms.clone(), state.permissions.clone())
         };
         let (Some(pms), Some(permissions)) = (pms, permissions) else {
-            return Self::unsupported(reply, method);
+            return self.unsupported(
+                reply,
+                if grant {
+                    GRANT_RUNTIME_PERMISSION
+                } else {
+                    REVOKE_RUNTIME_PERMISSION
+                },
+                method,
+            );
         };
         if user_id != 0 || package.is_empty() {
             write_no_exception(reply);
@@ -721,7 +764,7 @@ impl UiAutomationConnection {
             (state.permissions.clone(), state.pms.clone())
         };
         let Some(permissions) = permissions else {
-            return Self::unsupported(reply, "adoptShellPermissionIdentity");
+            return self.unsupported(reply, ADOPT_SHELL_PERMISSION_IDENTITY, "adoptShellPermissionIdentity");
         };
         let package = pms
             .as_ref()
@@ -772,7 +815,7 @@ impl UiAutomationConnection {
             state.permissions.clone()
         };
         let Some(permissions) = permissions else {
-            return Self::unsupported(reply, "dropShellPermissionIdentity");
+            return self.unsupported(reply, DROP_SHELL_PERMISSION_IDENTITY, "dropShellPermissionIdentity");
         };
         permissions
             .lock()
@@ -805,7 +848,7 @@ impl UiAutomationConnection {
             state.permissions.clone()
         };
         let Some(permissions) = permissions else {
-            return Self::unsupported(reply, "getAdoptedShellPermissions");
+            return self.unsupported(reply, GET_ADOPTED_SHELL_PERMISSIONS, "getAdoptedShellPermissions");
         };
         let adopted = permissions
             .lock()
@@ -822,15 +865,22 @@ impl UiAutomationConnection {
         Ok(true)
     }
 
-    fn unsupported(reply: &mut Parcel, method: &str) -> Result<bool> {
-        write_exception(
-            reply,
-            EX_UNSUPPORTED_OPERATION,
-            &format!(
-                "UNSUPPORTED_ANDROID_API: UiAutomation.{method} is not implemented \
-                 in this Session"
-            ),
-        )?;
+    fn note_unsupported(&mut self, code: u32, method: &str, message: &str) {
+        self.unsupported_notes.push(UnsupportedNote {
+            interface: UI_AUTOMATION_DESCRIPTOR.to_string(),
+            code,
+            method: method.to_string(),
+            message: message.to_string(),
+        });
+    }
+
+    fn unsupported(&mut self, reply: &mut Parcel, code: u32, method: &str) -> Result<bool> {
+        let message = format!(
+            "UNSUPPORTED_ANDROID_API: UiAutomation.{method} is not implemented \
+             in this Session"
+        );
+        self.note_unsupported(code, method, &message);
+        write_exception(reply, EX_UNSUPPORTED_OPERATION, &message)?;
         Ok(true)
     }
 }
@@ -1031,9 +1081,13 @@ impl ServiceObject for UiAutomationConnection {
                 let Some((_, name)) = METHOD_NAMES.iter().find(|(c, _)| *c == code) else {
                     return Ok(false);
                 };
-                Self::unsupported(reply, name)
+                self.unsupported(reply, code, name)
             }
         }
+    }
+
+    fn drain_unsupported(&mut self) -> Vec<UnsupportedNote> {
+        std::mem::take(&mut self.unsupported_notes)
     }
 
     fn drain_raw_deliveries(&mut self) -> Vec<PendingDelivery> {
@@ -1584,6 +1638,14 @@ mod tests {
         assert_eq!(reply.read_int32().unwrap(), 1);
         assert_eq!(reply.read_int64().unwrap(), 0);
         assert_eq!(reply.read_int64_array().unwrap(), None);
+        let _ = transact(&mut host, node, GET_WINDOW_ANIMATION_FRAME_STATS, |_| {});
+        let notes = host.take_unsupported_notes();
+        let animation: Vec<_> = notes
+            .iter()
+            .filter(|note| note.method == "getWindowAnimationFrameStats")
+            .collect();
+        assert_eq!(animation.len(), 1);
+        assert_eq!(animation[0].code, GET_WINDOW_ANIMATION_FRAME_STATS);
     }
 
     #[test]
