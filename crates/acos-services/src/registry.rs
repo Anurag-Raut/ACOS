@@ -302,9 +302,10 @@ pub fn install_with_handles_and_insets(
     // It also installs the compositor-**client** node (C1) and returns its
     // shared state; the session installs it first so `relayout` can bind the
     // window's `SurfaceControl` to a real layer (W5).
-    let (_frame_clock, compositor) = crate::compositor_client::install_full(
+    let (_frame_clock, compositor) = crate::compositor_client::install_full_with_wms(
         host,
         crate::compositor_client::DisplayDescriptor::reference(),
+        Some(Arc::clone(&wms_state)),
     );
 
     // W1/MPROC5c: the `IWindowSession` node is created **per openSession call**
