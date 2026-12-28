@@ -454,7 +454,7 @@ pub fn capture_frame(state: &A11yState) -> std::result::Result<ScreenshotFrame, 
     let capture = compositor
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .capture_composite()
+        .capture_composite_secure_masked()
         .map_err(|_| ERROR_INVALID_DISPLAY)?;
     Ok(ScreenshotFrame {
         width: capture.width,

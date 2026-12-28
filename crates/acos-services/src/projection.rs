@@ -732,7 +732,7 @@ impl ProjectionState {
             .compositor
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .capture_composite();
+            .capture_composite_secure_masked();
         let Ok(frame) = composite else {
             let mut inner = self.inner();
             for (display_id, ..) in &due {

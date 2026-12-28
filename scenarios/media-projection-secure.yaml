@@ -1,0 +1,64 @@
+version: 1
+name: media-projection-secure
+description: A FLAG_SECURE window is black in MediaProjection frames while the agent screenshot still shows its real pixels
+app: fixtures/build/apps/media-projection-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities: [ui.offscreen, ui.text, input, screenshot]
+services:
+  - id: core
+    profile: real
+  - id: system.media-projection
+    profile: real
+expectation: pass
+budgets: {memory_mib: 1536, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.mediaprojectionprobe/.MainActivity
+      extras:
+        fgs: true
+        secure: true
+      clear_state: true
+  - assert_log:
+      tag: AcosMpFgs
+      patterns: ['^started type=32$']
+      timeout_ms: 20000
+  - assert_log:
+      tag: AcosMpProbe
+      patterns: ['^secure flag set$']
+      timeout_ms: 10000
+  - tap:
+      selector: {id: request}
+      settle: content
+      settle_timeout_ms: 10000
+  - wait_for:
+      selector: {id: media_projection_start}
+      timeout_ms: 20000
+      settle: content
+  - tap:
+      selector: {id: media_projection_start}
+      settle: content
+      settle_timeout_ms: 15000
+  - wait_for:
+      selector: {id: status, text: {contains: "FRAME w=8 h=8 px=#ff000000"}}
+      timeout_ms: 30000
+      settle: content
+  - assert_log:
+      tag: AcosMpProbe
+      patterns:
+        - '^consent result=-1 data=true$'
+        - '^projection started$'
+        - '^display created=true$'
+        - '^FRAME w=8 h=8 px=#ff000000 frame=\d+$'
+      timeout_ms: 10000
+  - capture: {name: secure, format: png, fresh: true}
+  - assert_region:
+      x: 500
+      y: 2200
+      w: 20
+      h: 20
+      hash: "06f2842c9b5539ef8b36edfa59232b29da64e86a842e4ea0aff685e72cf7aa00"
+  - assert_no_crash: {}

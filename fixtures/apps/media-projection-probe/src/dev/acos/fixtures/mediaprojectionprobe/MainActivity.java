@@ -24,6 +24,7 @@ import android.util.Log;
 import android.view.Gravity;
 import android.view.Surface;
 import android.view.View;
+import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -97,6 +98,10 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.0f));
 
         setContentView(root);
+        if (getIntent().getBooleanExtra("secure", false)) {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            Log.i(TAG, "secure flag set");
+        }
 
         if (getIntent().getBooleanExtra("fgs", false)) {
             Log.i(TAG, "fgs request");

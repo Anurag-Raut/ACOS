@@ -1471,7 +1471,22 @@ impl SurfaceState {
     /// [`MAX_COMPOSITE_INPUT_BYTES`], the S7 [`MAX_BUFFER_DIMENSION`]/
     /// [`MAX_BUFFER_BYTES`] ceilings); a refusal is a structured
     /// [`CompositeError`], never a blank or partial frame.
+    ///
+    /// Agent captures (`acos observe`, scenarios, MCP) read the real pixels.
+    /// App-facing captures mask `FLAG_SECURE` windows through
+    /// [`Self::capture_composite_secure_masked`].
     pub fn capture_composite(&self) -> Result<FrameCapture, CompositeError> {
+        self.capture_composite_inner(false)
+    }
+
+    /// Composite for an app-facing consumer (`MediaProjection`, virtual
+    /// display, `UiAutomation.takeScreenshot`): visible `FLAG_SECURE` layers
+    /// are painted opaque black.
+    pub fn capture_composite_secure_masked(&self) -> Result<FrameCapture, CompositeError> {
+        self.capture_composite_inner(true)
+    }
+
+    fn capture_composite_inner(&self, mask_secure: bool) -> Result<FrameCapture, CompositeError> {
         // B1b: where pixels go is decided by the vendored Android 14 SurfaceFlinger
         // geometry (`acos_sfgeom`), not by `placement_of`/`drawn_region`/a local
         // canvas sort. C1 still decodes the wire, owns the buffers, and supplies
@@ -1615,7 +1630,7 @@ impl SurfaceState {
                 && full_buffer
                 && p.row.dim_amount <= 0.0
                 && p.snapshot.alpha >= 1.0
-                && !self.is_layer_secure(p.row.record)
+                && !(mask_secure && self.is_layer_secure(p.row.record))
             {
                 let mut frame = Self::capture_layer(p.row.record, buffer, self.composite_revision)?;
                 if let (Some(strip), Some(chrome)) = (
@@ -1718,7 +1733,7 @@ impl SurfaceState {
                 dst_h: (p.dest.3 - p.dest.1).max(0) as u32,
                 alpha: (p.snapshot.alpha.clamp(0.0, 1.0) * 255.0).round() as u32,
             };
-            if self.is_layer_secure(p.row.record) {
+            if mask_secure && self.is_layer_secure(p.row.record) {
                 fill_black_layer(&mut canvas, row, width, height, &spec);
                 drawn += 1;
                 continue;

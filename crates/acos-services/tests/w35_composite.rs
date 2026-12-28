@@ -123,6 +123,13 @@ impl Rig {
     fn capture(&self) -> Result<FrameCapture, CompositeError> {
         self.state.lock().expect("state").capture_composite()
     }
+
+    fn capture_masked(&self) -> Result<FrameCapture, CompositeError> {
+        self.state
+            .lock()
+            .expect("state")
+            .capture_composite_secure_masked()
+    }
 }
 
 /// A guest-shaped `GraphicBuffer` holding `pixels` (stride × height RGBA).
@@ -527,11 +534,18 @@ fn a_secure_layer_composites_opaque_black_even_on_the_single_layer_path() {
             },
         ));
     }
-    let frame = r.capture().expect("a composite");
+    let agent = r.capture().expect("agent composite");
+    assert_eq!((agent.width, agent.height), (4, 4));
+    for y in 0..4 {
+        for x in 0..4 {
+            assert_eq!(pixel(&agent, x, y), [200, 100, 50, 255], "agent row {y} col {x}");
+        }
+    }
+    let frame = r.capture_masked().expect("masked composite");
     assert_eq!((frame.width, frame.height), (4, 4));
     for y in 0..4 {
         for x in 0..4 {
-            assert_eq!(pixel(&frame, x, y), [0, 0, 0, 255], "row {y} col {x}");
+            assert_eq!(pixel(&frame, x, y), [0, 0, 0, 255], "masked row {y} col {x}");
         }
     }
 }
@@ -576,11 +590,19 @@ fn a_child_layer_inherits_a_secure_parent_window() {
             },
         ));
     }
-    let frame = r.capture().expect("a composite");
+    let agent = r.capture().expect("agent composite");
+    assert_eq!((agent.width, agent.height), (4, 4));
+    for y in 0..2 {
+        for x in 0..2 {
+            assert_eq!(pixel(&agent, x, y), [10, 20, 30, 255], "agent child {y} {x}");
+        }
+    }
+    assert_eq!(pixel(&agent, 3, 3), [200, 100, 50, 255], "agent parent");
+    let frame = r.capture_masked().expect("masked composite");
     assert_eq!((frame.width, frame.height), (4, 4));
     for y in 0..4 {
         for x in 0..4 {
-            assert_eq!(pixel(&frame, x, y), [0, 0, 0, 255], "row {y} col {x}");
+            assert_eq!(pixel(&frame, x, y), [0, 0, 0, 255], "masked row {y} col {x}");
         }
     }
 }
