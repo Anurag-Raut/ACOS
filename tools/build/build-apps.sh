@@ -622,7 +622,8 @@ build_pkg_installer_fixtures() {
         -I "$work/v3/unsigned.apk" \
         --manifest "$target_dir/split/AndroidManifest.xml" \
         -R "$work/split/res.zip" \
-        --package-id 0x80 \
+        --stable-ids "$work/v3/ids.txt" \
+        --no-resource-removal \
         --version-code 3 \
         --version-name "3.0-split" \
         --min-sdk-version 26 \
@@ -635,16 +636,48 @@ build_pkg_installer_fixtures() {
         --out "$assets_dir/pkg-target-split-feat.apk" "$work/split/aligned.apk"
 
     python3 - "$assets_dir/pkg-target-v1.apk" "$assets_dir/pkg-target-tampered.apk" <<'PY'
-import struct, sys, zipfile
+import struct, sys
+
+def u32(buf, off):
+    return struct.unpack_from("<I", buf, off)[0]
+
+def u64(buf, off):
+    return struct.unpack_from("<Q", buf, off)[0]
+
+def lp(buf, off):
+    n = u32(buf, off)
+    return off + 4, off + 4 + n
+
 src, dst = sys.argv[1], sys.argv[2]
 data = bytearray(open(src, "rb").read())
-with zipfile.ZipFile(src, "r") as zf:
-    info = zf.getinfo("classes.dex")
-    off = info.header_offset
-name_len, extra_len = struct.unpack_from("<HH", data, off + 26)
-payload_off = off + 30 + name_len + extra_len
-assert payload_off + 40 < len(data), "classes.dex payload out of bounds"
-data[payload_off + 40] ^= 0xff
+eocd = data.rfind(b"PK\x05\x06")
+cd_offset = u32(data, eocd + 16)
+magic_at = cd_offset - 16
+assert bytes(data[magic_at:magic_at + 16]) == b"APK Sig Block 42"
+size2 = u64(data, magic_at - 8)
+block_start = magic_at + 8 - size2
+pos = block_start + 8
+pairs_end = magic_at - 8
+sig_off = None
+while pos < pairs_end:
+    pair_len = u64(data, pos)
+    pid = u32(data, pos + 8)
+    value = pos + 12
+    if pid in (0x7109871a, 0xf05368c0):
+        signers_at, signers_end = lp(data, value)
+        if pid == 0xf05368c0:
+            signer_at, signer_end = lp(data, signers_at)
+            signed_at, signed_end = lp(data, signer_at)
+            _min = u32(data, signed_end)
+            _max = u32(data, signed_end + 4)
+            sigs_at, sigs_end = lp(data, signed_end + 8)
+            rec_at, rec_end = lp(data, sigs_at)
+            sig_at, sig_end = lp(data, rec_at + 4)
+            sig_off = sig_end - 1
+            break
+    pos += 8 + pair_len
+assert sig_off is not None, "no signing signature to tamper"
+data[sig_off] ^= 0xff
 open(dst, "wb").write(data)
 PY
 
