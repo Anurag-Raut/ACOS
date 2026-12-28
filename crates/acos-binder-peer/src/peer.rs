@@ -1762,6 +1762,7 @@ impl Peer {
         // pid come from its own connection, so a guest -> guest call reports the
         // real caller and not `system_server`.
         let (caller_euid, caller_pid) = self.caller_identity(tag, frame);
+        let relayed_pid = guest_namespace_pid(caller_pid).unwrap_or_else(|| caller_pid.max(0) as u32);
         let base = Frame {
             ty: F_TXN,
             seq,
@@ -1770,7 +1771,7 @@ impl Peer {
             target: u64::from(wire),
             ..Default::default()
         }
-        .sent_by(caller_pid.max(0) as u32, caller_euid);
+        .sent_by(relayed_pid, caller_euid);
         (owner, frame_from_parcel(F_TXN, &base, &exported))
     }
 
@@ -3733,6 +3734,22 @@ pub fn host_binder_kind(id: BinderId) -> BinderKind {
     } else {
         BinderKind::Local
     }
+}
+
+fn guest_namespace_pid(host_pid: i32) -> Option<u32> {
+    if host_pid <= 0 {
+        return None;
+    }
+    let status = std::fs::read_to_string(format!("/proc/{host_pid}/status")).ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("NSpid:") {
+            let mut cols = rest.split_whitespace();
+            let first = cols.next()?;
+            let last = cols.last().unwrap_or(first);
+            return last.parse::<u32>().ok().filter(|&p| p > 0);
+        }
+    }
+    None
 }
 
 /// What an idle wait produced.

@@ -968,6 +968,8 @@ struct SecondarySpec {
     shared_library_infos: String,
     /// `ApplicationInfo.sharedLibraryFiles` joined by `:`.
     shared_library_files: String,
+    split_names: Vec<String>,
+    split_source_dirs: Vec<String>,
 }
 
 /// A running secondary process.
@@ -1303,6 +1305,10 @@ impl SecondaryShared {
         }
         if !spec.shared_library_files.is_empty() {
             sb.env("ACOSLAUNCH_SHARED_LIBRARY_FILES", &spec.shared_library_files);
+        }
+        if !spec.split_names.is_empty() {
+            sb.env("ACOSLAUNCH_SPLIT_NAMES", &spec.split_names.join(","));
+            sb.env("ACOSLAUNCH_SPLIT_DIRS", &spec.split_source_dirs.join(":"));
         }
         if !app_meta.is_empty() {
             sb.env("ACOSLAUNCH_APP_META", app_meta);
@@ -1672,6 +1678,18 @@ fn build_secondary_spec(
     let shared_library_files = facts.as_ref().map_or_else(String::new, |state| {
         state.app().shared_library_files.join(":")
     });
+    let mut split_names = Vec::new();
+    let mut split_source_dirs = Vec::new();
+    for (host_split, guest_split) in &extra.splits {
+        if let Ok(apk) = acos_apk::Apk::open(host_split) {
+            if let Ok(manifest) = apk.manifest() {
+                if let Some(name) = manifest.split {
+                    split_names.push(name);
+                    split_source_dirs.push(guest_split.clone());
+                }
+            }
+        }
+    }
     let run_root = run_root_base.join("secondary").join(format!("tag-{tag}"));
     let out_dir = out_base.join(format!("process-{tag}"));
     let _ = fs::create_dir_all(&out_dir);
@@ -1747,6 +1765,8 @@ fn build_secondary_spec(
         run_root,
         shared_library_infos,
         shared_library_files,
+        split_names,
+        split_source_dirs,
     }
 }
 
@@ -2114,6 +2134,7 @@ impl SecondaryPool {
         probe_state: &Arc<std::sync::Mutex<ProbeState>>,
         compositor: Arc<std::sync::Mutex<acos_services::surface_client::SurfaceState>>,
     ) {
+        self.drain_package_lifecycle_events();
         // SYSUI2: the session's own app **is** a running process (`tag 0`). A
         // start of one of its Activities (the notification's content sender, an
         // app's own second Activity) records the launch and the peer delivers it
@@ -13585,6 +13606,7 @@ impl SettleContext<'_> {
         probe_state: &Arc<std::sync::Mutex<ProbeState>>,
         compositor: &Arc<std::sync::Mutex<acos_services::surface_client::SurfaceState>>,
     ) {
+        self.secondary.drain_package_lifecycle_events();
         let Some(queue) = self.pending_spawns else {
             return;
         };

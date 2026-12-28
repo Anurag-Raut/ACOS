@@ -503,6 +503,8 @@ pub struct PermissionStore {
     /// `(uid, package, permissions)`. Empty unless a verified microG Session is
     /// active.
     pub microg_verified: Vec<(i32, String, Vec<String>)>,
+    /// Privileged system packages and their granted permissions: `(uid, package, permissions)`.
+    pub privileged_uid_grants: Vec<(i32, String, Vec<String>)>,
     /// `(package, targetSdkVersion, requestLegacyExternalStorage)` of every
     /// installed package, published by the PMS.
     storage_targets: Vec<(String, i32, bool)>,
@@ -541,6 +543,7 @@ impl PermissionStore {
             dialogs: false,
             uid_grants: Vec::new(),
             microg_verified: Vec::new(),
+            privileged_uid_grants: Vec::new(),
             storage_targets: Vec::new(),
             all_files: std::collections::BTreeSet::new(),
             pending_kills: Vec::new(),
@@ -1153,6 +1156,11 @@ impl PermissionStore {
         self.microg_verified = packages;
     }
 
+    /// Publish privileged system package grants from PMS.
+    pub fn set_privileged_uid_grants(&mut self, grants: Vec<(i32, String, Vec<String>)>) {
+        self.privileged_uid_grants = grants;
+    }
+
     /// Publish the manifest facts of the scoped storage rules.
     pub fn set_storage_targets(&mut self, targets: Vec<(String, i32, bool)>) {
         self.storage_targets = targets;
@@ -1307,6 +1315,11 @@ impl PermissionStore {
             return PERMISSION_DENIED;
         }
         if self.shell_identity_allows_uid(uid, permission) {
+            return PERMISSION_GRANTED;
+        }
+        if self.privileged_uid_grants.iter().any(|(owner, _, grants)| {
+            *owner == uid as i32 && grants.iter().any(|p| p == permission)
+        }) {
             return PERMISSION_GRANTED;
         }
         if permission == crate::modules::gms::SEND_PERMISSION {

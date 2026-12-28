@@ -531,7 +531,11 @@ pub fn read_op(parcel: &mut Parcel, op: &WireOp) -> Result<Value> {
         WireOp::FloatArray => Value::FloatArray(parcel.read_float_array()?),
         WireOp::DoubleArray => Value::DoubleArray(parcel.read_double_array()?),
         WireOp::ByteArray => Value::ByteArray(parcel.read_byte_array()?),
-        WireOp::BooleanArray => Value::Skipped,
+        WireOp::BooleanArray => Value::BooleanArray(
+            parcel
+                .read_int32_array()?
+                .map(|v| v.into_iter().map(|x| x != 0).collect()),
+        ),
         WireOp::CharArray => Value::Skipped,
         WireOp::StringArray => Value::StringArray(parcel.read_string16_array()?),
         WireOp::StringList => Value::StringList(parcel.read_string16_array()?),
@@ -652,8 +656,17 @@ pub fn write_op(parcel: &mut Parcel, op: &WireOp, value: &Value) -> Result<()> {
         WireOp::FloatArray => parcel.write_float_array(expect_float_array(value)?)?,
         WireOp::DoubleArray => parcel.write_double_array(expect_double_array(value)?)?,
         WireOp::ByteArray => parcel.write_byte_array(expect_byte_array(value)?)?,
-        WireOp::BooleanArray | WireOp::CharArray => {
-            return Err(bad("boolean[]/char[] are not modelled"))
+        WireOp::BooleanArray => {
+            let ints: Option<Vec<i32>> = match value {
+                Value::BooleanArray(opt) => opt
+                    .as_ref()
+                    .map(|v| v.iter().map(|&b| i32::from(b)).collect()),
+                _ => return Err(bad("expected BooleanArray")),
+            };
+            parcel.write_int32_array(ints.as_deref())?;
+        }
+        WireOp::CharArray => {
+            return Err(bad("char[] is not modelled"))
         }
         WireOp::StringArray | WireOp::StringList => {
             let arr = expect_string_list(value)?;

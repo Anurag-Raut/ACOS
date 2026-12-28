@@ -509,6 +509,7 @@ impl ServiceObject for PermissionsService {
                 }
                 Vec::new()
             }
+            "getSplitPermissions" => vec![crate::value::Value::List(Some(Vec::new()))],
             _ => {
                 return Err(ServiceError::UnsupportedAndroidApi {
                     interface: interface.to_string(),

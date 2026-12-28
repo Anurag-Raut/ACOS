@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="split_marker">SPLIT_FEAT_LOADED</string>
+</resources>

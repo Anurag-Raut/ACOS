@@ -1348,6 +1348,9 @@ impl PackageInstallerState {
             let mut guard = atms
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if validated.replacing {
+                guard.ams.manifests.remove_package(&validated.base.package);
+            }
             let _ = guard
                 .ams
                 .manifests
@@ -1586,14 +1589,23 @@ impl PackageInstallerState {
         parcel.write_int32(session.user_id);
         write_opt_str16(parcel, session.installer_package_name.as_deref())?;
         write_opt_str16(parcel, session.installer_attribution_tag.as_deref())?;
-        write_opt_str16(
-            parcel,
-            if include_paths {
-                session.resolved_base_code_path.as_deref()
-            } else {
-                None
-            },
-        )?;
+        let resolved_base_path = if include_paths {
+            session.resolved_base_code_path.clone().or_else(|| {
+                let name = session
+                    .staged_files
+                    .get("base.apk")
+                    .map(|_| "base.apk")
+                    .or_else(|| session.staged_files.keys().next().map(String::as_str))?;
+                Some(format!(
+                    "{}/{}",
+                    session.guest_stage_dir.trim_end_matches('/'),
+                    name
+                ))
+            })
+        } else {
+            None
+        };
+        write_opt_str16(parcel, resolved_base_path.as_deref())?;
         parcel.write_float(session.compute_progress());
         parcel.write_int32(i32::from(session.sealed));
         parcel.write_int32(i32::from(session.open_handles > 0));
@@ -2875,7 +2887,6 @@ impl ServiceObject for PackageInstallerSessionObject {
                     }
                 }
                 state.execute_commit(self.session_id)?;
-                self.closed = true;
                 reply.reset();
                 write_no_exception(reply);
                 Ok(true)
@@ -2886,7 +2897,6 @@ impl ServiceObject for PackageInstallerSessionObject {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 state.abandon_session_inner(caller_uid, self.session_id)?;
-                self.closed = true;
                 reply.reset();
                 write_no_exception(reply);
                 Ok(true)

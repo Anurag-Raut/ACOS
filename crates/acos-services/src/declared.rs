@@ -1207,6 +1207,8 @@ fn caller_may_act_for(uid: i32, store: &crate::permissions::PermissionStore) -> 
 fn may_manage_modes(caller: u32, store: &crate::permissions::PermissionStore) -> bool {
     matches!(caller % 100_000, 0 | 1000 | 2000)
         || store.package_for_uid(caller).as_deref() == Some("com.android.settings")
+        || store.check_uid_permission(caller, "android.permission.MANAGE_APP_OPS_MODES")
+            == crate::permissions::PERMISSION_GRANTED
 }
 
 /// Validate the requested package against the published UID table. Root and
@@ -2088,7 +2090,9 @@ impl ServiceObject for PermissionService {
                 vec![Value::Int(answer)]
             }
             "isPermissionRevokedByPolicy" => vec![Value::Bool(false)],
-            "getAllowlistedRestrictedPermissions" => vec![Value::List(Some(Vec::new()))],
+            "getAllowlistedRestrictedPermissions" | "getSplitPermissions" => {
+                vec![Value::List(Some(Vec::new()))]
+            }
             "getAutoRevokeExemptionRequestedPackages"
             | "getAutoRevokeExemptionGrantedPackages"
             | "getEnabledNotificationListenerPackages" => vec![Value::List(Some(Vec::new()))],
@@ -2242,7 +2246,18 @@ impl ServiceObject for UserService {
             "getUserRestrictions" | "getApplicationRestrictions" => {
                 vec![Value::Bundle(None)]
             }
-            "hasUserRestriction" | "hasBaseUserRestriction" => vec![Value::Bool(false)],
+            "hasUserRestriction" | "hasBaseUserRestriction" | "hasUserRestrictionForUser" => {
+                vec![Value::Bool(false)]
+            }
+            "getUserRestrictionSource" => vec![Value::Int(0)],
+            "getUserRestrictionSources" => vec![Value::List(Some(Vec::new()))],
+            "isUserOfType" => {
+                let user = int_arg(args, 0);
+                let user_type = str_arg(args, 1);
+                vec![Value::Bool(
+                    user == state.user_id && user_type == "android.os.usertype.full.SYSTEM",
+                )]
+            }
             "getUserSerialNumber" | "getUserHandle" | "getCredentialOwnerProfile" => {
                 vec![Value::Int(state.user_id)]
             }

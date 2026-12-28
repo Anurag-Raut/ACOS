@@ -4355,7 +4355,9 @@ impl PmsState {
                 }
             }
         }
-        if !is_application_uid(record.app.uid as u32)
+        let is_privileged_system = (record.app.flags & FLAG_SYSTEM) != 0
+            && (record.app.private_flags & PRIVATE_FLAG_PRIVILEGED) != 0;
+        if (!is_application_uid(record.app.uid as u32) || is_privileged_system)
             && record.granted_permissions.iter().any(|p| p == permission)
         {
             return GRANTED;
@@ -4438,6 +4440,25 @@ impl PmsState {
     /// the table is shared with `ATMS`, `core`'s `IPermissionManager` and the
     /// `system.permissions` module, so one publish keeps all of them answering
     /// per-uid questions from the same data.
+    /// Privileged system packages and their granted permissions.
+    #[must_use]
+    pub fn privileged_uid_grants(&self) -> Vec<(i32, String, Vec<String>)> {
+        self.packages
+            .iter()
+            .filter(|p| {
+                (p.app.flags & FLAG_SYSTEM) != 0
+                    && (p.app.private_flags & PRIVATE_FLAG_PRIVILEGED) != 0
+            })
+            .map(|p| {
+                (
+                    p.app.uid,
+                    p.app.package_name.clone(),
+                    p.granted_permissions.clone(),
+                )
+            })
+            .collect()
+    }
+
     fn publish_uid_grants(&self) {
         let Some(store) = self.runtime_permissions.as_ref() else {
             return;
@@ -4446,6 +4467,7 @@ impl PmsState {
             store.set_uid_grants(self.uid_grants());
             store.set_storage_targets(self.storage_targets());
             store.set_microg_verified(self.microg_verified_grants());
+            store.set_privileged_uid_grants(self.privileged_uid_grants());
         }
     }
 
@@ -4863,6 +4885,7 @@ impl PmsService {
             store.set_declared_permissions(&package, &declared);
             store.set_uid_grants(state.uid_grants());
             store.set_microg_verified(state.microg_verified_grants());
+            store.set_privileged_uid_grants(state.privileged_uid_grants());
         }
         *guard = state;
         Ok(())
@@ -4981,6 +5004,12 @@ impl ServiceObject for PmsService {
             // `GET_META_DATA` on every `PackageItemInfo` reply, exactly as
             // `PackageParser.generate*Info` does; without the flag the
             // `metaData` field is null.
+            "currentToCanonicalPackageNames" | "canonicalToCurrentPackageNames" => {
+                vec![args
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| Value::StringArray(Some(Vec::new())))]
+            }
             "getApplicationInfo" => {
                 let package = args.first().and_then(Value::as_str);
                 let flags = flags_arg(args, 1);

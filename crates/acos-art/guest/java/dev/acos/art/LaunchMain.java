@@ -8521,6 +8521,11 @@ public final class LaunchMain {
                 + " finish_during_create=true");
         System.out.flush();
         releaseHostLaunchObservation();
+        if (System.getenv("ACOSLAUNCH_LIVE_PROBE") != null) {
+            startLiveProbe(null);
+            System.out.println("ACOSLAUNCH MARK live-probe-started");
+            System.out.flush();
+        }
     }
 
     /**
@@ -8664,6 +8669,7 @@ public final class LaunchMain {
                 // LoadedApk.createOrUpdateClassLoaderLocked -> libnativeloader
                 // (the APK's class loader namespace).
                 "register_com_android_internal_os_ClassLoaderFactory",
+                "register_com_android_internal_content_NativeLibraryHelper",
                 "register_android_util_Log",
                 "register_android_util_EventLog",
                 "register_android_util_jar_StrictJarFile",

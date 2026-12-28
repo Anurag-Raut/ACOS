@@ -7233,7 +7233,11 @@ impl AmsState {
     /// `publishContentProviders`: record the app's provider binders.
     pub fn publish_content_providers(&mut self, entries: Vec<ProviderRecord>) {
         for entry in entries {
-            self.providers.insert(entry.authority.clone(), entry);
+            for auth in entry.authority.split(';').filter(|s| !s.is_empty()) {
+                let mut cloned = entry.clone();
+                cloned.authority = auth.to_string();
+                self.providers.insert(auth.to_string(), cloned);
+            }
         }
     }
 
