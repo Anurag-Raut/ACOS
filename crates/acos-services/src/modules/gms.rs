@@ -9,7 +9,7 @@
 //! Companion APK pair and verifies their identities before activation.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -831,19 +831,10 @@ pub(crate) fn verify_apk_signature(apk: &Apk) -> std::result::Result<(), String>
     if !(apk.signing.v1 || apk.signing.v2 || apk.signing.v3 || apk.signing.v3_1) {
         return Err("APK is not signed".to_string());
     }
-    let target_sdk = apk
-        .manifest()
-        .ok()
-        .and_then(|m| m.target_sdk)
-        .unwrap_or(0);
     if !(apk.signing.v2 || apk.signing.v3 || apk.signing.v3_1) {
-        if target_sdk >= 30 {
-            return Err(
-                "APK targeting SDK 30+ must be signed with APK Signature Scheme v2 or newer"
-                    .to_string(),
-            );
-        }
-        return Ok(());
+        return Err(
+            "APK is signed only with JAR Signature Scheme v1, which ACOS cannot verify".to_string(),
+        );
     }
 
     let bytes = apk.raw_bytes();
@@ -862,7 +853,13 @@ pub(crate) fn verify_apk_signature(apk: &Apk) -> std::result::Result<(), String>
     if bytes.get(magic_at..magic_at + BLOCK_MAGIC.len()) != Some(BLOCK_MAGIC.as_slice()) {
         return Err("APK signing block magic is missing".to_string());
     }
-    let size2 = read_u64_le(bytes, magic_at - 8)? as usize;
+    let pairs_end = magic_at
+        .checked_sub(8)
+        .ok_or_else(|| "APK signing block size field is missing".to_string())?;
+    let size2 = read_u64_le(bytes, pairs_end)? as usize;
+    if size2 < 24 {
+        return Err("APK signing block size is invalid".to_string());
+    }
     let block_start = (magic_at + 8)
         .checked_sub(size2)
         .ok_or_else(|| "APK signing block size is invalid".to_string())?;
@@ -873,7 +870,9 @@ pub(crate) fn verify_apk_signature(apk: &Apk) -> std::result::Result<(), String>
         return Err("APK signing block does not precede central directory".to_string());
     }
     let mut pos = block_start + 8;
-    let pairs_end = magic_at - 8;
+    if pos > pairs_end {
+        return Err("APK signing block pairs are truncated".to_string());
+    }
     let mut v2_value: Option<&[u8]> = None;
     let mut v3_value: Option<&[u8]> = None;
     let mut v31_value: Option<&[u8]> = None;
@@ -893,9 +892,21 @@ pub(crate) fn verify_apk_signature(apk: &Apk) -> std::result::Result<(), String>
         }
         let value = &bytes[value_start..value_end];
         match id {
-            ID_V2 => v2_value = Some(value),
-            ID_V3 => v3_value = Some(value),
-            ID_V3_1 => v31_value = Some(value),
+            ID_V2 => {
+                if v2_value.replace(value).is_some() {
+                    return Err("APK has multiple v2 signature blocks".to_string());
+                }
+            }
+            ID_V3 => {
+                if v3_value.replace(value).is_some() {
+                    return Err("APK has multiple v3 signature blocks".to_string());
+                }
+            }
+            ID_V3_1 => {
+                if v31_value.replace(value).is_some() {
+                    return Err("APK has multiple v3.1 signature blocks".to_string());
+                }
+            }
             _ => {}
         }
         pos = value_end;
@@ -923,6 +934,9 @@ pub(crate) fn verify_apk_signature(apk: &Apk) -> std::result::Result<(), String>
 
     let mut spos = 0;
     let signers = read_lp(scheme_value, &mut spos)?;
+    if spos != scheme_value.len() {
+        return Err("trailing bytes in APK signature scheme block".to_string());
+    }
     let mut signer_pos = 0;
     let mut signer_count = 0usize;
     while signer_pos < signers.len() {
@@ -937,71 +951,121 @@ pub(crate) fn verify_apk_signature(apk: &Apk) -> std::result::Result<(), String>
         }
         let signatures = read_lp(signer, &mut p)?;
         let public_key = read_lp(signer, &mut p)?;
+        if p != signer.len() {
+            return Err("trailing bytes in APK signer".to_string());
+        }
 
         let mut sd_pos = 0;
         let digests = read_lp(signed_data, &mut sd_pos)?;
         let certificates = read_lp(signed_data, &mut sd_pos)?;
+        if scheme_id == ID_V2 {
+            let _additional_attributes = read_lp(signed_data, &mut sd_pos)?;
+        } else {
+            let _min_sdk = read_u32_le(signed_data, sd_pos)?;
+            let _max_sdk = read_u32_le(signed_data, sd_pos + 4)?;
+            sd_pos += 8;
+            let _additional_attributes = read_lp(signed_data, &mut sd_pos)?;
+        }
+        if sd_pos != signed_data.len() {
+            return Err("trailing bytes in APK signed data".to_string());
+        }
         let mut cpos = 0;
         let leaf_cert = read_lp(certificates, &mut cpos)?;
+        while cpos < certificates.len() {
+            let _extra_cert = read_lp(certificates, &mut cpos)?;
+        }
         let cert_spki = certificate_spki(leaf_cert)?;
         if cert_spki != public_key {
             return Err("APK signer public key does not match certificate".to_string());
         }
 
         let mut sig_pos = 0;
-        let mut verified_sig = false;
+        let mut seen_sig_algorithms = BTreeSet::new();
+        let mut verified_sig_algorithms = BTreeSet::new();
         while sig_pos < signatures.len() {
             let record = read_lp(signatures, &mut sig_pos)?;
             let mut rp = 0;
             let algorithm = read_u32_le(record, rp)?;
             rp += 4;
             let sig_bytes = read_lp(record, &mut rp)?;
+            if rp != record.len() {
+                return Err("trailing bytes in APK signature record".to_string());
+            }
+            if !seen_sig_algorithms.insert(algorithm) {
+                return Err(format!(
+                    "duplicate APK signature algorithm {algorithm:#x}"
+                ));
+            }
             match algorithm {
                 SIG_RSA_PKCS1_SHA256 => {
                     rsa_pkcs1_sha256_verify(public_key, signed_data, sig_bytes)
                         .map_err(|e| format!("APK signature did not verify: {e}"))?;
-                    verified_sig = true;
+                    verified_sig_algorithms.insert(algorithm);
                 }
                 SIG_RSA_PKCS1_SHA512 => {
                     rsa_pkcs1_sha512_verify(public_key, signed_data, sig_bytes)
                         .map_err(|e| format!("APK signature did not verify: {e}"))?;
-                    verified_sig = true;
+                    verified_sig_algorithms.insert(algorithm);
                 }
-                _ => {}
+                SIG_RSA_PSS_SHA256 | SIG_RSA_PSS_SHA512 | SIG_ECDSA_SHA256 | SIG_ECDSA_SHA512
+                | SIG_DSA_SHA256 => {
+                    return Err(format!(
+                        "APK signature algorithm {algorithm:#x} is not supported"
+                    ));
+                }
+                other => {
+                    return Err(format!("unknown APK signature algorithm {other:#x}"));
+                }
             }
         }
-        if !verified_sig {
+        if verified_sig_algorithms.is_empty() {
             return Err("APK signer has no verifiable signature".to_string());
         }
 
         let mut dpos = 0;
-        let mut verified_digest = false;
+        let mut seen_digest_algorithms = BTreeSet::new();
+        let mut verified_digest_algorithms = BTreeSet::new();
         while dpos < digests.len() {
             let record = read_lp(digests, &mut dpos)?;
             let mut rp = 0;
             let algorithm = read_u32_le(record, rp)?;
             rp += 4;
             let expected_digest = read_lp(record, &mut rp)?;
+            if rp != record.len() {
+                return Err("trailing bytes in APK content digest record".to_string());
+            }
+            if !seen_digest_algorithms.insert(algorithm) {
+                return Err(format!(
+                    "duplicate APK content digest algorithm {algorithm:#x}"
+                ));
+            }
             match algorithm {
                 SIG_RSA_PSS_SHA256 | SIG_RSA_PKCS1_SHA256 | SIG_ECDSA_SHA256 | SIG_DSA_SHA256 => {
                     let computed = chunk_digest(&sections);
                     if computed.as_slice() != expected_digest {
                         return Err("APK SHA-256 content digest mismatch".to_string());
                     }
-                    verified_digest = true;
+                    verified_digest_algorithms.insert(algorithm);
                 }
                 SIG_RSA_PSS_SHA512 | SIG_RSA_PKCS1_SHA512 | SIG_ECDSA_SHA512 => {
                     let computed = chunk_digest_sha512(&sections);
                     if computed.as_slice() != expected_digest {
                         return Err("APK SHA-512 content digest mismatch".to_string());
                     }
-                    verified_digest = true;
+                    verified_digest_algorithms.insert(algorithm);
                 }
-                _ => {}
+                other => {
+                    return Err(format!(
+                        "unsupported APK content digest algorithm {other:#x}"
+                    ));
+                }
             }
         }
-        if !verified_digest {
-            return Err("APK signer has no supported content digest".to_string());
+        if !verified_sig_algorithms
+            .iter()
+            .all(|algorithm| verified_digest_algorithms.contains(algorithm))
+        {
+            return Err("APK signer is missing a content digest for its signature algorithm".to_string());
         }
     }
     if signer_count == 0 {
@@ -2613,5 +2677,43 @@ mod tests {
         assert!(parse_push_args(&json!({"data": {"k": "v"}, "message_id": multibyte_id})).is_ok());
         let over_multibyte_id = "é".repeat(MAX_PUSH_ID_BYTES / 2 + 1);
         assert!(parse_push_args(&json!({"data": {"k": "v"}, "message_id": over_multibyte_id})).is_err());
+    }
+
+    #[test]
+    fn verify_apk_signature_refuses_v1_only_apk() {
+        let Some(path) =
+            crate::workspace_path("fixtures/build/apps/pkg-target-v1.apk")
+        else {
+            return;
+        };
+        let Ok(bytes) = std::fs::read(&path) else {
+            return;
+        };
+        let eocd = find_eocd(&bytes).expect("eocd");
+        let cd_offset = read_u32_le(&bytes, eocd + 16).expect("cd offset") as usize;
+        let size2 = read_u64_le(&bytes, cd_offset - 24).expect("block size") as usize;
+        let block_start = cd_offset - 8 - size2;
+        let eocd_rel = eocd - cd_offset;
+        let mut stripped = Vec::new();
+        stripped.extend_from_slice(&bytes[..block_start]);
+        stripped.extend_from_slice(&bytes[cd_offset..]);
+        let new_eocd = block_start + eocd_rel;
+        stripped[new_eocd + 16..new_eocd + 20]
+            .copy_from_slice(&(block_start as u32).to_le_bytes());
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = std::env::temp_dir().join(format!(
+            "acos-v1-only-{}-{stamp}.apk",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, &stripped).expect("write stripped apk");
+        let apk = Apk::open(&tmp).expect("open stripped apk");
+        let _ = std::fs::remove_file(&tmp);
+        assert!(apk.signing.v1);
+        assert!(!apk.signing.v2 && !apk.signing.v3 && !apk.signing.v3_1);
+        let err = verify_apk_signature(&apk).expect_err("v1-only signature must be refused");
+        assert!(err.contains("v1"), "{err}");
     }
 }

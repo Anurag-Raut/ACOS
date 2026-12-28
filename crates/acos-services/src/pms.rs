@@ -2349,6 +2349,13 @@ impl InstalledPackage {
         })
     }
 
+    /// Set the package's allocated uid on every copy of the record.
+    pub fn rebind_uid(&mut self, uid: i32) {
+        self.app.uid = uid;
+        self.package.application.uid = uid;
+        self.manifest.uid = uid;
+    }
+
     /// Build the synthetic host-owned package record (`com.google.android.gms`).
     ///
     /// The record carries the synthetic manifest's service declaration, the
@@ -3531,6 +3538,164 @@ impl PmsState {
                         format!(
                             "microG APK {package} identity changed between inspection and install"
                         ),
+                    ));
+                }
+                Some(MicrogVerifiedPackage {
+                    package: package.clone(),
+                    uid,
+                    file_sha256: opened.file_sha256,
+                    signer_sha256: opened.signer_sha256,
+                    location_permissions: opened.location_permissions,
+                    broker_permissions: opened.broker_permissions,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(idx) = replacing_idx {
+            self.packages[idx] = record;
+        } else {
+            self.uid_packages.push((uid, package));
+            self.packages.push(record);
+        }
+        if let (Some(verified), Some(pending)) = (microg_verified, self.microg_pending.as_mut()) {
+            pending
+                .verified
+                .retain(|entry| entry.package != verified.package);
+            pending.verified.push(verified);
+        }
+        self.try_activate_microg()?;
+        self.publish_uid_grants();
+        Ok(uid)
+    }
+
+    /// Install an extra package whose record and open APK were prepared outside
+    /// the lock. Only state mutation and identity checks run under the lock.
+    pub fn install_prepared_extra_package(
+        &mut self,
+        mut record: InstalledPackage,
+        base_apk: &acos_apk::Apk,
+        replace_existing: bool,
+    ) -> Result<i32> {
+        let manifest_pkg = record.package.package_name.clone();
+        let existing_idx = self
+            .packages
+            .iter()
+            .position(|p| p.package.package_name == manifest_pkg);
+        let (uid, replacing_idx, prev_first_install) = match existing_idx {
+            Some(idx) if replace_existing => {
+                if idx == self.primary {
+                    return Err(pms_bad_request(
+                        "installPackage",
+                        format!("cannot replace primary package {manifest_pkg}"),
+                    ));
+                }
+                let prev = &self.packages[idx];
+                (prev.app.uid, Some(idx), prev.package.first_install_time)
+            }
+            Some(_) => {
+                return Err(pms_bad_request(
+                    "installPackage",
+                    format!("package {manifest_pkg} is already installed in this session"),
+                ));
+            }
+            None => {
+                if self.uid_packages.iter().any(|(_, name)| name == &manifest_pkg) {
+                    return Err(pms_bad_request(
+                        "installPackage",
+                        format!("package {manifest_pkg} is already installed in this session"),
+                    ));
+                }
+                (self.next_uid()?, None, 0)
+            }
+        };
+        record.rebind_uid(uid);
+        let now_ms = crate::intents::now_ms() as i64;
+        record.package.first_install_time = if prev_first_install > 0 {
+            prev_first_install
+        } else {
+            now_ms
+        };
+        record.package.last_update_time = now_ms;
+        let package = record.package.package_name.clone();
+        if replacing_idx.is_none()
+            && (self.uid_packages.iter().any(|(entry_uid, _)| *entry_uid == uid)
+                || self.packages.iter().any(|p| p.app.uid == uid))
+        {
+            return Err(pms_bad_request(
+                "installPackage",
+                format!("uid {uid} is already assigned to another package"),
+            ));
+        }
+        let incoming_declares_send = record
+            .declared_permissions
+            .iter()
+            .any(|declared| declared.name == crate::modules::gms::SEND_PERMISSION);
+        let existing_declares_send = self.packages.iter().enumerate().any(|(i, p)| {
+            Some(i) != replacing_idx
+                && p.declared_permissions
+                    .iter()
+                    .any(|declared| declared.name == crate::modules::gms::SEND_PERMISSION)
+        });
+        let existing_synthetic = self
+            .packages
+            .iter()
+            .enumerate()
+            .any(|(i, p)| Some(i) != replacing_idx && p.package.package_name == crate::modules::gms::SYNTHETIC_PACKAGE);
+        if incoming_declares_send && (existing_declares_send || existing_synthetic) {
+            return Err(pms_bad_request(
+                "installPackage",
+                format!(
+                    "package {package} cannot declare {}; the permission is owned by the synthetic gms package",
+                    crate::modules::gms::SEND_PERMISSION
+                ),
+            ));
+        }
+        let microg_verified = if crate::modules::gms::is_microg_package(&package) {
+            if let Some(pending) = self.microg_pending.as_ref() {
+                let identity = pending
+                    .identities
+                    .iter()
+                    .find(|identity| identity.package == package)
+                    .cloned()
+                    .ok_or_else(|| {
+                        pms_bad_request(
+                            "installPackage",
+                            format!("microG APK {package} is not part of the staged package pair"),
+                        )
+                    })?;
+                let opened_digest: [u8; 32] = Sha256::digest(base_apk.raw_bytes()).into();
+                if opened_digest != identity.file_sha256 {
+                    return Err(pms_bad_request(
+                        "installPackage",
+                        format!(
+                            "microG APK {package} bytes changed between inspection and install (sha256 {} != {})",
+                            crate::modules::gms::hex_encode(&opened_digest),
+                            identity.file_sha256_hex()
+                        ),
+                    ));
+                }
+                let opened =
+                    crate::modules::gms::verify_microg_opened_apk(base_apk, &package).map_err(
+                        |error| {
+                            pms_bad_request(
+                                "installPackage",
+                                format!(
+                                    "microG APK {package} failed identity verification at install: {error}"
+                                ),
+                            )
+                        },
+                    )?;
+                if opened.signer_sha256 != identity.signer_sha256
+                    || opened.version_code != identity.version_code
+                    || opened.location_permissions != identity.location_permissions
+                    || opened.broker_permissions != identity.broker_permissions
+                {
+                    return Err(pms_bad_request(
+                        "installPackage",
+                        format!("microG APK {package} identity changed between inspection and install"),
                     ));
                 }
                 Some(MicrogVerifiedPackage {

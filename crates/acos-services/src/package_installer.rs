@@ -276,6 +276,30 @@ impl ActiveBridge {
     }
 }
 
+#[derive(Debug, Clone)]
+struct SessionCommitSnapshot {
+    session_id: i32,
+    installer_uid: u32,
+    installer_package_name: Option<String>,
+    initiating_package_name: Option<String>,
+    params: SessionParamsData,
+    stage_dir: PathBuf,
+    guest_stage_dir: String,
+    staged_files: BTreeMap<String, PathBuf>,
+    removed_splits: BTreeSet<String>,
+    status_receiver: Option<u64>,
+    app_package_name: Option<String>,
+}
+
+struct ExistingPackageFacts {
+    base_path: PathBuf,
+    split_names: Vec<String>,
+    split_paths: Vec<PathBuf>,
+    is_primary: bool,
+    version_code: i64,
+    signatures: Vec<Vec<u8>>,
+}
+
 struct InstallSessionRecord {
     session_id: i32,
     user_id: i32,
@@ -356,6 +380,39 @@ impl InstallSessionRecord {
             .as_deref()
             .or(self.params.app_package_name.as_deref())
     }
+
+    fn commit_snapshot(&self) -> SessionCommitSnapshot {
+        SessionCommitSnapshot {
+            session_id: self.session_id,
+            installer_uid: self.installer_uid,
+            installer_package_name: self.installer_package_name.clone(),
+            initiating_package_name: self.initiating_package_name.clone(),
+            params: self.params.clone(),
+            stage_dir: self.stage_dir.clone(),
+            guest_stage_dir: self.guest_stage_dir.clone(),
+            staged_files: self.staged_files.clone(),
+            removed_splits: self.removed_splits.clone(),
+            status_receiver: self.status_receiver,
+            app_package_name: self.app_package_name.clone(),
+        }
+    }
+}
+
+fn existing_package_facts(
+    pms: &Arc<Mutex<PmsState>>,
+    package: &str,
+) -> Option<ExistingPackageFacts> {
+    let guard = pms
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.lookup(Some(package)).map(|record| ExistingPackageFacts {
+        base_path: record.apk_path.clone(),
+        split_names: record.app.split_names.clone(),
+        split_paths: record.split_apk_paths.clone(),
+        is_primary: record.package.package_name == guard.primary().package.package_name,
+        version_code: guard.long_version_code(package).unwrap_or(0),
+        signatures: record.package.signatures.clone(),
+    })
 }
 
 /// Shared state behind `IPackageInstaller`, active sessions, and delete observers.
@@ -766,15 +823,15 @@ impl PackageInstallerState {
     }
 
     fn validate_staged_apks(
-        &self,
-        session: &InstallSessionRecord,
+        pms: &Arc<Mutex<PmsState>>,
+        session: &SessionCommitSnapshot,
     ) -> std::result::Result<ValidatedPackageSet, (i32, String)> {
-        let mut candidate_files: Vec<(String, PathBuf, bool)> = Vec::new();
+        let mut candidate_files: Vec<(String, PathBuf)> = Vec::new();
         for (name, path) in &session.staged_files {
             if session.removed_splits.contains(name) {
                 continue;
             }
-            candidate_files.push((name.clone(), path.clone(), true));
+            candidate_files.push((name.clone(), path.clone()));
         }
 
         if candidate_files.is_empty() && session.params.mode != MODE_INHERIT_EXISTING {
@@ -787,7 +844,7 @@ impl PackageInstallerState {
         if session.params.mode == MODE_INHERIT_EXISTING {
             let mut target_pkg = session.params.app_package_name.clone();
             if target_pkg.is_none() {
-                for (_, path, _) in &candidate_files {
+                for (_, path) in &candidate_files {
                     if let Ok(apk) = Apk::open(path) {
                         if let Ok(manifest) = apk.manifest() {
                             target_pkg = Some(manifest.package);
@@ -802,18 +859,14 @@ impl PackageInstallerState {
                     "MODE_INHERIT_EXISTING requires an installed package".to_string(),
                 )
             })?;
-            let pms = self
-                .pms
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let existing = pms.lookup(Some(&pkg_name)).ok_or_else(|| {
+            let existing = existing_package_facts(pms, &pkg_name).ok_or_else(|| {
                 (
                     INSTALL_FAILED_INVALID_APK,
                     format!("Package {pkg_name} is not installed"),
                 )
             })?;
             let mut staged_split_names: BTreeSet<Option<String>> = BTreeSet::new();
-            for (_, path, _) in &candidate_files {
+            for (_, path) in &candidate_files {
                 if let Ok(apk) = Apk::open(path) {
                     if let Ok(manifest) = apk.manifest() {
                         staged_split_names.insert(manifest.split);
@@ -821,25 +874,23 @@ impl PackageInstallerState {
                 }
             }
             if !staged_split_names.contains(&None) {
-                let base_path = PathBuf::from(&existing.app.source_dir);
-                if base_path.exists() {
-                    candidate_files.push(("base.apk".to_string(), base_path, false));
+                if existing.base_path.exists() {
+                    candidate_files.push(("base.apk".to_string(), existing.base_path.clone()));
                 }
             }
             for (split_name, host_path) in existing
-                .app
                 .split_names
                 .iter()
-                .zip(existing.app.split_source_dirs.iter())
+                .zip(existing.split_paths.iter())
             {
                 if session.removed_splits.contains(split_name)
                     || staged_split_names.contains(&Some(split_name.clone()))
                 {
                     continue;
                 }
-                let p = PathBuf::from(host_path);
-                if p.exists() {
-                    candidate_files.push((format!("split_{split_name}.apk"), p, false));
+                if host_path.exists() {
+                    candidate_files
+                        .push((format!("split_{split_name}.apk"), host_path.clone()));
                 }
             }
         }
@@ -848,21 +899,19 @@ impl PackageInstallerState {
         let mut splits: Vec<ValidatedApk> = Vec::new();
         let mut seen_splits: BTreeSet<String> = BTreeSet::new();
 
-        for (stage_name, path, is_staged) in candidate_files {
+        for (stage_name, path) in candidate_files {
             let apk = Apk::open(&path).map_err(|e| {
                 (
                     INSTALL_PARSE_FAILED_NOT_APK,
                     format!("Failed to parse {stage_name}: {e}"),
                 )
             })?;
-            if is_staged {
-                crate::modules::gms::verify_apk_signature(&apk).map_err(|e| {
-                    (
-                        INSTALL_PARSE_FAILED_NO_CERTIFICATES,
-                        format!("Signature verification failed for {stage_name}: {e}"),
-                    )
-                })?;
-            }
+            crate::modules::gms::verify_apk_signature(&apk).map_err(|e| {
+                (
+                    INSTALL_PARSE_FAILED_NO_CERTIFICATES,
+                    format!("Signature verification failed for {stage_name}: {e}"),
+                )
+            })?;
             let manifest = apk.manifest().map_err(|e| {
                 (
                     INSTALL_PARSE_FAILED_NOT_APK,
@@ -948,20 +997,16 @@ impl PackageInstallerState {
             }
         }
 
-        let pms = self
-            .pms
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut replacing = false;
-        if let Some(existing) = pms.lookup(Some(&base.package)) {
+        if let Some(existing) = existing_package_facts(pms, &base.package) {
             replacing = true;
-            if existing.package.package_name == pms.primary().package.package_name {
+            if existing.is_primary {
                 return Err((
                     INSTALL_FAILED_UPDATE_INCOMPATIBLE,
                     format!("Cannot replace active primary package {}", base.package),
                 ));
             }
-            let existing_version = pms.long_version_code(&base.package).unwrap_or(0);
+            let existing_version = existing.version_code;
             if session.params.required_installed_version_code != VERSION_CODE_HIGHEST
                 && session.params.required_installed_version_code != existing_version
             {
@@ -973,7 +1018,7 @@ impl PackageInstallerState {
                     ),
                 ));
             }
-            if !certificates_equal(&existing.package.signatures, &base.signatures) {
+            if !certificates_equal(&existing.signatures, &base.signatures) {
                 return Err((
                     INSTALL_FAILED_UPDATE_INCOMPATIBLE,
                     format!(
@@ -1010,37 +1055,113 @@ impl PackageInstallerState {
         })
     }
 
-    fn execute_commit(&mut self, session_id: i32) -> Result<()> {
-        let Some(session) = self.sessions.get_mut(&session_id) else {
-            return Err(ServiceError::android(
-                EX_ILLEGAL_STATE,
-                format!("Session {session_id} does not exist"),
-            ));
-        };
-        if session.destroyed {
-            return Err(ServiceError::android(
-                EX_ILLEGAL_STATE,
-                format!("Session {session_id} is destroyed"),
-            ));
-        }
-        session.prune_closed_bridges();
-        if let Some(err) = session.take_bridge_error() {
-            let receiver = session.status_receiver;
-            let pkg = session.resolved_app_package_name().map(str::to_string);
+    fn fail_session_flow(
+        state: &Arc<Mutex<PackageInstallerState>>,
+        session_id: i32,
+        package_name: Option<&str>,
+        legacy_code: i32,
+        message: &str,
+    ) -> Result<()> {
+        let (receiver, stage_dir) = {
+            let mut guard = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(session) = guard.sessions.get_mut(&session_id) else {
+                return Ok(());
+            };
+            session.force_close_bridges();
             session.destroyed = true;
             session.session_failed = true;
-            session.session_error_code = INSTALL_FAILED_INSUFFICIENT_STORAGE;
-            session.session_error_message = err.clone();
-            let stage_dir = session.stage_dir.clone();
+            session.session_error_code = legacy_code;
+            session.session_error_message = message.to_string();
+            (session.status_receiver, session.stage_dir.clone())
+        };
+        let _ = fs::remove_dir_all(&stage_dir);
+        let mut guard = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.send_install_status(receiver, session_id, package_name, legacy_code, message);
+        guard.emit_callback(
+            session_id,
+            TX_CALLBACK_ON_SESSION_FINISHED,
+            "onSessionFinished",
+            CallbackPayload::Bool(false),
+        );
+        Ok(())
+    }
+
+    fn commit_session_flow(
+        state: &Arc<Mutex<PackageInstallerState>>,
+        session_id: i32,
+        caller_uid: Option<u32>,
+        status_receiver: Option<u64>,
+        from_permissions_result: bool,
+    ) -> Result<()> {
+        let (snapshot, bridge_error) = {
+            let mut guard = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(session) = guard.sessions.get_mut(&session_id) else {
+                return Err(ServiceError::android(
+                    EX_ILLEGAL_STATE,
+                    format!("Session {session_id} does not exist"),
+                ));
+            };
+            if session.destroyed {
+                return Err(ServiceError::android(
+                    EX_ILLEGAL_STATE,
+                    format!("Session {session_id} is destroyed"),
+                ));
+            }
+            if let Some(uid) = caller_uid {
+                Self::enforce_session_owner("commit", uid, session)?;
+            }
+            if !from_permissions_result {
+                if session.committed {
+                    return Err(ServiceError::android(
+                        EX_SECURITY,
+                        "Session is already committed",
+                    ));
+                }
+                if session.has_open_bridges() {
+                    return Err(ServiceError::android(EX_SECURITY, "Files still open"));
+                }
+                session.sealed = true;
+                session.committed = true;
+                session.status_receiver = status_receiver;
+                if session.open_handles > 0 {
+                    session.open_handles -= 1;
+                }
+            }
+            session.prune_closed_bridges();
+            if let Some(err) = session.take_bridge_error() {
+                let receiver = session.status_receiver;
+                let pkg = session.resolved_app_package_name().map(str::to_string);
+                session.force_close_bridges();
+                session.destroyed = true;
+                session.session_failed = true;
+                session.session_error_code = INSTALL_FAILED_INSUFFICIENT_STORAGE;
+                session.session_error_message = err.clone();
+                let stage_dir = session.stage_dir.clone();
+                (None, Some((receiver, pkg, err, stage_dir)))
+            } else {
+                (Some(session.commit_snapshot()), None)
+            }
+        };
+
+        if let Some((receiver, pkg, err, stage_dir)) = bridge_error {
             let _ = fs::remove_dir_all(&stage_dir);
-            self.send_install_status(
+            let mut guard = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.send_install_status(
                 receiver,
                 session_id,
                 pkg.as_deref(),
                 INSTALL_FAILED_INSUFFICIENT_STORAGE,
                 &err,
             );
-            self.emit_callback(
+            guard.emit_callback(
                 session_id,
                 TX_CALLBACK_ON_SESSION_FINISHED,
                 "onSessionFinished",
@@ -1048,47 +1169,34 @@ impl PackageInstallerState {
             );
             return Ok(());
         }
+        let snapshot = snapshot.expect("commit snapshot after bridge check");
 
-        let validated = {
-            let session = self.sessions.get(&session_id).unwrap();
-            self.validate_staged_apks(session)
+        let pms = {
+            let guard = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(&guard.pms)
         };
-
-        let validated = match validated {
-            Ok(v) => v,
+        let validated = match Self::validate_staged_apks(&pms, &snapshot) {
+            Ok(validated) => validated,
             Err((legacy_code, msg)) => {
-                let (receiver, pkg, stage_dir) = {
-                    let s = self.sessions.get_mut(&session_id).unwrap();
-                    s.force_close_bridges();
-                    s.destroyed = true;
-                    s.session_failed = true;
-                    s.session_error_code = legacy_code;
-                    s.session_error_message = msg.clone();
-                    (
-                        s.status_receiver,
-                        s.resolved_app_package_name().map(str::to_string),
-                        s.stage_dir.clone(),
-                    )
-                };
-                let _ = fs::remove_dir_all(&stage_dir);
-                self.send_install_status(receiver, session_id, pkg.as_deref(), legacy_code, &msg);
-                self.emit_callback(
+                let pkg = snapshot
+                    .app_package_name
+                    .as_deref()
+                    .or(snapshot.params.app_package_name.as_deref());
+                return Self::fail_session_flow(
+                    state,
                     session_id,
-                    TX_CALLBACK_ON_SESSION_FINISHED,
-                    "onSessionFinished",
-                    CallbackPayload::Bool(false),
+                    pkg,
+                    legacy_code,
+                    &msg,
                 );
-                return Ok(());
             }
         };
 
         let guest_staged_base = format!(
             "{}/{}",
-            self.sessions
-                .get(&session_id)
-                .unwrap()
-                .guest_stage_dir
-                .trim_end_matches('/'),
+            snapshot.guest_stage_dir.trim_end_matches('/'),
             validated
                 .base
                 .path
@@ -1096,27 +1204,56 @@ impl PackageInstallerState {
                 .and_then(|n| n.to_str())
                 .unwrap_or("base.apk")
         );
-        {
-            let s = self.sessions.get_mut(&session_id).unwrap();
-            s.app_package_name = Some(validated.base.package.clone());
-            s.resolved_base_code_path = Some(guest_staged_base);
-        }
-
         let needs_user_action = {
-            let s = self.sessions.get(&session_id).unwrap();
-            self.should_require_user_action(s, &validated.base.package, validated.base.target_sdk)
+            let mut guard = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            {
+                let Some(session) = guard.sessions.get_mut(&session_id) else {
+                    return Err(ServiceError::android(
+                        EX_ILLEGAL_STATE,
+                        format!("Session {session_id} does not exist"),
+                    ));
+                };
+                session.app_package_name = Some(validated.base.package.clone());
+                session.resolved_base_code_path = Some(guest_staged_base);
+            }
+            let Some(session) = guard.sessions.get(&session_id) else {
+                return Ok(());
+            };
+            guard.should_require_user_action(
+                session,
+                &validated.base.package,
+                validated.base.target_sdk,
+            )
         };
 
         if needs_user_action {
-            let Some(installer_pkg) = self.config.installer_app_package.clone() else {
+            let installer_pkg = {
+                let guard = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.config.installer_app_package.clone()
+            };
+            let Some(installer_pkg) = installer_pkg else {
                 let stage_dir = {
-                    let s = self.sessions.get_mut(&session_id).unwrap();
-                    s.force_close_bridges();
-                    s.destroyed = true;
-                    s.session_failed = true;
-                    s.stage_dir.clone()
+                    let mut guard = state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let stage_dir = guard
+                        .sessions
+                        .get_mut(&session_id)
+                        .map(|session| {
+                            session.force_close_bridges();
+                            session.destroyed = true;
+                            session.session_failed = true;
+                            session.stage_dir.clone()
+                        });
+                    stage_dir
                 };
-                let _ = fs::remove_dir_all(&stage_dir);
+                if let Some(stage_dir) = stage_dir {
+                    let _ = fs::remove_dir_all(&stage_dir);
+                }
                 return Err(ServiceError::UnsupportedAndroidApi {
                     interface: PACKAGE_INSTALLER_SESSION_DESCRIPTOR.to_string(),
                     code: TX_SESSION_COMMIT,
@@ -1125,39 +1262,61 @@ impl PackageInstallerState {
                 });
             };
             let receiver = {
-                let s = self.sessions.get_mut(&session_id).unwrap();
-                s.pending_user_action_reason = REASON_CONFIRM_PACKAGE_CHANGE;
-                s.status_receiver
+                let mut guard = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(session) = guard.sessions.get_mut(&session_id) else {
+                    return Ok(());
+                };
+                session.pending_user_action_reason = REASON_CONFIRM_PACKAGE_CHANGE;
+                session.status_receiver
             };
             let mut confirm = IntentFacts::action(ACTION_CONFIRM_INSTALL);
             confirm.package = Some(installer_pkg);
             confirm
                 .extras
                 .insert(EXTRA_SESSION_ID.to_string(), Extra::Int(session_id));
-            self.send_user_action_required(receiver, session_id, &confirm);
+            let guard = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.send_user_action_required(receiver, session_id, &confirm);
             return Ok(());
         }
 
-        self.install_validated_session(session_id, validated)
+        Self::install_validated_session_flow(state, snapshot, validated)
     }
 
-    fn install_validated_session(
-        &mut self,
-        session_id: i32,
+    fn install_validated_session_flow(
+        state: &Arc<Mutex<PackageInstallerState>>,
+        snapshot: SessionCommitSnapshot,
         validated: ValidatedPackageSet,
     ) -> Result<()> {
-        let gen = self.install_generation;
-        self.install_generation += 1;
+        let (gen, installed_root, guest_installed_root, abi_policy, pms, atms) = {
+            let mut guard = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let gen = guard.install_generation;
+            guard.install_generation += 1;
+            (
+                gen,
+                guard.config.installed_root.clone(),
+                guard.config.guest_installed_root.clone(),
+                guard.config.abi_policy.clone(),
+                Arc::clone(&guard.pms),
+                guard.atms.clone(),
+            )
+        };
         let dir_name = format!("{}-{gen}", validated.base.package);
-        let install_dir = self.config.installed_root.join(&dir_name);
+        let install_dir = installed_root.join(&dir_name);
         let guest_dir = format!(
             "{}/{}",
-            self.config.guest_installed_root.trim_end_matches('/'),
+            guest_installed_root.trim_end_matches('/'),
             dir_name
         );
         if let Err(err) = fs::create_dir_all(&install_dir) {
-            return self.fail_session(
-                session_id,
+            return Self::fail_session_flow(
+                state,
+                snapshot.session_id,
                 Some(&validated.base.package),
                 INSTALL_FAILED_INSUFFICIENT_STORAGE,
                 &format!("Cannot create install dir: {err}"),
@@ -1168,8 +1327,9 @@ impl PackageInstallerState {
         let guest_base = format!("{guest_dir}/base.apk");
         if let Err(err) = fs::copy(&validated.base.path, &base_dest) {
             let _ = fs::remove_dir_all(&install_dir);
-            return self.fail_session(
-                session_id,
+            return Self::fail_session_flow(
+                state,
+                snapshot.session_id,
                 Some(&validated.base.package),
                 INSTALL_FAILED_INSUFFICIENT_STORAGE,
                 &format!("Cannot copy base APK: {err}"),
@@ -1184,8 +1344,9 @@ impl PackageInstallerState {
             let guest_split = format!("{guest_dir}/{file_name}");
             if let Err(err) = fs::copy(&split.path, &dest) {
                 let _ = fs::remove_dir_all(&install_dir);
-                return self.fail_session(
-                    session_id,
+                return Self::fail_session_flow(
+                    state,
+                    snapshot.session_id,
                     Some(&validated.base.package),
                     INSTALL_FAILED_INSUFFICIENT_STORAGE,
                     &format!("Cannot copy split APK {split_name}: {err}"),
@@ -1194,148 +1355,228 @@ impl PackageInstallerState {
             split_pairs.push((dest, guest_split));
         }
 
-        let (
-            initiating_pkg,
-            installer_pkg,
-            installer_uid,
-            package_source,
-            force_queryable,
-            install_flags,
-            permission_states,
-            receiver,
-            stage_dir,
-        ) = {
-            let s = self.sessions.get(&session_id).unwrap();
-            (
-                s.initiating_package_name.clone(),
-                s.installer_package_name.clone(),
-                s.installer_uid,
-                s.params.package_source,
-                s.params.force_queryable_override,
-                s.params.install_flags,
-                s.params.permission_states.clone(),
-                s.status_receiver,
-                s.stage_dir.clone(),
-            )
-        };
-
-        let lib_root = install_dir.join("lib");
-        let _ = fs::create_dir_all(&lib_root);
-        let guest_lib_root = format!("{guest_dir}/lib");
-        let layout = match Apk::open(&base_dest) {
-            Ok(base_opened) => {
-                let mut split_opened = Vec::with_capacity(split_pairs.len());
-                for (p, _) in &split_pairs {
-                    if let Ok(a) = Apk::open(p) {
-                        split_opened.push((p.clone(), a));
-                    }
-                }
-                let split_refs: Vec<(PathBuf, &Apk)> = split_opened
-                    .iter()
-                    .map(|(p, a)| (p.clone(), a))
-                    .collect();
-                match crate::native_libs::install_package_with_policy(
-                    &base_opened,
-                    &base_dest,
-                    &split_refs,
-                    &lib_root,
-                    &self.config.abi_policy,
-                ) {
-                    Ok(crate::native_libs::NativeLibInstall::Installed { abi, .. }) => {
-                        let isa = crate::native_libs::instruction_set(&abi).to_string();
-                        let native_dir = if abi == acos_apk::ARM64_ABI {
-                            format!("{guest_lib_root}/{isa}")
-                        } else {
-                            format!("{guest_lib_root}/{abi}")
-                        };
-                        crate::native_libs::NativeLibLayout {
-                            primary_cpu_abi: Some(abi.clone()),
-                            abi,
-                            isa,
-                            root_dir: guest_lib_root,
-                            native_dir,
-                        }
-                    }
-                    Ok(_) => crate::native_libs::NativeLibLayout {
-                        abi: crate::native_libs::HOST_ABI.to_string(),
-                        primary_cpu_abi: None,
-                        isa: crate::native_libs::instruction_set(crate::native_libs::HOST_ABI)
-                            .to_string(),
-                        root_dir: guest_lib_root.clone(),
-                        native_dir: format!("{guest_lib_root}/{}", crate::native_libs::HOST_ABI),
-                    },
-                    Err(err) => {
-                        let _ = fs::remove_dir_all(&install_dir);
-                        return self.fail_session(
-                            session_id,
-                            Some(&validated.base.package),
-                            INSTALL_FAILED_INVALID_APK,
-                            &format!("Unsupported native ABI: {err}"),
-                        );
-                    }
-                }
-            }
+        let base_open = match crate::apk_facts::open_shared(&base_dest) {
+            Ok(apk) => apk,
             Err(err) => {
                 let _ = fs::remove_dir_all(&install_dir);
-                return self.fail_session(
-                    session_id,
+                return Self::fail_session_flow(
+                    state,
+                    snapshot.session_id,
                     Some(&validated.base.package),
                     INSTALL_FAILED_INVALID_APK,
                     &format!("Cannot reopen copied base APK: {err}"),
                 );
             }
         };
-
-        let install_res = {
-            let mut pms = self
-                .pms
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let uid = pms.install_extra_with_splits_layout_replace(
-                &base_dest,
-                Some(&guest_base),
-                Some(&layout.native_dir),
-                &split_pairs,
-                &self.config.abi_policy,
-                Some(&layout),
-                validated.replacing,
-            )?;
-            pms.set_install_source(
-                &validated.base.package,
-                initiating_pkg.clone(),
-                installer_pkg.clone(),
-                package_source,
-                force_queryable,
-            );
-            if (install_flags & INSTALL_GRANT_ALL_REQUESTED_PERMISSIONS) != 0 {
-                if let Some(rec) = pms.lookup(Some(&validated.base.package)) {
-                    let req: Vec<String> = rec.package.requested_permissions.clone();
-                    let req_refs: Vec<&str> = req.iter().map(String::as_str).collect();
-                    pms.grant_package_permissions(&validated.base.package, &req_refs);
+        let mut split_open: Vec<(PathBuf, Arc<Apk>, String)> =
+            Vec::with_capacity(split_pairs.len());
+        for (dest, guest) in &split_pairs {
+            match crate::apk_facts::open_shared(dest) {
+                Ok(apk) => split_open.push((dest.clone(), apk, guest.clone())),
+                Err(err) => {
+                    let _ = fs::remove_dir_all(&install_dir);
+                    return Self::fail_session_flow(
+                        state,
+                        snapshot.session_id,
+                        Some(&validated.base.package),
+                        INSTALL_FAILED_INVALID_APK,
+                        &format!("Cannot reopen copied split APK: {err}"),
+                    );
                 }
             }
-            let explicit_grants: Vec<String> = permission_states
-                .iter()
-                .filter_map(|(perm, state)| (*state == 1).then_some(perm.clone()))
-                .collect();
-            if !explicit_grants.is_empty() {
-                let refs: Vec<&str> = explicit_grants.iter().map(String::as_str).collect();
-                pms.grant_package_permissions(&validated.base.package, &refs);
+        }
+        let split_refs: Vec<(PathBuf, &Apk)> = split_open
+            .iter()
+            .map(|(path, apk, _)| (path.clone(), apk.as_ref()))
+            .collect();
+
+        let lib_root = install_dir.join("lib");
+        let _ = fs::create_dir_all(&lib_root);
+        let guest_lib_root = format!("{guest_dir}/lib");
+        let layout = match crate::native_libs::install_package_with_policy(
+            &base_open,
+            &base_dest,
+            &split_refs,
+            &lib_root,
+            &abi_policy,
+        ) {
+            Ok(crate::native_libs::NativeLibInstall::Installed { abi, .. }) => {
+                let isa = crate::native_libs::instruction_set(&abi).to_string();
+                let native_dir = if abi == acos_apk::ARM64_ABI {
+                    format!("{guest_lib_root}/{isa}")
+                } else {
+                    format!("{guest_lib_root}/{abi}")
+                };
+                crate::native_libs::NativeLibLayout {
+                    primary_cpu_abi: Some(abi.clone()),
+                    abi,
+                    isa,
+                    root_dir: guest_lib_root,
+                    native_dir,
+                }
             }
-            let visible = pms.visible_uids_for_package(
-                &validated.base.package,
-                Some(installer_uid),
-                force_queryable,
-            );
-            Ok::<(i32, BTreeSet<u32>), ServiceError>((uid, visible))
+            Ok(_) => crate::native_libs::NativeLibLayout {
+                abi: crate::native_libs::HOST_ABI.to_string(),
+                primary_cpu_abi: None,
+                isa: crate::native_libs::instruction_set(crate::native_libs::HOST_ABI).to_string(),
+                root_dir: guest_lib_root.clone(),
+                native_dir: format!("{guest_lib_root}/{}", crate::native_libs::HOST_ABI),
+            },
+            Err(err) => {
+                let _ = fs::remove_dir_all(&install_dir);
+                return Self::fail_session_flow(
+                    state,
+                    snapshot.session_id,
+                    Some(&validated.base.package),
+                    INSTALL_FAILED_INVALID_APK,
+                    &format!("Unsupported native ABI: {err}"),
+                );
+            }
+        };
+
+        let base_manifest = match base_open.manifest() {
+            Ok(manifest) => manifest,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&install_dir);
+                return Self::fail_session_flow(
+                    state,
+                    snapshot.session_id,
+                    Some(&validated.base.package),
+                    INSTALL_FAILED_INVALID_APK,
+                    &format!("Cannot read copied base manifest: {err}"),
+                );
+            }
+        };
+        let base_dom = match base_open.manifest_dom() {
+            Ok(dom) => dom,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&install_dir);
+                return Self::fail_session_flow(
+                    state,
+                    snapshot.session_id,
+                    Some(&validated.base.package),
+                    INSTALL_FAILED_INVALID_APK,
+                    &format!("Cannot read copied base manifest dom: {err}"),
+                );
+            }
+        };
+        let base_resources = base_open.resources().ok().flatten();
+        let mut prepared_splits = Vec::with_capacity(split_open.len());
+        for (dest, apk, _) in &split_open {
+            let manifest = match apk.manifest() {
+                Ok(manifest) => manifest,
+                Err(err) => {
+                    let _ = fs::remove_dir_all(&install_dir);
+                    return Self::fail_session_flow(
+                        state,
+                        snapshot.session_id,
+                        Some(&validated.base.package),
+                        INSTALL_FAILED_INVALID_APK,
+                        &format!("Cannot read copied split manifest {}: {err}", dest.display()),
+                    );
+                }
+            };
+            let dom = match apk.manifest_dom() {
+                Ok(dom) => dom,
+                Err(err) => {
+                    let _ = fs::remove_dir_all(&install_dir);
+                    return Self::fail_session_flow(
+                        state,
+                        snapshot.session_id,
+                        Some(&validated.base.package),
+                        INSTALL_FAILED_INVALID_APK,
+                        &format!(
+                            "Cannot read copied split manifest dom {}: {err}",
+                            dest.display()
+                        ),
+                    );
+                }
+            };
+            prepared_splits.push((manifest, dom, apk.resources().ok().flatten()));
+        }
+
+        let record_split_refs: Vec<(PathBuf, &Apk, Option<String>)> = split_open
+            .iter()
+            .map(|(path, apk, guest)| (path.clone(), apk.as_ref(), Some(guest.clone())))
+            .collect();
+        let mut record = match crate::pms::InstalledPackage::from_opened_with_splits_policy(
+            &base_dest,
+            &base_open,
+            &record_split_refs,
+            crate::pms::FIXTURE_UID,
+            &abi_policy,
+        ) {
+            Ok(record) => record,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&install_dir);
+                return Self::fail_session_flow(
+                    state,
+                    snapshot.session_id,
+                    Some(&validated.base.package),
+                    INSTALL_FAILED_INVALID_APK,
+                    &err.to_string(),
+                );
+            }
+        };
+        record.set_guest_apk_path(&guest_base);
+        record.set_guest_native_lib_dir(&layout.native_dir);
+        record.set_guest_native_layout(&layout);
+
+        let install_res: std::result::Result<(i32, BTreeSet<u32>), ServiceError> = {
+            let mut guard = pms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match guard.install_prepared_extra_package(
+                record,
+                &base_open,
+                validated.replacing,
+            ) {
+                Ok(uid) => {
+                    guard.set_install_source(
+                        &validated.base.package,
+                        snapshot.initiating_package_name.clone(),
+                        snapshot.installer_package_name.clone(),
+                        snapshot.params.package_source,
+                        snapshot.params.force_queryable_override,
+                    );
+                    if (snapshot.params.install_flags & INSTALL_GRANT_ALL_REQUESTED_PERMISSIONS) != 0
+                    {
+                        if let Some(rec) = guard.lookup(Some(&validated.base.package)) {
+                            let req: Vec<String> =
+                                rec.package.requested_permissions.clone();
+                            let req_refs: Vec<&str> = req.iter().map(String::as_str).collect();
+                            guard.grant_package_permissions(&validated.base.package, &req_refs);
+                        }
+                    }
+                    let explicit_grants: Vec<String> = snapshot
+                        .params
+                        .permission_states
+                        .iter()
+                        .filter_map(|(perm, state)| (*state == 1).then_some(perm.clone()))
+                        .collect();
+                    if !explicit_grants.is_empty() {
+                        let refs: Vec<&str> =
+                            explicit_grants.iter().map(String::as_str).collect();
+                        guard.grant_package_permissions(&validated.base.package, &refs);
+                    }
+                    let visible = guard.visible_uids_for_package(
+                        &validated.base.package,
+                        Some(snapshot.installer_uid),
+                        snapshot.params.force_queryable_override,
+                    );
+                    Ok((uid, visible))
+                }
+                Err(err) => Err(err),
+            }
         };
 
         let (uid, visible_uids) = match install_res {
-            Ok(v) => v,
+            Ok(value) => value,
             Err(err) => {
                 let _ = fs::remove_dir_all(&install_dir);
-                return self.fail_session(
-                    session_id,
+                return Self::fail_session_flow(
+                    state,
+                    snapshot.session_id,
                     Some(&validated.base.package),
                     INSTALL_FAILED_INVALID_APK,
                     &err.to_string(),
@@ -1343,118 +1584,96 @@ impl PackageInstallerState {
             }
         };
 
-        if let Some(atms) = self.atms.as_ref() {
-            let split_paths: Vec<PathBuf> = split_pairs.iter().map(|(p, _)| p.clone()).collect();
+        if let Some(atms) = atms.as_ref() {
             let mut guard = atms
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if validated.replacing {
                 guard.ams.manifests.remove_package(&validated.base.package);
             }
-            let _ = guard
-                .ams
-                .manifests
-                .add_package_apks(&base_dest, &split_paths, uid);
-        }
-
-        if let Some(s) = self.sessions.get_mut(&session_id) {
-            s.force_close_bridges();
-            s.internal_progress = 1.0;
-            s.client_progress = 1.0;
-            s.reported_progress = 1.0;
-            s.session_applied = true;
-            s.session_ready = true;
-            s.destroyed = true;
-            s.resolved_base_code_path = Some(guest_base.clone());
-        }
-        let _ = fs::remove_dir_all(&stage_dir);
-
-        self.lifecycle_events
-            .push_back(PackageLifecycleEvent::Installed {
-                package: validated.base.package.clone(),
+            guard.ams.manifests.add_manifest_dom(
+                &base_manifest,
+                &base_dom,
+                base_resources.as_ref(),
                 uid,
-                base_apk: base_dest,
-                guest_base_apk: guest_base,
-                splits: split_pairs,
-                lib_root,
-                layout,
-                replacing: validated.replacing,
-                dont_kill_app: (install_flags & INSTALL_DONT_KILL_APP) != 0,
-            });
-
-        self.emit_callback(
-            session_id,
-            TX_CALLBACK_ON_SESSION_PROGRESS_CHANGED,
-            "onSessionProgressChanged",
-            CallbackPayload::Float(1.0),
-        );
-        self.emit_callback(
-            session_id,
-            TX_CALLBACK_ON_SESSION_FINISHED,
-            "onSessionFinished",
-            CallbackPayload::Bool(true),
-        );
-        self.send_install_status(
-            receiver,
-            session_id,
-            Some(&validated.base.package),
-            INSTALL_SUCCEEDED,
-            "",
-        );
-
-        let pkg_uri = format!("package:{}", validated.base.package);
-        let mut added = IntentFacts::action(ACTION_PACKAGE_ADDED);
-        added.data = Some(pkg_uri.clone());
-        added.extras.insert(EXTRA_UID.to_string(), Extra::Int(uid));
-        if validated.replacing {
-            added
-                .extras
-                .insert(EXTRA_REPLACING.to_string(), Extra::Bool(true));
-        }
-        self.broadcast_package_event(&added, &visible_uids);
-
-        if validated.replacing {
-            let mut replaced = IntentFacts::action(ACTION_PACKAGE_REPLACED);
-            replaced.data = Some(pkg_uri);
-            replaced
-                .extras
-                .insert(EXTRA_UID.to_string(), Extra::Int(uid));
-            self.broadcast_package_event(&replaced, &visible_uids);
-
-            let mut my_replaced = IntentFacts::action(ACTION_MY_PACKAGE_REPLACED);
-            my_replaced.package = Some(validated.base.package.clone());
-            let mut self_only = BTreeSet::new();
-            self_only.insert(uid as u32);
-            self.broadcast_package_event(&my_replaced, &self_only);
+            );
+            for (manifest, dom, resources) in &prepared_splits {
+                guard
+                    .ams
+                    .manifests
+                    .merge_split_manifest_dom(manifest, dom, resources.as_ref());
+            }
         }
 
-        Ok(())
-    }
-
-    fn fail_session(
-        &mut self,
-        session_id: i32,
-        package_name: Option<&str>,
-        legacy_code: i32,
-        message: &str,
-    ) -> Result<()> {
-        let (receiver, stage_dir) = {
-            let s = self.sessions.get_mut(&session_id).unwrap();
-            s.force_close_bridges();
-            s.destroyed = true;
-            s.session_failed = true;
-            s.session_error_code = legacy_code;
-            s.session_error_message = message.to_string();
-            (s.status_receiver, s.stage_dir.clone())
-        };
-        let _ = fs::remove_dir_all(&stage_dir);
-        self.send_install_status(receiver, session_id, package_name, legacy_code, message);
-        self.emit_callback(
-            session_id,
-            TX_CALLBACK_ON_SESSION_FINISHED,
-            "onSessionFinished",
-            CallbackPayload::Bool(false),
-        );
+        let _ = fs::remove_dir_all(&snapshot.stage_dir);
+        {
+            let mut guard = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(s) = guard.sessions.get_mut(&snapshot.session_id) {
+                s.force_close_bridges();
+                s.internal_progress = 1.0;
+                s.client_progress = 1.0;
+                s.reported_progress = 1.0;
+                s.session_applied = true;
+                s.session_ready = true;
+                s.destroyed = true;
+                s.resolved_base_code_path = Some(guest_base.clone());
+            }
+            guard
+                .lifecycle_events
+                .push_back(PackageLifecycleEvent::Installed {
+                    package: validated.base.package.clone(),
+                    uid,
+                    base_apk: base_dest,
+                    guest_base_apk: guest_base,
+                    splits: split_pairs,
+                    lib_root,
+                    layout,
+                    replacing: validated.replacing,
+                    dont_kill_app: (snapshot.params.install_flags & INSTALL_DONT_KILL_APP) != 0,
+                });
+            guard.emit_callback(
+                snapshot.session_id,
+                TX_CALLBACK_ON_SESSION_PROGRESS_CHANGED,
+                "onSessionProgressChanged",
+                CallbackPayload::Float(1.0),
+            );
+            guard.emit_callback(
+                snapshot.session_id,
+                TX_CALLBACK_ON_SESSION_FINISHED,
+                "onSessionFinished",
+                CallbackPayload::Bool(true),
+            );
+            guard.send_install_status(
+                snapshot.status_receiver,
+                snapshot.session_id,
+                Some(&validated.base.package),
+                INSTALL_SUCCEEDED,
+                "",
+            );
+            let pkg_uri = format!("package:{}", validated.base.package);
+            let mut added = IntentFacts::action(ACTION_PACKAGE_ADDED);
+            added.data = Some(pkg_uri.clone());
+            added.extras.insert(EXTRA_UID.to_string(), Extra::Int(uid));
+            if validated.replacing {
+                added
+                    .extras
+                    .insert(EXTRA_REPLACING.to_string(), Extra::Bool(true));
+            }
+            guard.broadcast_package_event(&added, &visible_uids);
+            if validated.replacing {
+                let mut replaced = IntentFacts::action(ACTION_PACKAGE_REPLACED);
+                replaced.data = Some(pkg_uri);
+                replaced.extras.insert(EXTRA_UID.to_string(), Extra::Int(uid));
+                guard.broadcast_package_event(&replaced, &visible_uids);
+                let mut my_replaced = IntentFacts::action(ACTION_MY_PACKAGE_REPLACED);
+                my_replaced.package = Some(validated.base.package.clone());
+                let mut self_only = BTreeSet::new();
+                self_only.insert(uid as u32);
+                guard.broadcast_package_event(&my_replaced, &self_only);
+            }
+        }
         Ok(())
     }
 
@@ -1691,6 +1910,16 @@ impl PackageInstallerState {
             }
         }
         Ok(())
+    }
+}
+
+impl Drop for PackageInstallerState {
+    fn drop(&mut self) {
+        for session in self.sessions.values_mut() {
+            session.force_close_bridges();
+        }
+        let _ = fs::remove_dir_all(&self.config.stage_root);
+        let _ = fs::remove_dir_all(&self.config.installed_root);
     }
 }
 
@@ -2301,35 +2530,47 @@ impl ServiceObject for PackageInstallerService {
             TX_SET_PERMISSIONS_RESULT => {
                 let session_id = data.read_int32().map_err(bad("setPermissionsResult"))?;
                 let accepted = data.read_int32().map_err(bad("setPermissionsResult"))? != 0;
-                let mut state = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if !state.has_uid_permission(caller_uid, PERMISSION_INSTALL_PACKAGES) {
-                    return Err(ServiceError::android(
-                        EX_SECURITY,
-                        format!(
-                            "setPermissionsResult: uid {caller_uid} lacks {PERMISSION_INSTALL_PACKAGES}"
-                        ),
-                    ));
-                }
-                let exists = state
-                    .sessions
-                    .get(&session_id)
-                    .is_some_and(|s| !s.destroyed);
+                let (exists, pkg) = {
+                    let mut state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !state.has_uid_permission(caller_uid, PERMISSION_INSTALL_PACKAGES) {
+                        return Err(ServiceError::android(
+                            EX_SECURITY,
+                            format!(
+                                "setPermissionsResult: uid {caller_uid} lacks {PERMISSION_INSTALL_PACKAGES}"
+                            ),
+                        ));
+                    }
+                    match state
+                        .sessions
+                        .get_mut(&session_id)
+                        .filter(|s| !s.destroyed)
+                    {
+                        Some(session) => {
+                            if accepted {
+                                session.permissions_accepted = true;
+                                session.pending_user_action_reason = REASON_UNSPECIFIED;
+                            }
+                            let pkg = session.resolved_app_package_name().map(str::to_string);
+                            (true, pkg)
+                        }
+                        None => (false, None),
+                    }
+                };
                 if exists {
                     if accepted {
-                        if let Some(s) = state.sessions.get_mut(&session_id) {
-                            s.permissions_accepted = true;
-                            s.pending_user_action_reason = REASON_UNSPECIFIED;
-                        }
-                        state.execute_commit(session_id)?;
+                        PackageInstallerState::commit_session_flow(
+                            &self.state,
+                            session_id,
+                            None,
+                            None,
+                            true,
+                        )?;
                     } else {
-                        let pkg = state
-                            .sessions
-                            .get(&session_id)
-                            .and_then(|s| s.resolved_app_package_name().map(str::to_string));
-                        state.fail_session(
+                        PackageInstallerState::fail_session_flow(
+                            &self.state,
                             session_id,
                             pkg.as_deref(),
                             INSTALL_FAILED_ABORTED,
@@ -2478,6 +2719,11 @@ impl ServiceObject for PackageInstallerSessionObject {
                             "Session is destroyed",
                         ));
                     }
+                    PackageInstallerState::enforce_session_owner(
+                        "setClientProgress",
+                        caller_uid,
+                        session,
+                    )?;
                     if code == TX_SESSION_SET_CLIENT_PROGRESS {
                         session.client_progress = value.clamp(0.0, 1.0);
                     } else {
@@ -2520,6 +2766,7 @@ impl ServiceObject for PackageInstallerSessionObject {
                         "Session is destroyed",
                     ));
                 }
+                PackageInstallerState::enforce_session_owner("getNames", caller_uid, session)?;
                 let names: Vec<&str> = session.staged_files.keys().map(String::as_str).collect();
                 reply.reset();
                 write_no_exception(reply);
@@ -2561,12 +2808,18 @@ impl ServiceObject for PackageInstallerSessionObject {
                             "Session is already sealed or destroyed",
                         ));
                     }
-                    if length_bytes > 0
-                        && (offset_bytes as u64).saturating_add(length_bytes as u64) > max_bytes
+                    PackageInstallerState::enforce_session_owner("openWrite", caller_uid, session)?;
+                    if offset_bytes as u64 > max_bytes
+                        || (length_bytes > 0
+                            && (offset_bytes as u64)
+                                .saturating_add(length_bytes as u64)
+                                > max_bytes)
                     {
                         return Err(ServiceError::android(
                             EX_ILLEGAL_ARGUMENT,
-                            format!("openWrite: length {length_bytes} exceeds cap {max_bytes}"),
+                            format!(
+                                "openWrite: offset {offset_bytes} and length {length_bytes} exceed cap {max_bytes}"
+                            ),
                         ));
                     }
                     let path = session.stage_dir.join(&name);
@@ -2644,6 +2897,7 @@ impl ServiceObject for PackageInstallerSessionObject {
                         "Session is destroyed",
                     ));
                 }
+                PackageInstallerState::enforce_session_owner("openRead", caller_uid, session)?;
                 let Some(path) = session.staged_files.get(&name) else {
                     return Err(ServiceError::android(
                         EX_ILLEGAL_ARGUMENT,
@@ -2720,6 +2974,20 @@ impl ServiceObject for PackageInstallerSessionObject {
                         "Session is already sealed or destroyed",
                     ));
                 }
+                PackageInstallerState::enforce_session_owner("write", caller_uid, session)?;
+                if offset_bytes as u64 > max_bytes
+                    || (length_bytes >= 0
+                        && (offset_bytes as u64)
+                            .saturating_add(length_bytes as u64)
+                            > max_bytes)
+                {
+                    return Err(ServiceError::android(
+                        EX_ILLEGAL_ARGUMENT,
+                        format!(
+                            "write: offset {offset_bytes} and length {length_bytes} exceed cap {max_bytes}"
+                        ),
+                    ));
+                }
                 let path = session.stage_dir.join(&name);
                 let mut opts = OpenOptions::new();
                 opts.create(true).write(true);
@@ -2751,11 +3019,15 @@ impl ServiceObject for PackageInstallerSessionObject {
                     if n == 0 {
                         break;
                     }
-                    let new_total = session
+                    if session
                         .bytes_written
-                        .fetch_add(n as u64, Ordering::AcqRel)
-                        .saturating_add(n as u64);
-                    if new_total > max_bytes {
+                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                            current
+                                .checked_add(n as u64)
+                                .filter(|total| *total <= max_bytes)
+                        })
+                        .is_err()
+                    {
                         let _ = fs::remove_file(&path);
                         return Err(ServiceError::android(
                             EX_ILLEGAL_ARGUMENT,
@@ -2798,6 +3070,7 @@ impl ServiceObject for PackageInstallerSessionObject {
                         "Session is already sealed or destroyed",
                     ));
                 }
+                PackageInstallerState::enforce_session_owner("removeSplit", caller_uid, session)?;
                 if let Some(removed_path) = session.staged_files.remove(&split_name) {
                     let _ = fs::remove_file(removed_path);
                 }
@@ -2813,6 +3086,7 @@ impl ServiceObject for PackageInstallerSessionObject {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let became_inactive = if let Some(session) = state.sessions.get_mut(&self.session_id)
                 {
+                    PackageInstallerState::enforce_session_owner("close", caller_uid, session)?;
                     if session.open_handles > 0 {
                         session.open_handles -= 1;
                     }
@@ -2850,43 +3124,13 @@ impl ServiceObject for PackageInstallerSessionObject {
                         "commit: statusReceiver must not be null",
                     ));
                 }
-                let mut state = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                {
-                    let Some(session) = state.sessions.get_mut(&self.session_id) else {
-                        return Err(ServiceError::android(
-                            EX_ILLEGAL_STATE,
-                            "Session does not exist",
-                        ));
-                    };
-                    if session.destroyed {
-                        return Err(ServiceError::android(
-                            EX_ILLEGAL_STATE,
-                            "Session is destroyed",
-                        ));
-                    }
-                    if session.committed {
-                        return Err(ServiceError::android(
-                            EX_SECURITY,
-                            "Session is already committed",
-                        ));
-                    }
-                    if session.has_open_bridges() {
-                        return Err(ServiceError::android(
-                            EX_SECURITY,
-                            "Files still open",
-                        ));
-                    }
-                    session.sealed = true;
-                    session.committed = true;
-                    session.status_receiver = status_receiver;
-                    if session.open_handles > 0 {
-                        session.open_handles -= 1;
-                    }
-                }
-                state.execute_commit(self.session_id)?;
+                PackageInstallerState::commit_session_flow(
+                    &self.state,
+                    self.session_id,
+                    Some(caller_uid),
+                    status_receiver,
+                    false,
+                )?;
                 reply.reset();
                 write_no_exception(reply);
                 Ok(true)
@@ -2918,6 +3162,7 @@ impl ServiceObject for PackageInstallerSessionObject {
                         "Session is destroyed",
                     ));
                 }
+                PackageInstallerState::enforce_session_owner("seal", caller_uid, session)?;
                 if session.has_open_bridges() {
                     return Err(ServiceError::android(EX_SECURITY, "Files still open"));
                 }
@@ -2937,6 +3182,11 @@ impl ServiceObject for PackageInstallerSessionObject {
                         "Session does not exist",
                     ));
                 };
+                PackageInstallerState::enforce_session_owner(
+                    "fetchPackageNames",
+                    caller_uid,
+                    session,
+                )?;
                 let pkg = session.resolved_app_package_name().map(str::to_string);
                 reply.reset();
                 write_no_exception(reply);
@@ -2954,22 +3204,51 @@ impl ServiceObject for PackageInstallerSessionObject {
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let is_multi = state
-                    .sessions
-                    .get(&self.session_id)
-                    .is_some_and(|s| s.params.is_multi_package);
+                let is_multi = match state.sessions.get(&self.session_id) {
+                    Some(session) => {
+                        PackageInstallerState::enforce_session_owner(
+                            "isMultiPackage",
+                            caller_uid,
+                            session,
+                        )?;
+                        session.params.is_multi_package
+                    }
+                    None => false,
+                };
                 reply.reset();
                 write_no_exception(reply);
                 reply.write_int32(i32::from(is_multi));
                 Ok(true)
             }
             TX_SESSION_GET_CHILD_SESSION_IDS => {
+                let state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(session) = state.sessions.get(&self.session_id) {
+                    PackageInstallerState::enforce_session_owner(
+                        "getChildSessionIds",
+                        caller_uid,
+                        session,
+                    )?;
+                }
                 reply.reset();
                 write_no_exception(reply);
                 reply.write_int32(0);
                 Ok(true)
             }
             TX_SESSION_GET_PARENT_SESSION_ID => {
+                let state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(session) = state.sessions.get(&self.session_id) {
+                    PackageInstallerState::enforce_session_owner(
+                        "getParentSessionId",
+                        caller_uid,
+                        session,
+                    )?;
+                }
                 reply.reset();
                 write_no_exception(reply);
                 reply.write_int32(INVALID_SESSION_ID);
@@ -2980,10 +3259,17 @@ impl ServiceObject for PackageInstallerSessionObject {
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let is_staged = state
-                    .sessions
-                    .get(&self.session_id)
-                    .is_some_and(|s| s.params.is_staged);
+                let is_staged = match state.sessions.get(&self.session_id) {
+                    Some(session) => {
+                        PackageInstallerState::enforce_session_owner(
+                            "isStaged",
+                            caller_uid,
+                            session,
+                        )?;
+                        session.params.is_staged
+                    }
+                    None => false,
+                };
                 reply.reset();
                 write_no_exception(reply);
                 reply.write_int32(i32::from(is_staged));
@@ -2994,11 +3280,17 @@ impl ServiceObject for PackageInstallerSessionObject {
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let flags = state
-                    .sessions
-                    .get(&self.session_id)
-                    .map(|s| s.params.install_flags)
-                    .unwrap_or(0);
+                let flags = match state.sessions.get(&self.session_id) {
+                    Some(session) => {
+                        PackageInstallerState::enforce_session_owner(
+                            "getInstallFlags",
+                            caller_uid,
+                            session,
+                        )?;
+                        session.params.install_flags
+                    }
+                    None => 0,
+                };
                 reply.reset();
                 write_no_exception(reply);
                 reply.write_int32(flags);
@@ -3009,16 +3301,34 @@ impl ServiceObject for PackageInstallerSessionObject {
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let persistent = state
-                    .sessions
-                    .get(&self.session_id)
-                    .is_some_and(|s| s.params.application_enabled_setting_persistent);
+                let persistent = match state.sessions.get(&self.session_id) {
+                    Some(session) => {
+                        PackageInstallerState::enforce_session_owner(
+                            "isApplicationEnabledSettingPersistent",
+                            caller_uid,
+                            session,
+                        )?;
+                        session.params.application_enabled_setting_persistent
+                    }
+                    None => false,
+                };
                 reply.reset();
                 write_no_exception(reply);
                 reply.write_int32(i32::from(persistent));
                 Ok(true)
             }
             TX_SESSION_IS_REQUEST_UPDATE_OWNERSHIP => {
+                let state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(session) = state.sessions.get(&self.session_id) {
+                    PackageInstallerState::enforce_session_owner(
+                        "isRequestUpdateOwnership",
+                        caller_uid,
+                        session,
+                    )?;
+                }
                 reply.reset();
                 write_no_exception(reply);
                 reply.write_int32(0);
@@ -3168,10 +3478,14 @@ fn spawn_file_bridge(
                             break;
                         }
                         let mut remaining = arg as usize;
-                        let new_total = bytes_written
-                            .fetch_add(remaining as u64, Ordering::AcqRel)
-                            .saturating_add(remaining as u64);
-                        if new_total > max_bytes {
+                        if bytes_written
+                            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                                current
+                                    .checked_add(remaining as u64)
+                                    .filter(|total| *total <= max_bytes)
+                            })
+                            .is_err()
+                        {
                             *error_slot
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(
@@ -3239,6 +3553,7 @@ fn validate_stage_name(method: &str, name: &str) -> Result<()> {
         || name.contains('\\')
         || name.contains('\0')
         || name.contains("..")
+        || name.encode_utf16().count() > 255
     {
         return Err(ServiceError::android(
             EX_ILLEGAL_ARGUMENT,
