@@ -4399,6 +4399,20 @@ impl ServiceHost {
         )
     }
 
+    /// Mark an installed package as a privileged system app and grant its permissions.
+    pub fn mark_privileged_system_package(
+        &mut self,
+        package: &str,
+        perms: &[&str],
+    ) -> Result<bool> {
+        let service = self.pms_mut()?;
+        let state = service.shared_state();
+        let mut guard = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(guard.mark_privileged_system_package(package, perms))
+    }
+
     fn synthetic_atms_state(
         &mut self,
     ) -> Option<std::sync::Arc<std::sync::Mutex<crate::atms::AtmsState>>> {

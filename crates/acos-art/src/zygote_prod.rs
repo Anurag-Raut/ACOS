@@ -601,6 +601,8 @@ impl PersistentZygote {
             "run/out",
             "run/task",
             "run/app-lib",
+            "run/app-stage",
+            "run/app-installed",
         ] {
             fs::create_dir_all(dir.join(sub))?;
         }
@@ -683,6 +685,10 @@ impl PersistentZygote {
             text.push_str(b);
             text.push('\n');
         }
+        text.push_str(&format!("/sessions/{tag}/run/app-stage\t/data/app-stage\tro\n"));
+        text.push_str(&format!(
+            "/sessions/{tag}/run/app-installed\t/data/app-installed\tro\n"
+        ));
         text.push_str(&view_in_keeper);
         text.push_str("\t/storage/emulated/0\tro\n");
         text.push_str(&format!("{view_in_keeper}/Android/data/{package}/files"));

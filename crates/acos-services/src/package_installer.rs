@@ -179,6 +179,8 @@ pub enum PackageLifecycleEvent {
         base_apk: PathBuf,
         guest_base_apk: String,
         splits: Vec<(PathBuf, String)>,
+        lib_root: PathBuf,
+        layout: crate::native_libs::NativeLibLayout,
         replacing: bool,
         dont_kill_app: bool,
     },
@@ -1217,6 +1219,73 @@ impl PackageInstallerState {
             )
         };
 
+        let lib_root = install_dir.join("lib");
+        let _ = fs::create_dir_all(&lib_root);
+        let guest_lib_root = format!("{guest_dir}/lib");
+        let layout = match Apk::open(&base_dest) {
+            Ok(base_opened) => {
+                let mut split_opened = Vec::with_capacity(split_pairs.len());
+                for (p, _) in &split_pairs {
+                    if let Ok(a) = Apk::open(p) {
+                        split_opened.push((p.clone(), a));
+                    }
+                }
+                let split_refs: Vec<(PathBuf, &Apk)> = split_opened
+                    .iter()
+                    .map(|(p, a)| (p.clone(), a))
+                    .collect();
+                match crate::native_libs::install_package_with_policy(
+                    &base_opened,
+                    &base_dest,
+                    &split_refs,
+                    &lib_root,
+                    &self.config.abi_policy,
+                ) {
+                    Ok(crate::native_libs::NativeLibInstall::Installed { abi, .. }) => {
+                        let isa = crate::native_libs::instruction_set(&abi).to_string();
+                        let native_dir = if abi == acos_apk::ARM64_ABI {
+                            format!("{guest_lib_root}/{isa}")
+                        } else {
+                            format!("{guest_lib_root}/{abi}")
+                        };
+                        crate::native_libs::NativeLibLayout {
+                            primary_cpu_abi: Some(abi.clone()),
+                            abi,
+                            isa,
+                            root_dir: guest_lib_root,
+                            native_dir,
+                        }
+                    }
+                    Ok(_) => crate::native_libs::NativeLibLayout {
+                        abi: crate::native_libs::HOST_ABI.to_string(),
+                        primary_cpu_abi: None,
+                        isa: crate::native_libs::instruction_set(crate::native_libs::HOST_ABI)
+                            .to_string(),
+                        root_dir: guest_lib_root.clone(),
+                        native_dir: format!("{guest_lib_root}/{}", crate::native_libs::HOST_ABI),
+                    },
+                    Err(err) => {
+                        let _ = fs::remove_dir_all(&install_dir);
+                        return self.fail_session(
+                            session_id,
+                            Some(&validated.base.package),
+                            INSTALL_FAILED_INVALID_APK,
+                            &format!("Unsupported native ABI: {err}"),
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                let _ = fs::remove_dir_all(&install_dir);
+                return self.fail_session(
+                    session_id,
+                    Some(&validated.base.package),
+                    INSTALL_FAILED_INVALID_APK,
+                    &format!("Cannot reopen copied base APK: {err}"),
+                );
+            }
+        };
+
         let install_res = {
             let mut pms = self
                 .pms
@@ -1225,10 +1294,10 @@ impl PackageInstallerState {
             let uid = pms.install_extra_with_splits_layout_replace(
                 &base_dest,
                 Some(&guest_base),
-                None,
+                Some(&layout.native_dir),
                 &split_pairs,
                 &self.config.abi_policy,
-                None,
+                Some(&layout),
                 validated.replacing,
             )?;
             pms.set_install_source(
@@ -1304,6 +1373,8 @@ impl PackageInstallerState {
                 base_apk: base_dest,
                 guest_base_apk: guest_base,
                 splits: split_pairs,
+                lib_root,
+                layout,
                 replacing: validated.replacing,
                 dont_kill_app: (install_flags & INSTALL_DONT_KILL_APP) != 0,
             });

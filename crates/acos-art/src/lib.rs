@@ -613,6 +613,8 @@ impl ArtRoot {
             "tmp",
             "img",
             "shim",
+            "app-stage",
+            "app-installed",
         ] {
             fs::create_dir_all(self.data.join(d))?;
         }
@@ -682,6 +684,8 @@ impl ArtRoot {
             "task",
             "socket",
             "session",
+            "app-stage",
+            "app-installed",
         ] {
             fs::create_dir_all(path.join(d))?;
         }

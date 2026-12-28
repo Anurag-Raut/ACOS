@@ -3605,6 +3605,27 @@ impl PmsState {
         true
     }
 
+    /// Mark an installed package as a privileged system app and grant its permissions.
+    pub fn mark_privileged_system_package(&mut self, package: &str, perms: &[&str]) -> bool {
+        let Some(record) = self
+            .packages
+            .iter_mut()
+            .find(|p| p.package.package_name == package)
+        else {
+            return false;
+        };
+        record.app.flags |= FLAG_SYSTEM;
+        record.app.private_flags |= PRIVATE_FLAG_PRIVILEGED;
+        record.force_queryable = true;
+        for perm in perms {
+            if !record.granted_permissions.iter().any(|p| p == perm) {
+                record.granted_permissions.push((*perm).to_string());
+            }
+        }
+        self.publish_uid_grants();
+        true
+    }
+
     /// Full 64-bit long version code of an installed package.
     #[must_use]
     pub fn long_version_code(&self, package: &str) -> Option<i64> {

@@ -207,6 +207,16 @@ fi
 [ -d "$OUT/system/usr/keychars" ] || log "warning: the image has no /system/usr/keychars (guest text input will stay unavailable)"
 [ -f "$OUT/system/framework/framework.jar" ] || die "no framework.jar: /system extraction failed"
 [ -f "$OUT/system/fonts/Roboto-Regular.ttf" ] || die "no /system/fonts: /system extraction failed"
+if [ ! -f "$OUT/system/priv-app/GooglePackageInstaller/GooglePackageInstaller.apk" ] \
+    && [ ! -f "$OUT/system/priv-app/PackageInstaller/PackageInstaller.apk" ]; then
+    mkdir -p "$OUT/system/priv-app/GooglePackageInstaller" "$OUT/system/priv-app/PackageInstaller"
+    debugfs -R "dump /system/priv-app/GooglePackageInstaller/GooglePackageInstaller.apk $OUT/system/priv-app/GooglePackageInstaller/GooglePackageInstaller.apk" "$SYSIMG" >/dev/null 2>&1 || true
+    if [ ! -s "$OUT/system/priv-app/GooglePackageInstaller/GooglePackageInstaller.apk" ]; then
+        rm -f "$OUT/system/priv-app/GooglePackageInstaller/GooglePackageInstaller.apk"
+        debugfs -R "dump /system/priv-app/PackageInstaller/PackageInstaller.apk $OUT/system/priv-app/PackageInstaller/PackageInstaller.apk" "$SYSIMG" >/dev/null 2>&1 || true
+        [ -s "$OUT/system/priv-app/PackageInstaller/PackageInstaller.apk" ] || rm -f "$OUT/system/priv-app/PackageInstaller/PackageInstaller.apk"
+    fi
+fi
 log "applying the software-window framework overlay (HARDWARE bitmaps, TextureView)"
 overlay_rc=0
 "$ROOT/tools/build/build-framework-overlay.sh" --sysroot "$OUT" --work "$WORK/framework-overlay" \
