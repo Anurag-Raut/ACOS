@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -33,6 +33,9 @@ use crate::wire::{
 
 /// How many requests one connection handles concurrently.
 const WORKERS: usize = 4;
+
+/// Connection identity for per-Session data-directory bookkeeping.
+static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
 /// An op that took at least this long is reported in the broker's log (the
 /// normal `ax`/`render`/`input.*` op is milliseconds; the measured pathologies
@@ -519,6 +522,8 @@ pub struct Conn {
     reader: Mutex<Option<BufReader<UnixStream>>>,
     broker: Arc<Broker>,
     session_id: String,
+    conn_id: u64,
+    data_dir_suffix: Mutex<Option<String>>,
     session: Mutex<Option<Arc<Session>>>,
     pending: Mutex<HashMap<String, SyncSender<Value>>>,
     next_host_id: AtomicU32,
@@ -551,6 +556,8 @@ impl Conn {
             reader: Mutex::new(Some(BufReader::new(read_half))),
             broker,
             session_id,
+            conn_id: NEXT_CONN_ID.fetch_add(1, Ordering::SeqCst),
+            data_dir_suffix: Mutex::new(None),
             session: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
             next_host_id: AtomicU32::new(1),
@@ -770,7 +777,8 @@ impl Conn {
             );
         }
         if let Some(session) = self.session.lock().expect("session").as_ref() {
-            self.broker.close_session(&session.id);
+            session.detach_dir_suffix(self.conn_id);
+            self.broker.release_session(session);
         }
         let pumps: Vec<_> = self
             .pumps
@@ -942,12 +950,33 @@ impl Conn {
                         "hello session does not match this connection's gate-assigned Session",
                     ));
                 }
+                let suffix = req["dataDirSuffix"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 let session_id = self.session_id.clone();
+                let previous = self.session.lock().expect("session").clone();
                 let session = self.broker.open_session_with_policy(
                     &session_id,
                     self.network.clone(),
                     self.unsupported_log.clone(),
                 )?;
+                if let Some(previous) = previous.as_ref() {
+                    previous.detach_dir_suffix(self.conn_id);
+                }
+                if !session.attach_dir_suffix(self.conn_id, suffix.clone()) {
+                    return Err(Error::proto(
+                        crate::wire::code::BAD_REQUEST,
+                        "Using WebView from more than one process at once with the same data directory is not supported",
+                    ));
+                }
+                let same_session = previous
+                    .as_ref()
+                    .is_some_and(|p| Arc::ptr_eq(p, &session));
+                if !same_session {
+                    session.connections.fetch_add(1, Ordering::SeqCst);
+                }
+                *self.data_dir_suffix.lock().expect("data dir suffix") = suffix;
                 *self.session.lock().expect("session") = Some(Arc::clone(&session));
                 self.hello.store(true, Ordering::SeqCst);
                 let v = self.broker.engine_version()?;
@@ -2646,7 +2675,8 @@ impl Conn {
             self.broker.set_accept_cookies(&browser, session, accept)?;
             return Ok(Outcome::Value(json!({"accept": accept})));
         }
-        let ctx = session.cookie_context();
+        let suffix = self.data_dir_suffix.lock().expect("data dir suffix").clone();
+        let ctx = session.cookie_context_for(&browser, suffix.as_deref())?;
         match op {
             "cookie.get" => {
                 let url = req["url"].as_str().ok_or_else(|| {

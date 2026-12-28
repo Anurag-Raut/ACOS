@@ -698,12 +698,12 @@ const FILE_FETCH_SHIM_SOURCE: &str = r#"
 
 const DOM_STORAGE_DISABLE_SOURCE: &str = "(()=>{for(const k of ['localStorage','sessionStorage']){try{Object.defineProperty(window,k,{get:()=>null,enumerable:true,configurable:false});}catch(e){}}})();";
 
-const DARK_LIGHT_DEFAULT_SOURCE: &str = r#"(function(){
+const DARK_DEFAULT_SOURCE: &str = r#"(function(){
   function add() {
     if (document.getElementById('acos-dark-light-default')) return;
     var style = document.createElement('style');
     style.id = 'acos-dark-light-default';
-    var css = '@layer acos-default{:where(html){color-scheme:light}';
+    var css = '@layer acos-default{:where(html){color-scheme:__ACOS_COLOR_SCHEME__}';
     if (location.href === 'about:blank' || location.href === 'about:srcdoc') {
       css += ':where(body){background-color:Canvas}';
     }
@@ -760,8 +760,6 @@ const COOKIES_OFF_SOURCE: &str = r#"
     cookieStore.addEventListener('change', drop);
     undo.push(() => cookieStore.removeEventListener('change', drop));
   }
-  swap(self.ServiceWorkerContainer && ServiceWorkerContainer.prototype, 'register',
-    async () => { throw refuse('a service worker'); });
   swap(self, 'SharedWorker', function SharedWorker() { throw refuse('a shared worker'); });
   if (self.document) {
     const rules = (node) => node.localName === 'script' && /^\s*speculationrules\s*$/i.test(node.type);
@@ -4607,6 +4605,25 @@ impl View {
                     Some(&worker),
                 );
             }
+            for worker in self
+                .service_worker_sessions
+                .lock()
+                .expect("service worker sessions")
+                .clone()
+            {
+                let _ = self.browser.cdp.call(
+                    "Runtime.evaluate",
+                    json!({"expression": COOKIES_ON_SOURCE}),
+                    Some(worker.as_str()),
+                    timeout,
+                );
+                let _ = self.browser.cdp.call(
+                    "Fetch.enable",
+                    json!({"patterns": [{"urlPattern": "*", "requestStage": "Request"}]}),
+                    Some(worker.as_str()),
+                    timeout,
+                );
+            }
         }
         self.cookies_blocked.store(blocked, Ordering::SeqCst);
         let filter = if blocked {
@@ -5065,9 +5082,21 @@ impl View {
     /// Enable request interception on a paused service worker target and let it
     /// run. Its paused requests are drained by [`View::pump_once`] like the page's.
     pub(crate) fn attach_service_worker(&self, session: &str) -> Result<()> {
+        let blocked = self.cookies_blocked.load(Ordering::SeqCst);
+        if blocked {
+            engine_block_worker(&self.browser, session)?;
+        }
+        let patterns = if blocked {
+            json!([
+                {"urlPattern": "*", "requestStage": "Request"},
+                {"urlPattern": "*", "requestStage": "Response"}
+            ])
+        } else {
+            json!([{"urlPattern": "*", "requestStage": "Request"}])
+        };
         self.browser.cdp.call(
             "Fetch.enable",
-            json!({"patterns": [{"urlPattern": "*", "requestStage": "Request"}]}),
+            json!({"patterns": patterns}),
             Some(session),
             self.browser.call_timeout,
         )?;
@@ -6292,28 +6321,29 @@ impl View {
                 json!({"enabled": darken}),
                 self.browser.call_timeout,
             )?;
-            if dark && !darken {
-                if dark_script.is_none() {
-                    let res = self.call(
-                        "Page.addScriptToEvaluateOnNewDocument",
-                        json!({"runImmediately": true, "source": DARK_LIGHT_DEFAULT_SOURCE}),
-                        self.browser.call_timeout,
-                    )?;
-                    dark_script = res["identifier"].as_str().map(str::to_string);
-                }
-            } else {
-                if let Some(id) = dark_script.take() {
-                    let _ = self.call(
-                        "Page.removeScriptToEvaluateOnNewDocument",
-                        json!({"identifier": id}),
-                        self.browser.call_timeout,
-                    );
-                }
+            if let Some(id) = dark_script.take() {
                 let _ = self.call(
-                    "Runtime.evaluate",
-                    json!({"expression": DARK_LIGHT_DEFAULT_UNDO}),
+                    "Page.removeScriptToEvaluateOnNewDocument",
+                    json!({"identifier": id}),
                     self.browser.call_timeout,
                 );
+            }
+            let _ = self.call(
+                "Runtime.evaluate",
+                json!({"expression": DARK_LIGHT_DEFAULT_UNDO}),
+                self.browser.call_timeout,
+            );
+            if dark {
+                let source = DARK_DEFAULT_SOURCE.replace(
+                    "__ACOS_COLOR_SCHEME__",
+                    if darken { "dark" } else { "light" },
+                );
+                let res = self.call(
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    json!({"runImmediately": true, "source": source}),
+                    self.browser.call_timeout,
+                )?;
+                dark_script = res["identifier"].as_str().map(str::to_string);
             }
         }
         self.engine_settings
@@ -7575,6 +7605,48 @@ impl View {
                 let method = ev["method"].as_str().unwrap_or("");
                 let p = ev["params"].clone();
                 if method == "Fetch.requestPaused"
+                    && (p.get("responseStatusCode").is_some()
+                        || p.get("responseErrorReason").is_some())
+                {
+                    if self.cookies_blocked.load(Ordering::SeqCst) {
+                        self.discard_stored_cookies();
+                        let headers: Vec<Value> = p["responseHeaders"]
+                            .as_array()
+                            .cloned()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|header| {
+                                !header["name"]
+                                    .as_str()
+                                    .is_some_and(|name| name.eq_ignore_ascii_case("set-cookie"))
+                            })
+                            .collect();
+                        let mut params = json!({
+                            "requestId": p["requestId"],
+                            "responseCode": p["responseStatusCode"],
+                            "responseHeaders": headers,
+                        });
+                        if let Some(phrase) = p["responseStatusText"]
+                            .as_str()
+                            .filter(|phrase| !phrase.is_empty())
+                        {
+                            params["responsePhrase"] = json!(phrase);
+                        }
+                        let _ = self.browser.cdp.call(
+                            "Fetch.continueResponse",
+                            params,
+                            Some(session.as_str()),
+                            self.browser.call_timeout,
+                        );
+                    } else {
+                        let _ = self.browser.cdp.call(
+                            "Fetch.continueRequest",
+                            json!({"requestId": p["requestId"]}),
+                            Some(session.as_str()),
+                            self.browser.call_timeout,
+                        );
+                    }
+                } else if method == "Fetch.requestPaused"
                     && p.get("responseStatusCode").is_none()
                     && p.get("responseErrorReason").is_none()
                 {
@@ -7934,33 +8006,26 @@ impl View {
                 if kind == "service_worker" {
                     let child = p["sessionId"].as_str().unwrap_or("");
                     if !child.is_empty() {
-                        if self.cookies_blocked.load(Ordering::SeqCst) {
-                            self.cookies_off_workers
-                                .lock()
-                                .expect("cookies off workers")
-                                .push(child.to_string());
-                        } else {
-                            let view = Arc::clone(self);
-                            let child = child.to_string();
-                            let _ = std::thread::Builder::new()
-                                .name("wv-sw-attach".into())
-                                .spawn(move || {
-                                    if view.attach_service_worker(&child).is_err() {
-                                        let _ = view.browser.cdp.call(
-                                            "Runtime.runIfWaitingForDebugger",
-                                            json!({}),
-                                            Some(child.as_str()),
-                                            Duration::from_secs(5),
-                                        );
-                                        let _ = view.browser.cdp.call(
-                                            "Target.detachFromTarget",
-                                            json!({"sessionId": child}),
-                                            None,
-                                            Duration::from_secs(5),
-                                        );
-                                    }
-                                });
-                        }
+                        let view = Arc::clone(self);
+                        let child = child.to_string();
+                        let _ = std::thread::Builder::new()
+                            .name("wv-sw-attach".into())
+                            .spawn(move || {
+                                if view.attach_service_worker(&child).is_err() {
+                                    let _ = view.browser.cdp.call(
+                                        "Runtime.runIfWaitingForDebugger",
+                                        json!({}),
+                                        Some(child.as_str()),
+                                        Duration::from_secs(5),
+                                    );
+                                    let _ = view.browser.cdp.call(
+                                        "Target.detachFromTarget",
+                                        json!({"sessionId": child}),
+                                        None,
+                                        Duration::from_secs(5),
+                                    );
+                                }
+                            });
                     }
                     return Vec::new();
                 }

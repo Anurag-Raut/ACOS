@@ -37,7 +37,12 @@ public class WebViewChromiumFactoryProvider implements android.webkit.WebViewFac
      */
     synchronized AcosWebViewTransport.Transport transport(android.webkit.WebView view) {
         if (mTransport == null) {
-            mTransport = AcosSessionSocket.open(SOCKET_PATH);
+            String suffix = null;
+            try {
+                suffix = mDelegate.getDataDirectorySuffix();
+            } catch (Throwable ignored) {
+            }
+            mTransport = AcosSessionSocket.open(SOCKET_PATH, suffix);
         }
         return mTransport;
     }

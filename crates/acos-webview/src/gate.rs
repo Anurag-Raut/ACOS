@@ -318,23 +318,11 @@ fn accept_loop(listener: UnixListener, cfg: GateConfig, shared: Arc<Shared>) {
     while !shared.stop.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
-                if shared.live.load(Ordering::SeqCst) > 0 {
-                    bump(&shared, |s| s.refused += 1);
-                    // One connection per session socket (WIRE.md §0), the same
-                    // answer `server::serve` gives.
-                    let mut s = stream;
-                    let body = err_response(
-                        "g?",
-                        &ErrorBody::new(
-                            code::ALREADY_CONNECTED,
-                            "a guest connection is already attached to this session socket",
-                        ),
-                    );
-                    if let Ok(bytes) = crate::wire::encode_json(&body) {
-                        let _ = crate::wire::write_frame(&mut s, &bytes);
-                    }
-                    continue;
-                }
+                // A Session may have several guest connections at once: the
+                // primary app process and secondary processes that host a
+                // WebView share this session socket and the same broker
+                // Session. The broker tracks per-connection lifetime and data
+                // directory conflicts.
                 shared.live.fetch_add(1, Ordering::SeqCst);
                 bump(&shared, |s| s.connects += 1);
                 let cfg = cfg.clone();

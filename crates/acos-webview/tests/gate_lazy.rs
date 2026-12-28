@@ -252,12 +252,12 @@ fn gate_proxies_a_session_to_the_shared_daemon_byte_for_byte() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// A second concurrent connection is refused with WIRE's `ALREADY_CONNECTED`,
-/// and a reconnect after the first closes is attached again (WIRE.md §0/§6:
-/// `session.closing` → the provider reconnects).
+/// A second concurrent connection attaches to the same Session, and a reconnect
+/// after every connection closes re-attaches too (WIRE.md §0/§6: `session.closing`
+/// → the provider reconnects). Secondary app processes share the session socket.
 #[test]
-fn gate_keeps_one_connection_per_session_and_reattaches_after_it_closes() {
-    let root = scratch("one-conn");
+fn gate_allows_concurrent_connections_and_reattaches_after_they_close() {
+    let root = scratch("multi-conn");
     let broker_socket = root.join("run/broker.sock");
     let stub = StubBroker::start(&broker_socket);
     let dir = root.join("s1");
@@ -265,22 +265,23 @@ fn gate_keeps_one_connection_per_session_and_reattaches_after_it_closes() {
 
     let first = common::WireGuest::connect(gate.socket());
     first.hello();
-    // The refused connection is a raw socket: read its single error frame.
-    let second = UnixStream::connect(gate.socket()).expect("second connect");
-    second
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .expect("timeout");
-    let mut reader = BufReader::new(second.try_clone().expect("clone"));
-    let frame = read_frame(&mut reader).expect("the refusal must be a frame");
-    let Frame::Json(msg) = frame else {
-        panic!("a blob is not a refusal");
-    };
-    assert_eq!(msg["ok"], json!(false));
-    assert_eq!(msg["error"]["code"], json!("ALREADY_CONNECTED"));
-    assert_eq!(gate.stats().refused, 1);
+    let second = common::WireGuest::connect(gate.socket());
+    second.hello();
+    assert_eq!(gate.stats().connects, 2);
+    assert_eq!(gate.stats().refused, 0);
+    assert_eq!(gate.stats().attaches, 2, "both connections attach");
+    assert_eq!(stub.attaches(), 2);
+    assert!(stub.frames() >= 2);
 
     first.close();
-    // Wait for the connection thread to notice the EOF before reconnecting.
+    // The gate still has the second connection.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while gate.stats().bytes == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(gate.attached());
+    second.close();
+    // Wait for the connection threads to notice both EOFs before reconnecting.
     let deadline = Instant::now() + Duration::from_secs(10);
     while gate.attached() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
@@ -288,9 +289,8 @@ fn gate_keeps_one_connection_per_session_and_reattaches_after_it_closes() {
     assert!(!gate.attached());
     let again = common::WireGuest::connect(gate.socket());
     again.hello();
-    assert_eq!(gate.stats().attaches, 2, "the reconnect must re-attach");
-    assert_eq!(stub.attaches(), 2);
-    assert!(stub.frames() >= 2);
+    assert_eq!(gate.stats().attaches, 3, "the reconnect must re-attach");
+    assert_eq!(stub.attaches(), 3);
     again.close();
     drop(gate);
     drop(stub);
