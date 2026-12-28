@@ -1261,6 +1261,30 @@ impl Conn {
                             )?),
                             None => None,
                         };
+                        if url.starts_with("content://") && post.is_none() {
+                            let answer = self.host_request(
+                                "req.intercept",
+                                json!({
+                                    "view": view.id, "requestId": "content-main",
+                                    "url": url, "method": "GET", "headers": {},
+                                    "resourceType": "Document", "isAsset": false,
+                                    "frameId": "", "isForMainFrame": true,
+                                    "hasGesture": false, "isRedirect": false,
+                                }),
+                            )?;
+                            if answer["action"].as_str() == Some("fulfill") {
+                                let body = answer["bodyB64"].as_str().unwrap_or("");
+                                let mime = answer["mime"].as_str().unwrap_or("text/html");
+                                let r = view.load_data(body, mime, "base64", Some(url))?;
+                                return Ok(Outcome::Value(r));
+                            }
+                            if answer["action"].as_str() == Some("fail") {
+                                return Err(Error::proto(
+                                    code::NAVIGATION_FAILED,
+                                    answer["reason"].as_str().unwrap_or("content load failed"),
+                                ));
+                            }
+                        }
                         let mut request = MainRequest::default();
                         request.headers = headers;
                         request.post = post;
@@ -1278,7 +1302,8 @@ impl Conn {
                             req["mime"].as_str().unwrap_or("text/html"),
                             req["encoding"].as_str().unwrap_or("utf8"),
                             req["baseUrl"].as_str(),
-                        )?;
+                        );
+                        let r = r?;
                         Ok(Outcome::Value(
                             json!({"view": view_id, "url": r["url"], "loadMs": r["loadMs"]}),
                         ))
@@ -1323,6 +1348,13 @@ impl Conn {
                             "requestedWindowVisible": window_visible,
                             "engineApplied": false,
                             "engineVisibility": "unchanged"
+                        })))
+                    }
+                    "view.setNetworkAvailable" => {
+                        let available = req["available"].as_bool().unwrap_or(true);
+                        view.set_network_available(available)?;
+                        Ok(Outcome::Value(json!({
+                            "view": view_id, "available": available
                         })))
                     }
                     "view.settings" => {
@@ -1380,6 +1412,11 @@ impl Conn {
                         )?;
                         r["view"] = json!(view_id);
                         self.nudge_render(&view, "damage");
+                        Ok(Outcome::Value(r))
+                    }
+                    "view.printToPdf" => {
+                        let mut r = view.print_to_pdf(&req["options"])?;
+                        r["view"] = json!(view_id);
                         Ok(Outcome::Value(r))
                     }
                     "view.addJavascriptInterface" => {
@@ -1643,6 +1680,9 @@ impl Conn {
                     "input.setFocus" => {
                         let focused = req["focused"].as_bool().unwrap_or(true);
                         view.set_focus(focused)?;
+                        if focused && req["initialFocus"].as_bool().unwrap_or(false) {
+                            let _ = view.focus_initial_node();
+                        }
                         self.emit_focus_event(&view, false);
                         Ok(Outcome::Value(json!({"view": view_id, "focused": focused})))
                     }
@@ -2389,8 +2429,39 @@ impl Conn {
                         post_data,
                         is_asset,
                         is_redirect,
+                        service_worker,
                     } => {
+                        if service_worker {
+                            if self.intercepts.fetch_add(1, Ordering::SeqCst) >= MAX_INTERCEPTS {
+                                self.intercepts.fetch_sub(1, Ordering::SeqCst);
+                                let _ =
+                                    view.fail_request(&request_id, "ERR_INSUFFICIENT_RESOURCES");
+                                continue;
+                            }
+                            let conn = Arc::clone(self);
+                            let view = Arc::clone(&view);
+                            std::thread::Builder::new()
+                                .name("wv-sw-intercept".into())
+                                .spawn(move || {
+                                    conn.handle_service_worker_intercept(
+                                        &view,
+                                        request_id,
+                                        url,
+                                        method,
+                                        resource_type,
+                                        frame_id,
+                                        headers,
+                                        is_asset,
+                                        is_redirect,
+                                    );
+                                    conn.intercepts.fetch_sub(1, Ordering::SeqCst);
+                                })
+                                .ok();
+                            continue;
+                        }
                         let mut main_request = None;
+                        let mut method = method;
+                        let mut post_data = post_data;
                         match view.answer_main_request(&url, &method, &resource_type, &frame_id) {
                             Some(MainAnswer::Document { mime, body }) => {
                                 let _ = view.fulfill(
@@ -2399,7 +2470,10 @@ impl Conn {
                                 continue;
                             }
                             Some(MainAnswer::Continue(request))
-                                if !view.intercepts_all() && !view.blocks_network_loads() =>
+                                if !view.intercepts_all()
+                                    && !view.blocks_network_loads()
+                                    && !(view.intercepts_loopback()
+                                        && is_local_loopback_url(&url)) =>
                             {
                                 let _ = view.continue_main_request(&request_id, &headers, &request);
                                 continue;
@@ -2410,6 +2484,10 @@ impl Conn {
                                         obj.retain(|key, _| !key.eq_ignore_ascii_case(name));
                                         obj.insert(name.clone(), json!(value));
                                     }
+                                }
+                                if let Some(body) = &request.post {
+                                    post_data = Some(String::from_utf8_lossy(body).into_owned());
+                                    method = "POST".to_string();
                                 }
                                 main_request = Some(request);
                             }
@@ -2937,6 +3015,73 @@ impl Conn {
                 } else {
                     let _ = view.continue_request(&request_id, &headers);
                 }
+            }
+        }
+    }
+}
+
+/// Ask the app's `ServiceWorkerClient` about a request of a service worker and
+/// answer the paused engine request with its response.
+impl Conn {
+    fn handle_service_worker_intercept(
+        &self,
+        view: &Arc<crate::view::View>,
+        request_id: String,
+        url: String,
+        method: String,
+        resource_type: String,
+        frame_id: String,
+        headers: Value,
+        is_asset: bool,
+        is_redirect: bool,
+    ) {
+        let params = json!({
+            "view": view.id, "requestId": request_id, "url": url, "method": method,
+            "headers": &headers, "resourceType": resource_type, "isAsset": is_asset,
+            "frameId": frame_id, "isForMainFrame": false,
+            "hasGesture": false, "isRedirect": is_redirect,
+            "serviceWorker": true,
+        });
+        let result = match self.host_request("req.intercept", params) {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = view.fail_request(&request_id, "ERR_FAILED");
+                return;
+            }
+        };
+        match result["action"].as_str().unwrap_or("continue") {
+            "fulfill" => {
+                let Some(bytes) =
+                    crate::view::base64_decode(result["bodyB64"].as_str().unwrap_or(""))
+                else {
+                    let _ = view.fail_request(&request_id, "ERR_INVALID_RESPONSE");
+                    return;
+                };
+                let status = result["status"].as_u64().unwrap_or(200) as u16;
+                let mime = result["mime"].as_str().filter(|m| !m.is_empty());
+                let encoding = result["encoding"].as_str().filter(|e| !e.is_empty());
+                let content_type = mime.map(|mime| match encoding {
+                    Some(encoding) if !mime.to_ascii_lowercase().contains("charset=") => {
+                        format!("{mime}; charset={encoding}")
+                    }
+                    _ => mime.to_string(),
+                });
+                let reason = result["reason"].as_str().filter(|r| !r.is_empty());
+                let _ = view.fulfill(
+                    &request_id,
+                    &bytes,
+                    status,
+                    reason,
+                    content_type.as_deref(),
+                    result["headers"].clone(),
+                );
+            }
+            "fail" => {
+                let reason = result["reason"].as_str().unwrap_or("ERR_FAILED");
+                let _ = view.fail_request(&request_id, reason);
+            }
+            _ => {
+                let _ = view.continue_request(&request_id, &headers);
             }
         }
     }

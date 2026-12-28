@@ -221,6 +221,7 @@ struct PageScripts {
     start: Vec<(u64, String)>,
     next_id: u64,
     installed: Vec<String>,
+    pending_sync: bool,
 }
 
 /// One bridge event, in the order in which the page produced it.
@@ -440,13 +441,9 @@ impl View {
     }
 
     pub fn remove_javascript_interface(&self, name: &str) -> Result<()> {
-        let _ = self.evaluate(
-            &format!("delete window[{}]", json!(name)),
-            self.browser.call_timeout,
-            false,
-        );
         self.bridge.interfaces.lock().expect("interfaces").remove(name);
-        self.sync_page_scripts()
+        self.bridge.scripts.lock().expect("page scripts").pending_sync = true;
+        Ok(())
     }
 
     /// `WebViewCompat.addWebMessageListener`: from the next navigation on, each
@@ -522,10 +519,24 @@ impl View {
         self.sync_page_scripts()
     }
 
+    pub(crate) fn sync_page_scripts_if_pending(&self) -> Result<()> {
+        let pending = self
+            .bridge
+            .scripts
+            .lock()
+            .expect("page scripts")
+            .pending_sync;
+        if pending {
+            self.sync_page_scripts()?;
+        }
+        Ok(())
+    }
+
     fn sync_page_scripts(&self) -> Result<()> {
         let timeout = self.browser.call_timeout;
         let interfaces = self.bridge.interfaces.lock().expect("interfaces").clone();
         let mut scripts = self.bridge.scripts.lock().expect("page scripts");
+        scripts.pending_sync = false;
         if !interfaces.is_empty() || !scripts.listeners.is_empty() {
             self.call("Runtime.addBinding", json!({"name": PAGE_BINDING}), timeout)?;
         }

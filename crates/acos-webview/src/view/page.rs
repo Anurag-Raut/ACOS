@@ -979,13 +979,34 @@ impl View {
     /// `WebView.zoomBy` (`factor`) and `WebView.setInitialScale` (`scale`).
     /// The page's own limits apply.
     pub fn zoom(&self, factor: Option<f64>, scale: Option<f64>) -> Result<Value> {
-        let limits = self.read_page_scale_limits();
+        let mut limits = self.read_page_scale_limits();
+        let vp = self.viewport();
+        let css_width = (vp.width as f64 / vp.density).round().max(1.0);
+        let mobile = self.viewport_options().wide;
+        limits.max = limits.max.min(if mobile { 5.0 } else { 4.0 });
+        if mobile {
+            let layout = self
+                .call("Page.getLayoutMetrics", json!({}), self.browser.call_timeout)
+                .ok()
+                .and_then(|m| m["contentSize"]["width"].as_f64())
+                .filter(|w| w.is_finite() && *w > 0.0)
+                .unwrap_or(css_width);
+            if layout > css_width {
+                limits.min = limits.min.max(css_width / layout);
+            } else {
+                limits.min = limits.min.max(1.0);
+            }
+        } else {
+            limits.min = limits.min.max(1.0);
+        }
         let current = *self.page_scale.lock().expect("page scale");
         let wanted = scale.unwrap_or(current * factor.unwrap_or(1.0));
         if !wanted.is_finite() || wanted <= 0.0 {
             return Err(Error::proto(code::BAD_REQUEST, "zoom needs a positive scale"));
         }
-        let next = if limits.scalable || scale.is_some() {
+        let next = if scale.is_some() {
+            wanted.clamp(0.01, limits.max)
+        } else if limits.scalable {
             wanted.clamp(limits.min, limits.max)
         } else {
             current

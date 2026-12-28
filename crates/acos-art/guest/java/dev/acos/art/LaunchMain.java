@@ -9872,7 +9872,7 @@ public final class LaunchMain {
      */
     static int activityTheme(String activity, boolean launcherEntry) {
         String table = System.getenv("ACOSLAUNCH_ACTIVITY_THEMES");
-        if (table != null) {
+        if (table != null && !table.isEmpty()) {
             for (String entry : table.split(",")) {
                 int eq = entry.lastIndexOf('=');
                 if (eq <= 0 || !entry.substring(0, eq).equals(activity)) continue;
@@ -9882,7 +9882,14 @@ public final class LaunchMain {
                     break;
                 }
             }
-            return 0;
+        }
+        if (sAppBase != null && activity != null && !activity.isEmpty()) {
+            try {
+                android.content.pm.ActivityInfo pmInfo = sAppBase.getPackageManager()
+                        .getActivityInfo(new android.content.ComponentName(sPkg, activity), 0);
+                if (pmInfo != null) return pmInfo.theme;
+            } catch (Throwable ignored) {
+            }
         }
         return launcherEntry ? sAppTheme : 0;
     }

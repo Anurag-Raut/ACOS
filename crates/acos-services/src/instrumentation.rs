@@ -1127,6 +1127,7 @@ impl Injector {
 
     /// `true` when the window finished sequence `seq`, or the window is gone.
     pub fn is_finished(&self, token: BinderId, seq: u32) -> bool {
+        let _ = crate::ime::service_pending_keys();
         let mut dispatch = self
             .input
             .state()

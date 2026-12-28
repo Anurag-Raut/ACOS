@@ -67,7 +67,11 @@ final class AcosPageTools {
             + "CSS.highlights.delete('acos-find'); CSS.highlights.delete('acos-find-active'); })()";
 
     private static final String HIT = "((x, y) => {"
-            + "const e = document.elementFromPoint(x, y); if (!e) return {};"
+            + "const active = document.activeElement;"
+            + "const interactive = active && (active.isContentEditable"
+            + " || active.matches('a[href],img,textarea,input,[contenteditable]'));"
+            + "const e = interactive ? active : document.elementFromPoint(x, y);"
+            + "if (!e) return {};"
             + "const link = e.closest('a[href]'), image = e.closest('img');"
             + "const field = e.closest('textarea,input,[contenteditable]');"
             + "const typed = field && (field.isContentEditable || field.tagName === 'TEXTAREA'"
@@ -204,8 +208,8 @@ final class AcosPageTools {
         scroller.fling(0, 0, velocityX, velocityY,
                 Integer.MIN_VALUE, Integer.MAX_VALUE, Integer.MIN_VALUE, Integer.MAX_VALUE);
         float unit = mCore.density() * mCore.pageScale();
-        mCore.evaluateJavascript("scrollBy({left:" + scroller.getFinalX() / unit
-                + ",top:" + scroller.getFinalY() / unit + ",behavior:'smooth'})", null);
+        mCore.evaluateJavascript("window.scrollBy(" + scroller.getFinalX() / unit
+                + "," + scroller.getFinalY() / unit + ")", value -> mCore.refreshScrollMetrics());
     }
 
     /** The certificate of an https page, or null, as Android answers for other pages. */
@@ -244,8 +248,22 @@ final class AcosPageTools {
         try {
             File file = new File(basename);
             if (autoname) {
-                String name = url == null ? "" : url.replaceAll("^[a-z]+://", "")
-                        .replaceAll("[^A-Za-z0-9.-]+", "_").replaceAll("^_+|_+$", "");
+                String name = "";
+                if (url != null && !url.regionMatches(true, 0, "data:", 0, 5)
+                        && !url.regionMatches(true, 0, "about:", 0, 6)
+                        && !url.regionMatches(true, 0, "chrome:", 0, 7)) {
+                    String path = url.replaceAll("[?#].*$", "");
+                    int scheme = path.indexOf("://");
+                    if (scheme >= 0) {
+                        path = path.substring(scheme + 3);
+                        int slash = path.indexOf('/');
+                        path = slash < 0 ? "" : path.substring(slash + 1);
+                    }
+                    int slash = path.lastIndexOf('/');
+                    name = slash >= 0 ? path.substring(slash + 1) : path;
+                    name = name.replaceAll("[^A-Za-z0-9.-]+", "_")
+                            .replaceAll("^_+|_+$", "");
+                }
                 if (name.isEmpty()) {
                     name = "index";
                 }

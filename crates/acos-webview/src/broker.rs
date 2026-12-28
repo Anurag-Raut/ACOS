@@ -569,7 +569,12 @@ fn spawn_root_router(
             );
             let _ = browser.cdp.call(
                 "Target.setAutoAttach",
-                json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true}),
+                json!({
+                    "autoAttach": true,
+                    "waitForDebuggerOnStart": true,
+                    "flatten": true,
+                    "filter": [{"type": "page"}, {"type": "shared_worker"}],
+                }),
                 None,
                 browser.call_timeout,
             );
@@ -603,25 +608,31 @@ fn spawn_root_router(
                             .find(|s| info["browserContextId"].as_str() == Some(&s.context_id))
                             .cloned();
                         if let Some(session) = owner {
-                            let mut policy = session.cookies.lock().expect("cookie policy");
-                            if policy.jar_context.is_none() {
-                                policy.worker_started = true;
-                            } else {
-                                eprintln!(
-                                    "acos-webview: UNSUPPORTED: session {}: {kind} refused while \
-                                     CookieManager.setAcceptCookie(false) is active",
-                                    session.id
-                                );
-                                if kind == "service_worker" {
-                                    policy.paused_workers.push(child_session.to_string());
+                            let blocked = {
+                                let mut policy = session.cookies.lock().expect("cookie policy");
+                                if policy.jar_context.is_none() {
+                                    policy.worker_started = true;
+                                    false
                                 } else {
-                                    let _ = browser.cdp.call(
-                                        "Target.closeTarget",
-                                        json!({"targetId": target_id}),
-                                        None,
-                                        Duration::from_secs(5),
+                                    eprintln!(
+                                        "acos-webview: UNSUPPORTED: session {}: {kind} refused \
+                                         while CookieManager.setAcceptCookie(false) is active",
+                                        session.id
                                     );
+                                    if kind == "service_worker" {
+                                        policy.paused_workers.push(child_session.to_string());
+                                    } else {
+                                        let _ = browser.cdp.call(
+                                            "Target.closeTarget",
+                                            json!({"targetId": target_id}),
+                                            None,
+                                            Duration::from_secs(5),
+                                        );
+                                    }
+                                    true
                                 }
+                            };
+                            if blocked {
                                 continue;
                             }
                         }
@@ -766,6 +777,21 @@ fn spawn_root_router(
                             None,
                             Duration::from_secs(5),
                         );
+                    }
+                }
+                "Target.detachedFromTarget" => {
+                    if let Some(session_id) = p["sessionId"].as_str() {
+                        let guard = sessions.lock().expect("sessions");
+                        for session in guard.values() {
+                            let views: Vec<Arc<View>> = session
+                                .views
+                                .lock()
+                                .map(|v| v.values().cloned().collect())
+                                .unwrap_or_default();
+                            for view in views {
+                                view.detach_service_worker(session_id);
+                            }
+                        }
                     }
                 }
                 "Target.targetDestroyed" => {

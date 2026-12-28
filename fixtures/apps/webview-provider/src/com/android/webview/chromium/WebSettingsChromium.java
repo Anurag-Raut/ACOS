@@ -382,4 +382,16 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     public boolean getPluginsEnabled() {
         return mCore.getPluginsEnabled();
     }
+    public void setForceDark(int p0) {
+        mCore.setForceDark(p0);
+    }
+    public int getForceDark() {
+        return mCore.getForceDark();
+    }
+    public void setAlgorithmicDarkeningAllowed(boolean p0) {
+        mCore.setAlgorithmicDarkeningAllowed(p0);
+    }
+    public boolean isAlgorithmicDarkeningAllowed() {
+        return mCore.isAlgorithmicDarkeningAllowed();
+    }
 }

@@ -418,6 +418,12 @@ def settings_source(methods, implemented, members="") -> str:
     for name, args, ret, body in (
         ("setPluginsEnabled", ["boolean"], "void", "        mCore.setPluginsEnabled(p0);"),
         ("getPluginsEnabled", [], "boolean", "        return mCore.getPluginsEnabled();"),
+        ("setForceDark", ["int"], "void", "        mCore.setForceDark(p0);"),
+        ("getForceDark", [], "int", "        return mCore.getForceDark();"),
+        ("setAlgorithmicDarkeningAllowed", ["boolean"], "void",
+         "        mCore.setAlgorithmicDarkeningAllowed(p0);"),
+        ("isAlgorithmicDarkeningAllowed", [], "boolean",
+         "        return mCore.isAlgorithmicDarkeningAllowed();"),
     ):
         params = ", ".join(f"{a} p{i}" for i, a in enumerate(args))
         lines.append(f"    public {ret} {name}({params}) {{\n{body}\n    }}")
@@ -632,7 +638,7 @@ def main() -> int:
             "performLongClick()":
                 "        return mProvider.core().performLongClick();",
             "requestChildRectangleOnScreen(Landroid/view/View;Landroid/graphics/Rect;Z)":
-                "        return false;",
+                "        return mProvider.core().requestChildRectangleOnScreen(p0, p1, p2);",
             "autofill(Landroid/util/SparseArray;)":
                 "        // The provider offers no page fields to autofill.",
             "isVisibleToUserForAutofill(I)": "        return true;",
@@ -789,16 +795,10 @@ def main() -> int:
             "getRendererPriorityWaivedWhenNotVisible()":
                 "        return mPriorityWaivedWhenHidden;",
             "setWebViewRenderProcessClient(Ljava/util/concurrent/Executor;Landroid/webkit/WebViewRenderProcessClient;)":
-                "        mRenderProcessClient = p1;",
-            "getWebViewRenderProcessClient()": "        return mRenderProcessClient;",
-            "getWebViewRenderProcess()":
-                # `false` is Android's answer for a renderer that cannot be ended.
-                "        return new WebViewRenderProcess() {\n"
-                "            @Override\n"
-                "            public boolean terminate() {\n"
-                "                return false;\n"
-                "            }\n"
-                "        };",
+                "        mCore.setRenderProcessClient(p0, p1);",
+            "getWebViewRenderProcessClient()":
+                "        return mCore.renderProcessClient();",
+            "getWebViewRenderProcess()": "        return mCore.renderProcess();",
             "setHttpAuthUsernamePassword(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)":
                 "        WebViewDatabase.getInstance(mCore.webView().getContext())\n"
                 "                .setHttpAuthUsernamePassword(p0, p1, p2, p3);",
@@ -820,7 +820,7 @@ def main() -> int:
             "overlayHorizontalScrollbar()": "        return true;",
             "overlayVerticalScrollbar()": "        return false;",
             "getVisibleTitleHeight()": "        return 0;",
-            "getZoomControls()": "        return null;",
+            "getZoomControls()": "        return mCore.zoomControls();",
             "savePicture(Landroid/os/Bundle;Ljava/io/File;)": "        return false;",
             "restorePicture(Landroid/os/Bundle;Ljava/io/File;)": "        return false;",
             "dumpViewHierarchyWithProperties(Ljava/io/BufferedWriter;I)": "",
@@ -836,6 +836,8 @@ def main() -> int:
                 "        mCore.addJavascriptInterface(p0, p1);",
             "removeJavascriptInterface(Ljava/lang/String;)":
                 "        mCore.removeJavascriptInterface(p0);",
+            "createPrintDocumentAdapter(Ljava/lang/String;)":
+                "        return mCore.createPrintDocumentAdapter(p0);",
             "createWebMessageChannel()":
                 "        return mCore.createWebMessageChannel();",
             "postMessageToMainFrame(Landroid/webkit/WebMessage;Landroid/net/Uri;)":
@@ -845,7 +847,7 @@ def main() -> int:
             "destroy()": "        mCore.destroy();",
             "setWebViewClient(Landroid/webkit/WebViewClient;)":
                 "        mCore.setWebViewClient(p0);",
-            "getWebViewClient()": "        return mCore.client();",
+            "getWebViewClient()": "        return mCore.visibleClient();",
             "getUrl()": "        return mCore.currentUrl();",
             "getProgress()": "        return mCore.currentProgress();",
             "setNetworkAvailable(Z)": "        mCore.setNetworkAvailable(p0);",
@@ -880,6 +882,7 @@ def main() -> int:
             "createWebView(Landroid/webkit/WebView;Landroid/webkit/WebView$PrivateAccess;)":
                 "        WebViewChromiumCore core = new WebViewChromiumCore(transport(p0));\n"
                 "        core.setGeolocationPermissions(mGeolocation);\n"
+                "        core.setServiceWorkerController(serviceWorkerController());\n"
                 "        core.attach(p0, p1);\n"
                 "        return new WebViewChromium(core);",
             "getCookieManager()": "        return cookieManager();",
