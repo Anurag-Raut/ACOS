@@ -89,6 +89,7 @@ pub(crate) struct Capture {
     pub(crate) next_frame: Instant,
     pub(crate) frame_number: u64,
     pub(crate) active: bool,
+    pub(crate) missing_sink_noted: bool,
 }
 
 #[derive(Debug, Default)]
@@ -544,7 +545,7 @@ impl ProjectionState {
         width: i32,
         height: i32,
         surface: Option<(String, Option<u64>)>,
-    ) -> std::result::Result<(), CaptureStartError> {
+    ) -> std::result::Result<bool, CaptureStartError> {
         let mut inner = self.inner();
         let (target_sdk, invalid) = {
             let Some(record) = inner.tokens.get(&token.0) else {
@@ -590,6 +591,7 @@ impl ProjectionState {
             None
         }
         .map(|binder| binder.0);
+        let has_sink = sink.is_some();
         let capture = Capture {
             token: token.0,
             display_id,
@@ -602,6 +604,7 @@ impl ProjectionState {
             next_frame: Instant::now(),
             frame_number: 0,
             active: true,
+            missing_sink_noted: !has_sink,
         };
         if let (Some(sink), Some(igbp)) = (capture.sink, capture.surface_igbp) {
             queue_register_stream(
@@ -616,17 +619,17 @@ impl ProjectionState {
         }
         inner.captures.insert(display_id, capture);
         inner.sync_refs();
-        Ok(())
+        Ok(has_sink)
     }
 
     pub(crate) fn update_capture_surface(
         &self,
         display_id: i32,
         surface: Option<(String, Option<u64>)>,
-    ) {
+    ) -> bool {
         let mut inner = self.inner();
         let Some(existing) = inner.captures.get(&display_id) else {
-            return;
+            return false;
         };
         let old_sink = existing.sink;
         let owner_tag = existing.owner_tag;
@@ -656,13 +659,19 @@ impl ProjectionState {
                 height,
             );
         }
+        let mut note_missing = false;
         if let Some(capture) = inner.captures.get_mut(&display_id) {
             capture.surface_name = surface_name;
             capture.surface_igbp = surface_igbp;
             capture.sink = sink;
             capture.next_frame = Instant::now();
+            if capture.sink.is_none() && !capture.missing_sink_noted {
+                capture.missing_sink_noted = true;
+                note_missing = true;
+            }
         }
         inner.sync_refs();
+        note_missing
     }
 
     pub(crate) fn resize_capture(&self, display_id: i32, width: i32, height: i32) {
@@ -945,7 +954,7 @@ impl ServiceObject for ProjectionManagerNode {
                     return fail(
                         reply,
                         EX_SECURITY,
-                        "Requires MANAGE_MEDIA_PROJECTION to get projection",
+                        "Access denied, requires: android.permission.MANAGE_MEDIA_PROJECTION",
                     );
                 }
                 if package.is_empty() {
@@ -1169,7 +1178,7 @@ impl ServiceObject for ProjectionManagerNode {
                     return fail(
                         reply,
                         EX_SECURITY,
-                        "Requires MANAGE_MEDIA_PROJECTION to set review granted consent result.",
+                        "Access denied, requires: android.permission.MANAGE_MEDIA_PROJECTION",
                     );
                 }
                 let inner = self.state.inner();
