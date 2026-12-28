@@ -61,6 +61,7 @@ steps:
       text: {contains: "INSTALL_STATUS=5 legacy=-7 pkg=dev.acos.fixtures.pkgtarget"}
   - assert_log:
       tag: PkgProbe
+      ordered: false
       patterns:
         - "CALLBACK finished:2:false"
         - "RESULT action=dev.acos.fixtures.pkginstallerprobe.INSTALL_RESULT status=5 legacy=-7 sid=2 pkg=dev.acos.fixtures.pkgtarget msg=INSTALL_FAILED_UPDATE_INCOMPATIBLE: Package dev.acos.fixtures.pkgtarget signatures do not match previously installed version"

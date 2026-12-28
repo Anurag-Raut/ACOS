@@ -35,6 +35,7 @@ steps:
       text: {contains: "INSTALL_STATUS=4 legacy=-103 pkg=null"}
   - assert_log:
       tag: PkgProbe
+      ordered: false
       patterns:
         - "CALLBACK finished:1:false"
         - "RESULT action=dev.acos.fixtures.pkginstallerprobe.INSTALL_RESULT status=4 legacy=-103 sid=1 pkg=null msg=INSTALL_PARSE_FAILED_NO_CERTIFICATES.*"

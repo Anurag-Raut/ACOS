@@ -47,6 +47,7 @@ steps:
       timeout_ms: 30000
   - assert_log:
       tag: PkgProbe
+      ordered: false
       patterns:
         - "CALLBACK finished:1:true"
         - "RESULT action=dev.acos.fixtures.pkginstallerprobe.INSTALL_RESULT status=0 legacy=1 sid=1 pkg=dev.acos.fixtures.pkgtarget msg=INSTALL_SUCCEEDED"

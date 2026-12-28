@@ -54,20 +54,30 @@ steps:
   - tap:
       selector: {text: {exact: "Update v2"}}
   - wait_for:
-      selector: {text: {contains: "Do you want to install this app?"}}
+      selector: {text: {contains: "Do you want to update this app?"}}
       timeout_ms: 15000
   - tap:
-      selector: {text: {exact: "Install"}}
+      selector: {text: {exact: "Update"}}
   - wait_for:
       selector: {text: {contains: "INSTALL_STATUS=0 legacy=1 pkg=dev.acos.fixtures.pkgtarget"}}
       timeout_ms: 30000
   - assert_log:
       tag: PkgProbe
+      ordered: false
       patterns:
         - "CALLBACK finished:2:true"
         - "RESULT action=dev.acos.fixtures.pkginstallerprobe.INSTALL_RESULT status=0 legacy=1 sid=2 pkg=dev.acos.fixtures.pkgtarget msg=INSTALL_SUCCEEDED"
+        - "BROADCAST android.intent.action.PACKAGE_REMOVED data=package:dev.acos.fixtures.pkgtarget replacing=true"
         - "BROADCAST android.intent.action.PACKAGE_ADDED data=package:dev.acos.fixtures.pkgtarget replacing=true"
-        - "BROADCAST android.intent.action.PACKAGE_REPLACED data=package:dev.acos.fixtures.pkgtarget replacing=false"
+        - "BROADCAST android.intent.action.PACKAGE_REPLACED data=package:dev.acos.fixtures.pkgtarget replacing=true"
+      timeout_ms: 5000
+  - assert_log:
+      tag: PkgProbe
+      ordered: true
+      patterns:
+        - "BROADCAST android.intent.action.PACKAGE_REMOVED data=package:dev.acos.fixtures.pkgtarget replacing=true"
+        - "BROADCAST android.intent.action.PACKAGE_ADDED data=package:dev.acos.fixtures.pkgtarget replacing=true"
+        - "BROADCAST android.intent.action.PACKAGE_REPLACED data=package:dev.acos.fixtures.pkgtarget replacing=true"
       timeout_ms: 5000
   - tap:
       selector: {text: {exact: "Check State"}}

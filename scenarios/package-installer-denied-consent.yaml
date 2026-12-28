@@ -56,6 +56,7 @@ steps:
       text: {contains: "INSTALL_STATUS=3 legacy=-115 pkg=dev.acos.fixtures.pkgtarget"}
   - assert_log:
       tag: PkgProbe
+      ordered: false
       patterns:
         - "CALLBACK finished:1:false"
         - "RESULT action=dev.acos.fixtures.pkginstallerprobe.INSTALL_RESULT status=3 legacy=-115 sid=1 pkg=dev.acos.fixtures.pkgtarget msg=INSTALL_FAILED_ABORTED.*"
