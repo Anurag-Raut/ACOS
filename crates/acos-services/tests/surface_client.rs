@@ -778,6 +778,92 @@ fn two_buffer_transactions_release_the_first_and_keep_the_latest() {
 }
 
 #[test]
+fn a_multi_layer_transaction_groups_shared_callbacks_in_one_transaction_stats() {
+    let mut host = ServiceHost::new();
+    let (_pool, _state) = compositor_client::install_full(&mut host, DisplayDescriptor::reference());
+    let sf = composer(&mut host);
+    let client = create_connection(&mut host, sf);
+    let (container, container_id) = create_surface(&mut host, client, "magnifier-container");
+    let (wrapper, wrapper_id) = create_surface(&mut host, client, "magnifier-wrapper");
+    let listener = host.register_aux(ITRANSACTION_LISTENER);
+    let callback = CallbackId { id: 34, kind: 0 };
+    let callbacks = vec![callback];
+
+    let mut parcel = transaction_parcel(
+        &[
+            (
+                container,
+                container_id,
+                None,
+                vec![(listener, callbacks.clone())],
+            ),
+            (
+                wrapper,
+                wrapper_id,
+                Some(BufferSpec::Inline {
+                    listener,
+                    frame: 5,
+                    id: 200,
+                }),
+                vec![(listener, callbacks.clone())],
+            ),
+        ],
+        &[0, 0, 0, 0, 0, 1],
+        &[],
+        1,
+    );
+    transact(&mut host, sf, SET_TRANSACTION_STATE, 0, &mut parcel).expect("transaction");
+
+    let deliveries = host.take_deliveries();
+    assert_eq!(
+        deliveries.len(),
+        1,
+        "shared callback ids must produce one completion delivery"
+    );
+    let completed = find_completed(&deliveries, listener);
+    let mut stats = completed.data.clone();
+    stats
+        .enforce_interface(ITRANSACTION_LISTENER)
+        .expect("token");
+    assert_eq!(stats.read_int32().expect("ListenerStats marker"), 1);
+    assert_eq!(stats.read_int32().expect("TransactionStats count"), 1);
+    assert_eq!(stats.read_int32().expect("TransactionStats marker"), 1);
+    assert_eq!(stats.read_int32().expect("CallbackId count"), 1);
+    assert_eq!(stats.read_int32().expect("CallbackId marker"), 1);
+    assert_eq!(stats.read_int64().expect("callback id"), 34);
+    assert_eq!(stats.read_int32().expect("callback type"), 0);
+    let _latch = stats.read_int64().expect("latch time");
+    assert!(!stats.read_bool().expect("present fence"));
+    assert_eq!(stats.read_int32().expect("SurfaceStats count"), 2);
+    for (expected_handle, expected_frame) in [(container, 0u64), (wrapper, 5u64)] {
+        assert_eq!(stats.read_int32().expect("SurfaceStats marker"), 1);
+        assert_eq!(
+            stats.read_strong_binder().expect("surface control"),
+            Some(expected_handle)
+        );
+        assert!(!stats.read_bool().expect("acquire fence"));
+        let _acquire_time = stats.read_int64().expect("acquire time");
+        assert!(!stats.read_bool().expect("previous release fence"));
+        assert!(!stats.read_bool().expect("transform hint"));
+        assert_eq!(
+            stats.read_uint32().expect("max acquired"),
+            acos_services::compositor_client::DEFAULT_MAX_ACQUIRED_BUFFERS
+        );
+        assert_eq!(stats.read_int32().expect("event stats marker"), 1);
+        assert_eq!(stats.read_uint64().expect("event frame"), expected_frame);
+        assert!(!stats.read_bool().expect("gpu fence"));
+        for _ in 0..5 {
+            let _ = stats.read_int64().expect("compositor timing");
+        }
+        assert_eq!(stats.read_int32().expect("jank count"), 0);
+        assert_eq!(stats.read_int32().expect("previous release marker"), 1);
+        assert_eq!(stats.read_uint64().expect("previous buffer id"), 0);
+        assert_eq!(stats.read_uint64().expect("previous frame"), 0);
+    }
+    assert_eq!(stats.data_avail(), 0);
+}
+
+#[test]
 fn a_client_cached_buffer_reference_stores_the_frame_it_names() {
     // The image's own client caches every `GraphicBuffer` it sends
     // (`Transaction::cacheBuffers`) and from then on references it by id: the

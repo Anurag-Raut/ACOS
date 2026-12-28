@@ -2384,19 +2384,61 @@ pub fn apply_transaction_state(
     let latch_time = now_ns();
     let dbg = std::env::var_os("ACOS_W5_BUF").is_some();
     let mut delivered: HashSet<(u64, i64)> = HashSet::new();
+    let mut completions: Vec<LayerCompletion> = Vec::new();
     for composer in &transaction.composers {
         let handle = composer.surface.map_or(0, |handle| handle.0);
         let before = s.layers.get(&handle).map(CompositeInputs::of);
-        apply_layer_state(
+        completions.extend(apply_layer_state(
             &mut s,
             composer,
             transaction.desired_present_time,
             latch_time,
             &mut delivered,
-        );
+        ));
         if s.layers.get(&handle).map(CompositeInputs::of) != before {
             s.raise_revision();
         }
+    }
+    let mut grouped: Vec<GroupedCompletion> = Vec::new();
+    for completion in completions {
+        if let Some(group) = grouped.iter_mut().find(|group| {
+            group.listener == completion.listener
+                && group.callback_ids == completion.callback_ids
+        }) {
+            group.surfaces.push(completion.surface);
+        } else {
+            grouped.push(GroupedCompletion {
+                listener: completion.listener,
+                callback_ids: completion.callback_ids,
+                surfaces: vec![completion.surface],
+            });
+        }
+    }
+    let max_acquired = s.max_acquired_buffers;
+    for group in grouped {
+        if dbg {
+            eprintln!(
+                "ACOSDBG COMPLETED target={:#x} ids={:?} handles={:?}",
+                group.listener.0,
+                group
+                    .callback_ids
+                    .iter()
+                    .map(|c| c.id)
+                    .collect::<Vec<_>>(),
+                group
+                    .surfaces
+                    .iter()
+                    .map(|surface| surface.handle.0)
+                    .collect::<Vec<_>>()
+            );
+        }
+        s.deliveries.push(on_transaction_completed_delivery(
+            group.listener,
+            &group.callback_ids,
+            &group.surfaces,
+            latch_time,
+            max_acquired,
+        ));
     }
     for listener in &transaction.listener_callbacks {
         if listener.listener.is_null() {
@@ -2598,15 +2640,33 @@ pub struct TransactionState {
     pub merged_transaction_ids: Vec<u64>,
 }
 
+struct SurfaceCompletion {
+    handle: BinderId,
+    latched_frame_number: u64,
+    previous: ReleaseCallbackId,
+}
+
+struct LayerCompletion {
+    listener: BinderId,
+    callback_ids: Vec<CallbackId>,
+    surface: SurfaceCompletion,
+}
+
+struct GroupedCompletion {
+    listener: BinderId,
+    callback_ids: Vec<CallbackId>,
+    surfaces: Vec<SurfaceCompletion>,
+}
+
 fn apply_layer_state(
     state: &mut SurfaceState,
     layer: &LayerState,
     _desired_present_time: i64,
     latch_time: i64,
     delivered: &mut HashSet<(u64, i64)>,
-) {
+) -> Vec<LayerCompletion> {
     let Some(handle) = layer.surface.filter(|h| !h.is_null()) else {
-        return;
+        return Vec::new();
     };
     // A destroyed layer must stay destroyed: a late transaction that still
     // names its handle is dropped (never resurrected with the auto-insert
@@ -2618,7 +2678,7 @@ fn apply_layer_state(
                 handle.0, layer.layer_id, layer.what
             );
         }
-        return;
+        return Vec::new();
     }
     if std::env::var_os("ACOSC1_TRACE").is_some() {
         eprintln!(
@@ -2727,7 +2787,7 @@ fn apply_layer_state(
             .is_some_and(|record| record.placement.is_some());
         if parent.is_none() && is_window_surface {
             state.destroy_layer_tree(handle);
-            return;
+            return Vec::new();
         }
         if let Some(record) = state.layers.get_mut(&handle.0) {
             record.parent = parent;
@@ -2992,35 +3052,23 @@ fn apply_layer_state(
             ));
         }
     }
-    // One `onTransactionCompleted` per listener that registered callback ids.
+    let mut completions = Vec::new();
     for listener in callbacks {
         if listener.listener.is_null() || listener.callback_ids.is_empty() {
             continue;
         }
-        if std::env::var_os("ACOS_W5_BUF").is_some() {
-            eprintln!(
-                "ACOSDBG COMPLETED target={:#x} ids={:?} layer={:#x}",
-                listener.listener.0,
-                listener
-                    .callback_ids
-                    .iter()
-                    .map(|c| c.id)
-                    .collect::<Vec<_>>(),
-                handle.0
-            );
-        }
         for cb in &listener.callback_ids {
             delivered.insert((listener.listener.0, cb.id));
         }
-        state.deliveries.push(on_transaction_completed_delivery(
-            listener.listener,
-            &listener.callback_ids,
-            handle,
-            latched_frame_number,
-            &previous_id,
-            latch_time,
-            state.max_acquired_buffers,
-        ));
+        completions.push(LayerCompletion {
+            listener: listener.listener,
+            callback_ids: listener.callback_ids,
+            surface: SurfaceCompletion {
+                handle,
+                latched_frame_number,
+                previous: previous_id,
+            },
+        });
     }
     if layer.reparent == Some(None) {
         state.destroy_unreachable(handle);
@@ -3030,6 +3078,7 @@ fn apply_layer_state(
             state.reap_released(BinderId(root));
         }
     }
+    completions
 }
 
 fn try_clone(meta: &GraphicBufferMeta) -> Option<OwnedFd> {
@@ -3681,27 +3730,20 @@ fn on_empty_transaction_completed_delivery(
     }
 }
 
-/// Build `onTransactionCompleted(ListenerStats)` for one listener.
-///
-/// `latched_frame_number` is the frame this transaction latched (the new
-/// buffer's `frameNumber`), `previous` is the buffer it replaced. See the
-/// comment in [`apply_layer_state`] for why the two are not interchangeable.
+/// Build `onTransactionCompleted(ListenerStats)` for one listener and callback
+/// set, with one `SurfaceStats` for each layer that registered the callbacks.
 fn on_transaction_completed_delivery(
     target: BinderId,
     callback_ids: &[CallbackId],
-    handle: BinderId,
-    latched_frame_number: u64,
-    previous: &ReleaseCallbackId,
+    surfaces: &[SurfaceCompletion],
     latch_time: i64,
     max_acquired: u32,
 ) -> PendingDelivery {
     let mut data = Parcel::new();
     data.write_interface_token(TRANSACTION_LISTENER_DESCRIPTOR)
         .ok();
-    // Parcelable `ListenerStats`: marker, int32 count of TransactionStats.
     data.write_int32(1);
     data.write_int32(1);
-    // Parcelable TransactionStats.
     data.write_int32(1);
     data.write_int32(callback_ids.len() as i32);
     for cb in callback_ids {
@@ -3710,30 +3752,27 @@ fn on_transaction_completed_delivery(
         data.write_int32(cb.kind);
     }
     data.write_int64(latch_time);
-    data.write_bool(false); // no present fence
-                            // ParcelableVector<SurfaceStats>: one stat for this layer.
-    data.write_int32(1);
-    data.write_int32(1);
-    data.write_strong_binder(handle);
-    data.write_bool(false); // acquire time, not a fence
-    data.write_int64(latch_time);
-    data.write_bool(false); // previous release fence
-    data.write_bool(false); // no transform hint
-    data.write_uint32(max_acquired);
-    // Parcelable FrameEventHistoryStats (image: one uint64 + fence bool + 5 int64).
-    // The image has `frametimestamps_previousrelease` off, so the number here is
-    // the frame this transaction **latched**, not the one it replaced.
-    data.write_int32(1);
-    data.write_uint64(latched_frame_number);
     data.write_bool(false);
-    for _ in 0..5 {
-        data.write_int64(0);
+    data.write_int32(surfaces.len() as i32);
+    for surface in surfaces {
+        data.write_int32(1);
+        data.write_strong_binder(surface.handle);
+        data.write_bool(false);
+        data.write_int64(latch_time);
+        data.write_bool(false);
+        data.write_bool(false);
+        data.write_uint32(max_acquired);
+        data.write_int32(1);
+        data.write_uint64(surface.latched_frame_number);
+        data.write_bool(false);
+        for _ in 0..5 {
+            data.write_int64(0);
+        }
+        data.write_int32(0);
+        data.write_int32(1);
+        data.write_uint64(surface.previous.buffer_id);
+        data.write_uint64(surface.previous.frame_number);
     }
-    data.write_int32(0); // no jank data
-                         // Parcelable ReleaseCallbackId (previous buffer).
-    data.write_int32(1);
-    data.write_uint64(previous.buffer_id);
-    data.write_uint64(previous.frame_number);
     data.set_data_position(0);
     PendingDelivery {
         target,
@@ -4828,7 +4867,7 @@ mod yuv_tests {
             }),
             ..LayerState::default()
         };
-        apply_layer_state(state, &layer, 0, 0, &mut std::collections::HashSet::new());
+        let _ = apply_layer_state(state, &layer, 0, 0, &mut std::collections::HashSet::new());
     }
 
     fn state() -> SurfaceState {
