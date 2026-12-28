@@ -9,7 +9,7 @@
 | Fixtures on `emulator-5700` | Same positive results. One negative API difference: emulator returns `null` for content frame stats; ACOS refuses with `UNSUPPORTED_ANDROID_API`. |
 | Targeted CTS | 6 classes now pass: `ClipboardManagerTest`, `AbsListViewTest`, `PreferenceActivityFlowLandscapeTest`, `PreferenceActivityFlowPortraitTest`, `AlertDialog_BuilderTest`. Other rerun classes improved or expose unrelated API gaps. |
 | Set 2 sample | 15/15 apps work on the first attempt, 0 hangs, 0 `TEXT_UNVERIFIED`. |
-| Normal launch cost | 20 interleaved pairs: before median 327.5 ms, after 327.0 ms; paired median +4.0 ms. No cost. |
+| Normal launch cost | 20 interleaved pairs: before median 327.5 ms, after 327.0 ms; paired median +4.0 ms (1.2%), a loss recorded for v0.13.0. 40-pair remeasure: before 343.5 ms, after 340.0 ms, paired median -2.5 ms. |
 | Required test suite | `3353 passed, 0 failed, 39 ignored` in 258 binaries across the five crates. |
 | Layout check | `tools/verify/check-layout.sh` passes. |
 
@@ -102,8 +102,12 @@ support.
 | Min / max | 313 / 399 ms | 310 / 397 ms |
 | Median boot | 185.5 ms | 183.0 ms |
 
-Paired after-minus-before difference: median +4.0 ms, mean +7.2 ms. There is
-no launch cost.
+Paired after-minus-before difference: median +4.0 ms (1.2%), mean +7.2 ms. This
+is a loss to write down for v0.13.0.
+
+A 40-pair remeasurement on 2026-12-28 gave before median 343.5 ms, after
+median 340.0 ms and paired median -2.5 ms (mean +2.2 ms). The cost is not
+confirmed at 40 pairs; the recorded v0.13.0 number stays the 20-pair +4.0 ms.
 
 ## Tests
 
