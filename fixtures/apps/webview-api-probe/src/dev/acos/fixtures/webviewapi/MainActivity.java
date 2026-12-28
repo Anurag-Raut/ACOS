@@ -896,6 +896,8 @@ public final class MainActivity extends Activity {
     private final ArrayDeque<Runnable> steps = new ArrayDeque<>();
     private Runnable onFinished;
 
+    private int clickEvents;
+
     private void next() {
         Runnable step = steps.poll();
         if (step == null) {
@@ -912,6 +914,13 @@ public final class MainActivity extends Activity {
     private void load(String path, String html, Runnable then) {
         onFinished = then;
         api.loadDataWithBaseURL(BASE + path, html, "text/html", "utf-8", BASE + path);
+    }
+
+    /** The next step starts after both the script result and the override call, in any order. */
+    private void afterClick() {
+        if (++clickEvents == 2) {
+            next();
+        }
     }
 
     private void js(String script, String label) {
@@ -952,7 +961,7 @@ public final class MainActivity extends Activity {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 say("override " + request.getUrl() + " main " + request.isForMainFrame());
-                next();
+                afterClick();
                 return true;
             }
 
@@ -1040,7 +1049,10 @@ public final class MainActivity extends Activity {
             WebStorage.getInstance().deleteAllData();
             js("localStorage.getItem('k')", "storage");
         });
-        steps.add(() -> js("document.querySelector('a').click()", "click"));
+        steps.add(() -> api.evaluateJavascript("document.querySelector('a').click()", value -> {
+            say("click " + value);
+            afterClick();
+        }));
         steps.add(() -> load("second", "<title>Second</title>two", this::next));
         steps.add(() -> load("third", "<title>Third</title>three", this::next));
         steps.add(() -> {
