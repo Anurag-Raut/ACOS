@@ -212,10 +212,16 @@ Commands:
   and routes to the one `acos test` seam (`crates/acos-cli/src/instrument.rs`);
   it prints the `am instrument -w -r` text with `-r`, the pretty stream without
   it, and exits 1 for a refused start. `-w` is required: an ACOS session cannot
-  run a detached instrumentation.
+  run a detached instrumentation. `am force-stop` of the main app ends its
+  guest. For another package in the Session it removes the tasks, services,
+  receivers, jobs, alarms and notifications, ends the process and marks the
+  package as stopped.
 - `pm install`, `pm uninstall`, `pm list packages` (`-f`,
   `--show-versioncode`, name filter), `pm path`, `pm clear`, `pm grant`,
   `pm revoke`, `pm resolve-activity`, `pm dump`.
+- `cmd appops set|get|query-op|reset` (`--uid`, `--user`), with the operation
+  names, modes and texts of Android 14. The modes are the ones that
+  `AppOpsManager` in the app reads.
 - `logcat` with `-d`, `-c`, `-t`, `-T`, `-m`, `-v` (`brief`, `tag`,
   `process`, `time`, `threadtime`, `long`, `raw`), `-s`, `--pid`, `-b` and
   tag filters. Without `-d`, logcat follows until the stream closes or the

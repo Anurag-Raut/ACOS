@@ -31,10 +31,12 @@ mkdir -p "$REPO/tools/release" "$REPO/.cache/art/sysroot" "$APPS" \
 cp "$ROOT/tools/release/install.sh" "$REPO/tools/release/"
 printf '[workspace.package]\nversion = "0.0.1"\n' >"$REPO/Cargo.toml"
 mkdir -p "$REPO/.cache/art/sysroot/system/framework" \
+    "$REPO/.cache/art/sysroot/system/fonts" \
     "$REPO/.cache/art/sysroot/bootimg/x86_64"
 printf 'dex\0acos-framework-overlay/v4\0' >"$REPO/.cache/art/sysroot/system/framework/framework.jar"
 printf 'boot image for android-34 x86_64 built unix:1 from 35 boot classpath jars, format 2\n' \
     >"$REPO/.cache/art/sysroot/bootimg/MANIFEST.txt"
+echo font >"$REPO/.cache/art/sysroot/system/fonts/Roboto-Regular.ttf"
 echo art >"$REPO/.cache/art/sysroot/bootimg/x86_64/boot.art"
 echo oat >"$REPO/.cache/art/sysroot/bootimg/x86_64/boot.oat"
 for apk in com.android.webview com.acos.launcher com.android.settings \
@@ -42,6 +44,18 @@ for apk in com.android.webview com.acos.launcher com.android.settings \
     com.android.wallpaper.livepicker; do
     echo fake >"$APPS/$apk.apk"
 done
+mkdir -p "$REPO/tools/build"
+cat >"$REPO/tools/build/build-webview-provider.sh" <<'FAKE'
+#!/bin/sh
+while [ $# -gt 0 ]; do [ "$1" = --out ] && echo fake >"$2"; shift; done
+FAKE
+cat >"$REPO/tools/build/build-apps.sh" <<'FAKE'
+#!/bin/sh
+out="$(dirname "$0")/../../fixtures/build/apps"
+mkdir -p "$out"
+for app in $ACOS_APP_ONLY; do echo fake >"$out/$app.apk"; done
+FAKE
+chmod +x "$REPO/tools/build"/*.sh
 for bin in acos acos-mcp acos-netd acos-webview; do
     printf '#include <stdio.h>\nint named_symbol(void){return puts("%s");}\nint main(void){return named_symbol()<0;}\n' \
         "$bin" | cc -x c -o "$TARGET/release/$bin" -
@@ -170,10 +184,11 @@ check "a failed strip leaves no staging directory" \
 check "originals are still untouched" originals_unchanged
 
 # A failure after strip cleans the strip directory and the staged install.
-mv "$APPS/com.android.systemui.apk" "$WORK/systemui.saved"
-refuses "post-strip failure" "missing system-app APKs" \
+FONT="$REPO/.cache/art/sysroot/system/fonts/Roboto-Regular.ttf"
+mv "$FONT" "$WORK/font.saved"
+refuses "post-strip failure" "the sysroot has no /system/fonts" \
     run_install "$WORK/slim" --strip --force
-mv "$WORK/systemui.saved" "$APPS/com.android.systemui.apk"
+mv "$WORK/font.saved" "$FONT"
 check "a post-strip failure keeps the old install" test "$(sha "$DEST/bin/acos")" = "$installed_before"
 check "a post-strip failure leaves no strip directory" \
     test -z "$(find "$WORK/slim" -maxdepth 1 -name '.acos-strip.*')"

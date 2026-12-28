@@ -494,9 +494,256 @@ fn cmd(shell: &mut Shell<'_>, args: &[&str]) -> Output {
         ["activity", rest @ ..] => am::am(shell, rest),
         ["window", rest @ ..] => wm(shell, rest),
         ["settings", rest @ ..] => settings(shell, rest),
+        ["appops", rest @ ..] => appops(shell, rest),
         ["input", rest @ ..] => input(shell, rest),
         ["uimode", "night", rest @ ..] => night_mode(shell, rest),
         _ => unsupported("cmd", args),
+    }
+}
+
+fn appops(shell: &mut Shell<'_>, args: &[&str]) -> Output {
+    let parse_user = |word: &str| -> Option<i32> {
+        match word {
+            "all" => Some(-1),
+            "current" | "cur" => Some(-2),
+            other => other.parse::<i32>().ok(),
+        }
+    };
+    let parse_op = |word: &str| -> Option<i32> {
+        acos_services::declared::appops_op_code(word)
+    };
+    let run = |shell: &mut Shell<'_>, request: serde_json::Value| -> Result<serde_json::Value, String> {
+        let id = shell.session_id();
+        let reply = shell.engine.service_op(&id, request)?;
+        if reply.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
+            return Err(reply
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("appops failed")
+                .to_string());
+        }
+        Ok(reply)
+    };
+    match args.split_first() {
+        Some((&"set", rest)) => {
+            let mut i = 0;
+            let mut user = -2;
+            let mut uid_mode = false;
+            while i < rest.len() {
+                match rest[i] {
+                    "--user" if i + 1 < rest.len() => {
+                        let Some(parsed) = parse_user(rest[i + 1]) else {
+                            return Output::fail(format!("Error: bad user {}", rest[i + 1]));
+                        };
+                        user = parsed;
+                        i += 2;
+                    }
+                    "--uid" => {
+                        uid_mode = true;
+                        i += 1;
+                    }
+                    _ => break,
+                }
+            }
+            let rest = &rest[i..];
+            let (target, op_word, mode_word) = match rest {
+                [target, op, mode] => (*target, *op, *mode),
+                _ => return Output::fail("Error: Package name not specified."),
+            };
+            let Some(op) = parse_op(op_word) else {
+                return Output::fail(format!("Error: Unknown operation string: {op_word}"));
+            };
+            let Some(mode) = acos_services::declared::appops_mode_code(mode_word) else {
+                return Output::fail(format!("Error: Bad mode: {mode_word}"));
+            };
+            if user != -2 && user != 0 {
+                return Output::fail(format!("Error: bad user {user}"));
+            }
+            run(
+                shell,
+                json!({
+                    "op": "shell_appops", "action": "set", "target": target,
+                    "uid_mode": uid_mode, "code": op, "mode": mode,
+                }),
+            )
+            .map(|_| Output::default())
+            .unwrap_or_else(Output::fail)
+        }
+        Some((&"get", rest)) => {
+            let mut i = 0;
+            let mut user = -2;
+            while i < rest.len() {
+                match rest[i] {
+                    "--user" if i + 1 < rest.len() => {
+                        let Some(parsed) = parse_user(rest[i + 1]) else {
+                            return Output::fail(format!("Error: bad user {}", rest[i + 1]));
+                        };
+                        user = parsed;
+                        i += 2;
+                    }
+                    "--attribution" | "--attributionTag" if i + 1 < rest.len() => i += 2,
+                    _ => break,
+                }
+            }
+            let rest = &rest[i..];
+            let (target, op) = match rest {
+                [target] => (*target, None),
+                [target, op_word] => {
+                    let Some(op) = parse_op(op_word) else {
+                        return Output::fail(format!("Error: Unknown operation string: {op_word}"));
+                    };
+                    (*target, Some(op))
+                }
+                _ => return Output::fail("Error: Package name not specified."),
+            };
+            if user != -2 && user != 0 {
+                return Output::fail(format!("Error: bad user {user}"));
+            }
+            let reply = match run(
+                shell,
+                json!({
+                    "op": "shell_appops", "action": "get", "target": target, "code": op,
+                }),
+            ) {
+                Ok(reply) => reply,
+                Err(error) => return Output::fail(error),
+            };
+            let ops = reply["ops"].as_array().cloned().unwrap_or_default();
+            if ops.is_empty() {
+                let mut text = "No operations.\n".to_string();
+                if let Some(op) = op {
+                    if let Some(default) = acos_services::declared::appops_default_mode(op) {
+                        text.push_str(&format!(
+                            "Default mode: {}\n",
+                            acos_services::declared::appops_mode_name(default)
+                        ));
+                    }
+                }
+                return Output::ok(text);
+            }
+            let mut text = String::new();
+            for package_ops in ops {
+                if package_ops["package"].is_null() {
+                    text.push_str("Uid mode: ");
+                }
+                for entry in package_ops["entries"].as_array().into_iter().flatten() {
+                    let op = entry["op"].as_i64().unwrap_or(0) as i32;
+                    let mode = entry["mode"].as_i64().unwrap_or(0) as i32;
+                    text.push_str(&format!(
+                        "{}: {}\n",
+                        acos_services::declared::appops_op_name(op),
+                        acos_services::declared::appops_mode_name(mode)
+                    ));
+                }
+            }
+            Output::ok(text)
+        }
+        Some((&"query-op", rest)) => {
+            let mut i = 0;
+            let mut user = -2;
+            while i < rest.len() {
+                if rest[i] == "--user" && i + 1 < rest.len() {
+                    let Some(parsed) = parse_user(rest[i + 1]) else {
+                        return Output::fail(format!("Error: bad user {}", rest[i + 1]));
+                    };
+                    user = parsed;
+                    i += 2;
+                } else {
+                    break;
+                }
+            }
+            let rest = &rest[i..];
+            let (op_word, mode) = match rest {
+                [op_word] => (*op_word, acos_services::declared::MODE_IGNORED),
+                [op_word, mode_word] => {
+                    let Some(mode) = acos_services::declared::appops_mode_code(mode_word) else {
+                        return Output::fail(format!("Error: Bad mode: {mode_word}"));
+                    };
+                    (*op_word, mode)
+                }
+                _ => return Output::fail("Error: Operation not specified."),
+            };
+            let Some(op) = parse_op(op_word) else {
+                return Output::fail(format!("Error: Unknown operation string: {op_word}"));
+            };
+            if user != -2 && user != 0 {
+                return Output::fail(format!("Error: bad user {user}"));
+            }
+            let reply = match run(
+                shell,
+                json!({ "op": "shell_appops", "action": "query-op", "code": op }),
+            ) {
+                Ok(reply) => reply,
+                Err(error) => return Output::fail(error),
+            };
+            let mut text = String::new();
+            let mut matched = false;
+            for package_ops in reply["ops"].as_array().into_iter().flatten() {
+                let has_match = package_ops["entries"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|entry| {
+                        entry["op"].as_i64() == Some(i64::from(op))
+                            && entry["mode"].as_i64() == Some(i64::from(mode))
+                    });
+                if has_match {
+                    matched = true;
+                    if let Some(package) = package_ops["package"].as_str() {
+                        text.push_str(package);
+                        text.push('\n');
+                    }
+                }
+            }
+            if !matched {
+                return Output::ok("No operations.\n".to_string());
+            }
+            Output::ok(text)
+        }
+        Some((&"reset", rest)) => {
+            let mut i = 0;
+            let mut user = -2;
+            let mut package = None;
+            while i < rest.len() {
+                if rest[i] == "--user" && i + 1 < rest.len() {
+                    let Some(parsed) = parse_user(rest[i + 1]) else {
+                        return Output::fail(format!("Error: bad user {}", rest[i + 1]));
+                    };
+                    user = parsed;
+                    i += 2;
+                } else if package.is_none() {
+                    package = Some(rest[i]);
+                    i += 1;
+                } else {
+                    return Output::fail(format!("Error: Unsupported argument: {}", rest[i]));
+                }
+            }
+            if run(
+                shell,
+                json!({
+                    "op": "shell_appops", "action": "reset", "user": user, "package": package,
+                }),
+            )
+            .is_err()
+            {
+                return Output::fail("Error: reset failed");
+            }
+            let mut text = "Reset all modes for: ".to_string();
+            if user == -1 {
+                text.push_str("all users");
+            } else {
+                text.push_str(&format!("user {}", user.max(0)));
+            }
+            text.push_str(", ");
+            match package {
+                Some(package) => {
+                    text.push_str(&format!("package {package}\n"));
+                }
+                None => text.push_str("all packages\n"),
+            }
+            Output::ok(text)
+        }
+        _ => unsupported("appops", args),
     }
 }
 
@@ -663,10 +910,10 @@ fn wm(shell: &mut Shell<'_>, args: &[&str]) -> Output {
         shell.engine.set_density(&shell.session_id(), density)
     };
     let result = match args {
-        ["size"] => shell.guest().map(|guest| {
+        ["size"] | ["size", "-d", "0"] | ["size", "--display", "0"] => shell.guest().map(|guest| {
             Output::ok(format!("Physical size: {}x{}\n", guest.natural.0, guest.natural.1))
         }),
-        ["density"] => shell.guest().map(|guest| {
+        ["density"] | ["density", "-d", "0"] | ["density", "--display", "0"] => shell.guest().map(|guest| {
             let physical = shell.device.state().density_before(&guest.token);
             Output::ok(match physical {
                 Some(physical) if physical != guest.density => {

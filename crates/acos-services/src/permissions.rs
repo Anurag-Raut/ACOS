@@ -950,6 +950,11 @@ impl PermissionStore {
         self.request_kill(package, reason.unwrap_or(KILL_REASON_PERMISSIONS_REVOKED));
     }
 
+    /// Queue the process stop of a force-stopped package.
+    pub fn request_force_stop_kill(&mut self, package: &str) {
+        self.request_kill(package, "force stop");
+    }
+
     /// Queue a stop of `package`'s process. Empty packages without a UID
     /// target nothing and are skipped.
     fn request_kill(&mut self, package: &str, reason: &str) {
@@ -1203,6 +1208,44 @@ impl PermissionStore {
             self.request_kill(package, KILL_REASON_MANAGE_EXTERNAL_STORAGE);
         }
         self.persist_state();
+    }
+
+    /// Clear `OP_MANAGE_EXTERNAL_STORAGE` for every package.
+    pub fn clear_all_files_access(&mut self) {
+        let mut revoked = Vec::new();
+        if let Some(entry) = self.entries.get_mut(MANAGE_EXTERNAL_STORAGE) {
+            if entry.granted {
+                entry.granted = false;
+                entry.user_set = true;
+                entry.user_fixed = false;
+                entry.requested = true;
+                revoked.push(self.package.clone());
+            }
+        }
+        for package in std::mem::take(&mut self.all_files) {
+            revoked.push(package);
+        }
+        for package in revoked {
+            self.request_kill(&package, KILL_REASON_MANAGE_EXTERNAL_STORAGE);
+        }
+        self.persist_state();
+    }
+
+    /// Every package the published UID table assigns to `uid`.
+    #[must_use]
+    pub fn packages_for_uid(&self, uid: u32) -> Vec<String> {
+        let Ok(uid) = i32::try_from(uid) else {
+            return Vec::new();
+        };
+        let mut packages: Vec<String> = self
+            .uid_grants
+            .iter()
+            .filter(|(owner, _, _)| *owner == uid)
+            .map(|(_, package, _)| package.clone())
+            .collect();
+        packages.sort();
+        packages.dedup();
+        packages
     }
 
     /// Resolve the single package that owns `uid` in the published UID table.

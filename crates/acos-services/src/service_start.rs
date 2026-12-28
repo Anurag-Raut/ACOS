@@ -323,6 +323,31 @@ impl StartTable {
         std::mem::take(&mut self.stopped)
     }
 
+    /// Remove every record and queued effect of `package` (force-stop).
+    pub fn forget_package(&mut self, package: &str) {
+        let (removed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.records)
+            .into_iter()
+            .partition(|record| record.package == package);
+        self.records = kept;
+        for record in removed {
+            if record.foreground.id != 0 {
+                self.effects.push(ForegroundEffect::Release {
+                    package: record.package.clone(),
+                    id: record.foreground.id,
+                    remove: true,
+                    clear_ongoing: false,
+                });
+            }
+            self.mark_stopped(&record.package, &record.class);
+        }
+        self.effects.retain(|effect| match effect {
+            ForegroundEffect::Post { package: effect_package, .. }
+            | ForegroundEffect::Release { package: effect_package, .. } => {
+                effect_package != package
+            }
+        });
+    }
+
     #[must_use]
     pub fn is_idle(&self) -> bool {
         self.records.is_empty() && self.effects.is_empty() && self.stopped.is_empty()

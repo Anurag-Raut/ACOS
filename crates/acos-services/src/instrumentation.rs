@@ -976,6 +976,12 @@ impl Injector {
         found
     }
 
+    /// `true` when `token` is ready to receive an injected key event.
+    #[must_use]
+    pub fn target_ready(&self, token: BinderId) -> bool {
+        self.input.token_ready(token)
+    }
+
     /// Publish `request` on `token` and say when its caller may continue.
     pub fn publish(
         &mut self,

@@ -179,6 +179,12 @@ pub struct WmsState {
     /// The compositor registry, when one is installed. A session death destroys
     /// its windows' layers through it (W42: the layer *is* the window's pixels).
     pub compositor: Option<Arc<Mutex<crate::surface_client::SurfaceState>>>,
+    /// Windows whose most recent guest `relayout` asked for `View.VISIBLE`.
+    ///
+    /// A window shown by the system before the guest resumes is not ready for
+    /// input until the guest's own relayout reports it visible: the app's
+    /// `ViewRootImpl` is still stopped until then and drops key events.
+    pub relayout_visible: std::collections::HashSet<WindowId>,
     /// Number of `finishDrawing` calls recorded.
     pub finish_drawing_count: u64,
     /// Number of real buffer submissions published through the compositor
@@ -261,6 +267,7 @@ impl WmsState {
             sessions,
             current: session,
             compositor: None,
+            relayout_visible: std::collections::HashSet::new(),
             finish_drawing_count: 0,
             frames_published: 0,
             input: crate::input::InputDispatcher::new(),
@@ -1030,6 +1037,33 @@ impl WmsState {
         self.wm.set_top_activity(token);
     }
 
+    /// Hide or show all windows of an activity token and publish the matching
+    /// `dispatchAppVisibility` callbacks plus input focus.
+    pub fn set_activity_visible(&mut self, token: u64, visible: bool) -> bool {
+        let before = self.wm.callbacks.len();
+        let changed = self.wm.set_activity_visible(token, visible);
+        if changed.is_empty() {
+            return false;
+        }
+        let ids: Vec<WindowId> = self.wm.windows.keys().copied().collect();
+        for id in ids {
+            if let Some(record) = self.wm.windows.get(&id) {
+                self.input.refresh_window(record);
+            }
+        }
+        if let Some(input) = &self.live_input {
+            let focus = self.wm.focus.map(BinderId);
+            let mut dispatch = input
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Err(error) = dispatch.set_focus(focus) {
+                eprintln!("ACOSWMS set_activity_visible: publish focus failed: {error}");
+            }
+        }
+        self.wake_queued_deliveries(before);
+        true
+    }
+
     #[must_use]
     pub fn focused_task(&self) -> Option<i32> {
         self.wm.focused_task()
@@ -1400,6 +1434,11 @@ impl WmsState {
     ) -> WmResult<bool> {
         self.check_session_window(session, window)?;
         let changed = self.wm.set_relayout_window_visible(window, visible)?;
+        if visible {
+            self.relayout_visible.insert(window);
+        } else {
+            self.relayout_visible.remove(&window);
+        }
         if changed {
             let ids: Vec<WindowId> = self.wm.windows.keys().copied().collect();
             for id in ids {

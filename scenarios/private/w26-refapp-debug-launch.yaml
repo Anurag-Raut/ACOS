@@ -35,6 +35,9 @@ capabilities:
 # SCENHYG: declared honestly. This launcher-patched debug RefApp APK predates the shipped image build and no longer starts; the live RefApp coverage is scenarios/refapp-*.yaml. The launch ends
 # before the first frame (GUEST_EXITED), which is a structured error, not a pass;
 # the scenario pins that code so it cannot go red for something unrelated.
+services:
+  - id: network
+    profile: "off"
 expectation: non_pass
 expectation_reason: >-
   The APK cannot start on this image (GUEST_EXITED before the first frame); the

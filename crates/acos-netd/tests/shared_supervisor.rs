@@ -122,3 +122,37 @@ fn a_replaced_binary_does_not_break_the_running_supervisor() {
     attached.expect("a session with a host port attaches");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A killed app process leaves its session attached until the supervisor looks
+/// again. The restart uses the same name and must not be refused.
+#[test]
+fn a_restart_right_after_a_kill_attaches_under_the_same_name() {
+    let (_guard, dir) = state("restart");
+    let mut client = Client::ensure_up().expect("the supervisor starts");
+    let run = |argv: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_acos-netd"))
+            .args(["run", "s", "--"])
+            .args(argv)
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("run")
+    };
+    let mut results = Vec::new();
+    for _ in 0..3 {
+        let mut first = run(&["/bin/sleep", "30"]);
+        let line = BufReader::new(first.stderr.take().expect("stderr"))
+            .lines()
+            .map_while(Result::ok)
+            .find(|line| line.contains(" attached "));
+        first.kill().expect("kill");
+        first.wait().expect("wait");
+        let second = run(&["/bin/true"]).wait_with_output().expect("second");
+        results.push((line, second));
+    }
+    let _ = client.shutdown();
+    for (line, second) in results {
+        assert!(line.is_some(), "the first run attaches");
+        assert!(second.status.success(), "{second:?}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

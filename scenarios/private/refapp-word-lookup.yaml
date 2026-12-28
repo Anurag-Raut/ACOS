@@ -30,6 +30,8 @@ animations: off
 expectation: pass
 budgets: {memory_mib: 4096, wall_ms: 240000}
 services:
+  - id: network
+    profile: "off"
   # Attached with **nothing** enabled: the state before the user switches a
   # service on. The service is bound by the `enable` control op below, which
   # writes the two settings the Settings UI writes — not by the app's

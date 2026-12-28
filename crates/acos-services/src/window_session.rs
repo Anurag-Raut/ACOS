@@ -797,10 +797,27 @@ impl ServiceObject for WindowSessionService {
                     });
                 }
                 WmCallback::DispatchAppVisibility { visible: false } => {
-                    // Forget the window so a later `true` is delivered again; a
-                    // hidden window is not needed for the first frame.
-                    self.visibility_delivered.remove(&pc.window);
-                    self.callbacks_deferred += 1;
+                    if pc.window == 0 || !self.visibility_delivered.remove(&pc.window) {
+                        self.callbacks_deferred += 1;
+                        continue;
+                    }
+                    let data = match pc.callback.to_parcel() {
+                        Ok(p) => p,
+                        Err(e) => {
+                            eprintln!(
+                                "{DESCRIPTOR}: visibility callback for window {}: {e}",
+                                pc.window
+                            );
+                            continue;
+                        }
+                    };
+                    out.push(PendingDelivery {
+                        target: BinderId(pc.window),
+                        interface: IWINDOW_DESCRIPTOR.to_string(),
+                        code,
+                        method: method.to_string(),
+                        data,
+                    });
                 }
                 // REL3I: the IME showed/hid. A phone's app learns the soft
                 // input changed through these two `IWindow` callbacks
