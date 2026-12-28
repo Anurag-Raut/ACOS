@@ -892,8 +892,94 @@ std::shared_ptr<Codec2Client::Interface> Codec2Client::CreateInterfaceByName(
     return iface;
 }
 
+static const char kH2bV2Vtable[] =
+    "_ZTVN7android8hardware8graphics11bufferqueue4V2_05utils24H2BGraphicBufferProducerE";
+static const char kH2bV2ConsumerUsage[] =
+    "_ZNK7android8hardware8graphics11bufferqueue4V2_05utils24H2BGraphicBufferProducer16getConsumerUsageEPm";
+static const char kLibguiBuildId[] = "d4ca860e89075dece3ed37c3c094027e";
+
+int32_t acos_h2b_v2_get_consumer_usage(const void*, uint64_t* outUsage) {
+    if (outUsage) {
+        *outUsage = 0x3ull;
+    }
+    return 0;
+}
+
+struct RelroSearch {
+    uintptr_t start;
+    uintptr_t end;
+};
+
+static int find_libgui_relro(struct dl_phdr_info* info, size_t, void* data) {
+    RelroSearch* search = static_cast<RelroSearch*>(data);
+    if (!info->dlpi_name) return 0;
+    const char* base = strrchr(info->dlpi_name, '/');
+    base = base ? base + 1 : info->dlpi_name;
+    if (strcmp(base, "libgui.so") != 0) return 0;
+    for (int i = 0; i < info->dlpi_phnum; ++i) {
+        const Elf64_Phdr& ph = info->dlpi_phdr[i];
+        if (ph.p_type == PT_GNU_RELRO) {
+            search->start = info->dlpi_addr + ph.p_vaddr;
+            search->end = search->start + ph.p_memsz;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void patch_h2b_v2_consumer_usage() {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static bool done = false;
+    pthread_mutex_lock(&lock);
+    if (done) {
+        pthread_mutex_unlock(&lock);
+        return;
+    }
+    done = true;
+    char build_id[65];
+    if (!find_loaded_build_id("libgui.so", build_id, sizeof(build_id)) ||
+        strcmp(build_id, kLibguiBuildId) != 0) {
+        __android_log_print(ANDROID_LOG_ERROR, "AcosMedia",
+                            "unsupported: libgui.so build %s (expected %s)",
+                            find_loaded_build_id("libgui.so", build_id, sizeof(build_id))
+                                ? build_id : "not loaded",
+                            kLibguiBuildId);
+        pthread_mutex_unlock(&lock);
+        return;
+    }
+    void* vtable = dlsym(RTLD_DEFAULT, kH2bV2Vtable);
+    void* real = dlsym(RTLD_DEFAULT, kH2bV2ConsumerUsage);
+    if (!vtable || !real) {
+        pthread_mutex_unlock(&lock);
+        return;
+    }
+    uintptr_t slot = reinterpret_cast<uintptr_t>(vtable) + 0x108;
+    if (*reinterpret_cast<uintptr_t*>(slot) != reinterpret_cast<uintptr_t>(real)) {
+        pthread_mutex_unlock(&lock);
+        return;
+    }
+    RelroSearch relro{0, 0};
+    dl_iterate_phdr(find_libgui_relro, &relro);
+    long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0) {
+        pthread_mutex_unlock(&lock);
+        return;
+    }
+    uintptr_t page = slot & ~(static_cast<uintptr_t>(page_size) - 1);
+    if (mprotect(reinterpret_cast<void*>(page), static_cast<size_t>(page_size),
+                 PROT_READ | PROT_WRITE) == 0) {
+        *reinterpret_cast<uintptr_t*>(slot) =
+            reinterpret_cast<uintptr_t>(&acos_h2b_v2_get_consumer_usage);
+        bool in_relro = slot >= relro.start && slot < relro.end;
+        mprotect(reinterpret_cast<void*>(page), static_cast<size_t>(page_size),
+                 in_relro ? PROT_READ : (PROT_READ | PROT_WRITE));
+    }
+    pthread_mutex_unlock(&lock);
+}
+
 std::shared_ptr<Codec2Client::InputSurface> Codec2Client::CreateInputSurface(const char*) {
     ensure_registered();
+    patch_h2b_v2_consumer_usage();
     std::shared_ptr<InputSurface> surface;
     if (!g_abi_ok || !g_client_sp || !*g_client_sp) return surface;
     auto fn = reinterpret_cast<client_create_input_surf_fn_t>(

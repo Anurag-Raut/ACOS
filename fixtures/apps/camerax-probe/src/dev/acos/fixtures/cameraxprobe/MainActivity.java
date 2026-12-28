@@ -418,6 +418,30 @@ public class MainActivity extends AppCompatActivity {
                                     + " bytes=" + out.length() + " cause=" + cause);
                             if (fin.getError() == VideoRecordEvent.Finalize.ERROR_NONE) {
                                 log("RECORD ok bytes=" + out.length());
+                                int[] expectedFirst = {
+                                        MpCheck.rgb(255, 0, 255),
+                                        MpCheck.rgb(0, 255, 0),
+                                        MpCheck.rgb(255, 0, 255),
+                                        MpCheck.rgb(0, 255, 0),
+                                        MpCheck.rgb(255, 0, 255),
+                                };
+                                int[] expectedLast = {
+                                        MpCheck.rgb(255, 255, 255),
+                                        MpCheck.rgb(255, 0, 0),
+                                        MpCheck.rgb(0, 255, 0),
+                                        MpCheck.rgb(0, 0, 255),
+                                        MpCheck.rgb(255, 255, 0),
+                                };
+                                MpCheck.probeVideo(TAG, out, "record",
+                                        new int[][] {
+                                                {512, 1024},
+                                                {160, 256},
+                                                {864, 256},
+                                                {160, 1792},
+                                                {864, 1792},
+                                        },
+                                        expectedFirst, expectedLast, 60);
+                                log("RECORD done bytes=" + out.length());
                             } else {
                                 log("RECORD error=Finalize(" + fin.getError() + ")");
                             }
