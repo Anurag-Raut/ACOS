@@ -5978,6 +5978,11 @@ impl ServiceHost {
             out.extend(deliveries);
         }
         out.extend(self.take_ams_receiver_deliveries());
+        if let Some(notif) = &self.notification {
+            if let Ok(mut st) = notif.lock() {
+                out.extend(st.drain_toast_deliveries());
+            }
+        }
         out
     }
 
@@ -6454,6 +6459,12 @@ impl ServiceHost {
         // A control op that changed the accessibility enable set is drained by
         // the peer's idle tick, not by a transaction.
         out.extend(self.take_accessibility_deliveries());
+        if let Some(notif) = &self.notification {
+            if let Ok(mut st) = notif.lock() {
+                st.advance_toasts(now);
+                out.extend(st.drain_toast_deliveries());
+            }
+        }
         out
     }
 
@@ -6486,7 +6497,14 @@ impl ServiceHost {
             .input_host
             .as_ref()
             .and_then(crate::window_session::input_dispatch::InputHost::next_key_repeat_deadline);
-        [modules, ordered, key_repeat].into_iter().flatten().min()
+        let toast = self
+            .notification
+            .as_ref()
+            .and_then(|n| n.lock().ok()?.next_toast_deadline());
+        [modules, ordered, key_repeat, toast]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// Drain lifecycle/log events from every constructed service.

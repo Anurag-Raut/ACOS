@@ -2566,6 +2566,20 @@ pub struct StoredNotificationChannelGroup {
     pub payload: crate::value::Parcelable,
 }
 
+#[derive(Debug, Clone)]
+enum ToastCallbackKind {
+    Text(Option<BinderId>),
+    Custom(BinderId),
+}
+
+#[derive(Debug, Clone)]
+struct QueuedToast {
+    token: BinderId,
+    kind: ToastCallbackKind,
+    duration_ms: i64,
+    hide_at: Option<std::time::Instant>,
+}
+
 /// `INotificationManager` state: recording only, nothing is ever posted.
 #[derive(Debug, Default)]
 pub struct NotificationState {
@@ -2586,6 +2600,103 @@ pub struct NotificationState {
     pub shown_toasts: Vec<ToastRecord>,
     /// Toasts `cancelToast`/`hide` removed before their duration elapsed.
     pub cancelled_toasts: Vec<String>,
+    toast_queue: std::collections::VecDeque<QueuedToast>,
+    toast_deliveries: Vec<crate::host::PendingDelivery>,
+}
+
+impl NotificationState {
+    fn emit_toast_shown(
+        deliveries: &mut Vec<crate::host::PendingDelivery>,
+        toast: &QueuedToast,
+    ) {
+        match toast.kind {
+            ToastCallbackKind::Text(Some(cb)) => {
+                let mut data = acos_parcel::Parcel::new();
+                data.write_interface_token("android.app.ITransientNotificationCallback");
+                deliveries.push(crate::host::PendingDelivery {
+                    target: cb,
+                    interface: "android.app.ITransientNotificationCallback".into(),
+                    code: 1,
+                    method: "onToastShown".into(),
+                    data,
+                });
+            }
+            ToastCallbackKind::Text(None) => {}
+            ToastCallbackKind::Custom(cb) => {
+                let mut data = acos_parcel::Parcel::new();
+                data.write_interface_token("android.app.ITransientNotification");
+                data.write_strong_binder(toast.token);
+                deliveries.push(crate::host::PendingDelivery {
+                    target: cb,
+                    interface: "android.app.ITransientNotification".into(),
+                    code: 1,
+                    method: "show".into(),
+                    data,
+                });
+            }
+        }
+    }
+
+    fn emit_toast_hidden(
+        deliveries: &mut Vec<crate::host::PendingDelivery>,
+        toast: &QueuedToast,
+    ) {
+        match toast.kind {
+            ToastCallbackKind::Text(Some(cb)) => {
+                let mut data = acos_parcel::Parcel::new();
+                data.write_interface_token("android.app.ITransientNotificationCallback");
+                deliveries.push(crate::host::PendingDelivery {
+                    target: cb,
+                    interface: "android.app.ITransientNotificationCallback".into(),
+                    code: 2,
+                    method: "onToastHidden".into(),
+                    data,
+                });
+            }
+            ToastCallbackKind::Text(None) => {}
+            ToastCallbackKind::Custom(cb) => {
+                let mut data = acos_parcel::Parcel::new();
+                data.write_interface_token("android.app.ITransientNotification");
+                deliveries.push(crate::host::PendingDelivery {
+                    target: cb,
+                    interface: "android.app.ITransientNotification".into(),
+                    code: 2,
+                    method: "hide".into(),
+                    data,
+                });
+            }
+        }
+    }
+
+    fn show_front_toast(&mut self, now: std::time::Instant) {
+        if let Some(front) = self.toast_queue.front_mut() {
+            if front.hide_at.is_none() {
+                let ms = front.duration_ms.max(0) as u64;
+                front.hide_at = Some(now + std::time::Duration::from_millis(ms));
+                let snapshot = front.clone();
+                Self::emit_toast_shown(&mut self.toast_deliveries, &snapshot);
+            }
+        }
+    }
+
+    pub(crate) fn next_toast_deadline(&self) -> Option<std::time::Instant> {
+        self.toast_queue.front().and_then(|t| t.hide_at)
+    }
+
+    pub(crate) fn advance_toasts(&mut self, now: std::time::Instant) {
+        while let Some(front) = self.toast_queue.front() {
+            if !front.hide_at.is_some_and(|t| now >= t) {
+                break;
+            }
+            let done = self.toast_queue.pop_front().expect("front");
+            Self::emit_toast_hidden(&mut self.toast_deliveries, &done);
+            self.show_front_toast(now);
+        }
+    }
+
+    pub(crate) fn drain_toast_deliveries(&mut self) -> Vec<crate::host::PendingDelivery> {
+        std::mem::take(&mut self.toast_deliveries)
+    }
 }
 
 /// One toast request the system service received.
@@ -2701,14 +2812,35 @@ impl ServiceObject for NotificationService {
             }
             "enqueueToast" | "enqueueTextToast" => {
                 let package = str_arg(args, 0);
-                // `enqueueTextToast(pkg, token, CharSequence text, int duration,
-                // …)`: the text arrives as the AIDL nullable-CharSequence group
-                // (`int32 present` + `int32 TextUtils flag` + string8).
-                let text = char_sequence_arg(args, 2).unwrap_or_default();
-                let duration_ms = int_arg(args, 3).max(0) as i64;
-                let duration_ms = match duration_ms {
-                    0 => 2000, // Toast.LENGTH_SHORT
-                    1 => 3500, // Toast.LENGTH_LONG
+                let token = args
+                    .get(1)
+                    .and_then(|v| match v {
+                        Value::Binder(Some(id)) => Some(*id),
+                        _ => None,
+                    })
+                    .unwrap_or(BinderId(0));
+                let (text, kind) = if method.name == "enqueueTextToast" {
+                    let cb = args.get(6).and_then(|v| match v {
+                        Value::Binder(Some(id)) if id.0 != 0 => Some(*id),
+                        _ => None,
+                    });
+                    (
+                        char_sequence_arg(args, 2).unwrap_or_default(),
+                        ToastCallbackKind::Text(cb),
+                    )
+                } else {
+                    let cb = args
+                        .get(2)
+                        .and_then(|v| match v {
+                            Value::Binder(Some(id)) => Some(*id),
+                            _ => None,
+                        })
+                        .unwrap_or(BinderId(0));
+                    (String::new(), ToastCallbackKind::Custom(cb))
+                };
+                let duration_ms = match int_arg(args, 3).max(0) as i64 {
+                    0 => 2000,
+                    1 => 3500,
                     ms => ms,
                 };
                 let mut st = self.state.lock().unwrap();
@@ -2719,14 +2851,51 @@ impl ServiceObject for NotificationService {
                     duration_ms,
                     shown_at: std::time::SystemTime::now(),
                 });
-                // A real NMS answers `enqueueTextToast` with no exception: the
-                // toast is now the system's to show, and the caller's
-                // `Toast.show()` returns.
+                st.toast_queue.push_back(QueuedToast {
+                    token,
+                    kind,
+                    duration_ms,
+                    hide_at: None,
+                });
+                let now = std::time::Instant::now();
+                st.show_front_toast(now);
                 vec![]
             }
             "cancelToast" => {
                 let package = str_arg(args, 0);
-                self.state.lock().unwrap().cancelled_toasts.push(package);
+                let token = args
+                    .get(1)
+                    .and_then(|v| match v {
+                        Value::Binder(Some(id)) => Some(*id),
+                        _ => None,
+                    })
+                    .unwrap_or(BinderId(0));
+                let mut st = self.state.lock().unwrap();
+                st.cancelled_toasts.push(package);
+                if st.toast_queue.front().is_some_and(|t| t.token == token) {
+                    let done = st.toast_queue.pop_front().expect("front");
+                    NotificationState::emit_toast_hidden(&mut st.toast_deliveries, &done);
+                    st.show_front_toast(std::time::Instant::now());
+                } else {
+                    st.toast_queue.retain(|t| t.token != token);
+                }
+                vec![]
+            }
+            "finishToken" => {
+                let token = args
+                    .get(1)
+                    .and_then(|v| match v {
+                        Value::Binder(Some(id)) => Some(*id),
+                        _ => None,
+                    })
+                    .unwrap_or(BinderId(0));
+                let mut st = self.state.lock().unwrap();
+                if st.toast_queue.front().is_some_and(|t| t.token == token) {
+                    st.toast_queue.pop_front();
+                    st.show_front_toast(std::time::Instant::now());
+                } else {
+                    st.toast_queue.retain(|t| t.token != token);
+                }
                 vec![]
             }
             "createNotificationChannelGroups" => {
