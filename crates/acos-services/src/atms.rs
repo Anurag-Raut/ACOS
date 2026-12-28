@@ -3158,9 +3158,17 @@ impl AtmsState {
 
     fn publish_top_activity_to_wms(&mut self, token: u64) {
         if let Some(wms) = &self.wms {
+            let mut wms = wms.lock().unwrap_or_else(|e| e.into_inner());
+            wms.set_top_activity(Some(token));
+            wms.set_activity_visible(token, true);
+        }
+    }
+
+    fn set_activity_window_visible(&mut self, token: u64, visible: bool) {
+        if let Some(wms) = &self.wms {
             wms.lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .set_top_activity(Some(token));
+                .set_activity_visible(token, visible);
         }
     }
 
@@ -4172,6 +4180,16 @@ impl AtmsState {
             // records).
             self.resume_below_after_finish(token);
         }
+        if let Some(next) = next_below {
+            let alive = self
+                .activities
+                .iter()
+                .any(|a| a.token == next && !a.finished && a.lifecycle != ActivityLifecycle::Destroyed);
+            if alive {
+                self.publish_top_activity_to_wms(next);
+            }
+        }
+        self.set_activity_window_visible(token, false);
         self.recompute_orientation_for_top();
         Ok(())
     }

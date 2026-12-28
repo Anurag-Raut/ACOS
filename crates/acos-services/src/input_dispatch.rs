@@ -1417,6 +1417,21 @@ impl InputHost {
         lock(&self.state).focused()
     }
 
+    /// `true` when the guest's own `relayout` last reported `token` visible.
+    ///
+    /// A window the system pre-shows before the guest resumes is not ready for
+    /// key input until then: the guest's `ViewRootImpl` is still stopped.
+    #[must_use]
+    pub fn token_ready(&self, token: BinderId) -> bool {
+        let Some(stack) = &self.stack else {
+            return true;
+        };
+        let wms = stack
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        wms.relayout_visible.contains(&token.0)
+    }
+
     /// Publish one tap at display point `(x, y)` and collect the guest's
     /// `FINISHED` replies for a bounded window.
     ///

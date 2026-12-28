@@ -749,6 +749,31 @@ impl WindowManager {
         Ok(changed)
     }
 
+    /// Hide or show every application window of one activity token, in the
+    /// same shape stock WMS applies when an activity finishes or leaves the
+    /// foreground: each changed window gets a `dispatchAppVisibility` callback
+    /// and focus moves with the new stack order.
+    pub fn set_activity_visible(&mut self, token: u64, visible: bool) -> Vec<WindowId> {
+        let ids: Vec<WindowId> = self
+            .windows
+            .iter()
+            .filter(|(_, win)| {
+                win.kind.is_application()
+                    && win.params.token.is_some_and(|t| t.0 == token)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        let mut changed = Vec::new();
+        for id in ids {
+            if self.set_window_visible(id, visible).unwrap_or(false) {
+                self.callbacks
+                    .push(id, WmCallback::DispatchAppVisibility { visible });
+                changed.push(id);
+            }
+        }
+        changed
+    }
+
     /// `ActivityRecord.isFirstChildWindowGreaterThanSecond`: the base window of
     /// an activity is below every other window of that activity. An app that
     /// shows a dialog in `onCreate` adds the dialog first.

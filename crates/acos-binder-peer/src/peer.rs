@@ -474,6 +474,7 @@ struct InstrumentationSeat {
     ui_automation_status:
         std::sync::Arc<std::sync::Mutex<acos_services::ui_automation::ConnectionState>>,
     waiting: Vec<WaitingInjection>,
+    held: Vec<HeldInjection>,
 }
 
 /// One `WAIT_FOR_FINISHED` injection without an answer.
@@ -483,6 +484,17 @@ struct WaitingInjection {
     seq: u32,
     deadline: Instant,
 }
+
+/// One injection held until the focused guest window finishes its relayout.
+struct HeldInjection {
+    caller_seq: u32,
+    request: acos_services::instrumentation::InjectRequest,
+    target: Option<(BinderId, (i32, i32))>,
+    deadline: Instant,
+}
+
+/// How long an injection waits for the focused window to report visible.
+const HELD_INJECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// How often the peer reads the acks while a test waits for its input event.
 const INJECTION_POLL: std::time::Duration = std::time::Duration::from_millis(2);
@@ -603,6 +615,7 @@ impl Peer {
             ui_automation,
             ui_automation_status,
             waiting: Vec::new(),
+            held: Vec::new(),
         });
     }
 
@@ -2136,6 +2149,17 @@ impl Peer {
             reply.write_int32(i32::from(injected));
             return Ok(Some(reply));
         }
+        if let (Some(seat), Some(target)) = (self.instrumentation.as_mut(), target) {
+            if !seat.injector.target_ready(target.0) {
+                seat.held.push(HeldInjection {
+                    caller_seq: frame.seq,
+                    request: request.clone(),
+                    target: Some(target),
+                    deadline: Instant::now() + HELD_INJECTION_TIMEOUT,
+                });
+                return Ok(None);
+            }
+        }
         let injected = match (self.instrumentation.as_mut(), target) {
             (Some(seat), Some(target)) => match seat.injector.publish(request, target) {
                 Injected::Pending { token, seq } => {
@@ -2163,7 +2187,46 @@ impl Peer {
         let Some(seat) = self.instrumentation.as_mut() else {
             return Vec::new();
         };
+        use acos_services::instrumentation::{Injected, INJECTION_TIMEOUT};
         let mut out = Vec::new();
+        let held = std::mem::take(&mut seat.held);
+        for mut entry in held {
+            let target = match seat.injector.target(&entry.request) {
+                Some(target) if seat.injector.target_ready(target.0) => Some(target),
+                _ if Instant::now() >= entry.deadline => None,
+                _ => {
+                    seat.held.push(entry);
+                    continue;
+                }
+            };
+            entry.target = target;
+            let mut done = false;
+            if let Some(target) = entry.target {
+                match seat.injector.publish(&entry.request, target) {
+                    Injected::Pending { token, seq } => {
+                        seat.waiting.push(WaitingInjection {
+                            caller_seq: entry.caller_seq,
+                            token,
+                            seq,
+                            deadline: Instant::now() + INJECTION_TIMEOUT,
+                        });
+                        continue;
+                    }
+                    Injected::Done(result) => done = result,
+                }
+            }
+            let mut reply = Parcel::new();
+            exception::write_no_exception(&mut reply);
+            reply.write_int32(i32::from(done));
+            let request = Frame {
+                seq: entry.caller_seq,
+                ..Default::default()
+            };
+            out.push((
+                crate::protocol::TAG_PRIMARY,
+                frame_from_parcel(F_RSP, &request, &reply),
+            ));
+        }
         let injector = &seat.injector;
         seat.waiting.retain(|waiting| {
             let finished = injector.is_finished(waiting.token, waiting.seq);
@@ -3215,7 +3278,7 @@ impl Peer {
         let waiting = self
             .instrumentation
             .as_ref()
-            .is_some_and(|seat| !seat.waiting.is_empty());
+            .is_some_and(|seat| !seat.waiting.is_empty() || !seat.held.is_empty());
         let host = self.host.next_timed_deadline();
         if waiting {
             let poll = Instant::now() + INJECTION_POLL;
