@@ -1485,6 +1485,85 @@ fn package_installer_updates_splits_and_rejects_bad_apks() {
     ));
 }
 
+#[test]
+fn package_installer_rejects_invalid_manifest_package_and_split_names() {
+    let names = [
+        "pkg-target-split-base.apk",
+        "pkg-target-bad-split.apk",
+        "pkg-target-bad-package.apk",
+    ];
+    let Some(assets) = names
+        .iter()
+        .map(|name| pkg_installer_asset(name).filter(|path| path.is_file()))
+        .collect::<Option<Vec<_>>>()
+    else {
+        acos_test_support::require_prereq(
+            false,
+            "package_installer_sessions",
+            "package installer malformed-name fixture APKs are missing",
+        );
+        return;
+    };
+    let split_base = std::fs::read(&assets[0]).expect("read split base");
+    let bad_split = std::fs::read(&assets[1]).expect("read bad split");
+    let bad_package = std::fs::read(&assets[2]).expect("read bad package");
+
+    let tmp = TempRoot::new("bad-names");
+    let mut host = ServiceHost::standard();
+    host.configure_package_installer(PackageInstallerConfig {
+        stage_root: tmp.0.join("staged"),
+        installed_root: tmp.0.join("installed"),
+        max_session_bytes: 8 * 1024 * 1024,
+        ..PackageInstallerConfig::default()
+    });
+    let installer = installer_binder(&mut host);
+
+    let receiver = BinderId(GUEST_BINDER_TAG | 0x9401);
+    let sender = make_broadcast_status_sender(
+        &mut host,
+        receiver,
+        1000,
+        "test.BAD_PACKAGE_NAME",
+    );
+    let (_sid1, s1) = create_and_open_session(&mut host, installer, 1000, OWN_PACKAGE, -1);
+    stage_bytes(&mut host, s1, "base.apk", &bad_package, 1000);
+    commit_session(&mut host, s1, sender, 1000, 10);
+    let intents = receiver_intents(&mut host, receiver);
+    assert_eq!(intents.len(), 1);
+    assert_eq!(
+        intents[0].extras.get("android.content.pm.extra.STATUS"),
+        Some(&Extra::Int(4))
+    );
+    assert_eq!(
+        intents[0].extras.get("android.content.pm.extra.LEGACY_STATUS"),
+        Some(&Extra::Int(-106))
+    );
+    assert!(!host.pms_state_snapshot_has("../pkg-escape-root-abcdefgh"));
+    assert!(!tmp.0.join("pkg-escape-root-abcdefgh-0").exists());
+    assert!(host.drain_package_lifecycle_events().is_empty());
+
+    let (_sid2, s2) = create_and_open_session(&mut host, installer, 1000, OWN_PACKAGE, -1);
+    stage_bytes(&mut host, s2, "base.apk", &split_base, 1000);
+    stage_bytes(&mut host, s2, "split_bad.apk", &bad_split, 1000);
+    commit_session(&mut host, s2, sender, 1000, 10);
+    let intents = receiver_intents(&mut host, receiver);
+    assert_eq!(intents.len(), 1);
+    assert_eq!(
+        intents[0].extras.get("android.content.pm.extra.STATUS"),
+        Some(&Extra::Int(4))
+    );
+    assert_eq!(
+        intents[0].extras.get("android.content.pm.extra.LEGACY_STATUS"),
+        Some(&Extra::Int(-106))
+    );
+    assert!(!host.pms_state_snapshot_has(PKG_TARGET));
+    assert!(host.drain_package_lifecycle_events().is_empty());
+    let installed_entries: Vec<_> = std::fs::read_dir(tmp.0.join("installed"))
+        .map(|entries| entries.filter_map(|e| e.ok()).collect())
+        .unwrap_or_default();
+    assert!(installed_entries.is_empty(), "bad names must not create install dirs");
+}
+
 trait HostTestExt {
     fn pms_state_arc(&self) -> Option<std::sync::Arc<std::sync::Mutex<acos_services::pms::PmsState>>>;
     fn pms_state_snapshot_has(&self, pkg: &str) -> bool;

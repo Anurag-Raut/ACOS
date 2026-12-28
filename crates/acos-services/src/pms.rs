@@ -1992,6 +1992,14 @@ impl InstalledPackage {
         let manifest = apk
             .manifest()
             .map_err(|e| ServiceError::Internal(format!("manifest: {e}")))?;
+        acos_apk::validate_package_name(&manifest.package).map_err(|e| {
+            ServiceError::Internal(format!("Invalid manifest package: {e}"))
+        })?;
+        if let Some(split) = manifest.split.as_deref() {
+            acos_apk::validate_split_name(split).map_err(|e| {
+                ServiceError::Internal(format!("Invalid manifest split: {e}"))
+            })?;
+        }
         let file_sha256 = crate::modules::gms::is_microg_package(&manifest.package)
             .then(|| Sha256::digest(apk.raw_bytes()).into());
         let mut app = AppInfo::from_manifest(&manifest, path, uid);
@@ -2008,6 +2016,14 @@ impl InstalledPackage {
             let split_manifest = split_apk
                 .manifest()
                 .map_err(|e| ServiceError::Internal(format!("split manifest {}: {e}", split_path.display())))?;
+            acos_apk::validate_package_name(&split_manifest.package).map_err(|e| {
+                ServiceError::Internal(format!("Invalid manifest package: {e}"))
+            })?;
+            if let Some(split) = split_manifest.split.as_deref() {
+                acos_apk::validate_split_name(split).map_err(|e| {
+                    ServiceError::Internal(format!("Invalid manifest split: {e}"))
+                })?;
+            }
             package_abis.extend(
                 split_apk
                     .native_libs

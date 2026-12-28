@@ -681,6 +681,38 @@ data[sig_off] ^= 0xff
 open(dst, "wb").write(data)
 PY
 
+    python3 - "$work/v1/with-dex.apk" "$work/bad-package.apk" "$work/split/unsigned.apk" "$work/bad-split.apk" <<'PY'
+import sys, zipfile
+
+def patch(src, dst, old, new):
+    assert len(old) == len(new)
+    old_bytes = old.encode("utf-16-le")
+    new_bytes = new.encode("utf-16-le")
+    with zipfile.ZipFile(src) as zin, zipfile.ZipFile(dst, "w") as zout:
+        for info in zin.infolist():
+            data = zin.read(info.filename)
+            if info.filename == "AndroidManifest.xml":
+                assert data.count(old_bytes) == 1
+                data = data.replace(old_bytes, new_bytes)
+            entry = zipfile.ZipInfo(info.filename, date_time=info.date_time)
+            entry.compress_type = info.compress_type
+            entry.external_attr = info.external_attr
+            zout.writestr(entry, data)
+
+patch(sys.argv[1], sys.argv[2], "dev.acos.fixtures.pkgtarget", "../pkg-escape-root-abcdefgh")
+patch(sys.argv[3], sys.argv[4], "feat", "../x")
+PY
+    "$ZIPALIGN" -f 4 "$work/bad-package.apk" "$work/bad-package-aligned.apk"
+    "$APKSIGNER" sign --ks "$KEYSTORE" --ks-pass "pass:$KEY_PASS" \
+        --ks-key-alias "$KEY_ALIAS" --v1-signing-enabled true \
+        --v2-signing-enabled true --v3-signing-enabled true \
+        --out "$assets_dir/pkg-target-bad-package.apk" "$work/bad-package-aligned.apk"
+    "$ZIPALIGN" -f 4 "$work/bad-split.apk" "$work/bad-split-aligned.apk"
+    "$APKSIGNER" sign --ks "$KEYSTORE" --ks-pass "pass:$KEY_PASS" \
+        --ks-key-alias "$KEY_ALIAS" --v1-signing-enabled true \
+        --v2-signing-enabled true --v3-signing-enabled true \
+        --out "$assets_dir/pkg-target-bad-split.apk" "$work/bad-split-aligned.apk"
+
     cp "$assets_dir/pkg-target-v1.apk" "$BUILD_DIR/pkg-target-v1.apk"
     build_apk pkg-installer-probe "$assets_dir:assets"
     build_apk pkg-installer-noperm "$assets_dir/pkg-target-v1.apk:assets/pkg-target-v1.apk"

@@ -30,6 +30,61 @@ pub const FLAG_EXTRACT_NATIVE_LIBS: i32 = 1 << 28;
 pub const FLAG_HARDWARE_ACCELERATED: i32 = 1 << 29;
 pub const PRIVATE_FLAG_ISOLATED_SPLIT_LOADING: i32 = 1 << 15;
 
+/// validateName package rule from `FrameworkParsingPackageUtils`.
+pub fn validate_package_name(name: &str) -> std::result::Result<(), String> {
+    if name == "android" {
+        return Ok(());
+    }
+    validate_manifest_name(name, true, true)
+}
+
+/// validateName split rule from `FrameworkParsingPackageUtils`.
+pub fn validate_split_name(name: &str) -> std::result::Result<(), String> {
+    validate_manifest_name(name, false, false)
+}
+
+fn validate_manifest_name(
+    name: &str,
+    require_separator: bool,
+    require_filename: bool,
+) -> std::result::Result<(), String> {
+    let mut has_separator = false;
+    let mut front = true;
+    for c in name.chars() {
+        if c.is_ascii_alphabetic() {
+            front = false;
+            continue;
+        }
+        if !front && (c.is_ascii_digit() || c == '_') {
+            continue;
+        }
+        if c == '.' {
+            has_separator = true;
+            front = true;
+            continue;
+        }
+        return Err(format!("bad character '{c}'"));
+    }
+    if require_filename {
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('\0')
+            || name.contains('/')
+        {
+            return Err("Invalid filename".to_string());
+        }
+        if name.encode_utf16().count() > 223 {
+            return Err("the length of the name is greater than 223".to_string());
+        }
+    }
+    if has_separator || !require_separator {
+        Ok(())
+    } else {
+        Err("must have at least one '.' separator".to_string())
+    }
+}
+
 /// `<uses-permission>`.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct UsesPermission {
@@ -3083,5 +3138,34 @@ mod launcher_tests {
                 "android.intent.action.SCREEN_ON".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn manifest_names_follow_android_validate_name_rules() {
+        for good in ["com.example.app", "com.example.app_2", "android"] {
+            assert!(validate_package_name(good).is_ok(), "{good}");
+        }
+        let long = "a".repeat(224);
+        for bad in [
+            "",
+            ".",
+            "..",
+            "nodot",
+            "1com.example",
+            "com.example-app",
+            "/home/x",
+            "../../../x",
+            "com.example/a",
+            "com.example\0x",
+            long.as_str(),
+        ] {
+            assert!(validate_package_name(bad).is_err(), "{bad:?}");
+        }
+        for good in ["", "feat", "config.arm64_v8a", "config.x86_64"] {
+            assert!(validate_split_name(good).is_ok(), "{good}");
+        }
+        for bad in ["../x", "a/b", "1feat", "feat-name", "feat x", "feat:1"] {
+            assert!(validate_split_name(bad).is_err(), "{bad:?}");
+        }
     }
 }

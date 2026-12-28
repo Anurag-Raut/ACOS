@@ -1940,6 +1940,18 @@ impl SecondaryPool {
             })?;
         hot_apk_name_collision(&self.shared.session_apks, apk, &name)?;
         let extra_package = crate::app::apk_package(apk)?;
+        acos_apk::validate_package_name(&extra_package).map_err(|e| {
+            Error::Layout(format!(
+                "hot system APK {}: Invalid manifest package: {e}",
+                apk.display()
+            ))
+        })?;
+        let hot_apk = acos_apk::Apk::open(apk)
+            .map_err(|e| Error::Layout(format!("hot system APK {}: open: {e}", apk.display())))?;
+        let hot_manifest = hot_apk.manifest().map_err(|e| {
+            Error::Layout(format!("hot system APK {}: manifest: {e}", apk.display()))
+        })?;
+        validate_manifest_names(&hot_manifest)?;
         let app_dir = self.run_root.join("app");
         fs::create_dir_all(&app_dir)?;
         let staged = app_dir.join(&name);
@@ -2703,6 +2715,7 @@ pub(crate) fn launch_session(
     let source_manifest = source_apk
         .manifest()
         .map_err(|e| Error::Layout(format!("app APK: manifest {}: {e}", opts.apk.display())))?;
+    validate_manifest_names(&source_manifest)?;
     let abi_policy = acos_apk::AbiPolicy::detect(&root.sysroot);
     let mut opened_splits: Vec<(PathBuf, Arc<acos_apk::Apk>, acos_apk::Manifest)> =
         Vec::with_capacity(opts.split_apks.len());
@@ -2715,6 +2728,7 @@ pub(crate) fn launch_session(
                 split_path.display()
             ))
         })?;
+        validate_manifest_names(&split_manifest)?;
         opened_splits.push((split_path.clone(), split_apk, split_manifest));
     }
     let needs_split_validation = !opened_splits.is_empty()
@@ -2986,6 +3000,12 @@ pub(crate) fn launch_session(
             )));
         }
         let extra_package = crate::app::apk_package(extra)?;
+        acos_apk::validate_package_name(&extra_package).map_err(|e| {
+            Error::Layout(format!(
+                "extra APK {}: Invalid manifest package: {e}",
+                extra.display()
+            ))
+        })?;
         if extra_package == package {
             return Err(Error::Layout(format!(
                 "extra APK {}: package {extra_package} is the launched package",
@@ -3005,6 +3025,13 @@ pub(crate) fn launch_session(
         let mut extra_staged_splits = Vec::new();
         if let Some(split_list) = extra_splits_map.get(&extra.display().to_string()) {
             for (idx, sp) in split_list.iter().enumerate() {
+                let split_apk = acos_apk::Apk::open(sp).map_err(|e| {
+                    Error::Layout(format!("extra split APK {}: open: {e}", sp.display()))
+                })?;
+                let split_manifest = split_apk.manifest().map_err(|e| {
+                    Error::Layout(format!("extra split APK {}: manifest: {e}", sp.display()))
+                })?;
+                validate_manifest_names(&split_manifest)?;
                 let sname = unique_guest_apk_name(sp, None, idx, &mut used_guest_apk_names);
                 let staged_sp = run.dir("app").join(&sname);
                 crate::app::stage_apk(sp, &staged_sp)?;
@@ -21106,6 +21133,16 @@ fn apk_launcher_activity_with_splits(
             e.code()
         ))
     })
+}
+
+fn validate_manifest_names(manifest: &acos_apk::Manifest) -> Result<()> {
+    acos_apk::validate_package_name(&manifest.package)
+        .map_err(|e| Error::Layout(format!("Invalid manifest package: {e}")))?;
+    if let Some(split) = manifest.split.as_deref() {
+        acos_apk::validate_split_name(split)
+            .map_err(|e| Error::Layout(format!("Invalid manifest split: {e}")))?;
+    }
+    Ok(())
 }
 
 fn unique_guest_apk_name(

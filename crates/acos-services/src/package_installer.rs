@@ -125,6 +125,7 @@ const INSTALL_FAILED_VERSION_DOWNGRADE: i32 = -25;
 const INSTALL_PARSE_FAILED_NOT_APK: i32 = -100;
 const INSTALL_PARSE_FAILED_NO_CERTIFICATES: i32 = -103;
 const INSTALL_PARSE_FAILED_INCONSISTENT_CERTIFICATES: i32 = -104;
+const INSTALL_PARSE_FAILED_BAD_PACKAGE_NAME: i32 = -106;
 const INSTALL_FAILED_ABORTED: i32 = -115;
 const INSTALL_FAILED_WRONG_INSTALLED_VERSION: i32 = -121;
 const INSTALL_FAILED_PRE_APPROVAL_NOT_AVAILABLE: i32 = -129;
@@ -944,6 +945,22 @@ impl PackageInstallerState {
                     format!("Failed to read manifest of {stage_name}: {e}"),
                 )
             })?;
+            acos_apk::validate_package_name(&manifest.package).map_err(|e| {
+                (
+                    INSTALL_PARSE_FAILED_BAD_PACKAGE_NAME,
+                    None,
+                    format!("Invalid manifest package: {e}"),
+                )
+            })?;
+            if let Some(split_name) = manifest.split.as_deref() {
+                acos_apk::validate_split_name(split_name).map_err(|e| {
+                    (
+                        INSTALL_PARSE_FAILED_BAD_PACKAGE_NAME,
+                        Some(manifest.package.clone()),
+                        format!("Invalid manifest split: {e}"),
+                    )
+                })?;
+            }
             let long_version = ((manifest.version_code_major.unwrap_or(0) as u64) << 32) as i64
                 | (manifest.version_code.unwrap_or(0) as u32 as i64);
             let item = ValidatedApk {
@@ -3882,6 +3899,7 @@ fn install_status_to_public(status: i32) -> i32 {
         | INSTALL_PARSE_FAILED_NOT_APK
         | INSTALL_PARSE_FAILED_NO_CERTIFICATES
         | INSTALL_PARSE_FAILED_INCONSISTENT_CERTIFICATES
+        | INSTALL_PARSE_FAILED_BAD_PACKAGE_NAME
         | INSTALL_FAILED_WRONG_INSTALLED_VERSION => STATUS_FAILURE_INVALID,
         _ => STATUS_FAILURE,
     }
@@ -3899,6 +3917,7 @@ fn format_install_status_message(status: i32, detail: &str) -> String {
         INSTALL_PARSE_FAILED_INCONSISTENT_CERTIFICATES => {
             "INSTALL_PARSE_FAILED_INCONSISTENT_CERTIFICATES"
         }
+        INSTALL_PARSE_FAILED_BAD_PACKAGE_NAME => "INSTALL_PARSE_FAILED_BAD_PACKAGE_NAME",
         INSTALL_FAILED_ABORTED => "INSTALL_FAILED_ABORTED",
         INSTALL_FAILED_WRONG_INSTALLED_VERSION => "INSTALL_FAILED_WRONG_INSTALLED_VERSION",
         INSTALL_FAILED_PRE_APPROVAL_NOT_AVAILABLE => "INSTALL_FAILED_PRE_APPROVAL_NOT_AVAILABLE",

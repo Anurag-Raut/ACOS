@@ -40,8 +40,8 @@ pub use arsc::{Config, ResValue, ResourceEntry, ResourcePackage, ResourceTable, 
 pub use axml::{TypedValue, XmlAttribute, XmlDocument, XmlNode};
 pub use error::{ApkError, Result};
 pub use manifest::{
-    ApplicationInfo, Component, ComponentKind, IntentData, IntentFilter, Manifest, UsesFeature,
-    UsesPermission,
+    validate_package_name, validate_split_name, ApplicationInfo, Component, ComponentKind,
+    IntentData, IntentFilter, Manifest, UsesFeature, UsesPermission,
 };
 pub use native::{missing_native_libs, NativeLibWarning, NATIVE_LIB_MISSING, SYSTEM_LIBS};
 pub use signing::SigningInfo;
