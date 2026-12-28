@@ -185,6 +185,17 @@ public class LiveWallpaperPreview extends Activity {
             }
             manager.setWallpaperOffsetSteps(0.5f, 0.0f);
             manager.setWallpaperOffsets(getWindow().getDecorView().getWindowToken(), 0.5f, 0.0f);
+            WallpaperInfo info = manager.getWallpaperInfo();
+            if (info == null) {
+                throw new IllegalStateException("getWallpaperInfo returned null");
+            }
+            ComponentName active = new ComponentName(info.getPackageName(), info.getServiceName());
+            if (!mComponent.equals(active)) {
+                throw new IllegalStateException("getWallpaperInfo mismatch: "
+                        + active.flattenToShortString());
+            }
+            Log.i(TAG, "set info package=" + info.getPackageName()
+                    + " service=" + info.getServiceName());
             setResult(RESULT_OK);
             Log.i(TAG, "set result=RESULT_OK component=" + mComponent.flattenToShortString());
         } catch (Throwable t) {
