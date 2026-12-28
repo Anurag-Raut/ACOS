@@ -3090,6 +3090,14 @@ pub const FLAG_INCLUDE_STOPPED_PACKAGES: i32 = 0x0000_0020;
 /// receivers hear the broadcast; no manifest `<receiver>` is instantiated.
 pub const FLAG_RECEIVER_REGISTERED_ONLY: i32 = 0x4000_0000;
 
+/// `Intent.FLAG_RECEIVER_INCLUDE_BACKGROUND`: allow a manifest receiver of an
+/// implicit broadcast to run without a foreground process.
+pub const FLAG_RECEIVER_INCLUDE_BACKGROUND: i32 = 0x0100_0000;
+
+/// `Intent.FLAG_RECEIVER_EXCLUDE_BACKGROUND`: never start a background process
+/// for this broadcast's manifest receivers.
+pub const FLAG_RECEIVER_EXCLUDE_BACKGROUND: i32 = 0x0080_0000;
+
 /// `Intent.FLAG_RECEIVER_NO_ABORT`: an ordered receiver's abort is ignored.
 pub const FLAG_RECEIVER_NO_ABORT: i32 = 0x0800_0000;
 
@@ -3925,6 +3933,27 @@ impl AmsState {
         false
     }
 
+    /// AOSP `BroadcastSkipPolicy.isSignaturePerm`: the sender's required
+    /// receiver permissions are non-empty and every one is a pure signature
+    /// permission. Unknown or non-signature permissions do not qualify.
+    fn required_permissions_are_signature(&self, permissions: &[String]) -> bool {
+        if permissions.is_empty() {
+            return false;
+        }
+        let store = self.runtime_permissions.as_ref().map(|store| {
+            store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        permissions.iter().all(|permission| {
+            let level = match store.as_deref() {
+                Some(store) => store.permission_protection_level(permission),
+                None => crate::permission_catalog::platform_protection_level(permission),
+            };
+            level.is_some_and(|level| (level & (0x0f | 0x10)) == 0x2)
+        })
+    }
+
     fn skip_manifest_receiver(
         &mut self,
         component: &DeclaredComponent,
@@ -3934,6 +3963,7 @@ impl AmsState {
         excluded_permissions: &[String],
         app_op: Option<i32>,
         implicit_export_required: bool,
+        disallow_background_start: bool,
     ) -> bool {
         let owner_uid = self
             .manifests
@@ -4005,6 +4035,23 @@ impl AmsState {
                 receiver_package: component.package.clone(),
                 receiver_class: Some(component.class.clone()),
                 permission: component.permission.clone(),
+            });
+            return true;
+        }
+        let target_sdk = self
+            .manifests
+            .package(&component.package)
+            .and_then(|record| record.target_sdk)
+            .unwrap_or(0);
+        if disallow_background_start && target_sdk >= 26 {
+            self.broadcast_skips.push(BroadcastSkipDiagnostic {
+                reason: "implicit broadcast to manifest receiver in background app".to_string(),
+                action: action.map(str::to_string),
+                sender_uid: sender.uid,
+                receiver_uid: Some(owner_uid),
+                receiver_package: component.package.clone(),
+                receiver_class: Some(component.class.clone()),
+                permission: None,
             });
             return true;
         }
@@ -6867,6 +6914,10 @@ impl AmsState {
                 .package(&sender.package)
                 .and_then(|record| record.target_sdk)
                 .is_some_and(|sdk| sdk >= 34);
+        let disallow_background_start = intent.flags & FLAG_RECEIVER_EXCLUDE_BACKGROUND != 0
+            || (implicit
+                && intent.flags & FLAG_RECEIVER_INCLUDE_BACKGROUND == 0
+                && !self.required_permissions_are_signature(options.required_permissions));
         let mut targets: Vec<(i32, OrderedReceiverTarget)> = Vec::new();
 
         if !registered_only {
@@ -6900,6 +6951,7 @@ impl AmsState {
                     options.excluded_permissions,
                     options.app_op,
                     implicit_export_required,
+                    disallow_background_start,
                 ) {
                     continue;
                 }

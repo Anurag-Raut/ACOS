@@ -3513,7 +3513,12 @@
             (10_311, "dev.nogrant", &[]),
         ]);
         state.manifests.packages.push(record);
-        let intent = IntentFacts::action("test.ACTION").with_string_extra("secret", "do-not-log");
+        let intent = IntentFacts {
+            action: Some("test.ACTION".into()),
+            flags: FLAG_RECEIVER_INCLUDE_BACKGROUND,
+            ..IntentFacts::default()
+        }
+        .with_string_extra("secret", "do-not-log");
         let sender = |uid: u32, package: &str| BroadcastSender {
             uid,
             package: package.into(),
@@ -4182,7 +4187,11 @@
             uid: 10_500,
             package: "dev.sender".into(),
         };
-        let intent = IntentFacts::action("test.PUSH");
+        let intent = IntentFacts {
+            action: Some("test.PUSH".into()),
+            flags: FLAG_RECEIVER_INCLUDE_BACKGROUND,
+            ..IntentFacts::default()
+        };
         let outcome = host.broadcast_from(&sender, &intent).expect("broadcast");
         assert_eq!(outcome.matched, 2);
         assert_eq!(outcome.queued, 1);
@@ -4213,7 +4222,11 @@
             .any(|d| d.interface == "android.app.IApplicationThread"
                 && d.target == acos_parcel::BinderId(0xBEEF)));
 
-        let private = IntentFacts::action("test.PRIVATE");
+        let private = IntentFacts {
+            action: Some("test.PRIVATE".into()),
+            flags: FLAG_RECEIVER_INCLUDE_BACKGROUND,
+            ..IntentFacts::default()
+        };
         let outcome = host.broadcast_from(&sender, &private).expect("private broadcast");
         assert_eq!(outcome.matched, 0);
         assert_eq!(outcome.queued, 0);
@@ -5965,6 +5978,141 @@ fn service_process_name_keeps_the_declared_secondary_process() {
             )
             .expect("system broadcast");
         assert_eq!(count, 4);
+    }
+
+    #[test]
+    fn implicit_manifest_broadcasts_skip_background_apps_unless_allowed_or_signature() {
+        let mut state = state_with_uid_grant_sets(&[
+            (10_300, "app.sender", &[]),
+            (10_301, "app.target", &["dev.permission.SIG", "android.permission.VIBRATE"]),
+        ]);
+        {
+            let mut store = state.runtime_permissions.as_ref().unwrap().lock().unwrap();
+            store.set_declared_permissions(
+                "app.target",
+                &[acos_apk::manifest::DeclaredPermission {
+                    name: "dev.permission.SIG".into(),
+                    label: None,
+                    description: None,
+                    group: None,
+                    protection_level: Some("signature".into()),
+                    background_permission: None,
+                }],
+            );
+            store.set_install_time(
+                "app.target",
+                &[
+                    "dev.permission.SIG".to_string(),
+                    "android.permission.VIBRATE".to_string(),
+                ],
+            );
+        }
+        state
+            .manifests
+            .packages
+            .push(activity_record("app.sender", 10_300, Some(34)));
+        state
+            .manifests
+            .packages
+            .push(exporter("app.target", 10_301, "bg.ACTION", true, Some(34)));
+        state
+            .manifests
+            .packages
+            .push(exporter("app.legacy", 10_302, "legacy.ACTION", true, Some(25)));
+        let sender = BroadcastSender {
+            uid: 10_300,
+            package: "app.sender".into(),
+        };
+
+        let implicit = IntentFacts::action("bg.ACTION");
+        let count = state
+            .broadcast_with_options(&implicit, 0, 0, None, &sender, BroadcastOptions::default())
+            .expect("implicit broadcast");
+        assert_eq!(count, 0);
+        assert_eq!(
+            state.broadcast_skips.last().map(|skip| skip.reason.as_str()),
+            Some("implicit broadcast to manifest receiver in background app")
+        );
+        state.broadcast_skips.clear();
+
+        let explicit = IntentFacts {
+            action: Some("bg.ACTION".into()),
+            package: Some("app.target".into()),
+            ..IntentFacts::default()
+        };
+        let count = state
+            .broadcast_with_options(&explicit, 0, 0, None, &sender, BroadcastOptions::default())
+            .expect("explicit package broadcast");
+        assert_eq!(count, 1);
+        run_manifest_receivers(&mut state);
+
+        let include = IntentFacts {
+            action: Some("bg.ACTION".into()),
+            flags: FLAG_RECEIVER_INCLUDE_BACKGROUND,
+            ..IntentFacts::default()
+        };
+        let count = state
+            .broadcast_with_options(&include, 0, 0, None, &sender, BroadcastOptions::default())
+            .expect("include background broadcast");
+        assert_eq!(count, 1);
+        run_manifest_receivers(&mut state);
+
+        let excluded = IntentFacts {
+            action: Some("bg.ACTION".into()),
+            package: Some("app.target".into()),
+            flags: FLAG_RECEIVER_EXCLUDE_BACKGROUND,
+            ..IntentFacts::default()
+        };
+        let count = state
+            .broadcast_with_options(&excluded, 0, 0, None, &sender, BroadcastOptions::default())
+            .expect("exclude background broadcast");
+        assert_eq!(count, 0);
+        assert_eq!(
+            state.broadcast_skips.last().map(|skip| skip.reason.as_str()),
+            Some("implicit broadcast to manifest receiver in background app")
+        );
+        state.broadcast_skips.clear();
+
+        let signature = vec!["dev.permission.SIG".to_string()];
+        let count = state
+            .broadcast_with_options(
+                &implicit,
+                0,
+                0,
+                None,
+                &sender,
+                BroadcastOptions {
+                    required_permissions: &signature,
+                    ..Default::default()
+                },
+            )
+            .expect("signature required broadcast");
+        assert_eq!(count, 1);
+        run_manifest_receivers(&mut state);
+
+        let normal = vec!["android.permission.VIBRATE".to_string()];
+        let count = state
+            .broadcast_with_options(
+                &implicit,
+                0,
+                0,
+                None,
+                &sender,
+                BroadcastOptions {
+                    required_permissions: &normal,
+                    ..Default::default()
+                },
+            )
+            .expect("normal permission required broadcast");
+        assert_eq!(count, 0);
+        state.broadcast_skips.clear();
+
+        let legacy = IntentFacts::action("legacy.ACTION");
+        let count = state
+            .broadcast_with_options(&legacy, 0, 0, None, &sender, BroadcastOptions::default())
+            .expect("legacy broadcast");
+        assert_eq!(count, 1);
+        run_manifest_receivers(&mut state);
     }
 
     fn instrumentation_component(package: &str, class: &str) -> Value {
