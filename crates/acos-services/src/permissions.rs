@@ -970,6 +970,23 @@ impl PermissionStore {
         self.request_kill(package, reason.unwrap_or(KILL_REASON_PERMISSIONS_REVOKED));
     }
 
+    /// `revokePostNotificationPermissionWithoutKillForTest`: drop the
+    /// POST_NOTIFICATIONS grant without scheduling a process stop.
+    pub fn revoke_post_notification_without_kill(&mut self, package: &str) {
+        let permission = "android.permission.POST_NOTIFICATIONS";
+        if package.is_empty() || self.package.is_empty() || package == self.package {
+            self.entries.remove(permission);
+            self.mutations.push(format!("revoke:{permission}"));
+            self.persist_state();
+            return;
+        }
+        self.other_runtime
+            .insert((package.to_string(), permission.to_string()), false);
+        self.mutations
+            .push(format!("revoke:{package}:{permission}"));
+        self.persist_state();
+    }
+
     /// Queue the process stop of a force-stopped package.
     pub fn request_force_stop_kill(&mut self, package: &str) {
         self.request_kill(package, "force stop");

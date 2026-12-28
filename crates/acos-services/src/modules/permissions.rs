@@ -508,6 +508,13 @@ impl ServiceObject for PermissionsService {
                 self.store().grant_runtime(&package, &permission);
                 Vec::new()
             }
+            // `revokePostNotificationPermissionWithoutKillForTest(String packageName, int userId)`
+            "revokePostNotificationPermissionWithoutKillForTest" => {
+                let package = string(0);
+                self.store()
+                    .revoke_post_notification_without_kill(&package);
+                Vec::new()
+            }
             // `revokeRuntimePermission(String packageName, String permissionName, int userId, String reason)`
             "revokeRuntimePermission" => {
                 let package = string(0);

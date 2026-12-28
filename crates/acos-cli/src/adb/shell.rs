@@ -1085,6 +1085,12 @@ fn svc(shell: &mut Shell<'_>, args: &[&str]) -> Output {
         ["power", "stayon", "ac"] => "1",
         ["power", "stayon", "usb"] => "2",
         ["power", "stayon", "wireless"] => "4",
+        ["wifi", "enable"] => {
+            return service_command(shell, json!({"op": "shell_wifi", "enabled": true}))
+        }
+        ["wifi", "disable"] => {
+            return service_command(shell, json!({"op": "shell_wifi", "enabled": false}))
+        }
         _ => return unsupported("svc", args),
     };
     service_command(

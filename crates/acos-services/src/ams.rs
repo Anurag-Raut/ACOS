@@ -8421,6 +8421,12 @@ pub fn dispatch_with_caller(
                 .unwrap_or(0);
             vec![Value::Int(state.host_services.foreground_service_type(token))]
         }
+        "updateServiceGroup" => {
+            // AOSP records the connection's service group/importance for LRU
+            // trimming; ACOS does not evict connections by group, so the call
+            // is accepted without changing state.
+            Vec::new()
+        }
         "unbindService" => {
             let connection = value(0)
                 .and_then(Value::as_binder)

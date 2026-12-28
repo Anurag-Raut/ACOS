@@ -2172,6 +2172,16 @@ impl ServiceObject for PermissionService {
                 vec![Value::Bool(registered)]
             }
             "isPermissionRevokedByPolicy" => vec![Value::Bool(false)],
+            "revokePostNotificationPermissionWithoutKillForTest" => {
+                let package = str_arg(args, 0);
+                if let Some(store) = self.store.as_ref() {
+                    store
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .revoke_post_notification_without_kill(&package);
+                }
+                Vec::new()
+            }
             "getAllowlistedRestrictedPermissions" => vec![Value::List(Some(Vec::new()))],
             "getAutoRevokeExemptionRequestedPackages"
             | "getAutoRevokeExemptionGrantedPackages"

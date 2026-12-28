@@ -20435,6 +20435,44 @@ fn service_request(
                     .map(|_| serde_json::json!({}))
             })
         }
+        "shell_wifi" => {
+            let Some(enabled) = request.get("enabled").and_then(|v| v.as_bool()) else {
+                return serde_json::json!({
+                    "ok": false, "cmd": "services", "op": op, "code": "BAD_REQUEST",
+                    "error": "shell_wifi needs boolean `enabled`",
+                });
+            };
+            let attached = modules
+                .attached()
+                .iter()
+                .any(|(id, _)| *id == acos_services::modules::wifi::MODULE_ID);
+            if !attached {
+                if let Err(error) = modules.attach_live(
+                    peer.host_mut(),
+                    acos_services::modules::wifi::MODULE_ID,
+                    acos_services::module::Profile::Scripted,
+                    &acos_services::module::ModuleConfig::default(),
+                ) {
+                    return serde_json::json!({
+                        "ok": false, "cmd": "services", "op": op, "code": "BAD_REQUEST",
+                        "error": error.to_string(),
+                    });
+                }
+            }
+            let args = if !enabled && acos_services::network::networked() {
+                serde_json::json!({"on": false, "keep_network": true})
+            } else {
+                serde_json::json!({"on": enabled})
+            };
+            modules
+                .control(
+                    peer.host_mut(),
+                    acos_services::modules::wifi::MODULE_ID,
+                    "enable",
+                    &args,
+                )
+                .map(|_| serde_json::json!({}))
+        }
         "shell_device_config" => {
             let text = |key: &str| request.get(key).and_then(|v| v.as_str());
             peer.host_mut()

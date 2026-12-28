@@ -6246,3 +6246,15 @@ fn service_process_name_keeps_the_declared_secondary_process() {
         assert!(check_start_flags(0, 0).is_ok());
         assert!(check_start_flags(0x0000_0040, 0).is_err());
     }
+
+    #[test]
+    fn update_service_group_is_accepted_without_evicting_connections() {
+        let mut state = AmsState::new();
+        let args = [
+            Value::Binder(Some(acos_parcel::BinderId(1))),
+            Value::Int(1),
+            Value::Int(0),
+        ];
+        let reply = dispatch_ok(&mut state, "updateServiceGroup", &args);
+        assert!(reply.is_empty());
+    }

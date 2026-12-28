@@ -1726,6 +1726,12 @@ impl Default for FeatureTable {
             ("android.hardware.touchscreen.multitouch", true, 0),
             ("android.hardware.touchscreen.multitouch.distinct", true, 0),
             ("android.hardware.faketouch", true, 0),
+            ("android.hardware.screen.portrait", true, 0),
+            ("android.hardware.ram.normal", true, 0),
+            ("android.hardware.location", true, 0),
+            ("android.hardware.location.gps", true, 0),
+            ("android.hardware.location.network", true, 0),
+            ("android.hardware.bluetooth", true, 0),
             ("android.hardware.type.watch", false, 0),
             (
                 "android.hardware.vulkan.level",

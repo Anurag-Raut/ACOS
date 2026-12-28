@@ -23,6 +23,39 @@ use acos_services::ServiceError;
 const PERMISSION_DESCRIPTOR: &str = "android.permission.IPermissionManager";
 const CAMERA: &str = "android.permission.CAMERA";
 
+#[test]
+fn revoke_post_notification_without_kill_works_through_core_and_the_module() {
+    use acos_services::declared::{PermissionService, PermissionState};
+    use acos_services::host::ServiceObject;
+    use acos_services::permissions::PERMISSION_DENIED;
+
+    let store = std::sync::Arc::new(std::sync::Mutex::new(PermissionStore::default()));
+    store.lock().unwrap().package = "com.acos.probe".into();
+    store
+        .lock()
+        .unwrap()
+        .grant_runtime("com.acos.probe", "android.permission.POST_NOTIFICATIONS");
+    assert_eq!(
+        store.lock().unwrap().check("android.permission.POST_NOTIFICATIONS"),
+        acos_services::permissions::PERMISSION_GRANTED
+    );
+    let mut core = PermissionService::with_store(
+        std::sync::Arc::new(std::sync::Mutex::new(PermissionState::new())),
+        std::sync::Arc::clone(&store),
+    );
+    let m = method(
+        PERMISSION_DESCRIPTOR,
+        "revokePostNotificationPermissionWithoutKillForTest",
+    );
+    let args = [Value::Str(Some("com.acos.probe".into())), Value::Int(0)];
+    core.call(PERMISSION_DESCRIPTOR, m, &args)
+        .expect("core permission service accepts the test hook");
+    assert_eq!(
+        store.lock().unwrap().check("android.permission.POST_NOTIFICATIONS"),
+        PERMISSION_DENIED
+    );
+}
+
 fn method(interface: &str, name: &str) -> &'static acos_aidl::MethodInfo {
     acos_aidl::lookup_by_name(interface, name)
         .unwrap_or_else(|| panic!("{interface}::{name} is in the image's table"))

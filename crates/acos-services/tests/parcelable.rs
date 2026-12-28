@@ -2145,6 +2145,22 @@ fn parcelable_ibinder_courier_round_trips() {
 }
 
 #[test]
+fn compatibility_ibinder_parcelable_round_trips() {
+    let value = Parcelable::ordered(
+        parcelable::IBINDER_PARCELABLE_CLASS,
+        vec![Value::Binder(Some(acos_parcel::BinderId(9)))],
+    );
+    let mut parcel = acos_parcel::Parcel::new();
+    parcelable::write_payload(&mut parcel, &value).expect("write IBinderParcelable");
+    parcel.set_data_position(0);
+    let decoded =
+        parcelable::read_payload(parcelable::IBINDER_PARCELABLE_CLASS, &mut parcel)
+            .expect("read IBinderParcelable");
+    assert_eq!(decoded, value);
+    parcel.enforce_no_data_avail().expect("no trailing bytes");
+}
+
+#[test]
 fn size_configuration_buckets_flags_guard_the_arrays() {
     let mut wire = acos_parcel::Parcel::new();
     wire.write_byte(0);

@@ -7500,12 +7500,30 @@ impl AtmsState {
     /// installed HOME activity, pauses a displaced foreground activity with
     /// `userLeaving=true`, and queues the pending resumes.
     pub fn launch_home(&mut self) -> Result<i32> {
-        let intent = crate::ams::IntentFacts {
+        let mut intent = crate::ams::IntentFacts {
             action: Some("android.intent.action.MAIN".into()),
             categories: vec!["android.intent.category.HOME".into()],
             ..Default::default()
         };
-        let home_component = self.ams.manifests.resolve_activity(&intent).ok();
+        // Several packages can declare a HOME activity (CTS stubs do). Android
+        // resolves through the preferred home; prefer the session launcher
+        // when present and otherwise take the first manifest match instead of
+        // treating HOME as ambiguous.
+        let mut candidates = self.ams.manifests.matching_activities(&intent);
+        let home_component = if let Some(index) = candidates
+            .iter()
+            .position(|c| c.package == crate::modules::launcher::LAUNCHER_PACKAGE)
+        {
+            let component = candidates.remove(index);
+            intent.component = Some((component.package.clone(), component.class.clone()));
+            Some(component)
+        } else {
+            let component = candidates.into_iter().next();
+            if let Some(component) = &component {
+                intent.component = Some((component.package.clone(), component.class.clone()));
+            }
+            component
+        };
         let top = self.foreground_activity_index();
         let code = self
             .ams
@@ -7931,7 +7949,7 @@ impl AtmsService {
             categories: vec!["android.intent.category.HOME".into()],
             ..Default::default()
         };
-        state.ams.manifests.resolve_activity(&intent).is_ok()
+        !state.ams.manifests.matching_activities(&intent).is_empty()
     }
 
     /// The seeded primary package (tests/inspection).

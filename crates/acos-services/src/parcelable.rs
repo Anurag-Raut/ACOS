@@ -3829,7 +3829,7 @@ fn read_known_payload(class: &str, parcel: &mut Parcel) -> Result<Option<Parcela
     if class == crate::modules::location::LOCATION_CLASS {
         return crate::modules::location::read_location_value(parcel).map(Some);
     }
-    if class == PARCELABLE_IBINDER_CLASS {
+    if class == PARCELABLE_IBINDER_CLASS || class == IBINDER_PARCELABLE_CLASS {
         let value = read_field(FieldOp::Binder, parcel)?;
         return Ok(Some(Parcelable::Ordered {
             class: class.to_string(),
@@ -3941,7 +3941,7 @@ pub fn write_payload(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
     if class == CLIP_DATA_PARCEL_CLASS {
         return write_clip_parcelable(parcel, value);
     }
-    if class == PARCELABLE_IBINDER_CLASS {
+    if class == PARCELABLE_IBINDER_CLASS || class == IBINDER_PARCELABLE_CLASS {
         if values.len() != 1 {
             return Err(ServiceError::BadReply {
                 interface: "parcelable".into(),
@@ -5434,6 +5434,10 @@ pub fn read_bundle(parcel: &mut Parcel) -> Result<Option<Bundle>> {
 /// The codec key for `android.content.Intent`.
 pub const INTENT_CLASS: &str = "android.content.Intent";
 pub const PARCELABLE_IBINDER_CLASS: &str = "androidx.test.internal.util.ParcelableIBinder";
+/// CTS `com.android.compatibility.common.util.IBinderParcelable`: a one-field
+/// wrapper around `writeStrongBinder`, used in `ServiceTest` Intents.
+pub const IBINDER_PARCELABLE_CLASS: &str =
+    "com.android.compatibility.common.util.IBinderParcelable";
 pub const SIZE_CONFIGURATION_BUCKETS_CLASS: &str = "android.window.SizeConfigurationBuckets";
 
 /// `ParceledListSlice<T>` has a variable payload (count, element class name,

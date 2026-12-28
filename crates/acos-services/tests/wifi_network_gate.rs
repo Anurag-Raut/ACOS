@@ -100,6 +100,29 @@ fn wifi_never_contradicts_the_network_module() {
             ints[1],
             i32::from_le_bytes(acos_services::connectivity::NET_GUEST_GATEWAY)
         );
+        // `keep_network` is the shell `svc wifi disable` path: the radio goes
+        // off while the relay's default network stays up.
+        registry
+            .control(
+                &mut host,
+                MODULE,
+                "enable",
+                &json!({"on": false, "keep_network": true}),
+            )
+            .expect("keep_network disable");
+        let state = registry
+            .control(&mut host, MODULE, "state", &json!({}))
+            .unwrap();
+        assert_eq!(state["enabled"], false);
+        assert_eq!(state["connected"], false);
+        assert_eq!(state["default_network_up"], true);
+        assert!(
+            host.connectivity_state()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .default_up
+        );
         network::clear();
     }
 }
