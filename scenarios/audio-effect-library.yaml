@@ -1,8 +1,8 @@
 version: 1
 name: audio-effect-library
 description: >-
-  `AudioEffect.queryEffects()` lists only the control-only DynamicsProcessing,
-  and the framework refuses every other effect class.
+  `AudioEffect.queryEffects()` lists only the control-only DynamicsProcessing
+  and Equalizer, and the framework refuses every other effect class.
 app: fixtures/build/apps/audio-effect-probe.apk
 engine: art
 fallback: forbid
@@ -46,4 +46,4 @@ steps:
       timeout_ms: 20000
   - assert_text:
       selector: {id: status}
-      text: {exact: "LIBRARY [Dynamics Processing] Equalizer=refused BassBoost=refused Virtualizer=refused LoudnessEnhancer=refused"}
+      text: {exact: "LIBRARY [Dynamics Processing] [Equalizer] Equalizer=created BassBoost=refused Virtualizer=refused LoudnessEnhancer=refused"}

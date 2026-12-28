@@ -21,6 +21,8 @@ services:
     profile: off
   - id: system.permissions
     profile: off
+  - id: hw.bluetooth
+    profile: off
 display:
   mode: offscreen
   width: 1080

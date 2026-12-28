@@ -4,7 +4,7 @@ description: >-
   The ten long-tail modules stay off and answer honestly: the tail probe sees
   the AOSP missing-service paths for telephony, Bluetooth, biometric and
   vibrator, every off-only module refuses attach with SERVICE_MODULE_REJECTED,
-  the two stub-capable modules refuse a non-stub profile, and every module
+  the stub-capable modules refuse a non-stub profile, and every module
   refuses control operations while detached.
 app: fixtures/build/apps/tail-probe.apk
 engine: art
@@ -20,6 +20,8 @@ services:
   - id: net.telephony
     profile: off
   - id: system.permissions
+    profile: off
+  - id: hw.bluetooth
     profile: off
   - id: hw.usb
     profile: off
@@ -110,12 +112,12 @@ steps:
   - service_ctl:
       module: system.dpm
       op: attach
-      profile: stub
+      profile: real
       expect: {ok: false, code: SERVICE_MODULE_REJECTED}
   - service_ctl:
       module: system.role
       op: attach
-      profile: stub
+      profile: real
       expect: {ok: false, code: SERVICE_MODULE_REJECTED}
   - service_ctl:
       module: geo.country
