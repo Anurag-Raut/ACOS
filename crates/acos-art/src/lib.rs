@@ -4423,7 +4423,7 @@ mod tests {
         let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (data, root) = storage_sandbox_root("zygote-launcher-storage");
         let app_data = data.join("app-data");
-        let package = format!("com.acos.zygote.{}", std::process::id());
+        let package = format!("com.acos.zygote.p{}", std::process::id());
         let session_dir = data.join("session");
         fs::create_dir_all(&session_dir).unwrap();
         let previous_session = std::env::var_os("ACOS_ZYGOTE_SESSION");
@@ -4666,7 +4666,7 @@ mod tests {
         let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (data, root) = storage_sandbox_root("storage-fail");
         let app_data = data.join("app-data");
-        let package = format!("com.acos.fail.{}", std::process::id());
+        let package = format!("com.acos.fail.p{}", std::process::id());
         // Remove the guard blob so command() fails after storage provisioning.
         fs::remove_file(data.join("seccomp/seccomp.bpf")).unwrap();
         let run = root.new_run_dir("storage-fail").unwrap();
