@@ -109,6 +109,17 @@ struct PendingLongPress {
     event: crate::input_channel::MotionEvent,
 }
 
+#[derive(Debug, Clone)]
+struct HeldKey {
+    token: BinderId,
+    event: crate::input_channel::KeyEvent,
+    next_repeat: Instant,
+}
+
+const KEY_REPEAT_INITIAL: Duration = Duration::from_millis(500);
+const KEY_REPEAT_INTERVAL: Duration = Duration::from_millis(50);
+const KEY_FLAG_LONG_PRESS: i32 = 0x80;
+
 /// The live producer state for every window on this host.
 #[derive(Debug, Default)]
 pub struct InputDispatch {
@@ -137,6 +148,8 @@ pub struct InputDispatch {
     removed: Vec<(u64, BinderId)>,
     raw_origin: (f32, f32),
     active_touch: Option<(BinderId, crate::input_channel::MotionEvent)>,
+    held_key: Option<HeldKey>,
+    repeat_wake: Option<Arc<crate::host::DeliveryWake>>,
 }
 
 impl InputDispatch {
@@ -955,6 +968,7 @@ impl InputDispatch {
         ev.device_id = device_id;
         match publisher.publish_key(&ev) {
             Ok(dispatch) => {
+                self.track_held_key(token, ev);
                 self.events.push(InputEvent::Published {
                     token,
                     seq: dispatch.seq,
@@ -986,6 +1000,7 @@ impl InputDispatch {
         };
         event.event_id = publisher.allocate_event_id();
         let dispatch = publisher.publish_key(&event)?;
+        self.track_held_key(token, event);
         self.events.push(InputEvent::Published {
             token,
             seq: dispatch.seq,
@@ -995,6 +1010,62 @@ impl InputDispatch {
         Ok(Gesture {
             dispatches: vec![dispatch],
         })
+    }
+
+    fn track_held_key(&mut self, token: BinderId, event: crate::input_channel::KeyEvent) {
+        if event.action == crate::input_channel::KEY_ACTION_DOWN && event.repeat_count == 0 {
+            self.held_key = Some(HeldKey {
+                token,
+                event,
+                next_repeat: Instant::now() + KEY_REPEAT_INITIAL,
+            });
+            if let Some(wake) = &self.repeat_wake {
+                wake.wake();
+            }
+        } else if event.action == crate::input_channel::KEY_ACTION_UP {
+            if self
+                .held_key
+                .as_ref()
+                .is_some_and(|h| h.event.key_code == event.key_code)
+            {
+                self.held_key = None;
+            }
+        }
+    }
+
+    pub fn set_repeat_wake(&mut self, wake: Arc<crate::host::DeliveryWake>) {
+        self.repeat_wake = Some(wake);
+    }
+
+    #[must_use]
+    pub fn next_key_repeat_deadline(&self) -> Option<Instant> {
+        self.held_key.as_ref().map(|h| h.next_repeat)
+    }
+
+    pub fn fire_due_key_repeats(&mut self, now: Instant) {
+        let Some(held) = self.held_key.as_mut() else {
+            return;
+        };
+        if now < held.next_repeat {
+            return;
+        }
+        let token = held.token;
+        let Some(publisher) = self.registry.publisher_mut(token) else {
+            self.held_key = None;
+            return;
+        };
+        held.event.repeat_count = held.event.repeat_count.saturating_add(1);
+        if held.event.repeat_count == 1 {
+            held.event.flags |= KEY_FLAG_LONG_PRESS;
+        }
+        held.event.event_id = publisher.allocate_event_id();
+        held.event.event_time = crate::input_channel::monotonic_nanos();
+        let ev = held.event;
+        if publisher.publish_key(&ev).is_ok() {
+            held.next_repeat = now + KEY_REPEAT_INTERVAL;
+        } else {
+            self.held_key = None;
+        }
     }
 
     /// Publish a key press on `token`'s channel.
@@ -2072,56 +2143,17 @@ impl InputHost {
             .map_err(|err| (err, true))
     }
 
-    pub fn key_longpress_checked(
-        &self,
-        code: i32,
-        meta_state: i32,
-        device_id: i32,
-        down_time: i64,
-        ack_wait: Duration,
-    ) -> std::result::Result<InjectedGesture, (ChannelError, bool)> {
-        const FLAG_LONG_PRESS: i32 = 0x80;
-        const LONG_PRESS_NS: i64 = 500_000_000;
-        let make = |action, repeat_count, flags, event_time| crate::input_channel::KeyEvent {
-            event_id: 0,
-            device_id,
-            source: crate::input_channel::SOURCE_KEYBOARD,
-            display_id: 0,
-            action,
-            flags,
-            key_code: code,
-            scan_code: 0,
-            meta_state,
-            repeat_count,
-            down_time,
-            event_time,
-            hmac: [0u8; 32],
-        };
-        let down = make(crate::input_channel::KEY_ACTION_DOWN, 0, 0, down_time);
-        let repeat = make(
-            crate::input_channel::KEY_ACTION_DOWN,
-            1,
-            FLAG_LONG_PRESS,
-            down_time.saturating_add(LONG_PRESS_NS),
-        );
-        let up = make(
-            crate::input_channel::KEY_ACTION_UP,
-            0,
-            0,
-            down_time.saturating_add(LONG_PRESS_NS + 50_000_000),
-        );
-        let (token, gesture) = lock(&self.state)
-            .publish_on_focused(|dispatch, token| {
-                let mut g = dispatch.publish_key_event(token, down)?;
-                let g2 = dispatch.publish_key_event(token, repeat)?;
-                g.dispatches.extend(g2.dispatches);
-                let g3 = dispatch.publish_key_event(token, up)?;
-                g.dispatches.extend(g3.dispatches);
-                Ok(g)
-            })
-            .map_err(|err| (err, false))?;
-        self.collect(&token, &gesture, ack_wait)
-            .map_err(|err| (err, true))
+    pub fn set_repeat_wake(&self, wake: Arc<crate::host::DeliveryWake>) {
+        lock(&self.state).set_repeat_wake(wake);
+    }
+
+    #[must_use]
+    pub fn next_key_repeat_deadline(&self) -> Option<Instant> {
+        lock(&self.state).next_key_repeat_deadline()
+    }
+
+    pub fn fire_due_key_repeats(&self, now: Instant) {
+        lock(&self.state).fire_due_key_repeats(now);
     }
 
     /// Publish `text` as a real key stroke per character on the focused window
@@ -3579,5 +3611,49 @@ mod swipe_stream_tests {
             }
             other => panic!("expected key, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn key_repeat_timer_fires_while_held_and_clears_on_up() {
+        let mut dispatch = InputDispatch::new();
+        let token = BinderId(77);
+        dispatch.register_window(token, "repeat-win").unwrap();
+        let fd = dispatch.duplicate_client_fd(token).expect("client fd");
+        let mut guest = LoopbackConsumer::new(fd);
+        while guest.recv().unwrap().is_some() {}
+
+        assert!(dispatch.next_key_repeat_deadline().is_none());
+
+        dispatch
+            .inject_key_event(token, crate::input_channel::KEY_ACTION_DOWN, 29, 0, 1, 100, 100)
+            .unwrap();
+        let first_due = dispatch.next_key_repeat_deadline().expect("armed");
+        assert!(first_due >= Instant::now() + Duration::from_millis(400));
+
+        dispatch.fire_due_key_repeats(first_due);
+        let second_due = dispatch.next_key_repeat_deadline().expect("re-armed");
+        assert_eq!(second_due, first_due + KEY_REPEAT_INTERVAL);
+
+        dispatch.fire_due_key_repeats(second_due);
+        dispatch
+            .inject_key_event(token, crate::input_channel::KEY_ACTION_UP, 29, 0, 1, 100, 700)
+            .unwrap();
+        assert!(dispatch.next_key_repeat_deadline().is_none());
+
+        let mut keys = Vec::new();
+        while let Some(msg) = guest.recv().unwrap() {
+            if let InputMessage::Key { event, .. } = msg {
+                keys.push((event.action, event.repeat_count, event.flags));
+            }
+        }
+        assert_eq!(
+            keys,
+            vec![
+                (crate::input_channel::KEY_ACTION_DOWN, 0, 0),
+                (crate::input_channel::KEY_ACTION_DOWN, 1, KEY_FLAG_LONG_PRESS),
+                (crate::input_channel::KEY_ACTION_DOWN, 2, KEY_FLAG_LONG_PRESS),
+                (crate::input_channel::KEY_ACTION_UP, 0, 0),
+            ]
+        );
     }
 }

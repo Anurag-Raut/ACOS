@@ -731,6 +731,13 @@ impl InjectRequest {
         }
     }
 
+    pub fn key_event(&self) -> Option<KeyEvent> {
+        match &self.event {
+            InjectedEvent::Key(event) => Some(*event),
+            InjectedEvent::Motion(_) => None,
+        }
+    }
+
     /// Decode `IUiAutomationConnection.injectInputEvent(InputEvent, boolean
     /// sync, boolean waitForAnimations)`: a typed `InputEvent` followed by two
     /// booleans.
@@ -929,7 +936,6 @@ pub struct Injector {
     input: InputHost,
     /// The window that took the current gesture's `ACTION_DOWN`.
     touched: Option<(BinderId, (i32, i32))>,
-    last_key_down: Option<(BinderId, KeyEvent, std::time::Instant)>,
 }
 
 impl Injector {
@@ -939,7 +945,6 @@ impl Injector {
         Self {
             input,
             touched: None,
-            last_key_down: None,
         }
     }
 
@@ -992,90 +997,47 @@ impl Injector {
     ) -> Injected {
         const META_META_MASK: i32 = 0x0007_0000;
         const KEYCODE_BACK: i32 = 4;
-        const KEYCODE_ENTER: i32 = 66;
         const KEYCODE_DEL: i32 = 67;
         const KEYCODE_ESCAPE: i32 = 111;
-        const KEYCODE_VIDEO_APP_1: i32 = 289;
-        const KEYCODE_DEMO_APP_4: i32 = 304;
         const KEY_ACTION_DOWN: i32 = 0;
         const KEY_ACTION_UP: i32 = 1;
         const FLAG_LONG_PRESS: i32 = 0x80;
-        const LONG_PRESS_NS: i64 = 500_000_000;
 
         if let InjectedEvent::Key(event) = &request.event {
-            if (KEYCODE_VIDEO_APP_1..=KEYCODE_DEMO_APP_4).contains(&event.key_code) {
+            if (event.meta_state & META_META_MASK) != 0
+                && matches!(event.key_code, KEYCODE_DEL | KEYCODE_ESCAPE)
+            {
+                if event.action == KEY_ACTION_DOWN && event.repeat_count == 0 {
+                    let mut down = *event;
+                    down.key_code = KEYCODE_BACK;
+                    down.meta_state = 0;
+                    let mut up = down;
+                    up.action = KEY_ACTION_UP;
+                    let published = {
+                        let mut dispatch = self
+                            .input
+                            .state()
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let _ = dispatch.publish_key_event(token, down);
+                        dispatch.publish_key_event(token, up)
+                    };
+                    return match published {
+                        Ok(gesture) => match gesture.dispatches.last() {
+                            Some(last) if request.mode == INJECT_WAIT_FOR_FINISHED => {
+                                Injected::Pending {
+                                    token,
+                                    seq: last.seq,
+                                }
+                            }
+                            _ => Injected::Done(true),
+                        },
+                        Err(_) => Injected::Done(false),
+                    };
+                }
                 return Injected::Done(true);
             }
-            if (event.meta_state & META_META_MASK) != 0 {
-                if event.key_code == KEYCODE_ENTER {
-                    return Injected::Done(true);
-                }
-                if matches!(event.key_code, KEYCODE_DEL | KEYCODE_ESCAPE) {
-                    if event.action == KEY_ACTION_DOWN && event.repeat_count == 0 {
-                        let mut down = *event;
-                        down.key_code = KEYCODE_BACK;
-                        down.meta_state = 0;
-                        let mut up = down;
-                        up.action = KEY_ACTION_UP;
-                        let published = {
-                            let mut dispatch = self
-                                .input
-                                .state()
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            let _ = dispatch.publish_key_event(token, down);
-                            dispatch.publish_key_event(token, up)
-                        };
-                        return match published {
-                            Ok(gesture) => match gesture.dispatches.last() {
-                                Some(last) if request.mode == INJECT_WAIT_FOR_FINISHED => {
-                                    Injected::Pending {
-                                        token,
-                                        seq: last.seq,
-                                    }
-                                }
-                                _ => Injected::Done(true),
-                            },
-                            Err(_) => Injected::Done(false),
-                        };
-                    }
-                    return Injected::Done(true);
-                }
-            }
         }
-
-        let synthetic_long_press = if let InjectedEvent::Key(event) = &request.event {
-            if event.action == KEY_ACTION_DOWN {
-                if event.repeat_count == 0 {
-                    self.last_key_down = Some((token, *event, std::time::Instant::now()));
-                } else {
-                    self.last_key_down = None;
-                }
-                None
-            } else if event.action == KEY_ACTION_UP {
-                let held = self.last_key_down.take();
-                held.and_then(|(down_token, down, down_at)| {
-                    let event_elapsed = event.event_time.saturating_sub(down.event_time);
-                    let wall_elapsed = down_at.elapsed().as_nanos() as i64;
-                    if down_token == token
-                        && down.key_code == event.key_code
-                        && (event_elapsed >= LONG_PRESS_NS || wall_elapsed >= LONG_PRESS_NS)
-                    {
-                        let mut repeat = down;
-                        repeat.repeat_count = 1;
-                        repeat.flags |= FLAG_LONG_PRESS;
-                        repeat.event_time = down.event_time.saturating_add(LONG_PRESS_NS);
-                        Some(repeat)
-                    } else {
-                        None
-                    }
-                })
-            } else {
-                None
-            }
-        } else {
-            None
-        };
 
         let watchers = match &request.event {
             InjectedEvent::Motion(samples)
@@ -1094,9 +1056,6 @@ impl Injector {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match &request.event {
                 InjectedEvent::Key(event) => {
-                    if let Some(repeat) = synthetic_long_press {
-                        let _ = dispatch.publish_key_event(token, repeat);
-                    }
                     let mut ev = *event;
                     if ev.action == KEY_ACTION_DOWN && ev.repeat_count == 1 {
                         ev.flags |= FLAG_LONG_PRESS;

@@ -2147,16 +2147,42 @@ impl Peer {
     ) -> Result<Option<Parcel>, ServiceError> {
         use acos_services::instrumentation::{Injected, INJECTION_TIMEOUT};
         const KEYCODE_HOME: i32 = 3;
-        if let Some((KEYCODE_HOME, action)) = request.key_action() {
-            let injected = if action == 0 {
-                self.host.launch_home().is_ok()
-            } else {
-                true
-            };
-            let mut reply = Parcel::new();
-            exception::write_no_exception(&mut reply);
-            reply.write_int32(i32::from(injected));
-            return Ok(Some(reply));
+        const META_META_MASK: i32 = 0x0007_0000;
+        const KEYCODE_ENTER: i32 = 66;
+        const KEYCODE_VIDEO_APP_1: i32 = 289;
+        const KEYCODE_DEMO_APP_4: i32 = 304;
+        if let Some(ev) = request.key_event() {
+            if ev.key_code == KEYCODE_HOME
+                || (ev.key_code == KEYCODE_ENTER && (ev.meta_state & META_META_MASK) != 0)
+            {
+                let injected = if ev.action == 0 {
+                    self.host.launch_home().is_ok()
+                } else {
+                    true
+                };
+                let mut reply = Parcel::new();
+                exception::write_no_exception(&mut reply);
+                reply.write_int32(i32::from(injected));
+                return Ok(Some(reply));
+            }
+            if (KEYCODE_VIDEO_APP_1..=KEYCODE_DEMO_APP_4).contains(&ev.key_code) {
+                if ev.action == 0 {
+                    self.log_unsupported(&UnsupportedRecord {
+                        descriptor: "android.hardware.input.IInputManager".into(),
+                        code: 0,
+                        method: "injectInputEvent".into(),
+                        error: codes::UNSUPPORTED_ANDROID_API.into(),
+                        message: format!(
+                            "app launch keycode {} has no target app",
+                            ev.key_code
+                        ),
+                    });
+                }
+                let mut reply = Parcel::new();
+                exception::write_no_exception(&mut reply);
+                reply.write_int32(0);
+                return Ok(Some(reply));
+            }
         }
         if let (Some(seat), Some(target)) = (self.instrumentation.as_mut(), target) {
             if !seat.injector.target_ready(target.0) {

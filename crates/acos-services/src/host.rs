@@ -876,6 +876,7 @@ pub struct ServiceHost {
     /// no transaction to ride (see [`DeliveryWake`]). `None` keeps the host
     /// synchronous-only: the VM transport never has an idle peer to wake.
     delivery_wake: Option<Arc<DeliveryWake>>,
+    input_host: Option<crate::window_session::input_dispatch::InputHost>,
     /// The static settings state the session's provider answers from. Modules
     /// that change settings a stock manager would update (for example
     /// `system.time` clearing `auto_time`/`auto_time_zone`) move it here. A
@@ -1254,6 +1255,7 @@ impl ServiceHost {
             overwrites: Vec::new(),
             dynamic_overwrites: Vec::new(),
             delivery_wake: None,
+            input_host: None,
             wms: None,
             settings: None,
             guest_clock_offset_ms: Arc::default(),
@@ -1353,7 +1355,17 @@ impl ServiceHost {
     /// handle through the registry, so the queue and the wake can never
     /// disagree about which session they belong to.
     pub fn set_delivery_wake(&mut self, wake: Arc<DeliveryWake>) {
+        if let Some(input) = &self.input_host {
+            input.set_repeat_wake(Arc::clone(&wake));
+        }
         self.delivery_wake = Some(wake);
+    }
+
+    pub fn set_input_host(&mut self, input: crate::window_session::input_dispatch::InputHost) {
+        if let Some(wake) = &self.delivery_wake {
+            input.set_repeat_wake(Arc::clone(wake));
+        }
+        self.input_host = Some(input);
     }
 
     /// The session's delivery wakeup, when the transport has one.
@@ -6412,6 +6424,9 @@ impl ServiceHost {
     /// into [`Self::take_deliveries`].
     pub fn take_timed_deliveries(&mut self) -> Vec<PendingDelivery> {
         let now = std::time::Instant::now();
+        if let Some(input) = &self.input_host {
+            input.fire_due_key_repeats(now);
+        }
         for object in self.dynamic.values_mut() {
             object.advance_timed(now);
         }
@@ -6467,10 +6482,11 @@ impl ServiceHost {
                     state.ams.next_ordered_broadcast_deadline()
                 })
             });
-        match (modules, ordered) {
-            (Some(modules), Some(ordered)) => Some(modules.min(ordered)),
-            (modules, ordered) => modules.or(ordered),
-        }
+        let key_repeat = self
+            .input_host
+            .as_ref()
+            .and_then(crate::window_session::input_dispatch::InputHost::next_key_repeat_deadline);
+        [modules, ordered, key_repeat].into_iter().flatten().min()
     }
 
     /// Drain lifecycle/log events from every constructed service.

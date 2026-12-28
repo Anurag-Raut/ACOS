@@ -3418,6 +3418,7 @@ pub(crate) fn launch_session(
         // attached here as well; the receiver end is this process's, never the
         // template's.
         host.set_delivery_wake(Arc::clone(&delivery_wake));
+        host.set_input_host(handles.input.clone());
         handles
             .wms
             .lock()
@@ -17030,13 +17031,33 @@ fn interactive_serve(
                 let now_ns = acos_services::input_channel::monotonic_nanos();
                 let key_wait = Duration::from_millis(250);
                 let res = match event_type {
-                    "longpress" => live.input.key_longpress_checked(
-                        code,
-                        meta_state,
-                        device_id,
-                        now_ns,
-                        key_wait,
-                    ),
+                    "longpress" => {
+                        let down_res = live.input.key_event_checked(
+                            acos_services::input_channel::KEY_ACTION_DOWN,
+                            code,
+                            meta_state,
+                            device_id,
+                            now_ns,
+                            now_ns,
+                            key_wait,
+                        );
+                        match down_res {
+                            Ok(_) => {
+                                std::thread::sleep(Duration::from_millis(520));
+                                let up_ns = acos_services::input_channel::monotonic_nanos();
+                                live.input.key_event_checked(
+                                    acos_services::input_channel::KEY_ACTION_UP,
+                                    code,
+                                    meta_state,
+                                    device_id,
+                                    now_ns,
+                                    up_ns,
+                                    key_wait,
+                                )
+                            }
+                            Err(err) => Err(err),
+                        }
+                    }
                     "down" => live.input.key_event_checked(
                         acos_services::input_channel::KEY_ACTION_DOWN,
                         code,
