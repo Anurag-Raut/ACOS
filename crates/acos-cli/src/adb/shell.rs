@@ -800,23 +800,37 @@ fn appops(shell: &mut Shell<'_>, args: &[&str]) -> Output {
 }
 
 fn night_mode(shell: &mut Shell<'_>, args: &[&str]) -> Output {
+    if args.is_empty() {
+        let id = shell.session_id();
+        return match shell
+            .engine
+            .service_op(&id, json!({"op": "shell_uimode_night"}))
+        {
+            Ok(reply) if reply.get("ok").and_then(serde_json::Value::as_bool) != Some(false) => {
+                let value = reply
+                    .get("value")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("no");
+                Output::ok(format!("Night mode: {value}\n"))
+            }
+            Ok(reply) => Output::fail(
+                reply
+                    .get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("command failed"),
+            ),
+            Err(error) => Output::fail(error),
+        };
+    }
     let (label, theme) = match args {
-        [] => {
-            let current = shell.device.state().night_mode.unwrap_or("no");
-            return Output::ok(format!("Night mode: {current}\n"));
-        }
         ["yes"] => ("yes", "dark"),
         ["no"] => ("no", "light"),
-        ["auto"] => ("auto", "light"),
         _ => return unsupported("cmd uimode night", args),
     };
     shell
         .engine
         .ctl(&shell.session_id(), "ui", "set_theme", json!({"theme": theme}))
-        .map(|_| {
-            shell.device.state().night_mode = Some(label);
-            Output::ok(format!("Night mode: {label}\n"))
-        })
+        .map(|_| Output::ok(format!("Night mode: {label}\n")))
         .into()
 }
 

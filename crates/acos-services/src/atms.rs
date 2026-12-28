@@ -8067,6 +8067,17 @@ impl AtmsService {
         self.state.lock().unwrap().ams.activity_stack()
     }
 
+    /// Return the session's current night mode (`MODE_NIGHT_*`).
+    pub fn night_mode(&self) -> i32 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .uimode
+            .as_ref()
+            .map(|u| u.lock().unwrap_or_else(|e| e.into_inner()).night_mode)
+            .unwrap_or(crate::declared::MODE_NIGHT_NO)
+    }
+
     /// The broadcast candidates skipped since `from`, as `reason` lines.
     pub(crate) fn broadcast_skips_since(&mut self, from: usize) -> Vec<String> {
         let state = self.state.lock().unwrap();

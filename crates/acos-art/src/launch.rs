@@ -20371,6 +20371,10 @@ fn service_request(
                 .map(|value| serde_json::json!({"value": value}))
         }
         "shell_appops" => peer.host_mut().shell_appops(request),
+        "shell_uimode_night" => peer
+            .host_mut()
+            .shell_uimode_night()
+            .map(|value| serde_json::json!({"value": value})),
         "shell_thermal" => {
             let status = request
                 .get("status")

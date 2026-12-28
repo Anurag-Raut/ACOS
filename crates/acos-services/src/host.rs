@@ -4716,6 +4716,17 @@ impl ServiceHost {
         Ok(self.atms_service()?.activity_stack())
     }
 
+    /// Return the session's current night mode label for `cmd uimode night`.
+    pub fn shell_uimode_night(&mut self) -> Result<&'static str> {
+        let mode = self.atms_service()?.night_mode();
+        Ok(match mode {
+            crate::declared::MODE_NIGHT_YES => "yes",
+            crate::declared::MODE_NIGHT_AUTO => "auto",
+            crate::declared::MODE_NIGHT_CUSTOM => "custom_schedule",
+            _ => "no",
+        })
+    }
+
     /// `settings get|put|delete|list` on the session's settings provider state.
     /// `Ok(None)` is an unset key. A put bumps the generation the framework's
     /// settings cache checks; content observers are not notified.
