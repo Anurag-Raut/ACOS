@@ -1,11 +1,16 @@
 #include <android/log.h>
 #include <dlfcn.h>
+#include <elf.h>
 #include <jni.h>
+#include <link.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 #include <functional>
 #include <memory>
@@ -779,4 +784,294 @@ const std::string& Codec2Client::getServiceName() const {
     return *s;
 }
 
+}
+
+static int current_tid() {
+    return static_cast<int>(syscall(SYS_gettid));
+}
+
+typedef int (*gbs_on_input_emptied_fn_t)(void*, int, int);
+
+struct DeferredEmptied {
+    void* self;
+    int buffer_id;
+    int fence_fd;
+};
+
+static pthread_mutex_t g_deferred_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_deferred_cond = PTHREAD_COND_INITIALIZER;
+static std::vector<DeferredEmptied>* g_deferred_queue = nullptr;
+static bool g_deferred_thread_started = false;
+static pthread_once_t g_deferred_once = PTHREAD_ONCE_INIT;
+static thread_local int g_in_submit_tid = 0;
+
+static void* deferred_emptied_worker(void* arg) {
+    (void)arg;
+    gbs_on_input_emptied_fn_t real_fn = reinterpret_cast<gbs_on_input_emptied_fn_t>(
+        dlsym(RTLD_NEXT, "_ZN7android19GraphicBufferSource20onInputBufferEmptiedEii"));
+    if (!real_fn) {
+        return nullptr;
+    }
+    for (;;) {
+        DeferredEmptied item{};
+        pthread_mutex_lock(&g_deferred_lock);
+        while (g_deferred_queue->empty()) {
+            pthread_cond_wait(&g_deferred_cond, &g_deferred_lock);
+        }
+        item = g_deferred_queue->front();
+        g_deferred_queue->erase(g_deferred_queue->begin());
+        pthread_mutex_unlock(&g_deferred_lock);
+        (void)real_fn(item.self, item.buffer_id, item.fence_fd);
+    }
+    return nullptr;
+}
+
+static void start_deferred_worker() {
+    if (!g_deferred_queue) {
+        g_deferred_queue = new std::vector<DeferredEmptied>();
+    }
+    if (!g_deferred_thread_started) {
+        g_deferred_thread_started = true;
+        pthread_t thread;
+        if (pthread_create(&thread, nullptr, deferred_emptied_worker, nullptr) == 0) {
+            pthread_detach(thread);
+        }
+    }
+}
+
+extern "C" int acos_gbs_on_input_emptied(void* self, int buffer_id, int fence_fd)
+    __asm__("_ZN7android19GraphicBufferSource20onInputBufferEmptiedEii");
+extern "C" int acos_gbs_on_input_emptied(void* self, int buffer_id, int fence_fd) {
+    if (g_in_submit_tid == current_tid()) {
+        pthread_once(&g_deferred_once, start_deferred_worker);
+        pthread_mutex_lock(&g_deferred_lock);
+        g_deferred_queue->push_back(DeferredEmptied{self, buffer_id, fence_fd});
+        pthread_mutex_unlock(&g_deferred_lock);
+        pthread_cond_signal(&g_deferred_cond);
+        return 0;
+    }
+    static gbs_on_input_emptied_fn_t fn = reinterpret_cast<gbs_on_input_emptied_fn_t>(
+        dlsym(RTLD_NEXT, "_ZN7android19GraphicBufferSource20onInputBufferEmptiedEii"));
+    return fn ? fn(self, buffer_id, fence_fd) : -999;
+}
+
+static void* g_gbs_self = nullptr;
+
+extern "C" int acos_gbs_start(void* self)
+    __asm__("_ZN7android19GraphicBufferSource5startEv");
+extern "C" int acos_gbs_start(void* self) {
+    typedef int (*fn_t)(void*);
+    static fn_t fn = reinterpret_cast<fn_t>(
+        dlsym(RTLD_NEXT, "_ZN7android19GraphicBufferSource5startEv"));
+    __atomic_store_n(&g_gbs_self, self, __ATOMIC_RELEASE);
+    return fn ? fn(self) : -999;
+}
+
+extern "C" int acos_gbs_on_input_buffer_added(void* self, int buffer_id)
+    __asm__("_ZN7android19GraphicBufferSource18onInputBufferAddedEi");
+extern "C" int acos_gbs_on_input_buffer_added(void* self, int buffer_id) {
+    typedef int (*fn_t)(void*, int);
+    static fn_t fn = reinterpret_cast<fn_t>(
+        dlsym(RTLD_NEXT, "_ZN7android19GraphicBufferSource18onInputBufferAddedEi"));
+    __atomic_store_n(&g_gbs_self, self, __ATOMIC_RELEASE);
+    return fn ? fn(self, buffer_id) : -999;
+}
+
+extern "C" int acos_gbs_submit_buffer(void* self, const void* item)
+    __asm__("_ZN7android19GraphicBufferSource14submitBuffer_lERKNS0_11VideoBufferE");
+extern "C" int acos_gbs_submit_buffer(void* self, const void* item) {
+    typedef int (*fn_t)(void*, const void*);
+    static fn_t fn = reinterpret_cast<fn_t>(
+        dlsym(RTLD_NEXT, "_ZN7android19GraphicBufferSource14submitBuffer_lERKNS0_11VideoBufferE"));
+    int saved = g_in_submit_tid;
+    g_in_submit_tid = current_tid();
+    int r = fn ? fn(self, item) : -999;
+    g_in_submit_tid = saved;
+    return r;
+}
+
+struct C2Work {
+    uint64_t opaque[16];
+};
+
+static const char kCCodecOnWorkDone[] =
+    "_ZN7android19CCodecBufferChannel10onWorkDoneENSt3__110unique_ptrI6C2WorkNS1_14default_deleteIS3_EEEERKNS_2spINS_8AMessageEEEPKN13C2StreamParamI6C2Info19C2SimpleValueStructIA_hELi2057EvE6outputE";
+static const char kMediaCodecSetParameters[] =
+    "_ZN7android10MediaCodec13setParametersERKNS_2spINS_8AMessageEEE";
+
+struct CCodecHook {
+    uintptr_t base;
+    uintptr_t real;
+};
+
+static CCodecHook g_ccodec_hooks[8];
+static int g_ccodec_hook_count;
+
+extern "C" void acos_ccodec_on_work_done(void* self, std::unique_ptr<C2Work> work, const void* format, const void* initData)
+    __asm__("_ZN7android19CCodecBufferChannel10onWorkDoneENSt3__110unique_ptrI6C2WorkNS1_14default_deleteIS3_EEEERKNS_2spINS_8AMessageEEEPKN13C2StreamParamI6C2Info19C2SimpleValueStructIA_hELi2057EvE6outputE");
+extern "C" void acos_ccodec_on_work_done(void* self, std::unique_ptr<C2Work> work, const void* format, const void* initData) {
+    if (work) {
+        uint64_t* words = reinterpret_cast<uint64_t*>(work.get());
+        uint64_t ts = words[3];
+        uint64_t co = words[5];
+        if (co == 0 && ts != 0) {
+            words[5] = ts;
+        }
+    }
+    uintptr_t real = 0;
+    Dl_info info;
+    if (dladdr(__builtin_extract_return_addr(__builtin_return_address(0)), &info)) {
+        for (int i = 0; i < g_ccodec_hook_count; ++i) {
+            if (g_ccodec_hooks[i].base == reinterpret_cast<uintptr_t>(info.dli_fbase)) {
+                real = g_ccodec_hooks[i].real;
+                break;
+            }
+        }
+    }
+    if (!real) {
+        void* raw = dlsym(RTLD_NEXT, kCCodecOnWorkDone);
+        real = reinterpret_cast<uintptr_t>(raw);
+    }
+    if (real) {
+        typedef void (*fn_t)(void*, std::unique_ptr<C2Work>, const void*, const void*);
+        fn_t fn = reinterpret_cast<fn_t>(real);
+        fn(self, std::move(work), format, initData);
+    }
+}
+
+static uintptr_t g_set_parameters_real;
+
+extern "C" int32_t acos_media_codec_set_parameters(void* self, const void* params) {
+    if (params) {
+        void* msg = *reinterpret_cast<void* const*>(params);
+        if (msg) {
+            typedef bool (*find_int64_fn_t)(const void*, const char*, int64_t*);
+            static find_int64_fn_t find_int64 = nullptr;
+            if (!find_int64) {
+                find_int64 = reinterpret_cast<find_int64_fn_t>(
+                    dlsym(RTLD_DEFAULT, "_ZNK7android8AMessage9findInt64EPKcPl"));
+            }
+            int64_t start_us = -1;
+            if (find_int64 && find_int64(msg, "skip-frames-before", &start_us) && start_us >= 0) {
+                void* gbs = __atomic_load_n(&g_gbs_self, __ATOMIC_ACQUIRE);
+                if (gbs) {
+                    typedef int32_t (*set_start_fn_t)(void*, int64_t);
+                    static set_start_fn_t set_start = nullptr;
+                    if (!set_start) {
+                        set_start = reinterpret_cast<set_start_fn_t>(
+                            dlsym(RTLD_NEXT, "_ZN7android19GraphicBufferSource14setStartTimeUsEl"));
+                    }
+                    if (set_start) {
+                        (void)set_start(gbs, start_us);
+                    }
+                }
+            }
+        }
+    }
+    uintptr_t real = __atomic_load_n(&g_set_parameters_real, __ATOMIC_ACQUIRE);
+    if (real) {
+        typedef int32_t (*fn_t)(void*, const void*);
+        fn_t fn = reinterpret_cast<fn_t>(real);
+        return fn(self, params);
+    }
+    return -1;
+}
+
+static int patch_ccodec_module(struct dl_phdr_info* info, size_t, void*) {
+    if (!info->dlpi_name) {
+        return 0;
+    }
+    bool is_sfplugin = strstr(info->dlpi_name, "libsfplugin_ccodec.so") != nullptr;
+    bool is_stagefright = strstr(info->dlpi_name, "libstagefright.so") != nullptr;
+    if (!is_sfplugin && !is_stagefright) {
+        return 0;
+    }
+    uintptr_t base = info->dlpi_addr;
+    const Elf64_Dyn* dyn = nullptr;
+    uintptr_t relro_start = 0;
+    uintptr_t relro_end = 0;
+    for (int i = 0; i < info->dlpi_phnum; ++i) {
+        const Elf64_Phdr& ph = info->dlpi_phdr[i];
+        if (ph.p_type == PT_DYNAMIC) {
+            dyn = reinterpret_cast<const Elf64_Dyn*>(base + ph.p_vaddr);
+        } else if (ph.p_type == PT_GNU_RELRO) {
+            relro_start = base + ph.p_vaddr;
+            relro_end = relro_start + ph.p_memsz;
+        }
+    }
+    if (!dyn) {
+        return 0;
+    }
+    const Elf64_Sym* symtab = nullptr;
+    const char* strtab = nullptr;
+    const Elf64_Rela* jmprel = nullptr;
+    size_t pltrelsz = 0;
+    bool pltrel_ok = false;
+    for (; dyn->d_tag != DT_NULL; ++dyn) {
+        switch (dyn->d_tag) {
+            case DT_SYMTAB:
+                symtab = reinterpret_cast<const Elf64_Sym*>(base + dyn->d_un.d_ptr);
+                break;
+            case DT_STRTAB:
+                strtab = reinterpret_cast<const char*>(base + dyn->d_un.d_ptr);
+                break;
+            case DT_JMPREL:
+                jmprel = reinterpret_cast<const Elf64_Rela*>(base + dyn->d_un.d_ptr);
+                break;
+            case DT_PLTRELSZ:
+                pltrelsz = dyn->d_un.d_val;
+                break;
+            case DT_PLTREL:
+                pltrel_ok = (dyn->d_un.d_val == DT_RELA);
+                break;
+            default:
+                break;
+        }
+    }
+    if (!symtab || !strtab || !jmprel || pltrelsz == 0 || !pltrel_ok) {
+        return 0;
+    }
+    size_t n = pltrelsz / sizeof(Elf64_Rela);
+    for (size_t i = 0; i < n; ++i) {
+        const Elf64_Rela& r = jmprel[i];
+        if (ELF64_R_TYPE(r.r_info) != R_X86_64_JUMP_SLOT) {
+            continue;
+        }
+        const Elf64_Sym& sym = symtab[ELF64_R_SYM(r.r_info)];
+        const char* name = strtab + sym.st_name;
+        uintptr_t replacement = 0;
+        if (is_sfplugin && strcmp(name, kCCodecOnWorkDone) == 0) {
+            replacement = reinterpret_cast<uintptr_t>(&acos_ccodec_on_work_done);
+        } else if (is_stagefright && strcmp(name, kMediaCodecSetParameters) == 0) {
+            replacement = reinterpret_cast<uintptr_t>(&acos_media_codec_set_parameters);
+        } else {
+            continue;
+        }
+        uintptr_t slot = base + r.r_offset;
+        uintptr_t real = base + sym.st_value;
+        if (replacement == reinterpret_cast<uintptr_t>(&acos_ccodec_on_work_done)) {
+            if (g_ccodec_hook_count < 8) {
+                g_ccodec_hooks[g_ccodec_hook_count].base = base;
+                g_ccodec_hooks[g_ccodec_hook_count].real = real;
+                ++g_ccodec_hook_count;
+            }
+        } else {
+            __atomic_store_n(&g_set_parameters_real, real, __ATOMIC_RELEASE);
+        }
+        long page_size = sysconf(_SC_PAGESIZE);
+        if (page_size <= 0) {
+            page_size = 4096;
+        }
+        uintptr_t page = slot & ~(static_cast<uintptr_t>(page_size) - 1);
+        if (mprotect(reinterpret_cast<void*>(page), static_cast<size_t>(page_size), PROT_READ | PROT_WRITE) == 0) {
+            *reinterpret_cast<uintptr_t*>(slot) = replacement;
+            bool in_relro = slot >= relro_start && slot < relro_end;
+            mprotect(reinterpret_cast<void*>(page), static_cast<size_t>(page_size), in_relro ? PROT_READ : (PROT_READ | PROT_WRITE));
+        }
+    }
+    return 0;
+}
+
+__attribute__((constructor)) static void acos_media_shim_ctor() {
+    dl_iterate_phdr(patch_ccodec_module, nullptr);
 }
