@@ -19,7 +19,7 @@ use super::package::Package;
 use super::shell::{Output, Shell};
 use super::Device;
 use crate::engine::serve::NO_APP;
-use crate::instrument::{run_instrumentation, InstrumentationRequest};
+use crate::instrument::InstrumentationRequest;
 
 const ACTION_MAIN: &str = "android.intent.action.MAIN";
 const CATEGORY_LAUNCHER: &str = "android.intent.category.LAUNCHER";
@@ -418,9 +418,8 @@ fn launch_or_deliver(
             guest.apks.contains(&apk) && (guest.package != package || guest.splits == splits);
         if matches_live {
             if !wait_for_debugger {
-                let reply = engine.with_guest(&id, |session| {
-                    session.ctl("intents", "start_activity", json!({"intent": intent}))
-                })?;
+                let reply =
+                    engine.ctl(&id, "intents", "start_activity", json!({"intent": intent}))?;
                 return Ok(Started::Live(reply["start_result"].as_i64().unwrap_or(0)));
             }
             // ActivityManager.setDebugApp force-stops a running app before a
@@ -434,7 +433,7 @@ fn launch_or_deliver(
         }
     }
     device.stop_guest()?;
-    engine.adb_data_dir(&id)?;
+    engine.data_dir(&id)?;
     let mut options = launch_options(device, engine.parked_args(&id), out);
     if wait_for_debugger {
         options["wait_for_debugger"] = json!(true);
@@ -804,7 +803,7 @@ fn instrument(shell: &mut Shell<'_>, args: &[&str]) -> Output {
         extra_apks: Vec::new(),
         services: Vec::new(),
     };
-    match run_instrumentation(&request) {
+    match shell.engine.instrument(&request) {
         Ok(report) => report_output(&report, command.raw),
         Err(error) => Output::fail(format!("Error: {error}")),
     }
@@ -824,11 +823,31 @@ fn force_stop(shell: &mut Shell<'_>, args: &[&str]) -> Output {
     stopped.map(|()| Output::default()).into()
 }
 
-/// Stop the guest when it runs `package`. The packages of one Session run in one
-/// guest, so they stop together.
+/// Stop `package`: the primary package ends its guest, and another package in
+/// the running guest is force-stopped in place.
 fn force_stop_package(device: &Device, package: &str) -> Result<(), String> {
-    if device.runs(package)? {
+    let engine = device.backend()?;
+    let id = device.session_id();
+    let Some(guest) = engine.guest_view(&id) else {
+        return Ok(());
+    };
+    if !device.runs(package)? {
+        return Ok(());
+    }
+    if guest.package == package {
         device.stop_guest()?;
+        return Ok(());
+    }
+    let reply = engine.service_op(
+        &id,
+        json!({"op": "force_stop", "package": package}),
+    )?;
+    if reply.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
+        return Err(reply
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("force-stop failed")
+            .to_string());
     }
     Ok(())
 }
@@ -841,9 +860,8 @@ fn broadcast(shell: &mut Shell<'_>, args: &[&str]) -> Output {
     };
     intent.flags |= FLAG_RECEIVER_FROM_SHELL;
     let mut out = Output::ok(format!("Broadcasting: {}\n", describe(&intent)));
-    let sent = shell.engine.with_guest(&shell.session_id(), |session| {
-        session.ctl("intents", "broadcast", json!({"intent": intent}))
-    });
+    let sent =
+        shell.engine.ctl(&shell.session_id(), "intents", "broadcast", json!({"intent": intent}));
     let reply = match sent {
         Ok(reply) => reply,
         Err(error) => {

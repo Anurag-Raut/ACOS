@@ -484,6 +484,32 @@ impl HostServices {
         released
     }
 
+    /// Remove every service record of `package` and return their connection binders.
+    pub fn force_stop_package(&mut self, package: &str) -> Vec<u64> {
+        let mut removed = Vec::new();
+        self.services.retain(|service| {
+            if service.package != package {
+                return true;
+            }
+            if service.host_owned {
+                removed.extend(service.connections.iter().map(|c| c.binder));
+            } else {
+                removed.extend(service.connections.iter().map(|c| c.binder));
+                self.retired_tokens.push(service.token);
+                for connection in &service.connections {
+                    if !self.dead_connections.contains(&connection.binder) {
+                        self.dead_connections.push(connection.binder);
+                    }
+                }
+            }
+            false
+        });
+        self.starts.forget_package(package);
+        removed.sort_unstable();
+        removed.dedup();
+        removed
+    }
+
     /// Remove the host-owned records of `package` and return their connection binders.
     pub fn clear_host_owned(&mut self, package: &str) -> Vec<u64> {
         let mut removed = Vec::new();

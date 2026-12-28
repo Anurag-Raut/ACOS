@@ -553,6 +553,18 @@ impl Relay {
             .find(|i| !self.sessions.values().any(|s| s.net.idx == *i))
     }
 
+    /// Detach the session `name` when its owner is dead, without the wait for
+    /// the next supervision tick: a restart of an app reuses the name at once.
+    fn detach_orphan(&mut self, name: &str) {
+        let orphan = self
+            .sessions
+            .get(name)
+            .is_some_and(|s| s.owner_pid.is_some_and(|p| !pid_alive(p)));
+        if orphan {
+            let _ = self.detach(name);
+        }
+    }
+
     fn alloc(&self, name: &str, index: Option<u32>) -> Result<SessionNet, ProtoError> {
         if self.sessions.contains_key(name) {
             return Err(ProtoError {
@@ -634,6 +646,7 @@ impl Relay {
         let stdout_f = session_stdio(&self.state_dir, fds, 1, "session-out.log", stdout.as_deref())?;
         let stderr_f = session_stdio(&self.state_dir, fds, 2, "session-err.log", stderr.as_deref())?;
         let join_token = generate_join_token()?;
+        self.detach_orphan(session);
         let net = self.alloc(session, *index)?;
         let ready = self.state_dir.join(format!("ready-{}.txt", net.idx));
         let _ = std::fs::remove_file(&ready);

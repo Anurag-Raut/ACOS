@@ -223,17 +223,31 @@ fn service_event(
 #[derive(Debug)]
 pub struct Verdict {
     pub delivery: Option<PendingDelivery>,
+    pub automation: Option<PendingDelivery>,
     pub dropped_by: Option<&'static str>,
+}
+
+fn client_delivery(client: u64, data: Parcel) -> PendingDelivery {
+    PendingDelivery {
+        target: BinderId(client),
+        interface: crate::a11y_bind::SERVICE_CLIENT.to_string(),
+        code: crate::a11y_bind::SERVICE_CLIENT_ON_ACCESSIBILITY_EVENT,
+        method: "onAccessibilityEvent".into(),
+        data,
+    }
 }
 
 pub fn relay(state: &mut A11yState, bytes: Option<&[u8]>, event_type: i32) -> Verdict {
     let dropped = |reason| Verdict {
         delivery: None,
+        automation: None,
         dropped_by: Some(reason),
     };
-    let Some(bound) = state.bound_service.clone() else {
+    if state.bound_service.is_none()
+        && state.role_client(crate::misc::A11yRole::Automation).is_none()
+    {
         return dropped(drop::NOT_BOUND);
-    };
+    }
     let Some(bytes) = bytes else {
         return dropped(drop::UNSUPPORTED_PAYLOAD);
     };
@@ -241,34 +255,60 @@ pub fn relay(state: &mut A11yState, bytes: Option<&[u8]>, event_type: i32) -> Ve
         return dropped(drop::MALFORMED);
     };
     debug_assert_eq!(view.event_type, event_type);
-    let filter = state.event_filter();
-    let wants_reason = not_wanted(&filter, &view);
-    let required_for_cache =
-        state.service_uses_cache && CACHE_CRITICAL_EVENTS_MASK & view.event_type != 0;
-    if wants_reason.is_some() && !required_for_cache {
-        return dropped(wants_reason.unwrap_or(drop::EVENT_TYPES));
-    }
     if view.source_offset.is_none() {
         return dropped(drop::UNSUPPORTED_RECORD);
     }
-    let Some(data) = service_event(
-        bytes,
-        &view,
-        bound.connection_id,
-        filter.can_retrieve_content,
-        wants_reason.is_none(),
-    ) else {
-        return dropped(drop::MALFORMED);
+    let mut delivery = None;
+    let mut automation = None;
+    let mut service_dropped = Some(drop::NOT_BOUND);
+    if let Some(bound) = state.bound_service.clone() {
+        let filter = state.event_filter();
+        let wants_reason = not_wanted(&filter, &view);
+        let required_for_cache =
+            state.service_uses_cache && CACHE_CRITICAL_EVENTS_MASK & view.event_type != 0;
+        if wants_reason.is_some() && !required_for_cache {
+            service_dropped = Some(wants_reason.unwrap_or(drop::EVENT_TYPES));
+        } else if let Some(data) = service_event(
+            bytes,
+            &view,
+            bound.connection_id,
+            filter.can_retrieve_content,
+            wants_reason.is_none(),
+        ) {
+            delivery = Some(client_delivery(bound.binder, data));
+            service_dropped = None;
+        } else {
+            service_dropped = Some(drop::MALFORMED);
+        }
+    }
+    let mut automation_dropped = Some(drop::NOT_BOUND);
+    if let Some(client) = state.role_client(crate::misc::A11yRole::Automation) {
+        let filter = state.event_filter_for(crate::misc::A11yRole::Automation);
+        let wants_reason = not_wanted(&filter, &view);
+        if wants_reason.is_some() {
+            automation_dropped = Some(wants_reason.unwrap_or(drop::EVENT_TYPES));
+        } else if let Some(data) = service_event(
+            bytes,
+            &view,
+            state.role_connection_id(crate::misc::A11yRole::Automation),
+            filter.can_retrieve_content,
+            true,
+        ) {
+            automation = Some(client_delivery(client, data));
+            automation_dropped = None;
+        } else {
+            automation_dropped = Some(drop::MALFORMED);
+        }
+    }
+    let dropped_by = if delivery.is_some() || automation.is_some() {
+        None
+    } else {
+        service_dropped.or(automation_dropped)
     };
     Verdict {
-        delivery: Some(PendingDelivery {
-            target: BinderId(bound.binder),
-            interface: crate::a11y_bind::SERVICE_CLIENT.to_string(),
-            code: crate::a11y_bind::SERVICE_CLIENT_ON_ACCESSIBILITY_EVENT,
-            method: "onAccessibilityEvent".into(),
-            data,
-        }),
-        dropped_by: None,
+        delivery,
+        automation,
+        dropped_by,
     }
 }
 
@@ -288,11 +328,14 @@ pub fn relay_notification(
 ) -> Verdict {
     let dropped = |reason| Verdict {
         delivery: None,
+        automation: None,
         dropped_by: Some(reason),
     };
-    let Some(bound) = state.bound_service.clone() else {
+    if state.bound_service.is_none()
+        && state.role_client(crate::misc::A11yRole::Automation).is_none()
+    {
         return dropped(drop::NOT_BOUND);
-    };
+    }
     let view = EventView {
         event_type: TYPE_NOTIFICATION_STATE_CHANGED,
         package: Some(package.to_string()),
@@ -303,15 +346,11 @@ pub fn relay_notification(
         source_window: Some(UNDEFINED_WINDOW_ID),
         class_name: Some(NOTIFICATION_CLASS.to_string()),
     };
-    let filter = state.event_filter();
-    let wants_reason = not_wanted(&filter, &view);
-    let required_for_cache = state.service_uses_cache
-        && CACHE_CRITICAL_EVENTS_MASK & TYPE_NOTIFICATION_STATE_CHANGED != 0;
-    if wants_reason.is_some() && !required_for_cache {
-        return dropped(wants_reason.unwrap_or(drop::EVENT_TYPES));
-    }
-    let mut data = Parcel::new();
-    let built = (|| -> Result<()> {
+    let build = |connection_id: i32,
+                 can_retrieve_content: bool,
+                 wants: bool|
+     -> Result<Parcel> {
+        let mut data = Parcel::new();
         data.write_interface_token(crate::a11y_bind::SERVICE_CLIENT)?;
         data.write_int32(1);
         data.write_int32(1);
@@ -321,8 +360,8 @@ pub fn relay_notification(
         }
         write_plain_text(&mut data, Some(package))?;
         data.write_int64(event_time);
-        data.write_int32(if filter.can_retrieve_content {
-            bound.connection_id
+        data.write_int32(if can_retrieve_content {
+            connection_id
         } else {
             -1
         });
@@ -341,21 +380,56 @@ pub fn relay_notification(
         data.write_int32(-1);
         data.write_int32(1);
         data.write_int32(0);
-        data.write_int32(i32::from(wants_reason.is_none()));
-        Ok(())
-    })();
-    if built.is_err() {
-        return dropped(drop::MALFORMED);
+        data.write_int32(i32::from(wants));
+        Ok(data)
+    };
+    let mut delivery = None;
+    let mut automation = None;
+    let mut service_dropped = Some(drop::NOT_BOUND);
+    if let Some(bound) = state.bound_service.clone() {
+        let filter = state.event_filter();
+        let wants_reason = not_wanted(&filter, &view);
+        let required_for_cache = state.service_uses_cache
+            && CACHE_CRITICAL_EVENTS_MASK & TYPE_NOTIFICATION_STATE_CHANGED != 0;
+        if wants_reason.is_some() && !required_for_cache {
+            service_dropped = Some(wants_reason.unwrap_or(drop::EVENT_TYPES));
+        } else if let Ok(data) = build(
+            bound.connection_id,
+            filter.can_retrieve_content,
+            wants_reason.is_none(),
+        ) {
+            delivery = Some(client_delivery(bound.binder, data));
+            service_dropped = None;
+        } else {
+            service_dropped = Some(drop::MALFORMED);
+        }
     }
+    let mut automation_dropped = Some(drop::NOT_BOUND);
+    if let Some(client) = state.role_client(crate::misc::A11yRole::Automation) {
+        let filter = state.event_filter_for(crate::misc::A11yRole::Automation);
+        let wants_reason = not_wanted(&filter, &view);
+        if wants_reason.is_some() {
+            automation_dropped = Some(wants_reason.unwrap_or(drop::EVENT_TYPES));
+        } else if let Ok(data) = build(
+            state.role_connection_id(crate::misc::A11yRole::Automation),
+            filter.can_retrieve_content,
+            true,
+        ) {
+            automation = Some(client_delivery(client, data));
+            automation_dropped = None;
+        } else {
+            automation_dropped = Some(drop::MALFORMED);
+        }
+    }
+    let dropped_by = if delivery.is_some() || automation.is_some() {
+        None
+    } else {
+        service_dropped.or(automation_dropped)
+    };
     Verdict {
-        delivery: Some(PendingDelivery {
-            target: BinderId(bound.binder),
-            interface: crate::a11y_bind::SERVICE_CLIENT.to_string(),
-            code: crate::a11y_bind::SERVICE_CLIENT_ON_ACCESSIBILITY_EVENT,
-            method: "onAccessibilityEvent".into(),
-            data,
-        }),
-        dropped_by: None,
+        delivery,
+        automation,
+        dropped_by,
     }
 }
 

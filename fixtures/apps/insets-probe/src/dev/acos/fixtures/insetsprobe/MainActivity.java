@@ -83,7 +83,9 @@ public class MainActivity extends Activity {
             @Override
             public void onLayoutChange(View v, int left, int top, int right, int bottom,
                                        int oldLeft, int oldTop, int oldRight, int oldBottom) {
-                render(decorView.getRootWindowInsets());
+                if (left != oldLeft || top != oldTop || right != oldRight || bottom != oldBottom) {
+                    render(decorView.getRootWindowInsets());
+                }
             }
         });
         decorView.post(new Runnable() {

@@ -1315,6 +1315,56 @@ impl AtmsState {
         removed
     }
 
+    /// Force-stop `package`: remove its runtime state and queue its process kill.
+    pub fn force_stop_package(&mut self, package: &str) {
+        if package.is_empty() {
+            return;
+        }
+        let removed = self.ams.force_stop_package(package);
+        let uid = self
+            .runtime_permissions
+            .as_ref()
+            .and_then(|store| {
+                store
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .uid_for_package(package)
+            })
+            .or_else(|| {
+                self.processes
+                    .iter()
+                    .find(|process| process.package_name == package)
+                    .and_then(|process| u32::try_from(process.uid).ok())
+            });
+        for receiver in removed {
+            self.receiver_registrations
+                .retain(|registration| registration.receiver != receiver);
+            if receiver != 0 {
+                self.refs.release(acos_parcel::BinderId(receiver));
+            }
+        }
+        let registrations: Vec<u64> = self
+            .receiver_registrations
+            .iter()
+            .filter(|registration| {
+                registration.package == package
+                    || (uid.is_some()
+                        && registration.package.is_empty()
+                        && Some(registration.uid) == uid)
+            })
+            .map(|registration| registration.receiver)
+            .collect();
+        for receiver in registrations {
+            self.unregister_receiver(receiver);
+        }
+        if let Some(store) = self.runtime_permissions.as_ref() {
+            store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .request_force_stop_kill(package);
+        }
+    }
+
     /// The `IApplicationThread` of the attached process that runs `package`'s
     /// components — the process a device would instantiate a manifest
     /// `<receiver>` in (`ActivityManagerService.getProcessRecordLocked`).
@@ -2669,6 +2719,29 @@ impl AtmsState {
         self.stage_orientation_target_resolved(token, requested, rotation);
     }
 
+    /// `UiAutomationConnection.setRotation`: update the user rotation state
+    /// (`Some(rotation)` locks rotation to it, `None` unfreezes) and stage the
+    /// top live activity's resolved target into the shared launcher queue.
+    pub fn apply_automation_rotation(&mut self, rotation: Option<u8>) {
+        match rotation {
+            Some(rotation) => {
+                self.accelerometer_rotation = false;
+                self.user_rotation = rotation % 4;
+            }
+            None => {
+                self.accelerometer_rotation = true;
+            }
+        }
+        self.recompute_orientation_for_top();
+        let pending = std::mem::take(&mut self.pending_orientation_targets);
+        if !pending.is_empty() {
+            self.orientation_targets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(pending);
+        }
+    }
+
     /// `IActivityClientController.setRequestedOrientation(IBinder token, int)`.
     ///
     /// Validates the caller identity and the API 34 constant, saves the
@@ -3085,9 +3158,17 @@ impl AtmsState {
 
     fn publish_top_activity_to_wms(&mut self, token: u64) {
         if let Some(wms) = &self.wms {
+            let mut wms = wms.lock().unwrap_or_else(|e| e.into_inner());
+            wms.set_top_activity(Some(token));
+            wms.set_activity_visible(token, true);
+        }
+    }
+
+    fn set_activity_window_visible(&mut self, token: u64, visible: bool) {
+        if let Some(wms) = &self.wms {
             wms.lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .set_top_activity(Some(token));
+                .set_activity_visible(token, visible);
         }
     }
 
@@ -4099,6 +4180,16 @@ impl AtmsState {
             // records).
             self.resume_below_after_finish(token);
         }
+        if let Some(next) = next_below {
+            let alive = self
+                .activities
+                .iter()
+                .any(|a| a.token == next && !a.finished && a.lifecycle != ActivityLifecycle::Destroyed);
+            if alive {
+                self.publish_top_activity_to_wms(next);
+            }
+        }
+        self.set_activity_window_visible(token, false);
         self.recompute_orientation_for_top();
         Ok(())
     }
@@ -6809,6 +6900,68 @@ pub(crate) struct BroadcastCandidates {
     pub waiting: Vec<crate::ams::PendingManifestReceiver>,
 }
 
+impl AtmsState {
+    /// Host-initiated HOME launch (`ACTION_MAIN` + `CATEGORY_HOME`): starts the
+    /// installed HOME activity, pauses a displaced foreground activity with
+    /// `userLeaving=true`, and queues the pending resumes.
+    pub fn launch_home(&mut self) -> Result<i32> {
+        let intent = crate::ams::IntentFacts {
+            action: Some("android.intent.action.MAIN".into()),
+            categories: vec!["android.intent.category.HOME".into()],
+            ..Default::default()
+        };
+        let home_component = self.ams.manifests.resolve_activity(&intent).ok();
+        let top = self.foreground_activity_index();
+        let code = self
+            .ams
+            .start_activity_from_host(&intent, 0x1020_0000, 0, 0)?;
+        self.home_leave_target = None;
+        let top_displaced = top.filter(|index| {
+            let record = &self.activities[*index];
+            if record.finished
+                || !matches!(
+                    record.lifecycle,
+                    ActivityLifecycle::Resumed | ActivityLifecycle::Started
+                )
+            {
+                return false;
+            }
+            !home_component.as_ref().is_some_and(|home| {
+                self.package_for_activity(record) == home.package
+                    && record.activity == home.class
+            })
+        });
+        let mut auto_entered = false;
+        if let Some(index) = top_displaced {
+            let token = self.activities[index].token;
+            let auto_enter = (self.activities[index].resumed
+                || self.activities[index].lifecycle == ActivityLifecycle::Resumed)
+                && self.can_auto_enter_pip(index, token);
+            if auto_enter {
+                let params = self
+                    .pip
+                    .params
+                    .get(&token)
+                    .cloned()
+                    .unwrap_or_else(PipParams::empty);
+                auto_entered =
+                    self.pin_activity_in_picture_in_picture(index, token, &params, true, true)?;
+            }
+            if !auto_entered
+                && !self
+                    .pip
+                    .pinned
+                    .as_ref()
+                    .is_some_and(|pinned| pinned.token == token)
+            {
+                self.home_leave_target = Some(token);
+            }
+        }
+        self.enqueue_pending_resumes();
+        Ok(code)
+    }
+}
+
 /// `IActivityManager` / `IActivityTaskManager` / `IActivityClientController`.
 pub struct AtmsService {
     interface: AtmsInterface,
@@ -7087,64 +7240,9 @@ impl AtmsService {
     /// `onPictureInPictureRequested` may enter PiP, then stops normally.
     /// Fails honestly (`IllegalState`) when no HOME activity is installed.
     pub fn launch_home(&mut self) -> Result<i32> {
-        let mut state = self.state.lock().unwrap();
-        let intent = crate::ams::IntentFacts {
-            action: Some("android.intent.action.MAIN".into()),
-            categories: vec!["android.intent.category.HOME".into()],
-            ..Default::default()
-        };
-        let home_component = state.ams.manifests.resolve_activity(&intent).ok();
-        let top = state.foreground_activity_index();
-        // Start HOME first so a missing HOME handler fails before any PiP
-        // mutation. The launch is asynchronous; the old top is still foreground
-        // in ATMS until HOME reports `activityResumed`.
-        let code = state
-            .ams
-            .start_activity_from_host(&intent, 0x1020_0000, 0, 0)?;
-        state.home_leave_target = None;
-        let top_displaced = top.filter(|index| {
-            let record = &state.activities[*index];
-            if record.finished
-                || !matches!(
-                    record.lifecycle,
-                    ActivityLifecycle::Resumed | ActivityLifecycle::Started
-                )
-            {
-                return false;
-            }
-            !home_component.as_ref().is_some_and(|home| {
-                state.package_for_activity(record) == home.package
-                    && record.activity == home.class
-            })
-        });
-        let mut auto_entered = false;
-        if let Some(index) = top_displaced {
-            let token = state.activities[index].token;
-            let auto_enter = (state.activities[index].resumed
-                || state.activities[index].lifecycle == ActivityLifecycle::Resumed)
-                && state.can_auto_enter_pip(index, token);
-            if auto_enter {
-                let params = state
-                    .pip
-                    .params
-                    .get(&token)
-                    .cloned()
-                    .unwrap_or_else(PipParams::empty);
-                auto_entered =
-                    state.pin_activity_in_picture_in_picture(index, token, &params, true, true)?;
-            }
-            if !auto_entered
-                && !state
-                    .pip
-                    .pinned
-                    .as_ref()
-                    .is_some_and(|pinned| pinned.token == token)
-            {
-                state.home_leave_target = Some(token);
-            }
-        }
-        state.enqueue_pending_resumes();
-        Ok(code)
+        let state = self.shared_state();
+        let mut state = state.lock().unwrap();
+        state.launch_home()
     }
 
     /// Whether any installed activity resolves `ACTION_MAIN` + `CATEGORY_HOME`.
@@ -7957,6 +8055,27 @@ impl AtmsService {
                 let answer = state.check_permission_for_uid(permission, uid);
                 vec![Value::Int(answer)]
             }
+            (AtmsInterface::ActivityManager, "forceStopPackage")
+            | (AtmsInterface::ActivityManager, "forceStopPackageEvenWhenStopping") => {
+                let calling_uid = acos_parcel::calling_uid();
+                let allowed = calling_uid % 100_000 == 2000
+                    || state.check_permission_for_uid(
+                        "android.permission.FORCE_STOP_PACKAGES",
+                        i32::try_from(calling_uid).unwrap_or(-1),
+                    ) == 0;
+                if !allowed {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_SECURITY,
+                        format!(
+                            "Permission Denial: forceStopPackage() from pid={}, uid={calling_uid} requires android.permission.FORCE_STOP_PACKAGES",
+                            std::process::id()
+                        ),
+                    ));
+                }
+                let package = args.first().and_then(Value::as_str).unwrap_or_default();
+                state.force_stop_package(package);
+                vec![]
+            }
             (AtmsInterface::ActivityManager, "attachApplication") => {
                 let app_thread = args.first().and_then(Value::as_binder).map(|b| b.0);
                 let seq = args.get(1).and_then(Value::as_long).unwrap_or(0);
@@ -8418,6 +8537,15 @@ impl AtmsService {
             }
             (AtmsInterface::ActivityManager, "getProcessesInErrorState") => {
                 vec![Value::List(None)]
+            }
+            (AtmsInterface::ActivityManager, "getRunningAppProcesses") => {
+                let mut processes: Vec<_> = state.processes.iter().filter(|p| p.pid > 0).collect();
+                processes.sort_by_key(|p| p.tag);
+                let infos = processes
+                    .into_iter()
+                    .map(|p| Value::Parcelable(state.running_app_process_info(Some(p))))
+                    .collect();
+                vec![Value::List(Some(infos))]
             }
             (AtmsInterface::ActivityManager, "getMyMemoryState") => {
                 let pid = acos_parcel::calling_pid();

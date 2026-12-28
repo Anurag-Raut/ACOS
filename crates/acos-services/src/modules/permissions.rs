@@ -63,7 +63,7 @@ use serde_json::{json, Value};
 
 use acos_parcel::Parcel;
 
-use crate::declared::AppOpsService;
+use crate::declared::{AppOpsService, AppOpsState};
 use crate::error::{Result, ServiceError};
 use crate::exception::write_no_exception;
 use crate::host::{CallResult, ServiceHost, ServiceObject};
@@ -137,6 +137,7 @@ fn attribution_chain(
 
 struct PermissionCheckerNode {
     store: Arc<Mutex<PermissionStore>>,
+    appops: Arc<Mutex<AppOpsState>>,
 }
 
 impl ServiceObject for PermissionCheckerNode {
@@ -191,10 +192,20 @@ impl ServiceObject for PermissionCheckerNode {
                     .store
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let appops = self
+                    .appops
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let mut result = CHECKER_GRANTED;
                 for hop in attribution_chain(&source) {
                     let package = hop.package_name.as_deref().unwrap_or_default();
-                    let mode = AppOpsService::mode_for_checker(&store, op, hop.uid, package)?;
+                    let mode = AppOpsService::mode_for_checker(
+                        &store,
+                        Some(&appops),
+                        op,
+                        hop.uid,
+                        package,
+                    )?;
                     if matches!(mode, CHECKER_SOFT_DENIED | CHECKER_HARD_DENIED) {
                         result = mode;
                         break;
@@ -446,8 +457,9 @@ impl ServiceObject for PermissionsService {
             "isAutoRevokeExempted" => vec![WireValue::Bool(false)],
             // `grantRuntimePermission(String packageName, String permissionName, int userId)`
             "grantRuntimePermission" => {
+                let package = string(0);
                 let permission = string(1);
-                self.store().grant(&permission);
+                self.store().grant_runtime(&package, &permission);
                 Vec::new()
             }
             // `revokeRuntimePermission(String packageName, String permissionName, int userId, String reason)`
@@ -642,6 +654,14 @@ impl Module for PermissionsModule {
                 store
             }
         };
+        let appops = match host.appops_state() {
+            Some(state) => state,
+            None => {
+                let state = Arc::new(Mutex::new(AppOpsState::new()));
+                host.set_appops_state(Arc::clone(&state));
+                state
+            }
+        };
         let dialogs = match config.string(CONFIG_SYSTEM_UI) {
             None | Some("dialogs" | "on" | "true") => true,
             Some("off" | "false" | "none") => false,
@@ -686,6 +706,7 @@ impl Module for PermissionsModule {
             CHECKER_DESCRIPTOR,
             Box::new(PermissionCheckerNode {
                 store: Arc::clone(&store),
+                appops: Arc::clone(&appops),
             }),
         );
         self.store = Some(store);
@@ -906,6 +927,7 @@ mod tests {
             .set_uid_grants(vec![(10_192, PACKAGE.to_string(), Vec::new())]);
         let mut node = PermissionCheckerNode {
             store: Arc::clone(&store),
+            appops: Arc::new(Mutex::new(AppOpsState::new())),
         };
         assert_eq!(ask(&mut node, 1, PACKAGE, permission), CHECKER_HARD_DENIED);
         assert_eq!(ask(&mut node, 3, PACKAGE, op), CHECKER_HARD_DENIED);

@@ -527,6 +527,7 @@ fn real_main() -> Result<ExitCode> {
                 intent,
                 idle_kill_secs,
                 instrumentation: None,
+                shell_runner: None,
             };
             let res = acos_art::launch::launch(&root, &opts)?;
             // In interactive mode stdout carries the line-JSON session protocol;

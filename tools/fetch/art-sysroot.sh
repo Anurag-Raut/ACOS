@@ -43,10 +43,11 @@
 #   --no-shim            skip building the gralloc LD_PRELOAD shim
 #   --no-gles            skip staging the software GL provider
 #   --gles-icd PATH      SwiftShader ICD (`vulkan.pastel.so`) to stage with it;
-#                        default $ACOS_GLES_ICD, else the first known local copy
-#                        (see gles_icd_candidates). Without one the provider is
-#                        not staged and the guest runs GL-less (today's
-#                        behaviour), with a log line saying so.
+#                        default $ACOS_GLES_ICD, else the built file at
+#                        `.cache/swiftshader/vulkan.pastel.so`, else
+#                        `tools/fetch/build-swiftshader-icd.sh` builds it.
+#                        If it cannot be built, the provider is not staged and
+#                        the final summary prints the repair command.
 #   --image REL          system image, relative to $ANDROID_HOME
 #                        (default system-images/android-34/google_apis/x86_64)
 #   --keep-work          keep the ~5 GB intermediates (super.img, system.img)
@@ -65,6 +66,12 @@ BOOT_IMAGE=1
 SHIM=1
 GLES=1
 GLES_ICD="${ACOS_GLES_ICD:-}"
+SWIFTSHADER_CACHE="${ACOS_SWIFTSHADER_CACHE:-$ROOT/.cache/swiftshader}"
+GLES_ICD_BUILT="$SWIFTSHADER_CACHE/vulkan.pastel.so"
+GLES_ICD_PREBUILT_URL=""
+GLES_ICD_PREBUILT_SHA256=""
+GLES_NOT_STAGED=""
+GLES_REPAIR=""
 FORCE=0
 KEEP_WORK=0
 
@@ -503,22 +510,59 @@ fi
 # The ANGLE libs come from the same SDK system image this script already reads
 # (vendor.img, Apache/BSD, x86_64 bionic). The SwiftShader Vulkan ICD is not in
 # that image: ANGLE has no rasteriser of its own and needs an ICD. Take it from
-# --gles-icd / $ACOS_GLES_ICD, else from a local copy if one exists; if neither,
-# stage nothing and say so — the guest then behaves exactly as before.
+# --gles-icd / $ACOS_GLES_ICD, else the built file in `.cache/swiftshader/`,
+# else the optional pinned prebuilt URL, else build it with
+# `tools/fetch/build-swiftshader-icd.sh`. If it is not possible, stage nothing
+# and print the repair command in the final summary.
 #
 # Idempotent: an installed provider whose manifest lists the expected file
 # digests is kept (re-staging is the explicit `tools/probes/art-gles.sh` call).
 GLES_TAG=angle-swiftshader
 GLES_PROVIDER_DIR="$OUT/gles/$GLES_TAG"
 
-gles_icd_candidates() {
-    # Local copies of the Cuttlefish `guest_swiftshader` ICD (see
-    # results/handoff/GLSPIKE2/README.md §4.1: the official AOSP artifact is not
-    # pinned; these are the images this host already has).
-    printf '%s\n' \
-        "${ACOS_GLES_ICD:-}" \
-        "${ACOS_GLES_ICD_DIR:-}/vulkan.pastel.so" \
-        "$HOME/.cache/acvm/mem-r1/img/vulkan.pastel.so"
+download_prebuilt_gles_icd() {
+    [ -n "$GLES_ICD_PREBUILT_URL" ] && [ -n "$GLES_ICD_PREBUILT_SHA256" ] || return 1
+    mkdir -p "$(dirname "$GLES_ICD_BUILT")"
+    local part="$GLES_ICD_BUILT.part"
+    log "downloading prebuilt SwiftShader ICD: $GLES_ICD_PREBUILT_URL"
+    if ! curl -fsSL --retry 3 -o "$part" "$GLES_ICD_PREBUILT_URL"; then
+        rm -f "$part"
+        log "prebuilt SwiftShader ICD download failed"
+        return 1
+    fi
+    if ! printf '%s  %s\n' "$GLES_ICD_PREBUILT_SHA256" "$part" | sha256sum -c - >/dev/null 2>&1; then
+        rm -f "$part"
+        log "prebuilt SwiftShader ICD sha256 mismatch"
+        return 1
+    fi
+    mv "$part" "$GLES_ICD_BUILT"
+}
+
+resolve_gles_icd() {
+    GLES_ICD_RESOLVED=""
+    if [ -n "$GLES_ICD" ]; then
+        if [ -f "$GLES_ICD" ]; then
+            GLES_ICD_RESOLVED="$GLES_ICD"
+            return 0
+        fi
+        log "warning: --gles-icd / ACOS_GLES_ICD not found: $GLES_ICD"
+    fi
+    if [ -f "$GLES_ICD_BUILT" ]; then
+        GLES_ICD_RESOLVED="$GLES_ICD_BUILT"
+        return 0
+    fi
+    if download_prebuilt_gles_icd && [ -f "$GLES_ICD_BUILT" ]; then
+        GLES_ICD_RESOLVED="$GLES_ICD_BUILT"
+        return 0
+    fi
+    log "SwiftShader ICD not found; building it with tools/fetch/build-swiftshader-icd.sh"
+    if "$ROOT/tools/fetch/build-swiftshader-icd.sh" 2>&1 | sed 's/^/    /'; then
+        if [ -f "$GLES_ICD_BUILT" ]; then
+            GLES_ICD_RESOLVED="$GLES_ICD_BUILT"
+            return 0
+        fi
+    fi
+    return 1
 }
 
 stage_gles_provider() {
@@ -530,19 +574,17 @@ stage_gles_provider() {
     local vendor_img="$SDK/$IMAGE_REL/vendor.img"
     if [ ! -f "$vendor_img" ]; then
         log "GL provider not staged: no $vendor_img (the SDK system image is missing)"
+        GLES_NOT_STAGED="the Android SDK system image is missing ($vendor_img)"
+        GLES_REPAIR="install $IMAGE_REL under $SDK, then run: tools/fetch/art-sysroot.sh --out $OUT"
         return 0
     fi
-    local icd=""
-    local cand
-    while read -r cand; do
-        [ -n "$cand" ] || continue
-        if [ -f "$cand" ]; then icd="$cand"; break; fi
-    done < <(gles_icd_candidates)
-    if [ -z "$icd" ]; then
-        log "GL provider not staged: no SwiftShader ICD (pass --gles-icd PATH, or set ACOS_GLES_ICD)"
-        log "  the guest then runs without GL, exactly as before (ACOS_GUEST_GLES=off behaviour)"
+    if ! resolve_gles_icd; then
+        log "GL provider not staged: no SwiftShader ICD and it could not be built"
+        GLES_NOT_STAGED="the SwiftShader ICD could not be built"
+        GLES_REPAIR="install the missing tools listed above, then run: tools/fetch/build-swiftshader-icd.sh && tools/fetch/art-sysroot.sh --out $OUT"
         return 0
     fi
+    local icd="$GLES_ICD_RESOLVED"
     log "staging the software GL provider: $GLES_TAG (ICD $icd)"
     "$ROOT/tools/probes/art-gles.sh" \
         --sysroot "$OUT" \
@@ -551,7 +593,7 @@ stage_gles_provider() {
         --vulkan-icd "$icd" \
         --vulkan-tag pastel \
         --from-emulator-vendor "$vendor_img" \
-        --provider "ANGLE (Vulkan backend) on SwiftShader's CPU Vulkan ICD ('pastel', Cuttlefish guest_swiftshader)" \
+        --provider "ANGLE (Vulkan backend) on SwiftShader's CPU Vulkan ICD ('pastel', built from pinned SwiftShader)" \
         --version "ANGLE 2.1.24303 (API-34 SDK system image, $(stat -c %y "$vendor_img" | cut -d' ' -f1)) + SwiftShader ICD" \
         --licence "BSD-3-Clause (ANGLE), Apache-2.0 (SwiftShader)" \
         --source "$IMAGE_REL/vendor.img (ANGLE) + $icd (SwiftShader ICD)" \
@@ -590,4 +632,8 @@ log "writing MANIFEST.txt"
 } >"$OUT/READY"
 
 log "done: $OUT ($(du -sh --exclude=.work "$OUT" | cut -f1))"
+if [ -n "$GLES_NOT_STAGED" ]; then
+    log "GL provider not staged: $GLES_NOT_STAGED"
+    log "repair: $GLES_REPAIR"
+fi
 log "next: cargo run -p acos-art -- run --sysroot $OUT --dex <classes.dex> --class Main"

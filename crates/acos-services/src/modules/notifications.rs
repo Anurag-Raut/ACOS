@@ -928,6 +928,7 @@ impl ServiceObject for NotificationsService {
                             verdict.dropped_by,
                         );
                         event_deliveries.extend(verdict.delivery);
+                        event_deliveries.extend(verdict.automation);
                     }
                 }
                 Vec::new()
@@ -1174,8 +1175,11 @@ impl Module for NotificationsModule {
         // answers the senders to fire.
         if let Some(atms) = host.atms() {
             let sink_store = Arc::clone(&store);
-            atms.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            let mut guard = atms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.ams.notification_store = Some(Arc::clone(&store));
+            guard
                 .system_ui_result_sink
                 .set(Arc::new(move |facts: &crate::ams::IntentFacts| {
                     shade_result_fires(&sink_store, facts)
@@ -1221,10 +1225,11 @@ impl Module for NotificationsModule {
         // the module's state, and core's recorder answers again. The shade's
         // result seam goes with it (ADR-0029: no registration left behind).
         if let Some(atms) = host.atms() {
-            atms.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .system_ui_result_sink
-                .clear();
+            let mut guard = atms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.ams.notification_store = None;
+            guard.system_ui_result_sink.clear();
         }
         if let Some(statusbar) = host.statusbar_state() {
             statusbar

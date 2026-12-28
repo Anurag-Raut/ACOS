@@ -437,7 +437,9 @@ pub fn status(sysroot: &Path) -> Result<Status> {
             default: true,
             detail: format!(
                 "{DEFAULT_PROVIDER} is not installed at {} (stage it with \
-                 `tools/probes/art-gles.sh`, or the image build)",
+                 `tools/fetch/art-sysroot.sh`, which builds the SwiftShader ICD with \
+                 `tools/fetch/build-swiftshader-icd.sh`; or stage a provider with \
+                 `tools/probes/art-gles.sh`)",
                 dir.display()
             ),
         });

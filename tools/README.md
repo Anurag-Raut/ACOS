@@ -8,7 +8,7 @@ Scripts live in a topic folder, never loose in `tools/` (only this README does;
 | Folder | What lives there |
 |---|---|
 | `build/` | fixture, app, Flutter, RN, arm64 and WebView-provider builds; generators (`gen-*.py`); `apk_append.py` |
-| `fetch/` | one-time downloads/extracts: AOSP reference, bionic sysroot, qemu, boot classpath |
+| `fetch/` | one-time downloads/extracts: AOSP reference, bionic sysroot, qemu, boot classpath, SwiftShader ICD build |
 | `gms/` | opt-in microG APK fetcher (`fetch-microg.sh`) |
 | `guard/` | `guarded.sh` (mandatory host memory/wall-clock wrapper) and `ramguard.sh` |
 | `dev/` | developer environment: `agent-env.sh`, `q` (quiet cargo wrapper), `gen-code-map.py` (crate/symbol index), `link-worktree-prereqs.sh`, `check-tree-clean.sh` |
@@ -126,6 +126,7 @@ python3 tools/tests/test-workability.py
 | `tools/build/make-large-apk.py` | Builds the signed ~100 MiB padded copy of `counter.apk` (`fixtures/build/apps/counter-large.apk`, never committed) for `run-metrics.py --arm large-apk`. |
 | `tools/build/hwui-abi-row.py` | Prints the private `libhwui` functions of one image as a table row for `crates/acos-art/shim/window_replay.c`; `--check` compares a library with the table. |
 | `tools/build/build-compose-layer-probe.sh` | Builds the `compose-layer-probe` fixture with Compose 1.7.8 and 1.9.0. Downloads 8 MB of libraries at the first run and checks their SHA-256. |
+| `tools/build/build-compose-instrumented.sh` | Builds the `compose-instrumented` app and androidTest APKs (Compose 1.7.8, Kotlin 2.0.21, AndroidX Test, Compose test) without Gradle. Downloads and SHA-256 checks 66 library files and 7 Kotlin toolchain jars at the first run. |
 | `tools/bench/test_run_metrics.py` | Unit tests for the unified runner, the large-APK and first-launch arms, module manifest and sample validation and the live module sampler. Use it as the measurement gate for MA and MG8. |
 | `tools/bench/test_metrics_truth.py` | Unit tests for metrics truth, warm sampling and baseline rendering. |
 | `tools/bench/metrics_compare.py` | Compares two report JSONs with statistical and practical thresholds into four states (`PASS`, `WARN`, `REGRESSION`, `INCONCLUSIVE`), exit codes 0/0/1/2. |

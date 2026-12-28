@@ -1320,19 +1320,12 @@ impl SurfaceState {
         layers.into_iter().nth(replaced)
     }
 
-    /// The newest UI layer from `replaced` on that already holds a buffer.
+    /// The newest UI layer of the window that already holds a buffer.
     #[must_use]
-    pub fn window_surface_drawn_layer(
-        &self,
-        root: BinderId,
-        replaced: usize,
-    ) -> Option<&LayerRecord> {
+    pub fn window_surface_drawn_layer(&self, root: BinderId) -> Option<&LayerRecord> {
         let mut layers: Vec<_> = self.window_ui_layers(root).collect();
         layers.sort_by_key(|layer| std::cmp::Reverse(layer.layer_id));
-        layers
-            .into_iter()
-            .skip(replaced)
-            .find(|layer| layer.latest.is_some())
+        layers.into_iter().find(|layer| layer.latest.is_some())
     }
 
     /// C1's monotonic buffer store counter (0 = no frame has landed yet).
@@ -1407,6 +1400,44 @@ impl SurfaceState {
                 None
             }
         }
+    }
+
+    /// Capture the newest visible buffer of `root` or one of its descendants.
+    ///
+    /// A window's `SurfaceControl` usually has no buffer of its own: the BLAST
+    /// child layer it parents holds the drawn pixels.
+    pub fn capture_window_layer(
+        &self,
+        root: BinderId,
+    ) -> Result<FrameCapture, CompositeError> {
+        let mut queue = vec![root.0];
+        let mut seen = std::collections::HashSet::new();
+        let mut chosen: Option<&LayerRecord> = None;
+        let mut index = 0;
+        while index < queue.len() && seen.len() < MAX_COMPOSITE_LAYERS {
+            let handle = queue[index];
+            index += 1;
+            if !seen.insert(handle) {
+                continue;
+            }
+            let Some(record) = self.layers.get(&handle) else {
+                continue;
+            };
+            for child in self.layers.values() {
+                if child.parent == Some(record.handle) {
+                    queue.push(child.handle.0);
+                }
+            }
+            if record.hidden || record.latest.is_none() {
+                continue;
+            }
+            if chosen.map_or(true, |best| record.latest_generation > best.latest_generation) {
+                chosen = Some(record);
+            }
+        }
+        let record = chosen.ok_or(CompositeError::NoFrame)?;
+        let buffer = record.latest.as_ref().ok_or(CompositeError::NoFrame)?;
+        Self::capture_layer(record, buffer, self.composite_revision)
     }
 
     /// The frame the app shows: **every visible layer in z-order**, composited.
@@ -1955,6 +1986,44 @@ impl SurfaceState {
                 break;
             }
             current = next;
+        }
+        false
+    }
+
+    /// `true` when `root`, an ancestor, or a descendant layer is a visible
+    /// `FLAG_SECURE` window layer.
+    #[must_use]
+    pub fn layer_is_secure(&self, root: BinderId) -> bool {
+        let secure = |record: &LayerRecord| {
+            record.placement.is_some_and(|placement| placement.secure) && !record.hidden
+        };
+        let mut current = Some(root);
+        for _ in 0..8 {
+            let Some(record) = current.and_then(|handle| self.layers.get(&handle.0)) else {
+                break;
+            };
+            if secure(record) {
+                return true;
+            }
+            current = record.parent;
+        }
+        let mut queue = vec![root.0];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(handle) = queue.pop() {
+            if !seen.insert(handle) {
+                continue;
+            }
+            let Some(record) = self.layers.get(&handle) else {
+                continue;
+            };
+            if secure(record) {
+                return true;
+            }
+            for child in self.layers.values() {
+                if child.parent == Some(record.handle) {
+                    queue.push(child.handle.0);
+                }
+            }
         }
         false
     }

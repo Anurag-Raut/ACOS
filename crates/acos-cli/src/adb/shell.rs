@@ -8,9 +8,11 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use acos_services::shell::ShellIo;
+
 use super::wire::Stream;
-use super::{am, files, logcat, package, Device};
-use crate::engine::serve::{GuestView, ServeEngine, NO_APP};
+use super::{am, files, logcat, package, AdbBackend, Device};
+use crate::engine::serve::{GuestView, NO_APP};
 
 /// What one command printed.
 #[derive(Default)]
@@ -53,9 +55,9 @@ impl From<Result<Output, String>> for Output {
 /// One running `adb shell` command line.
 pub(super) struct Shell<'a> {
     pub(super) device: &'a Arc<Device>,
-    pub(super) engine: Arc<ServeEngine>,
+    pub(super) engine: Arc<dyn AdbBackend>,
     /// For a command that reads standard input or prints while it runs.
-    pub(super) io: &'a mut Stream,
+    pub(super) io: &'a mut dyn ShellIo,
     /// The output goes to a filter, so the command must end and must not write to
     /// `io` itself.
     pub(super) piped: bool,
@@ -123,7 +125,16 @@ fn unsupported(command: &str, args: &[&str]) -> Output {
 
 /// Run a whole command line and return its exit code.
 pub(super) fn run(line: &str, device: &Arc<Device>, io: &mut Stream) -> io::Result<u8> {
-    let engine = match device.engine() {
+    run_shell_command(device, line, io)
+}
+
+/// Run one command line against the device's backend.
+pub(crate) fn run_shell_command(
+    device: &Arc<Device>,
+    line: &str,
+    io: &mut dyn ShellIo,
+) -> io::Result<u8> {
+    let engine = match device.backend() {
         Ok(engine) => engine,
         Err(error) => {
             io.stderr(format!("acos: {error}\n").as_bytes())?;
@@ -206,7 +217,14 @@ fn run_one(words: &[String], shell: &mut Shell<'_>) -> Output {
     }
     match COMMANDS.iter().find(|(command, _)| *command == name) {
         Some((_, handler)) => handler(shell, args),
-        None => unsupported(name, args),
+        None => {
+            let line = std::iter::once(name)
+                .chain(args.iter().copied())
+                .collect::<Vec<_>>()
+                .join(" ");
+            shell.device.record_unknown_shell_command(&line);
+            unsupported(name, args)
+        }
     }
 }
 
@@ -476,9 +494,256 @@ fn cmd(shell: &mut Shell<'_>, args: &[&str]) -> Output {
         ["activity", rest @ ..] => am::am(shell, rest),
         ["window", rest @ ..] => wm(shell, rest),
         ["settings", rest @ ..] => settings(shell, rest),
+        ["appops", rest @ ..] => appops(shell, rest),
         ["input", rest @ ..] => input(shell, rest),
         ["uimode", "night", rest @ ..] => night_mode(shell, rest),
         _ => unsupported("cmd", args),
+    }
+}
+
+fn appops(shell: &mut Shell<'_>, args: &[&str]) -> Output {
+    let parse_user = |word: &str| -> Option<i32> {
+        match word {
+            "all" => Some(-1),
+            "current" | "cur" => Some(-2),
+            other => other.parse::<i32>().ok(),
+        }
+    };
+    let parse_op = |word: &str| -> Option<i32> {
+        acos_services::declared::appops_op_code(word)
+    };
+    let run = |shell: &mut Shell<'_>, request: serde_json::Value| -> Result<serde_json::Value, String> {
+        let id = shell.session_id();
+        let reply = shell.engine.service_op(&id, request)?;
+        if reply.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
+            return Err(reply
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("appops failed")
+                .to_string());
+        }
+        Ok(reply)
+    };
+    match args.split_first() {
+        Some((&"set", rest)) => {
+            let mut i = 0;
+            let mut user = -2;
+            let mut uid_mode = false;
+            while i < rest.len() {
+                match rest[i] {
+                    "--user" if i + 1 < rest.len() => {
+                        let Some(parsed) = parse_user(rest[i + 1]) else {
+                            return Output::fail(format!("Error: bad user {}", rest[i + 1]));
+                        };
+                        user = parsed;
+                        i += 2;
+                    }
+                    "--uid" => {
+                        uid_mode = true;
+                        i += 1;
+                    }
+                    _ => break,
+                }
+            }
+            let rest = &rest[i..];
+            let (target, op_word, mode_word) = match rest {
+                [target, op, mode] => (*target, *op, *mode),
+                _ => return Output::fail("Error: Package name not specified."),
+            };
+            let Some(op) = parse_op(op_word) else {
+                return Output::fail(format!("Error: Unknown operation string: {op_word}"));
+            };
+            let Some(mode) = acos_services::declared::appops_mode_code(mode_word) else {
+                return Output::fail(format!("Error: Bad mode: {mode_word}"));
+            };
+            if user != -2 && user != 0 {
+                return Output::fail(format!("Error: bad user {user}"));
+            }
+            run(
+                shell,
+                json!({
+                    "op": "shell_appops", "action": "set", "target": target,
+                    "uid_mode": uid_mode, "code": op, "mode": mode,
+                }),
+            )
+            .map(|_| Output::default())
+            .unwrap_or_else(Output::fail)
+        }
+        Some((&"get", rest)) => {
+            let mut i = 0;
+            let mut user = -2;
+            while i < rest.len() {
+                match rest[i] {
+                    "--user" if i + 1 < rest.len() => {
+                        let Some(parsed) = parse_user(rest[i + 1]) else {
+                            return Output::fail(format!("Error: bad user {}", rest[i + 1]));
+                        };
+                        user = parsed;
+                        i += 2;
+                    }
+                    "--attribution" | "--attributionTag" if i + 1 < rest.len() => i += 2,
+                    _ => break,
+                }
+            }
+            let rest = &rest[i..];
+            let (target, op) = match rest {
+                [target] => (*target, None),
+                [target, op_word] => {
+                    let Some(op) = parse_op(op_word) else {
+                        return Output::fail(format!("Error: Unknown operation string: {op_word}"));
+                    };
+                    (*target, Some(op))
+                }
+                _ => return Output::fail("Error: Package name not specified."),
+            };
+            if user != -2 && user != 0 {
+                return Output::fail(format!("Error: bad user {user}"));
+            }
+            let reply = match run(
+                shell,
+                json!({
+                    "op": "shell_appops", "action": "get", "target": target, "code": op,
+                }),
+            ) {
+                Ok(reply) => reply,
+                Err(error) => return Output::fail(error),
+            };
+            let ops = reply["ops"].as_array().cloned().unwrap_or_default();
+            if ops.is_empty() {
+                let mut text = "No operations.\n".to_string();
+                if let Some(op) = op {
+                    if let Some(default) = acos_services::declared::appops_default_mode(op) {
+                        text.push_str(&format!(
+                            "Default mode: {}\n",
+                            acos_services::declared::appops_mode_name(default)
+                        ));
+                    }
+                }
+                return Output::ok(text);
+            }
+            let mut text = String::new();
+            for package_ops in ops {
+                if package_ops["package"].is_null() {
+                    text.push_str("Uid mode: ");
+                }
+                for entry in package_ops["entries"].as_array().into_iter().flatten() {
+                    let op = entry["op"].as_i64().unwrap_or(0) as i32;
+                    let mode = entry["mode"].as_i64().unwrap_or(0) as i32;
+                    text.push_str(&format!(
+                        "{}: {}\n",
+                        acos_services::declared::appops_op_name(op),
+                        acos_services::declared::appops_mode_name(mode)
+                    ));
+                }
+            }
+            Output::ok(text)
+        }
+        Some((&"query-op", rest)) => {
+            let mut i = 0;
+            let mut user = -2;
+            while i < rest.len() {
+                if rest[i] == "--user" && i + 1 < rest.len() {
+                    let Some(parsed) = parse_user(rest[i + 1]) else {
+                        return Output::fail(format!("Error: bad user {}", rest[i + 1]));
+                    };
+                    user = parsed;
+                    i += 2;
+                } else {
+                    break;
+                }
+            }
+            let rest = &rest[i..];
+            let (op_word, mode) = match rest {
+                [op_word] => (*op_word, acos_services::declared::MODE_IGNORED),
+                [op_word, mode_word] => {
+                    let Some(mode) = acos_services::declared::appops_mode_code(mode_word) else {
+                        return Output::fail(format!("Error: Bad mode: {mode_word}"));
+                    };
+                    (*op_word, mode)
+                }
+                _ => return Output::fail("Error: Operation not specified."),
+            };
+            let Some(op) = parse_op(op_word) else {
+                return Output::fail(format!("Error: Unknown operation string: {op_word}"));
+            };
+            if user != -2 && user != 0 {
+                return Output::fail(format!("Error: bad user {user}"));
+            }
+            let reply = match run(
+                shell,
+                json!({ "op": "shell_appops", "action": "query-op", "code": op }),
+            ) {
+                Ok(reply) => reply,
+                Err(error) => return Output::fail(error),
+            };
+            let mut text = String::new();
+            let mut matched = false;
+            for package_ops in reply["ops"].as_array().into_iter().flatten() {
+                let has_match = package_ops["entries"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|entry| {
+                        entry["op"].as_i64() == Some(i64::from(op))
+                            && entry["mode"].as_i64() == Some(i64::from(mode))
+                    });
+                if has_match {
+                    matched = true;
+                    if let Some(package) = package_ops["package"].as_str() {
+                        text.push_str(package);
+                        text.push('\n');
+                    }
+                }
+            }
+            if !matched {
+                return Output::ok("No operations.\n".to_string());
+            }
+            Output::ok(text)
+        }
+        Some((&"reset", rest)) => {
+            let mut i = 0;
+            let mut user = -2;
+            let mut package = None;
+            while i < rest.len() {
+                if rest[i] == "--user" && i + 1 < rest.len() {
+                    let Some(parsed) = parse_user(rest[i + 1]) else {
+                        return Output::fail(format!("Error: bad user {}", rest[i + 1]));
+                    };
+                    user = parsed;
+                    i += 2;
+                } else if package.is_none() {
+                    package = Some(rest[i]);
+                    i += 1;
+                } else {
+                    return Output::fail(format!("Error: Unsupported argument: {}", rest[i]));
+                }
+            }
+            if run(
+                shell,
+                json!({
+                    "op": "shell_appops", "action": "reset", "user": user, "package": package,
+                }),
+            )
+            .is_err()
+            {
+                return Output::fail("Error: reset failed");
+            }
+            let mut text = "Reset all modes for: ".to_string();
+            if user == -1 {
+                text.push_str("all users");
+            } else {
+                text.push_str(&format!("user {}", user.max(0)));
+            }
+            text.push_str(", ");
+            match package {
+                Some(package) => {
+                    text.push_str(&format!("package {package}\n"));
+                }
+                None => text.push_str("all packages\n"),
+            }
+            Output::ok(text)
+        }
+        _ => unsupported("appops", args),
     }
 }
 
@@ -490,9 +755,7 @@ fn night_mode(shell: &mut Shell<'_>, args: &[&str]) -> Output {
     };
     shell
         .engine
-        .with_guest(&shell.session_id(), |session| {
-            session.ctl("ui", "set_theme", json!({"theme": theme}))
-        })
+        .ctl(&shell.session_id(), "ui", "set_theme", json!({"theme": theme}))
         .map(|_| Output::ok(format!("Night mode: {}\n", args[0])))
         .into()
 }
@@ -547,7 +810,7 @@ fn input(shell: &mut Shell<'_>, args: &[&str]) -> Output {
             let text = words.join(" ").replace("%s", " ");
             shell
                 .engine
-                .with_guest(&shell.session_id(), |session| session.panel_text(&text))
+                .panel_text(&shell.session_id(), &text)
                 .map(|()| Output::default())
                 .into()
         }
@@ -562,35 +825,33 @@ fn input(shell: &mut Shell<'_>, args: &[&str]) -> Output {
 /// every event; one that no window takes is an error.
 fn touch(shell: &Shell<'_>, from: (f32, f32), to: (f32, f32), duration_ms: u64) -> Output {
     use acos_services::input_channel::monotonic_nanos;
-    shell
-        .engine
-        .with_guest(&shell.session_id(), |session| {
-            let down = monotonic_nanos();
-            let mut send = |action, time, at: (f32, f32)| {
-                session.panel_touch_with_opts(action, down, time, &[(0, at.0, at.1)], None, None)
-            };
-            send(TOUCH_DOWN, down, from)?;
-            let total = duration_ms as f32 * 1e6;
-            while duration_ms > 0 {
-                std::thread::sleep(Duration::from_millis(duration_ms.min(16)));
-                let now = monotonic_nanos();
-                let part = (now - down) as f32 / total;
-                if part >= 1.0 {
-                    break;
-                }
-                let at = (from.0 + (to.0 - from.0) * part, from.1 + (to.1 - from.1) * part);
-                if let Err(error) = send(TOUCH_MOVE, now, at) {
-                    let _ = send(TOUCH_UP, monotonic_nanos(), at);
-                    return Err(error);
-                }
+    let id = shell.session_id();
+    let down = monotonic_nanos();
+    let mut send = |action, time, at: (f32, f32)| {
+        shell.engine.panel_touch(&id, action, down, time, &[(0, at.0, at.1)], None, None)
+    };
+    let result = (|| {
+        send(TOUCH_DOWN, down, from)?;
+        let total = duration_ms as f32 * 1e6;
+        while duration_ms > 0 {
+            std::thread::sleep(Duration::from_millis(duration_ms.min(16)));
+            let now = monotonic_nanos();
+            let part = (now - down) as f32 / total;
+            if part >= 1.0 {
+                break;
             }
-            if duration_ms > 0 {
-                send(TOUCH_MOVE, monotonic_nanos(), to)?;
+            let at = (from.0 + (to.0 - from.0) * part, from.1 + (to.1 - from.1) * part);
+            if let Err(error) = send(TOUCH_MOVE, now, at) {
+                let _ = send(TOUCH_UP, monotonic_nanos(), at);
+                return Err(error);
             }
-            send(TOUCH_UP, monotonic_nanos(), to)
-        })
-        .map(|()| Output::default())
-        .into()
+        }
+        if duration_ms > 0 {
+            send(TOUCH_MOVE, monotonic_nanos(), to)?;
+        }
+        send(TOUCH_UP, monotonic_nanos(), to)
+    })();
+    result.map(|()| Output::default()).into()
 }
 
 fn keyevent(shell: &Shell<'_>, keys: &[&str]) -> Output {
@@ -604,17 +865,16 @@ fn keyevent(shell: &Shell<'_>, keys: &[&str]) -> Output {
             None => return Output::fail(format!("Error: Unknown keycode: {key}")),
         }
     }
-    shell
-        .engine
-        .with_guest(&shell.session_id(), |session| {
-            for code in codes {
-                if code != KEYCODE_WAKEUP {
-                    session.panel_key(code, "press", 0, 0, None)?;
-                }
+    let id = shell.session_id();
+    let result = (|| {
+        for code in codes {
+            if code != KEYCODE_WAKEUP {
+                shell.engine.panel_key(&id, code, "press", 0, 0, None)?;
             }
-            Ok(Output::default())
-        })
-        .into()
+        }
+        Ok::<(), String>(())
+    })();
+    result.map(|()| Output::default()).into()
 }
 
 /// A decimal key code, `KEYCODE_BACK` or `BACK`.
@@ -647,16 +907,13 @@ fn keycode(name: &str) -> Option<i32> {
 
 fn wm(shell: &mut Shell<'_>, args: &[&str]) -> Output {
     let set_density = |shell: &Shell<'_>, density: u32| {
-        shell
-            .engine
-            .with_guest(&shell.session_id(), |session| session.set_density(density))
-            .map(|_| ())
+        shell.engine.set_density(&shell.session_id(), density)
     };
     let result = match args {
-        ["size"] => shell.guest().map(|guest| {
+        ["size"] | ["size", "-d", "0"] | ["size", "--display", "0"] => shell.guest().map(|guest| {
             Output::ok(format!("Physical size: {}x{}\n", guest.natural.0, guest.natural.1))
         }),
-        ["density"] => shell.guest().map(|guest| {
+        ["density"] | ["density", "-d", "0"] | ["density", "--display", "0"] => shell.guest().map(|guest| {
             let physical = shell.device.state().density_before(&guest.token);
             Output::ok(match physical {
                 Some(physical) if physical != guest.density => {
@@ -711,13 +968,18 @@ fn settings(shell: &mut Shell<'_>, args: &[&str]) -> Output {
     if namespace == "global" && ANIMATION_SCALES.contains(&key) {
         return animation_scale(shell, value);
     }
-    let result = shell.engine.with_guest(&shell.session_id(), |session| {
+    let id = shell.session_id();
+    let result = (|| {
         let mut ask = |verb: &str, namespace: &str, key: &str, value: Option<&str>| {
-            session
-                .service_op(json!({
-                    "op": "shell_settings", "verb": verb, "namespace": namespace,
-                    "key": key, "value": value,
-                }))
+            shell
+                .engine
+                .service_op(
+                    &id,
+                    json!({
+                        "op": "shell_settings", "verb": verb, "namespace": namespace,
+                        "key": key, "value": value,
+                    }),
+                )
                 .map(|reply| reply["value"].as_str().map(str::to_string))
         };
         let answer = ask(verb, namespace, key, value)?;
@@ -725,12 +987,12 @@ fn settings(shell: &mut Shell<'_>, args: &[&str]) -> Output {
             && ask("get", "system", "accelerometer_rotation", None)?.as_deref() != Some("1");
         match value.and_then(|value| value.parse::<u16>().ok()) {
             Some(quarter @ 0..=3) if rotation => {
-                session.ctl("ui", "rotate", json!({"rotation": quarter * 90}))?;
+                shell.engine.ctl(&id, "ui", "rotate", json!({"rotation": quarter * 90}))?;
             }
             _ => {}
         }
         Ok(answer)
-    });
+    })();
     result
         .map(|answer| match (verb, answer) {
             ("get", answer) => Output::ok(format!("{}\n", answer.as_deref().unwrap_or("null"))),
@@ -770,9 +1032,7 @@ fn screencap(shell: &mut Shell<'_>, args: &[&str]) -> Output {
         [path] if path.ends_with(".png") => Some(*path),
         _ => return Output::fail("acos: screencap supports `-p` and a `.png` path"),
     };
-    let png = shell
-        .engine
-        .with_guest(&shell.session_id(), |session| session.screenshot_png_bytes());
+    let png = shell.engine.screenshot_png(&shell.session_id());
     match (png, path) {
         (Ok(png), None) => Output::ok(png),
         (Ok(png), Some(path)) => {
@@ -788,10 +1048,7 @@ fn uiautomator(shell: &mut Shell<'_>, args: &[&str]) -> Output {
         ["dump", path] | ["dump", "--compressed", path] => path,
         _ => return unsupported("uiautomator", args),
     };
-    let dump = shell.engine.with_guest(&shell.session_id(), |session| {
-        let tree = session.tree_with_settle_pixels("fast", false)?;
-        Ok((tree, session.rotation(), session.package().to_string()))
-    });
+    let dump = shell.engine.tree(&shell.session_id(), "fast", false);
     let (tree, rotation, package) = match dump {
         Ok(dump) => dump,
         Err(error) => return Output::fail(format!("ERROR: {error}")),
@@ -897,9 +1154,9 @@ type Stack = Vec<(i64, Vec<String>)>;
 
 /// Every task's live components, front task and top activity first.
 fn activity_stack(shell: &Shell<'_>) -> Result<Stack, String> {
-    let reply = shell.engine.with_guest(&shell.session_id(), |session| {
-        session.service_op(json!({"op": "activity_stack"}))
-    })?;
+    let reply = shell
+        .engine
+        .service_op(&shell.session_id(), json!({"op": "activity_stack"}))?;
     let rows = |value: &Value| value.as_array().cloned().unwrap_or_default();
     Ok(rows(&reply["tasks"])
         .iter()

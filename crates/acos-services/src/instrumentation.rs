@@ -15,8 +15,8 @@ use acos_parcel::{BinderId, Parcel};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, ServiceError};
-use crate::exception::{write_exception, write_no_exception, EX_UNSUPPORTED_OPERATION};
-use crate::host::{CallResult, PendingDelivery, ServiceObject};
+use crate::exception::write_no_exception;
+use crate::host::{CallResult, ServiceObject};
 use crate::input_channel::{
     KeyEvent, MotionEvent, Pointer, PointerCoords, PointerProperties, Transform,
     ACTION_CANCEL, ACTION_DOWN, ACTION_MOVE, ACTION_UP, MAX_AXES, MAX_POINTERS,
@@ -26,18 +26,6 @@ use crate::value::{Bundle, DynamicValue, Value};
 
 /// `android.app.IInstrumentationWatcher`.
 pub const WATCHER_DESCRIPTOR: &str = "android.app.IInstrumentationWatcher";
-/// `android.app.IUiAutomationConnection`.
-pub const UI_AUTOMATION_DESCRIPTOR: &str = "android.app.IUiAutomationConnection";
-/// The text a test sees when it asks for `UiAutomation`.
-pub const UI_AUTOMATION_REFUSAL: &str = "UNSUPPORTED_ANDROID_API: ACOS has no UiAutomation \
-     implementation for instrumented tests. Missing: accessibility tree and events for the test \
-     process, takeScreenshot, executeShellCommand, setRotation, grantRuntimePermission. \
-     Espresso, ActivityScenario and Instrumentation input work without it.";
-/// `IAccessibilityServiceClient` descriptor used by the `IUiAutomationConnection` handshake.
-const ACCESSIBILITY_SERVICE_CLIENT: &str =
-    "android.accessibilityservice.IAccessibilityServiceClient";
-/// Connection id ACOS gives the refused UiAutomation connection.
-pub const UI_AUTOMATION_CONNECTION_ID: i32 = 0x7A11_0001;
 
 /// `Activity.RESULT_OK`: the code a runner that completed reports.
 pub const RESULT_OK: i32 = -1;
@@ -696,132 +684,6 @@ impl ServiceObject for Watcher {
     }
 }
 
-/// The `IAccessibilityServiceConnection` node behind the refused `UiAutomation`.
-#[derive(Debug)]
-pub struct RefusedUiAutomationConnection;
-
-impl ServiceObject for RefusedUiAutomationConnection {
-    fn call(
-        &mut self,
-        interface: &str,
-        method: &acos_aidl::MethodInfo,
-        _args: &[Value],
-    ) -> Result<CallResult> {
-        Err(ServiceError::UnsupportedAndroidApi {
-            interface: interface.to_string(),
-            code: method.code,
-            method: method.name.clone(),
-        })
-    }
-
-    fn raw_transact(
-        &mut self,
-        _interface: &str,
-        code: u32,
-        data: &mut Parcel,
-        reply: &mut Parcel,
-    ) -> Result<bool> {
-        reply.reset();
-        if code == 2 {
-            let _tag = data.read_string16()?;
-            write_no_exception(reply);
-            return Ok(true);
-        }
-        write_exception(reply, EX_UNSUPPORTED_OPERATION, UI_AUTOMATION_REFUSAL)?;
-        Ok(true)
-    }
-}
-
-/// The `IUiAutomationConnection` node: `connect` completes the framework
-/// handshake with a refusing accessibility connection, and every capability
-/// transaction fails with a clear reason.
-#[derive(Debug)]
-pub struct RefusedUiAutomation {
-    connection: BinderId,
-    pending: Vec<PendingDelivery>,
-}
-
-impl RefusedUiAutomation {
-    /// Create the node with the `IAccessibilityServiceConnection` binder that
-    /// `connect` hands to the framework client.
-    #[must_use]
-    pub fn new(connection: BinderId) -> Self {
-        Self {
-            connection,
-            pending: Vec::new(),
-        }
-    }
-
-    fn init_delivery(&self, client: BinderId) -> PendingDelivery {
-        let mut data = Parcel::new();
-        data.write_interface_token(ACCESSIBILITY_SERVICE_CLIENT)
-            .expect("parcel write");
-        data.write_strong_binder(self.connection);
-        data.write_int32(UI_AUTOMATION_CONNECTION_ID);
-        data.write_strong_binder_opt(None);
-        PendingDelivery {
-            target: client,
-            interface: ACCESSIBILITY_SERVICE_CLIENT.to_string(),
-            code: 1,
-            method: "init".into(),
-            data,
-        }
-    }
-}
-
-impl ServiceObject for RefusedUiAutomation {
-    fn call(
-        &mut self,
-        interface: &str,
-        method: &acos_aidl::MethodInfo,
-        _args: &[Value],
-    ) -> Result<CallResult> {
-        Err(ServiceError::UnsupportedAndroidApi {
-            interface: interface.to_string(),
-            code: method.code,
-            method: method.name.clone(),
-        })
-    }
-
-    fn raw_transact(
-        &mut self,
-        _interface: &str,
-        code: u32,
-        data: &mut Parcel,
-        reply: &mut Parcel,
-    ) -> Result<bool> {
-        reply.reset();
-        match code {
-            1 => {
-                let client = data.read_strong_binder()?;
-                let _flags = data.read_int32()?;
-                if let Some(client) = client {
-                    self.pending.push(self.init_delivery(client));
-                }
-                write_no_exception(reply);
-                Ok(true)
-            }
-            2 => {
-                write_no_exception(reply);
-                Ok(true)
-            }
-            7 | 8 => {
-                write_no_exception(reply);
-                reply.write_int32(0);
-                Ok(true)
-            }
-            _ => {
-                write_exception(reply, EX_UNSUPPORTED_OPERATION, UI_AUTOMATION_REFUSAL)?;
-                Ok(true)
-            }
-        }
-    }
-
-    fn drain_raw_deliveries(&mut self) -> Vec<PendingDelivery> {
-        std::mem::take(&mut self.pending)
-    }
-}
-
 /// One decoded `IInputManager.injectInputEvent[ToTarget]` request.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InjectRequest {
@@ -842,20 +704,12 @@ enum InjectedEvent {
 impl InjectRequest {
     /// Decode the request after the interface token.
     pub fn read(data: &mut Parcel, to_target: bool) -> Result<Self> {
+        let interface = "android.hardware.input.IInputManager";
+        let event = read_injected_event(data, interface, "injectInputEvent")?;
         let bad = |detail: &str| ServiceError::BadRequest {
-            interface: "android.hardware.input.IInputManager".into(),
+            interface: interface.into(),
             method: "injectInputEvent".into(),
             detail: detail.into(),
-        };
-        if data.read_int32()? == 0 {
-            return Err(bad("event must not be null"));
-        }
-        let event = match data.read_int32()? {
-            PARCEL_TOKEN_KEY_EVENT => InjectedEvent::Key(read_key(data)?),
-            PARCEL_TOKEN_MOTION_EVENT => {
-                InjectedEvent::Motion(read_motion(data)?.ok_or_else(|| bad("bad MotionEvent"))?)
-            }
-            _ => return Err(bad("unknown InputEvent token")),
         };
         let mode = data.read_int32()?;
         if !(INJECT_ASYNC..=INJECT_WAIT_FOR_FINISHED).contains(&mode) {
@@ -867,6 +721,51 @@ impl InjectRequest {
             mode,
             target_uid,
         })
+    }
+
+    /// The `(key_code, action)` of a key event, or `None` for a motion event.
+    pub fn key_action(&self) -> Option<(i32, i32)> {
+        match &self.event {
+            InjectedEvent::Key(event) => Some((event.key_code, event.action)),
+            InjectedEvent::Motion(_) => None,
+        }
+    }
+
+    /// Decode `IUiAutomationConnection.injectInputEvent(InputEvent, boolean
+    /// sync, boolean waitForAnimations)`: a typed `InputEvent` followed by two
+    /// booleans.
+    pub fn read_automation(data: &mut Parcel) -> Result<Self> {
+        let interface = "android.app.IUiAutomationConnection";
+        let event = read_injected_event(data, interface, "injectInputEvent")?;
+        let sync = data.read_bool()?;
+        let _wait_for_animations = data.read_bool()?;
+        Ok(Self {
+            event,
+            mode: if sync {
+                INJECT_WAIT_FOR_FINISHED
+            } else {
+                INJECT_ASYNC
+            },
+            target_uid: -1,
+        })
+    }
+}
+
+fn read_injected_event(data: &mut Parcel, interface: &str, method: &str) -> Result<InjectedEvent> {
+    let bad = |detail: &str| ServiceError::BadRequest {
+        interface: interface.into(),
+        method: method.into(),
+        detail: detail.into(),
+    };
+    if data.read_int32()? == 0 {
+        return Err(bad("event must not be null"));
+    }
+    match data.read_int32()? {
+        PARCEL_TOKEN_KEY_EVENT => Ok(InjectedEvent::Key(read_key(data)?)),
+        PARCEL_TOKEN_MOTION_EVENT => Ok(InjectedEvent::Motion(
+            read_motion(data)?.ok_or_else(|| bad("bad MotionEvent"))?,
+        )),
+        _ => Err(bad("unknown InputEvent token")),
     }
 }
 
@@ -1075,6 +974,12 @@ impl Injector {
             self.touched = found;
         }
         found
+    }
+
+    /// `true` when `token` is ready to receive an injected key event.
+    #[must_use]
+    pub fn target_ready(&self, token: BinderId) -> bool {
+        self.input.token_ready(token)
     }
 
     /// Publish `request` on `token` and say when its caller may continue.

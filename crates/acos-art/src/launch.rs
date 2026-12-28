@@ -148,6 +148,9 @@ pub struct LaunchOpts {
     /// The `am instrument` run this launch serves (`until` is
     /// `instrumentation`). `None` creates no node and no guest class.
     pub instrumentation: Option<InstrumentationLaunch>,
+    /// The runner that serves `UiAutomation.executeShellCommand` for this
+    /// instrumentation run.
+    pub shell_runner: Option<acos_services::shell::ShellRunnerHandle>,
 }
 
 /// What [`crate::instrument`] gives to the launch of an instrumented process.
@@ -182,6 +185,7 @@ impl Default for LaunchOpts {
             intent: acos_protocol::LaunchIntent::default(),
             idle_kill_secs: 30,
             instrumentation: None,
+            shell_runner: None,
         }
     }
 }
@@ -1896,8 +1900,10 @@ impl SecondaryPool {
 
     /// Whether a kill request names the session's primary process (tag 0).
     fn targets_primary(&self, package: &str, uid: Option<u32>) -> bool {
-        (!package.is_empty() && package == self.primary_package)
-            || (uid.is_some() && self.primary_uid == uid)
+        if !package.is_empty() {
+            return package == self.primary_package;
+        }
+        uid.is_some() && self.primary_uid == uid
     }
 
     /// Stop every secondary guest whose package or UID matches a permission
@@ -1913,9 +1919,12 @@ impl SecondaryPool {
             .guests
             .iter()
             .filter_map(|(tag, guest)| {
-                let package_match = !package.is_empty() && guest.spec.package == package;
-                let uid_match = uid.is_some() && guest.spec.uid == uid.map(|value| value as i32);
-                (package_match || uid_match).then_some(*tag)
+                let matched = if package.is_empty() {
+                    uid.is_some() && guest.spec.uid == uid.map(|value| value as i32)
+                } else {
+                    guest.spec.package == package
+                };
+                matched.then_some(*tag)
             })
             .collect();
         let mut killed = Vec::new();
@@ -3554,6 +3563,20 @@ pub(crate) fn launch_session(
     let permission_store_for_peer = permission_store.clone();
     let kill_wake = ctx.clone();
     let interactive = std::env::var_os("ACOSLAUNCH_INTERACTIVE").is_some();
+    let shell_serve = opts.instrumentation.is_some() && opts.shell_runner.is_some();
+    let _protocol_silent = if shell_serve {
+        Some(ProtocolSilentGuard(PROTOCOL_SILENT.swap(true, Ordering::AcqRel)))
+    } else {
+        None
+    };
+    if shell_serve {
+        if let Some(runner) = &opts.shell_runner {
+            runner.attach(Arc::new(LauncherShell {
+                ctx: ctx.clone(),
+                timeout: Duration::from_secs(60),
+            }));
+        }
+    }
     // MPROC4 step 3b: the peer thread owns the `ServiceHost`, so it is the one
     // that learns a component needs a process it cannot start itself. The
     // launcher (this thread) owns the processes, so the request crosses over as
@@ -3592,6 +3615,7 @@ pub(crate) fn launch_session(
         .instrumentation
         .as_ref()
         .map(|launch| (launch.run.clone(), live.input.clone()));
+    let shell_runner_for_peer = opts.shell_runner.clone();
     let peer_thread = std::thread::spawn(move || {
         let summary = (|| -> std::io::Result<PeerSummary> {
             // The real ServiceHost, with its package manager pointed at the APK
@@ -3604,7 +3628,7 @@ pub(crate) fn launch_session(
                 peer.set_shared_mounts(mounts);
             }
             if let Some((run, input)) = instrumentation_for_peer {
-                peer.set_instrumentation(run, input);
+                peer.set_instrumentation(run, input, shell_runner_for_peer);
             }
             let mut peer_registry = peer_registry;
             // MPROC2 step 3a + ADR-0029 item 4 in one loop: the session serves N
@@ -4718,7 +4742,7 @@ pub(crate) fn launch_session(
     if std::env::var_os("ACOSLAUNCH_HOLD_MS").is_none() {
         // Interactive sessions keep the real looper alive and publish a live
         // view-tree sample instead of quitting after `activity-resumed`.
-        if interactive {
+        if interactive || shell_serve {
             sb.env("ACOSLAUNCH_LIVE_PROBE", "1");
         }
     }
@@ -4727,7 +4751,7 @@ pub(crate) fn launch_session(
         // A hold is the one-shot diagnostic mode; the live probe is the
         // interactive one. The guest checks the probe first, so they cannot
         // conflict even if both are set.
-        if interactive {
+        if interactive || shell_serve {
             sb.env("ACOSLAUNCH_LIVE_PROBE", "1");
         }
     }
@@ -4871,7 +4895,7 @@ pub(crate) fn launch_session(
                 });
             }
             c.process_group(0);
-            if std::env::var_os("ACOSLAUNCH_INTERACTIVE").is_some() {
+            if std::env::var_os("ACOSLAUNCH_INTERACTIVE").is_some() || shell_serve {
                 c.stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped());
@@ -4932,7 +4956,7 @@ pub(crate) fn launch_session(
     // the second process's window and its log/probe lines looked absent.
     let probe_state = Arc::new(std::sync::Mutex::new(ProbeState::for_session_with_id(
         Arc::clone(&live.top_process),
-        control_session,
+        control_session.clone(),
     )));
     // PERF4: the probe state uses the wake the peer thread already signals, so
     // one condvar covers both fact sources (a parsed guest sample and an applied
@@ -4983,7 +5007,7 @@ pub(crate) fn launch_session(
         Arc::clone(&state.stdout_eof)
     };
     let out_thread = std::thread::spawn(move || {
-        let buf = if interactive {
+        let buf = if interactive || shell_serve {
             match out_tee {
                 Some(path) => drain_tee_lines(
                     out_pipe,
@@ -5037,8 +5061,17 @@ pub(crate) fn launch_session(
     // stdout, then serves `tree` / `screenshot` / `tap` / `key` / `logs` /
     // `close` (line-JSON, one reply per command) until the caller closes it.
     let mut interactive_clean = false;
-    let status = if interactive {
+    let mut interactive_timed_out = false;
+    let status = if interactive || shell_serve {
         let frames_dir = out.join("live-frames");
+        let shell_apks: Vec<PathBuf> = std::iter::once(opts.apk.clone())
+            .chain(opts.extra_apks.iter().cloned())
+            .collect();
+        let shell_splits: Vec<PathBuf> = opts.split_apks.clone();
+        let shell_instrumentation = opts
+            .instrumentation
+            .as_ref()
+            .map(|launch| launch.run.clone());
         let dead = interactive_serve(
             opts.density_dpi,
             &boot_image_report,
@@ -5081,6 +5114,13 @@ pub(crate) fn launch_session(
             Duration::from_secs(opts.idle_kill_secs),
             &primary_layout.abi,
             primary_translated,
+            &app_data,
+            shell_apks,
+            shell_splits,
+            control_session.clone(),
+            opts.animations.as_str(),
+            shell_instrumentation,
+            shell_serve,
             &mut crate::hot_reload::Reloader::new(
                 root.clone(),
                 apk.clone(),
@@ -5097,6 +5137,10 @@ pub(crate) fn launch_session(
         match dead {
             Ok(end) => {
                 interactive_clean = end.clean;
+                interactive_timed_out = end.timed_out;
+                if interactive_timed_out {
+                    timed_out = true;
+                }
                 end.status
             }
             Err(e) => {
@@ -5255,7 +5299,7 @@ pub(crate) fn launch_session(
     let (mut guest_exit, mut guest_signal) = split_exit_status(status);
     // The interactive session ends by killing its guest (the host owns the
     // lifetime, exactly as AMS does): that SIGKILL is not a guest crash.
-    if interactive_clean {
+    if interactive_clean && !interactive_timed_out {
         guest_exit = Some(0);
         guest_signal = None;
     }
@@ -5315,7 +5359,7 @@ pub(crate) fn launch_session(
         };
     // A session that reached `ready` and was closed by its caller has done what
     // it was asked: the process ending there is the session's own teardown.
-    if interactive_clean && (activity_resumed || opts.instrumentation.is_some()) {
+    if interactive_clean && !interactive_timed_out && (activity_resumed || opts.instrumentation.is_some()) {
         outcome = Outcome::Ok;
         code = None;
     }
@@ -9730,6 +9774,20 @@ fn protocol_write(value: &serde_json::Value) {
     // animation; `"on"` is the default real behaviour.
     let mut value = value.clone();
     let req_id = CURRENT_REQUEST_ID.swap(0, std::sync::atomic::Ordering::AcqRel);
+    if req_id >= INTERNAL_REQ_BASE {
+        let sender = INTERNAL_REPLIES.get().and_then(|map| {
+            map.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&req_id)
+        });
+        if let Some(sender) = sender {
+            let _ = sender.send(value);
+        }
+        return;
+    }
+    if PROTOCOL_SILENT.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     if let Some(object) = value.as_object_mut() {
         if req_id != 0 {
             object.insert("req_id".into(), serde_json::json!(req_id));
@@ -9756,6 +9814,453 @@ fn protocol_write(value: &serde_json::Value) {
 /// requests instead of mistaking them for confirmation of a compensating cancel.
 static CURRENT_REQUEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+const INTERNAL_REQ_BASE: u64 = 1 << 62;
+static NEXT_INTERNAL_REQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(INTERNAL_REQ_BASE);
+static INTERNAL_REPLIES: std::sync::OnceLock<Mutex<HashMap<u64, mpsc::Sender<serde_json::Value>>>> =
+    std::sync::OnceLock::new();
+static PROTOCOL_SILENT: AtomicBool = AtomicBool::new(false);
+
+struct ProtocolSilentGuard(bool);
+
+impl Drop for ProtocolSilentGuard {
+    fn drop(&mut self) {
+        PROTOCOL_SILENT.store(self.0, Ordering::Release);
+    }
+}
+
+struct LauncherShell {
+    ctx: mpsc::Sender<ServeEvent>,
+    timeout: Duration,
+}
+
+impl std::fmt::Debug for LauncherShell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LauncherShell")
+            .field("timeout", &self.timeout)
+            .finish()
+    }
+}
+
+impl LauncherShell {
+    fn call(
+        &self,
+        mut request: serde_json::Value,
+    ) -> std::result::Result<serde_json::Value, String> {
+        let Some(object) = request.as_object_mut() else {
+            return Err("an internal session request must be an object".to_string());
+        };
+        let req_id = NEXT_INTERNAL_REQ.fetch_add(1, Ordering::Relaxed);
+        object.insert("req_id".into(), serde_json::json!(req_id));
+        let (tx, rx) = mpsc::channel();
+        let map = INTERNAL_REPLIES.get_or_init(|| Mutex::new(HashMap::new()));
+        map.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(req_id, tx);
+        if self
+            .ctx
+            .send(ServeEvent::Line(Some(request.to_string())))
+            .is_err()
+        {
+            map.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&req_id);
+            return Err("the launch session is closed".to_string());
+        }
+        let reply = match rx.recv_timeout(self.timeout) {
+            Ok(reply) => reply,
+            Err(_) => {
+                map.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&req_id);
+                return Err("the launch session did not answer".to_string());
+            }
+        };
+        if reply.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
+            Ok(reply)
+        } else {
+            Err(reply
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("the launch session refused the command")
+                .to_string())
+        }
+    }
+
+    fn session_guest(&self) -> std::result::Result<serde_json::Value, String> {
+        self.call(serde_json::json!({"cmd": "session_guest"}))
+    }
+}
+
+impl acos_services::shell::ShellSession for LauncherShell {
+    fn guest(&self) -> std::result::Result<acos_services::shell::ShellGuest, String> {
+        let reply = self.session_guest()?;
+        let paths = |key: &str| -> Vec<PathBuf> {
+            reply
+                .get(key)
+                .and_then(serde_json::Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str())
+                        .map(PathBuf::from)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let pair = |key: &str| -> (u32, u32) {
+            let items = reply.get(key).and_then(serde_json::Value::as_array);
+            let first = items
+                .and_then(|items| items.first())
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0) as u32;
+            let second = items
+                .and_then(|items| items.get(1))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0) as u32;
+            (first, second)
+        };
+        let animations: &'static str =
+            match reply.get("animations").and_then(serde_json::Value::as_str) {
+                Some("off") => "off",
+                _ => "on",
+            };
+        Ok(acos_services::shell::ShellGuest {
+            package: reply["package"].as_str().unwrap_or("").to_string(),
+            apks: paths("apks"),
+            splits: paths("splits"),
+            natural: pair("natural"),
+            display: pair("display"),
+            rotation: reply["rotation"].as_u64().unwrap_or(0) as u8,
+            density: reply["density"].as_u64().unwrap_or(0) as u32,
+            animations,
+            token: reply["token"].as_str().unwrap_or("").to_string(),
+        })
+    }
+
+    fn app_pid(&self, package: &str) -> Option<u32> {
+        let reply = self
+            .call(serde_json::json!({"cmd": "session_app_pid", "package": package}))
+            .ok()?;
+        reply
+            .get("pid")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|pid| u32::try_from(pid).ok())
+    }
+
+    fn service_op(
+        &self,
+        mut request: serde_json::Value,
+    ) -> std::result::Result<serde_json::Value, String> {
+        if request.get("op").and_then(serde_json::Value::as_str) == Some("ctl") {
+            if let Some(id) = request.get("id").and_then(serde_json::Value::as_str) {
+                if matches!(id, "ui" | "intents") {
+                    let id = id.to_string();
+                    let op = request
+                        .get("ctl_op")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let args = request.get("args").cloned().unwrap_or(serde_json::Value::Null);
+                    return self.ctl(&id, &op, args);
+                }
+            }
+        }
+        request["cmd"] = serde_json::json!("services");
+        self.call(request)
+    }
+
+    fn ctl(
+        &self,
+        module: &str,
+        op: &str,
+        args: serde_json::Value,
+    ) -> std::result::Result<serde_json::Value, String> {
+        if module == "ui" {
+            match op {
+                "set_theme" => {
+                    let theme = args
+                        .get("theme")
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(|| {
+                            "ui.set_theme needs `args: {\"theme\": \"dark\"|\"light\"}`"
+                                .to_string()
+                        })?;
+                    let mut reply = self.call(serde_json::json!({"cmd": "theme", "theme": theme}))?;
+                    if let Some(object) = reply.as_object_mut() {
+                        object.insert("module".into(), serde_json::json!("ui"));
+                        object.insert("op".into(), serde_json::json!("set_theme"));
+                        object.remove("tree");
+                    }
+                    return Ok(reply);
+                }
+                "rotate" => {
+                    let degrees = args
+                        .get("rotation")
+                        .and_then(serde_json::Value::as_u64)
+                        .ok_or_else(|| {
+                            "ui.rotate needs `args: {\"rotation\": 0|90|180|270}`".to_string()
+                        })?;
+                    let quarter = match degrees {
+                        0 => 0u64,
+                        90 => 1,
+                        180 => 2,
+                        270 => 3,
+                        other => {
+                            return Err(format!(
+                                "ui.rotate rotation must be 0, 90, 180 or 270 degrees (got {other})"
+                            ))
+                        }
+                    };
+                    let reply = self.call(serde_json::json!({
+                        "cmd": "rotate",
+                        "rotation": quarter,
+                    }))?;
+                    return Ok(serde_json::json!({
+                        "ok": true,
+                        "module": "ui",
+                        "op": "rotate",
+                        "rotation": degrees,
+                        "width": reply.get("width").cloned().unwrap_or(serde_json::Value::Null),
+                        "height": reply.get("height").cloned().unwrap_or(serde_json::Value::Null),
+                    }));
+                }
+                "set_locale" => {
+                    let locale = args
+                        .get("locale")
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(|| {
+                            "ui.set_locale needs `args: {\"locale\": \"fr-FR\"}`".to_string()
+                        })?;
+                    let mut reply = self.call(serde_json::json!({
+                        "cmd": "set_locale",
+                        "locale": locale,
+                    }))?;
+                    if let Some(object) = reply.as_object_mut() {
+                        object.insert("module".into(), serde_json::json!("ui"));
+                        object.insert("op".into(), serde_json::json!("set_locale"));
+                        object.remove("tree");
+                    }
+                    return Ok(reply);
+                }
+                "set_density" => {
+                    let density = args
+                        .get("density_dpi")
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|value| u32::try_from(value).ok())
+                        .ok_or_else(|| {
+                            "ui.set_density needs `args: {\"density_dpi\": 72..1000}`".to_string()
+                        })?;
+                    let mut reply = self.call(serde_json::json!({
+                        "cmd": "set_density",
+                        "density_dpi": density,
+                    }))?;
+                    if let Some(object) = reply.as_object_mut() {
+                        object.insert("module".into(), serde_json::json!("ui"));
+                        object.insert("op".into(), serde_json::json!("set_density"));
+                        object.remove("tree");
+                    }
+                    return Ok(reply);
+                }
+                "set_ime_mode" => {
+                    let mode = args
+                        .get("mode")
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(|| {
+                            "ui.set_ime_mode needs `args: {\"mode\": \"full\"|\"toolbar\"}`"
+                                .to_string()
+                        })?;
+                    let mut reply = self.call(serde_json::json!({
+                        "cmd": "set_ime_mode",
+                        "mode": mode,
+                    }))?;
+                    if let Some(object) = reply.as_object_mut() {
+                        object.insert("module".into(), serde_json::json!("ui"));
+                        object.insert("op".into(), serde_json::json!("set_ime_mode"));
+                        object.remove("tree");
+                    }
+                    return Ok(reply);
+                }
+                other => {
+                    return Err(format!(
+                        "ui control op {other:?} does not exist (ops: set_theme, rotate, set_locale, set_density, set_ime_mode)"
+                    ))
+                }
+            }
+        }
+        self.call(serde_json::json!({
+            "cmd": "ctl",
+            "module": module,
+            "op": op,
+            "args": args,
+        }))
+    }
+
+    fn data_dir(&self) -> std::result::Result<PathBuf, String> {
+        let reply = self.session_guest()?;
+        reply
+            .get("app_data")
+            .and_then(serde_json::Value::as_str)
+            .map(PathBuf::from)
+            .ok_or_else(|| "the session has no app data directory".to_string())
+    }
+
+    fn logs(&self, since: u64) -> std::result::Result<acos_services::shell::ShellLogBatch, String> {
+        let reply = self.call(serde_json::json!({"cmd": "logs", "since": since}))?;
+        let entries = reply
+            .get("entries")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|entry| acos_services::shell::ShellLogEntry {
+                        prio: entry.get("prio").and_then(serde_json::Value::as_i64).unwrap_or(0)
+                            as i32,
+                        tag: entry
+                            .get("tag")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        message: entry
+                            .get("message")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        ts_ms: entry
+                            .get("ts_ms")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0),
+                        pid: entry.get("pid").and_then(serde_json::Value::as_i64).unwrap_or(0)
+                            as i32,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let total = reply.get("total").and_then(serde_json::Value::as_u64).unwrap_or(0);
+        Ok(acos_services::shell::ShellLogBatch { entries, total })
+    }
+
+    fn panel_touch(
+        &self,
+        action: i32,
+        down_time: i64,
+        event_time: i64,
+        pointers: &[(i32, f32, f32)],
+        target: Option<(f32, f32)>,
+        gesture: Option<&str>,
+    ) -> std::result::Result<(), String> {
+        let pointers: Vec<serde_json::Value> = pointers
+            .iter()
+            .map(|&(id, x, y)| serde_json::json!([id, x, y]))
+            .collect();
+        let mut request = serde_json::json!({
+            "cmd": "panel_touch",
+            "action": action,
+            "down_time": down_time,
+            "event_time": event_time,
+            "pointers": pointers,
+        });
+        if let Some((x, y)) = target {
+            request["target"] = serde_json::json!([x, y]);
+        }
+        if let Some(gesture) = gesture {
+            request["gesture"] = serde_json::json!(gesture);
+        }
+        self.call(request).map(|_| ())
+    }
+
+    fn panel_key(
+        &self,
+        code: i32,
+        event_type: &str,
+        meta_state: i32,
+        device_id: i32,
+        _event_time: Option<i64>,
+    ) -> std::result::Result<(), String> {
+        self.call(serde_json::json!({
+            "cmd": "panel_key",
+            "code": code,
+            "event_type": event_type,
+            "meta_state": meta_state,
+            "device_id": device_id,
+        }))
+        .map(|_| ())
+    }
+
+    fn panel_text(&self, text: &str) -> std::result::Result<(), String> {
+        self.call(serde_json::json!({"cmd": "panel_text", "text": text}))
+            .map(|_| ())
+    }
+
+    fn set_density(&self, density_dpi: u32) -> std::result::Result<(), String> {
+        self.call(serde_json::json!({
+            "cmd": "set_density",
+            "density_dpi": density_dpi,
+        }))
+        .map(|_| ())
+    }
+
+    fn tree(
+        &self,
+        settle: &str,
+        _pixels: bool,
+    ) -> std::result::Result<acos_services::shell::ShellTree, String> {
+        let guest = self.session_guest()?;
+        let pair = |key: &str| -> (u32, u32) {
+            let items = guest.get(key).and_then(serde_json::Value::as_array);
+            let first = items
+                .and_then(|items| items.first())
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0) as u32;
+            let second = items
+                .and_then(|items| items.get(1))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0) as u32;
+            (first, second)
+        };
+        let display = pair("display");
+        let reply = self.call(serde_json::json!({
+            "cmd": "tree",
+            "settle": if settle == "fast" { "fast" } else { "strict" },
+            "pixels": false,
+        }))?;
+        Ok(acos_services::shell::ShellTree {
+            package: guest["package"].as_str().unwrap_or("").to_string(),
+            rotation: guest["rotation"].as_u64().unwrap_or(0) as u8,
+            frame_seq: reply
+                .get("frame_seq")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+            width: reply
+                .get("width")
+                .and_then(serde_json::Value::as_u64)
+                .map(|value| value as u32)
+                .unwrap_or(display.0),
+            height: reply
+                .get("height")
+                .and_then(serde_json::Value::as_u64)
+                .map(|value| value as u32)
+                .unwrap_or(display.1),
+            density: guest["density"].as_u64().unwrap_or(0) as u32,
+            md5: reply
+                .get("md5")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            tree: reply.get("tree").cloned().unwrap_or(serde_json::Value::Null),
+        })
+    }
+
+    fn screenshot_png(&self) -> std::result::Result<Vec<u8>, String> {
+        let reply = self.call(serde_json::json!({"cmd": "screenshot"}))?;
+        let path = reply
+            .get("png")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| "the screenshot reply has no png path".to_string())?;
+        std::fs::read(path).map_err(|error| format!("cannot read screenshot {path}: {error}"))
+    }
+}
+
 /// VIEW1a: the live-view producer of this process, set once by an interactive
 /// session. `None` in a one-shot launch (no viewer can attach to a session that
 /// has already ended), so nothing changes there.
@@ -9764,6 +10269,7 @@ static LIVE_VIEW: std::sync::OnceLock<Arc<crate::live_view::LiveView>> = std::sy
 struct SessionEnd {
     status: Option<std::process::ExitStatus>,
     clean: bool,
+    timed_out: bool,
 }
 
 fn kill_guest(child: &mut std::process::Child, cgroup: &mut crate::cgroup::RunCgroup) {
@@ -14869,6 +15375,50 @@ fn handle_time_guest_commands(
     }
 }
 
+fn dalvik_pid_under(root: i32) -> Option<u32> {
+    let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        let parent = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().nth(1)?.parse::<u32>().ok());
+        if let Some(parent) = parent {
+            children.entry(parent).or_default().push(pid);
+        }
+    }
+    let mut queue = std::collections::VecDeque::from([root as u32]);
+    while let Some(pid) = queue.pop_front() {
+        let is_sandbox = std::fs::read_link(format!("/proc/{pid}/exe"))
+            .is_ok_and(|exe| exe.file_name().is_some_and(|name| name == "bwrap"));
+        let command = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let first = command.split(|b| *b == 0).next().unwrap_or_default();
+        let first = String::from_utf8_lossy(first);
+        let exe_name = std::path::Path::new(first.as_ref())
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        if !is_sandbox
+            && matches!(
+                exe_name,
+                "dalvikvm64" | "dalvikvm" | "app_process64" | "app_process"
+            )
+        {
+            return Some(pid);
+        }
+        queue.extend(children.remove(&pid).unwrap_or_default());
+    }
+    None
+}
+
 fn interactive_serve(
     density_dpi: u32,
     boot_image: &crate::boot_image::BootImageReport,
@@ -14914,10 +15464,18 @@ fn interactive_serve(
     idle_kill: Duration,
     run_abi: &str,
     translated: bool,
+    app_data: &Path,
+    apks: Vec<PathBuf>,
+    splits: Vec<PathBuf>,
+    token: String,
+    animations: &'static str,
+    instrumentation: Option<acos_services::instrumentation::Instrumentation>,
+    shell_serve: bool,
     reloader: &mut crate::hot_reload::Reloader,
 ) -> std::io::Result<SessionEnd> {
     let mut evidence: Vec<serde_json::Value> = Vec::new();
     let mut captures = 0u64;
+    let mut timed_out = false;
     let mut current_theme: &'static str = theme;
     // P3b: the guest's stdin is the probe-request channel (`PROBE`), so a fast
     // tree can wake the probe thread instead of waiting for its 50 ms tick.
@@ -14958,6 +15516,7 @@ fn interactive_serve(
         std::collections::BTreeMap::new();
     // Startup: the real Activity is resumed, the guest probe has produced a
     // sample, and C1 has stored at least one buffer. Ready means all three.
+    if !shell_serve {
     loop {
         if let Some(status) = child.try_wait()? {
             let reply = guest_exit_reply(
@@ -14973,6 +15532,7 @@ fn interactive_serve(
             return Ok(SessionEnd {
                 status: Some(status),
                 clean: false,
+                timed_out: false,
             });
         }
         if let Some(d) = dog {
@@ -14988,6 +15548,7 @@ fn interactive_serve(
                 return Ok(SessionEnd {
                     status: None,
                     clean: false,
+                    timed_out: false,
                 });
             }
         }
@@ -15069,6 +15630,7 @@ fn interactive_serve(
             return Ok(SessionEnd {
                 status: None,
                 clean: false,
+                timed_out: false,
             });
         }
         if Instant::now() >= startup_deadline {
@@ -15106,6 +15668,7 @@ fn interactive_serve(
             return Ok(SessionEnd {
                 status: None,
                 clean: false,
+                timed_out: false,
             });
         }
         // Woken by the guest's next probe sample; the 10 ms timeout is the
@@ -15114,6 +15677,8 @@ fn interactive_serve(
         // quantum.
         wake.wait(&mut wake_seen, Duration::from_millis(10));
     }
+    }
+    if !shell_serve {
     let probe = latest_probe(probe_state).expect("startup required a probe sample");
     let (width, height) = {
         let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
@@ -15189,6 +15754,7 @@ fn interactive_serve(
     });
     protocol_write(&ready);
     evidence.push(ready);
+    }
 
     // stdin -> channel, so the loop is event-driven (H4: no 100 ms idle poll).
     // The sender/receiver were created before the peer thread so permission
@@ -15203,6 +15769,7 @@ fn interactive_serve(
             }
         });
     }
+    if !shell_serve {
     let stdin_ctx = ctx.clone();
     std::thread::spawn(move || {
         use std::io::BufRead;
@@ -15231,6 +15798,7 @@ fn interactive_serve(
             }
         }
     });
+    }
     // MPROC4 step 3b: spawn requests arrive on their own channel; forwarding
     // them into the session's event channel keeps one event loop (no second
     // poll path, no ordering question between a spawn and the next command).
@@ -15288,6 +15856,19 @@ fn interactive_serve(
     let mut panel_touch = PanelTouchState::default();
     loop {
         CURRENT_REQUEST_ID.store(0, std::sync::atomic::Ordering::Release);
+        if shell_serve {
+            if instrumentation.as_ref().is_some_and(|run| run.finished()) {
+                kill_guest(child, cgroup);
+                clean = true;
+                break;
+            }
+            if Instant::now() >= started + startup_budget {
+                kill_guest(child, cgroup);
+                timed_out = true;
+                clean = false;
+                break;
+            }
+        }
         let deadline_left = session_deadline.saturating_duration_since(Instant::now());
         // A secondary guest that ended by itself is evidence, not a running
         // process: reap it before the next event is served.
@@ -15363,6 +15944,10 @@ fn interactive_serve(
         {
             wait = wait.min(deadline.saturating_duration_since(Instant::now()));
         }
+        if shell_serve {
+            let run_left = (started + startup_budget).saturating_duration_since(Instant::now());
+            wait = wait.min(run_left.min(Duration::from_millis(10)));
+        }
         let line = match crx.recv_timeout(wait) {
             Ok(ServeEvent::SpawnWake) => {
                 drain_pending_spawns(
@@ -15390,6 +15975,7 @@ fn interactive_serve(
                         return Ok(SessionEnd {
                             status: None,
                             clean: false,
+                            timed_out: false,
                         });
                     }
                 }
@@ -15410,10 +15996,14 @@ fn interactive_serve(
                 return Ok(SessionEnd {
                     status,
                     clean: false,
+                    timed_out: false,
                 });
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => None,
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                if shell_serve {
+                    continue;
+                }
                 // An idle-kill wake is not the session cap: sweep (the next
                 // iteration does that) and keep serving.
                 if Instant::now() < session_deadline {
@@ -15421,6 +16011,7 @@ fn interactive_serve(
                 }
                 // The only periodic bound left is the 900 s session cap.
                 kill_guest(child, cgroup);
+                timed_out = true;
                 let reply = serde_json::json!({
                     "ok": false, "cmd": "session", "code": "TIMEOUT",
                     "error": "the live session exceeded ACOSLAUNCH_SESSION_SECS",
@@ -15431,6 +16022,7 @@ fn interactive_serve(
                 return Ok(SessionEnd {
                     status: None,
                     clean: false,
+                    timed_out: true,
                 });
             }
         };
@@ -15467,6 +16059,68 @@ fn interactive_serve(
             view.observe_request(&request);
         }
         match cmd {
+            "session_guest" => {
+                let (frame_width, frame_height, rotation, density) = {
+                    let wms = live.wms.lock().unwrap_or_else(|e| e.into_inner());
+                    let display = wms.display();
+                    (
+                        display.frame.width(),
+                        display.frame.height(),
+                        display.rotation % 4,
+                        display.density_dpi,
+                    )
+                };
+                let width = u32::try_from(frame_width).unwrap_or(0);
+                let height = u32::try_from(frame_height).unwrap_or(0);
+                let natural = if rotation % 2 == 1 {
+                    (height, width)
+                } else {
+                    (width, height)
+                };
+                let apk_list: Vec<serde_json::Value> = apks
+                    .iter()
+                    .map(|path| serde_json::json!(path.display().to_string()))
+                    .collect();
+                let split_list: Vec<serde_json::Value> = splits
+                    .iter()
+                    .map(|path| serde_json::json!(path.display().to_string()))
+                    .collect();
+                let reply = serde_json::json!({
+                    "ok": true,
+                    "cmd": "session_guest",
+                    "package": package,
+                    "apks": apk_list,
+                    "splits": split_list,
+                    "natural": [natural.0, natural.1],
+                    "display": [width, height],
+                    "rotation": rotation,
+                    "density": density,
+                    "animations": animations,
+                    "token": token,
+                    "app_data": app_data.display().to_string(),
+                });
+                protocol_write(&reply);
+            }
+            "session_app_pid" => {
+                let requested = request.get("package").and_then(|v| v.as_str()).unwrap_or("");
+                let roots: Vec<i32> = if requested == package {
+                    vec![guest_pid]
+                } else {
+                    secondary
+                        .guests
+                        .values()
+                        .filter(|guest| guest.spec.package == requested)
+                        .map(|guest| guest.pid)
+                        .collect()
+                };
+                let pid = roots.into_iter().find_map(dalvik_pid_under);
+                let reply = serde_json::json!({
+                    "ok": true,
+                    "cmd": "session_app_pid",
+                    "pid": pid,
+                });
+                protocol_write(&reply);
+            }
             "tree" => {
                 // P3: absolute phase marks across processes (epoch microseconds).
                 let p3_t_enter = p3_now_us();
@@ -15603,6 +16257,7 @@ fn interactive_serve(
                             return Ok(SessionEnd {
                                 status: Some(status),
                                 clean: false,
+                                timed_out: false,
                             });
                         }
                     }
@@ -15697,6 +16352,7 @@ fn interactive_serve(
                             return Ok(SessionEnd {
                                 status: Some(status),
                                 clean: false,
+                                timed_out: false,
                             });
                         }
                     }
@@ -18158,6 +18814,7 @@ fn interactive_serve(
                         return Ok(SessionEnd {
                             status: Some(status),
                             clean: false,
+                            timed_out: false,
                         });
                     }
                 };
@@ -18408,6 +19065,7 @@ fn interactive_serve(
                             return Ok(SessionEnd {
                                 status,
                                 clean: false,
+                                timed_out: false,
                             });
                         }
                         let reply = serde_json::json!({
@@ -18580,6 +19238,7 @@ fn interactive_serve(
     Ok(SessionEnd {
         status: child.try_wait().ok().flatten(),
         clean,
+        timed_out,
     })
 }
 
@@ -19573,6 +20232,7 @@ fn service_request(
                 )
                 .map(|value| serde_json::json!({"value": value}))
         }
+        "shell_appops" => peer.host_mut().shell_appops(request),
         "start_activity" | "broadcast" => {
             let intent = match shell_intent(request.get("intent")) {
                 Ok(intent) => intent,
@@ -19651,6 +20311,20 @@ fn service_request(
             }
             Err(error) => Err(error),
         },
+        "force_stop" => {
+            let Some(package) = request.get("package").and_then(|v| v.as_str()) else {
+                return serde_json::json!({
+                    "ok": false, "cmd": "services", "op": "force_stop", "code": "BAD_REQUEST",
+                    "error": "force_stop needs a string `package`",
+                });
+            };
+            peer.host_mut().force_stop_package(package).map(|()| {
+                serde_json::json!({
+                    "package": package,
+                    "stopped": true,
+                })
+            })
+        }
         "ctl" => {
             // `acos_service_ctl` (MCP) / a scenario `service_ctl` step: a
             // module's own control op (`sensors.set_value`, `telephony.sms`, ...).

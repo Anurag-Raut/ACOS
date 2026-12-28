@@ -48,13 +48,10 @@ steps:
       selector: {id: state}
       timeout_ms: 20000
   # 1. Detached at launch: the framework client was constructed against the
-  # disabled-device node and shows the honest unavailable state.
+  # disabled-device node and shows the state of a device with location switched off.
   - assert_text:
       selector: {id: state}
-      text: {contains: "state=unavailable"}
-  - assert_text:
-      selector: {id: state}
-      text: {contains: "not attached"}
+      text: {contains: "state=ready providers=fused,gps,network,passive enabled=false gps=false"}
   - assert_text:
       selector: {id: last}
       text: {exact: "last=none"}
@@ -93,7 +90,7 @@ steps:
   - service_ctl: {module: location, op: detach}
   - tap: {selector: {id: check}}
   - wait_for:
-      selector: {id: state, text: {contains: "state=unavailable"}}
+      selector: {id: state, text: {contains: "state=ready providers=fused,gps,network,passive enabled=false gps=false"}}
       timeout_ms: 20000
   - assert_text:
       selector: {id: last}

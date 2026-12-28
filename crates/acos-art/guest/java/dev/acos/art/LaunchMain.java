@@ -2455,7 +2455,7 @@ public final class LaunchMain {
     /** Watch every current window root (main + dialogs/menus/popups). */
     static void watchProbeRoots(View decor) {
         try {
-            watchRoot(decor);
+            if (decor != null) watchRoot(decor);
             java.util.List<View> roots = windowViews();
             if (roots != null) {
                 for (View root : roots) watchRoot(root);
@@ -3682,8 +3682,8 @@ public final class LaunchMain {
         final int prevAppW = APP_W;
         final int prevAppH = APP_H;
         try {
-            Configuration cfg = rotatedConfiguration(target);
             sRotation = target;
+            Configuration cfg = rotatedConfiguration(target);
             // Publish the new DisplayInfo (rotation + panel dimensions) before
             // the framework builds the configuration for callbacks/relaunch.
             refreshDisplayInfoForDensity();
@@ -5174,9 +5174,11 @@ public final class LaunchMain {
         final String reloadCmd = sReloadCmd == null ? ""
                 : ",\"reload_cmd\":" + sReloadCmd.json() + ",\"reload\":" + sReloadResult;
         final String themeCmd = sThemeCmd.json();
-        Object window = activity.getClass().getMethod("getWindow").invoke(activity);
-        Object decor = window.getClass().getMethod("getDecorView").invoke(window);
-        if (!(decor instanceof View)) return;
+        Object window = activity == null ? null
+                : activity.getClass().getMethod("getWindow").invoke(activity);
+        Object decor = window == null ? null
+                : window.getClass().getMethod("getDecorView").invoke(window);
+        View decorView = decor instanceof View ? (View) decor : null;
         // W27 item 4: the live tree is a *window* forest, not just the Activity
         // decor. AlertDialog/PopupWindow/Menu roots are separate windows in
         // WindowManagerGlobal; on a device uiautomator sees them. Walk
@@ -5185,6 +5187,7 @@ public final class LaunchMain {
         // same main-window nodes before any dialog duplicate. Every node carries
         // a `window` label and screen bounds (`bounds_on_screen`).
         java.util.List<View> roots = windowViews();
+        if (roots == null) roots = java.util.Collections.emptyList();
         // ROT8: the task is finished when the framework itself says so: this
         // Activity finished and was destroyed, no Activity record of the
         // process is alive, and WindowManagerGlobal holds no live root. A
@@ -5192,8 +5195,8 @@ public final class LaunchMain {
         // an empty window forest, reported as settled (never a timeout, never a
         // synthetic frame).
         boolean gone = taskFinished(activity, roots);
-        if (!gone && (roots == null || roots.isEmpty())) {
-            roots = java.util.Collections.singletonList((View) decor);
+        if (!gone && roots.isEmpty() && decorView != null) {
+            roots = java.util.Collections.singletonList(decorView);
         }
         if (gone) roots = java.util.Collections.emptyList();
         StringBuilder nodes = new StringBuilder(2048);
@@ -5212,7 +5215,8 @@ public final class LaunchMain {
         String[] labels = new String[roots.size()];
         for (int i = 0; i < roots.size(); i++) {
             View r = roots.get(i);
-            labels[i] = r == decor ? "main" : (r == null ? "" : windowLabel(r, i));
+            labels[i] = (decorView != null && r == decorView)
+                    ? "main" : (r == null ? "" : windowLabel(r, i));
         }
         java.util.List<View> activeRoots = new java.util.ArrayList<View>();
         java.util.List<String> activeLabels = new java.util.ArrayList<String>();
@@ -5223,7 +5227,7 @@ public final class LaunchMain {
             View root = roots.get(i);
             if (root == null) continue;
             String label;
-            if (root == decor) {
+            if (decorView != null && root == decorView) {
                 label = "main";
                 sawMain = true;
             } else {
@@ -5295,20 +5299,20 @@ public final class LaunchMain {
                 nodes.append(one);
             }
         }
-        if (!sawMain && !gone) {
+        if (!sawMain && !gone && decorView != null) {
             // The Activity decor was not in mViews (window not attached yet):
             // keep the old single-window sample rather than an empty tree.
             int[] budget = new int[]{PROBE_NODE_BUDGET};
             StringBuilder one = new StringBuilder(4096);
             try {
-                int[] origin = rootOrigin((View) decor);
+                int[] origin = rootOrigin(decorView);
                 OcclusionWalk walk = probeOcclusionWalk();
                 walk.reset();
-                collectLayoutSizes((View) decor, walk.layout);
+                collectLayoutSizes(decorView, walk.layout);
                 walk.prepareOccluded(walk.layout.size());
-                markOcclusionTree((View) decor, 0, origin, java.util.Collections.<int[]>emptyList(),
+                markOcclusionTree(decorView, 0, origin, java.util.Collections.<int[]>emptyList(),
                         true, walk);
-                appendViewJson((View) decor, one, budget, truncated, "main", origin, walk,
+                appendViewJson(decorView, one, budget, truncated, "main", origin, walk,
                         includeTextLayouts);
             } catch (Throwable t) {
                 probeError("decor-fallback", seq, "main", t);
@@ -5324,7 +5328,7 @@ public final class LaunchMain {
         }
         // P10: a new window root (dialog/menu/popup) is registered for dirty
         // events here, on the main thread and outside any draw dispatch.
-        if (!gone) watchProbeRoots((View) decor);
+        if (!gone) watchProbeRoots(decorView);
         // P11/P12: strict settle is always the event rule.
         SettleSignals settle;
         if (gone) {
@@ -5333,7 +5337,7 @@ public final class LaunchMain {
             settle.windowGone = true;
             settle.settled = true;
         } else {
-            settle = checkSettle(roots, (View) decor);
+            settle = checkSettle(roots, decorView);
         }
         StringBuilder j = new StringBuilder(nodes.length() + 512);
         j.append("ACOSPROBE {\"seq\":").append(seq)
@@ -5465,6 +5469,10 @@ public final class LaunchMain {
             sb.append(",\"token\":\"").append(Integer.toHexString(System.identityHashCode(token)))
               .append('"');
         }
+        Object windowConfig = get(root.getResources().getConfiguration(), "windowConfiguration");
+        if (Integer.valueOf(2).equals(get(windowConfig, "mWindowingMode"))) {
+            sb.append(",\"pinned\":true");
+        }
         // FLAG_NOT_TOUCHABLE (0x10): the same bit the WMS reads.
         sb.append(",\"touch\":").append((flags & 0x10) == 0);
         String nodes = renderNodeState(root);
@@ -5536,9 +5544,11 @@ public final class LaunchMain {
 
     static boolean taskFinished(Object activity, java.util.List<View> roots) {
         try {
-            if (!Boolean.TRUE.equals(get(activity, "mFinished"))) return false;
-            if (!Boolean.TRUE.equals(activity.getClass().getMethod("isDestroyed").invoke(activity))) {
-                return false;
+            if (activity != null) {
+                if (!Boolean.TRUE.equals(get(activity, "mFinished"))) return false;
+                if (!Boolean.TRUE.equals(activity.getClass().getMethod("isDestroyed").invoke(activity))) {
+                    return false;
+                }
             }
             Object activities = get(sThread, "mActivities");
             if (activities instanceof java.util.Map) {
@@ -7962,7 +7972,14 @@ public final class LaunchMain {
 
         // The runner owns an instrumented process: it starts activities itself
         // and the launcher ends the process after `finishInstrumentation`.
-        if (instrumented()) return;
+        if (instrumented()) {
+            if (System.getenv("ACOSLAUNCH_LIVE_PROBE") != null) {
+                startLiveProbe(null);
+                System.out.println("ACOSLAUNCH MARK live-probe-started");
+                System.out.flush();
+            }
+            return;
+        }
 
         // MPROC8: a bind-only / service-only process (see `serviceResident`).
         // Checked before the activity paths: it has no activity to launch and
@@ -9473,6 +9490,8 @@ public final class LaunchMain {
             wc.getClass().getMethod("setBounds", android.graphics.Rect.class).invoke(wc, bounds);
             wc.getClass().getMethod("setAppBounds", android.graphics.Rect.class).invoke(wc, app);
             wc.getClass().getMethod("setMaxBounds", android.graphics.Rect.class).invoke(wc, bounds);
+            wc.getClass().getMethod("setDisplayRotation", int.class).invoke(wc, sRotation);
+            wc.getClass().getMethod("setRotation", int.class).invoke(wc, sRotation);
         } catch (Throwable t) {
             System.out.println("ACOSLAUNCH MARK display-window-configuration-failed " + unwrap(t));
         }

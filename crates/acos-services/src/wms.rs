@@ -179,6 +179,12 @@ pub struct WmsState {
     /// The compositor registry, when one is installed. A session death destroys
     /// its windows' layers through it (W42: the layer *is* the window's pixels).
     pub compositor: Option<Arc<Mutex<crate::surface_client::SurfaceState>>>,
+    /// Windows whose most recent guest `relayout` asked for `View.VISIBLE`.
+    ///
+    /// A window shown by the system before the guest resumes is not ready for
+    /// input until the guest's own relayout reports it visible: the app's
+    /// `ViewRootImpl` is still stopped until then and drops key events.
+    pub relayout_visible: std::collections::HashSet<WindowId>,
     /// Number of `finishDrawing` calls recorded.
     pub finish_drawing_count: u64,
     /// Number of real buffer submissions published through the compositor
@@ -211,6 +217,7 @@ pub struct WmsState {
     drag_generation: u64,
     last_drag_source: Option<u64>,
     drag_deliveries: Vec<PendingDelivery>,
+    rotation_frozen: bool,
 }
 
 impl Default for WmsState {
@@ -260,6 +267,7 @@ impl WmsState {
             sessions,
             current: session,
             compositor: None,
+            relayout_visible: std::collections::HashSet::new(),
             finish_drawing_count: 0,
             frames_published: 0,
             input: crate::input::InputDispatcher::new(),
@@ -273,6 +281,7 @@ impl WmsState {
             drag_generation: 0,
             last_drag_source: None,
             drag_deliveries: Vec::new(),
+            rotation_frozen: false,
         }
     }
 
@@ -899,6 +908,38 @@ impl WmsState {
         display
     }
 
+    /// `IWindowManager.getDefaultDisplayRotation`.
+    #[must_use]
+    pub const fn default_display_rotation(&self) -> i32 {
+        self.wm.display.rotation as i32
+    }
+
+    /// `IWindowManager.isRotationFrozen`.
+    #[must_use]
+    pub const fn is_rotation_frozen(&self) -> bool {
+        self.rotation_frozen
+    }
+
+    /// `IWindowManager.freezeRotation`: validate the rotation argument
+    /// (`-1` freezes the current rotation) and mark rotation frozen. Returns
+    /// the effective target rotation.
+    pub fn freeze_rotation(&mut self, rotation: i32) -> std::result::Result<u8, String> {
+        if !(-1..=3).contains(&rotation) {
+            return Err("Rotation argument must be -1 or a valid rotation constant.".to_string());
+        }
+        self.rotation_frozen = true;
+        Ok(if rotation == -1 {
+            self.wm.display.rotation % 4
+        } else {
+            rotation as u8
+        })
+    }
+
+    /// `IWindowManager.thawRotation`.
+    pub fn thaw_rotation(&mut self) {
+        self.rotation_frozen = false;
+    }
+
     /// Current display geometry owned by this WMS.
     #[must_use]
     pub const fn display(&self) -> DisplaySpec {
@@ -994,6 +1035,33 @@ impl WmsState {
 
     pub fn set_top_activity(&mut self, token: Option<u64>) {
         self.wm.set_top_activity(token);
+    }
+
+    /// Hide or show all windows of an activity token and publish the matching
+    /// `dispatchAppVisibility` callbacks plus input focus.
+    pub fn set_activity_visible(&mut self, token: u64, visible: bool) -> bool {
+        let before = self.wm.callbacks.len();
+        let changed = self.wm.set_activity_visible(token, visible);
+        if changed.is_empty() {
+            return false;
+        }
+        let ids: Vec<WindowId> = self.wm.windows.keys().copied().collect();
+        for id in ids {
+            if let Some(record) = self.wm.windows.get(&id) {
+                self.input.refresh_window(record);
+            }
+        }
+        if let Some(input) = &self.live_input {
+            let focus = self.wm.focus.map(BinderId);
+            let mut dispatch = input
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Err(error) = dispatch.set_focus(focus) {
+                eprintln!("ACOSWMS set_activity_visible: publish focus failed: {error}");
+            }
+        }
+        self.wake_queued_deliveries(before);
+        true
     }
 
     #[must_use]
@@ -1366,6 +1434,11 @@ impl WmsState {
     ) -> WmResult<bool> {
         self.check_session_window(session, window)?;
         let changed = self.wm.set_relayout_window_visible(window, visible)?;
+        if visible {
+            self.relayout_visible.insert(window);
+        } else {
+            self.relayout_visible.remove(&window);
+        }
         if changed {
             let ids: Vec<WindowId> = self.wm.windows.keys().copied().collect();
             for id in ids {
@@ -1548,6 +1621,17 @@ impl WmsState {
             && x < rect.right as f32
             && y >= rect.top as f32
             && y < rect.bottom as f32
+    }
+
+    /// The visible in-process keyboard as an `AccessibilityWindowInfo` target:
+    /// its type (`TYPE_INPUT_METHOD` = 2) and frame. `None` while hidden.
+    #[must_use]
+    pub fn a11y_ime_window(&self) -> Option<(i32, (i32, i32, i32, i32))> {
+        if !self.ime_visible {
+            return None;
+        }
+        let rect = self.wm.display.bars.ime_visible;
+        Some((2, (rect.left, rect.top, rect.right, rect.bottom)))
     }
 
     /// The in-process IME showed/hid the soft input on the focused window.
@@ -1833,6 +1917,24 @@ impl ServiceObject for WmsService {
             // Input targets come from the live window state at publish time, so
             // no window transaction can still be on its way to the dispatcher.
             "syncInputTransactions" => vec![],
+            "getDefaultDisplayRotation" => {
+                vec![Value::Int(state.default_display_rotation())]
+            }
+            "freezeRotation" => {
+                let rotation = args.first().and_then(Value::as_int).unwrap_or(-1);
+                if let Err(message) = state.freeze_rotation(rotation) {
+                    return Err(crate::error::ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        message,
+                    ));
+                }
+                vec![]
+            }
+            "thawRotation" => {
+                state.thaw_rotation();
+                vec![]
+            }
+            "isRotationFrozen" => vec![Value::Bool(state.is_rotation_frozen())],
             // AOSP's keyguard queries: this device has no lock screen, so the
             // honest answer is "not locked, not secure" (see the `WmsState`
             // methods' AOSP evidence). RefApp's accessibility service asks this
@@ -1876,32 +1978,55 @@ impl ServiceObject for WmsService {
                 ]
             }
             "attachWindowContextToDisplayArea" => {
+                let Some(Value::Binder(Some(_))) = args.first() else {
+                    return Err(crate::error::ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        "clientToken must not be null!",
+                    ));
+                };
                 let display = args.get(2).and_then(Value::as_int).unwrap_or(0);
                 if display != state.wm.display.id {
-                    return Err(crate::error::ServiceError::BadRequest {
-                        interface: interface.to_string(),
-                        method: method.name.clone(),
-                        detail: format!("Display#{display} could not be found!"),
-                    });
+                    vec![Value::TypedObject(crate::value::Parcelable::Null)]
+                } else {
+                    let config = state.wm.merged_configuration().merged;
+                    vec![configuration_value(&config)?]
                 }
-                vec![Value::TypedObject(
-                    crate::client_transaction::process_configuration(),
-                )]
             }
             "attachToDisplayContent" => {
+                let Some(Value::Binder(Some(_))) = args.first() else {
+                    return Err(crate::error::ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        "clientToken must not be null!",
+                    ));
+                };
                 let display = args.get(1).and_then(Value::as_int).unwrap_or(0);
                 if display != state.wm.display.id {
-                    return Err(crate::error::ServiceError::BadRequest {
-                        interface: interface.to_string(),
-                        method: method.name.clone(),
-                        detail: format!("Display#{display} could not be found!"),
-                    });
+                    return Err(crate::error::ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        format!(
+                            "attachToDisplayContent: trying to attach to a non-existing display:{display}"
+                        ),
+                    ));
                 }
-                vec![Value::TypedObject(
-                    crate::client_transaction::process_configuration(),
-                )]
+                let config = state.wm.merged_configuration().merged;
+                vec![configuration_value(&config)?]
             }
-            "attachWindowContextToWindowToken" | "detachWindowContextFromWindowContainer" => {
+            "attachWindowContextToWindowToken" => {
+                let Some(Value::Binder(Some(_))) = args.first() else {
+                    return Err(crate::error::ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        "clientToken must not be null!",
+                    ));
+                };
+                vec![]
+            }
+            "detachWindowContextFromWindowContainer" => {
+                let Some(Value::Binder(Some(_))) = args.first() else {
+                    return Err(crate::error::ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        "clientToken must not be null!",
+                    ));
+                };
                 vec![]
             }
             // `IWindowManager.openSession(IWindowSessionCallback)` creates a
@@ -1940,6 +2065,23 @@ impl ServiceObject for WmsService {
             deliveries: Vec::new(),
         })
     }
+}
+
+/// The reply value of a display `Configuration` from the `acos-wm` codec.
+fn configuration_value(
+    config: &acos_wm::codec::Configuration,
+) -> crate::error::Result<Value> {
+    let mut parcel = acos_parcel::Parcel::new();
+    acos_wm::codec::ParcelCodec::write_to_parcel(config, &mut parcel).map_err(|error| {
+        crate::error::ServiceError::Internal(format!(
+            "Configuration.writeToParcel: {error}"
+        ))
+    })?;
+    parcel.set_data_position(0);
+    Ok(Value::Parcelable(crate::parcelable::read_payload(
+        "android.content.res.Configuration",
+        &mut parcel,
+    )?))
 }
 
 /// Add the `window` service name and a `WmsService` entry to the standard host.
@@ -2131,6 +2273,65 @@ mod tests {
         assert!(matches!(
             err,
             crate::error::ServiceError::BadRequest { .. }
+        ));
+    }
+
+    #[test]
+    fn attach_window_context_returns_the_display_configuration() {
+        let state = Arc::new(Mutex::new(WmsState::new_with_insets(InsetsMode::Report)));
+        let mut svc = WmsService::new(
+            Arc::clone(&state),
+            Wiring::default(),
+            Arc::new(Mutex::new(None)),
+        );
+        let method = MethodInfo {
+            name: "attachWindowContextToDisplayArea".to_string(),
+            signature: "(Landroid/os/IBinder;IILandroid/os/Bundle;)Landroid/content/res/Configuration;".to_string(),
+            return_type: "Landroid/content/res/Configuration;".to_string(),
+            code: 123,
+            oneway: false,
+            args: Vec::new(),
+            reply: Vec::new(),
+            incomplete: None,
+        };
+        let out = svc
+            .call(
+                "android.view.IWindowManager",
+                &method,
+                &[
+                    Value::Binder(Some(BinderId(0x51))),
+                    Value::Int(2),
+                    Value::Int(0),
+                    Value::Bundle(None),
+                ],
+            )
+            .expect("attachWindowContextToDisplayArea must answer");
+        let Value::Parcelable(payload) = &out.reply[0] else {
+            panic!("expected parcelable Configuration");
+        };
+        assert_eq!(payload.class(), Some("android.content.res.Configuration"));
+        let fields = payload.fields().expect("ordered Configuration fields");
+        let Value::Int(density) = fields[18] else {
+            panic!("densityDpi");
+        };
+        assert_eq!(density, acos_wm::display::DENSITY_DPI as i32);
+
+        let err = svc
+            .call(
+                "android.view.IWindowManager",
+                &method,
+                &[
+                    Value::Binder(None),
+                    Value::Int(2),
+                    Value::Int(0),
+                    Value::Bundle(None),
+                ],
+            )
+            .expect_err("a null clientToken must be refused");
+        assert!(matches!(
+            err,
+            crate::error::ServiceError::Android { code, .. }
+                if code == crate::exception::EX_ILLEGAL_ARGUMENT
         ));
     }
 

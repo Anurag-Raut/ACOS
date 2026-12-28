@@ -281,3 +281,123 @@ fn dalvik_pid(root: u32) -> Option<u32> {
     }
     None
 }
+
+impl crate::adb::AdbBackend for ServeEngine {
+    fn guest_view(&self, id: &str) -> Option<GuestView> {
+        ServeEngine::guest_view(self, id)
+    }
+
+    fn app_pid(&self, id: &str, package: &str) -> Option<u32> {
+        ServeEngine::app_pid(self, id, package)
+    }
+
+    fn service_op(&self, id: &str, request: Value) -> Result<Value, String> {
+        self.with_guest(id, |session| session.service_op(request))
+    }
+
+    fn ctl(&self, id: &str, module: &str, op: &str, args: Value) -> Result<Value, String> {
+        self.with_guest(id, |session| session.ctl(module, op, args))
+    }
+
+    fn data_dir(&self, id: &str) -> Result<PathBuf, String> {
+        ServeEngine::adb_data_dir(self, id)
+    }
+
+    fn has_data(&self, id: &str) -> bool {
+        ServeEngine::has_adb_data(self, id)
+    }
+
+    fn park_guest(&self, id: &str) -> Result<Option<(String, LogBatch)>, String> {
+        Ok(ServeEngine::park_guest(self, id))
+    }
+
+    fn failed_launch_log(&self, id: &str) -> Option<(String, LogBatch)> {
+        ServeEngine::failed_launch_log(self, id)
+    }
+
+    fn parked_args(&self, id: &str) -> Value {
+        ServeEngine::parked_args(self, id)
+    }
+
+    fn adb_launch(
+        &self,
+        id: &str,
+        apk: &Path,
+        splits: &[PathBuf],
+        others: &[PathBuf],
+        other_splits: &std::collections::BTreeMap<String, Vec<PathBuf>>,
+        intent: &acos_protocol::LaunchIntent,
+        options: Value,
+    ) -> Result<(), String> {
+        ServeEngine::adb_launch(self, id, apk, splits, others, other_splits, intent, options)
+    }
+
+    fn adb_logs(
+        &self,
+        id: &str,
+        token: &str,
+        since: u64,
+    ) -> Option<(String, Result<LogBatch, String>)> {
+        ServeEngine::adb_logs(self, id, token, since)
+    }
+
+    fn panel_touch(
+        &self,
+        id: &str,
+        action: i32,
+        down_time: i64,
+        event_time: i64,
+        pointers: &[(i32, f32, f32)],
+        target: Option<(f32, f32)>,
+        gesture: Option<&str>,
+    ) -> Result<(), String> {
+        self.with_guest(id, |session| {
+            session.panel_touch_with_opts(action, down_time, event_time, pointers, target, gesture)
+        })
+    }
+
+    fn panel_key(
+        &self,
+        id: &str,
+        code: i32,
+        event_type: &str,
+        meta_state: i32,
+        device_id: i32,
+        event_time: Option<i64>,
+    ) -> Result<(), String> {
+        self.with_guest(id, |session| {
+            session.panel_key(code, event_type, meta_state, device_id, event_time)
+        })
+    }
+
+    fn panel_text(&self, id: &str, text: &str) -> Result<(), String> {
+        self.with_guest(id, |session| session.panel_text(text))
+    }
+
+    fn set_density(&self, id: &str, density_dpi: u32) -> Result<(), String> {
+        self.with_guest(id, |session| session.set_density(density_dpi).map(|_| ()))
+    }
+
+    fn screenshot_png(&self, id: &str) -> Result<Vec<u8>, String> {
+        self.with_guest(id, |session| session.screenshot_png_bytes())
+    }
+
+    fn tree(&self, id: &str, settle: &str, pixels: bool) -> Result<(UiTree, u8, String), String> {
+        let settle: &'static str = match settle {
+            "fast" => "fast",
+            "content" => "content",
+            _ => "strict",
+        };
+        self.with_guest(id, |session| {
+            let tree = session.tree_with_settle_pixels(settle, pixels)?;
+            Ok((tree, session.rotation(), session.package().to_string()))
+        })
+    }
+
+    fn instrument(
+        &self,
+        request: &crate::instrument::InstrumentationRequest,
+    ) -> Result<acos_services::instrumentation::Report, BackendError> {
+        crate::instrument::run_instrumentation(request)
+    }
+}

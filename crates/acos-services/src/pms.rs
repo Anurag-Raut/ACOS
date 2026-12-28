@@ -45,6 +45,8 @@ pub const GET_PROVIDERS: i64 = 0x0000_0008;
 pub const GET_META_DATA: i64 = 0x0000_0080;
 pub const GET_RESOLVED_FILTER: i64 = 0x0000_0040;
 pub const MATCH_DISABLED_COMPONENTS: i64 = 0x0000_0200;
+/// `ApplicationInfo.FLAG_STOPPED`: the package is in the stopped state.
+pub const FLAG_STOPPED: i32 = 1 << 21;
 
 /// The typed PMS description most recently produced by the service.
 ///
@@ -1120,6 +1122,9 @@ fn matching_activity_records(
     };
     let mut resolved = Vec::new();
     for declared in db.matching_activities(intent) {
+        if intent.is_excluding_stopped() && state.is_package_stopped(&declared.package) {
+            continue;
+        }
         if flags & MATCH_DISABLED_COMPONENTS == 0
             && !state.is_component_enabled(&declared.package, &declared.class)
         {
@@ -3744,6 +3749,34 @@ impl PmsState {
         })
     }
 
+    /// Set or clear `ApplicationInfo.FLAG_STOPPED` on `package`.
+    pub fn set_package_stopped(&mut self, package: &str, stopped: bool) -> bool {
+        let Some(record) = self
+            .packages
+            .iter_mut()
+            .find(|record| record.package.package_name == package)
+        else {
+            return false;
+        };
+        for app in [&mut record.app, &mut record.package.application] {
+            if stopped {
+                app.flags |= FLAG_STOPPED;
+            } else {
+                app.flags &= !FLAG_STOPPED;
+            }
+        }
+        true
+    }
+
+    /// Whether `package` carries `ApplicationInfo.FLAG_STOPPED`.
+    #[must_use]
+    pub fn is_package_stopped(&self, package: &str) -> bool {
+        self.packages
+            .iter()
+            .find(|record| record.package.package_name == package)
+            .is_some_and(|record| record.app.flags & FLAG_STOPPED != 0)
+    }
+
     /// The installed record and the `<service>` declaration of `class` in
     /// `package`, if both exist (read-only; the job scheduler validates the
     /// component a `JobInfo` names against this).
@@ -3848,6 +3881,14 @@ impl PmsState {
         const GRANTED: i32 = crate::permissions::PERMISSION_GRANTED;
         const DENIED: i32 = crate::permissions::PERMISSION_DENIED;
         let record = self.lookup(package);
+        if let (Some(store), Some(record)) = (self.runtime_permissions.as_ref(), record) {
+            let store = store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if store.shell_identity_allows_package(&record.package.package_name, permission) {
+                return GRANTED;
+            }
+        }
         if permission == crate::modules::gms::SEND_PERMISSION {
             let Some(record) = record else {
                 return DENIED;
@@ -5246,6 +5287,10 @@ impl ServiceObject for PmsService {
                 };
                 let mut resolved: Vec<ResolvedActivity> = Vec::new();
                 for declared in db.matching_activities(&intent) {
+                    if intent.is_excluding_stopped() && state.is_package_stopped(&declared.package)
+                    {
+                        continue;
+                    }
                     if flags & MATCH_DISABLED_COMPONENTS == 0
                         && !state.is_component_enabled(&declared.package, &declared.class)
                     {
@@ -5573,6 +5618,10 @@ impl ServiceObject for PmsService {
                 };
                 let mut infos: Vec<Parcelable> = Vec::new();
                 for declared in declared {
+                    if intent.is_excluding_stopped() && state.is_package_stopped(&declared.package)
+                    {
+                        continue;
+                    }
                     let enabled = state.is_component_enabled(&declared.package, &declared.class);
                     if !enabled && !include_disabled {
                         continue;

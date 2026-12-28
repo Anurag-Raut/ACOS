@@ -367,8 +367,8 @@ pasta_recipe() {
       $0 --prefix $PREFIX --pasta pasta-src/pasta
   ...or drop it at <repo>/libexec/pasta and re-run this installer.
   \`acos doctor\` reports \`pasta: missing\` until then, and scenarios that
-  declare \`needs_env: [pasta]\` are skipped (the default network profile is
-  off, so nothing else is affected).
+  declare \`needs_env: [pasta]\` are skipped. Apps that declare the INTERNET
+  permission start offline, and the launch reply says why.
 EOF
 }
 

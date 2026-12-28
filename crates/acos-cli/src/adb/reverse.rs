@@ -10,22 +10,22 @@ use std::sync::Arc;
 use serde_json::json;
 
 use super::wire::Stream;
-use super::Device;
-use crate::engine::serve::ServeEngine;
+use super::{AdbBackend, Device};
 
 /// Open Host port `port` to the running guest of session `id`.
-pub(super) fn open(engine: &ServeEngine, id: &str, port: u16) -> Result<(), String> {
+pub(super) fn open(engine: &Arc<dyn AdbBackend>, id: &str, port: u16) -> Result<(), String> {
     set(engine, id, port, true)
 }
 
-fn set(engine: &ServeEngine, id: &str, port: u16, on: bool) -> Result<(), String> {
+fn set(engine: &Arc<dyn AdbBackend>, id: &str, port: u16, on: bool) -> Result<(), String> {
     engine
-        .with_guest(id, |session| {
-            session.service_op(json!({
+        .service_op(
+            id,
+            json!({
                 "op": "ctl", "id": acos_services::modules::network::MODULE_ID,
                 "ctl_op": "hostport", "args": {"port": port, "on": on},
-            }))
-        })
+            }),
+        )
         .map(|_| ())
 }
 
@@ -47,7 +47,7 @@ pub(super) fn handle(request: &str, device: &Arc<Device>, stream: &mut Stream) -
 }
 
 fn run(request: &str, device: &Device) -> Result<Option<String>, String> {
-    let engine = device.engine()?;
+    let engine = device.backend()?;
     let id = device.session_id();
     let live = engine.guest_view(&id).is_some();
     if request == "list-forward" {

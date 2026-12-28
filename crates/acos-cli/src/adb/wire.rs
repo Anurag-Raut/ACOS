@@ -469,3 +469,21 @@ pub(super) fn bridge_fd(stream: &mut Stream, guest: std::os::fd::OwnedFd) -> io:
         }
     }
 }
+
+impl acos_services::shell::ShellIo for Stream {
+    fn stdout(&mut self, bytes: &[u8]) -> io::Result<()> {
+        Stream::stdout(self, bytes)
+    }
+
+    fn stderr(&mut self, bytes: &[u8]) -> io::Result<()> {
+        Stream::stderr(self, bytes)
+    }
+
+    fn read_stdin(&mut self) -> io::Result<Option<Vec<u8>>> {
+        Stream::read_stdin(self)
+    }
+
+    fn is_closed(&mut self) -> bool {
+        Stream::is_closed(self)
+    }
+}

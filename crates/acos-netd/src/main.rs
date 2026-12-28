@@ -134,8 +134,21 @@ fn run(args: &[String]) -> Result<i32, ProtoError> {
             // the scope `guarded.sh` created, so `--mem` bounds the guest on the
             // relay arm exactly as it does on the direct path.
             let cgroup = acos_netd::client::own_cgroup();
-            let (s, ms, token) =
-                c.spawn_stdio_with_token(&name, argv, &fds, Some(std::process::id()), cgroup)?;
+            // After a restart the proxy of the previous guest can still be ending
+            // under the same name.
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let (s, ms, token) = loop {
+                let owner = Some(std::process::id());
+                match c.spawn_stdio_with_token(&name, argv.clone(), &fds, owner, cgroup.clone()) {
+                    Err(e)
+                        if e.message.ends_with("is already attached")
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    result => break result?,
+                }
+            };
             if let Some(path) = token_file {
                 if let Err(e) = write_private_atomic(std::path::Path::new(&path), token.as_bytes()) {
                     let _ = c.detach(&name);
