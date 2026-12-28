@@ -877,6 +877,8 @@ build_apk widget-probe
 # built at targetSdk 35, the Android 15 edge-to-edge default.
 APP_TARGET_SDK=35 build_apk insets-probe
 
+build_apk bg-invalidate
+
 build_split_lab
 
 build_hot_reload

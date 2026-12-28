@@ -60,6 +60,8 @@ public final class PatchFramework {
     private static final List<String> DRAW_SOFTWARE_PARAMS = Arrays.asList(
             "Landroid/view/Surface;", "Landroid/view/View$AttachInfo;", "I", "I", "Z",
             "Landroid/graphics/Rect;", "Landroid/graphics/Rect;");
+    private static final List<String> INVALIDATE_CHILD_IN_PARENT_PARAMS = Arrays.asList(
+            "[I", "Landroid/graphics/Rect;");
     private static final ImmutableMethodReference SOFTWARE_COPY = new ImmutableMethodReference(
             HELPER, "softwareCopy",
             Arrays.asList("Landroid/graphics/Bitmap;"), "Landroid/graphics/Bitmap;");
@@ -344,6 +346,26 @@ public final class PatchFramework {
     }
 
     /**
+     * Drop {@code checkThread()} in {@code ViewRootImpl.invalidateChildInParent}
+     * so software-window {@code View.invalidate()} matches the hardware path
+     * ({@code onDescendantInvalidated}, which has no thread check on API 34).
+     */
+    private static MethodImplementation stripCheckThread(MethodImplementation original) {
+        MutableMethodImplementation impl = new MutableMethodImplementation(original);
+        List<? extends Instruction> instructions = impl.getInstructions();
+        for (int i = 0; i < instructions.size(); i++) {
+            MethodReference called = calledMethod(instructions.get(i));
+            if (called != null && called.getDefiningClass().equals(VIEW_ROOT)
+                    && called.getName().equals("checkThread")
+                    && called.getParameterTypes().isEmpty()) {
+                impl.replaceInstruction(i, new BuilderInstruction10x(Opcode.NOP));
+                return impl;
+            }
+        }
+        throw new IllegalStateException("invalidateChildInParent checkThread not found");
+    }
+
+    /**
      * The register that holds the literal 1 at instruction {@code end}: set by a
      * {@code const/4 vN, 1} in the straight-line prefix of {@code drawSoftware}
      * and not written again before {@code end}. Fails closed when the prefix has
@@ -399,10 +421,15 @@ public final class PatchFramework {
         }
         if (cls.getType().equals(VIEW_ROOT)) {
             boolean drawSoftware = false;
+            boolean invalidateChildInParent = false;
             for (Method m : cls.getMethods()) {
                 if (matches(m, "drawSoftware", DRAW_SOFTWARE_PARAMS, "Z")) drawSoftware = true;
+                if (matches(m, "invalidateChildInParent",
+                        INVALIDATE_CHILD_IN_PARENT_PARAMS, "Landroid/view/ViewParent;")) {
+                    invalidateChildInParent = true;
+                }
             }
-            if (!drawSoftware) {
+            if (!drawSoftware || !invalidateChildInParent) {
                 throw new IllegalStateException("target method missing in " + cls.getType());
             }
             return new PatchedClass(cls, "viewroot");
@@ -471,6 +498,14 @@ public final class PatchFramework {
                 MethodImplementation orig = m.getImplementation();
                 if (orig == null) throw new IllegalStateException("drawSoftware has no code");
                 return new PatchedMethod(m, enableHwInDrawSoftware(orig));
+            }
+            if (kind.equals("viewroot") && matches(m, "invalidateChildInParent",
+                    INVALIDATE_CHILD_IN_PARENT_PARAMS, "Landroid/view/ViewParent;")) {
+                MethodImplementation orig = m.getImplementation();
+                if (orig == null) {
+                    throw new IllegalStateException("invalidateChildInParent has no code");
+                }
+                return new PatchedMethod(m, stripCheckThread(orig));
             }
             if (kind.equals("surface") && matches(m, "lockHardwareCanvas",
                     Collections.emptyList(), "Landroid/graphics/Canvas;")) {

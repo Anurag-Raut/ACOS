@@ -8,7 +8,7 @@ import zipfile
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().with_name("build-framework-overlay.sh")
-MARKER = b"acos-framework-overlay/v4"
+MARKER = b"acos-framework-overlay/v5"
 KINDS = (
     "bitmap viewroot textureview surface canvas rendernode rendereffect view surfaceview insets "
     "animatedvector animatedvector-rt"
@@ -305,6 +305,8 @@ public class VerifyOverlay {
         boolean viewRoot = false;
         boolean follows = false;
         boolean surface = false;
+        boolean invalidateNoCheckThread = false;
+        boolean requestLayoutKeepsCheckThread = false;
         for (String path : args) {
             DexBackedDexFile dex = new DexBackedDexFile(
                     Opcodes.forApi(34), Files.readAllBytes(Paths.get(path)));
@@ -339,6 +341,42 @@ public class VerifyOverlay {
                 }
                 viewRoot = true;
                 for (Method m : c.getMethods()) {
+                    if (m.getName().equals("invalidateChildInParent")) {
+                        MethodImplementation im = m.getImplementation();
+                        if (im == null) continue;
+                        boolean callsCheckThread = false;
+                        for (Instruction ins : im.getInstructions()) {
+                            if (ins instanceof ReferenceInstruction) {
+                                Reference ref = ((ReferenceInstruction) ins).getReference();
+                                if (ref instanceof MethodReference) {
+                                    MethodReference mr = (MethodReference) ref;
+                                    if (mr.getDefiningClass().equals("Landroid/view/ViewRootImpl;")
+                                            && mr.getName().equals("checkThread")) {
+                                        callsCheckThread = true;
+                                    }
+                                }
+                            }
+                        }
+                        if (!callsCheckThread) invalidateNoCheckThread = true;
+                        continue;
+                    }
+                    if (m.getName().equals("requestLayout") && m.getParameterTypes().isEmpty()) {
+                        MethodImplementation im = m.getImplementation();
+                        if (im == null) continue;
+                        for (Instruction ins : im.getInstructions()) {
+                            if (ins instanceof ReferenceInstruction) {
+                                Reference ref = ((ReferenceInstruction) ins).getReference();
+                                if (ref instanceof MethodReference) {
+                                    MethodReference mr = (MethodReference) ref;
+                                    if (mr.getDefiningClass().equals("Landroid/view/ViewRootImpl;")
+                                            && mr.getName().equals("checkThread")) {
+                                        requestLayoutKeepsCheckThread = true;
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if (!m.getName().equals("drawSoftware")) {
                         continue;
                     }
@@ -370,8 +408,12 @@ public class VerifyOverlay {
             }
         }
         System.out.println(
-                "helper=" + helper + " viewRoot=" + viewRoot + " follows=" + follows + " surface=" + surface);
-        if (!helper || !viewRoot || !follows || !surface) {
+                "helper=" + helper + " viewRoot=" + viewRoot + " follows=" + follows
+                + " surface=" + surface
+                + " invalidateNoCheckThread=" + invalidateNoCheckThread
+                + " requestLayoutKeepsCheckThread=" + requestLayoutKeepsCheckThread);
+        if (!helper || !viewRoot || !follows || !surface
+                || !invalidateNoCheckThread || !requestLayoutKeepsCheckThread) {
             System.exit(1);
         }
     }
@@ -402,7 +444,11 @@ public class VerifyOverlay {
                 capture_output=True,
             )
             self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
-            self.assertIn("helper=true viewRoot=true follows=true surface=true", verify.stdout)
+            self.assertIn(
+                "helper=true viewRoot=true follows=true surface=true"
+                " invalidateNoCheckThread=true requestLayoutKeepsCheckThread=true",
+                verify.stdout,
+            )
 
 
 if __name__ == "__main__":

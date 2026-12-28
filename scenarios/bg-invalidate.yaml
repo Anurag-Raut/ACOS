@@ -1,0 +1,18 @@
+version: 1
+name: bg-invalidate
+description: >-
+  Verify View.invalidate() from a background thread succeeds while
+  View.requestLayout() from a background thread still throws
+  CalledFromWrongThreadException.
+app: fixtures/build/apps/bg-invalidate.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch: {activity: dev.acos.fixtures.bginvalidate/.MainActivity, clear_state: true}
+  - wait_for: {selector: {text: {exact: "invalidate=ok requestLayout=CalledFromWrongThreadException"}}, timeout_ms: 20000}
+  - assert_text: {selector: {id: status}, text: {exact: "invalidate=ok requestLayout=CalledFromWrongThreadException"}}
