@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:padding="16dp"
+    android:background="#ffffff">
+
+    <TextView
+        android:id="@+id/status"
+        android:layout_width="match_parent"
+        android:layout_height="64dp"
+        android:gravity="center_vertical"
+        android:text="idle"
+        android:textSize="18sp"
+        android:textColor="#111111"
+        android:background="#eeeeee" />
+
+    <Button
+        android:id="@+id/drag_source"
+        android:layout_width="match_parent"
+        android:layout_height="80dp"
+        android:layout_marginTop="8dp"
+        android:text="Drag source"
+        android:textSize="18sp" />
+
+    <Button
+        android:id="@+id/cancel_source"
+        android:layout_width="match_parent"
+        android:layout_height="80dp"
+        android:layout_marginTop="8dp"
+        android:text="Cancel source"
+        android:textSize="18sp" />
+
+    <TextView
+        android:id="@+id/drop_accept"
+        android:layout_width="match_parent"
+        android:layout_height="140dp"
+        android:layout_marginTop="12dp"
+        android:gravity="center"
+        android:text="Drop accept"
+        android:textSize="18sp"
+        android:background="#b8f0b8" />
+
+    <TextView
+        android:id="@+id/drop_reject"
+        android:layout_width="match_parent"
+        android:layout_height="140dp"
+        android:layout_marginTop="8dp"
+        android:gravity="center"
+        android:text="Reject drop"
+        android:textSize="18sp"
+        android:background="#f0b8b8" />
+
+    <TextView
+        android:id="@+id/blank"
+        android:layout_width="match_parent"
+        android:layout_height="140dp"
+        android:layout_marginTop="8dp"
+        android:gravity="center"
+        android:text="Blank area"
+        android:textSize="18sp"
+        android:background="#d8dcf0" />
+
+    <Button
+        android:id="@+id/global_source"
+        android:layout_width="match_parent"
+        android:layout_height="48dp"
+        android:layout_marginTop="8dp"
+        android:text="Global source"
+        android:textSize="14sp" />
+</LinearLayout>

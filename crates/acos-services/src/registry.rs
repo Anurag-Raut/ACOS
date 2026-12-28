@@ -497,6 +497,17 @@ pub fn install_with_handles_and_insets(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .prompts = Some(Arc::clone(&prompts));
+    pms_shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .runtime_permissions = Some(Arc::clone(&permissions));
+    let projection = crate::projection::ProjectionState::new(
+        Arc::clone(&pms_shared),
+        Arc::clone(&atms),
+        Arc::clone(&compositor),
+        host.node_registrar(),
+    );
+    host.set_projection_state(Arc::clone(&projection));
     let package_installer = host.register_dynamic(
         crate::pms::PACKAGE_INSTALLER_DESCRIPTOR,
         Box::new(crate::pms::PackageInstallerService::new(Arc::clone(
@@ -515,6 +526,12 @@ pub fn install_with_handles_and_insets(
         a11y_state.windows = Some(Arc::clone(&wms_state));
         // MODA11Y4: the same input channels the session's Back uses.
         a11y_state.input = Some(a11y_input);
+        // UiAutomation `performGlobalAction(HOME)` launches through the
+        // session's activity-task state.
+        a11y_state.atms = Some(Arc::clone(&atms));
+        // UiAutomation permission operations write the session's permission
+        // table and read the shell permission identity from it.
+        a11y_state.permissions = Some(Arc::clone(&permissions));
         // MODA11YNATIVE: `takeScreenshot` captures the composited frame and
         // answers the `FLAG_SECURE` question from the same C1 state the
         // session's captures read.
@@ -652,12 +669,15 @@ pub fn install_with_handles_and_insets(
             &pms_shared,
         ))),
     );
+    let display_projection = Arc::clone(&projection);
     host.register(
         "display",
         "android.hardware.display.IDisplayManager",
         move |_w| {
-            Box::new(crate::display::DisplayService::new(Arc::clone(&display)))
-                as Box<dyn ServiceObject>
+            Box::new(crate::display::DisplayService::new_with_projection(
+                Arc::clone(&display),
+                Arc::clone(&display_projection),
+            )) as Box<dyn ServiceObject>
         },
     );
     host.register(

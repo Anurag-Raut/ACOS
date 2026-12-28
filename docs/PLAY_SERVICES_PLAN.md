@@ -16,7 +16,7 @@ claim. The v0.10.0 release also ships an explicit, opt-in offline `gms: microg` 
 the stock microG Services and Companion APK pair is fetched by a pinned script, never
 shipped or enabled by default, verified before activation, and labelled
 `gms:microg+spoofed-signature` when active. MicroG runs only in Sessions with `network: off`
-(an attached `webview` still uses the Host network) and never shares a Session with `gms: scripted`. Evidence for G1-G4 and the
+(an attached `webview` follows the Session network rules and is offline too) and never shares a Session with `gms: scripted`. Evidence for G1-G4 and the
 opt-in microG slices is in `results/handoff/V0100/REPORT.md`.
 Roadmap item: Tier 2 #5 (`docs/ROADMAP.md`).
 Baseline measured 2026-12-01 on `origin/main` 2974cbce7, real ART (`acos verify --engine art`).

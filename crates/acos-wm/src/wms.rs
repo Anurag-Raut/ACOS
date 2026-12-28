@@ -300,6 +300,9 @@ pub struct WindowManager {
     /// Per-package application locale overrides (`LocaleManager`), canonical
     /// comma-separated tags. Windows of a package combine these before `locale`.
     pub app_locales: HashMap<String, String>,
+    /// Locale tags the package's own resources define, used to pick the best
+    /// match from an application locale list.
+    pub app_supported_locales: HashMap<String, Vec<String>>,
 }
 
 impl WindowManager {
@@ -327,6 +330,7 @@ impl WindowManager {
             ui_mode: 0x11,
             locale: None,
             app_locales: HashMap::new(),
+            app_supported_locales: HashMap::new(),
         }
     }
 
@@ -880,6 +884,7 @@ impl WindowManager {
     pub fn set_top_activity(&mut self, token: Option<u64>) {
         self.top_activity = token;
         self.raise_top_activity_windows();
+        self.raise_pinned_task_windows();
         self.renumber_z();
         self.publish_focus_transition();
     }
@@ -1335,11 +1340,25 @@ impl WindowManager {
         }
     }
 
+    pub fn set_app_supported_locales(&mut self, package: &str, locales: Vec<String>) {
+        if locales.is_empty() {
+            self.app_supported_locales.remove(package);
+        } else {
+            self.app_supported_locales
+                .insert(package.to_string(), locales);
+        }
+    }
+
     fn effective_locale_for(&self, package: Option<&str>) -> Option<String> {
-        let app = package
-            .and_then(|name| self.app_locales.get(name))
-            .map(String::as_str)?;
-        effective_locale(Some(app), self.locale.as_deref())
+        let package = package?;
+        let app = self.app_locales.get(package).map(String::as_str)?;
+        let effective = effective_locale(Some(app), self.locale.as_deref())?;
+        match self.app_supported_locales.get(package) {
+            Some(supported) if !supported.is_empty() => {
+                Some(resolve_locale_tags(&effective, supported))
+            }
+            _ => Some(effective),
+        }
     }
 
     /// `WindowManagerService.addWindowToken(token, TYPE_ACCESSIBILITY_OVERLAY,
@@ -2286,6 +2305,127 @@ pub fn effective_locale(app: Option<&str>, system: Option<&str>) -> Option<Strin
     Some(tags.join(","))
 }
 
+fn locale_is_pseudo(tag: &str) -> bool {
+    let lower = tag.trim().to_ascii_lowercase();
+    lower == "en-xa"
+        || lower == "ar-xb"
+        || lower.starts_with("en-xa-")
+        || lower.starts_with("ar-xb-")
+}
+
+fn locale_language(tag: &str) -> String {
+    let language = tag
+        .trim()
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match language.as_str() {
+        "iw" => "he".to_string(),
+        "in" => "id".to_string(),
+        "ji" => "yi".to_string(),
+        "tl" => "fil".to_string(),
+        _ => language,
+    }
+}
+
+fn locale_script(tag: &str) -> Option<String> {
+    for part in tag.trim().split(['-', '_']).skip(1) {
+        if part.len() == 1 {
+            break;
+        }
+        if part.len() == 4 && part.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return Some(part.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn locale_likely_script(tag: &str) -> Option<String> {
+    if let Some(script) = locale_script(tag) {
+        return Some(script);
+    }
+    let language = locale_language(tag);
+    if language == "zh" {
+        let traditional = tag
+            .trim()
+            .split(['-', '_'])
+            .skip(1)
+            .any(|part| matches!(part.to_ascii_uppercase().as_str(), "TW" | "HK" | "MO"));
+        return Some(if traditional { "hant" } else { "hans" }.to_string());
+    }
+    if language == "en" {
+        return Some("latn".to_string());
+    }
+    None
+}
+
+fn locale_matches_language_and_script(supported: &str, desired: &str) -> bool {
+    if supported.eq_ignore_ascii_case(desired) {
+        return true;
+    }
+    if locale_is_pseudo(supported) || locale_is_pseudo(desired) {
+        return false;
+    }
+    if locale_language(supported) != locale_language(desired) {
+        return false;
+    }
+    match (locale_likely_script(supported), locale_likely_script(desired)) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
+/// Pick the best application locale tag from a comma-separated list against
+/// the package's own resource locales, matching AOSP
+/// `LocaleList.getFirstMatchWithEnglishSupported` (English counts as
+/// supported). When the best tag is already first, the list is unchanged.
+#[must_use]
+pub fn resolve_locale_tags(locale: &str, supported: &[String]) -> String {
+    let requested: Vec<&str> = locale
+        .split(',')
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+        .collect();
+    if requested.len() <= 1 || supported.is_empty() {
+        return locale.to_string();
+    }
+    let mut best = usize::MAX;
+    if let Some(index) = requested
+        .iter()
+        .position(|tag| locale_matches_language_and_script("en-Latn", tag))
+    {
+        if index == 0 {
+            return locale.to_string();
+        }
+        best = index;
+    }
+    for supported_tag in supported {
+        for (index, desired) in requested.iter().enumerate() {
+            if locale_matches_language_and_script(supported_tag, desired) {
+                if index == 0 {
+                    return locale.to_string();
+                }
+                if index < best {
+                    best = index;
+                }
+                break;
+            }
+        }
+    }
+    if best == usize::MAX || best >= requested.len() {
+        return locale.to_string();
+    }
+    let mut reordered = Vec::with_capacity(requested.len());
+    reordered.push(requested[best]);
+    for (index, tag) in requested.iter().enumerate() {
+        if index != best {
+            reordered.push(tag);
+        }
+    }
+    reordered.join(",")
+}
+
 /// Whether a locale tag selects a right-to-left script (AOSP
 /// `TextUtils.getLayoutDirectionFromLocale` -> `View.LAYOUT_DIRECTION_RTL`).
 #[must_use]
@@ -2628,6 +2768,43 @@ mod tests {
         assert_eq!(wm.merged_configuration().global.screen_layout & 0xc0, 0x80);
         wm.set_locale(None);
         assert_eq!(wm.merged_configuration().global.screen_layout, REFERENCE_SCREEN_LAYOUT);
+    }
+
+    #[test]
+    fn multi_tag_locale_resolves_best_app_language_and_direction() {
+        let supported = vec!["ar".to_string(), "de".to_string()];
+        assert_eq!(
+            resolve_locale_tags("fr,ar,en-US", &supported),
+            "ar,fr,en-US"
+        );
+        assert_eq!(
+            resolve_locale_tags("fr,de,en-US", &supported),
+            "de,fr,en-US"
+        );
+        assert_eq!(
+            resolve_locale_tags("ar,de,en-US", &supported),
+            "ar,de,en-US"
+        );
+        assert_eq!(resolve_locale_tags("en,fr", &supported), "en,fr");
+        assert_eq!(resolve_locale_tags("fr,ar", &[]), "fr,ar");
+        assert_eq!(resolve_locale_tags("xx,es", &supported), "xx,es");
+
+        let display = DisplaySpec::reference_with_insets(InsetsMode::Carve);
+        let mut wm = WindowManager::new(display);
+        wm.set_locale(Some("en-US".to_string()));
+        wm.set_app_supported_locales("dev.acos.app", supported);
+        wm.set_app_locale("dev.acos.app", Some("fr,ar".to_string()));
+        let resolved = wm.effective_locale_for(Some("dev.acos.app"));
+        assert_eq!(resolved.as_deref(), Some("ar,fr,en-US"));
+        let cfg = reference_merged_configuration_with_locale(&display, 0x11, resolved.as_deref());
+        assert_eq!(cfg.global.locale_list.as_deref(), Some("ar,fr,en-US"));
+        assert_eq!(cfg.global.screen_layout & 0xc0, 0x80, "LAYOUTDIR_RTL");
+
+        wm.set_app_locale("dev.acos.app", Some("fr,de".to_string()));
+        let resolved = wm.effective_locale_for(Some("dev.acos.app"));
+        assert_eq!(resolved.as_deref(), Some("de,fr,en-US"));
+        let cfg = reference_merged_configuration_with_locale(&display, 0x11, resolved.as_deref());
+        assert_eq!(cfg.global.screen_layout & 0xc0, 0x40, "LAYOUTDIR_LTR");
     }
 
     #[test]
@@ -3379,6 +3556,7 @@ mod tests {
         wm.bind_task_activity(DEFAULT_TASK_ID, "dev.acos.app.PipActivity");
         let mut home_params = app_params();
         home_params.title = Some("com.acos.launcher/com.acos.launcher.LauncherActivity".to_string());
+        home_params.token = Some(BinderId(0x9));
         let home = wm
             .add_to_display_as_user(sess, BinderId(0x200), home_params, 0)
             .unwrap()
@@ -3391,6 +3569,9 @@ mod tests {
         assert_eq!(wm.window_task.get(&pip), Some(&DEFAULT_TASK_ID));
         assert_eq!(wm.window_task.get(&home), None);
         assert_eq!(wm.focus_target(), Some(home));
+
+        wm.set_top_activity(Some(0x9));
+        assert!(wm.layer_stack().z_of(home) < wm.layer_stack().z_of(pip));
 
         wm.clear_task_bounds(DEFAULT_TASK_ID);
         wm.raise_task(DEFAULT_TASK_ID);

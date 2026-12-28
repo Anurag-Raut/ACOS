@@ -214,6 +214,30 @@ public class MainActivity extends Activity {
                 setLocales(lm, LocaleList.getEmptyLocaleList(), "system");
             }
         });
+        ((Button) findViewById(R.id.btn_fr_ar)).setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                setLocales(lm, LocaleList.forLanguageTags("fr,ar"), "fr,ar");
+            }
+        });
+        ((Button) findViewById(R.id.btn_fr_de)).setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                setLocales(lm, LocaleList.forLanguageTags("fr,de"), "fr,de");
+            }
+        });
+        ((Button) findViewById(R.id.btn_ar_de)).setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                setLocales(lm, LocaleList.forLanguageTags("ar,de"), "ar,de");
+            }
+        });
+        ((Button) findViewById(R.id.btn_config)).setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                startActivity(new Intent(MainActivity.this, ConfigActivity.class));
+            }
+        });
         update();
         Log.i(TAG, "onCreate");
     }

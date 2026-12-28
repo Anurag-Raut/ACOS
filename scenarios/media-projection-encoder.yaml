@@ -1,0 +1,44 @@
+version: 1
+name: media-projection-encoder
+description: MediaCodec lists video encoders and createEncoderByType succeeds for every probed video MIME type
+app: fixtures/build/apps/media-projection-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities: [ui.offscreen, ui.text, input]
+services:
+  - id: system.media-projection
+    profile: real
+expectation: pass
+budgets: {memory_mib: 1536, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.mediaprojectionprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: status, text: {contains: "READY mediaprojectionprobe"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {id: encoder}
+      settle: content
+      settle_timeout_ms: 10000
+  - wait_for:
+      selector: {id: status, text: {contains: "ENCODER done"}}
+      timeout_ms: 60000
+  - assert_log:
+      tag: AcosMpProbe
+      patterns:
+        - '^ENCODER start$'
+        - '^ENCODER list count=54 enc=\[.*c2\.android\.avc\.encoder,OMX\.google\.h264\.encoder,c2\.android\.h263\.encoder,.*c2\.android\.hevc\.encoder,.*c2\.android\.vp9\.encoder,OMX\.google\.vp9\.encoder\] dec=\[.*c2\.android\.avc\.decoder,.*\]$'
+        - '^ENCODER create mime=video/avc ok name=c2\.android\.avc\.encoder$'
+        - '^ENCODER create mime=video/hevc ok name=c2\.android\.hevc\.encoder$'
+        - '^ENCODER create mime=video/mp4v-es ok name=c2\.android\.mpeg4\.encoder$'
+        - '^ENCODER create mime=video/3gpp ok name=c2\.android\.h263\.encoder$'
+        - '^ENCODER create mime=video/x-vnd\.on2\.vp8 ok name=c2\.android\.vp8\.encoder$'
+        - '^ENCODER create mime=video/x-vnd\.on2\.vp9 ok name=c2\.android\.vp9\.encoder$'
+        - '^ENCODER mediarecorder skipped$'
+        - '^ENCODER done$'
+      timeout_ms: 10000
+  - assert_no_crash: {}

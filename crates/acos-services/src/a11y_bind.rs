@@ -419,6 +419,35 @@ pub fn init_delivery(
     }
 }
 
+/// Queue `IAccessibilityManagerClient.setState` when the state flag word moved.
+///
+/// `UiAutomation.connect` and `disconnect` change introspection without
+/// writing settings, so `sync_enabled_services` alone cannot notify connected
+/// manager clients. `notified_flags` records what those clients last saw.
+pub fn notify_state_change(state: &mut A11yState) -> Vec<PendingDelivery> {
+    const MANAGER_CLIENT: &str = "android.view.accessibility.IAccessibilityManagerClient";
+    let new_flags = state.flags();
+    if new_flags == state.notified_flags {
+        return Vec::new();
+    }
+    state.notified_flags = new_flags;
+    let mut deliveries = Vec::new();
+    for &client in &state.clients {
+        let mut set_state = Parcel::new();
+        if set_state.write_interface_token(MANAGER_CLIENT).is_ok() {
+            set_state.write_int32(new_flags);
+            deliveries.push(PendingDelivery {
+                target: BinderId(client),
+                interface: MANAGER_CLIENT.to_string(),
+                code: 1,
+                method: "setState".into(),
+                data: set_state,
+            });
+        }
+    }
+    deliveries
+}
+
 /// `IAccessibilityInteractionConnection`: the app-side object the system calls
 /// to reach a window's node tree.
 pub const INTERACTION_CONNECTION: &str =
@@ -473,28 +502,40 @@ pub fn windows_changed_deliveries(state: &mut crate::misc::A11yState) -> Vec<Pen
     if changes.is_empty() {
         return Vec::new();
     }
-    let Some(bound) = state.bound_service.clone() else {
+    let service = state
+        .bound_service
+        .as_ref()
+        .map(|bound| (bound.binder, bound.connection_id));
+    let automation = state
+        .role_client(crate::misc::A11yRole::Automation)
+        .map(|client| {
+            (
+                client,
+                state.role_connection_id(crate::misc::A11yRole::Automation),
+            )
+        });
+    if service.is_none() && automation.is_none() {
         return Vec::new();
-    };
+    }
     let mut out = Vec::new();
     for change in changes {
-        // AOSP addresses the event at the accessibility window id, which is
-        // assigned per `IWindow` on first use (never reused).
         let window_id = state.window_id_for(change.window);
-        let data = match windows_changed_event(bound.connection_id, window_id, change.changes) {
-            Ok(data) => data,
-            Err(error) => {
-                eprintln!("{SERVICE_CLIENT}.onAccessibilityEvent: {error}");
-                continue;
-            }
-        };
-        out.push(PendingDelivery {
-            target: BinderId(bound.binder),
-            interface: SERVICE_CLIENT.to_string(),
-            code: SERVICE_CLIENT_ON_ACCESSIBILITY_EVENT,
-            method: "onAccessibilityEvent".into(),
-            data,
-        });
+        for (client, connection_id) in [service, automation].into_iter().flatten() {
+            let data = match windows_changed_event(connection_id, window_id, change.changes) {
+                Ok(data) => data,
+                Err(error) => {
+                    eprintln!("{SERVICE_CLIENT}.onAccessibilityEvent: {error}");
+                    continue;
+                }
+            };
+            out.push(PendingDelivery {
+                target: BinderId(client),
+                interface: SERVICE_CLIENT.to_string(),
+                code: SERVICE_CLIENT_ON_ACCESSIBILITY_EVENT,
+                method: "onAccessibilityEvent".into(),
+                data,
+            });
+        }
     }
     out
 }
@@ -529,11 +570,7 @@ fn windows_changed_event(connection_id: i32, window_id: i32, changes: i32) -> Re
                          // `Spanned` branch and desynchronises the whole record.
     data.write_int32(1); // mPackageName: not spanned
     data.write_string8_opt(None)?; // mPackageName: null
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
-        .unwrap_or(0);
-    data.write_int64(now_ms); // mEventTime
+    data.write_int64(crate::misc::A11yState::uptime_ms()); // mEventTime
                               // AMS sets the record's connection id when the service may retrieve
                               // window content, and lets the event carry no source otherwise
                               // (`AbstractAccessibilityServiceConnection.notifyAccessibilityEvent`).
@@ -766,6 +803,7 @@ impl Interaction {
 /// rest with a structured `UNSUPPORTED_ANDROID_API`, never a made-up reply.
 pub struct A11yConnectionNode {
     state: Arc<Mutex<A11yState>>,
+    role: crate::misc::A11yRole,
     deliveries: Vec<PendingDelivery>,
     /// Gestures whose events are being published over their declared timeline
     /// (AOSP's `MotionEventInjector` shape; see [`crate::misc::PacedGesture`]).
@@ -773,11 +811,22 @@ pub struct A11yConnectionNode {
 }
 
 impl A11yConnectionNode {
-    /// Wrap the module state.
+    /// Wrap the module state for a bound accessibility service.
     #[must_use]
     pub fn new(state: Arc<Mutex<A11yState>>) -> Self {
+        Self::with_role(state, crate::misc::A11yRole::Service)
+    }
+
+    /// Wrap the module state for the instrumented test process's UiAutomation.
+    #[must_use]
+    pub fn new_automation(state: Arc<Mutex<A11yState>>) -> Self {
+        Self::with_role(state, crate::misc::A11yRole::Automation)
+    }
+
+    fn with_role(state: Arc<Mutex<A11yState>>, role: crate::misc::A11yRole) -> Self {
         Self {
             state,
+            role,
             deliveries: Vec::new(),
             paced: Vec::new(),
         }
@@ -827,8 +876,17 @@ impl A11yConnectionNode {
                 })?;
         // Only `findAccessibilityNodeInfoByAccessibilityId` carries `flags`;
         // the text/view-id twins go straight from the callback to the thread id
-        // (the image's `IAccessibilityServiceConnection` signatures).
-        let flags = if code == 3 { data.read_int32()? } else { 0 };
+        // (the image's `IAccessibilityServiceConnection` signatures). The
+        // system connection ORs the role's fetch flags into every request
+        // (`AbstractAccessibilityServiceConnection` builds `mFetchFlags` from
+        // the service info), which is what makes the app report view ids.
+        let fetch_flags = state.role_fetch_flags(self.role);
+        let flags = fetch_flags
+            | if code == 3 {
+                data.read_int32()?
+            } else {
+                0
+            };
         let thread_id = data.read_int64()?;
         let bundle = if code == 3 {
             let present = data.read_int32()?;
@@ -931,6 +989,7 @@ impl A11yConnectionNode {
         display_id: i32,
         state: &mut A11yState,
     ) -> crate::misc::A11yGestureRecord {
+        let role = self.role;
         let denied = |reason: String| crate::misc::A11yGestureRecord {
             sequence,
             events: steps.len(),
@@ -939,27 +998,19 @@ impl A11yConnectionNode {
             delivered: false,
             reason: Some(reason),
         };
-        if !state.can_perform_gestures() {
-            // AOSP: `if (mServiceInterface != null &&
-            // mSecurityPolicy.canPerformGestures(this))` — no injection and no
-            // callback for a service without the capability.
+        if !state.role_can_perform_gestures(role) {
             return denied(format!(
                 "dispatchGesture({sequence}): the service declares no canPerformGestures \
                  capability, so AOSP neither injects nor answers"
             ));
         }
-        let Some(bound) = state.bound_service.clone() else {
+        let Some(client) = state.role_client(role) else {
             return denied(format!(
-                "dispatchGesture({sequence}): no accessibility service is bound"
+                "dispatchGesture({sequence}): no accessibility client is connected"
             ));
         };
         if display_id != 0 {
-            // AOSP resolves the injector **per display**
-            // (`getMotionEventInjectorForDisplayLocked`); ACOS composites one
-            // display (id 0), so a gesture for another display has no injector
-            // and AOSP's own answer is `onPerformGestureResult(sequence,
-            // false)`.
-            let delivery = gesture_result_delivery(&bound, sequence, false);
+            let delivery = gesture_result_delivery(client, sequence, false);
             self.deliveries.push(delivery);
             return denied(format!(
                 "dispatchGesture({sequence}): no motion event injector for display {display_id}"
@@ -967,7 +1018,7 @@ impl A11yConnectionNode {
         }
         let events = crate::a11y_native::GestureStep::gesture_events(steps);
         let Some(first) = events.first() else {
-            let delivery = gesture_result_delivery(&bound, sequence, false);
+            let delivery = gesture_result_delivery(client, sequence, false);
             self.deliveries.push(delivery);
             return denied(format!(
                 "dispatchGesture({sequence}): the gesture has no touch events"
@@ -977,7 +1028,7 @@ impl A11yConnectionNode {
         let (token, origin) = match state.gesture_target(start_x, start_y) {
             Ok(target) => target,
             Err(error) => {
-                let delivery = gesture_result_delivery(&bound, sequence, false);
+                let delivery = gesture_result_delivery(client, sequence, false);
                 self.deliveries.push(delivery);
                 return denied(format!("dispatchGesture({sequence}): {error}"));
             }
@@ -1000,7 +1051,7 @@ impl A11yConnectionNode {
         // device gives when its injector is gone, instead of failing at the
         // first paced event after the app was told `true`.
         if !state.gesture_channel_is_live(token) {
-            let delivery = gesture_result_delivery(&bound, sequence, false);
+            let delivery = gesture_result_delivery(client, sequence, false);
             self.deliveries.push(delivery);
             return denied(format!(
                 "dispatchGesture({sequence}): input channel {:#x} is not live",
@@ -1032,7 +1083,7 @@ impl A11yConnectionNode {
         self.paced.push(crate::misc::PacedGesture {
             sequence,
             token,
-            bound,
+            client,
             events: channel_events,
             next: 0,
             started: std::time::Instant::now(),
@@ -1100,7 +1151,7 @@ impl A11yConnectionNode {
                 gesture.sequence
             ));
             self.deliveries.push(gesture_result_delivery(
-                &gesture.bound,
+                gesture.client,
                 gesture.sequence,
                 delivered,
             ));
@@ -1149,7 +1200,8 @@ impl A11yConnectionNode {
             return Ok(());
         }
         state.last_screenshot_ms = Some(now);
-        if !state.can_take_screenshot() {
+        let role = self.role;
+        if !state.role_can_take_screenshot(role) {
             // AOSP throws: `throw new SecurityException("Services don't have
             // the capability of taking the screenshot.")`.
             state.unsupported.push(format!(
@@ -1244,7 +1296,13 @@ impl A11yConnectionNode {
         let node_id = data.read_int64()?;
         let action = data.read_int32()?;
         let present = data.read_int32()?;
-        let bundle = (present != 0).then(|| (data.data_position(), data.remaining()));
+        let bundle = if present != 0 {
+            let start = data.data_position();
+            let _ = crate::parcelable::read_bundle(data)?;
+            Some((start, data.data_position() - start))
+        } else {
+            None
+        };
         let interaction_id = data.read_int32()?;
         let callback =
             data.read_strong_binder()?
@@ -1273,7 +1331,7 @@ impl A11yConnectionNode {
             action,
             interaction_id,
             callback,
-            flags: 0,
+            flags: state.role_fetch_flags(self.role),
             thread_id,
             bundle,
         };
@@ -1375,13 +1433,17 @@ impl ServiceObject for A11yConnectionNode {
         match name {
             "setServiceInfo" => {
                 let present = data.read_int32()?;
-                if present != 0 {
+                let value = if present != 0 {
                     let info = crate::parcelable::read_payload(
                         "android.accessibilityservice.AccessibilityServiceInfo",
                         data,
                     )?;
-                    state.set_service_info(Some(Value::Parcelable(info)));
-                }
+                    Some(Value::Parcelable(info))
+                } else {
+                    None
+                };
+                let role = self.role;
+                state.role_set_service_info(role, value);
                 crate::exception::write_no_exception(reply);
             }
             "setAttributionTag" => {
@@ -1391,13 +1453,18 @@ impl ServiceObject for A11yConnectionNode {
                 crate::exception::write_no_exception(reply);
             }
             "getServiceInfo" => {
+                let role = self.role;
                 let info = state
-                    .bound_info()
+                    .role_info(role)
                     .or_else(|| {
-                        state
-                            .enabled_services
-                            .first()
-                            .and_then(|c| service_info_value(c))
+                        if role == crate::misc::A11yRole::Service {
+                            state
+                                .enabled_services
+                                .first()
+                                .and_then(|c| service_info_value(c))
+                        } else {
+                            None
+                        }
                     })
                     .unwrap_or(Value::Parcelable(Parcelable::Null));
                 crate::exception::write_no_exception(reply);
@@ -1418,7 +1485,9 @@ impl ServiceObject for A11yConnectionNode {
                 let _ = reply.write_int32(0);
             }
             "disableSelf" => {
-                state.self_disabled = true;
+                if self.role == crate::misc::A11yRole::Service {
+                    state.self_disabled = true;
+                }
                 crate::exception::write_no_exception(reply);
             }
             "performGlobalAction" => {
@@ -1444,6 +1513,12 @@ impl ServiceObject for A11yConnectionNode {
                     reply.write_int32(1);
                     return Ok(true);
                 }
+                if action == GLOBAL_ACTION_HOME {
+                    state.launch_home()?;
+                    crate::exception::write_no_exception(reply);
+                    reply.write_int32(1);
+                    return Ok(true);
+                }
                 state
                     .unsupported
                     .push(format!("performGlobalAction({action})"));
@@ -1451,7 +1526,7 @@ impl ServiceObject for A11yConnectionNode {
                     module: "accessibility",
                     detail: format!(
                         "performGlobalAction({action}) is not reachable from a bound service yet: 
-                         BACK is routed to the session's Back path; HOME/RECENTS/NOTIFICATIONS 
+                         BACK and HOME are routed to the session's Back path; RECENTS/NOTIFICATIONS 
                          are system-UI actions that need system apps"
                     ),
                 });
@@ -1467,8 +1542,11 @@ impl ServiceObject for A11yConnectionNode {
                 // half (the window is known / active) always holds here and the
                 // content capability is the gate. AOSP answers `null` — the
                 // client sees "no node", not an exception.
-                state.service_uses_cache = true;
-                if !state.can_retrieve_window_content() {
+                let role = self.role;
+                if role == crate::misc::A11yRole::Service {
+                    state.service_uses_cache = true;
+                }
+                if !state.role_can_retrieve_window_content(role) {
                     state.unsupported.push(format!("{name} denied"));
                     crate::exception::write_no_exception(reply);
                     let _ = reply.write_int32(-1);
@@ -1479,7 +1557,8 @@ impl ServiceObject for A11yConnectionNode {
             "performAccessibilityAction" => {
                 // `performAccessibilityAction` gates on the same
                 // `canGetAccessibilityNodeInfoLocked` and answers `false`.
-                if !state.can_retrieve_window_content() {
+                let role = self.role;
+                if !state.role_can_retrieve_window_content(role) {
                     state
                         .unsupported
                         .push("performAccessibilityAction denied".into());
@@ -1491,13 +1570,16 @@ impl ServiceObject for A11yConnectionNode {
             }
             "getWindows" => {
                 crate::trace::line("ACOSA11Y getWindows enter");
-                state.service_uses_cache = true;
+                let role = self.role;
+                if role == crate::misc::A11yRole::Service {
+                    state.service_uses_cache = true;
+                }
                 // `AccessibilitySecurityPolicy.canRetrieveWindowsLocked`
                 // (`AbstractAccessibilityServiceConnection.getWindows`): a
                 // service without the content capability + interactive-windows
                 // flag gets `null`, which the framework turns into an empty
                 // window list — never an error and never the list.
-                if !state.can_retrieve_windows() {
+                if !state.role_can_retrieve_windows(role) {
                     state.unsupported.push("getWindows denied".into());
                     crate::exception::write_no_exception(reply);
                     let _ = reply.write_int32(0);
@@ -1505,7 +1587,7 @@ impl ServiceObject for A11yConnectionNode {
                 }
                 let windows = state.window_snapshot();
                 crate::trace::line(format!("ACOSA11Y getWindows snapshot={}", windows.len()));
-                let connection_id = state.bound_service.as_ref().map_or(-1, |b| b.connection_id);
+                let connection_id = state.role_connection_id(role);
                 crate::exception::write_no_exception(reply);
                 // `writeTypedObject(WindowListSparseArray)`: present, payload.
                 let _ = reply.write_int32(1);
@@ -1514,7 +1596,8 @@ impl ServiceObject for A11yConnectionNode {
             "getWindow" => {
                 // Same gate as `getWindows`: AOSP's `getWindow` checks
                 // `canRetrieveWindowsLocked` too and answers `null`.
-                if !state.can_retrieve_windows() {
+                let role = self.role;
+                if !state.role_can_retrieve_windows(role) {
                     state.unsupported.push("getWindow denied".into());
                     crate::exception::write_no_exception(reply);
                     let _ = reply.write_int32(0);
@@ -1525,7 +1608,7 @@ impl ServiceObject for A11yConnectionNode {
                 let window = state
                     .resolve_window(&windows, requested)
                     .and_then(|index| windows.get(index).cloned());
-                let connection_id = state.bound_service.as_ref().map_or(-1, |b| b.connection_id);
+                let connection_id = state.role_connection_id(role);
                 crate::exception::write_no_exception(reply);
                 match window {
                     Some(window) => {
@@ -1584,6 +1667,41 @@ impl ServiceObject for A11yConnectionNode {
                 expect_present(data, "takeScreenshot", "RemoteCallback")?;
                 let callback = data.read_strong_binder()?;
                 self.take_screenshot(display_id, callback, &mut state, reply)?;
+            }
+            "setAnimationScale" => {
+                let scale = data.read_float()?;
+                let Some(settings) = state.settings.clone() else {
+                    crate::exception::write_exception(
+                        reply,
+                        crate::exception::EX_UNSUPPORTED_OPERATION,
+                        "UNSUPPORTED_ANDROID_API: IAccessibilityServiceConnection.setAnimationScale \
+                         needs a Settings provider in this Session",
+                    )?;
+                    return Ok(true);
+                };
+                let value = java_float_string(scale);
+                {
+                    let mut settings = settings
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    settings.put(
+                        crate::provider::Namespace::Global,
+                        "window_animation_scale",
+                        &value,
+                    );
+                    settings.put(
+                        crate::provider::Namespace::Global,
+                        "transition_animation_scale",
+                        &value,
+                    );
+                    settings.put(
+                        crate::provider::Namespace::Global,
+                        "animator_duration_scale",
+                        &value,
+                    );
+                }
+                crate::animation::set_scale(scale);
+                crate::exception::write_no_exception(reply);
             }
             other => {
                 state.unsupported.push(format!("{interface}.{other}"));
@@ -1646,7 +1764,7 @@ pub const SERVICE_CLIENT_ON_PERFORM_GESTURE_RESULT: u32 = 11;
 /// The `onPerformGestureResult` delivery for a served gesture request.
 #[must_use]
 pub fn gesture_result_delivery(
-    bound: &crate::misc::A11yBoundService,
+    client: u64,
     sequence: i32,
     completed: bool,
 ) -> PendingDelivery {
@@ -1656,7 +1774,7 @@ pub fn gesture_result_delivery(
     data.write_int32(sequence);
     data.write_int32(i32::from(completed));
     PendingDelivery {
-        target: BinderId(bound.binder),
+        target: BinderId(client),
         interface: SERVICE_CLIENT.to_string(),
         code: SERVICE_CLIENT_ON_PERFORM_GESTURE_RESULT,
         method: "onPerformGestureResult".into(),
@@ -1666,7 +1784,7 @@ pub fn gesture_result_delivery(
 
 /// `IAccessibilityServiceConnection` transaction codes (AIDL declaration
 /// order), for the methods this node answers.
-const CONNECTION_METHODS: [(u32, &str); 16] = [
+const CONNECTION_METHODS: [(u32, &str); 17] = [
     (1, "setServiceInfo"),
     (2, "setAttributionTag"),
     (3, "findAccessibilityNodeInfoByAccessibilityId"),
@@ -1686,11 +1804,22 @@ const CONNECTION_METHODS: [(u32, &str); 16] = [
     // switch, not the AIDL file order (MODA11Y7 `wire-map.txt`).
     (33, "dispatchGesture"),
     (37, "takeScreenshot"),
+    (50, "setAnimationScale"),
 ];
 
-/// `AccessibilityService.GLOBAL_ACTION_BACK` (the only global action the
-/// module can route: a real Back key into the focused window).
+fn java_float_string(value: f32) -> String {
+    if value.is_finite() && value.fract() == 0.0 {
+        format!("{value:.1}")
+    } else {
+        value.to_string()
+    }
+}
+
+/// `AccessibilityService.GLOBAL_ACTION_BACK`.
 pub const GLOBAL_ACTION_BACK: i32 = 1;
+
+/// `AccessibilityService.GLOBAL_ACTION_HOME`.
+pub const GLOBAL_ACTION_HOME: i32 = 2;
 
 /// `IAccessibilityServiceClient.init`'s connection id: one per bound service.
 pub const FIRST_CONNECTION_ID: i32 = 1;

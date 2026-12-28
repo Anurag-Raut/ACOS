@@ -639,6 +639,7 @@ pub trait SessionBackend {
         _to: (f32, f32),
         _duration_ms: u64,
         _fling: bool,
+        _hold_ms: u64,
     ) -> Result<(), BackendError> {
         Err(BackendError::unsupported(
             "input.swipe",
@@ -691,7 +692,7 @@ pub trait SessionBackend {
             acos_verify::backend::ScrollUntilMovement::new(self.scroll_until_tree()?);
         let mut last: Option<(u64, usize, Vec<String>)> = None;
         for attempt in 1..=attempts {
-            self.swipe(from, to, duration_ms, fling)?;
+            self.swipe(from, to, duration_ms, fling, 0)?;
             // REL3H2: the swipe's own delivery (`handled`) is read before the
             // traversal, which overwrites the engine's last-input record.
             let delivery = self.last_input_delivery();
@@ -1529,6 +1530,7 @@ impl Backend for EngineBackend {
                         from,
                         to,
                         duration_ms,
+                        hold_ms,
                         fling,
                     } => {
                         if !caps.swipe {
@@ -1545,6 +1547,7 @@ impl Backend for EngineBackend {
                                 (to.0 as f32, to.1 as f32),
                                 *duration_ms,
                                 *fling,
+                                *hold_ms,
                             )?;
                         }
                         self.action_result(previous, action.kind())
@@ -2016,6 +2019,7 @@ fn windows_from_json(value: &serde_json::Value) -> Vec<acos_protocol::ui::Window
         seq: i64,
         sublayer: i32,
         is_sub: bool,
+        pinned: bool,
         parent: String,
         token: Option<String>,
     }
@@ -2080,6 +2084,10 @@ fn windows_from_json(value: &serde_json::Value) -> Vec<acos_protocol::ui::Window
                 .unwrap_or("")
                 .to_string(),
             is_sub,
+            pinned: row
+                .get("pinned")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
             seq,
             token: row
                 .get("token")
@@ -2088,7 +2096,8 @@ fn windows_from_json(value: &serde_json::Value) -> Vec<acos_protocol::ui::Window
             info,
         });
     }
-    // Top-level windows by (policy layer, creation order), with the base window
+    // Top-level windows by (policy layer, picture-in-picture above the other
+    // tasks, creation order), with the base window
     // of an activity below the other windows of that activity, as in
     // `WindowManager::raise_above_base`; a sub-window is
     // placed next to its parent at its own sub-layer, exactly as
@@ -2104,7 +2113,13 @@ fn windows_from_json(value: &serde_json::Value) -> Vec<acos_protocol::ui::Window
                 && row.token == base.token
                 && row.seq < base.seq
         });
-        (row.layer, base.map_or(row.seq, |base| base.seq), base.is_some(), row.seq)
+        (
+            row.layer,
+            row.pinned,
+            base.map_or(row.seq, |base| base.seq),
+            base.is_some(),
+            row.seq,
+        )
     });
     let mut subs: Vec<usize> = (0..raw.len()).filter(|i| raw[*i].is_sub).collect();
     subs.sort_by_key(|i| (raw[*i].sublayer, raw[*i].seq));
@@ -4172,6 +4187,19 @@ mod engine_tests {
             order,
             vec![("main".into(), 0), ("Dialog#0".into(), 1), ("Second#2".into(), 2)]
         );
+    }
+
+    #[test]
+    fn a_pinned_window_is_above_a_later_window_of_another_task() {
+        let value = serde_json::json!({
+            "nodes": [],
+            "windows": [
+                {"z":0,"window":"window-1#0","id":"aa","type":1,"token":"t1","pinned":true},
+                {"z":1,"window":"main","id":"bb","type":1,"token":"t2"},
+            ],
+        });
+        let order: Vec<_> = windows_from_json(&value).into_iter().map(|w| w.label).collect();
+        assert_eq!(order, ["main", "window-1#0"]);
     }
 
     #[test]

@@ -354,3 +354,24 @@ fn a_bundle_with_a_binder_has_its_exact_wire_length_and_a_foreign_node() {
     let id = reply_binder(TAG_PRIMARY, &frame);
     assert_eq!(peer.foreign_owner(id.0), Some((1, 7)));
 }
+
+#[test]
+fn a_synthetic_node_passed_back_to_the_peer_resolves_to_the_owners_binder() {
+    let mut peer = Peer::new();
+    peer.register_process(1, "dev.acos.fixtures.proc-b")
+        .unwrap();
+    let (_reply, node) = app_binder_reply(&mut peer, TAG_PRIMARY);
+    let mut parcel = Parcel::new();
+    parcel.write_strong_binder(BinderId(node));
+    let frame = acos_binder_peer::frame_from_parcel(
+        F_REQ,
+        &Frame::plain(F_REQ, 1, PING_TRANSACTION, 0, 0, Vec::new()),
+        &parcel,
+    );
+    let imported = peer.import_parcel_for(TAG_PRIMARY, &frame);
+    assert_eq!(
+        imported.binder_ids(),
+        vec![java_binder_id(1, 7)],
+        "a node handed back to the host names the owner's canonical binder"
+    );
+}

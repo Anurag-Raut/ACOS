@@ -3,7 +3,9 @@ use acos_apk::Apk;
 
 use crate::module::{ModuleConfig, ModuleSpec, Profile};
 use crate::capability_prompts::SETTINGS_ACTIONS;
-use crate::modules::{accessibility, permissions, settings, webview};
+use crate::modules::{
+    accessibility, media_projection, permissions, settings, wallpaper, webview,
+};
 use crate::permissions::{protection_bits, PermissionStore};
 
 /// The exact `auto` reason recorded when `media.session` attaches on its first
@@ -115,6 +117,89 @@ pub fn choose_settings_spec(
     Some(spec)
 }
 
+pub fn wallpaper_reason(
+    manifest: &Manifest,
+    dex_reference: Option<&'static str>,
+) -> Option<String> {
+    if let Some(feature) = manifest
+        .uses_features
+        .iter()
+        .find(|feature| feature.name == "android.software.live_wallpaper")
+    {
+        return Some(format!("manifest declares {}", feature.name));
+    }
+    dex_reference.map(|name| format!("dex references {name}"))
+}
+
+const WALLPAPER_NAMES: &[&str] = &[
+    "Landroid/service/wallpaper/WallpaperService;",
+    "android.service.wallpaper.CHANGE_LIVE_WALLPAPER",
+    "android.service.wallpaper.LIVE_WALLPAPER_CHOOSER",
+];
+
+fn dex_live_wallpaper_reference(bytes: &[u8]) -> Option<&'static str> {
+    WALLPAPER_NAMES
+        .iter()
+        .copied()
+        .find(|name| memchr::memmem::find(bytes, name.as_bytes()).is_some())
+}
+
+fn choose_wallpaper_spec(reason: Option<String>, existing: &[ModuleSpec]) -> Option<ModuleSpec> {
+    let reason = reason?;
+    if existing.iter().any(|spec| spec.id == wallpaper::MODULE_ID) {
+        return None;
+    }
+    let mut spec = ModuleSpec::new(wallpaper::MODULE_ID, Profile::Real);
+    spec.auto = Some(reason);
+    Some(spec)
+}
+
+pub fn media_projection_reason(
+    manifest: &Manifest,
+    dex_reference: Option<&'static str>,
+) -> Option<String> {
+    if manifest
+        .uses_permissions
+        .iter()
+        .any(|used| used.name == media_projection::FOREGROUND_SERVICE_PERMISSION)
+    {
+        return Some(format!(
+            "manifest declares {}",
+            media_projection::FOREGROUND_SERVICE_PERMISSION
+        ));
+    }
+    dex_reference.map(|name| format!("dex references {name}"))
+}
+
+const MEDIA_PROJECTION_NAMES: &[&str] = &[
+    "Landroid/media/projection/MediaProjection;",
+    "Landroid/media/projection/MediaProjectionManager;",
+    "android.media.projection.ACTION_SCREEN_CAPTURE",
+];
+
+fn dex_media_projection_reference(bytes: &[u8]) -> Option<&'static str> {
+    MEDIA_PROJECTION_NAMES
+        .iter()
+        .copied()
+        .find(|name| memchr::memmem::find(bytes, name.as_bytes()).is_some())
+}
+
+fn choose_media_projection_spec(
+    reason: Option<String>,
+    existing: &[ModuleSpec],
+) -> Option<ModuleSpec> {
+    let reason = reason?;
+    if existing
+        .iter()
+        .any(|spec| spec.id == media_projection::MODULE_ID)
+    {
+        return None;
+    }
+    let mut spec = ModuleSpec::new(media_projection::MODULE_ID, Profile::Real);
+    spec.auto = Some(reason);
+    Some(spec)
+}
+
 pub fn choose_auto_specs(
     manifest: &Manifest,
     has_dex_webview: bool,
@@ -216,6 +301,26 @@ fn auto_attach_specs_with(
     }
     if let Some(mut spec) =
         choose_flutter_introspection_spec(flutter_engine_reason(apk), specs)
+    {
+        skip_if_system_apk_missing(&mut spec, &missing);
+        specs.push(spec);
+    }
+    let wallpaper_dex = apk
+        .dex_files
+        .iter()
+        .find_map(|dex| dex_live_wallpaper_reference(&dex.bytes));
+    if let Some(mut spec) =
+        choose_wallpaper_spec(wallpaper_reason(&manifest, wallpaper_dex), specs)
+    {
+        skip_if_system_apk_missing(&mut spec, &missing);
+        specs.push(spec);
+    }
+    let projection_dex = apk
+        .dex_files
+        .iter()
+        .find_map(|dex| dex_media_projection_reference(&dex.bytes));
+    if let Some(mut spec) =
+        choose_media_projection_spec(media_projection_reason(&manifest, projection_dex), specs)
     {
         skip_if_system_apk_missing(&mut spec, &missing);
         specs.push(spec);
@@ -466,5 +571,63 @@ mod tests {
         assert!(reason.contains("auto-attach skipped: system APK com.android.webview"));
         assert!(reason.contains("/nonexistent/webview-provider.apk"));
         assert!(crate::module::missing_system_apk(&specs).is_none());
+    }
+    #[test]
+    fn live_wallpaper_feature_auto_attaches_wallpaper_module() {
+        let mut m = manifest();
+        m.uses_features.push(UsesFeature {
+            name: "android.software.live_wallpaper".into(),
+            required: Some(true),
+            version: None,
+        });
+        let reason = wallpaper_reason(&m, None);
+        assert_eq!(
+            reason.as_deref(),
+            Some("manifest declares android.software.live_wallpaper")
+        );
+        let specs = choose_wallpaper_spec(reason, &[]).expect("spec");
+        assert_eq!(specs.id, "system.wallpaper");
+        assert_eq!(specs.profile, Profile::Real);
+    }
+
+    #[test]
+    fn live_wallpaper_dex_reference_auto_attaches_wallpaper_module() {
+        let m = manifest();
+        assert_eq!(wallpaper_reason(&m, Some("android.service.wallpaper.CHANGE_LIVE_WALLPAPER")).as_deref(), Some("dex references android.service.wallpaper.CHANGE_LIVE_WALLPAPER"));
+        assert_eq!(wallpaper_reason(&m, None), None);
+    }
+
+    #[test]
+    fn media_projection_permission_auto_attaches_media_projection_module() {
+        let mut m = manifest();
+        m.uses_permissions.push(UsesPermission {
+            name: media_projection::FOREGROUND_SERVICE_PERMISSION.into(),
+            max_sdk: None,
+        });
+        let reason = media_projection_reason(&m, None);
+        assert_eq!(
+            reason.as_deref(),
+            Some("manifest declares android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION")
+        );
+        let spec = choose_media_projection_spec(reason, &[]).expect("spec");
+        assert_eq!(spec.id, "system.media-projection");
+        assert_eq!(spec.profile, Profile::Real);
+    }
+
+    #[test]
+    fn media_projection_dex_reference_auto_attaches_media_projection_module() {
+        let m = manifest();
+        assert_eq!(
+            media_projection_reason(&m, Some("Landroid/media/projection/MediaProjectionManager;"))
+                .as_deref(),
+            Some("dex references Landroid/media/projection/MediaProjectionManager;")
+        );
+        assert_eq!(media_projection_reason(&m, None), None);
+        let explicit = vec![ModuleSpec::new(media_projection::MODULE_ID, Profile::Off)];
+        assert!(choose_media_projection_spec(
+            Some("manifest declares x".into()),
+            &explicit
+        )
+        .is_none());
     }
 }

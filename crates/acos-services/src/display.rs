@@ -219,6 +219,7 @@ pub fn display_override() -> Option<DisplayOverride> {
 }
 
 use acos_aidl::MethodInfo;
+use acos_parcel::BinderId;
 
 use crate::error::{Result, ServiceError};
 use crate::host::{CallResult, ServiceObject};
@@ -892,16 +893,48 @@ impl DisplayState {
     }
 }
 
+const SURFACE_PARCEL_MAGIC_BQUE: u32 = 0x6271_7565;
+
+fn parse_surface(value: Option<&Value>) -> Option<(String, Option<u64>)> {
+    let Some(Value::TypedObject(Parcelable::Ordered { values, .. })) = value else {
+        return None;
+    };
+    let name = values.first().and_then(Value::as_str).unwrap_or_default().to_string();
+    let magic = values.get(2).and_then(Value::as_int).unwrap_or(0) as u32;
+    let igbp = if magic == SURFACE_PARCEL_MAGIC_BQUE {
+        values.get(3).and_then(Value::as_binder).map(|binder| binder.0)
+    } else {
+        None
+    };
+    Some((name, igbp))
+}
+
 /// `IDisplayManager` handler.
 pub struct DisplayService {
     state: Arc<Mutex<DisplayState>>,
+    projection: Option<Arc<crate::projection::ProjectionState>>,
 }
 
 impl DisplayService {
     /// Wrap shared display state.
     #[must_use]
     pub fn new(state: Arc<Mutex<DisplayState>>) -> Self {
-        Self { state }
+        Self {
+            state,
+            projection: None,
+        }
+    }
+
+    /// Wrap shared display state with the session's MediaProjection state.
+    #[must_use]
+    pub fn new_with_projection(
+        state: Arc<Mutex<DisplayState>>,
+        projection: Arc<crate::projection::ProjectionState>,
+    ) -> Self {
+        Self {
+            state,
+            projection: Some(projection),
+        }
     }
 }
 
@@ -956,10 +989,7 @@ impl ServiceObject for DisplayService {
                         deliveries: Vec::new(),
                     });
                 };
-                let surface_present = matches!(
-                    config.get(5),
-                    Some(Value::TypedObject(Parcelable::Ordered { .. }))
-                );
+                let surface = parse_surface(config.get(5));
                 let name = config.first().and_then(Value::as_str).unwrap_or_default();
                 let width = config.get(1).and_then(Value::as_int).unwrap_or(0);
                 let height = config.get(2).and_then(Value::as_int).unwrap_or(0);
@@ -972,7 +1002,45 @@ impl ServiceObject for DisplayService {
                         _ => None,
                     })
                     .unwrap_or(0.0);
-                if surface_present
+                let projection_binder = args.get(2).and_then(Value::as_binder);
+                if projection_binder.is_some() {
+                    if name.is_empty() || width <= 0 || height <= 0 || density <= 0 {
+                        vec![Value::Int(-1)]
+                    } else if let (Some(projection), Some(callback)) = (
+                        self.projection.as_ref(),
+                        args.get(1).and_then(Value::as_binder),
+                    ) {
+                        let token = projection_binder.expect("checked above");
+                        let id = state.next_virtual_display_id;
+                        match projection.start_capture(
+                            token, callback, id, width, height, surface,
+                        ) {
+                            Ok(()) => {
+                                state.next_virtual_display_id += 1;
+                                let info = DisplayInfo::virtual_display(
+                                    id,
+                                    name.to_string(),
+                                    width,
+                                    height,
+                                    density,
+                                    flags,
+                                    refresh_rate,
+                                );
+                                state.virtual_displays.insert(id, info);
+                                state.virtual_display_callbacks.insert(callback.0, id);
+                                vec![Value::Int(id)]
+                            }
+                            Err(crate::projection::CaptureStartError::Denied) => {
+                                vec![Value::Int(-1)]
+                            }
+                            Err(crate::projection::CaptureStartError::Android(error)) => {
+                                return Err(error)
+                            }
+                        }
+                    } else {
+                        vec![Value::Int(-1)]
+                    }
+                } else if surface.is_some()
                     || name.is_empty()
                     || width <= 0
                     || height <= 0
@@ -1042,12 +1110,18 @@ impl ServiceObject for DisplayService {
                         info.refresh_rate,
                     )];
                 }
+                if let Some(projection) = self.projection.as_ref() {
+                    projection.resize_capture(id, width, height);
+                }
                 Vec::new()
             }
             "releaseVirtualDisplay" => {
                 if let Some(cb) = args.first().and_then(Value::as_binder) {
                     if let Some(id) = state.virtual_display_callbacks.remove(&cb.0) {
                         state.virtual_displays.remove(&id);
+                        if let Some(projection) = self.projection.as_ref() {
+                            projection.release_capture(id);
+                        }
                     }
                 }
                 Vec::new()
@@ -1060,20 +1134,40 @@ impl ServiceObject for DisplayService {
                             info.state = if on { 2 } else { 1 };
                             info.committed_state = info.state;
                         }
+                        if let Some(projection) = self.projection.as_ref() {
+                            projection.set_capture_active(id, on);
+                        }
                     }
                 }
                 Vec::new()
             }
             "setVirtualDisplaySurface" => {
-                let surface = args.get(1);
-                match surface {
-                    Some(Value::TypedObject(Parcelable::Null)) => Vec::new(),
-                    _ => {
-                        return Err(ServiceError::UnsupportedAndroidApi {
-                            interface: interface.to_string(),
-                            code: method.code,
-                            method: method.name.clone(),
-                        })
+                let surface = parse_surface(args.get(1));
+                if let Some(projection) = self.projection.as_ref() {
+                    if let Some(cb) = args.first().and_then(Value::as_binder) {
+                        if let Some(id) = state.virtual_display_callbacks.get(&cb.0).copied() {
+                            projection.update_capture_surface(id, surface);
+                            Vec::new()
+                        } else {
+                            return Err(ServiceError::UnsupportedAndroidApi {
+                                interface: interface.to_string(),
+                                code: method.code,
+                                method: method.name.clone(),
+                            });
+                        }
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    match args.get(1) {
+                        Some(Value::TypedObject(Parcelable::Null)) => Vec::new(),
+                        _ => {
+                            return Err(ServiceError::UnsupportedAndroidApi {
+                                interface: interface.to_string(),
+                                code: method.code,
+                                method: method.name.clone(),
+                            })
+                        }
                     }
                 }
             }
@@ -1108,14 +1202,37 @@ impl ServiceObject for DisplayService {
             }
         };
         let _ = parcelable::has_codec("android.view.DisplayInfo");
-        Ok(CallResult {
-            reply,
-            deliveries: Vec::new(),
-        })
+        let deliveries = self
+            .projection
+            .as_ref()
+            .map(|projection| projection.take_pending_deliveries())
+            .unwrap_or_default();
+        Ok(CallResult { reply, deliveries })
     }
 
     fn drain_events(&mut self) -> Vec<acos_protocol::Event> {
         Vec::new()
+    }
+
+    fn drain_retained(&mut self) -> Vec<BinderId> {
+        self.projection
+            .as_ref()
+            .map(|projection| projection.drain_retained())
+            .unwrap_or_default()
+    }
+
+    fn drain_released(&mut self) -> Vec<BinderId> {
+        self.projection
+            .as_ref()
+            .map(|projection| projection.drain_released())
+            .unwrap_or_default()
+    }
+
+    fn release_all_refs(&mut self) -> Vec<BinderId> {
+        self.projection
+            .as_ref()
+            .map(|projection| projection.release_all_refs())
+            .unwrap_or_default()
     }
 }
 

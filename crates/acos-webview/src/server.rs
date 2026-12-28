@@ -271,7 +271,7 @@ fn start_server(
                                 }
                                 continue;
                             }
-                            let Some((session_id, unsupported_log)) = session_for(
+                            let Some((session_id, unsupported_log, network)) = session_for(
                                 &mut stream,
                                 &mode,
                                 live.iter().filter(|c| !c.closed()).count(),
@@ -288,6 +288,7 @@ fn start_server(
                                 Arc::clone(&broker),
                                 session_id,
                                 unsupported_log,
+                                network,
                             ));
                             live.push(Arc::clone(&conn));
                             drop(live);
@@ -406,9 +407,9 @@ fn session_for(
     live_sessions: usize,
     stop: &AtomicBool,
     stop_cv: &(Mutex<()>, Condvar),
-) -> Option<(String, Option<PathBuf>)> {
+) -> Option<(String, Option<PathBuf>, Option<crate::NetworkPolicy>)> {
     match mode {
-        AcceptMode::Single(id) => Some((id.clone(), None)),
+        AcceptMode::Single(id) => Some((id.clone(), None, None)),
         AcceptMode::Attached => {
             let line = read_line(stream, Duration::from_secs(2))?;
             let v: Value = serde_json::from_slice(&line).ok()?;
@@ -423,6 +424,16 @@ fn session_for(
                 .as_str()
                 .filter(|p| !p.is_empty())
                 .map(PathBuf::from);
+            let network = match v.get("network") {
+                None | Some(Value::Null) => None,
+                Some(raw) => match serde_json::from_value::<crate::NetworkPolicy>(raw.clone()) {
+                    Ok(policy) => Some(policy),
+                    Err(e) => {
+                        eprintln!("acos-webview: invalid attach network policy: {e}");
+                        return None;
+                    }
+                },
+            };
             match attach {
                 // v1 (a gate that predates the build check). Served, because it
                 // is the *client* that must not trust a stranger; the answer
@@ -479,7 +490,7 @@ fn session_for(
             stream.write_all(&bytes).ok()?;
             stream.flush().ok()?;
             stream.set_read_timeout(None).ok()?;
-            Some((sid, unsupported_log))
+            Some((sid, unsupported_log, network))
         }
     }
 }
@@ -520,6 +531,7 @@ pub struct Conn {
     pumps: Mutex<Vec<std::thread::JoinHandle<()>>>,
     hello: AtomicBool,
     unsupported_log: Option<PathBuf>,
+    network: Option<crate::NetworkPolicy>,
     limitations: Mutex<std::collections::HashSet<(i64, String)>>,
 }
 
@@ -529,6 +541,7 @@ impl Conn {
         broker: Arc<Broker>,
         session_id: String,
         unsupported_log: Option<PathBuf>,
+        network: Option<crate::NetworkPolicy>,
     ) -> Self {
         let read_half = stream
             .try_clone()
@@ -548,6 +561,7 @@ impl Conn {
             pumps: Mutex::new(Vec::new()),
             hello: AtomicBool::new(false),
             unsupported_log,
+            network,
             limitations: Mutex::new(std::collections::HashSet::new()),
         }
     }
@@ -911,7 +925,11 @@ impl Conn {
                     ));
                 }
                 let session_id = self.session_id.clone();
-                let session = self.broker.open_session(&session_id)?;
+                let session = self.broker.open_session_with_policy(
+                    &session_id,
+                    self.network.clone(),
+                    self.unsupported_log.clone(),
+                )?;
                 *self.session.lock().expect("session") = Some(Arc::clone(&session));
                 self.hello.store(true, Ordering::SeqCst);
                 let v = self.broker.engine_version()?;

@@ -34,6 +34,7 @@
 use std::sync::{Arc, Mutex};
 
 use acos_parcel::binder::BinderId;
+use acos_wm::callbacks::{IWINDOW_DESCRIPTOR, WmCallback};
 use acos_wm::codec::{LayoutParams, SurfaceControlInfo};
 use acos_wm::display::DisplaySpec;
 /// W7: re-export the app-window inset selector so every engine
@@ -54,7 +55,7 @@ pub use acos_wm::wms::REFERENCE_SCREEN_LAYOUT;
 
 use acos_aidl::MethodInfo;
 
-use crate::host::{CallResult, ServiceObject, Wiring};
+use crate::host::{CallResult, PendingDelivery, ServiceObject, Wiring};
 use crate::value::Value;
 
 /// Extra state the launch-time `IWindowManager` calls need but `acos-wm` does
@@ -137,6 +138,27 @@ pub struct SessionEntry {
     pub process: Option<u32>,
 }
 
+const DRAG_FLAG_OPAQUE: i32 = 1 << 9;
+const DRAG_SHADOW_ALPHA: f32 = 0.7071;
+
+#[derive(Debug)]
+struct ActiveDrag {
+    token: BinderId,
+    source_window: WindowId,
+    x: f32,
+    y: f32,
+    thumb_x: f32,
+    thumb_y: f32,
+    clip_data: Option<Vec<u8>>,
+    clip_description: Option<Vec<u8>>,
+    shadow_layer: Option<BinderId>,
+    shadow_alpha: f32,
+    shadow_z: i32,
+    notified: Vec<WindowId>,
+    inside: bool,
+    awaiting_drop: Option<WindowId>,
+}
+
 /// The window-manager state machine plus every open `IWindowSession`.
 #[derive(Debug)]
 pub struct WmsState {
@@ -185,6 +207,11 @@ pub struct WmsState {
     /// latency, or never when the peer is idle. `None` keeps the VM transport,
     /// where the queue is drained by the caller.
     wake: Option<Arc<crate::DeliveryWake>>,
+    active_drag: Option<ActiveDrag>,
+    drag_generation: u64,
+    last_drag_source: Option<u64>,
+    drag_deliveries: Vec<PendingDelivery>,
+    rotation_frozen: bool,
 }
 
 impl Default for WmsState {
@@ -243,6 +270,11 @@ impl WmsState {
             ime_visible: false,
             ime_overlay: None,
             wake: None,
+            active_drag: None,
+            drag_generation: 0,
+            last_drag_source: None,
+            drag_deliveries: Vec::new(),
+            rotation_frozen: false,
         }
     }
 
@@ -497,6 +529,362 @@ impl WmsState {
         self.wake = Some(wake);
     }
 
+    pub fn take_drag_deliveries(&mut self) -> Vec<PendingDelivery> {
+        std::mem::take(&mut self.drag_deliveries)
+    }
+
+    pub fn drag_active_for(&self, source: BinderId) -> bool {
+        self.active_drag
+            .as_ref()
+            .is_some_and(|drag| drag.source_window == source.0)
+    }
+
+    pub fn drag_generation(&self) -> u64 {
+        self.drag_generation
+    }
+
+    pub fn drag_started_since(&self, source: BinderId, generation: u64) -> bool {
+        self.drag_generation != generation && self.last_drag_source == Some(source.0)
+    }
+
+    fn queue_drag_event_local(
+        &mut self,
+        window: WindowId,
+        action: i32,
+        x: f32,
+        y: f32,
+        offset_x: f32,
+        offset_y: f32,
+        result: bool,
+        clip_data: Option<Vec<u8>>,
+        clip_description: Option<Vec<u8>>,
+    ) {
+        let callback = WmCallback::DispatchDragEvent {
+            action,
+            x,
+            y,
+            offset_x,
+            offset_y,
+            result,
+            clip_data,
+            clip_description,
+        };
+        let Ok(data) = callback.to_parcel() else {
+            eprintln!("{IWINDOW_DESCRIPTOR}: dispatchDragEvent encode failed");
+            return;
+        };
+        self.drag_deliveries.push(PendingDelivery {
+            target: BinderId(window),
+            interface: IWINDOW_DESCRIPTOR.to_string(),
+            code: callback.code(),
+            method: callback.method().to_string(),
+            data,
+        });
+        if let Some(wake) = &self.wake {
+            wake.wake();
+        }
+    }
+
+    fn queue_drag_event(
+        &mut self,
+        window: WindowId,
+        action: i32,
+        screen_x: f32,
+        screen_y: f32,
+        offset_x: f32,
+        offset_y: f32,
+        result: bool,
+        clip_data: Option<Vec<u8>>,
+        clip_description: Option<Vec<u8>>,
+    ) {
+        let Some(frame) = self.wm.windows.get(&window).map(|record| record.frame) else {
+            return;
+        };
+        self.queue_drag_event_local(
+            window,
+            action,
+            screen_x - frame.left as f32,
+            screen_y - frame.top as f32,
+            offset_x,
+            offset_y,
+            result,
+            clip_data,
+            clip_description,
+        );
+    }
+
+    fn move_drag_shadow(&mut self, x: f32, y: f32, thumb_x: f32, thumb_y: f32, layer: BinderId, z: i32, alpha: f32) {
+        let Some(compositor) = self.compositor.clone() else {
+            return;
+        };
+        let mut state = compositor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.place_drag_shadow(
+            layer,
+            (x - thumb_x).round() as i32,
+            (y - thumb_y).round() as i32,
+            z,
+            alpha,
+        );
+    }
+
+    pub fn perform_drag(
+        &mut self,
+        session: SessionId,
+        window: BinderId,
+        flags: i32,
+        shadow: Option<SurfaceControlInfo>,
+        touch_source: i32,
+        x: f32,
+        y: f32,
+        thumb_x: f32,
+        thumb_y: f32,
+        clip_data: Option<Vec<u8>>,
+        clip_description: Option<Vec<u8>>,
+    ) -> Option<BinderId> {
+        let _ = touch_source;
+        if self.active_drag.is_some() {
+            return None;
+        }
+        if self.wm.window_session(window.0) != Some(session) {
+            return None;
+        }
+        if !self.wm.windows.get(&window.0).is_some_and(|record| record.visible) {
+            return None;
+        }
+        if let Some(input) = &self.live_input {
+            let mut dispatch = input
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = dispatch.cancel_touch(window);
+        }
+        let shadow_layer = shadow.and_then(|control| control.layer_binder);
+        let alpha = if flags & DRAG_FLAG_OPAQUE != 0 {
+            1.0
+        } else {
+            DRAG_SHADOW_ALPHA
+        };
+        let max_z = self.wm.windows.values().map(|record| record.z).max().unwrap_or(0);
+        let shadow_z = i32::try_from(max_z.saturating_add(2)).unwrap_or(i32::MAX);
+        if let Some(layer) = shadow_layer {
+            self.move_drag_shadow(x, y, thumb_x, thumb_y, layer, shadow_z, alpha);
+        }
+        let token = window;
+        let started_description = clip_description.clone();
+        self.drag_generation = self.drag_generation.wrapping_add(1);
+        self.last_drag_source = Some(window.0);
+        self.active_drag = Some(ActiveDrag {
+            token,
+            source_window: window.0,
+            x,
+            y,
+            thumb_x,
+            thumb_y,
+            clip_data,
+            clip_description,
+            shadow_layer,
+            shadow_alpha: alpha,
+            shadow_z,
+            notified: vec![window.0],
+            inside: true,
+            awaiting_drop: None,
+        });
+        self.queue_drag_event(
+            window.0,
+            1,
+            x,
+            y,
+            thumb_x,
+            thumb_y,
+            false,
+            None,
+            started_description,
+        );
+        Some(token)
+    }
+
+    pub fn drag_move(&mut self, source: BinderId, x: f32, y: f32) {
+        let Some((thumb_x, thumb_y, layer, z, alpha, was_inside)) = self
+            .active_drag
+            .as_mut()
+            .filter(|drag| drag.source_window == source.0 && drag.awaiting_drop.is_none())
+            .map(|drag| {
+                drag.x = x;
+                drag.y = y;
+                (
+                    drag.thumb_x,
+                    drag.thumb_y,
+                    drag.shadow_layer,
+                    drag.shadow_z,
+                    drag.shadow_alpha,
+                    drag.inside,
+                )
+            })
+        else {
+            return;
+        };
+        if let Some(layer) = layer {
+            self.move_drag_shadow(x, y, thumb_x, thumb_y, layer, z, alpha);
+        }
+        let now_inside = self
+            .wm
+            .windows
+            .get(&source.0)
+            .is_some_and(|record| record.frame.contains(x as i32, y as i32));
+        if now_inside {
+            if let Some(drag) = self.active_drag.as_mut() {
+                drag.inside = true;
+            }
+            let notified: Vec<WindowId> = self
+                .active_drag
+                .as_ref()
+                .map(|drag| drag.notified.clone())
+                .unwrap_or_default();
+            for window in notified {
+                if self.wm.windows.get(&window).is_some_and(|record| record.visible && record.frame.contains(x as i32, y as i32)) {
+                    self.queue_drag_event(window, 2, x, y, thumb_x, thumb_y, false, None, None);
+                }
+            }
+        } else if was_inside {
+            if let Some(drag) = self.active_drag.as_mut() {
+                drag.inside = false;
+            }
+            let notified: Vec<WindowId> = self
+                .active_drag
+                .as_ref()
+                .map(|drag| drag.notified.clone())
+                .unwrap_or_default();
+            for window in notified {
+                self.queue_drag_event(window, 6, x, y, thumb_x, thumb_y, false, None, None);
+            }
+        }
+    }
+
+    pub fn drag_drop(&mut self, source: BinderId, x: f32, y: f32) {
+        let Some((thumb_x, thumb_y, layer, z, alpha, notified, clip_data, clip_description)) = self
+            .active_drag
+            .as_ref()
+            .filter(|drag| drag.source_window == source.0 && drag.awaiting_drop.is_none())
+            .map(|drag| {
+                (
+                    drag.thumb_x,
+                    drag.thumb_y,
+                    drag.shadow_layer,
+                    drag.shadow_z,
+                    drag.shadow_alpha,
+                    drag.notified.clone(),
+                    drag.clip_data.clone(),
+                    drag.clip_description.clone(),
+                )
+            })
+        else {
+            return;
+        };
+        if let Some(drag) = self.active_drag.as_mut() {
+            drag.x = x;
+            drag.y = y;
+        }
+        if let Some(layer) = layer {
+            self.move_drag_shadow(x, y, thumb_x, thumb_y, layer, z, alpha);
+        }
+        let target = notified
+            .into_iter()
+            .filter(|window| {
+                self.wm.windows
+                    .get(window)
+                    .is_some_and(|record| record.visible && record.frame.contains(x as i32, y as i32))
+            })
+            .max_by_key(|window| self.wm.windows.get(window).map(|record| record.z).unwrap_or(0));
+        if let Some(target) = target {
+            if let Some(drag) = self.active_drag.as_mut() {
+                drag.awaiting_drop = Some(target);
+            }
+            self.queue_drag_event(
+                target,
+                3,
+                x,
+                y,
+                thumb_x,
+                thumb_y,
+                false,
+                clip_data,
+                clip_description,
+            );
+        } else {
+            self.end_drag(false);
+        }
+    }
+
+    pub fn drag_cancel(&mut self, source: BinderId) {
+        if self
+            .active_drag
+            .as_ref()
+            .is_some_and(|drag| drag.source_window == source.0)
+        {
+            self.end_drag(false);
+        }
+    }
+
+    pub fn drag_report_drop(&mut self, window: BinderId, consumed: bool) {
+        if self
+            .active_drag
+            .as_ref()
+            .is_some_and(|drag| drag.awaiting_drop == Some(window.0))
+        {
+            self.end_drag(consumed);
+        }
+    }
+
+    pub fn drag_cancel_token(&mut self, token: BinderId) {
+        if self
+            .active_drag
+            .as_ref()
+            .is_some_and(|drag| drag.token == token)
+        {
+            self.end_drag(false);
+        }
+    }
+
+    fn end_drag(&mut self, result: bool) {
+        let Some(drag) = self.active_drag.take() else {
+            return;
+        };
+        for window in drag.notified {
+            if result {
+                self.queue_drag_event_local(
+                    window,
+                    4,
+                    0.0,
+                    0.0,
+                    drag.thumb_x,
+                    drag.thumb_y,
+                    true,
+                    None,
+                    None,
+                );
+            } else {
+                self.queue_drag_event(
+                    window,
+                    4,
+                    drag.x,
+                    drag.y,
+                    drag.thumb_x,
+                    drag.thumb_y,
+                    false,
+                    None,
+                    None,
+                );
+            }
+        }
+        if let (Some(layer), Some(compositor)) = (drag.shadow_layer, &self.compositor) {
+            let mut state = compositor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.destroy_layer_tree(layer);
+        }
+    }
+
     /// ROT3: rotate the display to `rotation` (0..3, a target rotation).
     ///
     /// The WMS half of a display rotation: `DisplaySpec::rotated` swaps the
@@ -511,6 +899,38 @@ impl WmsState {
         self.facts.height = display.frame.height();
         self.sync_ime_overlay();
         display
+    }
+
+    /// `IWindowManager.getDefaultDisplayRotation`.
+    #[must_use]
+    pub const fn default_display_rotation(&self) -> i32 {
+        self.wm.display.rotation as i32
+    }
+
+    /// `IWindowManager.isRotationFrozen`.
+    #[must_use]
+    pub const fn is_rotation_frozen(&self) -> bool {
+        self.rotation_frozen
+    }
+
+    /// `IWindowManager.freezeRotation`: validate the rotation argument
+    /// (`-1` freezes the current rotation) and mark rotation frozen. Returns
+    /// the effective target rotation.
+    pub fn freeze_rotation(&mut self, rotation: i32) -> std::result::Result<u8, String> {
+        if !(-1..=3).contains(&rotation) {
+            return Err("Rotation argument must be -1 or a valid rotation constant.".to_string());
+        }
+        self.rotation_frozen = true;
+        Ok(if rotation == -1 {
+            self.wm.display.rotation % 4
+        } else {
+            rotation as u8
+        })
+    }
+
+    /// `IWindowManager.thawRotation`.
+    pub fn thaw_rotation(&mut self) {
+        self.rotation_frozen = false;
     }
 
     /// Current display geometry owned by this WMS.
@@ -559,6 +979,11 @@ impl WmsState {
     /// Set or clear one package's application locale override.
     pub fn set_app_locale(&mut self, package: &str, locales: Option<String>) {
         self.wm.set_app_locale(package, locales);
+    }
+
+    /// Record the locale tags a package's own resources define.
+    pub fn set_app_supported_locales(&mut self, package: &str, locales: Vec<String>) {
+        self.wm.set_app_supported_locales(package, locales);
     }
 
     /// Set or update the multi-window bounds and windowing mode of `task_id`
@@ -1178,6 +1603,17 @@ impl WmsState {
             && y < rect.bottom as f32
     }
 
+    /// The visible in-process keyboard as an `AccessibilityWindowInfo` target:
+    /// its type (`TYPE_INPUT_METHOD` = 2) and frame. `None` while hidden.
+    #[must_use]
+    pub fn a11y_ime_window(&self) -> Option<(i32, (i32, i32, i32, i32))> {
+        if !self.ime_visible {
+            return None;
+        }
+        let rect = self.wm.display.bars.ime_visible;
+        Some((2, (rect.left, rect.top, rect.right, rect.bottom)))
+    }
+
     /// The in-process IME showed/hid the soft input on the focused window.
     ///
     /// This is the IMMS side of `showSoftInput`/`hideSoftInput`: the IME bit of
@@ -1461,6 +1897,24 @@ impl ServiceObject for WmsService {
             // Input targets come from the live window state at publish time, so
             // no window transaction can still be on its way to the dispatcher.
             "syncInputTransactions" => vec![],
+            "getDefaultDisplayRotation" => {
+                vec![Value::Int(state.default_display_rotation())]
+            }
+            "freezeRotation" => {
+                let rotation = args.first().and_then(Value::as_int).unwrap_or(-1);
+                if let Err(message) = state.freeze_rotation(rotation) {
+                    return Err(crate::error::ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        message,
+                    ));
+                }
+                vec![]
+            }
+            "thawRotation" => {
+                state.thaw_rotation();
+                vec![]
+            }
+            "isRotationFrozen" => vec![Value::Bool(state.is_rotation_frozen())],
             // AOSP's keyguard queries: this device has no lock screen, so the
             // honest answer is "not locked, not secure" (see the `WmsState`
             // methods' AOSP evidence). RefApp's accessibility service asks this
@@ -1503,6 +1957,58 @@ impl ServiceObject for WmsService {
                     },
                 ]
             }
+            "attachWindowContextToDisplayArea" => {
+                let Some(Value::Binder(Some(_))) = args.first() else {
+                    return Err(crate::error::ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        "clientToken must not be null!",
+                    ));
+                };
+                let display = args.get(2).and_then(Value::as_int).unwrap_or(0);
+                if display != state.wm.display.id {
+                    vec![Value::TypedObject(crate::value::Parcelable::Null)]
+                } else {
+                    let config = state.wm.merged_configuration().merged;
+                    vec![configuration_value(&config)?]
+                }
+            }
+            "attachToDisplayContent" => {
+                let Some(Value::Binder(Some(_))) = args.first() else {
+                    return Err(crate::error::ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        "clientToken must not be null!",
+                    ));
+                };
+                let display = args.get(1).and_then(Value::as_int).unwrap_or(0);
+                if display != state.wm.display.id {
+                    return Err(crate::error::ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        format!(
+                            "attachToDisplayContent: trying to attach to a non-existing display:{display}"
+                        ),
+                    ));
+                }
+                let config = state.wm.merged_configuration().merged;
+                vec![configuration_value(&config)?]
+            }
+            "attachWindowContextToWindowToken" => {
+                let Some(Value::Binder(Some(_))) = args.first() else {
+                    return Err(crate::error::ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        "clientToken must not be null!",
+                    ));
+                };
+                vec![]
+            }
+            "detachWindowContextFromWindowContainer" => {
+                let Some(Value::Binder(Some(_))) = args.first() else {
+                    return Err(crate::error::ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        "clientToken must not be null!",
+                    ));
+                };
+                vec![]
+            }
             // `IWindowManager.openSession(IWindowSessionCallback)` creates a
             // **new** session and answers **that session's** `IWindowSession`
             // binder, exactly like stock `WindowManagerService.openSession`
@@ -1539,6 +2045,23 @@ impl ServiceObject for WmsService {
             deliveries: Vec::new(),
         })
     }
+}
+
+/// The reply value of a display `Configuration` from the `acos-wm` codec.
+fn configuration_value(
+    config: &acos_wm::codec::Configuration,
+) -> crate::error::Result<Value> {
+    let mut parcel = acos_parcel::Parcel::new();
+    acos_wm::codec::ParcelCodec::write_to_parcel(config, &mut parcel).map_err(|error| {
+        crate::error::ServiceError::Internal(format!(
+            "Configuration.writeToParcel: {error}"
+        ))
+    })?;
+    parcel.set_data_position(0);
+    Ok(Value::Parcelable(crate::parcelable::read_payload(
+        "android.content.res.Configuration",
+        &mut parcel,
+    )?))
 }
 
 /// Add the `window` service name and a `WmsService` entry to the standard host.
@@ -1730,6 +2253,65 @@ mod tests {
         assert!(matches!(
             err,
             crate::error::ServiceError::BadRequest { .. }
+        ));
+    }
+
+    #[test]
+    fn attach_window_context_returns_the_display_configuration() {
+        let state = Arc::new(Mutex::new(WmsState::new_with_insets(InsetsMode::Report)));
+        let mut svc = WmsService::new(
+            Arc::clone(&state),
+            Wiring::default(),
+            Arc::new(Mutex::new(None)),
+        );
+        let method = MethodInfo {
+            name: "attachWindowContextToDisplayArea".to_string(),
+            signature: "(Landroid/os/IBinder;IILandroid/os/Bundle;)Landroid/content/res/Configuration;".to_string(),
+            return_type: "Landroid/content/res/Configuration;".to_string(),
+            code: 123,
+            oneway: false,
+            args: Vec::new(),
+            reply: Vec::new(),
+            incomplete: None,
+        };
+        let out = svc
+            .call(
+                "android.view.IWindowManager",
+                &method,
+                &[
+                    Value::Binder(Some(BinderId(0x51))),
+                    Value::Int(2),
+                    Value::Int(0),
+                    Value::Bundle(None),
+                ],
+            )
+            .expect("attachWindowContextToDisplayArea must answer");
+        let Value::Parcelable(payload) = &out.reply[0] else {
+            panic!("expected parcelable Configuration");
+        };
+        assert_eq!(payload.class(), Some("android.content.res.Configuration"));
+        let fields = payload.fields().expect("ordered Configuration fields");
+        let Value::Int(density) = fields[18] else {
+            panic!("densityDpi");
+        };
+        assert_eq!(density, acos_wm::display::DENSITY_DPI as i32);
+
+        let err = svc
+            .call(
+                "android.view.IWindowManager",
+                &method,
+                &[
+                    Value::Binder(None),
+                    Value::Int(2),
+                    Value::Int(0),
+                    Value::Bundle(None),
+                ],
+            )
+            .expect_err("a null clientToken must be refused");
+        assert!(matches!(
+            err,
+            crate::error::ServiceError::Android { code, .. }
+                if code == crate::exception::EX_ILLEGAL_ARGUMENT
         ));
     }
 

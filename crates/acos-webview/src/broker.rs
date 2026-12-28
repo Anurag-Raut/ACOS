@@ -89,6 +89,7 @@ pub struct Browser {
     /// flight, one outstanding pull per view, input frames first
     /// ([`crate::fair`]).
     pub frames: FrameGate,
+    proxy_failures: Mutex<HashMap<String, Arc<crate::proxy::ProxyFailures>>>,
     started: Instant,
 }
 
@@ -160,24 +161,69 @@ impl Browser {
                 max_attempts: cfg.frame_attempts,
                 ..GateConfig::default()
             }),
+            proxy_failures: Mutex::new(HashMap::new()),
             started: Instant::now(),
         }))
     }
 
     pub fn create_context(&self) -> Result<String> {
+        self.create_context_with_proxy(None, None)
+    }
+
+    pub(crate) fn create_context_with_proxy(
+        &self,
+        proxy: Option<&str>,
+        failures: Option<Arc<crate::proxy::ProxyFailures>>,
+    ) -> Result<String> {
+        let mut params = json!({"disposeOnDetach": false});
+        if let Some(server) = proxy {
+            params["proxyServer"] = json!(server);
+            params["proxyBypassList"] = json!("<-loopback>");
+        }
         let r = self.cdp.call(
             "Target.createBrowserContext",
-            json!({"disposeOnDetach": false}),
+            params,
             None,
             self.call_timeout,
         )?;
-        r["browserContextId"]
+        let context_id = r["browserContextId"]
             .as_str()
             .map(str::to_string)
-            .ok_or_else(|| Error::proto(code::INTERNAL, "createBrowserContext: no id"))
+            .ok_or_else(|| Error::proto(code::INTERNAL, "createBrowserContext: no id"))?;
+        if let Some(failures) = failures {
+            self.proxy_failures
+                .lock()
+                .expect("proxy failures")
+                .insert(context_id.clone(), failures);
+        }
+        Ok(context_id)
+    }
+
+    pub(crate) fn proxy_failed_dns(&self, context_id: &str, host: &str) -> bool {
+        let failures = self
+            .proxy_failures
+            .lock()
+            .expect("proxy failures")
+            .get(context_id)
+            .cloned();
+        failures.is_some_and(|failures| failures.failed_dns(host))
+    }
+
+    pub(crate) fn proxy_failed_refused(&self, context_id: &str, host: &str) -> bool {
+        let failures = self
+            .proxy_failures
+            .lock()
+            .expect("proxy failures")
+            .get(context_id)
+            .cloned();
+        failures.is_some_and(|failures| failures.failed_refused(host))
     }
 
     pub fn dispose_context(&self, context_id: &str) -> Result<()> {
+        self.proxy_failures
+            .lock()
+            .expect("proxy failures")
+            .remove(context_id);
         self.cdp.call(
             "Target.disposeBrowserContext",
             json!({"browserContextId": context_id}),
@@ -409,6 +455,7 @@ pub struct Session {
     /// (0: never). Set by [`Session::drop_views`], read by [`Session::miss`].
     pub restarted_generation: AtomicU64,
     pub created: Instant,
+    _proxy: Option<crate::proxy::ProxyServer>,
 }
 
 impl Session {
@@ -1230,6 +1277,15 @@ impl Broker {
     /// context belonged to a previous engine generation is replaced (its targets
     /// died with the engine), so a fresh `hello` always yields a usable context.
     pub fn open_session(&self, id: &str) -> Result<Arc<Session>> {
+        self.open_session_with_policy(id, None, None)
+    }
+
+    pub fn open_session_with_policy(
+        &self,
+        id: &str,
+        network: Option<crate::NetworkPolicy>,
+        unsupported_log: Option<PathBuf>,
+    ) -> Result<Arc<Session>> {
         let browser = self.browser()?;
         let mut sessions = self.sessions.lock().expect("sessions");
         let stale = sessions
@@ -1245,7 +1301,16 @@ impl Broker {
         } else if let Some(s) = sessions.get(id) {
             return Ok(Arc::clone(s));
         }
-        let context_id = browser.create_context()?;
+        let proxy = network
+            .map(|policy| {
+                crate::proxy::ProxyServer::start(policy, id.to_string(), unsupported_log)
+            })
+            .transpose()?;
+        let proxy_url = proxy
+            .as_ref()
+            .map(|server| format!("socks5://127.0.0.1:{}", server.port()));
+        let failures = proxy.as_ref().map(|server| server.failures());
+        let context_id = browser.create_context_with_proxy(proxy_url.as_deref(), failures)?;
         let _ = browser.cdp.call(
             "Browser.setDownloadBehavior",
             json!({
@@ -1268,6 +1333,7 @@ impl Broker {
             generation: browser.generation,
             restarted_generation: AtomicU64::new(0),
             created: Instant::now(),
+            _proxy: proxy,
         });
         sessions.insert(id.to_string(), Arc::clone(&session));
         self.touch();
@@ -1977,6 +2043,7 @@ mod tests {
             generation,
             restarted_generation: AtomicU64::new(0),
             created: Instant::now(),
+            _proxy: None,
         }
     }
 

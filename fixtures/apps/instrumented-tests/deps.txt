@@ -25,3 +25,5 @@ e4ad7607e5c0477c6f890ef26a49cb8d1bb4dffb650bab4502afee64644e3069  https://repo1.
 af1ec40c3b951afdcc0c2a0173c7b81763c5281c2d5bafbf0a8544a24c5dcc0c  https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-stdlib-jdk7/1.8.20/kotlin-stdlib-jdk7-1.8.20.jar
 e398b67977622718bf18ff99b739c7d9da060f33fb458a2e25203221c16af010  https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-stdlib-jdk8/1.8.20/kotlin-stdlib-jdk8-1.8.20.jar
 7496cffdd3eb10109acdda1c3212f6ac7815789e09380dc9e2ccdec496dba3fc  https://repo1.maven.org/maven2/org/jetbrains/kotlinx/kotlinx-coroutines-core-jvm/1.7.1/kotlinx-coroutines-core-jvm-1.7.1.jar
+49159517c0112e7f2c4174e50d0dfc4d198f2f2e26138473638d8d58e473e06f  https://dl.google.com/dl/android/maven2/androidx/test/rules/1.6.1/rules-1.6.1.aar
+884c675c336b663f53a1d0de440642ee80d2bdf9d0049abdae2a3ecd5e6320fc  https://dl.google.com/dl/android/maven2/androidx/test/uiautomator/uiautomator/2.3.0/uiautomator-2.3.0.aar

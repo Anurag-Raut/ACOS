@@ -38,7 +38,8 @@ printf 'boot image for android-34 x86_64 built unix:1 from 35 boot classpath jar
 echo art >"$REPO/.cache/art/sysroot/bootimg/x86_64/boot.art"
 echo oat >"$REPO/.cache/art/sysroot/bootimg/x86_64/boot.oat"
 for apk in com.android.webview com.acos.launcher com.android.settings \
-    com.android.permissioncontroller com.android.systemui; do
+    com.android.permissioncontroller com.android.systemui \
+    com.android.wallpaper.livepicker; do
     echo fake >"$APPS/$apk.apk"
 done
 for bin in acos acos-mcp acos-netd acos-webview; do

@@ -234,10 +234,10 @@ fn back_without_a_live_window_is_a_structured_refusal() {
 #[test]
 fn other_global_actions_stay_structured_refusals() {
     let mut host = ServiceHost::standard();
-    // `GLOBAL_ACTION_HOME` is 2: it needs system UI, which the session does not
-    // have. A `true` here would be a lie.
-    let error = service_transact_result(&mut host, 12, |data| data.write_int32(2))
-        .expect_err("HOME must stay a structured refusal");
+    // `GLOBAL_ACTION_RECENTS` is 3: it needs system UI, which the session does
+    // not have. A `true` here would be a lie.
+    let error = service_transact_result(&mut host, 12, |data| data.write_int32(3))
+        .expect_err("RECENTS must stay a structured refusal");
     assert!(
         format!("{error}").contains("system-UI actions"),
         "the refusal says why: {error}"
@@ -248,7 +248,7 @@ fn other_global_actions_stay_structured_refusals() {
             .unwrap()
             .unsupported
             .iter()
-            .any(|entry| entry.contains("performGlobalAction(2)")),
+            .any(|entry| entry.contains("performGlobalAction(3)")),
         "the refusal is recorded for the module report"
     );
 }

@@ -558,7 +558,7 @@ fn check_install_framework_overlay(sysroot: &Path) -> Check {
         Ok(acos_art::FrameworkOverlay::Older(version)) => Check::fail(
             "install_framework_overlay",
             format!(
-                "framework overlay v{version} at {} (missing framework overlay v4: RenderNodes in software windows)",
+                "framework overlay v{version} at {} (missing framework overlay v4: software window surfaces and RenderNodes)",
                 jar.display()
             ),
             "Rebuild the sysroot with tools/fetch/art-sysroot.sh, or reinstall ACOS from a v4 sysroot.",
@@ -847,14 +847,20 @@ fn check_session_daemon() -> Check {
 /// `warn`, not a `fail`: every app still launches exactly as before, only the
 /// GPU paths (a `Bitmap.Config.HARDWARE` readback) are `UNSUPPORTED_BACKEND`.
 fn check_gles() -> Check {
-    let (label, detail) = acos_gles_provider::capability_for(crate::root::sysroot().as_deref());
+    let sysroot = crate::root::sysroot();
+    let (label, detail) = acos_gles_provider::capability_for(sysroot.as_deref());
     if label == "none" {
-        Check::warn(
-            "gles",
-            format!("none ({detail})"),
-            "Apps still launch; only GPU readbacks (Bitmap.Config.HARDWARE) are unsupported. \
-             Stage the provider with tools/probes/art-gles.sh (the image build does it).",
-        )
+        let repair = match sysroot {
+            Some(path) => format!(
+                "Run `tools/fetch/art-sysroot.sh --out {}` to stage the software GL provider \
+                 (it builds the SwiftShader ICD with tools/fetch/build-swiftshader-icd.sh if needed).",
+                path.display()
+            ),
+            None => "Run `tools/fetch/art-sysroot.sh --out .cache/art/sysroot` to create a sysroot \
+                     with the software GL provider."
+                .to_string(),
+        };
+        Check::warn("gles", format!("none ({detail})"), repair)
     } else {
         Check::ok("gles", format!("{label} ({detail})"))
     }

@@ -90,7 +90,7 @@ steps:
         # -> `getText()`, never the drawn (transformed) label; the probe logs
         # both side by side (`button_text a11y=… drawn=…`) so the two APIs can
         # never be confused for one another again.
-        - "node class=android.widget.Button text=Click target view_id=null clickable=true"
+        - "node class=android.widget.Button text=Click target view_id=dev.acos.fixtures.a11yprobe:id/click_target clickable=true"
         - "click handled=true"
   - assert_text:
       selector: {id: status}
@@ -120,11 +120,14 @@ steps:
   - assert_log:
       tag: AcosA11yProbe
       patterns:
-        - "onAccessibilityEvent type=4194304"
         - "windows2 count=2 attempts=\\d+"
         - "window2\\[0\\] id=2 type=4 layer=1"
         - "window2\\[1\\] id=1 type=1 layer=0 active=true focused=true"
         - "windows2 overlay=true"
+  - assert_log:
+      tag: AcosA11yProbe
+      patterns:
+        - "onAccessibilityEvent type=4194304"
   # The observe tree (the host's own layer policy, not the guest's claim): the
   # overlay is a real window in the LAYER1 stack, tagged with its kind.
   - assert_log:
@@ -132,6 +135,7 @@ steps:
       patterns:
         - "secure_overlay added=false removed=true"
       timeout_ms: 60000
+  - capture: {name: overlay-removed, format: png, fresh: true}
   - assert_windows:
       order: [application, accessibility_overlay]
       types: [TYPE_BASE_APPLICATION, TYPE_ACCESSIBILITY_OVERLAY]

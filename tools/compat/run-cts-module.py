@@ -71,14 +71,16 @@ def summarize(module, tests, expected, outcome, seconds, extra=None):
 def run_acos(args):
     artifacts = Path(args.artifacts or (REPO / ".cache/cts/runs" / args.module))
     artifacts.mkdir(parents=True, exist_ok=True)
-    filter_key, filter_value = ("class", ",".join(args.classes)) if args.classes else ("package", args.package)
     cmd = [
         str(REPO / "tools/guard/guarded.sh"), "--mem", args.memory, "--time", str(args.timeout + 50), "--",
         args.acos, "test", "--json", "--test", args.apk,
-        "-e", filter_key, filter_value,
         "--timeout", str(args.timeout),
         "--artifacts", str(artifacts),
     ]
+    if args.classes:
+        cmd += ["-e", "class", ",".join(args.classes)]
+    else:
+        cmd += ["-e", "package", args.package]
     if args.app:
         cmd += ["--app", args.app]
     if args.runner:
@@ -142,7 +144,6 @@ def adb(args, port, serial, timeout):
 def run_emulator(args):
     artifacts = Path(args.artifacts or (REPO / ".cache/cts/emulator" / args.module))
     artifacts.mkdir(parents=True, exist_ok=True)
-    filter_key, filter_value = ("class", ",".join(args.classes)) if args.classes else ("package", args.package)
     apks = ([args.app] if args.app else []) + [args.apk] + list(args.extra_apk)
     for apk in apks:
         rc, stdout, stderr = adb(["install", "-r", "-t", apk], args.adb_port, args.serial, 180)
@@ -151,10 +152,11 @@ def run_emulator(args):
             (artifacts / "result.json").write_text(json.dumps(result, indent=2) + "\n")
             return result
     runner = args.runner or f"{args.package}/androidx.test.runner.AndroidJUnitRunner"
+    selector = ["-e", "class", ",".join(args.classes)] if args.classes else ["-e", "package", args.package]
     started = time.time()
     try:
         rc, stdout, stderr = adb(
-            ["shell", "am", "instrument", "-w", "-r", "-e", filter_key, filter_value, runner],
+            ["shell", "am", "instrument", "-w", "-r"] + selector + [runner],
             args.adb_port, args.serial, args.timeout + 30)
     except subprocess.TimeoutExpired as exc:
         stdout = (exc.stdout or b"").decode("utf-8", "replace")

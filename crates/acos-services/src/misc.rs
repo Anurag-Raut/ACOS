@@ -153,6 +153,43 @@ pub struct A11yBoundService {
     pub bind_info: crate::value::Parcelable,
 }
 
+/// The connected `UiAutomation` service of the instrumented test process.
+#[derive(Debug, Clone, PartialEq)]
+pub struct A11yAutomation {
+    /// The test process's `IAccessibilityServiceClient`.
+    pub client: u64,
+    /// The system-side `IAccessibilityServiceConnection` node handed to it.
+    pub connection: u64,
+    /// Connection id registered with `AccessibilityInteractionClient`.
+    pub connection_id: i32,
+    /// The overlay window token passed to `init`.
+    pub window_token: u64,
+    /// The `UiAutomation` flags of `connect`.
+    pub flags: i32,
+    /// The `AccessibilityServiceInfo` the automation runs with.
+    pub service_info: crate::value::Parcelable,
+    /// `false` for `FLAG_DONT_USE_ACCESSIBILITY`.
+    pub use_accessibility: bool,
+    /// Adopted shell permissions, in adopt order.
+    pub adopted_permissions: Vec<String>,
+    /// `true` after `adoptShellPermissionIdentity`.
+    pub permission_identity: bool,
+    /// `true` when `adoptShellPermissionIdentity` adopted all shell
+    /// permissions (a null `permissions` argument).
+    pub adopted_all_permissions: bool,
+    /// The rotation observed by `connect` when rotation was frozen.
+    pub initial_frozen_rotation: Option<i32>,
+}
+
+/// Which accessibility connection a transaction arrived on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum A11yRole {
+    /// A manifest-declared accessibility service bound through settings.
+    Service,
+    /// The instrumented test process's `UiAutomation`.
+    Automation,
+}
+
 /// `IAccessibilityManager` state.
 ///
 /// ADR-0029's `accessibility` module owns the enabled/disabled state that the
@@ -161,6 +198,14 @@ pub struct A11yBoundService {
 /// (`Settings.Secure.getInt` must read exactly what the module wrote).
 #[derive(Debug, Default)]
 pub struct A11yState {
+    /// The active `UiAutomation` connection, when an instrumented run
+    /// connected one.
+    pub automation: Option<A11yAutomation>,
+    /// The activity-task state `performGlobalAction(HOME)` launches through.
+    pub atms: Option<Arc<Mutex<crate::atms::AtmsState>>>,
+    /// The session's runtime-permission table, shared with the PMS and
+    /// `permissions` module, for `UiAutomation` permission operations.
+    pub permissions: Option<Arc<Mutex<crate::permissions::PermissionStore>>>,
     /// Registered client binders.
     pub clients: Vec<u64>,
     /// Next client id (the reference returns 1).
@@ -324,9 +369,9 @@ pub struct PacedGesture {
     pub sequence: i32,
     /// The window input channel the stroke goes to.
     pub token: acos_parcel::BinderId,
-    /// The service whose `onPerformGestureResult` answers when the last event
-    /// has gone out.
-    pub bound: A11yBoundService,
+    /// The client binder whose `onPerformGestureResult` answers when the last
+    /// event has gone out.
+    pub client: u64,
     /// The guest's own sampled events, `eventTime` anchored at [`Self::base_ns`].
     pub events: Vec<crate::input_channel::MotionEvent>,
     /// Index of the next event to publish.
@@ -381,6 +426,12 @@ pub struct A11yWindowChange {
 const FLAG_NOT_FOCUSABLE: i32 = 0x8;
 const FLAG_NOT_TOUCHABLE: i32 = 0x10;
 
+/// Synthetic window key and id for the in-process IME overlay, which is not a
+/// WMS `IWindow` but is a `TYPE_INPUT_METHOD` accessibility window on Android.
+const A11Y_IME_WINDOW: u64 = u64::MAX;
+const A11Y_IME_WINDOW_ID: i32 = i32::MAX - 1;
+const A11Y_IME_PACKAGE: &str = "com.android.inputmethod.latin";
+
 /// Keep the event log bounded; an always-on UI sends thousands of events.
 const MAX_EVENTS: usize = 256;
 
@@ -389,6 +440,9 @@ impl A11yState {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            automation: None,
+            atms: None,
+            permissions: None,
             clients: Vec::new(),
             refs: crate::refs::GuestRefs::new(),
             next_client_id: 1,
@@ -618,6 +672,16 @@ impl A11yState {
             self.service_uses_cache = false;
             drop_node = true;
         }
+        if self
+            .automation
+            .as_ref()
+            .is_some_and(|automation| owned(automation.client) || owned(automation.connection))
+        {
+            if let Some(automation) = self.automation.take() {
+                self.release_overlay_token(automation.window_token);
+                self.refs.release(acos_parcel::BinderId(automation.client));
+            }
+        }
         if drop_node {
             self.awaiting_process = None;
             self.spawn_requests.clear();
@@ -681,10 +745,17 @@ impl A11yState {
     }
 
     /// The `setState` flag word: bit 0 enabled, bit 1 touch exploration.
+    ///
+    /// `AccessibilityUserState.getClientStateLocked` includes a connected
+    /// `UiAutomation` that uses the accessibility subsystem in the enabled bit.
     #[must_use]
     pub fn flags(&self) -> i32 {
         let mut bits = 0;
-        if self.enabled || self.introspection {
+        let automation_introspects = self
+            .automation
+            .as_ref()
+            .is_some_and(|automation| automation.use_accessibility);
+        if self.enabled || self.introspection || automation_introspects {
             bits |= 1;
         }
         if self.settings.as_ref().is_some_and(|settings| {
@@ -731,6 +802,202 @@ impl A11yState {
     pub fn can_perform_gestures(&self) -> bool {
         self.service_config
             .is_some_and(|config| config.can_perform_gestures())
+    }
+
+    /// The capabilities word of an `AccessibilityServiceInfo` payload.
+    fn info_capabilities(info: &crate::value::Parcelable) -> i32 {
+        info_field(info, 11).and_then(Value::as_int).unwrap_or(0)
+    }
+
+    /// The flags word of an `AccessibilityServiceInfo` payload.
+    fn info_flags(info: &crate::value::Parcelable) -> i32 {
+        info_field(info, 6).and_then(Value::as_int).unwrap_or(0)
+    }
+
+    /// The capabilities of `role`'s `AccessibilityServiceInfo`.
+    #[must_use]
+    pub fn role_capabilities(&self, role: A11yRole) -> i32 {
+        match role {
+            A11yRole::Service => self
+                .service_config
+                .map_or(0, |config| config.capabilities),
+            A11yRole::Automation => self
+                .automation
+                .as_ref()
+                .filter(|automation| automation.use_accessibility)
+                .map_or(0, |automation| Self::info_capabilities(&automation.service_info)),
+        }
+    }
+
+    /// `AccessibilitySecurityPolicy.canRetrieveWindowContentLocked` for `role`.
+    #[must_use]
+    pub fn role_can_retrieve_window_content(&self, role: A11yRole) -> bool {
+        match role {
+            A11yRole::Service => self.can_retrieve_window_content(),
+            A11yRole::Automation => self.role_capabilities(role) & 1 != 0,
+        }
+    }
+
+    /// `AccessibilitySecurityPolicy.canRetrieveWindowsLocked` for `role`.
+    #[must_use]
+    pub fn role_can_retrieve_windows(&self, role: A11yRole) -> bool {
+        match role {
+            A11yRole::Service => self.can_retrieve_windows(),
+            A11yRole::Automation => {
+                if !self.role_can_retrieve_window_content(role) {
+                    return false;
+                }
+                self.automation
+                    .as_ref()
+                    .is_some_and(|automation| {
+                        automation.use_accessibility
+                            && Self::info_flags(&automation.service_info) & 0x40 != 0
+                    })
+            }
+        }
+    }
+
+    /// `AccessibilitySecurityPolicy.canTakeScreenshotLocked` for `role`.
+    #[must_use]
+    pub fn role_can_take_screenshot(&self, role: A11yRole) -> bool {
+        match role {
+            A11yRole::Service => self.can_take_screenshot(),
+            A11yRole::Automation => self.role_capabilities(role) & (1 << 7) != 0,
+        }
+    }
+
+    /// `AccessibilitySecurityPolicy.canPerformGestures` for `role`.
+    #[must_use]
+    pub fn role_can_perform_gestures(&self, role: A11yRole) -> bool {
+        match role {
+            A11yRole::Service => self.can_perform_gestures(),
+            A11yRole::Automation => self.role_capabilities(role) & (1 << 5) != 0,
+        }
+    }
+
+    /// `AbstractAccessibilityServiceConnection.mFetchFlags`: the flags the
+    /// system connection ORs into every accessibility interaction request.
+    ///
+    /// `AccessibilityServiceInfo` flags map to the `AccessibilityNodeInfo`
+    /// service-request bits the app's `View` reads: report view ids (`1 << 8`),
+    /// include not important views (`1 << 7`) and accessibility tool (`1 << 9`).
+    #[must_use]
+    pub fn role_fetch_flags(&self, role: A11yRole) -> i32 {
+        let info = match role {
+            A11yRole::Service => self.bound_info(),
+            A11yRole::Automation => self
+                .automation
+                .as_ref()
+                .filter(|automation| automation.use_accessibility)
+                .map(|automation| Value::Parcelable(automation.service_info.clone())),
+        };
+        let Some(Value::Parcelable(info)) = info else {
+            return 0;
+        };
+        let flags = Self::info_flags(&info);
+        let mut fetch = 0;
+        if flags & 0x2 != 0 {
+            fetch |= 1 << 7;
+        }
+        if flags & 0x10 != 0 {
+            fetch |= 1 << 8;
+        }
+        if matches!(info_field(&info, 18), Some(Value::Bool(true))) {
+            fetch |= 1 << 9;
+        }
+        fetch
+    }
+
+    /// The `AccessibilityServiceInfo` `role` answers from.
+    #[must_use]
+    pub fn role_info(&self, role: A11yRole) -> Option<Value> {
+        match role {
+            A11yRole::Service => self.bound_info(),
+            A11yRole::Automation => self
+                .automation
+                .as_ref()
+                .filter(|automation| automation.use_accessibility)
+                .map(|automation| Value::Parcelable(automation.service_info.clone())),
+        }
+    }
+
+    /// Record `setServiceInfo` for `role`.
+    pub fn role_set_service_info(&mut self, role: A11yRole, value: Option<Value>) {
+        match role {
+            A11yRole::Service => self.set_service_info(value),
+            A11yRole::Automation => match (self.automation.as_mut(), value) {
+                (Some(automation), Some(Value::Parcelable(info))) => {
+                    automation.service_info = info;
+                }
+                (Some(_), _) => {}
+                (None, _) => self
+                    .unsupported
+                    .push("UiAutomation setServiceInfo without a connection".into()),
+            },
+        }
+    }
+
+    /// The client binder `role` receives events and callbacks on.
+    #[must_use]
+    pub fn role_client(&self, role: A11yRole) -> Option<u64> {
+        match role {
+            A11yRole::Service => self.bound_service.as_ref().map(|bound| bound.binder),
+            A11yRole::Automation => self
+                .automation
+                .as_ref()
+                .filter(|automation| automation.use_accessibility)
+                .map(|automation| automation.client),
+        }
+    }
+
+    /// The connection id `role`'s window info carries.
+    #[must_use]
+    pub fn role_connection_id(&self, role: A11yRole) -> i32 {
+        match role {
+            A11yRole::Service => self
+                .bound_service
+                .as_ref()
+                .map_or(-1, |bound| bound.connection_id),
+            A11yRole::Automation => self
+                .automation
+                .as_ref()
+                .filter(|automation| automation.use_accessibility)
+                .map_or(-1, |automation| automation.connection_id),
+        }
+    }
+
+    /// The event filter for `role`.
+    #[must_use]
+    pub fn event_filter_for(&self, role: A11yRole) -> crate::a11y_event::EventFilter {
+        match role {
+            A11yRole::Service => self.event_filter(),
+            A11yRole::Automation => {
+                let Some(automation) = self
+                    .automation
+                    .as_ref()
+                    .filter(|automation| automation.use_accessibility)
+                else {
+                    return crate::a11y_event::EventFilter {
+                        event_types: 0,
+                        package_names: Vec::new(),
+                        flags: 0,
+                        can_retrieve_content: false,
+                    };
+                };
+                let info = &automation.service_info;
+                let event_types = info_field(info, 0).and_then(Value::as_int).unwrap_or(0);
+                let mut package_names = Vec::new();
+                if let Some(Value::StringArray(names)) = info_field(info, 1) {
+                    package_names = names.iter().flatten().flatten().cloned().collect();
+                }
+                crate::a11y_event::EventFilter {
+                    event_types,
+                    package_names,
+                    flags: Self::info_flags(info),
+                    can_retrieve_content: Self::info_capabilities(info) & 1 != 0,
+                }
+            }
+        }
     }
 
     /// `SystemClock.uptimeMillis()`-shaped now, for the screenshot rate limit.
@@ -1062,7 +1329,7 @@ impl A11yState {
         let Some(windows) = &self.windows else {
             return Vec::new();
         };
-        let (entries, focused) = {
+        let (entries, focused, ime) = {
             let wms = windows
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1085,11 +1352,28 @@ impl A11yState {
                     )
                 })
                 .collect();
-            (entries, wms.wm.focus)
+            (entries, wms.wm.focus, wms.a11y_ime_window())
         };
-        let count = i32::try_from(entries.len()).unwrap_or(i32::MAX);
-        let mut out = Vec::with_capacity(entries.len());
-        // `ordered()` is bottom-first; AOSP reports topmost first.
+        let total = entries.len() + usize::from(ime.is_some());
+        let count = i32::try_from(total).unwrap_or(i32::MAX);
+        let mut out = Vec::with_capacity(total);
+        if let Some((type_, frame)) = ime {
+            out.push(A11yWindow {
+                id: A11Y_IME_WINDOW_ID,
+                window: A11Y_IME_WINDOW,
+                connection: None,
+                package: A11Y_IME_PACKAGE.to_string(),
+                type_,
+                layer: count - 1,
+                frame,
+                focused: false,
+                active: false,
+                flags: 0,
+                title: None,
+                locales: None,
+            });
+        }
+        let offset = i32::from(ime.is_some());
         for (index, (window, type_, flags, frame)) in entries.into_iter().rev().enumerate() {
             let id = self.window_id_for(window);
             let record = self.connections.iter().find(|c| c.window == window);
@@ -1105,7 +1389,9 @@ impl A11yState {
                 connection: record.map(|c| c.connection),
                 package: record.map(|c| c.package.clone()).unwrap_or_default(),
                 type_: a11y_window_type(type_),
-                layer: count - 1 - i32::try_from(index).unwrap_or(0),
+                layer: count
+                    - 1
+                    - (i32::try_from(index).unwrap_or(0).saturating_add(offset)),
                 frame,
                 focused: is_focused,
                 active: is_focused,
@@ -1173,6 +1459,26 @@ impl A11yState {
             })
     }
 
+    /// `performGlobalAction(GLOBAL_ACTION_HOME)`: the same host Home launch a
+    /// scenario `key home` takes. Fails honestly when no activity answers
+    /// `CATEGORY_HOME` or the session has no activity-task state.
+    pub fn launch_home(&self) -> Result<i32> {
+        let Some(atms) = &self.atms else {
+            return Err(ServiceError::ModuleRejected {
+                module: "accessibility",
+                detail: "performGlobalAction(HOME) needs the session's activity-task state; this host has none"
+                    .to_string(),
+            });
+        };
+        let mut state = atms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.launch_home().map_err(|error| ServiceError::ModuleRejected {
+            module: "accessibility",
+            detail: format!("performGlobalAction(HOME): {error}"),
+        })
+    }
+
     /// The same list as [`Self::window_snapshot`] without assigning new ids
     /// (the report is built from `&self`); a window that was never registered
     /// or listed keeps id `0`.
@@ -1181,7 +1487,7 @@ impl A11yState {
         let Some(windows) = &self.windows else {
             return Vec::new();
         };
-        let (entries, focused) = {
+        let (entries, focused, ime) = {
             let wms = windows
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1204,10 +1510,28 @@ impl A11yState {
                     )
                 })
                 .collect();
-            (entries, wms.wm.focus)
+            (entries, wms.wm.focus, wms.a11y_ime_window())
         };
-        let count = i32::try_from(entries.len()).unwrap_or(i32::MAX);
-        let mut out = Vec::with_capacity(entries.len());
+        let total = entries.len() + usize::from(ime.is_some());
+        let count = i32::try_from(total).unwrap_or(i32::MAX);
+        let mut out = Vec::with_capacity(total);
+        if let Some((type_, frame)) = ime {
+            out.push(A11yWindow {
+                id: A11Y_IME_WINDOW_ID,
+                window: A11Y_IME_WINDOW,
+                connection: None,
+                package: A11Y_IME_PACKAGE.to_string(),
+                type_,
+                layer: count - 1,
+                frame,
+                focused: false,
+                active: false,
+                flags: 0,
+                title: None,
+                locales: None,
+            });
+        }
+        let offset = i32::from(ime.is_some());
         for (index, (window, type_, flags, frame)) in entries.into_iter().rev().enumerate() {
             let id = self
                 .window_ids
@@ -1228,7 +1552,9 @@ impl A11yState {
                 connection: record.map(|c| c.connection),
                 package: record.map(|c| c.package.clone()).unwrap_or_default(),
                 type_: a11y_window_type(type_),
-                layer: count - 1 - i32::try_from(index).unwrap_or(0),
+                layer: count
+                    - 1
+                    - (i32::try_from(index).unwrap_or(0).saturating_add(offset)),
                 frame,
                 focused: is_focused,
                 active: is_focused,
@@ -1556,6 +1882,35 @@ pub fn service_info_value(component: &str) -> Option<Value> {
     )))
 }
 
+fn info_field(info: &Parcelable, index: usize) -> Option<&Value> {
+    if let Parcelable::Ordered { values, .. } = info {
+        values.get(index)
+    } else {
+        None
+    }
+}
+
+/// The `AccessibilityServiceInfo` `UiAutomationConnection.connect` registers:
+/// all event types, generic feedback, the three default flags, the default
+/// capabilities, accessibility-tool unless `FLAG_NOT_ACCESSIBILITY_TOOL`.
+#[must_use]
+pub fn automation_service_info(flags: i32) -> Parcelable {
+    let mut value = service_info_value("com.android.server.accessibility/UiAutomation")
+        .and_then(|value| match value {
+            Value::Parcelable(parcelable) => Some(parcelable),
+            _ => None,
+        })
+        .unwrap_or(Parcelable::Null);
+    if let Parcelable::Ordered { values, .. } = &mut value {
+        values[0] = Value::Int(-1);
+        values[2] = Value::Int(16);
+        values[6] = Value::Int(0x0001_0012);
+        values[11] = Value::Int(11);
+        values[18] = Value::Bool(flags & 4 == 0);
+    }
+    value
+}
+
 /// `IAccessibilityManager` handler.
 pub struct A11yService {
     state: Arc<Mutex<A11yState>>,
@@ -1735,7 +2090,11 @@ impl ServiceObject for A11yService {
                 state.record_event_outcome(event_type, event_time, verdict.dropped_by);
                 Ok(CallResult {
                     reply: Vec::new(),
-                    deliveries: verdict.delivery.into_iter().collect(),
+                    deliveries: verdict
+                        .delivery
+                        .into_iter()
+                        .chain(verdict.automation)
+                        .collect(),
                 })
             }
             "addAccessibilityInteractionConnection" => {
@@ -4702,18 +5061,7 @@ mod tests {
         let mut gesture = PacedGesture {
             sequence: 7,
             token: acos_parcel::BinderId(0x10),
-            bound: A11yBoundService {
-                component: "pkg/.Svc".into(),
-                package: "pkg".into(),
-                class: "Svc".into(),
-                token: 0x40,
-                binder: 0x20,
-                connection_id: 1,
-                connection: 1,
-                window_token: 0x30,
-                service_info: None,
-                bind_info: crate::value::Parcelable::Null,
-            },
+            client: 0x20,
             events,
             next: 0,
             started,

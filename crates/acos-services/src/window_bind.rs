@@ -73,6 +73,10 @@ pub const WINDOW_OPENED_SINCE: &str = "window-opened-since-sample";
 pub const FOREGROUND_CHANGED: &str = "foreground-process-changed";
 
 /// Classify one sampled window against the buffers C1 stores.
+///
+/// A replaced `Surface` can draw to a new layer or keep the old one. When the
+/// expected layer does not exist, the newest drawn layer of the window counts,
+/// with the same frame number and time checks.
 #[must_use]
 pub fn window_frame(window: &WindowDraw, state: &SurfaceState) -> WindowFrame {
     match window.content {
@@ -81,7 +85,7 @@ pub fn window_frame(window: &WindowDraw, state: &SurfaceState) -> WindowFrame {
         WindowContent::Visible => {}
     }
     let needed = (window.queued + u64::from(window.pending)).max(1);
-    let fallback = window.queued == 0 && !window.pending && window.surface_ns == 0;
+    let undrawn_surface = window.queued == 0 && !window.pending && window.surface_ns == 0;
     state
         .layers()
         .find(|layer| layer.layer_id == window.layer && !layer.hidden)
@@ -90,8 +94,8 @@ pub fn window_frame(window: &WindowDraw, state: &SurfaceState) -> WindowFrame {
                 .window_surface_layer(root.handle, window.replaced)
                 .filter(|layer| layer.latest.is_some())
                 .or_else(|| {
-                    fallback
-                        .then(|| state.window_surface_drawn_layer(root.handle, window.replaced))
+                    (undrawn_surface || window.replaced > 0)
+                        .then(|| state.window_surface_drawn_layer(root.handle))
                         .flatten()
                 })
         })

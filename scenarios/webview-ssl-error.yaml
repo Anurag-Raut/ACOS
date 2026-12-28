@@ -22,7 +22,7 @@ capabilities:
 expectation: pass
 expectation_reason: >-
   Starts the fixture's local HTTP+HTTPS server through the dev_server step to serve a self-signed certificate on 127.0.0.1:18082.
-needs_env: [metro]
+needs_env: [pasta, metro]
 budgets:
   memory_mib: 768
   wall_ms: 180000
@@ -32,7 +32,8 @@ steps:
       project: fixtures/apps/webview-probe
       node_modules: fixtures/apps/webview-probe/devserver
       port: 18081
-      expose_to_guest: false
+      expose_to_guest: true
+      expose_ports: [18082]
       timeout_ms: 30000
   - launch:
       activity: dev.acos.fixtures.webviewapi/.MainActivity

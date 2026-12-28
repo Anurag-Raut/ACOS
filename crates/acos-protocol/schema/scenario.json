@@ -245,6 +245,15 @@
             "null"
           ]
         },
+        "expose_ports": {
+          "description": "`start`: additional host TCP ports to open in the relay's **host-loopback opt-in** before the guest exists.",
+          "items": {
+            "format": "uint16",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
         "expose_to_guest": {
           "description": "`start`: open the relay's **host-loopback opt-in** for `port` before the guest exists (what `adb reverse` is on a phone). Default `true`: a debug app fetches its bundle during `Application.onCreate`.",
           "type": [
@@ -2393,6 +2402,15 @@
             }
           ],
           "description": "Gesture start (finger down), in display pixels."
+        },
+        "hold_ms": {
+          "description": "Hold the finger down at `from` for this many milliseconds before moving. A long hold lets the app's long-press handler start a drag.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "settle": {
           "anyOf": [

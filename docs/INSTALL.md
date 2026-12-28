@@ -28,7 +28,8 @@ APEX modules and Google and Pixel configuration overlays.
    ```
 
 3. Extract the files that ACOS needs. Both scripts read the installed image
-   offline and write to the ignored `.cache/` directory:
+   offline and write to the ignored `.cache/` directory. `art-sysroot.sh` also
+   downloads pinned SwiftShader source if the software GL ICD is not built:
 
    ```bash
    tools/fetch/extract-bootclasspath.sh   # writes .cache/boot/android-34
@@ -37,7 +38,35 @@ APEX modules and Google and Pixel configuration overlays.
 
    The second script also patches the extracted copy of `framework.jar` with a
    small ACOS overlay (`tools/build/build-framework-overlay.sh`) and generates a
-   boot image. It does not change the installed SDK image.
+   boot image. It stages the SwiftShader software GL ICD; see the next section.
+   It does not change the installed SDK image.
+
+### SwiftShader Vulkan ICD (software GL, built locally)
+
+Software GL (`angle-swiftshader`, on by default) is ANGLE on the SwiftShader
+CPU Vulkan ICD. ANGLE comes from the SDK image (`vendor.img`). The ICD is not
+in the image. `tools/fetch/art-sysroot.sh` selects the ICD in this order:
+
+1. `--gles-icd PATH` or `$ACOS_GLES_ICD`
+2. the built file `.cache/swiftshader/vulkan.pastel.so`
+3. the pinned prebuilt URL in `tools/fetch/art-sysroot.sh` (empty today)
+4. `tools/fetch/build-swiftshader-icd.sh`
+
+The build script downloads pinned SwiftShader source (commit
+`bbe6452b420c5ddc4b0fd421b0a3ce271262f4ca`) and pinned AOSP 14 headers
+(`android-14.0.0_r75`) into `.cache/swiftshader/`. It builds `vulkan.pastel.so`
+for Android 14 `x86_64` with the NDK, verifies the expected symbols, strips the
+file, and writes `.cache/swiftshader/vulkan.pastel.so`. It needs `cmake`,
+`ninja`, `curl`, `tar`, `base64`, `sha256sum`, `patch`, `strings` and Android
+NDK `27.1.12297006` (`ANDROID_NDK_HOME` overrides the default under
+`$ANDROID_HOME/ndk`). The first build takes about 5 minutes (`--jobs N`,
+default 8). If a tool is missing, the script lists it and exits. Keep the build
+under `.cache/`; do not publish the binary. SwiftShader is Apache-2.0.
+
+If the provider cannot be staged, `tools/fetch/art-sysroot.sh` prints `GL
+provider not staged` and a `repair:` command in its final summary. `acos
+doctor` reports `gles: none` with the exact `tools/fetch/art-sysroot.sh --out
+<path>` repair command. The guest then runs without GL, and apps still launch.
 
 ### ARM64-v8a translation (stock SDK image content)
 
@@ -321,6 +350,8 @@ from another repository reads the installed tree and never a checkout.
 | `ACOS_BOOT_DIR` | explicit boot cache (`/system` files for the native engine) |
 | `ACOS_SESSION_ROOT` | explicit native-engine session root |
 | `ACOS_FONT_DIR` | explicit font dir (the checkout's dev-path seam) |
+| `ACOS_GLES_ICD` | explicit SwiftShader ICD path for `tools/fetch/art-sysroot.sh` |
+| `ACOS_SWIFTSHADER_CACHE` | SwiftShader download/build cache (default `.cache/swiftshader`) |
 | `ANDROID_HOME` / `ANDROID_SDK_ROOT`, `ANDROID_NDK_HOME` | SDK / NDK for the run-time compiles |
 
 An explicit `ACOS_HOME` always wins over the wrapper's default, so one install

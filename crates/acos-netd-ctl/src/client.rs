@@ -767,6 +767,15 @@ impl Client {
         r.socket.take().ok_or_else(|| no_payload(&r))
     }
 
+    /// Start (or reuse) the session's Host Unix socket that dials TCP from
+    /// inside the session netns.
+    pub fn session_proxy(&mut self, session: &str) -> Result<String, ProtoError> {
+        let mut r = self.request(&Request::SessionProxy {
+            session: session.to_string(),
+        })?;
+        r.socket.take().ok_or_else(|| no_payload(&r))
+    }
+
     /// Kill `pasta` on purpose (fail-closed proof). `hold` keeps the relay down
     /// until the next `ensure_up`.
     pub fn kill_pasta(&mut self, hold: bool) -> Result<(), ProtoError> {

@@ -1917,6 +1917,54 @@ impl View {
         Ok(info)
     }
 
+    pub(super) fn network_error_text(&self, url: &str, error: &str) -> String {
+        if !error.contains("net::ERR_SOCKS_CONNECTION_FAILED") {
+            return error.to_string();
+        }
+        let host = host_of_url(url);
+        let replacement = if self
+            .browser
+            .proxy_failed_dns(&self.context_id, &host)
+        {
+            "net::ERR_NAME_NOT_RESOLVED"
+        } else if self
+            .browser
+            .proxy_failed_refused(&self.context_id, &host)
+        {
+            "net::ERR_CONNECTION_REFUSED"
+        } else {
+            return error.to_string();
+        };
+        error.replace("net::ERR_SOCKS_CONNECTION_FAILED", replacement)
+    }
+
+    pub(super) fn translate_navigation_outcome(
+        &self,
+        cdp_id: u64,
+        command: &str,
+        outcome: std::result::Result<Value, CdpError>,
+    ) -> std::result::Result<Value, CdpError> {
+        if command != "Page.navigate" {
+            return outcome;
+        }
+        match outcome {
+            Ok(mut value) => {
+                let raw = value
+                    .get("errorText")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                if let (Some(raw), Some(url)) = (raw, self.nav.pending_display_url(cdp_id)) {
+                    let translated = self.network_error_text(&url, &raw);
+                    if translated != raw {
+                        value["errorText"] = json!(translated);
+                    }
+                }
+                Ok(value)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     pub(super) fn resource_event(&self, method: &str, p: &Value) -> Vec<ViewEvent> {
         if !self.resource_events.load(Ordering::SeqCst) {
             return Vec::new();
@@ -1969,11 +2017,15 @@ impl View {
                 if resource.main || p["canceled"].as_bool().unwrap_or(false) {
                     return Vec::new();
                 }
+                let message = self.network_error_text(
+                    &resource.url,
+                    p["errorText"].as_str().unwrap_or(""),
+                );
                 vec![ViewEvent::Resource {
                     name: "resource.error",
                     fields: json!({
                         "url": resource.url, "method": resource.method,
-                        "message": p["errorText"],
+                        "message": message,
                     }),
                 }]
             }
@@ -2023,6 +2075,7 @@ impl View {
                 )
             }
         };
+        let text = self.network_error_text(&url, &text);
         vec![ViewEvent::Console {
             level,
             text,

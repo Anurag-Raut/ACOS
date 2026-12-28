@@ -15,7 +15,6 @@
 //! | `hw.midi` | `midi` | off | off node: `getDevices` → `[]`, `getServiceDeviceInfo`/`getDeviceStatus` → null (no MIDI hardware) |
 //! | `system.dropbox` | `dropbox` | stub | `isTagEnabled` → false, `getNextEntry[WithAttribution]` → null (no entry) |
 //! | `hw.nfc` | `nfc` | off | `NfcAdapter` throws `UnsupportedOperationException` before any binder (it checks `FEATURE_NFC`), so there is no client path to answer |
-//! | `system.wallpaper` | `wallpaper` | off | off node: `getWallpaperColors`/`getWallpaperInfo*` → null, `getWallpaperIdForUser` → -1, `isWallpaperSupported`/`isSetWallpaperAllowed` → false; setters unsupported |
 //! | `system.print` | `print` | off | the client only looks the name up when `FEATURE_PRINTING` is reported |
 //! | `system.search` | `search` | off | `SearchManager` builds nothing useful from the binder without a searchable index |
 //! | `system.usage` | `usagestats` | off | the queries return `ParceledListSlice<UsageStats>`; a fabricated slice would look like recorded usage |
@@ -46,8 +45,6 @@ pub enum StubAnswer {
     Midi,
     /// `IDropBoxManagerService`: no DropBox entry exists, no tag is enabled.
     DropBox,
-    /// `IWallpaperManager`: off node for a device with no wallpaper configured.
-    Wallpaper,
     /// `IRoleManager`: no role holders and no default role applications.
     Role,
     /// `IDevicePolicyManager`: no admin and no device or profile owner.
@@ -182,14 +179,6 @@ off_module!(
     "NfcAdapter checks FEATURE_NFC before any ServiceManager lookup and throws UnsupportedOperationException on a device without it, so there is no binder path a stub could answer"
 );
 off_module!(
-    WALLPAPER,
-    "system.wallpaper",
-    "wallpaper: off (no wallpaper configured), off node answers no colors, no info and id -1; setters are refused",
-    "wallpaper",
-    "android.app.IWallpaperManager",
-    "no wallpaper is configured and none can be set; off node serves that state because this image sets config_enableWallpaperService, so a null binder makes WallpaperManager NPE"
-);
-off_module!(
     PRINT,
     "system.print",
     "print: off (no print service; the client is feature-gated)",
@@ -269,14 +258,6 @@ pub fn modules() -> Vec<Box<dyn Module>> {
                 "no NFC hardware: NfcAdapter throws UnsupportedOperationException before any binder (FEATURE_NFC is absent)",
             ),
             answer: None,
-        }),
-        Box::new(TailStubModule {
-            manifest: &WALLPAPER,
-            profile: Profile::Off,
-            off_reason: Some(
-                "no wallpaper is configured and none can be set",
-            ),
-            answer: Some(StubAnswer::Wallpaper),
         }),
         Box::new(TailStubModule {
             manifest: &PRINT,
@@ -678,38 +659,6 @@ impl ServiceObject for StubService {
                 crate::codec::write_reply(reply, &method.reply, &values, interface, &method.name)?;
                 Ok(true)
             }
-            // Matched by the name the image's own transaction table gives the
-            // code. Colours never change, so a colours callback has nothing to
-            // deliver and accepting it holds no reference. Every setter is
-            // refused.
-            (StubAnswer::Wallpaper, _) => {
-                let Some(method) = acos_aidl::lookup(interface, code) else {
-                    return Ok(false);
-                };
-                let answer = match method.name.as_str() {
-                    // A null typed object, or `false`.
-                    "getWallpaperColors"
-                    | "getWallpaperInfo"
-                    | "getWallpaperInfoWithFlags"
-                    | "isWallpaperSupported"
-                    | "isSetWallpaperAllowed" => Some(0),
-                    "getWallpaperIdForUser" => Some(-1),
-                    "registerWallpaperColorsCallback" | "unregisterWallpaperColorsCallback" => None,
-                    name => {
-                        return Err(ServiceError::UnsupportedAndroidApi {
-                            interface: interface.to_string(),
-                            code,
-                            method: name.to_string(),
-                        })
-                    }
-                };
-                crate::codec::read_args(data, &method.args, interface, &method.name)?;
-                write_no_exception(reply);
-                if let Some(value) = answer {
-                    reply.write_int32(value);
-                }
-                Ok(true)
-            }
             _ => Ok(false),
         }
     }
@@ -737,14 +686,6 @@ impl Module for TailStubModule {
                 node: Box::new(StubService {
                     manifest: self.manifest,
                     answer: StubAnswer::Midi,
-                }),
-            }],
-            Some(StubAnswer::Wallpaper) => vec![OffNode {
-                service: service.name,
-                descriptor: service.descriptor,
-                node: Box::new(StubService {
-                    manifest: self.manifest,
-                    answer: StubAnswer::Wallpaper,
                 }),
             }],
             Some(StubAnswer::Role) => vec![OffNode {
@@ -827,11 +768,6 @@ impl Module for TailStubModule {
                     "off node: no MIDI hardware; getDevices answers [], device info/status null"
                         .to_string()
                 }
-                (Some(StubAnswer::Wallpaper), _) => {
-                    "off node: no wallpaper configured; colors and info null, id -1, \
-                     supported/allowed false, setters unsupported"
-                        .to_string()
-                }
                 (Some(StubAnswer::Role), _) => {
                     "off node: no role service; role availability and holding false, \
                      role-holder lists empty, default/browser/sms holder null, mutators unsupported"
@@ -874,8 +810,7 @@ impl Module for TailStubModule {
                     "stub profile: no device admin or owner; admin/owner and policy queries answer the default no-admin state; mutators unsupported"
                         .to_string()
                 }
-                // `system.wallpaper` has no attachable profile.
-                Some(StubAnswer::Wallpaper) | None => "stub profile: no answer".to_string(),
+                None => "stub profile: no answer".to_string(),
             });
         }
         report

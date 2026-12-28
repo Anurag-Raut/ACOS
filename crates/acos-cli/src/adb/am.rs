@@ -19,7 +19,7 @@ use super::package::Package;
 use super::shell::{Output, Shell};
 use super::Device;
 use crate::engine::serve::NO_APP;
-use crate::instrument::{run_instrumentation, InstrumentationRequest};
+use crate::instrument::InstrumentationRequest;
 
 const ACTION_MAIN: &str = "android.intent.action.MAIN";
 const CATEGORY_LAUNCHER: &str = "android.intent.category.LAUNCHER";
@@ -418,9 +418,8 @@ fn launch_or_deliver(
             guest.apks.contains(&apk) && (guest.package != package || guest.splits == splits);
         if matches_live {
             if !wait_for_debugger {
-                let reply = engine.with_guest(&id, |session| {
-                    session.ctl("intents", "start_activity", json!({"intent": intent}))
-                })?;
+                let reply =
+                    engine.ctl(&id, "intents", "start_activity", json!({"intent": intent}))?;
                 return Ok(Started::Live(reply["start_result"].as_i64().unwrap_or(0)));
             }
             // ActivityManager.setDebugApp force-stops a running app before a
@@ -434,7 +433,7 @@ fn launch_or_deliver(
         }
     }
     device.stop_guest()?;
-    engine.adb_data_dir(&id)?;
+    engine.data_dir(&id)?;
     let mut options = launch_options(device, engine.parked_args(&id), out);
     if wait_for_debugger {
         options["wait_for_debugger"] = json!(true);
@@ -804,7 +803,7 @@ fn instrument(shell: &mut Shell<'_>, args: &[&str]) -> Output {
         extra_apks: Vec::new(),
         services: Vec::new(),
     };
-    match run_instrumentation(&request) {
+    match shell.engine.instrument(&request) {
         Ok(report) => report_output(&report, command.raw),
         Err(error) => Output::fail(format!("Error: {error}")),
     }
@@ -841,9 +840,8 @@ fn broadcast(shell: &mut Shell<'_>, args: &[&str]) -> Output {
     };
     intent.flags |= FLAG_RECEIVER_FROM_SHELL;
     let mut out = Output::ok(format!("Broadcasting: {}\n", describe(&intent)));
-    let sent = shell.engine.with_guest(&shell.session_id(), |session| {
-        session.ctl("intents", "broadcast", json!({"intent": intent}))
-    });
+    let sent =
+        shell.engine.ctl(&shell.session_id(), "intents", "broadcast", json!({"intent": intent}));
     let reply = match sent {
         Ok(reply) => reply,
         Err(error) => {

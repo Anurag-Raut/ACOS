@@ -136,6 +136,7 @@ pub struct InputDispatch {
     /// `(removals value, token)` for every removal, oldest first.
     removed: Vec<(u64, BinderId)>,
     raw_origin: (f32, f32),
+    active_touch: Option<(BinderId, crate::input_channel::MotionEvent)>,
 }
 
 impl InputDispatch {
@@ -613,6 +614,106 @@ impl InputDispatch {
             }
         }
         Ok(crate::input_channel::Gesture { dispatches })
+    }
+
+    pub fn publish_swipe_sample(
+        &mut self,
+        token: BinderId,
+        action: i32,
+        down_time: i64,
+        event_time: i64,
+        x: f32,
+        y: f32,
+    ) -> Result<crate::input_channel::Dispatch> {
+        let Some(publisher) = self.registry.publisher_mut(token) else {
+            let message = format!("inject_swipe: no input channel for token {:#x}", token.0);
+            self.events.push(InputEvent::Error {
+                token,
+                message: message.clone(),
+            });
+            return Err(ChannelError::Io(message));
+        };
+        let event_id = publisher.allocate_event_id();
+        let mut event = crate::input_channel::MotionEvent::touch(
+            event_id,
+            action,
+            down_time,
+            event_time,
+            0.0,
+            0.0,
+        );
+        event.transform.tx = x;
+        event.transform.ty = y;
+        event.raw_transform.tx = x + self.raw_origin.0;
+        event.raw_transform.ty = y + self.raw_origin.1;
+        let dispatch = match publisher.publish_motion(&event) {
+            Ok(dispatch) => dispatch,
+            Err(e) => {
+                self.events.push(InputEvent::Error {
+                    token,
+                    message: format!("inject_swipe: {e}"),
+                });
+                return Err(e);
+            }
+        };
+        self.events.push(InputEvent::Published {
+            token,
+            seq: dispatch.seq,
+            kind: "motion",
+            detail: format!(
+                "{:?} x={} y={}",
+                dispatch.kind,
+                x.round() as i64,
+                y.round() as i64
+            ),
+        });
+        if action == crate::input_channel::ACTION_DOWN
+            || action == crate::input_channel::ACTION_MOVE
+        {
+            self.active_touch = Some((token, event));
+        } else if matches!(
+            self.active_touch.as_ref(),
+            Some((tracked, _)) if *tracked == token
+        ) {
+            self.active_touch = None;
+        }
+        Ok(dispatch)
+    }
+
+    pub fn touch_active(&self, token: BinderId) -> bool {
+        matches!(
+            self.active_touch.as_ref(),
+            Some((tracked, _)) if *tracked == token
+        )
+    }
+
+    pub fn cancel_touch(&mut self, token: BinderId) -> Result<Option<crate::input_channel::Dispatch>> {
+        let Some((tracked, mut event)) = self.active_touch.clone() else {
+            return Ok(None);
+        };
+        if tracked != token {
+            return Ok(None);
+        }
+        let Some(publisher) = self.registry.publisher_mut(token) else {
+            self.active_touch = None;
+            return Ok(None);
+        };
+        event.event_id = publisher.allocate_event_id();
+        event.action = crate::input_channel::ACTION_CANCEL;
+        event.event_time = monotonic_nanos();
+        let dispatch = publisher.publish_motion(&event)?;
+        self.events.push(InputEvent::Published {
+            token,
+            seq: dispatch.seq,
+            kind: "motion",
+            detail: format!(
+                "MotionCancel x={} y={}",
+                event.transform.tx.round() as i64,
+                event.transform.ty.round() as i64
+            ),
+        });
+        self.active_touch = None;
+        Ok(Some(dispatch))
     }
 
     fn publish_tap(&mut self, token: BinderId, x: f32, y: f32) -> Result<Gesture> {
@@ -1437,6 +1538,171 @@ impl InputHost {
     /// is published, so a slow drag is never reported as "no acks" because the
     /// gesture itself consumed the budget.
     pub fn swipe(
+        &self,
+        from: (f32, f32),
+        to: (f32, f32),
+        duration: Duration,
+        ack_wait: Duration,
+    ) -> Result<InjectedGesture> {
+        self.swipe_hold(from, to, duration, Duration::ZERO, ack_wait)
+    }
+
+    pub fn swipe_hold(
+        &self,
+        from: (f32, f32),
+        to: (f32, f32),
+        duration: Duration,
+        hold: Duration,
+        ack_wait: Duration,
+    ) -> Result<InjectedGesture> {
+        if hold.is_zero() {
+            return self.swipe_immediate(from, to, duration, ack_wait);
+        }
+        if self.stack.is_some() && self.ime_blocks_point(from.0, from.1) {
+            return Ok(Self::ime_consumed_gesture());
+        }
+        let (token, local_from, local_to, origin) = if self.stack.is_some() {
+            let Some(target) = self.touch_target(from.0, from.1) else {
+                return Err(no_touch_target(from.0, from.1));
+            };
+            (
+                target.token,
+                (target.x, target.y),
+                (
+                    to.0 - target.origin.0 as f32,
+                    to.1 - target.origin.1 as f32,
+                ),
+                target.origin,
+            )
+        } else {
+            let Some(token) = lock(&self.state).newest_token() else {
+                return Err(ChannelError::Malformed(
+                    "no live window input channel yet",
+                ));
+            };
+            (token, from, to, (0, 0))
+        };
+        let duration_nanos = i64::try_from(duration.as_nanos())
+            .unwrap_or(i64::MAX / 2)
+            .max(1);
+        let hold_nanos = i64::try_from(hold.as_nanos()).unwrap_or(i64::MAX / 2);
+        let samples = crate::input_channel::swipe_samples(
+            local_from,
+            local_to,
+            duration_nanos,
+            crate::input_channel::GESTURE_SAMPLE_INTERVAL_NANOS,
+        );
+        let down_time = monotonic_nanos();
+        let raw_origin = (origin.0 as f32, origin.1 as f32);
+        let publish = |action: i32, event_time: i64, x: f32, y: f32| {
+            let mut dispatch = lock(&self.state);
+            dispatch.raw_origin = raw_origin;
+            let result =
+                dispatch.publish_swipe_sample(token, action, down_time, event_time, x, y);
+            dispatch.raw_origin = (0.0, 0.0);
+            result
+        };
+        let down = publish(
+            crate::input_channel::ACTION_DOWN,
+            down_time,
+            local_from.0,
+            local_from.1,
+        )?;
+        let mut dispatches = vec![down];
+        let drag_before = self.stack.as_ref().map_or(0, |wms| {
+            wms.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .drag_generation()
+        });
+        if !hold.is_zero() {
+            thread::sleep(hold);
+        }
+        let (drag_active, drag_started) = self.stack.as_ref().map_or((false, false), |wms| {
+            let state = wms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                state.drag_active_for(token),
+                state.drag_started_since(token, drag_before),
+            )
+        });
+        let last = samples.len().saturating_sub(1);
+        let started = Instant::now();
+        if drag_active {
+            for (index, sample) in samples.iter().enumerate().skip(1) {
+                let scheduled = started
+                    + Duration::from_nanos(u64::try_from(sample.offset_nanos).unwrap_or(0));
+                let now = Instant::now();
+                if scheduled > now {
+                    thread::sleep(scheduled - now);
+                }
+                let screen_x = sample.x + raw_origin.0;
+                let screen_y = sample.y + raw_origin.1;
+                if let Some(wms) = &self.stack {
+                    let mut state = wms
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if index == last {
+                        state.drag_drop(token, screen_x, screen_y);
+                    } else {
+                        state.drag_move(token, screen_x, screen_y);
+                    }
+                }
+            }
+            let deadline = Instant::now() + ack_wait.max(Duration::from_millis(500));
+            loop {
+                let still_dragging = self.stack.as_ref().is_some_and(|wms| {
+                    wms.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .drag_active_for(token)
+                });
+                if !still_dragging {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err(ChannelError::Io(format!(
+                        "drag from ({},{}) did not complete: drop result not reported",
+                        from.0, from.1
+                    )));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            let gesture = crate::input_channel::Gesture { dispatches };
+            return self.collect(&token, &gesture, ack_wait);
+        }
+        if drag_started {
+            let gesture = crate::input_channel::Gesture { dispatches };
+            return self.collect(&token, &gesture, ack_wait);
+        }
+        if !lock(&self.state).touch_active(token) {
+            return Err(ChannelError::Io(format!(
+                "swipe from ({},{}) touch ended during hold and no drag is active: move not sent",
+                from.0, from.1
+            )));
+        }
+        for (index, sample) in samples.iter().enumerate().skip(1) {
+            let scheduled = started
+                + Duration::from_nanos(u64::try_from(sample.offset_nanos).unwrap_or(0));
+            let now = Instant::now();
+            if scheduled > now {
+                thread::sleep(scheduled - now);
+            }
+            let action = if index == last {
+                crate::input_channel::ACTION_UP
+            } else {
+                crate::input_channel::ACTION_MOVE
+            };
+            let event_time = down_time
+                .saturating_add(hold_nanos)
+                .saturating_add(sample.offset_nanos);
+            let dispatch = publish(action, event_time, sample.x, sample.y)?;
+            dispatches.push(dispatch);
+        }
+        let gesture = crate::input_channel::Gesture { dispatches };
+        self.collect(&token, &gesture, ack_wait)
+    }
+
+    fn swipe_immediate(
         &self,
         from: (f32, f32),
         to: (f32, f32),
@@ -2926,6 +3192,41 @@ mod swipe_stream_tests {
             gesture.acks.iter().any(|ack| !ack.handled) && gesture.acks.iter().any(|ack| ack.handled),
             "the mixed handled/unhandled acks are reported per event, not folded away"
         );
+    }
+
+    #[test]
+    fn swipe_hold_reports_when_touch_ends_during_hold_without_drag() {
+        let mut dispatch = InputDispatch::new();
+        dispatch
+            .register_window(TOKEN, "Surface(name=acos-fixture/scroll-list)/@0x31")
+            .expect("register");
+        let fd = dispatch.duplicate_client_fd(TOKEN).expect("client fd");
+        let mut guest = LoopbackConsumer::new(fd);
+        guest.recv().expect("recv").expect("registration message");
+        let state = Arc::new(Mutex::new(dispatch));
+        let host = InputHost {
+            state: Arc::clone(&state),
+            relayout_tx: None,
+            stack: None,
+        };
+        let canceller = {
+            let state = Arc::clone(&state);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(10));
+                lock(&state).cancel_touch(TOKEN).expect("cancel touch");
+            })
+        };
+        let error = host
+            .swipe_hold(
+                (100.0, 100.0),
+                (300.0, 100.0),
+                Duration::from_millis(10),
+                Duration::from_millis(60),
+                Duration::from_millis(10),
+            )
+            .expect_err("no move may be reported after the touch ended");
+        canceller.join().expect("canceller");
+        assert!(error.to_string().contains("move not sent"), "{error}");
     }
 
     #[test]

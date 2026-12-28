@@ -471,26 +471,15 @@ fn read_window(data: &mut Parcel) -> SResult<Option<BinderId>> {
     data.read_strong_binder().map_err(perr)
 }
 
-/// Skip a `writeTypedObject(SurfaceControl)` request field: presence marker
-/// plus the `writeToParcel` body when present.
-fn skip_typed_surface_control(data: &mut Parcel) -> SResult<()> {
+fn read_typed_surface_control(
+    data: &mut Parcel,
+) -> SResult<Option<acos_wm::codec::SurfaceControlInfo>> {
     if data.read_int32().map_err(perr)? == 0 {
-        return Ok(());
+        return Ok(None);
     }
-    let _name = data.read_string8().map_err(perr)?;
-    let _width = data.read_int32().map_err(perr)?;
-    let _height = data.read_int32().map_err(perr)?;
-    if data.read_int32().map_err(perr)? != 0 {
-        let _client = data.read_strong_binder().map_err(perr)?;
-        let _handle = data.read_strong_binder().map_err(perr)?;
-        let _layer_id = data.read_int32().map_err(perr)?;
-        let _layer_name = data.read_string16().map_err(perr)?;
-        let _transform_hint = data.read_int32().map_err(perr)?;
-        let _w = data.read_int32().map_err(perr)?;
-        let _h = data.read_int32().map_err(perr)?;
-        let _format = data.read_int32().map_err(perr)?;
-    }
-    Ok(())
+    acos_wm::codec::SurfaceControlInfo::read_from_parcel(data)
+        .map(Some)
+        .map_err(|e| ServiceError::Internal(format!("{DESCRIPTOR}: SurfaceControl: {e}")))
 }
 
 /// Read a `writeTypedObject(Bundle)` request field: presence marker plus the
@@ -755,6 +744,7 @@ impl ServiceObject for WindowSessionService {
         let mut pending = Vec::new();
         {
             let mut state = self.lock();
+            out.extend(state.take_drag_deliveries());
             while let Some(pc) = state.wm.callbacks.pop() {
                 pending.push(pc);
             }
@@ -888,8 +878,8 @@ impl ServiceObject for WindowSessionService {
         // Collected while the state lock is held, delivered after it is
         // released (`notify_window_change` takes the accessibility state).
         let mut stack_change: Option<WindowStackChange> = None;
-        let mut performed_drag = false;
         let mut drawn_activity: Option<u64> = None;
+        let mut global_drag_note: Option<u32> = None;
         match code {
             codes::ADD_TO_DISPLAY | codes::ADD_TO_DISPLAY_AS_USER => {
                 // IWindow, LayoutParams (typed), viewVisibility, layerStackId,
@@ -1322,20 +1312,60 @@ impl ServiceObject for WindowSessionService {
                 }
             }
             codes::PERFORM_DRAG => {
-                let _window = read_window(data)?;
-                let _flags = data.read_int32().map_err(perr)?;
-                skip_typed_surface_control(data)?;
-                let _touch_source = data.read_int32().map_err(perr)?;
-                for _ in 0..4 {
-                    let _ = data.read_float().map_err(perr)?;
+                let window = read_window(data)?;
+                let flags = data.read_int32().map_err(perr)?;
+                let shadow = read_typed_surface_control(data)?;
+                let touch_source = data.read_int32().map_err(perr)?;
+                let x = data.read_float().map_err(perr)?;
+                let y = data.read_float().map_err(perr)?;
+                let thumb_x = data.read_float().map_err(perr)?;
+                let thumb_y = data.read_float().map_err(perr)?;
+                let mut clip_data = None;
+                let mut clip_description = None;
+                if data.read_int32().map_err(perr)? != 0 {
+                    let start = data.data_position();
+                    let shape = crate::parcelable::read_clip_shape(data)?;
+                    let end = data.data_position();
+                    let raw = data.marshall();
+                    let body = raw
+                        .get(start..end)
+                        .ok_or_else(|| {
+                            ServiceError::Internal(format!(
+                                "{DESCRIPTOR}: performDrag: ClipData body out of range"
+                            ))
+                        })?
+                        .to_vec();
+                    let description = raw
+                        .get(start..start + shape.description_len)
+                        .ok_or_else(|| {
+                            ServiceError::Internal(format!(
+                                "{DESCRIPTOR}: performDrag: ClipDescription out of range"
+                            ))
+                        })?
+                        .to_vec();
+                    clip_description = Some(description);
+                    clip_data = Some(body);
                 }
-                // No drag session exists in this window manager, so the drag
-                // call is rejected the way stock WMS rejects an invalid
-                // requesting window: null drag token. The trailing ClipData
-                // is not interpreted.
-                performed_drag = true;
+                let token = window.and_then(|window| {
+                    state.perform_drag(
+                        self.session,
+                        window,
+                        flags,
+                        shadow,
+                        touch_source,
+                        x,
+                        y,
+                        thumb_x,
+                        thumb_y,
+                        clip_data,
+                        clip_description,
+                    )
+                });
                 crate::exception::write_no_exception(reply);
-                reply.write_strong_binder_opt(None);
+                reply.write_strong_binder_opt(token);
+                if token.is_some() && flags & (1 << 8) != 0 {
+                    global_drag_note = Some(code);
+                }
             }
             codes::DROP_FOR_ACCESSIBILITY => {
                 let _window = read_window(data)?;
@@ -1346,12 +1376,18 @@ impl ServiceObject for WindowSessionService {
                 reply.write_bool(false);
             }
             codes::REPORT_DROP_RESULT => {
-                let _window = read_window(data)?;
-                let _consumed = data.read_bool().map_err(perr)?;
+                let window = read_window(data)?;
+                let consumed = data.read_bool().map_err(perr)?;
+                if let Some(window) = window {
+                    state.drag_report_drop(window, consumed);
+                }
             }
             codes::CANCEL_DRAG_AND_DROP => {
-                let _token = data.read_strong_binder().map_err(perr)?;
+                let token = data.read_strong_binder().map_err(perr)?;
                 let _skip_animation = data.read_bool().map_err(perr)?;
+                if let Some(token) = token {
+                    state.drag_cancel_token(token);
+                }
             }
             codes::DRAG_RECIPIENT_ENTERED | codes::DRAG_RECIPIENT_EXITED => {
                 let _window = read_window(data)?;
@@ -1492,13 +1528,12 @@ impl ServiceObject for WindowSessionService {
                 }
             }
         }
-        if performed_drag {
+        if let Some(code) = global_drag_note {
             self.unsupported_notes.push(UnsupportedNote {
                 interface: DESCRIPTOR.to_string(),
                 code,
                 method: "performDrag".to_string(),
-                message: "drag and drop is not implemented: no drag session was started"
-                    .to_string(),
+                message: "DRAG_FLAG_GLOBAL across apps is not implemented; the drag stays in the source window".to_string(),
             });
         }
         if let Some(change) = stack_change {
@@ -1804,7 +1839,7 @@ mod tests {
         let _handles = crate::registry::install_with_handles_and_insets(&mut host, None);
         let session = test_open_session(&mut host);
 
-        // 12 performDrag: no drag session -> null token.
+        // 12 performDrag: unknown window -> null token, no unsupported note.
         let mut data = Parcel::new();
         data.write_interface_token(DESCRIPTOR).expect("token");
         data.write_strong_binder_opt(Some(BinderId(0x6001)));
@@ -1826,11 +1861,7 @@ mod tests {
             crate::exception::NO_EXCEPTION
         );
         assert_eq!(reply.read_strong_binder().expect("drag token"), None);
-        let notes = host.take_unsupported_notes();
-        assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].interface, DESCRIPTOR);
-        assert_eq!(notes[0].code, codes::PERFORM_DRAG);
-        assert_eq!(notes[0].method, "performDrag");
+        assert!(host.take_unsupported_notes().is_empty());
 
         // 13 dropForAccessibility: no drag in progress -> false.
         let mut data = Parcel::new();
@@ -1980,6 +2011,226 @@ mod tests {
             codes::WALLPAPER_COMMAND_COMPLETE,
             &mut data,
         );
+    }
+
+    fn drag_start_request(
+        window: BinderId,
+        flags: i32,
+        shadow: Option<&acos_wm::codec::SurfaceControlInfo>,
+        x: f32,
+        y: f32,
+        thumb_x: f32,
+        thumb_y: f32,
+        clip: Option<(&str, &str)>,
+    ) -> Parcel {
+        let mut data = Parcel::new();
+        data.write_interface_token(DESCRIPTOR).expect("token");
+        data.write_strong_binder_opt(Some(window));
+        data.write_int32(flags);
+        acos_wm::codec::write_typed_object(&mut data, shadow).expect("surface");
+        data.write_int32(0); // touchSource
+        for v in [x, y, thumb_x, thumb_y] {
+            data.write_float(v);
+        }
+        match clip {
+            Some((label, text)) => {
+                data.write_int32(1);
+                crate::parcelable::write_clip_data(
+                    &mut data,
+                    Some(label),
+                    "text/plain",
+                    Some(text),
+                    None,
+                    None,
+                )
+                .expect("clip data");
+            }
+            None => data.write_int32(0),
+        }
+        data.set_data_position(0);
+        data
+    }
+
+    fn parse_drag_delivery(delivery: &PendingDelivery) -> (i32, f32, f32, f32, f32, bool) {
+        assert_eq!(delivery.interface, IWINDOW_DESCRIPTOR);
+        assert_eq!(delivery.code, 12);
+        assert_eq!(delivery.method, "dispatchDragEvent");
+        let mut p = delivery.data.clone();
+        p.set_data_position(0);
+        p.enforce_interface(IWINDOW_DESCRIPTOR).expect("interface");
+        assert_eq!(p.read_int32().expect("typed marker"), 1);
+        let action = p.read_int32().expect("action");
+        let x = p.read_float().expect("x");
+        let y = p.read_float().expect("y");
+        let offset_x = p.read_float().expect("offset x");
+        let offset_y = p.read_float().expect("offset y");
+        let result = p.read_int32().expect("result") != 0;
+        (action, x, y, offset_x, offset_y, result)
+    }
+
+    #[test]
+    fn perform_drag_dispatches_events_and_tears_down_shadow() {
+        let mut host = crate::host::ServiceHost::new();
+        let handles = crate::registry::install_with_handles_and_insets(&mut host, None);
+        let session = test_open_session(&mut host);
+        let window = BinderId(0x5710);
+        let _add_reply = test_add_to_display(&mut host, session, window);
+        let _ = test_transact(
+            &mut host,
+            session,
+            codes::RELAYOUT,
+            &mut test_relayout_parcel(window, 0),
+        );
+        host.take_deliveries();
+
+        let shadow_layer = {
+            let placement = crate::surface_client::LayerPlacement {
+                x: 0,
+                y: 0,
+                z: 0,
+                alpha: 1.0,
+                dim_amount: 0.0,
+                secure: false,
+            };
+            let rgba = vec![0u8; 4 * 4 * 4];
+            handles
+                .compositor
+                .lock()
+                .unwrap()
+                .create_host_layer("drag-shadow", placement, 4, 4, &rgba)
+                .expect("shadow layer")
+        };
+        let shadow = acos_wm::codec::SurfaceControlInfo {
+            name: "drag-shadow".into(),
+            width: 4,
+            height: 4,
+            handle: Some(1),
+            client: None,
+            layer_binder: Some(shadow_layer),
+        };
+        let frame = {
+            let state = handles.wms.lock().unwrap();
+            state.wm.windows[&window.0].frame
+        };
+        let sx = (frame.left + 20) as f32;
+        let sy = (frame.top + 30) as f32;
+
+        let mut data = drag_start_request(
+            window,
+            0,
+            Some(&shadow),
+            sx,
+            sy,
+            3.0,
+            4.0,
+            Some(("drag-label", "drag-payload")),
+        );
+        let mut reply = test_transact(&mut host, session, codes::PERFORM_DRAG, &mut data);
+        assert_eq!(
+            reply.read_int32().expect("exception"),
+            crate::exception::NO_EXCEPTION
+        );
+        assert_eq!(reply.read_strong_binder().expect("token"), Some(window));
+
+        let deliveries = host.take_deliveries();
+        assert_eq!(deliveries.len(), 1);
+        let started = &deliveries[0];
+        assert_eq!(started.target, window);
+        let (action, x, y, ox, oy, result) = parse_drag_delivery(started);
+        assert_eq!((action, x, y, ox, oy, result), (1, 20.0, 30.0, 3.0, 4.0, false));
+        let started_bytes = started.data.marshall();
+        assert!(started_bytes.windows(5).any(|w| w == b"label"));
+        assert!(!started_bytes.windows(12).any(|w| w == b"drag-payload"));
+
+        {
+            let comp = handles.compositor.lock().unwrap();
+            let layer = comp.layer(shadow_layer).expect("shadow exists during drag");
+            let placement = layer.placement.expect("shadow placement");
+            assert_eq!((placement.x, placement.y), (17, 26));
+            assert!((placement.alpha - 0.7071).abs() < 1e-4);
+            assert!(!layer.hidden);
+        }
+
+        {
+            let mut state = handles.wms.lock().unwrap();
+            state.drag_move(window, sx + 10.0, sy + 10.0);
+            let moves = state.take_drag_deliveries();
+            assert_eq!(moves.len(), 1);
+            let (action, x, y, _, _, _) = parse_drag_delivery(&moves[0]);
+            assert_eq!((action, x, y), (2, 30.0, 40.0));
+            state.drag_drop(window, sx + 20.0, sy + 20.0);
+            let drops = state.take_drag_deliveries();
+            assert_eq!(drops.len(), 1);
+            let (action, x, y, _, _, _) = parse_drag_delivery(&drops[0]);
+            assert_eq!((action, x, y), (3, 40.0, 50.0));
+            let drop_bytes = drops[0].data.marshall();
+            assert!(drop_bytes.windows(12).any(|w| w == b"drag-payload"));
+        }
+
+        let mut data = Parcel::new();
+        data.write_interface_token(DESCRIPTOR).expect("token");
+        data.write_strong_binder_opt(Some(window));
+        data.write_bool(true);
+        data.set_data_position(0);
+        let _ = test_transact(&mut host, session, codes::REPORT_DROP_RESULT, &mut data);
+        let ended = host.take_deliveries();
+        assert_eq!(ended.len(), 1);
+        let (action, _, _, _, _, result) = parse_drag_delivery(&ended[0]);
+        assert_eq!(action, 4);
+        assert!(result);
+        assert!(handles.compositor.lock().unwrap().layer(shadow_layer).is_none());
+
+        let mut data = drag_start_request(window, 0, None, sx, sy, 0.0, 0.0, None);
+        let mut reply = test_transact(&mut host, session, codes::PERFORM_DRAG, &mut data);
+        assert_eq!(
+            reply.read_int32().expect("exception"),
+            crate::exception::NO_EXCEPTION
+        );
+        assert_eq!(reply.read_strong_binder().expect("token"), Some(window));
+        host.take_deliveries();
+
+        let mut data = Parcel::new();
+        data.write_interface_token(DESCRIPTOR).expect("token");
+        data.write_strong_binder_opt(Some(window));
+        data.write_bool(false);
+        data.set_data_position(0);
+        let _ = test_transact(&mut host, session, codes::CANCEL_DRAG_AND_DROP, &mut data);
+        let cancelled = host.take_deliveries();
+        assert_eq!(cancelled.len(), 1);
+        let (action, _, _, _, _, result) = parse_drag_delivery(&cancelled[0]);
+        assert_eq!(action, 4);
+        assert!(!result);
+        assert!(host.take_unsupported_notes().is_empty());
+
+        let mut data = drag_start_request(
+            window,
+            1 << 8,
+            None,
+            sx,
+            sy,
+            0.0,
+            0.0,
+            Some(("drag-label", "drag-payload")),
+        );
+        let mut reply = test_transact(&mut host, session, codes::PERFORM_DRAG, &mut data);
+        assert_eq!(
+            reply.read_int32().expect("exception"),
+            crate::exception::NO_EXCEPTION
+        );
+        assert_eq!(reply.read_strong_binder().expect("token"), Some(window));
+        host.take_deliveries();
+        let notes = host.take_unsupported_notes();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].method, "performDrag");
+        assert!(notes[0].message.contains("DRAG_FLAG_GLOBAL"));
+
+        let mut data = Parcel::new();
+        data.write_interface_token(DESCRIPTOR).expect("token");
+        data.write_strong_binder_opt(Some(window));
+        data.write_bool(false);
+        data.set_data_position(0);
+        let _ = test_transact(&mut host, session, codes::CANCEL_DRAG_AND_DROP, &mut data);
+        let _ = host.take_deliveries();
     }
 
     #[test]

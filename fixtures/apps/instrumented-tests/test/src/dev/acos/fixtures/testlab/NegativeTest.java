@@ -49,7 +49,7 @@ public final class NegativeTest {
     }
 
     @Test
-    public void uiAutomationIsRefused() {
-        InstrumentationRegistry.getInstrumentation().getUiAutomation().getServiceInfo();
+    public void unsupportedUiAutomationCapabilityFails() {
+        InstrumentationRegistry.getInstrumentation().getUiAutomation().getWindowContentFrameStats(0);
     }
 }

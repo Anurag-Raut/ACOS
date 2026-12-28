@@ -4,6 +4,7 @@ import com.android.tools.smali.dexlib2.Opcodes;
 import com.android.tools.smali.dexlib2.builder.MethodImplementationBuilder;
 import com.android.tools.smali.dexlib2.builder.MutableMethodImplementation;
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction10x;
+import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction11n;
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction11x;
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction22c;
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction35c;
@@ -47,6 +48,7 @@ public final class PatchFramework {
     private static final String TEXTURE_HELPER = "Landroid/view/TextureViewOverlay;";
     private static final String TEXTURE_VIEW = "Landroid/view/TextureView;";
     private static final String VIEW_ROOT = "Landroid/view/ViewRootImpl;";
+    private static final String SURFACE = "Landroid/view/Surface;";
     private static final String REPLAY_HELPER = "Landroid/view/RenderNodeOverlay;";
     private static final String RENDER_EFFECT = "Landroid/graphics/RenderEffect;";
     private static final String SIZED_EFFECT = "Landroid/graphics/RenderEffectOverlay;";
@@ -129,6 +131,23 @@ public final class PatchFramework {
             }
         }
         throw new IllegalStateException("TextureView invalidateParentIfNeeded not found");
+    }
+
+    /**
+     * ACOS draws into software window surfaces, so there is no hwui context to
+     * render into. Delegate to {@code lockCanvas(null)} so a hardware canvas
+     * request gets a real software canvas on this surface.
+     */
+    private static MethodImplementation lockHardwareInSoftware() {
+        MethodImplementationBuilder b = new MethodImplementationBuilder(2);
+        b.addInstruction(new BuilderInstruction11n(Opcode.CONST_4, 0, 0));
+        b.addInstruction(new BuilderInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 1, 0, 0, 0, 0,
+                new ImmutableMethodReference(SURFACE, "lockCanvas",
+                        Collections.singletonList("Landroid/graphics/Rect;"),
+                        "Landroid/graphics/Canvas;")));
+        b.addInstruction(new BuilderInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0));
+        b.addInstruction(new BuilderInstruction11x(Opcode.RETURN_OBJECT, 0));
+        return b.getMethodImplementation();
     }
 
     /** The patched body of a {@code TextureView} method, or null for the others. */
@@ -388,6 +407,17 @@ public final class PatchFramework {
             }
             return new PatchedClass(cls, "viewroot");
         }
+        if (cls.getType().equals(SURFACE)) {
+            boolean lockHardware = false;
+            for (Method m : cls.getMethods()) {
+                if (matches(m, "lockHardwareCanvas", Collections.emptyList(),
+                        "Landroid/graphics/Canvas;")) lockHardware = true;
+            }
+            if (!lockHardware) {
+                throw new IllegalStateException("target method missing in " + cls.getType());
+            }
+            return new PatchedClass(cls, "surface");
+        }
         if (cls.getType().equals(TEXTURE_VIEW)) {
             int patched = 0;
             for (Method m : cls.getMethods()) {
@@ -441,6 +471,10 @@ public final class PatchFramework {
                 MethodImplementation orig = m.getImplementation();
                 if (orig == null) throw new IllegalStateException("drawSoftware has no code");
                 return new PatchedMethod(m, enableHwInDrawSoftware(orig));
+            }
+            if (kind.equals("surface") && matches(m, "lockHardwareCanvas",
+                    Collections.emptyList(), "Landroid/graphics/Canvas;")) {
+                return new PatchedMethod(m, lockHardwareInSoftware());
             }
             if (kind.equals("textureview")) {
                 MethodImplementation impl = patchTextureView(m);

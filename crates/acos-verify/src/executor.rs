@@ -1815,6 +1815,7 @@ fn execute_step(
                 from: (from.0.round() as i32, from.1.round() as i32),
                 to: (to.0.round() as i32, to.1.round() as i32),
                 duration_ms: swipe_duration(swipe.duration_ms, swipe.fling),
+                hold_ms: swipe.hold_ms.unwrap_or(0).min(30_000),
                 fling: swipe.fling,
             };
             input_step(backend, &action, caps, previous, last_frame_seq, None)
@@ -2356,6 +2357,15 @@ fn dev_server_step(
             } else {
                 None
             };
+            let mut extra_exposed = Vec::new();
+            for extra_port in &dev.expose_ports {
+                match backend.expose_host_port(*extra_port) {
+                    Ok(reply) => extra_exposed.push(reply),
+                    Err(error) => {
+                        return StepExec::backend_error(&error, backend.id(), "dev_server start")
+                    }
+                }
+            }
             let started = host.start(
                 std::path::Path::new(dev.project.as_deref().unwrap_or("")),
                 dev.node_modules.as_deref().map(std::path::Path::new),
@@ -2364,6 +2374,12 @@ fn dev_server_step(
             );
             if let Some(reply) = exposed {
                 extra.insert("host_port_opt_in".into(), reply);
+            }
+            if !extra_exposed.is_empty() {
+                extra.insert(
+                    "host_port_opt_ins".into(),
+                    serde_json::Value::Array(extra_exposed),
+                );
             }
             started
         }

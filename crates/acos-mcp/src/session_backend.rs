@@ -1993,6 +1993,17 @@ impl SessionBackend {
                     .get("duration_ms")
                     .and_then(Value::as_u64)
                     .unwrap_or(300);
+                if action
+                    .get("hold_ms")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|hold| hold > 0)
+                {
+                    return invalid_argument(
+                        request_id,
+                        "action.hold_ms",
+                        "`hold_ms` needs the ART session daemon",
+                    );
+                }
                 input_envelope(
                     request_id,
                     &id,
@@ -2771,7 +2782,7 @@ impl SessionBackend {
             )),
             "acos_swipe" => Some(self.call_action(
                 &request_id,
-                &json!({"base": session_base(args), "action": {"kind": "swipe", "from": args.get("from"), "to": args.get("to"), "direction": args.get("direction"), "distance": args.get("distance"), "duration_ms": args.get("duration_ms"), "fling": args.get("fling"), "until": args.get("until"), "max_attempts": args.get("max_attempts")}}),
+                &json!({"base": session_base(args), "action": {"kind": "swipe", "from": args.get("from"), "to": args.get("to"), "direction": args.get("direction"), "distance": args.get("distance"), "duration_ms": args.get("duration_ms"), "hold_ms": args.get("hold_ms"), "fling": args.get("fling"), "until": args.get("until"), "max_attempts": args.get("max_attempts")}}),
                 ctx,
             )),
             "acos_logs" => Some(self.call_logs(&request_id, args)),

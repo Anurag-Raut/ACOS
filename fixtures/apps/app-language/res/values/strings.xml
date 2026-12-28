@@ -5,4 +5,8 @@
     <string name="btn_de">German</string>
     <string name="btn_ar">Arabic</string>
     <string name="btn_system">System</string>
+    <string name="btn_fr_ar">French Arabic</string>
+    <string name="btn_fr_de">French German</string>
+    <string name="btn_ar_de">Arabic German</string>
+    <string name="btn_config">Config Probe</string>
 </resources>

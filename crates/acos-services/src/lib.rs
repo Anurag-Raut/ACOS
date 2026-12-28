@@ -94,6 +94,7 @@ pub mod permissions; // MODNOTIF2: the one runtime-permission table
 pub mod picker_provider; // Tier 1 Slice B: host-backed content://com.acos.picker/... provider
 pub mod pip_bounds;
 pub mod pms;
+pub mod projection;
 pub mod shared_libraries;
 pub mod provider;
 pub mod refs; // BINDERREF2: the guest-binder registration ledger (host strong refs)
@@ -102,12 +103,15 @@ pub mod sensors; // MODSENS: native sensorservice (SensorManager/SensorEventConn
 pub mod service_bind; // MPROC8: host-side ActiveServices for a guest bindService
 pub mod service_start;
 pub mod shared_storage;
+pub mod shell;
+pub mod shell_permissions;
 pub mod uri_grants;
 pub mod status_strip;
 pub mod surface_client;
 pub mod trace;
 // ADR-0031: the `webviewupdate` peer (`IWebViewUpdateService`).
 pub mod value;
+pub mod ui_automation;
 pub mod webview;
 pub mod window_bind;
 pub mod window_session;

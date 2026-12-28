@@ -113,8 +113,8 @@ for dex_name in $(unzip -Z1 "$IN_JAR" | grep -E '^classes[0-9]*\.dex$'); do
     KINDS="$KINDS $(java -cp "$PATCHER_CLASSES:$PATCP" \
         PatchFramework "$EXTRACT/$dex_name" "$HELPER_DEX/classes.dex" "$PATCHED_DIR/$dex_name" | tr '\n' ' ')"
 done
-for kind in bitmap viewroot textureview canvas rendernode rendereffect view surfaceview insets \
-    animatedvector animatedvector-rt; do
+for kind in bitmap viewroot textureview surface canvas rendernode rendereffect view surfaceview \
+    insets animatedvector animatedvector-rt; do
     case " $KINDS " in
         *" patched:$kind "*) ;;
         *) echo "build-framework-overlay: patched:$kind was not applied to any dex in $IN_JAR" >&2; exit 1 ;;

@@ -871,6 +871,16 @@ fn staging_hint(module: &str, app: &str, path: &std::path::Path) -> String {
             app
         );
     }
+    if module == crate::modules::media_projection::MODULE_ID {
+        return format!(
+            "stage the System UI APK at {}: run `ACOS_BUILD_ONLY=systemui tools/build/build-apps.sh` \
+             (or `tools/release/install.sh`), or point ACOS_SYSTEMUI_APK at a built systemui.apk, \
+             or set services config {{\"apk\": \"...\"}}; the session needs the {} consent activity \
+             for MediaProjection",
+            path.display(),
+            app
+        );
+    }
     if module == crate::modules::webview::MODULE_ID {
         return format!(
             "stage the WebView provider APK at {}: run \
@@ -1320,7 +1330,7 @@ pub const TOMBSTONES: &[Tombstone] = &[
         name: "wallpaper",
         descriptor: "android.app.IWallpaperManager",
         module: "system.wallpaper",
-        reason: "no wallpaper is configured and none can be set",
+        reason: "no wallpaper is configured and none can be set; attach system.wallpaper:real for the live wallpaper chooser preview",
         reaction: AospReaction::OffNode,
         evidence: "SystemServiceRegistry.java:774-799 answers a null binder with `DisabledWallpaperManager` only when config_enableWallpaperService is false; this image sets it true, so a null binder logs `No wallpaper service` and builds a WallpaperManager without `sGlobals` (WallpaperManager.java:907-912) that NPEs on getWallpaperColors(); the system.wallpaper off node answers the no-wallpaper state instead (colors and info null, id -1, supported/allowed false) and every setter stays UNSUPPORTED_ANDROID_API",
     },
@@ -3178,8 +3188,14 @@ impl RegistryState {
              the manifest declares `android.software.webview` or its DEX references \
              `android.webkit.WebView`, `accessibility` (`real`, `config: \
              {introspection: true}`) when the APK bundles `lib/x86_64/libflutter.so` \
-             (Flutter semantics), and `network` (`real`) when the manifest declares \
-             `android.permission.INTERNET` and the Host can give a network; an explicit `services` spec for that module \
+             (Flutter semantics), `system.settings` (`real`) when the DEX names a \
+             handled `android.settings.*` action, `system.wallpaper` (`real`) when \
+             the manifest declares `android.software.live_wallpaper` or its DEX \
+             references live wallpaper APIs, `system.media-projection` (`real`) when \
+             the manifest declares `android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION` \
+             or its DEX references MediaProjection, and `network` (`real`) when the \
+             manifest declares `android.permission.INTERNET` and the Host can give a \
+             network; an explicit `services` spec for that module \
              (including `off`) always wins, and an auto-attached module whose \
              declared system APK is missing is skipped as `off` with the reason \
              added to `auto` so launch still succeeds; an explicit `real` spec \
@@ -3485,6 +3501,8 @@ impl ModuleRegistry {
             Box::new(crate::modules::launcher_apps::LauncherAppsModule::new()),
             Box::new(crate::modules::widgets::WidgetsModule::new()),
             Box::new(crate::modules::settings::SettingsModule::new()),
+            Box::new(crate::modules::wallpaper::WallpaperModule::new()),
+            Box::new(crate::modules::media_projection::MediaProjectionModule::new()),
             Box::new(crate::modules::keystore::KeystoreModule::new()),
             Box::new(crate::modules::jobs::JobsModule::new()),
             Box::new(crate::modules::battery::BatteryModule::new()),
