@@ -863,6 +863,11 @@ pub struct DisplayState {
     pub virtual_display_callbacks: BTreeMap<u64, i32>,
     /// Next virtual display id.
     pub next_virtual_display_id: i32,
+    /// `IDisplayManager.setShouldAlwaysRespectAppRequestedMode` state.
+    pub always_respect_app_requested_mode: bool,
+    /// `IDisplayManager.setRefreshRateSwitchingType` state
+    /// (`SWITCHING_TYPE_ACROSS_AND_WITHIN_GROUPS` = 2 is Android's default).
+    pub refresh_rate_switching_type: i32,
 }
 
 impl DisplayState {
@@ -875,6 +880,8 @@ impl DisplayState {
             virtual_displays: BTreeMap::new(),
             virtual_display_callbacks: BTreeMap::new(),
             next_virtual_display_id: 2,
+            always_respect_app_requested_mode: false,
+            refresh_rate_switching_type: 2,
         }
     }
 
@@ -950,6 +957,29 @@ impl ServiceObject for DisplayService {
         let mut state = self.state.lock().unwrap();
         let reply = match method.name.as_str() {
             "getPreferredWideGamutColorSpaceId" => vec![Value::Int(1)], // ColorSpace SRGB
+            "setShouldAlwaysRespectAppRequestedMode" => {
+                state.always_respect_app_requested_mode =
+                    args.first().is_some_and(|v| matches!(v, Value::Bool(true)));
+                Vec::new()
+            }
+            "shouldAlwaysRespectAppRequestedMode" => {
+                vec![Value::Bool(state.always_respect_app_requested_mode)]
+            }
+            "setRefreshRateSwitchingType" => {
+                let value = args.first().and_then(Value::as_int).unwrap_or(2);
+                if !(0..=3).contains(&value) {
+                    return Err(ServiceError::BadRequest {
+                        interface: interface.to_string(),
+                        method: method.name.clone(),
+                        detail: format!("invalid refresh rate switching type: {value}"),
+                    });
+                }
+                state.refresh_rate_switching_type = value;
+                Vec::new()
+            }
+            "getRefreshRateSwitchingType" => {
+                vec![Value::Int(state.refresh_rate_switching_type)]
+            }
             // `new WifiDisplayStatus()`: DisplayManagerService's answer without a
             // Wi-Fi display adapter (FEATURE_STATE_UNAVAILABLE).
             "getWifiDisplayStatus" => vec![Value::TypedObject(Parcelable::ordered(
@@ -1312,5 +1342,68 @@ mod display_override_parse_tests {
                 "{bad:?} must produce an error"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod display_refresh_setting_tests {
+    use super::*;
+
+    fn method(name: &str, code: u32) -> MethodInfo {
+        MethodInfo {
+            name: name.to_string(),
+            signature: String::new(),
+            return_type: "V".to_string(),
+            code,
+            oneway: false,
+            args: Vec::new(),
+            reply: Vec::new(),
+            incomplete: None,
+        }
+    }
+
+    #[test]
+    fn answers_refresh_rate_and_app_mode_settings() {
+        let state = Arc::new(Mutex::new(DisplayState::new(DisplayInfo::hello_views())));
+        let mut service = DisplayService::new(state);
+        let iface = "android.hardware.display.IDisplayManager";
+        assert_eq!(
+            service
+                .call(iface, &method("getRefreshRateSwitchingType", 52), &[])
+                .unwrap()
+                .reply,
+            vec![Value::Int(2)]
+        );
+        service
+            .call(iface, &method("setRefreshRateSwitchingType", 51), &[Value::Int(1)])
+            .unwrap();
+        assert_eq!(
+            service
+                .call(iface, &method("getRefreshRateSwitchingType", 52), &[])
+                .unwrap()
+                .reply,
+            vec![Value::Int(1)]
+        );
+        assert_eq!(
+            service
+                .call(iface, &method("shouldAlwaysRespectAppRequestedMode", 50), &[])
+                .unwrap()
+                .reply,
+            vec![Value::Bool(false)]
+        );
+        service
+            .call(
+                iface,
+                &method("setShouldAlwaysRespectAppRequestedMode", 49),
+                &[Value::Bool(true)],
+            )
+            .unwrap();
+        assert_eq!(
+            service
+                .call(iface, &method("shouldAlwaysRespectAppRequestedMode", 50), &[])
+                .unwrap()
+                .reply,
+            vec![Value::Bool(true)]
+        );
     }
 }
