@@ -8,7 +8,7 @@ Scripts live in a topic folder, never loose in `tools/` (only this README does;
 | Folder | What lives there |
 |---|---|
 | `build/` | fixture, app, Flutter, RN, arm64 and WebView-provider builds; generators (`gen-*.py`); `apk_append.py` |
-| `fetch/` | one-time downloads/extracts: AOSP reference, bionic sysroot, qemu, boot classpath |
+| `fetch/` | one-time downloads/extracts: AOSP reference, bionic sysroot, qemu, boot classpath, SwiftShader ICD build |
 | `gms/` | opt-in microG APK fetcher (`fetch-microg.sh`) |
 | `guard/` | `guarded.sh` (mandatory host memory/wall-clock wrapper) and `ramguard.sh` |
 | `dev/` | developer environment: `agent-env.sh`, `q` (quiet cargo wrapper), `gen-code-map.py` (crate/symbol index), `link-worktree-prereqs.sh`, `check-tree-clean.sh` |

@@ -107,12 +107,14 @@ Explore the interactive, offline concept map in [`docs/explorer/explorer.html`](
 
 - **OS:** Linux `x86_64` with unprivileged user namespaces (`bwrap`), `systemd-run` (for user memory cgroups)
 - **Toolchain:** Rust `1.90+`, JDK 17+ (`java`/`javac`)
-- **Android SDK & NDK:** API 34 system image (`system-images;android-34;google_apis;x86_64`), `platforms/android-34`, `build-tools` (`aapt2`, `d8`), and NDK (`x86_64-linux-android34-clang`)
+- **Android SDK & NDK:** API 34 system image (`system-images;android-34;google_apis;x86_64`), `platforms/android-34`, `build-tools` (`aapt2`, `d8`), and NDK `27.1.12297006` (`x86_64-linux-android34-clang`); `cmake`, `ninja`, `curl`, `patch`, `tar` and standard coreutils build the SwiftShader software GL ICD on first use
 - **Optional (only for opt-in modules):** pinned static `pasta` for `network: real` and `chrome-headless-shell` for `webview: real` (see [`docs/INSTALL.md`](docs/INSTALL.md))
 
 > **Licence boundary:** ACOS does not include Android system files. You install the `google_apis` system image under [Google's Android SDK terms](https://developer.android.com/studio/terms), and ACOS extracts it on your machine. Do not redistribute the image, the extracted `.cache/` files, or an ACOS install prefix: `tools/release/install.sh` copies the extracted files into the prefix.
 >
 > **Chrome download:** the first use of `webview: real` downloads the pinned `chrome-headless-shell` (Chrome for Testing) from Google. [Google Chrome terms](https://www.google.com/chrome/terms/) apply. ACOS does not redistribute it.
+>
+> **SwiftShader build:** `tools/fetch/art-sysroot.sh` builds the software GL ICD (`vulkan.pastel.so`) from pinned SwiftShader source (Apache-2.0), the Android NDK and pinned AOSP 14 headers when needed (`tools/fetch/build-swiftshader-icd.sh`, about 5 minutes). The build stays in `.cache/swiftshader/`; ACOS does not redistribute the binary.
 
 ### 1. Extract the API-34 runtime & install
 
@@ -323,6 +325,7 @@ The Apache License does not cover these components, which you install or downloa
 
 - **Android SDK system image:** Google's Android SDK terms apply. Do not redistribute extracted files or an ACOS install prefix.
 - **`chrome-headless-shell`:** Google Chrome terms apply.
+- **SwiftShader:** the software GL Vulkan ICD is built locally from pinned Apache-2.0 source during `tools/fetch/art-sysroot.sh`; the source archive and build stay in `.cache/swiftshader/`.
 - **`pasta`:** an optional, separate and unlinked executable under `GPL-2.0-or-later`.
 
 See [`docs/INSTALL.md`](docs/INSTALL.md) for details.
