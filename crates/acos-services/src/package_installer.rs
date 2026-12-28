@@ -115,11 +115,14 @@ const STATUS_FAILURE_ABORTED: i32 = 3;
 const STATUS_FAILURE_INVALID: i32 = 4;
 const STATUS_FAILURE_CONFLICT: i32 = 5;
 const STATUS_FAILURE_STORAGE: i32 = 6;
+const STATUS_FAILURE_INCOMPATIBLE: i32 = 7;
 
 const INSTALL_SUCCEEDED: i32 = 1;
 const INSTALL_FAILED_INVALID_APK: i32 = -2;
 const INSTALL_FAILED_INSUFFICIENT_STORAGE: i32 = -4;
 const INSTALL_FAILED_UPDATE_INCOMPATIBLE: i32 = -7;
+const INSTALL_FAILED_OLDER_SDK: i32 = -12;
+const INSTALL_FAILED_DEPRECATED_SDK_VERSION: i32 = -29;
 const INSTALL_FAILED_INTERNAL_ERROR: i32 = -110;
 const INSTALL_FAILED_VERSION_DOWNGRADE: i32 = -25;
 const INSTALL_PARSE_FAILED_NOT_APK: i32 = -100;
@@ -954,7 +957,16 @@ impl PackageInstallerState {
                     )
                 })?;
             }
-            let target_sdk = manifest.target_sdk.or(manifest.min_sdk).unwrap_or(0);
+            if manifest.split.is_none() {
+                if let Some((code, package, message)) = sdk_compat_error(
+                    &manifest.package,
+                    manifest.min_sdk,
+                    manifest.target_sdk,
+                ) {
+                    return Err((code, Some(package), message));
+                }
+            }
+            let target_sdk = manifest.target_sdk.or(manifest.min_sdk).unwrap_or(1);
             let verified = crate::apk_verify::verify_apk(&apk, target_sdk).map_err(|e| {
                 (
                     INSTALL_PARSE_FAILED_NO_CERTIFICATES,
@@ -3888,11 +3900,37 @@ fn now_millis() -> i64 {
         .unwrap_or(0)
 }
 
+fn sdk_compat_error(
+    package: &str,
+    min_sdk: Option<u32>,
+    target_sdk: Option<u32>,
+) -> Option<(i32, String, String)> {
+    if let Some(min_sdk) = min_sdk.filter(|min| *min > 34) {
+        return Some((
+            INSTALL_FAILED_OLDER_SDK,
+            package.to_string(),
+            format!("Requires newer sdk version #{min_sdk} (current version is #34)"),
+        ));
+    }
+    let target = target_sdk.or(min_sdk).unwrap_or(1);
+    if target < 23 {
+        return Some((
+            INSTALL_FAILED_DEPRECATED_SDK_VERSION,
+            package.to_string(),
+            format!("App package must target at least SDK version 23, but found {target}"),
+        ));
+    }
+    None
+}
+
 fn install_status_to_public(status: i32) -> i32 {
     match status {
         INSTALL_SUCCEEDED => STATUS_SUCCESS,
         INSTALL_FAILED_INSUFFICIENT_STORAGE => STATUS_FAILURE_STORAGE,
         INSTALL_FAILED_UPDATE_INCOMPATIBLE => STATUS_FAILURE_CONFLICT,
+        INSTALL_FAILED_OLDER_SDK | INSTALL_FAILED_DEPRECATED_SDK_VERSION => {
+            STATUS_FAILURE_INCOMPATIBLE
+        }
         INSTALL_FAILED_ABORTED => STATUS_FAILURE_ABORTED,
         INSTALL_FAILED_PRE_APPROVAL_NOT_AVAILABLE => STATUS_FAILURE_BLOCKED,
         INSTALL_FAILED_INVALID_APK
@@ -3913,6 +3951,8 @@ fn format_install_status_message(status: i32, detail: &str) -> String {
         INSTALL_FAILED_INSUFFICIENT_STORAGE => "INSTALL_FAILED_INSUFFICIENT_STORAGE",
         INSTALL_FAILED_UPDATE_INCOMPATIBLE => "INSTALL_FAILED_UPDATE_INCOMPATIBLE",
         INSTALL_FAILED_VERSION_DOWNGRADE => "INSTALL_FAILED_VERSION_DOWNGRADE",
+        INSTALL_FAILED_OLDER_SDK => "INSTALL_FAILED_OLDER_SDK",
+        INSTALL_FAILED_DEPRECATED_SDK_VERSION => "INSTALL_FAILED_DEPRECATED_SDK_VERSION",
         INSTALL_PARSE_FAILED_NOT_APK => "INSTALL_PARSE_FAILED_NOT_APK",
         INSTALL_PARSE_FAILED_NO_CERTIFICATES => "INSTALL_PARSE_FAILED_NO_CERTIFICATES",
         INSTALL_PARSE_FAILED_INCONSISTENT_CERTIFICATES => {
@@ -4126,4 +4166,40 @@ fn read_session_params(parcel: &mut Parcel) -> Result<SessionParamsData> {
         package_source,
         application_enabled_setting_persistent,
     })
+}
+
+#[cfg(test)]
+mod sdk_compat_tests {
+    use super::*;
+
+    #[test]
+    fn sdk_limits_and_status_mapping_match_android() {
+        let (code, package, message) =
+            sdk_compat_error("com.example.app", Some(35), Some(34)).expect("min sdk 35");
+        assert_eq!(code, INSTALL_FAILED_OLDER_SDK);
+        assert_eq!(package, "com.example.app");
+        assert!(message.contains("#35"));
+        let (code, _, message) =
+            sdk_compat_error("com.example.app", Some(22), None).expect("target sdk 22");
+        assert_eq!(code, INSTALL_FAILED_DEPRECATED_SDK_VERSION);
+        assert!(message.contains("at least SDK version 23"));
+        assert!(sdk_compat_error("com.example.app", Some(23), Some(23)).is_none());
+        assert!(sdk_compat_error("com.example.app", None, None).is_some());
+        assert_eq!(
+            install_status_to_public(INSTALL_FAILED_OLDER_SDK),
+            STATUS_FAILURE_INCOMPATIBLE
+        );
+        assert_eq!(
+            install_status_to_public(INSTALL_FAILED_DEPRECATED_SDK_VERSION),
+            STATUS_FAILURE_INCOMPATIBLE
+        );
+        assert_eq!(
+            format_install_status_message(INSTALL_FAILED_OLDER_SDK, ""),
+            "INSTALL_FAILED_OLDER_SDK"
+        );
+        assert_eq!(
+            format_install_status_message(INSTALL_FAILED_DEPRECATED_SDK_VERSION, ""),
+            "INSTALL_FAILED_DEPRECATED_SDK_VERSION"
+        );
+    }
 }
