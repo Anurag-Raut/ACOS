@@ -514,6 +514,10 @@ pub struct PermissionStore {
     persist_path: Option<PathBuf>,
     /// The transient shell identity delegated through `UiAutomation`.
     shell_identity: Option<ShellIdentity>,
+    /// Runtime grant state for installed packages other than [`Self::package`]:
+    /// `(package, permission) -> granted`. Filled by `grant_runtime` and
+    /// consulted by `check_uid_permission` before install-time grants.
+    other_runtime: BTreeMap<(String, String), bool>,
 }
 
 impl PermissionStore {
@@ -542,6 +546,7 @@ impl PermissionStore {
             pending_kills: Vec::new(),
             persist_path: None,
             shell_identity: None,
+            other_runtime: BTreeMap::new(),
         }
     }
 
@@ -855,6 +860,20 @@ impl PermissionStore {
         self.entries.get(permission)
     }
 
+    /// `grantRuntimePermission` for a named installed package: the primary
+    /// package updates its runtime table; any other installed package records
+    /// the grant in `other_runtime`.
+    pub fn grant_runtime(&mut self, package: &str, permission: &str) {
+        if package.is_empty() || self.package.is_empty() || package == self.package {
+            self.grant(permission);
+            return;
+        }
+        self.other_runtime
+            .insert((package.to_string(), permission.to_string()), true);
+        self.mutations
+            .push(format!("grant:{package}:{permission}"));
+    }
+
     /// `grantRuntimePermission`: grant and mark the user as having set it.
     ///
     /// `user_set`/`requested` are what a dialog answer implies: the app asked
@@ -910,7 +929,7 @@ impl PermissionStore {
     /// permission revocation of that package, so it requests its process stop
     /// with the caller's reason.
     pub fn revoke_runtime(&mut self, package: &str, permission: &str, reason: Option<&str>) {
-        if package.is_empty() || package == self.package {
+        if package.is_empty() || self.package.is_empty() || package == self.package {
             let before = self.check(permission);
             self.entries.remove(permission);
             self.mutations.push(format!("revoke:{permission}"));
@@ -924,6 +943,8 @@ impl PermissionStore {
             self.persist_state();
             return;
         }
+        self.other_runtime
+            .insert((package.to_string(), permission.to_string()), false);
         self.mutations
             .push(format!("revoke:{package}:{permission}"));
         self.request_kill(package, reason.unwrap_or(KILL_REASON_PERMISSIONS_REVOKED));
@@ -1310,6 +1331,15 @@ impl PermissionStore {
                             && allowed.iter().any(|p| p == permission)
                     });
             if verified_microg_grant {
+                return PERMISSION_GRANTED;
+            }
+            if package != &self.package
+                && self
+                    .other_runtime
+                    .get(&(package.clone(), permission.to_string()))
+                    .copied()
+                    .unwrap_or(false)
+            {
                 return PERMISSION_GRANTED;
             }
             if package != &self.package

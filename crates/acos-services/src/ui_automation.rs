@@ -628,19 +628,21 @@ impl UiAutomationConnection {
                 return Ok(true);
             };
             let primary_package = primary.package.package_name.clone();
-            if package != primary_package {
-                if pms.lookup(Some(&package)).is_some() {
-                    return Self::unsupported(reply, method);
-                }
+            let record = if package == primary_package {
+                Some(primary)
+            } else {
+                pms.lookup(Some(&package))
+            };
+            let Some(record) = record else {
                 write_no_exception(reply);
                 return Ok(true);
-            }
-            let requested = primary
+            };
+            let requested = record
                 .package
                 .requested_permissions
                 .iter()
                 .any(|name| name == &permission);
-            (primary_package, requested, primary.app.target_sdk)
+            (primary_package, requested, record.app.target_sdk)
         };
         let mut store = permissions
             .lock()
@@ -662,20 +664,21 @@ impl UiAutomationConnection {
                 reply,
                 EX_SECURITY,
                 &format!(
-                    "Permission {permission} requested by {primary_package} is not a changeable \
+                    "Permission {permission} requested by {package} is not a changeable \
                      permission type"
                 ),
             );
         }
+        let is_primary = package == primary_package || package == store.package;
         let requested = requested_in_manifest
-            || store.is_declared(&permission)
-            || store.entry(&permission).is_some();
+            || (is_primary
+                && (store.is_declared(&permission) || store.entry(&permission).is_some()));
         if !requested {
             return Self::write_exception(
                 reply,
                 EX_SECURITY,
                 &format!(
-                    "Package {primary_package} has not requested permission {permission}"
+                    "Package {package} has not requested permission {permission}"
                 ),
             );
         }
@@ -684,9 +687,8 @@ impl UiAutomationConnection {
             return Ok(true);
         }
         if grant {
-            store.grant(&permission);
+            store.grant_runtime(&package, &permission);
         } else {
-            let package = store.package.clone();
             store.revoke_runtime(&package, &permission, None);
         }
         write_no_exception(reply);
@@ -1708,21 +1710,54 @@ mod tests {
                 store.lock().unwrap().check("android.permission.CAMERA"),
                 PERMISSION_DENIED
             );
+            {
+                store.lock().unwrap().set_uid_grants(vec![
+                    (
+                        10_192,
+                        "dev.acos.fixtures.helloviews".to_string(),
+                        vec!["android.permission.INTERNET".to_string()],
+                    ),
+                    (
+                        10_193,
+                        "com.example.other".to_string(),
+                        vec!["android.permission.INTERNET".to_string()],
+                    ),
+                ]);
+            }
             let mut reply = transact(&mut host, node, GRANT_RUNTIME_PERMISSION, |data| {
                 data.write_string16("com.example.other").unwrap();
                 data.write_string16("android.permission.CAMERA").unwrap();
                 data.write_int32(0);
             });
-            assert_eq!(reply.read_int32().unwrap(), EX_UNSUPPORTED_OPERATION);
-            let message = reply.read_string16().unwrap().unwrap_or_default();
-            assert!(message.starts_with("UNSUPPORTED_ANDROID_API"), "{message}");
+            assert_eq!(reply.read_int32().unwrap(), 0);
             {
                 let store = store.lock().unwrap();
                 assert!(store
                     .mutations
                     .iter()
-                    .all(|mutation| !mutation.contains("CAMERA")));
+                    .any(|mutation| mutation == "grant:com.example.other:android.permission.CAMERA"));
+                assert_eq!(
+                    store.check_uid_permission(10_193, "android.permission.CAMERA"),
+                    crate::permissions::PERMISSION_GRANTED
+                );
+                assert_eq!(
+                    store.check_uid_permission(10_192, "android.permission.CAMERA"),
+                    PERMISSION_DENIED
+                );
             }
+            let mut reply = transact(&mut host, node, REVOKE_RUNTIME_PERMISSION, |data| {
+                data.write_string16("com.example.other").unwrap();
+                data.write_string16("android.permission.CAMERA").unwrap();
+                data.write_int32(0);
+            });
+            assert_eq!(reply.read_int32().unwrap(), 0);
+            assert_eq!(
+                store
+                    .lock()
+                    .unwrap()
+                    .check_uid_permission(10_193, "android.permission.CAMERA"),
+                PERMISSION_DENIED
+            );
         });
     }
 

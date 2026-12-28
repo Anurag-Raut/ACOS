@@ -446,8 +446,9 @@ impl ServiceObject for PermissionsService {
             "isAutoRevokeExempted" => vec![WireValue::Bool(false)],
             // `grantRuntimePermission(String packageName, String permissionName, int userId)`
             "grantRuntimePermission" => {
+                let package = string(0);
                 let permission = string(1);
-                self.store().grant(&permission);
+                self.store().grant_runtime(&package, &permission);
                 Vec::new()
             }
             // `revokeRuntimePermission(String packageName, String permissionName, int userId, String reason)`
