@@ -25,6 +25,9 @@
 # not a pass; the scenario pins that code so it cannot go red for something
 # unrelated. (The old "`expectation: pass` is intentional: this row must not be
 # able to pass by accident" remained true; the honest spelling is non_pass.)
+services:
+  - id: network
+    profile: "off"
 expectation: non_pass
 expectation_reason: >-
   The APK cannot start on this image (GUEST_EXITED before the first frame); the

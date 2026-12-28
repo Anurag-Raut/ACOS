@@ -31,6 +31,9 @@ api_level: 34
 isolation: process
 display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 400}
 animations: off
+services:
+  - id: network
+    profile: "off"
 expectation: pass
 budgets: {memory_mib: 4096, wall_ms: 240000}
 steps:

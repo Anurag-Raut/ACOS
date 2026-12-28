@@ -104,7 +104,7 @@ def run_driver(driver_py, work, bin_dir, acos, acos_art, scenarios, name, extra_
     artifacts = os.path.join(work, "artifacts-%s" % name)
     argv = [
         sys.executable, driver_py, REPO, out, "release", acos, acos_art, "auto",
-        "1", "100", "0", "120", artifacts, "", "0",
+        "1", "100", "0", "120", artifacts, "", "0", "",
     ] + list(scenarios)
     env = dict(os.environ)
     env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")

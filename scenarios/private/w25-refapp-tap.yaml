@@ -31,6 +31,9 @@ capabilities:
   - lifecycle
   - ui.text
   - input
+services:
+  - id: network
+    profile: "off"
 expectation: pass
 budgets:
   memory_mib: 2048
