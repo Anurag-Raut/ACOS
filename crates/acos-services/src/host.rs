@@ -3827,6 +3827,23 @@ impl ServiceHost {
         atms.launch_home()
     }
 
+    /// Force-stop the package: clear its runtime state, mark it stopped and
+    /// queue its process kill.
+    pub fn force_stop_package(&mut self, package: &str) -> Result<()> {
+        let state = if let Some(atms) = self.atms() {
+            atms
+        } else {
+            self.synthetic_atms_state().ok_or(ServiceError::Internal(
+                "force_stop_package needs the activity task manager".into(),
+            ))?
+        };
+        state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .force_stop_package(package);
+        Ok(())
+    }
+
     /// Whether any installed activity in this session answers `ACTION_MAIN` +
     /// `CATEGORY_HOME`.
     #[must_use]

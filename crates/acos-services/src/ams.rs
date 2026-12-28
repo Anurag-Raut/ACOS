@@ -214,6 +214,13 @@ impl IntentFacts {
         self
     }
 
+    /// `Intent.isExcludingStopped`: true only when exclude is set without include.
+    #[must_use]
+    pub fn is_excluding_stopped(&self) -> bool {
+        self.flags & (FLAG_EXCLUDE_STOPPED_PACKAGES | FLAG_INCLUDE_STOPPED_PACKAGES)
+            == FLAG_EXCLUDE_STOPPED_PACKAGES
+    }
+
     /// Add a string extra.
     #[must_use]
     pub fn with_string_extra(mut self, key: &str, value: impl Into<String>) -> Self {
@@ -3007,6 +3014,13 @@ impl PendingReceiver {
     }
 }
 
+/// `Intent.FLAG_EXCLUDE_STOPPED_PACKAGES`: omit stopped packages from resolution.
+pub const FLAG_EXCLUDE_STOPPED_PACKAGES: i32 = 0x0000_0010;
+
+/// `Intent.FLAG_INCLUDE_STOPPED_PACKAGES`: include stopped packages even when
+/// the exclude flag is also present.
+pub const FLAG_INCLUDE_STOPPED_PACKAGES: i32 = 0x0000_0020;
+
 /// `Intent.FLAG_RECEIVER_REGISTERED_ONLY`: only dynamically registered
 /// receivers hear the broadcast; no manifest `<receiver>` is instantiated.
 pub const FLAG_RECEIVER_REGISTERED_ONLY: i32 = 0x4000_0000;
@@ -3267,6 +3281,16 @@ pub struct AmsState {
     /// ([`crate::host::ServiceHost::set_host_side_services`]).
     pub host_services: crate::service_bind::HostServices,
     pub alarm: Option<std::sync::Arc<std::sync::Mutex<crate::alarm_manager::AlarmState>>>,
+    /// Job scheduler state, for force-stop cleanup.
+    pub jobs: Option<std::sync::Arc<std::sync::Mutex<crate::job_scheduler::JobState>>>,
+    /// Core notification state, for force-stop cleanup.
+    pub notification:
+        Option<std::sync::Arc<std::sync::Mutex<crate::declared::NotificationState>>>,
+    /// Attached notifications-module store, for force-stop cleanup.
+    pub notification_store:
+        Option<std::sync::Arc<std::sync::Mutex<crate::modules::notifications::NotificationStore>>>,
+    /// Packages currently in the stopped state (`ApplicationInfo.FLAG_STOPPED`).
+    pub stopped_packages: BTreeSet<String>,
     /// Active process state summaries (`AppExitInfoTracker.mActiveAppStateSummary`),
     /// keyed by calling uid and pid.
     pub process_state_summaries: BTreeMap<(u32, i32), Option<Vec<u8>>>,
@@ -3286,6 +3310,180 @@ impl AmsState {
             pms: None,
             ..Self::default()
         }
+    }
+
+    /// Whether `package` is in the force-stopped state.
+    #[must_use]
+    pub fn is_package_stopped(&self, package: &str) -> bool {
+        if self.stopped_packages.contains(package) {
+            return true;
+        }
+        self.pms.as_ref().is_some_and(|pms| {
+            pms.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_package_stopped(package)
+        })
+    }
+
+    /// Clear the stopped state for `package` when a component starts or its
+    /// process starts.
+    pub fn clear_package_stopped(&mut self, package: &str) {
+        self.stopped_packages.remove(package);
+        if let Some(pms) = self.pms.as_ref() {
+            pms.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .set_package_stopped(package, false);
+        }
+    }
+
+    /// Mark `package` stopped and remove its tasks, services, receivers,
+    /// providers and queued work. Returns the receiver binders that were
+    /// removed so the caller can release their host references.
+    pub fn force_stop_package(&mut self, package: &str) -> Vec<u64> {
+        if package.is_empty() {
+            return Vec::new();
+        }
+        self.stopped_packages.insert(package.to_string());
+        if let Some(pms) = self.pms.as_ref() {
+            pms.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .set_package_stopped(package, true);
+        }
+        let tokens: BTreeSet<u64> = self
+            .activities
+            .iter()
+            .filter(|activity| activity.package == package)
+            .map(|activity| activity.token)
+            .collect();
+        self.activities
+            .retain(|activity| activity.package != package);
+        for task in &mut self.tasks {
+            task.activities.retain(|token| !tokens.contains(token));
+        }
+        let is_target_task = |task: &Task| {
+            task.root.as_ref().is_some_and(|root| root.package == package)
+                || task.base_intent.as_ref().is_some_and(|intent| {
+                    intent
+                        .component
+                        .as_ref()
+                        .is_some_and(|(task_package, _)| task_package == package)
+                })
+        };
+        let (removed_tasks, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.tasks)
+            .into_iter()
+            .partition(|task| task.activities.is_empty() || is_target_task(task));
+        self.tasks = kept;
+        let (removed_retained, kept_retained): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.retained_tasks)
+                .into_iter()
+                .partition(|task| task.activities.is_empty() || is_target_task(task));
+        self.retained_tasks = kept_retained;
+        for task in removed_tasks.into_iter().chain(removed_retained) {
+            self.task_recency.remove(&task.id);
+            self.hidden_recents.remove(&task.id);
+        }
+        self.pending_launches
+            .retain(|launch| launch.package != package && !tokens.contains(&launch.token));
+        self.launch_facts
+            .retain(|token, facts| !tokens.contains(token) && facts.package != package);
+        self.result_routes
+            .retain(|token, route| !tokens.contains(token) && !tokens.contains(&route.result_to));
+        self.pending_finishes
+            .retain(|token| !tokens.contains(token));
+        self.cleared_by_top
+            .retain(|token| !tokens.contains(token));
+        self.pending_resumes
+            .retain(|token| !tokens.contains(token));
+        self.pending_resume_user_leaving
+            .retain(|token, _| !tokens.contains(token));
+        self.pending_new_intents
+            .retain(|(token, _)| !tokens.contains(token));
+        self.pending_activity_results
+            .retain(|result| !tokens.contains(&result.target));
+        self.pending_binds.retain(|bind| bind.package != package);
+        self.pending_manifest_receivers
+            .retain(|receiver| receiver.package != package);
+        let removed_receivers: BTreeSet<u64> = self
+            .receivers
+            .iter()
+            .filter(|receiver| receiver.package == package || receiver.uid == self.package_uid(package))
+            .map(|receiver| receiver.receiver)
+            .collect();
+        self.receivers
+            .retain(|receiver| !removed_receivers.contains(&receiver.receiver));
+        self.receiver_callers
+            .retain(|receiver, _| !removed_receivers.contains(receiver));
+        self.pending_receivers
+            .retain(|receiver| !removed_receivers.contains(&receiver.receiver));
+        let owner_uid = self.package_uid(package);
+        self.process_died(None, (owner_uid != 0).then_some(owner_uid));
+        for record in &mut self.ordered_broadcasts {
+            record.targets.retain(|target| match target {
+                OrderedReceiverTarget::Dynamic(receiver) => receiver.owner_package != package,
+                OrderedReceiverTarget::Manifest(receiver) => receiver.package != package,
+            });
+        }
+        self.ordered_broadcasts.retain(|record| {
+            !(record.intent.component.as_ref().is_some_and(|(target, _)| target == package))
+        });
+        self.services.retain(|key, service| {
+            !(service.package == package || key.starts_with(&format!("{package}/")))
+        });
+        self.providers.retain(|_, provider| provider.package != package);
+        self.spawn_requests
+            .retain(|request| request.package != package);
+        self.host_services.force_stop_package(package);
+        if let Some(alarm) = self.alarm.as_ref() {
+            alarm
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove_matching_package(Some(package));
+        }
+        if let Some(jobs) = self.jobs.as_ref() {
+            jobs.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .cancel_matching_package(Some(package));
+        }
+        if let Some(notification) = self.notification.as_ref() {
+            notification
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .posted
+                .retain(|(posted_package, _)| posted_package != package);
+        }
+        if let Some(store) = self.notification_store.as_ref() {
+            store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .cancel_all(package);
+        }
+        removed_receivers.into_iter().collect()
+    }
+
+    fn package_uid(&self, package: &str) -> u32 {
+        if let Some(store) = self.runtime_permissions.as_ref() {
+            if let Some(uid) = store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .uid_for_package(package)
+            {
+                return uid;
+            }
+        }
+        if let Some(record) = self.manifests.package(package) {
+            if let Ok(uid) = u32::try_from(record.uid) {
+                return uid;
+            }
+        }
+        self.pms
+            .as_ref()
+            .and_then(|pms| {
+                pms.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .lookup(Some(package))
+                    .and_then(|record| u32::try_from(record.app.uid).ok())
+            })
+            .unwrap_or(0)
     }
 
     fn package_for_uid(&self, uid: u32) -> Option<String> {
@@ -4175,7 +4373,10 @@ impl AmsState {
         // `startFlags`).
         let flags = intent.flags;
         let component = match self.manifests.resolve_activity_start(intent) {
-            Ok(Some(component)) => component,
+            Ok(Some(component)) => {
+                self.clear_package_stopped(&component.package);
+                component
+            }
             Ok(None) => return Ok(START_NOT_FOUND),
             Err(ServiceError::IllegalState { .. }) => {
                 let action = intent.action.as_deref().unwrap_or("");
@@ -5925,6 +6126,7 @@ impl AmsState {
         if self.manifests.synthetic_packages.contains(&component.package) {
             return Ok(None);
         }
+        self.clear_package_stopped(&component.package);
         // MPROC4 step 3b: the service's code runs in its package's process.
         let process_name = self
             .manifests
@@ -6053,6 +6255,7 @@ impl AmsState {
         if self.manifests.synthetic_packages.contains(&component.package) {
             return Ok(None);
         }
+        self.clear_package_stopped(&component.package);
         // MPROC4 step 3b: a bound service's code runs in its package's process.
         // Only `BIND_AUTO_CREATE` brings the service (and so its process) up
         // (`ActiveServices.bindServiceLocked`).
@@ -6136,6 +6339,7 @@ impl AmsState {
         if package.is_empty() || self.manifests.synthetic_packages.contains(package) {
             return;
         }
+        self.clear_package_stopped(package);
         let component = if class.is_empty() {
             package.to_string()
         } else {
@@ -6447,6 +6651,7 @@ impl AmsState {
         let action = intent.action.as_deref();
         let ordered = result_to != 0;
         let result_extras = options.result_extras.cloned();
+        let exclude_stopped = intent.flags & FLAG_INCLUDE_STOPPED_PACKAGES == 0;
         let mut targets: Vec<(i32, OrderedReceiverTarget)> = Vec::new();
 
         if !registered_only {
@@ -6455,6 +6660,22 @@ impl AmsState {
                     if component.package != target {
                         continue;
                     }
+                }
+                if exclude_stopped && self.is_package_stopped(&component.package) {
+                    let owner_uid = self
+                        .manifests
+                        .package(&component.package)
+                        .and_then(|record| u32::try_from(record.uid).ok());
+                    self.broadcast_skips.push(BroadcastSkipDiagnostic {
+                        reason: "package stopped".to_string(),
+                        action: action.map(str::to_string),
+                        sender_uid: sender.uid,
+                        receiver_uid: owner_uid,
+                        receiver_package: component.package.clone(),
+                        receiver_class: Some(component.class.clone()),
+                        permission: None,
+                    });
+                    continue;
                 }
                 if self.skip_manifest_receiver(&component, sender, action, options.required_permissions) {
                     continue;
@@ -6497,6 +6718,23 @@ impl AmsState {
             }
         }
         for receiver in dynamic {
+            let owner_package = if receiver.package.is_empty() {
+                self.package_for_uid(receiver.uid).unwrap_or_default()
+            } else {
+                receiver.package.clone()
+            };
+            if exclude_stopped && self.is_package_stopped(&owner_package) {
+                self.broadcast_skips.push(BroadcastSkipDiagnostic {
+                    reason: "package stopped".to_string(),
+                    action: action.map(str::to_string),
+                    sender_uid: sender.uid,
+                    receiver_uid: Some(receiver.uid),
+                    receiver_package: owner_package,
+                    receiver_class: None,
+                    permission: None,
+                });
+                continue;
+            }
             if self.skip_dynamic_receiver(&receiver, sender, action, options.required_permissions) {
                 continue;
             }

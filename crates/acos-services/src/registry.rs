@@ -547,10 +547,15 @@ pub fn install_with_handles_and_insets(
     let jobs = Arc::new(Mutex::new(crate::job_scheduler::JobState::new()));
     let power = Arc::new(Mutex::new(crate::extras::PowerState::new()));
     let alarm = Arc::new(Mutex::new(crate::alarm_manager::AlarmState::new()));
-    atms.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .ams
-        .alarm = Some(Arc::clone(&alarm));
+    let notification_for_atms = Arc::clone(&notification);
+    {
+        let mut guard = atms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.ams.alarm = Some(Arc::clone(&alarm));
+        guard.ams.jobs = Some(Arc::clone(&jobs));
+        guard.ams.notification = Some(notification_for_atms);
+    }
     host.set_alarm_state(Arc::clone(&alarm));
     host.set_job_state(Arc::clone(&jobs));
 

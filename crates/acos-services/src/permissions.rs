@@ -950,6 +950,11 @@ impl PermissionStore {
         self.request_kill(package, reason.unwrap_or(KILL_REASON_PERMISSIONS_REVOKED));
     }
 
+    /// Queue the process stop of a force-stopped package.
+    pub fn request_force_stop_kill(&mut self, package: &str) {
+        self.request_kill(package, "force stop");
+    }
+
     /// Queue a stop of `package`'s process. Empty packages without a UID
     /// target nothing and are skipped.
     fn request_kill(&mut self, package: &str, reason: &str) {
