@@ -3611,7 +3611,7 @@ fn format_install_status_message(status: i32, detail: &str) -> String {
         INSTALL_FAILED_WRONG_INSTALLED_VERSION => "INSTALL_FAILED_WRONG_INSTALLED_VERSION",
         _ => "INSTALL_FAILED_INTERNAL_ERROR",
     };
-    if detail.is_empty() {
+    if detail.is_empty() || detail == code {
         code.to_string()
     } else {
         format!("{code}: {detail}")
@@ -3633,7 +3633,7 @@ fn format_delete_status_message(status: i32, detail: &str) -> String {
         DELETE_FAILED_ABORTED => "DELETE_FAILED_ABORTED",
         _ => "DELETE_FAILED_INTERNAL_ERROR",
     };
-    if detail.is_empty() {
+    if detail.is_empty() || detail == code {
         code.to_string()
     } else {
         format!("{code}: {detail}")
