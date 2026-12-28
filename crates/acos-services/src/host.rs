@@ -4763,24 +4763,156 @@ impl ServiceHost {
         let settings = self
             .settings()
             .ok_or_else(|| ServiceError::Internal("no settings provider state".into()))?;
-        let mut settings = settings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match (verb, value) {
-            ("get", _) => Ok(settings.get(namespace, key)),
-            ("list", _) => Ok(Some(
-                settings
-                    .map(namespace)
-                    .iter()
-                    .map(|(key, value)| format!("{key}={value}\n"))
-                    .collect(),
-            )),
-            ("put", Some(value)) => {
-                settings.put(namespace, key, value);
-                Ok(None)
+        let result = {
+            let mut settings = settings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match (verb, value) {
+                ("get", _) => Ok(settings.get(namespace, key)),
+                ("list", _) => Ok(Some(
+                    settings
+                        .map(namespace)
+                        .iter()
+                        .map(|(key, value)| format!("{key}={value}\n"))
+                        .collect(),
+                )),
+                ("put", Some(value)) => {
+                    settings.put(namespace, key, value);
+                    Ok(None)
+                }
+                ("put", None) => Err(refused("put needs a value".into())),
+                ("delete", _) => {
+                    settings.delete(namespace, key);
+                    Ok(None)
+                }
+                _ => Err(refused("use get, put, delete or list".into())),
             }
-            _ => Err(refused("use get, put or list".into())),
+        }?;
+        let pending = self.take_settings_deliveries();
+        if !pending.is_empty() {
+            self.deliveries.extend(pending);
+            if let Some(wake) = &self.delivery_wake {
+                wake.wake();
+            }
         }
+        Ok(result)
+    }
+
+    /// Build the full `CoreSettingsObserver` bundle from the current settings
+    /// state, matching AOSP's secure/system/global maps.
+    fn core_settings_bundle(state: &crate::provider::SettingsState) -> crate::value::Bundle {
+        use crate::provider::Namespace;
+        use crate::value::Value;
+        let mut entries = Vec::new();
+        for key in [
+            "long_press_timeout",
+            "multi_press_timeout",
+            "key_repeat_timeout_ms",
+            "key_repeat_delay_ms",
+        ] {
+            if let Some(value) = state
+                .get(Namespace::Secure, key)
+                .and_then(|v| v.parse::<i32>().ok())
+            {
+                entries.push((key.to_string(), Value::Int(value)));
+            }
+        }
+        if let Some(value) = state.get(Namespace::System, "time_12_24") {
+            entries.push(("time_12_24".to_string(), Value::Str(Some(value))));
+        }
+        for key in [
+            "debug_view_attributes",
+            "angle_gl_driver_all_angle",
+            "enable_gpu_debug_layers",
+            "updatable_driver_all_apps",
+        ] {
+            if let Some(value) = state
+                .get(Namespace::Global, key)
+                .and_then(|v| v.parse::<i32>().ok())
+            {
+                entries.push((key.to_string(), Value::Int(value)));
+            }
+        }
+        for key in [
+            "debug_view_attributes_application_package",
+            "angle_debug_package",
+            "angle_gl_driver_selection_pkgs",
+            "angle_gl_driver_selection_values",
+            "angle_egl_features",
+            "show_angle_in_use_dialog_box",
+            "gpu_debug_app",
+            "gpu_debug_layers",
+            "gpu_debug_layers_gles",
+            "gpu_debug_layer_app",
+            "updatable_driver_production_opt_in_apps",
+            "updatable_driver_prerelease_opt_in_apps",
+            "updatable_driver_production_opt_out_apps",
+            "updatable_driver_production_denylist",
+            "updatable_driver_production_allowlist",
+            "updatable_driver_production_denylists",
+            "updatable_driver_sphal_libraries",
+        ] {
+            if let Some(value) = state.get(Namespace::Global, key) {
+                entries.push((key.to_string(), Value::Str(Some(value))));
+            }
+        }
+        crate::value::Bundle { entries }
+    }
+
+    /// Drain settings-driven deliveries: `IContentObserver.onChangeEtc` for
+    /// changed rows and `IApplicationThread.setCoreSettings` when a
+    /// `CoreSettingsObserver` key changed.
+    fn take_settings_deliveries(&mut self) -> Vec<PendingDelivery> {
+        let Some(settings) = self.settings() else {
+            return Vec::new();
+        };
+        let (mut deliveries, core) = {
+            let mut state = settings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let changed = state.take_pending_notifications();
+            let uris: Vec<String> = changed
+                .into_iter()
+                .map(|(namespace, key)| {
+                    format!("content://settings/{}/{key}", namespace.as_str())
+                })
+                .collect();
+            let deliveries =
+                crate::provider::observer_deliveries(&state, &uris, None, false, 0, 0);
+            let core = state
+                .take_core_settings_dirty()
+                .then(|| Self::core_settings_bundle(&state));
+            (deliveries, core)
+        };
+        if let Some(bundle) = core {
+            let threads: Vec<u64> = self
+                .atms
+                .as_ref()
+                .and_then(|state| state.lock().ok())
+                .map(|state| {
+                    state
+                        .processes
+                        .iter()
+                        .filter_map(|p| p.app_thread)
+                        .filter(|&t| t != 0)
+                        .collect()
+                })
+                .unwrap_or_default();
+            for thread in threads {
+                let mut data = Parcel::new();
+                data.write_interface_token("android.app.IApplicationThread");
+                data.write_int32(1);
+                let _ = crate::parcelable::write_bundle(&mut data, Some(&bundle));
+                deliveries.push(PendingDelivery {
+                    target: BinderId(thread),
+                    interface: "android.app.IApplicationThread".into(),
+                    code: 29,
+                    method: "setCoreSettings".into(),
+                    data,
+                });
+            }
+        }
+        deliveries
     }
 
     /// `cmd appops` operations on the session's live `IAppOpsService`.
@@ -5978,6 +6110,7 @@ impl ServiceHost {
             out.extend(deliveries);
         }
         out.extend(self.take_ams_receiver_deliveries());
+        out.extend(self.take_settings_deliveries());
         if let Some(notif) = &self.notification {
             if let Ok(mut st) = notif.lock() {
                 out.extend(st.drain_toast_deliveries());
@@ -6456,6 +6589,7 @@ impl ServiceHost {
             out.append(&mut object.drain_raw_deliveries());
         }
         out.extend(self.take_ams_receiver_deliveries());
+        out.extend(self.take_settings_deliveries());
         // A control op that changed the accessibility enable set is drained by
         // the peer's idle tick, not by a transaction.
         out.extend(self.take_accessibility_deliveries());

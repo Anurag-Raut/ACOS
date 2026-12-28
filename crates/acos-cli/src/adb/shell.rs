@@ -1048,13 +1048,20 @@ const ANIMATION_SCALES: [&str; 3] = [
 ];
 
 fn settings(shell: &mut Shell<'_>, args: &[&str]) -> Output {
-    let args = match args {
-        ["--user", _, rest @ ..] => rest,
-        _ => args,
-    };
+    let mut filtered = Vec::with_capacity(args.len());
+    let mut iter = args.iter();
+    while let Some(&arg) = iter.next() {
+        if arg == "--user" {
+            let _ = iter.next();
+            continue;
+        }
+        filtered.push(arg);
+    }
+    let args: &[&str] = &filtered;
     let (verb, namespace, key, value) = match args {
         ["get", namespace, key] => ("get", *namespace, *key, None),
         ["put", namespace, key, value] => ("put", *namespace, *key, Some(*value)),
+        ["delete", namespace, key] => ("delete", *namespace, *key, None),
         ["list", namespace] => ("list", *namespace, "", None),
         _ => return unsupported("settings", args),
     };
