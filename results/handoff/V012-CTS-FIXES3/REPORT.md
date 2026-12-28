@@ -10,7 +10,7 @@
 | 4. Display refresh switching and preferred mode | Done (unit), CTS rerun timed out | Commit `166b43930`; `display_mode_settings` 3/3 pass. ACOS rerun of `DisplayRefreshRateTest` with `CtsViewTestCases` timed out at 60 s with `no_result` (not a pass). |
 | 5. `AnimatorLeakTest#testPauseResume` | Done | Commit `1842259c2`; ACOS `AnimatorLeakTest` 2/2 pass (`testPauseDisablement`, `testPauseResume`). |
 | 6. `dumpsys activity --proto` / `dumpsys window --proto` | Not done | Open point. No invented values were added. |
-| 7. `ActivityManager*` app module classes | Not done | Emulator baseline for `app-activitymanager` timed out at 270 s with 21 pass, 2 fail, 2 ignored, 1 running of 26. No post-fix per-class ACOS/emulator counts were collected. |
+| 7. `ActivityManager*` app module classes | Partial (7-class subset) | Commit `d6f046984` (code); ACOS 7-class subset after fixes: 14 pass, 3 fail, 4 ignored of 21. Emulator same 7 classes: 16 pass, 1 fail, 4 ignored. Full `app-activitymanager` emulator baseline timed out at 270 s (21 pass, 2 fail, 2 ignored, 1 running of 26). |
 | 8. UiAutomation unsupported records | Done | Commit `a7e01a0fa`; `cargo test -p acos-services ui_automation` 18/18 pass. `getWindowAnimationFrameStats` records one non-fatal `UnsupportedNote`; every `UNSUPPORTED_ANDROID_API` answer of `IUiAutomationConnection` now pushes a note drained to `unsupported.jsonl`. |
 | 9. UiAutomation launch cost sentence | Done | Commit `2a0dcf5da`; 20-pair +4.0 ms (1.2%) recorded as a v0.13.0 loss; 40-pair remeasurement gave before 343.5 ms, after 340.0 ms, paired median -2.5 ms (mean +2.2 ms). |
 
@@ -66,11 +66,41 @@ behavior are the main risk. This is not implemented in this branch.
 `dumpsys activity --proto` and `dumpsys window --proto` parts read by `WindowManagerState`
 are not implemented. No made-up values were added.
 
-## Item 7 open point
+## Item 7 results
 
-The `ActivityManager*` classes of the app module were not rerun after items 1 and 2. The
-emulator baseline is recorded above; post-fix per-class ACOS and emulator counts and causes
-remain to be collected.
+Classes run (7): `ActivityManagerFgsDelegateTest`, `ActivityManagerApi29Test`,
+`ActivityManagerMemoryClassTest`, `ActivityManagerMemoryInfoTest`,
+`ActivityManagerProcessErrorStateInfoTest`, `ActivityManager_RunningAppProcessInfoTest`,
+`ActivityManager_RunningServiceInfoTest`. `ActivityManagerFgsBgStartTest` was excluded because
+the emulator baseline hung in `testFgsLocationPendingIntent`.
+
+| Class | ACOS before | ACOS after | Emulator |
+|---|---|---|---|
+| `ActivityManagerApi29Test` | 0 pass, 0 fail, 4 ignored | 0 pass, 0 fail, 4 ignored | 0 pass, 0 fail, 4 ignored |
+| `ActivityManagerFgsDelegateTest` | 0 pass, 3 fail | 0 pass, 3 fail | 2 pass, 1 fail |
+| `ActivityManagerMemoryClassTest` | 0 pass, 1 fail | 1 pass, 0 fail | 1 pass, 0 fail |
+| `ActivityManagerMemoryInfoTest` | 3 pass, 1 fail | 4 pass, 0 fail | 4 pass, 0 fail |
+| `ActivityManagerProcessErrorStateInfoTest` | 4 pass | 4 pass | 4 pass |
+| `ActivityManager_RunningAppProcessInfoTest` | 0 pass, 1 fail | 1 pass, 0 fail | 1 pass, 0 fail |
+| `ActivityManager_RunningServiceInfoTest` | 4 pass | 4 pass | 4 pass |
+| **Total** | **11 pass, 6 fail, 4 ignored** | **14 pass, 3 fail, 4 ignored** | **16 pass, 1 fail, 4 ignored** |
+
+Causes repaired:
+- `wm size -d 0` / `wm density -d 0` (and `--display 0`) were refused as fixed at session
+  start. `wm size` now accepts display 0 for reads; `wm density` accepts display 0 for reads.
+  `ActivityManagerMemoryClassTest` now passes.
+- `getRunningAppProcesses` returned an empty list. It now returns the live `ProcessRecord`s
+  (nonzero pid, sorted by tag) as `RunningAppProcessInfo`, matching `getMyMemoryState`.
+  `ActivityManager_RunningAppProcessInfoTest` now passes.
+- `getProcessMemoryInfo` put total rollup PSS in `otherPss` and left `dalvikPss`/`nativePss`
+  zero. It now reads real per-mapping `/proc/<pid>/smaps` counters and fills the dalvik,
+  native and other categories. `ActivityManagerMemoryInfoTest` now 4/4.
+
+Remaining ACOS cause (3 `ActivityManagerFgsDelegateTest` failures): `tearDown ->
+cleanupResiduals` calls `UiAutomation.performGlobalAction(HOME)`. The session has no
+installed `ACTION_MAIN` + `CATEGORY_HOME` activity, so `launch_home` refuses with
+`no installed package handles action "android.intent.action.MAIN"`. The emulator has a
+launcher; ACOS does not install one for this module. Not faked.
 
 ## Item 9 measurement
 
