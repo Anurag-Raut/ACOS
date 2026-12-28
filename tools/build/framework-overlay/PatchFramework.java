@@ -189,7 +189,7 @@ public final class PatchFramework {
     private static final Map<String, Object[]> REPLAY_CLASSES = new HashMap<>();
     static {
         REPLAY_CLASSES.put(CANVAS, new Object[] {"canvas", 1});
-        REPLAY_CLASSES.put(RENDER_NODE, new Object[] {"rendernode", 2});
+        REPLAY_CLASSES.put(RENDER_NODE, new Object[] {"rendernode", 3});
         REPLAY_CLASSES.put(RENDER_EFFECT, new Object[] {"rendereffect", 6});
         REPLAY_CLASSES.put(VIEW, new Object[] {"view", 3});
         REPLAY_CLASSES.put(VIEW_ROOT, new Object[] {"viewroot", 2});
@@ -222,6 +222,10 @@ public final class PatchFramework {
             }
             if (name.equals("setElevation")) {
                 return prependCall(body, 2, replayHelper("onElevation", "V", RENDER_NODE, "F"));
+            }
+            if (name.equals("addPositionUpdateListener")) {
+                return prependCall(body, 2,
+                        replayHelper("onPositionListener", "V", RENDER_NODE, OBJECT));
             }
             return null;
         }

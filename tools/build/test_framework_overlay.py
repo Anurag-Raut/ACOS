@@ -8,7 +8,7 @@ import zipfile
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().with_name("build-framework-overlay.sh")
-MARKER = b"acos-framework-overlay/v5"
+MARKER = b"acos-framework-overlay/v6"
 KINDS = (
     "bitmap viewroot textureview surface canvas rendernode rendereffect view surfaceview insets "
     "animatedvector animatedvector-rt"

@@ -12,6 +12,7 @@ import android.view.animation.AnimationUtils;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
@@ -66,6 +67,13 @@ public final class RenderNodeOverlay implements Runnable {
     private static final WeakHashMap<RenderNode, Object[]> EFFECTS = new WeakHashMap<>();
     /** Nodes without a view that were raised. */
     private static final WeakHashMap<RenderNode, Boolean> RAISED = new WeakHashMap<>();
+    /** Nodes that have asked for position updates. */
+    private static final WeakHashMap<RenderNode, Boolean> POSITION_NODES = new WeakHashMap<>();
+    private static final Field NODE_POSITION_LISTENER = field(
+            RenderNode.class, "mCompositePositionUpdateListener");
+    private static final Method POSITION_CHANGED = method(
+            "android.graphics.RenderNode$PositionUpdateListener", "positionChanged",
+            long.class, int.class, int.class, int.class, int.class);
     private static final ThreadLocal<RenderNodeOverlay> DRAWING = new ThreadLocal<>();
 
     private Canvas canvas;
@@ -125,6 +133,35 @@ public final class RenderNodeOverlay implements Runnable {
     public static void onElevation(RenderNode node, float elevation) {
         if (get(NODE_HOST, node) == null) {
             remember(RAISED, node, elevation > 0 ? true : null);
+        }
+    }
+
+    /** {@code RenderNode.addPositionUpdateListener}: remember the node for software frames. */
+    public static void onPositionListener(RenderNode node, Object listener) {
+        synchronized (WINDOWS) {
+            POSITION_NODES.put(node, Boolean.TRUE);
+        }
+    }
+
+    /** Notify the position listeners of the nodes in a software window. */
+    private static void notifyPositionListeners(View view) {
+        View root = view.getRootView();
+        List<RenderNode> nodes = new ArrayList<>();
+        synchronized (WINDOWS) {
+            nodes.addAll(POSITION_NODES.keySet());
+        }
+        for (int i = 0; i < nodes.size(); i++) {
+            RenderNode node = nodes.get(i);
+            Object host = get(NODE_HOST, node);
+            View owner = host == null ? null : (View) get(HOST_VIEW, host);
+            if (owner == null || owner.getRootView() != root
+                    || !owner.isAttachedToWindow() || !owner.isShown()) {
+                continue;
+            }
+            Object listener = get(NODE_POSITION_LISTENER, node);
+            if (listener != null) {
+                call(POSITION_CHANGED, listener, 0L, 0, 0, 0, 0);
+            }
         }
     }
 
@@ -197,6 +234,7 @@ public final class RenderNodeOverlay implements Runnable {
         int save = canvas.save();
         DRAWING.set(window);
         try {
+            notifyPositionListeners(view);
             view.draw(canvas);
         } finally {
             DRAWING.remove();
@@ -378,6 +416,14 @@ public final class RenderNodeOverlay implements Runnable {
             field.setAccessible(true);
             return field;
         } catch (NoSuchFieldException e) {
+            throw new IllegalStateException("RenderNode overlay", e);
+        }
+    }
+
+    private static Method method(String owner, String name, Class<?>... parameters) {
+        try {
+            return method(Class.forName(owner), name, parameters);
+        } catch (ClassNotFoundException e) {
             throw new IllegalStateException("RenderNode overlay", e);
         }
     }

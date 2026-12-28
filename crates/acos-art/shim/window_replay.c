@@ -138,6 +138,7 @@ struct tree_info {
 _Static_assert(__builtin_offsetof(struct tree_info, context) == 0x08, "TreeInfo");
 _Static_assert(__builtin_offsetof(struct tree_info, damage) == 0x18, "TreeInfo");
 _Static_assert(__builtin_offsetof(struct tree_info, layers) == 0x28, "TreeInfo");
+_Static_assert(__builtin_offsetof(struct tree_info, update_window_positions) == 0x38, "TreeInfo");
 _Static_assert(__builtin_offsetof(struct tree_info, disable_force_dark) == 0x3c, "TreeInfo");
 _Static_assert(__builtin_offsetof(struct tree_info, screen) == 0x40, "TreeInfo");
 _Static_assert(__builtin_offsetof(struct tree_info, stretch_count) == 0x48, "TreeInfo");
@@ -301,7 +302,9 @@ static void draw_frame(struct replay* replay, void* sk_canvas, int width, int he
 
     replay->clock[1] = frame_time_ns;
     HWUI(animation_start_frame, void (*)(void*, int))(replay->animations, 0);
+    info->update_window_positions = true;
     HWUI(prepare_tree, void (*)(void*, void*))(replay->root, info);
+    info->update_window_positions = false;
     HWUI(animation_run_remaining, void (*)(void*, void*))(replay->animations, info);
 
     if (sk_canvas) {
