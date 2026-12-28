@@ -4035,23 +4035,64 @@ fn class_of(p: &Parcelable) -> &str {
 }
 
 /// Read `TextUtils.writeToParcel`: an `int` kind (`1` plain, `0` a `Spanned`),
-/// then a `String8`. A `Spanned` ends with a span list whose terminator is
-/// `int 0`; the zero-span shape (the framework's `SpannableString` with no
-/// spans, e.g. a saved `TextView`'s text) is decoded as its text, while any
-/// actual span is a structured refusal.
+/// then a `String8`. A `Spanned` carries `ParcelableSpan` entries followed by
+/// `int 0`; each entry is its type id, payload, and start/end/flags.
 fn read_char_sequence(parcel: &mut Parcel) -> Result<Option<String>> {
     match parcel.read_int32()? {
         1 => Ok(parcel.read_string8()?),
         0 => {
             let text = parcel.read_string8()?;
-            if parcel.read_int32()? == 0 {
-                Ok(text)
-            } else {
-                Err(unsupported("android.text.Spanned"))
+            loop {
+                let type_id = parcel.read_int32()?;
+                if type_id == 0 {
+                    break;
+                }
+                skip_char_sequence_span(parcel, type_id)?;
+                let _start = parcel.read_int32()?;
+                let _end = parcel.read_int32()?;
+                let _flags = parcel.read_int32()?;
             }
+            Ok(text)
         }
         _ => Err(unsupported("android.text.Spanned")),
     }
+}
+
+fn skip_char_sequence_span(parcel: &mut Parcel, type_id: i32) -> Result<()> {
+    let skip_ints = |parcel: &mut Parcel, count: usize| -> Result<()> {
+        for _ in 0..count {
+            let _ = parcel.read_int32()?;
+        }
+        Ok(())
+    };
+    match type_id {
+        1 | 11 => {
+            let _ = parcel.read_string16()?;
+        }
+        2 | 12 | 20 | 21 | 25 | 27 | 28 => {
+            let _ = parcel.read_int32()?;
+        }
+        3 | 4 => {
+            let _ = parcel.read_float()?;
+        }
+        5 | 6 | 14 | 15 => {}
+        7 | 10 | 16 => skip_ints(parcel, 2)?,
+        8 => skip_ints(parcel, 4)?,
+        9 => skip_ints(parcel, 3)?,
+        18 => {
+            let _ = parcel.read_string16()?;
+            let _ = parcel.read_string16()?;
+        }
+        29 => {
+            let _ = read_char_sequence(parcel)?;
+        }
+        _ => {
+            return Err(unsupported(&format!(
+                "android.text.Spanned span type {type_id}"
+            )))
+        }
+    }
+    Ok(())
 }
 
 fn read_field(field: FieldOp, parcel: &mut Parcel) -> Result<Value> {
