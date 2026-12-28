@@ -85,6 +85,7 @@ type Handler = fn(&mut Shell<'_>, &[&str]) -> Output;
 /// writes to `Shell::io` while it runs when `Shell::piped` is false.
 pub(super) const COMMANDS: &[(&str, Handler)] = &[
     ("am", am::am),
+    ("appops", appops),
     ("cat", files::cat),
     ("cmd", cmd),
     ("cp", files::cp),
@@ -799,15 +800,23 @@ fn appops(shell: &mut Shell<'_>, args: &[&str]) -> Output {
 }
 
 fn night_mode(shell: &mut Shell<'_>, args: &[&str]) -> Output {
-    let theme = match args {
-        ["yes"] => "dark",
-        ["no"] => "light",
+    let (label, theme) = match args {
+        [] => {
+            let current = shell.device.state().night_mode.unwrap_or("no");
+            return Output::ok(format!("Night mode: {current}\n"));
+        }
+        ["yes"] => ("yes", "dark"),
+        ["no"] => ("no", "light"),
+        ["auto"] => ("auto", "light"),
         _ => return unsupported("cmd uimode night", args),
     };
     shell
         .engine
         .ctl(&shell.session_id(), "ui", "set_theme", json!({"theme": theme}))
-        .map(|_| Output::ok(format!("Night mode: {}\n", args[0])))
+        .map(|_| {
+            shell.device.state().night_mode = Some(label);
+            Output::ok(format!("Night mode: {label}\n"))
+        })
         .into()
 }
 
