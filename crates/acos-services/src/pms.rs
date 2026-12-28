@@ -1876,6 +1876,20 @@ pub struct InstalledPackage {
     pub declared_permissions: Vec<DeclaredPermission>,
     /// installer package (null = side-loaded).
     pub installer_package: Option<String>,
+    /// initiating package recorded by `InstallSourceInfo`.
+    pub initiating_package: Option<String>,
+    /// `PackageInstaller.PACKAGE_SOURCE_*` recorded on install.
+    pub package_source: i32,
+    /// `<queries><package android:name="..."/>` declarations.
+    pub queries_packages: Vec<String>,
+    /// `<queries><intent>...</intent>` declarations.
+    pub queries_intents: Vec<acos_apk::manifest::IntentFilter>,
+    /// `<queries><provider android:authorities="..."/>` declarations.
+    pub queries_providers: Vec<String>,
+    /// `android:forceQueryable` on `<application>` or set by installer.
+    pub force_queryable: bool,
+    /// `android:versionCodeMajor` for full 64-bit longVersionCode comparisons.
+    pub version_code_major: i32,
     /// `sourceDir` the state was built from.
     pub apk_path: PathBuf,
     /// Host paths of installed split APKs in AOSP sorted order.
@@ -2283,6 +2297,7 @@ impl InstalledPackage {
                 .collect()
         };
         let version_code = merged_manifest.version_code.unwrap_or(1) as i32;
+        let version_code_major = merged_manifest.version_code_major.unwrap_or(0);
         let version_name = merged_manifest
             .version_name
             .clone()
@@ -2318,6 +2333,13 @@ impl InstalledPackage {
             granted_permissions,
             declared_permissions: merged_manifest.permissions.clone(),
             installer_package: None,
+            initiating_package: None,
+            package_source: 0,
+            queries_packages: merged_manifest.queries_packages.clone(),
+            queries_intents: merged_manifest.queries_intents.clone(),
+            queries_providers: merged_manifest.queries_providers.clone(),
+            force_queryable: merged_manifest.force_queryable,
+            version_code_major,
             apk_path: path.to_path_buf(),
             split_apk_paths,
             file_sha256,
@@ -2397,6 +2419,13 @@ impl InstalledPackage {
             granted_permissions: requested_permissions,
             declared_permissions: manifest.permissions.clone(),
             installer_package: None,
+            initiating_package: None,
+            package_source: 0,
+            queries_packages: manifest.queries_packages.clone(),
+            queries_intents: manifest.queries_intents.clone(),
+            queries_providers: manifest.queries_providers.clone(),
+            force_queryable: manifest.force_queryable,
+            version_code_major: manifest.version_code_major.unwrap_or(0),
             apk_path: PathBuf::new(),
             split_apk_paths: Vec::new(),
             file_sha256: None,
@@ -2701,6 +2730,8 @@ pub struct PmsState {
     /// `permissions` module (MODNOTIF2).
     pub runtime_permissions:
         Option<std::sync::Arc<std::sync::Mutex<crate::permissions::PermissionStore>>>,
+    /// The session's AppOps state, shared with `IAppOpsService`.
+    pub appops: Option<std::sync::Arc<std::sync::Mutex<crate::declared::AppOpsState>>>,
     /// uid -> package.
     pub uid_packages: Vec<(i32, String)>,
     /// dex-load notifications (oneway, recorded) as
@@ -2795,6 +2826,13 @@ impl PmsState {
                 granted_permissions: vec!["android.permission.INTERNET".into()],
                 declared_permissions: Vec::new(),
                 installer_package: None,
+                initiating_package: None,
+                package_source: 0,
+                queries_packages: Vec::new(),
+                queries_intents: Vec::new(),
+                queries_providers: Vec::new(),
+                force_queryable: false,
+                version_code_major: 0,
                 apk_path: apk,
                 split_apk_paths: Vec::new(),
                 file_sha256: None,
@@ -2805,6 +2843,7 @@ impl PmsState {
             primary: 0,
             features: FeatureTable::default(),
             runtime_permissions: None,
+            appops: None,
             uid_packages,
             dex_loads: Vec::new(),
             component_settings: Vec::new(),
@@ -2906,6 +2945,7 @@ impl PmsState {
             primary: 0,
             features: FeatureTable::default(),
             runtime_permissions: None,
+            appops: None,
             uid_packages,
             dex_loads: Vec::new(),
             component_settings: Vec::new(),
@@ -2953,6 +2993,7 @@ impl PmsState {
             primary: 0,
             features: FeatureTable::default(),
             runtime_permissions: None,
+            appops: None,
             uid_packages,
             dex_loads: Vec::new(),
             component_settings: Vec::new(),
@@ -3320,10 +3361,67 @@ impl PmsState {
         policy: &acos_apk::AbiPolicy,
         layout: Option<&crate::native_libs::NativeLibLayout>,
     ) -> Result<i32> {
+        self.install_extra_with_splits_layout_replace(
+            path,
+            guest_source_dir,
+            guest_native_lib_dir,
+            splits,
+            policy,
+            layout,
+            false,
+        )
+    }
+
+    /// Install or replace one extra package under the session ABI policy and layout.
+    #[allow(clippy::too_many_arguments)]
+    pub fn install_extra_with_splits_layout_replace(
+        &mut self,
+        path: impl AsRef<Path>,
+        guest_source_dir: Option<&str>,
+        guest_native_lib_dir: Option<&str>,
+        splits: &[(PathBuf, String)],
+        policy: &acos_apk::AbiPolicy,
+        layout: Option<&crate::native_libs::NativeLibLayout>,
+        replace_existing: bool,
+    ) -> Result<i32> {
         let path = path.as_ref();
         let apk = crate::apk_facts::open_shared(path)
             .map_err(|e| ServiceError::Internal(format!("open {}: {e}", path.display())))?;
-        let uid = self.next_uid()?;
+        let manifest_pkg = apk
+            .manifest()
+            .map_err(|e| ServiceError::Internal(format!("manifest {}: {e}", path.display())))?
+            .package;
+        let existing_idx = self
+            .packages
+            .iter()
+            .position(|p| p.package.package_name == manifest_pkg);
+        let (uid, replacing_idx, prev_first_install) = match existing_idx {
+            Some(idx) if replace_existing => {
+                if idx == self.primary {
+                    return Err(pms_bad_request(
+                        "installPackage",
+                        format!("cannot replace primary package {manifest_pkg}"),
+                    ));
+                }
+                let prev = &self.packages[idx];
+                (prev.app.uid, Some(idx), prev.package.first_install_time)
+            }
+            Some(_) => {
+                return Err(pms_bad_request(
+                    "installPackage",
+                    format!("package {manifest_pkg} is already installed in this session"),
+                ));
+            }
+            None => {
+                if self.uid_packages.iter().any(|(_, name)| name == &manifest_pkg) {
+                    return Err(pms_bad_request(
+                        "installPackage",
+                        format!("package {manifest_pkg} is already installed in this session"),
+                    ));
+                }
+                (self.next_uid()?, None, 0)
+            }
+        };
         let mut opened = Vec::with_capacity(splits.len());
         for (p, guest) in splits {
             let split_apk = crate::apk_facts::open_shared(p)
@@ -3345,20 +3443,17 @@ impl PmsState {
         if let Some(layout) = layout {
             record.set_guest_native_layout(layout);
         }
+        let now_ms = crate::intents::now_ms() as i64;
+        record.package.first_install_time = if prev_first_install > 0 {
+            prev_first_install
+        } else {
+            now_ms
+        };
+        record.package.last_update_time = now_ms;
         let package = record.package.package_name.clone();
-        if self
-            .packages
-            .iter()
-            .any(|p| p.package.package_name == package)
-            || self.uid_packages.iter().any(|(_, name)| name == &package)
-        {
-            return Err(pms_bad_request(
-                "installPackage",
-                format!("package {package} is already installed in this session"),
-            ));
-        }
-        if self.uid_packages.iter().any(|(entry_uid, _)| *entry_uid == uid)
-            || self.packages.iter().any(|p| p.app.uid == uid)
+        if replacing_idx.is_none()
+            && (self.uid_packages.iter().any(|(entry_uid, _)| *entry_uid == uid)
+                || self.packages.iter().any(|p| p.app.uid == uid))
         {
             return Err(pms_bad_request(
                 "installPackage",
@@ -3369,15 +3464,17 @@ impl PmsState {
             .declared_permissions
             .iter()
             .any(|declared| declared.name == crate::modules::gms::SEND_PERMISSION);
-        let existing_declares_send = self.packages.iter().any(|p| {
-            p.declared_permissions
-                .iter()
-                .any(|declared| declared.name == crate::modules::gms::SEND_PERMISSION)
+        let existing_declares_send = self.packages.iter().enumerate().any(|(i, p)| {
+            Some(i) != replacing_idx
+                && p.declared_permissions
+                    .iter()
+                    .any(|declared| declared.name == crate::modules::gms::SEND_PERMISSION)
         });
         let existing_synthetic = self
             .packages
             .iter()
-            .any(|p| p.package.package_name == crate::modules::gms::SYNTHETIC_PACKAGE);
+            .enumerate()
+            .any(|(i, p)| Some(i) != replacing_idx && p.package.package_name == crate::modules::gms::SYNTHETIC_PACKAGE);
         if incoming_declares_send && (existing_declares_send || existing_synthetic) {
             return Err(pms_bad_request(
                 "installPackage",
@@ -3450,21 +3547,295 @@ impl PmsState {
         } else {
             None
         };
-        self.uid_packages.push((uid, package));
-        self.packages.push(record);
+        if let Some(idx) = replacing_idx {
+            self.packages[idx] = record;
+        } else {
+            self.uid_packages.push((uid, package));
+            self.packages.push(record);
+        }
         if let (Some(verified), Some(pending)) = (microg_verified, self.microg_pending.as_mut()) {
             pending
                 .verified
                 .retain(|entry| entry.package != verified.package);
             pending.verified.push(verified);
         }
-        // BINDERPID: the uid -> package/grant table the per-uid permission check
-        // reads must learn about the new package at the same moment the uid
-        // table does, or `checkCallingPermission` from that package's process
-        // answers from the wrong app's grants.
         self.try_activate_microg()?;
         self.publish_uid_grants();
         Ok(uid)
+    }
+
+    /// Record install source attribution for an installed package.
+    pub fn set_install_source(
+        &mut self,
+        package: &str,
+        initiating: Option<String>,
+        installer: Option<String>,
+        package_source: i32,
+        force_queryable: bool,
+    ) {
+        if let Some(record) = self
+            .packages
+            .iter_mut()
+            .find(|p| p.package.package_name == package)
+        {
+            record.initiating_package = initiating;
+            record.installer_package = installer;
+            record.package_source = package_source;
+            if force_queryable {
+                record.force_queryable = true;
+            }
+        }
+    }
+
+    /// Grant explicit permissions to an installed package and refresh uid grants.
+    pub fn grant_package_permissions(&mut self, package: &str, perms: &[&str]) -> bool {
+        let Some(record) = self
+            .packages
+            .iter_mut()
+            .find(|p| p.package.package_name == package)
+        else {
+            return false;
+        };
+        for perm in perms {
+            if !record.granted_permissions.iter().any(|p| p == perm) {
+                record.granted_permissions.push((*perm).to_string());
+            }
+        }
+        self.publish_uid_grants();
+        true
+    }
+
+    /// Full 64-bit long version code of an installed package.
+    #[must_use]
+    pub fn long_version_code(&self, package: &str) -> Option<i64> {
+        let record = self.packages.iter().find(|p| p.package.package_name == package)?;
+        Some((i64::from(record.version_code_major) << 32) | (record.package.version_code as u32 as i64))
+    }
+
+    /// Whether `uid` holds `permission`.
+    #[must_use]
+    pub fn has_uid_permission(&self, uid: u32, permission: &str) -> bool {
+        let app_id = uid % 100_000;
+        if matches!(app_id, 0 | 1000) {
+            return true;
+        }
+        if app_id == 2000 && crate::shell_permissions::shell_holds_permission(permission) {
+            return true;
+        }
+        if let Some(store) = self.runtime_permissions.as_ref() {
+            let store = store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if store.check_uid_permission(uid, permission)
+                == crate::permissions::PERMISSION_GRANTED
+            {
+                return true;
+            }
+        }
+        self.packages.iter().any(|record| {
+            record.app.uid as u32 == uid
+                && record.granted_permissions.iter().any(|p| p == permission)
+        })
+    }
+
+    /// Whether `calling_uid` may observe `target_package` under Android 11+ package visibility.
+    #[must_use]
+    pub fn can_query_package(
+        &self,
+        calling_uid: u32,
+        target_package: &str,
+        extra_installer_uid: Option<u32>,
+        extra_force_queryable: bool,
+    ) -> bool {
+        let app_id = calling_uid % 100_000;
+        if matches!(app_id, 0 | 1000 | 2000) {
+            return true;
+        }
+        if extra_installer_uid == Some(calling_uid) || extra_force_queryable {
+            return true;
+        }
+        if self.has_uid_permission(calling_uid, "android.permission.QUERY_ALL_PACKAGES") {
+            return true;
+        }
+        let target = self
+            .packages
+            .iter()
+            .find(|p| p.package.package_name == target_package);
+        if let Some(target_rec) = target {
+            if target_rec.app.uid as u32 == calling_uid || target_rec.force_queryable {
+                return true;
+            }
+        }
+        let caller_records: Vec<&InstalledPackage> = self
+            .packages
+            .iter()
+            .filter(|p| p.app.uid as u32 == calling_uid)
+            .collect();
+        if caller_records.is_empty() {
+            return false;
+        }
+        for caller in &caller_records {
+            if caller.app.target_sdk_version > 0 && caller.app.target_sdk_version < 30 {
+                return true;
+            }
+            if let Some(target_rec) = target {
+                if target_rec.installer_package.as_deref()
+                    == Some(caller.package.package_name.as_str())
+                {
+                    return true;
+                }
+            }
+            if caller.queries_packages.iter().any(|p| p == target_package) {
+                return true;
+            }
+            if let Some(target_rec) = target {
+                if caller.queries_providers.iter().any(|auth| {
+                    target_rec
+                        .providers
+                        .iter()
+                        .any(|prov| prov.exported && prov.authority.split(';').any(|a| a == auth))
+                }) {
+                    return true;
+                }
+                for q_intent in &caller.queries_intents {
+                    if Self::package_matches_query_intent(target_rec, q_intent) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn package_matches_query_intent(
+        target: &InstalledPackage,
+        query: &acos_apk::manifest::IntentFilter,
+    ) -> bool {
+        let all_filters = target
+            .manifest
+            .activities
+            .iter()
+            .filter(|c| c.exported)
+            .flat_map(|c| c.filters.iter())
+            .chain(
+                target
+                    .manifest
+                    .services
+                    .iter()
+                    .filter(|c| c.exported)
+                    .flat_map(|c| c.filters.iter()),
+            )
+            .chain(
+                target
+                    .manifest
+                    .receivers
+                    .iter()
+                    .filter(|c| c.exported)
+                    .flat_map(|c| c.filters.iter()),
+            );
+        for filter in all_filters {
+            let action_ok = query.actions.is_empty()
+                || query
+                    .actions
+                    .iter()
+                    .all(|a| filter.actions.iter().any(|fa| fa == a));
+            let cat_ok = query
+                .categories
+                .iter()
+                .all(|c| filter.categories.iter().any(|fc| fc == c));
+            let data_ok = query.data.is_empty()
+                || query.data.iter().any(|qd| {
+                    let scheme_ok = qd.scheme.as_deref().is_none_or(|s| {
+                        filter.schemes.iter().any(|fs| fs == s)
+                    });
+                    let mime_ok = qd.mime_type.as_deref().is_none_or(|m| {
+                        filter.mime_types.iter().any(|fm| fm == m || fm == "*/*")
+                    });
+                    scheme_ok && mime_ok
+                });
+            if action_ok && cat_ok && data_ok {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// All UIDs allowed to receive a package lifecycle broadcast for `target_package`.
+    #[must_use]
+    pub fn visible_uids_for_package(
+        &self,
+        target_package: &str,
+        extra_installer_uid: Option<u32>,
+        extra_force_queryable: bool,
+    ) -> std::collections::BTreeSet<u32> {
+        let mut out = std::collections::BTreeSet::new();
+        out.insert(0);
+        out.insert(1000);
+        out.insert(2000);
+        if let Some(uid) = extra_installer_uid {
+            out.insert(uid);
+        }
+        for record in &self.packages {
+            let uid = record.app.uid as u32;
+            if self.can_query_package(
+                uid,
+                target_package,
+                extra_installer_uid,
+                extra_force_queryable,
+            ) {
+                out.insert(uid);
+            }
+        }
+        out
+    }
+
+    /// `ComputerEngine.canRequestPackageInstalls`.
+    pub fn can_request_package_installs(&self, package: &str, calling_uid: u32) -> Result<bool> {
+        let record = self
+            .packages
+            .iter()
+            .find(|p| p.package.package_name == package);
+        let Some(record) = record else {
+            return Ok(false);
+        };
+        let pkg_uid = record.app.uid as u32;
+        if calling_uid != pkg_uid && !matches!(calling_uid % 100_000, 0 | 1000) {
+            return Err(ServiceError::android(
+                crate::exception::EX_SECURITY,
+                format!("Caller uid {calling_uid} does not own package {package}"),
+            ));
+        }
+        if record.app.target_sdk_version > 0 && record.app.target_sdk_version < 26 {
+            return Ok(false);
+        }
+        if self.has_uid_permission(pkg_uid, "android.permission.INSTALL_PACKAGES") {
+            return Ok(true);
+        }
+        let declared = record
+            .package
+            .requested_permissions
+            .iter()
+            .any(|p| p == "android.permission.REQUEST_INSTALL_PACKAGES");
+        if !declared {
+            return Ok(false);
+        }
+        let Some(appops) = self.appops.as_ref() else {
+            return Ok(false);
+        };
+        let appops_guard = appops
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let perm_guard = self
+            .runtime_permissions
+            .as_ref()
+            .map(|p| p.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let mode = appops_guard.op_mode(
+            66,
+            record.app.uid,
+            package,
+            perm_guard.as_deref(),
+        );
+        Ok(mode == crate::declared::MODE_ALLOWED)
     }
 
     /// Refuse a synthetic install when its package or uid collides, another
@@ -4411,6 +4782,7 @@ impl PmsService {
         can ask.
         */
         state.runtime_permissions = guard.runtime_permissions.clone();
+        state.appops = guard.appops.clone();
         // S3: so does the session's probe counter (`gms_probed`).
         state.prompts = guard.prompts.clone();
         state.microg_pending = guard.microg_pending.clone();
@@ -5705,7 +6077,30 @@ impl ServiceObject for PmsService {
                 vec![Value::TypedObject(parcelable::parceled_list_of(items))]
             }
             "isAutoRevokeWhitelisted" => vec![Value::Bool(false)],
-            "canRequestPackageInstalls" => vec![Value::Bool(false)],
+            "canRequestPackageInstalls" => {
+                let package = args.first().and_then(Value::as_str).unwrap_or_default();
+                let caller_uid = acos_parcel::calling_uid();
+                let allowed = state.can_request_package_installs(package, caller_uid)?;
+                vec![Value::Bool(allowed)]
+            }
+            "canPackageQuery" => {
+                let source_pkg = args.first().and_then(Value::as_str).unwrap_or_default();
+                let source_uid = state
+                    .packages
+                    .iter()
+                    .find(|p| p.package.package_name == source_pkg)
+                    .map(|p| p.app.uid as u32)
+                    .unwrap_or_else(acos_parcel::calling_uid);
+                let targets = match args.get(1) {
+                    Some(Value::StringArray(Some(list))) => list.as_slice(),
+                    _ => &[],
+                };
+                let results: Vec<bool> = targets
+                    .iter()
+                    .map(|t| state.can_query_package(source_uid, t, None, false))
+                    .collect();
+                vec![Value::BoolArray(Some(results))]
+            }
             // `checkSignatures(String, String, int) -> int`
             // (`ComputerEngine.checkSignatures`): `SIGNATURE_UNKNOWN_PACKAGE`
             // when either name is not an installed package, else the
@@ -5774,17 +6169,28 @@ impl ServiceObject for PmsService {
             "getPermissionControllerPackageName" => {
                 vec![Value::Str(Some("com.android.permissioncontroller".into()))]
             }
-            "getInstallSourceInfo" => vec![Value::TypedObject(crate::value::Parcelable::ordered(
-                "android.content.pm.InstallSourceInfo",
-                vec![
-                    Value::Str(None),
-                    Value::NamedParcelable(crate::value::Parcelable::Null),
-                    Value::Str(None),
-                    Value::Str(None),
-                    Value::Str8(None),
-                    Value::Int(0),
-                ],
-            ))],
+            "getInstallSourceInfo" => {
+                let package = args.first().and_then(Value::as_str);
+                let (initiating, installing, source) = match Self::lookup(&state, package) {
+                    Ok(record) => (
+                        record.initiating_package.clone(),
+                        record.installer_package.clone(),
+                        record.package_source,
+                    ),
+                    _ => (None, None, 0),
+                };
+                vec![Value::TypedObject(crate::value::Parcelable::ordered(
+                    "android.content.pm.InstallSourceInfo",
+                    vec![
+                        Value::Str(initiating),
+                        Value::NamedParcelable(crate::value::Parcelable::Null),
+                        Value::Str(None),
+                        Value::Str(installing),
+                        Value::Str8(None),
+                        Value::Int(source),
+                    ],
+                ))]
+            }
             "queryIntentContentProviders" => {
                 vec![Value::TypedObject(parcelable::parceled_list_of(Vec::new()))]
             }

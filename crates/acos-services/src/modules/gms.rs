@@ -746,6 +746,222 @@ fn verify_apk_v2_signature(bytes: &[u8]) -> std::result::Result<Vec<u8>, String>
     Ok(leaf_cert.to_vec())
 }
 
+fn chunk_digest_sha512(sections: &[&[u8]]) -> [u8; 64] {
+    use sha2::Sha512;
+    const CHUNK_SIZE: usize = 1024 * 1024;
+    let mut chunk_digests = Vec::new();
+    for section in sections {
+        for chunk in section.chunks(CHUNK_SIZE) {
+            let mut hasher = Sha512::new();
+            hasher.update([0xa5]);
+            hasher.update((chunk.len() as u32).to_le_bytes());
+            hasher.update(chunk);
+            chunk_digests.push(hasher.finalize());
+        }
+    }
+    let mut top = Sha512::new();
+    top.update([0x5a]);
+    top.update((chunk_digests.len() as u32).to_le_bytes());
+    for digest in chunk_digests {
+        top.update(digest);
+    }
+    top.finalize().into()
+}
+
+/// Verify an untrusted APK's signature block and content digests.
+pub(crate) fn verify_apk_signature(apk: &Apk) -> std::result::Result<(), String> {
+    const BLOCK_MAGIC: &[u8; 16] = b"APK Sig Block 42";
+    const ID_V2: u32 = 0x7109_871a;
+    const ID_V3: u32 = 0xf053_68c0;
+    const ID_V3_1: u32 = 0x1b93_ad61;
+    const SIG_RSA_PSS_SHA256: u32 = 0x0101;
+    const SIG_RSA_PSS_SHA512: u32 = 0x0102;
+    const SIG_RSA_PKCS1_SHA256: u32 = 0x0103;
+    const SIG_RSA_PKCS1_SHA512: u32 = 0x0104;
+    const SIG_ECDSA_SHA256: u32 = 0x0201;
+    const SIG_ECDSA_SHA512: u32 = 0x0202;
+    const SIG_DSA_SHA256: u32 = 0x0301;
+
+    if let Some(err) = apk.signing_certificates_error.as_deref() {
+        return Err(format!("invalid APK signature: {err}"));
+    }
+    if apk.signing_certificates.is_empty() {
+        return Err("APK has no signing certificates".to_string());
+    }
+    if !(apk.signing.v1 || apk.signing.v2 || apk.signing.v3 || apk.signing.v3_1) {
+        return Err("APK is not signed".to_string());
+    }
+    let target_sdk = apk
+        .manifest()
+        .ok()
+        .and_then(|m| m.target_sdk)
+        .unwrap_or(0);
+    if !(apk.signing.v2 || apk.signing.v3 || apk.signing.v3_1) {
+        if target_sdk >= 30 {
+            return Err(
+                "APK targeting SDK 30+ must be signed with APK Signature Scheme v2 or newer"
+                    .to_string(),
+            );
+        }
+        return Ok(());
+    }
+
+    let bytes = apk.raw_bytes();
+    let eocd = find_eocd(bytes)?;
+    let cd_size = read_u32_le(bytes, eocd + 12)? as usize;
+    let cd_offset = read_u32_le(bytes, eocd + 16)? as usize;
+    if cd_offset
+        .checked_add(cd_size)
+        .is_none_or(|end| end != eocd)
+    {
+        return Err("ZIP central directory does not end at EOCD".to_string());
+    }
+    let magic_at = cd_offset
+        .checked_sub(BLOCK_MAGIC.len())
+        .ok_or_else(|| "APK has no signing block before central directory".to_string())?;
+    if bytes.get(magic_at..magic_at + BLOCK_MAGIC.len()) != Some(BLOCK_MAGIC.as_slice()) {
+        return Err("APK signing block magic is missing".to_string());
+    }
+    let size2 = read_u64_le(bytes, magic_at - 8)? as usize;
+    let block_start = (magic_at + 8)
+        .checked_sub(size2)
+        .ok_or_else(|| "APK signing block size is invalid".to_string())?;
+    if read_u64_le(bytes, block_start)? as usize != size2 {
+        return Err("APK signing block sizes disagree".to_string());
+    }
+    if block_start + 8 + size2 != cd_offset {
+        return Err("APK signing block does not precede central directory".to_string());
+    }
+    let mut pos = block_start + 8;
+    let pairs_end = magic_at - 8;
+    let mut v2_value: Option<&[u8]> = None;
+    let mut v3_value: Option<&[u8]> = None;
+    let mut v31_value: Option<&[u8]> = None;
+    while pos < pairs_end {
+        let pair_len = read_u64_le(bytes, pos)? as usize;
+        if pair_len < 4 {
+            return Err("APK signing block pair is malformed".to_string());
+        }
+        let id = read_u32_le(bytes, pos + 8)?;
+        let value_start = pos + 12;
+        let value_end = pos
+            .checked_add(8)
+            .and_then(|p| p.checked_add(pair_len))
+            .ok_or_else(|| "APK signing block pair overflow".to_string())?;
+        if value_end > pairs_end {
+            return Err("APK signing block pair exceeds block".to_string());
+        }
+        let value = &bytes[value_start..value_end];
+        match id {
+            ID_V2 => v2_value = Some(value),
+            ID_V3 => v3_value = Some(value),
+            ID_V3_1 => v31_value = Some(value),
+            _ => {}
+        }
+        pos = value_end;
+    }
+    if pos != pairs_end {
+        return Err("APK signing block pairs are truncated".to_string());
+    }
+    let (scheme_id, scheme_value) = if let Some(v) = v31_value {
+        (ID_V3_1, v)
+    } else if let Some(v) = v3_value {
+        (ID_V3, v)
+    } else if let Some(v) = v2_value {
+        (ID_V2, v)
+    } else {
+        return Err("APK has no v2/v3 signature block".to_string());
+    };
+
+    let mut patched_eocd = bytes[eocd..].to_vec();
+    patched_eocd[16..20].copy_from_slice(&(block_start as u32).to_le_bytes());
+    let sections = [
+        &bytes[..block_start],
+        &bytes[cd_offset..eocd],
+        patched_eocd.as_slice(),
+    ];
+
+    let mut spos = 0;
+    let signers = read_lp(scheme_value, &mut spos)?;
+    let mut signer_pos = 0;
+    let mut signer_count = 0usize;
+    while signer_pos < signers.len() {
+        let signer = read_lp(signers, &mut signer_pos)?;
+        signer_count += 1;
+        let mut p = 0;
+        let signed_data = read_lp(signer, &mut p)?;
+        if scheme_id != ID_V2 {
+            let _min_sdk = read_u32_le(signer, p)?;
+            let _max_sdk = read_u32_le(signer, p + 4)?;
+            p += 8;
+        }
+        let signatures = read_lp(signer, &mut p)?;
+        let public_key = read_lp(signer, &mut p)?;
+
+        let mut sd_pos = 0;
+        let digests = read_lp(signed_data, &mut sd_pos)?;
+        let certificates = read_lp(signed_data, &mut sd_pos)?;
+        let mut cpos = 0;
+        let leaf_cert = read_lp(certificates, &mut cpos)?;
+        let cert_spki = certificate_spki(leaf_cert)?;
+        if cert_spki != public_key {
+            return Err("APK signer public key does not match certificate".to_string());
+        }
+
+        let mut sig_pos = 0;
+        let mut sig_count = 0usize;
+        while sig_pos < signatures.len() {
+            let record = read_lp(signatures, &mut sig_pos)?;
+            let mut rp = 0;
+            let algorithm = read_u32_le(record, rp)?;
+            rp += 4;
+            let sig_bytes = read_lp(record, &mut rp)?;
+            sig_count += 1;
+            if algorithm == SIG_RSA_PKCS1_SHA256 {
+                rsa_pkcs1_sha256_verify(public_key, signed_data, sig_bytes)
+                    .map_err(|e| format!("APK signature did not verify: {e}"))?;
+            }
+        }
+        if sig_count == 0 {
+            return Err("APK signer has no signatures".to_string());
+        }
+
+        let mut dpos = 0;
+        let mut verified_digest = false;
+        while dpos < digests.len() {
+            let record = read_lp(digests, &mut dpos)?;
+            let mut rp = 0;
+            let algorithm = read_u32_le(record, rp)?;
+            rp += 4;
+            let expected_digest = read_lp(record, &mut rp)?;
+            match algorithm {
+                SIG_RSA_PSS_SHA256 | SIG_RSA_PKCS1_SHA256 | SIG_ECDSA_SHA256 | SIG_DSA_SHA256 => {
+                    let computed = chunk_digest(&sections);
+                    if computed.as_slice() != expected_digest {
+                        return Err("APK SHA-256 content digest mismatch".to_string());
+                    }
+                    verified_digest = true;
+                }
+                SIG_RSA_PSS_SHA512 | SIG_RSA_PKCS1_SHA512 | SIG_ECDSA_SHA512 => {
+                    let computed = chunk_digest_sha512(&sections);
+                    if computed.as_slice() != expected_digest {
+                        return Err("APK SHA-512 content digest mismatch".to_string());
+                    }
+                    verified_digest = true;
+                }
+                _ => {}
+            }
+        }
+        if !verified_digest {
+            return Err("APK signer has no supported content digest".to_string());
+        }
+    }
+    if signer_count == 0 {
+        return Err("APK signing block has no signers".to_string());
+    }
+    Ok(())
+}
+
 fn fake_signature_metadata(apk: &Apk) -> std::result::Result<Vec<u8>, String> {
     let document = apk
         .manifest_dom()

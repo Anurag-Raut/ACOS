@@ -404,6 +404,18 @@ pub struct Manifest {
     /// Every `<instrumentation>` of the package, in manifest order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub instrumentations: Vec<Instrumentation>,
+    /// `<queries><package android:name="..."/>` declarations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queries_packages: Vec<String>,
+    /// `<queries><intent>...</intent>` declarations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queries_intents: Vec<IntentFilter>,
+    /// `<queries><provider android:authorities="..."/>` declarations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queries_providers: Vec<String>,
+    /// `android:forceQueryable` on `<application>`.
+    #[serde(default)]
+    pub force_queryable: bool,
 }
 
 /// One `<instrumentation>` declaration (`ParsedInstrumentationUtils`).
@@ -569,6 +581,10 @@ impl Manifest {
         let mut permissions = Vec::new();
         let mut protected_broadcasts = Vec::new();
         let mut instrumentations = Vec::new();
+        let mut queries_packages = Vec::new();
+        let mut queries_intents = Vec::new();
+        let mut queries_providers = Vec::new();
+        let mut force_queryable = false;
         let mut application = ApplicationInfo::default();
         let mut supports_screens = SupportsScreens::default();
 
@@ -637,9 +653,34 @@ impl Manifest {
                         });
                     }
                 }
+                "queries" => {
+                    for q in &child.children {
+                        match q.name.as_str() {
+                            "package" => {
+                                if let Some(name) = attr_string(q, "name").filter(|n| !n.is_empty())
+                                {
+                                    queries_packages.push(name);
+                                }
+                            }
+                            "intent" => {
+                                queries_intents.push(parse_intent_filter(q, res));
+                            }
+                            "provider" => {
+                                if let Some(auths) = attr_string(q, "authorities") {
+                                    for a in auths.split(';').filter(|s| !s.is_empty()) {
+                                        queries_providers.push(a.to_string());
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 "supports-screens" => parse_supports_screens(child, &mut supports_screens),
                 "application" => {
                     application = parse_application(child, &package, res);
+                    force_queryable =
+                        bool_attr_resolved(child, "forceQueryable", res).unwrap_or(false);
                     for lib in child.children_named("uses-library") {
                         if let Some(name) = attr_string(lib, "name") {
                             let required = bool_attr_resolved(lib, "required", res)
@@ -704,6 +745,10 @@ impl Manifest {
             receivers,
             providers,
             instrumentations,
+            queries_packages,
+            queries_intents,
+            queries_providers,
+            force_queryable,
         })
     }
 

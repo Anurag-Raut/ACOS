@@ -912,6 +912,18 @@ impl AppOpsState {
     fn legacy_granted(&self, permission: &str) -> bool {
         self.granted_permissions.iter().any(|p| p == permission)
     }
+
+    /// Resolve the effective `AppOpsManager.MODE_*` for `(code, uid, package)`.
+    #[must_use]
+    pub fn op_mode(
+        &self,
+        code: i32,
+        uid: i32,
+        package: &str,
+        store: Option<&crate::permissions::PermissionStore>,
+    ) -> i32 {
+        mode_for_with_state(self, code, uid, package, store)
+    }
 }
 
 fn mode_for_with_state(

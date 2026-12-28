@@ -6688,6 +6688,11 @@ impl AmsState {
                     .package(&component.package)
                     .and_then(|record| u32::try_from(record.uid).ok())
                     .unwrap_or(0);
+                if let Some(allowed) = options.allowed_uids {
+                    if !allowed.contains(&owner_uid) {
+                        continue;
+                    }
+                }
                 targets.push((
                     priority,
                     OrderedReceiverTarget::Manifest(PendingManifestReceiver {
@@ -6736,6 +6741,11 @@ impl AmsState {
                     permission: None,
                 });
                 continue;
+            }
+            if let Some(allowed) = options.allowed_uids {
+                if !allowed.contains(&receiver.uid) {
+                    continue;
+                }
             }
             if self.skip_dynamic_receiver(&receiver, sender, action, options.required_permissions) {
                 continue;
@@ -7725,6 +7735,8 @@ pub struct BroadcastOptions<'a> {
     pub required_permissions: &'a [String],
     /// `resultExtras` (`broadcastIntent`'s initial result extras).
     pub result_extras: Option<&'a Bundle>,
+    /// Optional package-visibility allowlist of receiver UIDs.
+    pub allowed_uids: Option<&'a std::collections::BTreeSet<u32>>,
 }
 
 /// Protected actions ACOS itself sends, refused for a guest sender even when
