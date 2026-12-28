@@ -800,7 +800,8 @@ impl Conn {
             // [`Conn::dispatch_render`]; the fair gate
             // ([`crate::fair::FrameGate`]) bounds the per-view engine work.
             if msg["op"].as_str() == Some("render") {
-                self.dispatch_render(msg);
+                let view = self.view_for_frame_order(&msg);
+                self.dispatch_render(msg, view);
                 return;
             }
             if work.send(msg).is_err() {
@@ -828,7 +829,21 @@ impl Conn {
     /// views a guest can name, and a guest that floods `render` after its views
     /// are gone gets a structured `FRAME_FAILED` instead of an unbounded thread
     /// spawn.
-    fn dispatch_render(self: &Arc<Self>, msg: Value) {
+    /// Claim this render op in the view's order before it is spawned, so a
+    /// navigation dispatched after it waits for that frame first.
+    fn view_for_frame_order(&self, msg: &Value) -> Option<Arc<crate::view::View>> {
+        let id = msg["view"].as_i64()?;
+        let session = self.session.lock().ok().and_then(|g| g.clone())?;
+        let view = session.view(id)?;
+        view.note_render_queued();
+        Some(view)
+    }
+
+    fn dispatch_render(
+        self: &Arc<Self>,
+        msg: Value,
+        view: Option<Arc<crate::view::View>>,
+    ) {
         let limit = self.broker.config().max_views * 2 + 4;
         let in_flight = self.frame_pulls.fetch_add(1, Ordering::SeqCst) + 1;
         if in_flight > limit {
@@ -851,6 +866,9 @@ impl Conn {
             .name(format!("wv-frame-{}", in_flight))
             .spawn(move || {
                 conn.dispatch(msg);
+                if let Some(view) = view {
+                    view.note_render_done();
+                }
                 conn.frame_pulls.fetch_sub(1, Ordering::SeqCst);
             });
         if spawned.is_err() {

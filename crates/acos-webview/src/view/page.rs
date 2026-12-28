@@ -731,6 +731,7 @@ impl View {
             self.forget_document(url);
             return self.load_url(url);
         }
+        self.wait_prior_renders();
         let ticket = self.reserve_navigation_ticket();
         let wait = self.run_navigation_ticket(ticket, || {
             self.forget_document(url);
@@ -777,6 +778,7 @@ impl View {
             document: Some(Document { mime, body }),
             ..MainRequest::default()
         };
+        self.wait_prior_renders();
         let ticket = self.reserve_navigation_ticket();
         let wait = self.run_navigation_ticket(ticket, || {
             self.arm_main_request(base, request)?;

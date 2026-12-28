@@ -3982,6 +3982,12 @@ pub struct View {
     /// empties every session's view map (`results/handoff/WVTAIL/evidence/`). The
     /// next attempt therefore drains it first and keeps its pixels.
     pending_frame: Mutex<Option<PendingReply>>,
+    /// Render ops received from the guest and render ops finished, so a
+    /// navigation waits for earlier frame pulls first: the pinned engine
+    /// stalls a `Fetch.requestPaused` by ~20 s when the first `beginFrame`
+    /// of a view overlaps the start of a navigation.
+    render_ops: Mutex<(u64, u64)>,
+    render_ops_cv: Condvar,
     /// A cheap main-thread answer used to tell a responsive page from one busy
     /// in script before asking the shared engine for a frame ([`View::await_frame_probe`]).
     frame_probe: Mutex<Option<PendingReply>>,
@@ -4128,6 +4134,8 @@ impl View {
             popups: Mutex::new(PopupCorrelator::new()),
             frames: Frames::default(),
             pending_frame: Mutex::new(None),
+            render_ops: Mutex::new((0, 0)),
+            render_ops_cv: Condvar::new(),
             frame_probe: Mutex::new(None),
             screencast_started: AtomicBool::new(false),
             cookies_blocked: AtomicBool::new(false),
@@ -4368,6 +4376,8 @@ impl View {
             popups: Mutex::new(PopupCorrelator::new()),
             frames: Frames::default(),
             pending_frame: Mutex::new(None),
+            render_ops: Mutex::new((0, 0)),
+            render_ops_cv: Condvar::new(),
             frame_probe: Mutex::new(None),
             screencast_started: AtomicBool::new(false),
             cookies_blocked: AtomicBool::new(false),
@@ -5268,6 +5278,7 @@ impl View {
     }
 
     pub(crate) fn load_url_with_ticket(&self, url: &str, ticket: u64) -> Result<LoadOutcome> {
+        self.wait_prior_renders();
         let wait = self.run_navigation_ticket(ticket, || self.begin_navigation(url, None))?;
         self.finish_navigation(wait)
     }
@@ -5383,6 +5394,7 @@ impl View {
         encoding: &str,
         base_url: Option<&str>,
     ) -> Result<Value> {
+        self.wait_prior_renders();
         let inject_base = base_url.filter(|base| {
             !base.is_empty()
                 && !base.to_ascii_lowercase().starts_with("data:")
@@ -6652,6 +6664,34 @@ impl View {
     /// frame in flight per view — see [`crate::fair`]. A guest `render` is a
     /// pull-priority pull; the frames the input path needs use
     /// [`Self::render_input`].
+    pub(crate) fn note_render_queued(&self) {
+        let mut g = self.render_ops.lock().expect("render ops");
+        g.0 += 1;
+    }
+
+    pub(crate) fn note_render_done(&self) {
+        let mut g = self.render_ops.lock().expect("render ops");
+        g.1 += 1;
+        self.render_ops_cv.notify_all();
+    }
+
+    fn wait_prior_renders(&self) {
+        let deadline = Instant::now() + self.browser.frame_timeout;
+        let mut g = self.render_ops.lock().expect("render ops");
+        let target = g.0;
+        while g.1 < target {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let (next, _) = self
+                .render_ops_cv
+                .wait_timeout(g, left)
+                .expect("render ops wait");
+            g = next;
+        }
+    }
+
     pub fn render(&self, format: &str, timeout: Duration) -> Result<Arc<FrameData>> {
         self.render_with(format, timeout, FramePriority::Pull)
     }
