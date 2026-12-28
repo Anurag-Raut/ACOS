@@ -536,8 +536,17 @@ pub fn read_op(parcel: &mut Parcel, op: &WireOp) -> Result<Value> {
             if n < 0 {
                 Value::BooleanArray(None)
             } else {
-                let mut out = Vec::with_capacity((n as usize).min(1024));
-                for _ in 0..n {
+                let len = n as usize;
+                if len.checked_mul(4).is_none_or(|bytes| bytes > parcel.data_avail()) {
+                    return Err(acos_parcel::ParcelError::Underflow {
+                        needed: len.saturating_mul(4),
+                        at: parcel.data_position(),
+                        available: parcel.data_avail(),
+                    }
+                    .into());
+                }
+                let mut out = Vec::with_capacity(len);
+                for _ in 0..len {
                     out.push(parcel.read_int32()? != 0);
                 }
                 Value::BooleanArray(Some(out))

@@ -2517,6 +2517,7 @@ impl ServiceObject for InputService {
                 Vec::new()
             }
             "hasKeys" => {
+                const MAX_HAS_KEYS_LEN: i32 = 1024;
                 let device_id = args.first().and_then(Value::as_int).unwrap_or(0);
                 let source_mask = args.get(1).and_then(Value::as_int).unwrap_or(-1);
                 let key_codes = match args.get(2) {
@@ -2524,6 +2525,12 @@ impl ServiceObject for InputService {
                     _ => &[],
                 };
                 let out_len = args.get(3).and_then(Value::as_int).unwrap_or(-1);
+                if out_len > MAX_HAS_KEYS_LEN {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        "keyExists length exceeds maximum",
+                    ));
+                }
                 if out_len < 0 {
                     vec![Value::Bool(false), Value::BooleanArray(None)]
                 } else {
@@ -5442,6 +5449,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(loc_decoded, vec![Value::Int(29)]);
+
+        let mut bad_req = crate::codec::build_request(
+            "android.hardware.input.IInputManager",
+            &method,
+            &[
+                Value::Int(-2),
+                Value::Int(-1),
+                Value::IntArray(Some(vec![29])),
+                Value::Int(i32::MAX),
+            ],
+        )
+        .unwrap();
+        bad_req.set_data_position(0);
+        let mut bad_reply = acos_parcel::Parcel::new();
+        let err = host
+            .transact(binder, method.code, &mut bad_req, &mut bad_reply, 0)
+            .expect_err("oversized out_len must be refused");
+        assert_eq!(err.code(), "SERVICE_ANDROID_EXCEPTION");
     }
 
     #[test]
