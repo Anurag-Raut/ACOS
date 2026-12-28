@@ -1006,22 +1006,15 @@ fn wm(shell: &mut Shell<'_>, args: &[&str]) -> Output {
         ["get-ignore-orientation-request"]
         | ["get-ignore-orientation-request", "-d", "0"]
         | ["get-ignore-orientation-request", "--display", "0"] => {
-            let ignored = shell.device.state().ignore_orientation_request;
-            Ok(Output::ok(format!(
-                "ignoreOrientationRequest {ignored} for displayId=0\n"
-            )))
+            Ok(Output::ok("ignoreOrientationRequest false for displayId=0\n"))
         }
         ["set-ignore-orientation-request", value]
         | ["set-ignore-orientation-request", "-d", "0", value]
         | ["set-ignore-orientation-request", "--display", "0", value] => match *value {
-            "true" | "1" => {
-                shell.device.state().ignore_orientation_request = true;
-                Ok(Output::default())
-            }
-            "false" | "0" => {
-                shell.device.state().ignore_orientation_request = false;
-                Ok(Output::default())
-            }
+            "false" | "0" => Ok(Output::default()),
+            "true" | "1" => Err(
+                "acos: ignore-orientation-request=true is not supported on this display".into(),
+            ),
             _ => Err(format!("Error: bad boolean {value}")),
         },
         ["dismiss-keyguard"] => Ok(Output::default()),
