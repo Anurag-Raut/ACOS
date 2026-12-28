@@ -45,6 +45,8 @@ animations: off
 expectation: pass
 budgets: {memory_mib: 4096, wall_ms: 240000}
 services:
+  - id: network
+    profile: "off"
   - id: accessibility
     profile: real
     config:
