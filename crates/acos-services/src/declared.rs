@@ -48,7 +48,7 @@
 //! * `IConnectivityManager` lives in [`crate::connectivity`] (NET1): the
 //!   default-network state machine and the `NetworkCallback` protocol.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use acos_aidl::MethodInfo;
@@ -2566,6 +2566,15 @@ pub struct StoredNotificationChannelGroup {
     pub payload: crate::value::Parcelable,
 }
 
+const MAX_PACKAGE_TOASTS: usize = 5;
+const SHORT_TOAST_MS: i64 = 2000;
+const LONG_TOAST_MS: i64 = 3500;
+const TOAST_RATE_LIMITS: [(usize, u64); 3] = [(3, 20_000), (5, 42_000), (6, 68_000)];
+const POST_NOTIFICATIONS: &str = "android.permission.POST_NOTIFICATIONS";
+const UNLIMITED_TOASTS: &str = "android.permission.UNLIMITED_TOASTS";
+const MANAGE_TOAST_RATE_LIMITING: &str = "android.permission.MANAGE_TOAST_RATE_LIMITING";
+const CHANGE_BACKGROUND_CUSTOM_TOAST_BLOCK_MIN_SDK: i32 = 30;
+
 #[derive(Debug, Clone)]
 enum ToastCallbackKind {
     Text(Option<BinderId>),
@@ -2574,10 +2583,129 @@ enum ToastCallbackKind {
 
 #[derive(Debug, Clone)]
 struct QueuedToast {
+    package: String,
+    uid: u32,
     token: BinderId,
     kind: ToastCallbackKind,
+    raw_duration: i32,
     duration_ms: i64,
+    text: String,
+    is_text: bool,
+    is_system: bool,
+    is_app_rendered: bool,
+    target_sdk: i32,
     hide_at: Option<std::time::Instant>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ToastDeps {
+    permissions: Option<Arc<Mutex<crate::permissions::PermissionStore>>>,
+    atms: Option<Arc<Mutex<crate::atms::AtmsState>>>,
+    a11y: Option<Arc<Mutex<crate::misc::A11yState>>>,
+    pms: Option<Arc<Mutex<crate::pms::PmsState>>>,
+}
+
+impl ToastDeps {
+    fn target_sdk(&self, package: &str) -> i32 {
+        self.pms
+            .as_ref()
+            .and_then(|pms| {
+                pms.lock()
+                    .ok()
+                    .and_then(|state| state.lookup(Some(package)).map(|r| r.app.target_sdk))
+            })
+            .unwrap_or(34)
+    }
+
+    fn notifications_enabled(&self, package: &str, uid: u32) -> bool {
+        if self.target_sdk(package) < 33 {
+            return true;
+        }
+        let Some(permissions) = &self.permissions else {
+            return true;
+        };
+        let permissions = permissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        permissions.check_uid_permission(uid, POST_NOTIFICATIONS)
+            == crate::permissions::PERMISSION_GRANTED
+    }
+
+    fn app_is_foreground(&self, uid: u32) -> bool {
+        match &self.atms {
+            Some(atms) => atms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_uid_foreground(uid),
+            None => true,
+        }
+    }
+
+    fn package_in_foreground_for_toast(&self, uid: u32) -> bool {
+        match &self.atms {
+            Some(atms) => atms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .has_resumed_activity(uid),
+            None => true,
+        }
+    }
+
+    fn exempt_from_rate_limiting(&self, package: &str, uid: u32) -> bool {
+        if self.permissions.is_none() && self.pms.is_none() {
+            return true;
+        }
+        if let Some(permissions) = &self.permissions {
+            let permissions = permissions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if permissions.check_uid_permission(uid, UNLIMITED_TOASTS)
+                == crate::permissions::PERMISSION_GRANTED
+            {
+                return true;
+            }
+        }
+        if let Some(pms) = &self.pms {
+            let pms = pms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if pms.check_permission_for(Some(package), UNLIMITED_TOASTS)
+                == crate::permissions::PERMISSION_GRANTED
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn toast_a11y_deliveries(&self, package: &str, text: &str) -> Vec<crate::host::PendingDelivery> {
+        let Some(a11y) = &self.a11y else {
+            return Vec::new();
+        };
+        let mut state = a11y
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.flags() & 1 == 0 {
+            return Vec::new();
+        }
+        let verdict = crate::a11y_event::relay_toast(
+            &mut state,
+            package,
+            text,
+            crate::misc::A11yState::uptime_ms(),
+        );
+        verdict.delivery.into_iter().chain(verdict.automation).collect()
+    }
+
+    fn non_interactive_timeout_ms(&self) -> u32 {
+        let Some(a11y) = &self.a11y else {
+            return 0;
+        };
+        let state = a11y
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (state.ui_timeout_packed() & 0xffff_ffff) as u32
+    }
 }
 
 /// `INotificationManager` state: recording only, nothing is ever posted.
@@ -2602,6 +2730,46 @@ pub struct NotificationState {
     pub cancelled_toasts: Vec<String>,
     toast_queue: std::collections::VecDeque<QueuedToast>,
     toast_deliveries: Vec<crate::host::PendingDelivery>,
+    toast_deps: ToastDeps,
+    is_current_toast_shown: bool,
+    toast_rate_events: BTreeMap<(i32, String), Vec<std::time::Instant>>,
+    toast_rate_limiting_disabled_uids: BTreeSet<u32>,
+}
+
+/// Attach the session state the toast checks read (permissions, activities,
+/// accessibility and package targetSdk).
+#[must_use]
+pub fn notification_state_with_toast_dependencies(
+    permissions: Arc<Mutex<crate::permissions::PermissionStore>>,
+    atms: Arc<Mutex<crate::atms::AtmsState>>,
+    a11y: Arc<Mutex<crate::misc::A11yState>>,
+    pms: Arc<Mutex<crate::pms::PmsState>>,
+) -> NotificationState {
+    NotificationState {
+        toast_deps: ToastDeps {
+            permissions: Some(permissions),
+            atms: Some(atms),
+            a11y: Some(a11y),
+            pms: Some(pms),
+        },
+        ..NotificationState::default()
+    }
+}
+
+fn is_system_toast_caller(uid: u32, package: &str) -> bool {
+    let app_id = uid % 100_000;
+    app_id == 0
+        || app_id == 1000
+        || package == "android"
+        || package == "com.android.systemui"
+}
+
+fn toast_duration_ms(raw: i32) -> i64 {
+    match raw.max(0) {
+        0 => SHORT_TOAST_MS,
+        1 => LONG_TOAST_MS,
+        ms => i64::from(ms),
+    }
 }
 
 impl NotificationState {
@@ -2612,7 +2780,7 @@ impl NotificationState {
         match toast.kind {
             ToastCallbackKind::Text(Some(cb)) => {
                 let mut data = acos_parcel::Parcel::new();
-                data.write_interface_token("android.app.ITransientNotificationCallback");
+                let _ = data.write_interface_token("android.app.ITransientNotificationCallback");
                 deliveries.push(crate::host::PendingDelivery {
                     target: cb,
                     interface: "android.app.ITransientNotificationCallback".into(),
@@ -2624,7 +2792,7 @@ impl NotificationState {
             ToastCallbackKind::Text(None) => {}
             ToastCallbackKind::Custom(cb) => {
                 let mut data = acos_parcel::Parcel::new();
-                data.write_interface_token("android.app.ITransientNotification");
+                let _ = data.write_interface_token("android.app.ITransientNotification");
                 data.write_strong_binder(toast.token);
                 deliveries.push(crate::host::PendingDelivery {
                     target: cb,
@@ -2644,7 +2812,7 @@ impl NotificationState {
         match toast.kind {
             ToastCallbackKind::Text(Some(cb)) => {
                 let mut data = acos_parcel::Parcel::new();
-                data.write_interface_token("android.app.ITransientNotificationCallback");
+                let _ = data.write_interface_token("android.app.ITransientNotificationCallback");
                 deliveries.push(crate::host::PendingDelivery {
                     target: cb,
                     interface: "android.app.ITransientNotificationCallback".into(),
@@ -2656,7 +2824,7 @@ impl NotificationState {
             ToastCallbackKind::Text(None) => {}
             ToastCallbackKind::Custom(cb) => {
                 let mut data = acos_parcel::Parcel::new();
-                data.write_interface_token("android.app.ITransientNotification");
+                let _ = data.write_interface_token("android.app.ITransientNotification");
                 deliveries.push(crate::host::PendingDelivery {
                     target: cb,
                     interface: "android.app.ITransientNotification".into(),
@@ -2668,34 +2836,173 @@ impl NotificationState {
         }
     }
 
-    fn show_front_toast(&mut self, now: std::time::Instant) {
-        if let Some(front) = self.toast_queue.front_mut() {
-            if front.hide_at.is_none() {
-                let ms = front.duration_ms.max(0) as u64;
-                front.hide_at = Some(now + std::time::Duration::from_millis(ms));
-                let snapshot = front.clone();
-                Self::emit_toast_shown(&mut self.toast_deliveries, &snapshot);
+    fn is_within_toast_quota(
+        &self,
+        uid: u32,
+        package: &str,
+        now: std::time::Instant,
+    ) -> bool {
+        let user_id = i32::try_from(uid / 100_000).unwrap_or(0);
+        let Some(events) = self.toast_rate_events.get(&(user_id, package.to_string())) else {
+            return true;
+        };
+        for (limit, window_ms) in TOAST_RATE_LIMITS {
+            let window = std::time::Duration::from_millis(window_ms);
+            let count = events
+                .iter()
+                .filter(|event| now.saturating_duration_since(**event) < window)
+                .count();
+            if count >= limit {
+                return false;
             }
         }
+        true
+    }
+
+    fn note_toast_event(&mut self, uid: u32, package: &str, now: std::time::Instant) {
+        let user_id = i32::try_from(uid / 100_000).unwrap_or(0);
+        let max_window = std::time::Duration::from_millis(TOAST_RATE_LIMITS[2].1);
+        let events = self
+            .toast_rate_events
+            .entry((user_id, package.to_string()))
+            .or_default();
+        events.retain(|event| now.saturating_duration_since(*event) < max_window);
+        events.push(now);
     }
 
     pub(crate) fn next_toast_deadline(&self) -> Option<std::time::Instant> {
         self.toast_queue.front().and_then(|t| t.hide_at)
     }
 
-    pub(crate) fn advance_toasts(&mut self, now: std::time::Instant) {
-        while let Some(front) = self.toast_queue.front() {
-            if !front.hide_at.is_some_and(|t| now >= t) {
-                break;
-            }
-            let done = self.toast_queue.pop_front().expect("front");
-            Self::emit_toast_hidden(&mut self.toast_deliveries, &done);
-            self.show_front_toast(now);
-        }
-    }
-
     pub(crate) fn drain_toast_deliveries(&mut self) -> Vec<crate::host::PendingDelivery> {
         std::mem::take(&mut self.toast_deliveries)
+    }
+
+    pub(crate) fn process_died(&mut self, tag: u32, owned_binders: &[BinderId]) -> bool {
+        let dead = |binder: BinderId| {
+            owned_binders.contains(&binder)
+                || (binder.0 & crate::host::GUEST_BINDER_TAG != 0
+                    && crate::atms::process_tag_of(binder.0) == tag)
+        };
+        let record_dead = |toast: &QueuedToast| {
+            dead(toast.token)
+                || match &toast.kind {
+                    ToastCallbackKind::Text(Some(cb)) => dead(*cb),
+                    ToastCallbackKind::Text(None) => false,
+                    ToastCallbackKind::Custom(cb) => dead(*cb),
+                }
+        };
+        let front_dead = self.toast_queue.front().is_some_and(record_dead);
+        self.toast_queue.retain(|toast| !record_dead(toast));
+        if front_dead {
+            self.is_current_toast_shown = false;
+        }
+        front_dead
+    }
+}
+
+/// Drive the toast queue the way `NotificationManagerService` does: hide due
+/// toasts, try to show the next record, and skip records blocked by the
+/// foreground or rate-limit checks.
+pub(crate) fn drive_toasts(
+    state: &Arc<Mutex<NotificationState>>,
+    now: std::time::Instant,
+    mut last_was_text: bool,
+) {
+    loop {
+        let (candidate, deps) = {
+            let mut st = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while let Some(front) = st.toast_queue.front() {
+                if !front.hide_at.is_some_and(|deadline| now >= deadline) {
+                    break;
+                }
+                let done = st.toast_queue.pop_front().expect("front");
+                NotificationState::emit_toast_hidden(&mut st.toast_deliveries, &done);
+                st.is_current_toast_shown = false;
+                last_was_text = done.is_text;
+            }
+            if st.is_current_toast_shown {
+                return;
+            }
+            let Some(front) = st.toast_queue.front().cloned() else {
+                return;
+            };
+            if front.hide_at.is_some() {
+                return;
+            }
+            (front, st.toast_deps.clone())
+        };
+        let foreground_for_toast = deps.package_in_foreground_for_toast(candidate.uid);
+        let exempt = deps.exempt_from_rate_limiting(&candidate.package, candidate.uid);
+        let timeout_ms = deps.non_interactive_timeout_ms();
+        let a11y_deliveries = if candidate.is_text {
+            deps.toast_a11y_deliveries(&candidate.package, &candidate.text)
+        } else {
+            Vec::new()
+        };
+        let shown = {
+            let mut st = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let front_matches = st.toast_queue.front().is_some_and(|front| {
+                front.package == candidate.package
+                    && front.token == candidate.token
+                    && front.hide_at.is_none()
+            });
+            if st.is_current_toast_shown || !front_matches {
+                continue;
+            }
+            let rate_limiting_enabled = !st.toast_rate_limiting_disabled_uids.contains(&candidate.uid);
+            let is_within_quota = st.is_within_toast_quota(candidate.uid, &candidate.package, now)
+                || exempt;
+            let quota_blocked =
+                rate_limiting_enabled && !is_within_quota && !foreground_for_toast;
+            let custom_blocked = candidate.is_app_rendered
+                && !candidate.is_system
+                && !foreground_for_toast
+                && candidate.target_sdk >= CHANGE_BACKGROUND_CUSTOM_TOAST_BLOCK_MIN_SDK;
+            if quota_blocked || custom_blocked {
+                st.toast_queue.pop_front();
+                false
+            } else {
+                let base = match candidate.raw_duration.max(0) {
+                    0 => SHORT_TOAST_MS,
+                    1 => LONG_TOAST_MS,
+                    ms => i64::from(ms),
+                };
+                let mut delay = base.max(i64::from(timeout_ms));
+                if last_was_text {
+                    delay += 250;
+                }
+                if candidate.is_text {
+                    delay += 333;
+                }
+                let hide_at = now
+                    + std::time::Duration::from_millis(u64::try_from(delay.max(0)).unwrap_or(0));
+                if let Some(front) = st.toast_queue.front_mut() {
+                    front.hide_at = Some(hide_at);
+                }
+                st.is_current_toast_shown = true;
+                st.toasts.push(candidate.package.clone());
+                st.shown_toasts.push(ToastRecord {
+                    package: candidate.package.clone(),
+                    text: candidate.text.clone(),
+                    duration_ms: candidate.duration_ms,
+                    shown_at: std::time::SystemTime::now(),
+                });
+                st.toast_deliveries.extend(a11y_deliveries);
+                NotificationState::emit_toast_shown(&mut st.toast_deliveries, &candidate);
+                if rate_limiting_enabled && !foreground_for_toast {
+                    st.note_toast_event(candidate.uid, &candidate.package, now);
+                }
+                true
+            }
+        };
+        if shown {
+            return;
+        }
     }
 }
 
@@ -2819,47 +3126,130 @@ impl ServiceObject for NotificationService {
                         _ => None,
                     })
                     .unwrap_or(BinderId(0));
-                let (text, kind) = if method.name == "enqueueTextToast" {
-                    let cb = args.get(6).and_then(|v| match v {
+                let callback_arg = |index: usize| -> Option<BinderId> {
+                    args.get(index).and_then(|v| match v {
                         Value::Binder(Some(id)) if id.0 != 0 => Some(*id),
                         _ => None,
-                    });
-                    (
-                        char_sequence_arg(args, 2).unwrap_or_default(),
-                        ToastCallbackKind::Text(cb),
-                    )
+                    })
+                };
+                let (text, kind, is_text) = if method.name == "enqueueTextToast" {
+                    let Some(text) = char_sequence_arg(args, 2) else {
+                        return Ok(CallResult {
+                            reply: Vec::new(),
+                            deliveries: Vec::new(),
+                        });
+                    };
+                    (text, ToastCallbackKind::Text(callback_arg(6)), true)
                 } else {
-                    let cb = args
-                        .get(2)
-                        .and_then(|v| match v {
-                            Value::Binder(Some(id)) => Some(*id),
-                            _ => None,
-                        })
-                        .unwrap_or(BinderId(0));
-                    (String::new(), ToastCallbackKind::Custom(cb))
+                    let Some(cb) = callback_arg(2) else {
+                        return Ok(CallResult {
+                            reply: Vec::new(),
+                            deliveries: Vec::new(),
+                        });
+                    };
+                    (String::new(), ToastCallbackKind::Custom(cb), false)
                 };
-                let duration_ms = match int_arg(args, 3).max(0) as i64 {
-                    0 => 2000,
-                    1 => 3500,
-                    ms => ms,
+                let raw_duration = int_arg(args, 3).max(0);
+                let duration_ms = toast_duration_ms(raw_duration);
+                let uid = acos_parcel::calling_uid();
+                let is_system = is_system_toast_caller(uid, &package);
+                let is_app_rendered = !is_text;
+                let deps = {
+                    let st = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    st.toast_deps.clone()
                 };
-                let mut st = self.state.lock().unwrap();
-                st.toasts.push(package.clone());
-                st.shown_toasts.push(ToastRecord {
-                    package,
-                    text,
-                    duration_ms,
-                    shown_at: std::time::SystemTime::now(),
-                });
-                st.toast_queue.push_back(QueuedToast {
-                    token,
-                    kind,
-                    duration_ms,
-                    hide_at: None,
-                });
+                let target_sdk = deps.target_sdk(&package);
+                let notifications_enabled = deps.notifications_enabled(&package, uid);
+                let app_is_foreground = deps.app_is_foreground(uid);
+                if !is_system && !notifications_enabled && !app_is_foreground {
+                    return Ok(CallResult {
+                        reply: Vec::new(),
+                        deliveries: Vec::new(),
+                    });
+                }
+                if is_app_rendered
+                    && !is_system
+                    && !deps.package_in_foreground_for_toast(uid)
+                    && target_sdk >= CHANGE_BACKGROUND_CUSTOM_TOAST_BLOCK_MIN_SDK
+                {
+                    return Ok(CallResult {
+                        reply: Vec::new(),
+                        deliveries: Vec::new(),
+                    });
+                }
                 let now = std::time::Instant::now();
-                st.show_front_toast(now);
-                vec![]
+                let mut st = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(index) = st
+                    .toast_queue
+                    .iter()
+                    .position(|t| t.package == package && t.token == token)
+                {
+                    if let Some(record) = st.toast_queue.get_mut(index) {
+                        record.raw_duration = raw_duration;
+                        record.duration_ms = duration_ms;
+                    }
+                    let front = index == 0;
+                    drop(st);
+                    if front {
+                        drive_toasts(&self.state, now, false);
+                    }
+                } else {
+                    let count = st
+                        .toast_queue
+                        .iter()
+                        .filter(|t| t.package == package)
+                        .count();
+                    if count >= MAX_PACKAGE_TOASTS {
+                        return Ok(CallResult {
+                            reply: Vec::new(),
+                            deliveries: Vec::new(),
+                        });
+                    }
+                    let record = QueuedToast {
+                        package,
+                        uid,
+                        token,
+                        kind,
+                        raw_duration,
+                        duration_ms,
+                        text,
+                        is_text,
+                        is_system,
+                        is_app_rendered,
+                        target_sdk,
+                        hide_at: None,
+                    };
+                    let index = if is_system {
+                        let mut insert_at = 0;
+                        while insert_at < st.toast_queue.len() {
+                            let existing = &st.toast_queue[insert_at];
+                            if insert_at == 0 && st.is_current_toast_shown {
+                                insert_at += 1;
+                                continue;
+                            }
+                            if !existing.is_system {
+                                break;
+                            }
+                            insert_at += 1;
+                        }
+                        insert_at
+                    } else {
+                        st.toast_queue.len()
+                    };
+                    st.toast_queue.insert(index, record);
+                    let front = index == 0;
+                    drop(st);
+                    if front {
+                        drive_toasts(&self.state, now, false);
+                    }
+                }
+                Vec::new()
             }
             "cancelToast" => {
                 let package = str_arg(args, 0);
@@ -2870,34 +3260,34 @@ impl ServiceObject for NotificationService {
                         _ => None,
                     })
                     .unwrap_or(BinderId(0));
-                let mut st = self.state.lock().unwrap();
+                let mut st = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let index = st
+                    .toast_queue
+                    .iter()
+                    .position(|t| t.package == package && t.token == token);
+                let Some(index) = index else {
+                    return Ok(CallResult {
+                        reply: Vec::new(),
+                        deliveries: Vec::new(),
+                    });
+                };
                 st.cancelled_toasts.push(package);
-                if st.toast_queue.front().is_some_and(|t| t.token == token) {
+                if index == 0 {
                     let done = st.toast_queue.pop_front().expect("front");
                     NotificationState::emit_toast_hidden(&mut st.toast_deliveries, &done);
-                    st.show_front_toast(std::time::Instant::now());
+                    st.is_current_toast_shown = false;
+                    let last_was_text = done.is_text;
+                    drop(st);
+                    drive_toasts(&self.state, std::time::Instant::now(), last_was_text);
                 } else {
-                    st.toast_queue.retain(|t| t.token != token);
+                    st.toast_queue.remove(index);
                 }
-                vec![]
+                Vec::new()
             }
-            "finishToken" => {
-                let token = args
-                    .get(1)
-                    .and_then(|v| match v {
-                        Value::Binder(Some(id)) => Some(*id),
-                        _ => None,
-                    })
-                    .unwrap_or(BinderId(0));
-                let mut st = self.state.lock().unwrap();
-                if st.toast_queue.front().is_some_and(|t| t.token == token) {
-                    st.toast_queue.pop_front();
-                    st.show_front_toast(std::time::Instant::now());
-                } else {
-                    st.toast_queue.retain(|t| t.token != token);
-                }
-                vec![]
-            }
+            "finishToken" => Vec::new(),
             "createNotificationChannelGroups" => {
                 let package = str_arg(args, 0);
                 let groups = parceled_channels(args, 1);
@@ -3167,8 +3557,52 @@ impl ServiceObject for NotificationService {
                 }
                 Vec::new()
             }
+            "setToastRateLimitingEnabled" => {
+                let enable = args.first().and_then(Value::as_bool).unwrap_or(false);
+                let caller = acos_parcel::calling_uid();
+                let deps = {
+                    let st = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    st.toast_deps.clone()
+                };
+                if let Some(permissions) = &deps.permissions {
+                    let allowed = permissions
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .check_uid_permission(caller, MANAGE_TOAST_RATE_LIMITING)
+                        == crate::permissions::PERMISSION_GRANTED;
+                    if !allowed {
+                        return Err(ServiceError::android(
+                            crate::exception::EX_SECURITY,
+                            format!("Requires permission {MANAGE_TOAST_RATE_LIMITING}"),
+                        ));
+                    }
+                }
+                let user_id = i32::try_from(caller / 100_000).unwrap_or(0);
+                let packages = match &deps.permissions {
+                    Some(permissions) => permissions
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .packages_for_uid(caller),
+                    None => Vec::new(),
+                };
+                let mut st = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if enable {
+                    st.toast_rate_limiting_disabled_uids.remove(&caller);
+                    for package in packages {
+                        st.toast_rate_events.remove(&(user_id, package));
+                    }
+                } else {
+                    st.toast_rate_limiting_disabled_uids.insert(caller);
+                }
+                Vec::new()
+            }
             "setInterruptionFilter"
-            | "setToastRateLimitingEnabled"
             | "setPrivateNotificationsAllowed"
             | "clearRequestedListenerHints"
             | "requestHintsFromListener"
@@ -3314,5 +3748,232 @@ impl ServiceObject for StatusBarService {
             reply,
             deliveries: Vec::new(),
         })
+    }
+}
+
+#[cfg(test)]
+mod toast_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn notification_method(name: &str) -> &'static MethodInfo {
+        acos_aidl::lookup_by_name("android.app.INotificationManager", name)
+            .expect("INotificationManager method")
+    }
+
+    fn text_toast_args(
+        package: &str,
+        token: u64,
+        text: &str,
+        duration: i32,
+        callback: Option<u64>,
+    ) -> Vec<Value> {
+        vec![
+            Value::Str(Some(package.into())),
+            Value::Binder(Some(BinderId(token))),
+            Value::Cond {
+                present: true,
+                values: vec![Value::Cond {
+                    present: true,
+                    values: vec![Value::Str(Some(text.into()))],
+                }],
+            },
+            Value::Int(duration),
+            Value::Bool(false),
+            Value::Int(0),
+            callback.map_or(Value::Binder(None), |id| Value::Binder(Some(BinderId(id)))),
+        ]
+    }
+
+    fn enqueue_text(
+        service: &mut NotificationService,
+        package: &str,
+        token: u64,
+        text: &str,
+        duration: i32,
+        callback: Option<u64>,
+    ) {
+        service
+            .call(
+                "android.app.INotificationManager",
+                notification_method("enqueueTextToast"),
+                &text_toast_args(package, token, text, duration, callback),
+            )
+            .expect("enqueueTextToast");
+    }
+
+    #[test]
+    fn fifo_queue_uses_text_animation_delays_and_shows_one_toast_at_a_time() {
+        let state = Arc::new(Mutex::new(NotificationState::new()));
+        let mut service = NotificationService::new(Arc::clone(&state));
+        enqueue_text(&mut service, "pkg", 101, "one", 0, Some(51));
+        enqueue_text(&mut service, "pkg", 102, "two", 1, Some(52));
+
+        let (first_hide, shows, deliveries) = {
+            let mut st = state.lock().unwrap();
+            let first_hide = st.toast_queue.front().and_then(|t| t.hide_at);
+            let shown = st.shown_toasts.clone();
+            let deliveries = st.drain_toast_deliveries();
+            (first_hide, shown, deliveries)
+        };
+        let first_hide = first_hide.expect("first toast has a hide deadline");
+        assert_eq!(shows.len(), 1);
+        assert_eq!(shows[0].text, "one");
+        assert_eq!(shows[0].duration_ms, 2000);
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].target, BinderId(51));
+        assert_eq!(deliveries[0].code, 1);
+        assert_eq!(deliveries[0].method, "onToastShown");
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.toast_queue.len(), 2);
+            assert_eq!(st.toast_queue[1].hide_at, None);
+        }
+
+        drive_toasts(&state, first_hide, false);
+        let (second_hide, remaining, shows, deliveries) = {
+            let mut st = state.lock().unwrap();
+            let second_hide = st.toast_queue.front().and_then(|t| t.hide_at);
+            let shows = st.shown_toasts.clone();
+            let deliveries = st.drain_toast_deliveries();
+            let remaining = st.toast_queue.len();
+            (second_hide, remaining, shows, deliveries)
+        };
+        assert_eq!(second_hide, Some(first_hide + Duration::from_millis(4083)));
+        assert_eq!(remaining, 1);
+        assert_eq!(shows.len(), 2);
+        assert_eq!(shows[1].text, "two");
+        assert_eq!(shows[1].duration_ms, 3500);
+        assert_eq!(deliveries.len(), 2);
+        assert_eq!((deliveries[0].target, deliveries[0].code), (BinderId(51), 2));
+        assert_eq!((deliveries[1].target, deliveries[1].code), (BinderId(52), 1));
+    }
+
+    #[test]
+    fn duplicate_enqueue_updates_duration_without_rescheduling_or_reshowing() {
+        let state = Arc::new(Mutex::new(NotificationState::new()));
+        let mut service = NotificationService::new(Arc::clone(&state));
+        enqueue_text(&mut service, "pkg", 101, "one", 0, Some(51));
+        let hide_at = {
+            let mut st = state.lock().unwrap();
+            let _ = st.drain_toast_deliveries();
+            st.toast_queue.front().and_then(|t| t.hide_at)
+        };
+        enqueue_text(&mut service, "pkg", 101, "one", 1, Some(51));
+        let st = state.lock().unwrap();
+        assert_eq!(st.shown_toasts.len(), 1);
+        assert_eq!(st.toast_queue.len(), 1);
+        let front = st.toast_queue.front().unwrap();
+        assert_eq!(front.raw_duration, 1);
+        assert_eq!(front.duration_ms, 3500);
+        assert_eq!(front.hide_at, hide_at);
+        assert!(st.toast_deliveries.is_empty());
+    }
+
+    #[test]
+    fn package_cannot_queue_more_than_five_toasts() {
+        let state = Arc::new(Mutex::new(NotificationState::new()));
+        let mut service = NotificationService::new(Arc::clone(&state));
+        for token in 201..=206 {
+            enqueue_text(&mut service, "pkg", token, "text", 0, None);
+        }
+        assert_eq!(state.lock().unwrap().toast_queue.len(), 5);
+        loop {
+            let deadline = state.lock().unwrap().next_toast_deadline();
+            let Some(deadline) = deadline else {
+                break;
+            };
+            drive_toasts(&state, deadline + Duration::from_millis(1), false);
+        }
+        let st = state.lock().unwrap();
+        assert_eq!(st.shown_toasts.len(), 5);
+        assert!(st.toast_queue.iter().all(|t| t.token != BinderId(206)));
+    }
+
+    #[test]
+    fn rate_limiter_enforces_three_five_and_six_in_windows() {
+        let mut state = NotificationState::new();
+        let t0 = Instant::now();
+        for _ in 0..3 {
+            assert!(state.is_within_toast_quota(10001, "pkg", t0));
+            state.note_toast_event(10001, "pkg", t0);
+        }
+        assert!(!state.is_within_toast_quota(10001, "pkg", t0 + Duration::from_millis(1)));
+        let t20 = t0 + Duration::from_millis(20_000);
+        assert!(state.is_within_toast_quota(10001, "pkg", t20));
+        for _ in 0..2 {
+            assert!(state.is_within_toast_quota(10001, "pkg", t20));
+            state.note_toast_event(10001, "pkg", t20);
+        }
+        assert!(!state.is_within_toast_quota(10001, "pkg", t20 + Duration::from_millis(1)));
+        let t42 = t0 + Duration::from_millis(42_000);
+        assert!(state.is_within_toast_quota(10001, "pkg", t42));
+        state.note_toast_event(10001, "pkg", t42);
+        assert!(!state.is_within_toast_quota(10001, "pkg", t42 + Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn rate_limiting_toggle_requires_permission_and_clears_uid_events() {
+        let state = Arc::new(Mutex::new(NotificationState::new()));
+        {
+            let mut st = state.lock().unwrap();
+            let mut store = crate::permissions::PermissionStore::new();
+            store.set_uid_grants(vec![(10123, "pkg".into(), Vec::new())]);
+            st.toast_deps.permissions = Some(Arc::new(Mutex::new(store)));
+        }
+        let mut service = NotificationService::new(Arc::clone(&state));
+        acos_parcel::push_calling_identity(10123, 77);
+        let denied = service.call(
+            "android.app.INotificationManager",
+            notification_method("setToastRateLimitingEnabled"),
+            &[Value::Bool(false)],
+        );
+        assert!(denied.is_err());
+        {
+            let st = state.lock().unwrap();
+            assert!(!st.toast_rate_limiting_disabled_uids.contains(&10123));
+        }
+        state
+            .lock()
+            .unwrap()
+            .toast_deps
+            .permissions
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .adopt_shell_identity(
+                10123,
+                "android.widget.cts".into(),
+                Some(vec![MANAGE_TOAST_RATE_LIMITING.to_string()]),
+            );
+        service
+            .call(
+                "android.app.INotificationManager",
+                notification_method("setToastRateLimitingEnabled"),
+                &[Value::Bool(false)],
+            )
+            .expect("disable rate limiting");
+        {
+            let st = state.lock().unwrap();
+            assert!(st.toast_rate_limiting_disabled_uids.contains(&10123));
+        }
+        state
+            .lock()
+            .unwrap()
+            .toast_rate_events
+            .insert((0, "pkg".into()), vec![Instant::now()]);
+        service
+            .call(
+                "android.app.INotificationManager",
+                notification_method("setToastRateLimitingEnabled"),
+                &[Value::Bool(true)],
+            )
+            .expect("enable rate limiting");
+        let st = state.lock().unwrap();
+        assert!(!st.toast_rate_limiting_disabled_uids.contains(&10123));
+        assert!(!st.toast_rate_events.contains_key(&(0, "pkg".into())));
+        drop(st);
+        acos_parcel::registry::pop_calling_identity();
     }
 }

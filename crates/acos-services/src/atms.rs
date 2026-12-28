@@ -1824,6 +1824,63 @@ impl AtmsState {
         })
     }
 
+    fn process_owner_uid(&self, process: &ProcessRecord) -> Option<u32> {
+        if process.uid > 0 {
+            return u32::try_from(process.uid).ok();
+        }
+        let store = self.runtime_permissions.as_ref()?;
+        let store = store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if process.package_name.is_empty() {
+            return None;
+        }
+        store.uid_for_package(&process.package_name)
+    }
+
+    fn activity_uid(&self, token: u64) -> Option<u32> {
+        let tag = process_tag_of(token);
+        if let Some(process) = self.processes.iter().find(|p| p.tag == tag) {
+            if let Some(uid) = self.process_owner_uid(process) {
+                return Some(uid);
+            }
+        }
+        let package = self.activity_package(token)?;
+        let store = self.runtime_permissions.as_ref()?;
+        store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .uid_for_package(&package)
+    }
+
+    /// `ActivityTaskManagerService.hasResumedActivity(uid)`: whether `uid`
+    /// owns a live activity that is still resumed.
+    #[must_use]
+    pub fn has_resumed_activity(&self, uid: u32) -> bool {
+        self.activities.iter().any(|a| {
+            a.token != FIXTURE_ACTIVITY_TOKEN
+                && !a.finished
+                && a.lifecycle != ActivityLifecycle::Destroyed
+                && (a.resumed || a.lifecycle == ActivityLifecycle::Resumed)
+                && self.activity_uid(a.token) == Some(uid)
+        })
+    }
+
+    /// `ActivityManager.getUidImportance(uid) == IMPORTANCE_FOREGROUND`: any
+    /// live started or resumed activity owned by `uid`.
+    #[must_use]
+    pub fn is_uid_foreground(&self, uid: u32) -> bool {
+        self.activities.iter().any(|a| {
+            a.token != FIXTURE_ACTIVITY_TOKEN
+                && !a.finished
+                && matches!(
+                    a.lifecycle,
+                    ActivityLifecycle::Started | ActivityLifecycle::Resumed
+                )
+                && self.activity_uid(a.token) == Some(uid)
+        })
+    }
+
     /// The process hosting the resumed activity (`mService.getTopApp()`).
     fn top_process_tag(&self) -> Option<u32> {
         let resumed = |a: &&ActivityRecord| {

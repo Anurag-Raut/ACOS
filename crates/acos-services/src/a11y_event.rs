@@ -433,6 +433,122 @@ pub fn relay_notification(
     }
 }
 
+const TOAST_CLASS: &str = "android.widget.Toast";
+
+pub fn relay_toast(
+    state: &mut A11yState,
+    package: &str,
+    text: &str,
+    event_time: i64,
+) -> Verdict {
+    let dropped = |reason| Verdict {
+        delivery: None,
+        automation: None,
+        dropped_by: Some(reason),
+    };
+    if state.bound_service.is_none()
+        && state.role_client(crate::misc::A11yRole::Automation).is_none()
+    {
+        return dropped(drop::NOT_BOUND);
+    }
+    let view = EventView {
+        event_type: TYPE_NOTIFICATION_STATE_CHANGED,
+        package: Some(package.to_string()),
+        event_time,
+        properties: 0,
+        connection_offset: 0,
+        source_offset: None,
+        source_window: Some(UNDEFINED_WINDOW_ID),
+        class_name: Some(TOAST_CLASS.to_string()),
+    };
+    let build = |connection_id: i32,
+                 can_retrieve_content: bool,
+                 wants: bool|
+     -> Result<Parcel> {
+        let mut data = Parcel::new();
+        data.write_interface_token(crate::a11y_bind::SERVICE_CLIENT)?;
+        data.write_int32(1);
+        data.write_int32(1);
+        data.write_int32(TYPE_NOTIFICATION_STATE_CHANGED);
+        for _ in 0..5 {
+            data.write_int32(0);
+        }
+        write_plain_text(&mut data, Some(package))?;
+        data.write_int64(event_time);
+        data.write_int32(if can_retrieve_content {
+            connection_id
+        } else {
+            -1
+        });
+        data.write_int32(0);
+        for value in [-1, -1, -1, -1, 0, 0, -1, -1, 0, 0, -1, -1] {
+            data.write_int32(value);
+        }
+        write_plain_text(&mut data, Some(TOAST_CLASS))?;
+        write_plain_text(&mut data, None)?;
+        write_plain_text(&mut data, None)?;
+        data.write_string16_opt(None)?;
+        data.write_int32(1);
+        data.write_int32(VAL_CHARSEQUENCE);
+        write_plain_text(&mut data, Some(text))?;
+        data.write_int32(UNDEFINED_WINDOW_ID);
+        data.write_int64(UNDEFINED_NODE_ID);
+        data.write_int32(-1);
+        data.write_int32(1);
+        data.write_int32(0);
+        data.write_int32(i32::from(wants));
+        Ok(data)
+    };
+    let mut delivery = None;
+    let mut automation = None;
+    let mut service_dropped = Some(drop::NOT_BOUND);
+    if let Some(bound) = state.bound_service.clone() {
+        let filter = state.event_filter();
+        let wants_reason = not_wanted(&filter, &view);
+        let required_for_cache = state.service_uses_cache
+            && CACHE_CRITICAL_EVENTS_MASK & TYPE_NOTIFICATION_STATE_CHANGED != 0;
+        if wants_reason.is_some() && !required_for_cache {
+            service_dropped = Some(wants_reason.unwrap_or(drop::EVENT_TYPES));
+        } else if let Ok(data) = build(
+            bound.connection_id,
+            filter.can_retrieve_content,
+            wants_reason.is_none(),
+        ) {
+            delivery = Some(client_delivery(bound.binder, data));
+            service_dropped = None;
+        } else {
+            service_dropped = Some(drop::MALFORMED);
+        }
+    }
+    let mut automation_dropped = Some(drop::NOT_BOUND);
+    if let Some(client) = state.role_client(crate::misc::A11yRole::Automation) {
+        let filter = state.event_filter_for(crate::misc::A11yRole::Automation);
+        let wants_reason = not_wanted(&filter, &view);
+        if wants_reason.is_some() {
+            automation_dropped = Some(wants_reason.unwrap_or(drop::EVENT_TYPES));
+        } else if let Ok(data) = build(
+            state.role_connection_id(crate::misc::A11yRole::Automation),
+            filter.can_retrieve_content,
+            true,
+        ) {
+            automation = Some(client_delivery(client, data));
+            automation_dropped = None;
+        } else {
+            automation_dropped = Some(drop::MALFORMED);
+        }
+    }
+    let dropped_by = if delivery.is_some() || automation.is_some() {
+        None
+    } else {
+        service_dropped.or(automation_dropped)
+    };
+    Verdict {
+        delivery,
+        automation,
+        dropped_by,
+    }
+}
+
 pub fn read_send_args(parcel: &mut Parcel) -> Result<(i32, i64, Option<Vec<u8>>)> {
     let present = parcel.read_int32()?;
     if present == 0 {
@@ -739,6 +855,31 @@ mod tests {
             capabilities: 1,
         });
         state
+    }
+
+    #[test]
+    fn toast_event_carries_toast_class_package_and_text() {
+        let mut state = bound_state();
+        let verdict = relay_toast(&mut state, "pkg.a", "hello", 42);
+        let delivery = verdict.delivery.expect("bound service receives the event");
+        let mut data = delivery.data;
+        data.set_data_position(0);
+        data.enforce_interface(crate::a11y_bind::SERVICE_CLIENT)
+            .unwrap();
+        assert_eq!(data.read_int32().unwrap(), 1);
+        let remaining = data.data_size() - data.data_position();
+        let bytes = data.read_raw_bytes(remaining).unwrap();
+        let view = EventView::parse(&bytes).expect("parse");
+        assert_eq!(view.event_type, TYPE_NOTIFICATION_STATE_CHANGED);
+        assert_eq!(view.package.as_deref(), Some("pkg.a"));
+        assert_eq!(view.class_name.as_deref(), Some(TOAST_CLASS));
+        assert_eq!(view.event_time, 42);
+        assert_eq!(view.source_window, Some(UNDEFINED_WINDOW_ID));
+        assert!(view.source_offset.is_some());
+        let encoded = bytes
+            .windows(b"hello".len())
+            .any(|window| window == b"hello");
+        assert!(encoded, "event text list contains the toast text");
     }
 
     #[test]

@@ -2743,6 +2743,15 @@ impl ServiceHost {
 
     pub fn service_process_died_with_binders(&mut self, tag: u32, owned_binders: &[BinderId]) {
         self.notify_process_tag_died(tag);
+        if let Some(notif) = &self.notification {
+            let front_dead = notif
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .process_died(tag, owned_binders);
+            if front_dead {
+                crate::declared::drive_toasts(notif, std::time::Instant::now(), false);
+            }
+        }
         self.release_process_compositor_buffers(tag, owned_binders);
         self.cleanup_process_alarms(tag, owned_binders);
         let dead_alarm_nodes: Vec<BinderId> = {
@@ -6594,8 +6603,8 @@ impl ServiceHost {
         // the peer's idle tick, not by a transaction.
         out.extend(self.take_accessibility_deliveries());
         if let Some(notif) = &self.notification {
+            crate::declared::drive_toasts(notif, now, false);
             if let Ok(mut st) = notif.lock() {
-                st.advance_toasts(now);
                 out.extend(st.drain_toast_deliveries());
             }
         }

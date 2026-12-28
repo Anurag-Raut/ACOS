@@ -557,7 +557,14 @@ pub fn install_with_handles_and_insets(
     host.set_appops_state(Arc::clone(&appops));
     let permission = Arc::new(Mutex::new(crate::declared::PermissionState::new()));
     let users = Arc::new(Mutex::new(crate::declared::UserState::new()));
-    let notification = Arc::new(Mutex::new(crate::declared::NotificationState::new()));
+    let notification = Arc::new(Mutex::new(
+        crate::declared::notification_state_with_toast_dependencies(
+            Arc::clone(&permissions),
+            Arc::clone(&atms),
+            Arc::clone(&a11y),
+            Arc::clone(&pms_shared),
+        ),
+    ));
     let statusbar = Arc::new(Mutex::new(crate::declared::StatusBarState::new()));
     let connectivity = Arc::new(Mutex::new(crate::connectivity::ConnectivityState::new()));
     host.set_connectivity_state(Some(Arc::clone(&connectivity)));
