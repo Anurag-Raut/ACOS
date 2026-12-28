@@ -554,7 +554,7 @@ build_drag_recyclerview() {
 # K5b: `ACOS_APP_ONLY="a b"` builds just the named fixtures, so one app can be
 # iterated without rebuilding the whole corpus.
 build_pkg_installer_fixtures() {
-    if [ -n "${ACOS_BUILD_ONLY:-}" ] && [ "pkg-installer-probe" != "$ACOS_BUILD_ONLY" ] && [ "pkg-installer-noperm" != "$ACOS_BUILD_ONLY" ]; then return 0; fi
+    if [ -n "${ACOS_BUILD_ONLY:-}" ] && [ "pkg-installer-probe" != "$ACOS_BUILD_ONLY" ] && [ "pkg-installer-noperm" != "$ACOS_BUILD_ONLY" ] && [ "pkg-store" != "$ACOS_BUILD_ONLY" ]; then return 0; fi
     local target_dir="$APPS_DIR/pkg-target"
     local work="$BUILD_DIR/pkg-installer-work"
     local assets_dir="$work/assets"
@@ -684,6 +684,7 @@ PY
     cp "$assets_dir/pkg-target-v1.apk" "$BUILD_DIR/pkg-target-v1.apk"
     build_apk pkg-installer-probe "$assets_dir:assets"
     build_apk pkg-installer-noperm "$assets_dir/pkg-target-v1.apk:assets/pkg-target-v1.apk"
+    build_apk pkg-store "$assets_dir/pkg-target-v1.apk:assets/pkg-target-v1.apk"
 }
 
 if [ -n "${ACOS_APP_ONLY:-}" ]; then
@@ -710,7 +711,7 @@ if [ -n "${ACOS_APP_ONLY:-}" ]; then
             build_time_probe
         elif [ "$app" = "split-lab" ]; then
             build_split_lab
-        elif [ "$app" = "pkg-installer-probe" ] || [ "$app" = "pkg-installer-noperm" ]; then
+        elif [ "$app" = "pkg-installer-probe" ] || [ "$app" = "pkg-installer-noperm" ] || [ "$app" = "pkg-store" ]; then
             build_pkg_installer_fixtures
         elif [[ "$app" == hot-reload* ]]; then
             build_hot_reload
