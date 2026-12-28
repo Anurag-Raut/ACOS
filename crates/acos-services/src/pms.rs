@@ -2657,6 +2657,141 @@ const PRIVATE_FLAG_PRIVILEGED: i32 = 1 << 3;
 /// `ApplicationInfo.PRIVATE_FLAG_REQUEST_LEGACY_EXTERNAL_STORAGE`.
 const PRIVATE_FLAG_REQUEST_LEGACY_EXTERNAL_STORAGE: i32 = 1 << 29;
 const PRIVATE_FLAG_SIGNED_WITH_PLATFORM_KEY: i32 = 1 << 20;
+/// The package that hosts the `android.ext.shared` system library.
+pub const EXT_SERVICES_PACKAGE: &str = "com.google.android.ext.services";
+/// The platform package installer component package.
+pub const PACKAGE_INSTALLER_PACKAGE: &str = "com.android.packageinstaller";
+/// The shell package (`Shell.apk` on an Android image).
+pub const SHELL_PACKAGE: &str = "com.android.shell";
+const PACKAGE_INSTALLER_CLASS: &str = "com.android.packageinstaller.InstallStart";
+const ACTION_INSTALL_PACKAGE: &str = "android.intent.action.INSTALL_PACKAGE";
+const CATEGORY_DEFAULT: &str = "android.intent.category.DEFAULT";
+const PACKAGE_MIME_TYPE: &str = "application/vnd.android.package-archive";
+/// `PackageManager.MATCH_SYSTEM_ONLY`.
+const MATCH_SYSTEM_ONLY: i64 = 0x0010_0000;
+
+fn synthetic_system_record(package: &str, uid: i32, privileged: bool) -> InstalledPackage {
+    let mut app = AppInfo::for_package(package, uid, package);
+    app.flags = FLAG_SYSTEM;
+    if privileged {
+        app.private_flags |= PRIVATE_FLAG_PRIVILEGED;
+    }
+    let source = if privileged {
+        format!("/system/priv-app/{package}/{package}.apk")
+    } else {
+        format!("/system/app/{package}/{package}.apk")
+    };
+    app.source_dir = source.clone();
+    app.public_source_dir = source;
+    let package_info = PackageInfo {
+        package_name: package.to_string(),
+        split_names: Vec::new(),
+        version_code: 1,
+        version_name: "1.0".to_string(),
+        base_revision_code: 0,
+        split_revision_codes: Vec::new(),
+        application: app.clone(),
+        activities: Vec::new(),
+        receivers: Vec::new(),
+        services: Vec::new(),
+        providers: Vec::new(),
+        requested_permissions: Vec::new(),
+        first_install_time: 0,
+        last_update_time: 0,
+        signatures: Vec::new(),
+        signature_scheme: 0,
+    };
+    InstalledPackage {
+        app,
+        package: package_info,
+        providers: Vec::new(),
+        services: Vec::new(),
+        app_enabled: true,
+        granted_permissions: Vec::new(),
+        declared_permissions: Vec::new(),
+        installer_package: None,
+        apk_path: PathBuf::new(),
+        split_apk_paths: Vec::new(),
+        file_sha256: None,
+        manifest: crate::ams::PackageRecord {
+            package: package.to_string(),
+            uid,
+            ..crate::ams::PackageRecord::default()
+        },
+        instrumentations: Vec::new(),
+        widget_providers: Vec::new(),
+    }
+}
+
+fn synthetic_shell_record() -> InstalledPackage {
+    let mut record = synthetic_system_record(SHELL_PACKAGE, crate::ams::SHELL_UID as i32, true);
+    for app in [&mut record.app, &mut record.package.application] {
+        app.source_dir = "/system/framework/Shell.apk".into();
+        app.public_source_dir = "/system/framework/Shell.apk".into();
+    }
+    record.package.requested_permissions = crate::shell_permissions::SHELL_PERMISSIONS
+        .iter()
+        .map(|permission| (*permission).to_string())
+        .collect();
+    record
+}
+
+fn synthetic_installer_record() -> InstalledPackage {
+    let mut record = synthetic_system_record(PACKAGE_INSTALLER_PACKAGE, 1000, true);
+    let filter = crate::ams::Filter {
+        actions: vec![ACTION_INSTALL_PACKAGE.to_string()],
+        categories: vec![CATEGORY_DEFAULT.to_string()],
+        schemes: vec!["content".to_string(), "file".to_string()],
+        mime_types: vec![PACKAGE_MIME_TYPE.to_string()],
+        ..crate::ams::Filter::default()
+    };
+    let declared = crate::ams::DeclaredComponent {
+        package: PACKAGE_INSTALLER_PACKAGE.to_string(),
+        class: PACKAGE_INSTALLER_CLASS.to_string(),
+        exported: true,
+        permission: None,
+        launch_mode: 0,
+        filters: vec![filter],
+    };
+    let activity = ActivityInfo {
+        name: PACKAGE_INSTALLER_CLASS.to_string(),
+        package_name: PACKAGE_INSTALLER_PACKAGE.to_string(),
+        launch_mode: 0,
+        document_launch_mode: 0,
+        max_recents: 0,
+        flags: 0,
+        theme: 0,
+        label_res: 0,
+        non_localized_label: None,
+        exported: true,
+        parent_activity_name: String::new(),
+        meta_data: Vec::new(),
+        declared: ActivityDeclaration::default(),
+    };
+    record.manifest.activities.push(declared);
+    record.package.activities.push(activity);
+    record
+}
+
+/// Synthetic system packages that the framework expects to be installed on
+/// every device: the shared-library host and the package installer.
+fn synthetic_system_package(package: &str) -> Option<&'static InstalledPackage> {
+    match package {
+        EXT_SERVICES_PACKAGE => {
+            static RECORD: std::sync::OnceLock<InstalledPackage> = std::sync::OnceLock::new();
+            Some(RECORD.get_or_init(|| synthetic_system_record(EXT_SERVICES_PACKAGE, 1000, false)))
+        }
+        PACKAGE_INSTALLER_PACKAGE => {
+            static RECORD: std::sync::OnceLock<InstalledPackage> = std::sync::OnceLock::new();
+            Some(RECORD.get_or_init(synthetic_installer_record))
+        }
+        SHELL_PACKAGE => {
+            static RECORD: std::sync::OnceLock<InstalledPackage> = std::sync::OnceLock::new();
+            Some(RECORD.get_or_init(synthetic_shell_record))
+        }
+        _ => None,
+    }
+}
 
 /// The image's own `android` package, read from its `framework-res.apk` on the
 /// first query and cached. A Session that never asks never opens the file.
@@ -3767,11 +3902,13 @@ impl PmsState {
     /// never pay for reading the image's `framework-res.apk`.
     #[must_use]
     pub fn query_package(&self, package: Option<&str>) -> Option<&InstalledPackage> {
-        self.lookup(package).or_else(|| {
-            (package == Some(PLATFORM_PACKAGE))
-                .then(|| self.platform.record())
-                .flatten()
-        })
+        self.lookup(package)
+            .or_else(|| {
+                (package == Some(PLATFORM_PACKAGE))
+                    .then(|| self.platform.record())
+                    .flatten()
+            })
+            .or_else(|| package.and_then(synthetic_system_package))
     }
 
     /// Set or clear `ApplicationInfo.FLAG_STOPPED` on `package`.
@@ -4864,6 +5001,24 @@ impl ServiceObject for PmsService {
                     Value::StringArray(Some(names.into_iter().map(Some).collect()))
                 }]
             }
+            "getServicesSystemSharedLibraryPackageName"
+            | "getSharedSystemSharedLibraryPackageName" => {
+                vec![Value::Str(Some(EXT_SERVICES_PACKAGE.to_string()))]
+            }
+            "isProtectedBroadcast" => {
+                let [Value::Str(action)] = args else {
+                    return Err(ServiceError::BadRequest {
+                        interface: interface.to_string(),
+                        method: method.name.clone(),
+                        detail: "isProtectedBroadcast expects (String action)".into(),
+                    });
+                };
+                vec![Value::Bool(
+                    action
+                        .as_deref()
+                        .is_some_and(crate::ams::is_protected_broadcast),
+                )]
+            }
             "getSharedLibraries" => {
                 let libraries = SystemLibraries::current();
                 let platform = state.query_package(Some(PLATFORM_PACKAGE));
@@ -5338,6 +5493,50 @@ impl ServiceObject for PmsService {
                         activity,
                         declared,
                     });
+                }
+                if flags & MATCH_SYSTEM_ONLY != 0 {
+                    resolved.retain(|m| m.app.flags & FLAG_SYSTEM != 0);
+                }
+                if state.lookup(Some(PACKAGE_INSTALLER_PACKAGE)).is_none() {
+                    if let Some(record) = synthetic_system_package(PACKAGE_INSTALLER_PACKAGE) {
+                        if flags & MATCH_SYSTEM_ONLY == 0 || record.app.flags & FLAG_SYSTEM != 0 {
+                            let package_ok = intent.package.as_deref().is_none_or(|package| {
+                                package == PACKAGE_INSTALLER_PACKAGE
+                            });
+                            let component_ok = match &intent.component {
+                                Some((package, class)) => {
+                                    package == PACKAGE_INSTALLER_PACKAGE
+                                        && record
+                                            .package
+                                            .activities
+                                            .iter()
+                                            .any(|activity| &activity.name == class)
+                                }
+                                None => true,
+                            };
+                            if package_ok && component_ok {
+                                for declared in record.manifest.activities.iter().filter(|declared| {
+                                    declared
+                                        .filters
+                                        .iter()
+                                        .any(|filter| filter.matches(&intent))
+                                }) {
+                                    if let Some(activity) = record
+                                        .package
+                                        .activities
+                                        .iter()
+                                        .find(|activity| activity.name == declared.class)
+                                    {
+                                        resolved.push(ResolvedActivity {
+                                            app: record.app.clone(),
+                                            activity: activity.clone(),
+                                            declared: declared.clone(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 cache_intent_activities(resolved.clone());
                 if resolved.is_empty() {
@@ -6113,6 +6312,29 @@ impl ServiceObject for PackageInstallerService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_package_exposes_its_requested_permissions() {
+        let state = PmsState::new();
+        let shell = state
+            .query_package(Some(SHELL_PACKAGE))
+            .expect("the shell package is a synthetic system package");
+        assert_eq!(shell.app.uid, crate::ams::SHELL_UID as i32);
+        assert!(
+            shell
+                .package
+                .requested_permissions
+                .iter()
+                .any(|permission| permission == "android.permission.WRITE_SECURE_SETTINGS")
+        );
+        assert!(
+            shell
+                .package
+                .requested_permissions
+                .iter()
+                .any(|permission| permission == "android.permission.INTERACT_ACROSS_USERS_FULL")
+        );
+    }
 
     /// `android.software.webview` is a package fact, not a device constant
     /// (ADR-0031): the feature is false with no provider package installed —

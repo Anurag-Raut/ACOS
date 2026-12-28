@@ -365,7 +365,7 @@ impl CapturedIntent {
 /// | action | condition |
 /// |---|---|
 /// | `SEND` / `SEND_MULTIPLE` | empty, `text/*`, `image/*` or `*/*` type |
-/// | `VIEW` | an `http`/`https` data URI |
+/// | `VIEW` | an `http`/`https` data URI, or an `image/*` `content`/`file` URI |
 /// | `OPEN_DOCUMENT` / `CREATE_DOCUMENT` | always (SAF document picker) |
 /// | `PICK` / `GET_CONTENT` | a MIME type, `EXTRA_MIME_TYPES`, or data URI |
 /// | `CHOOSER` | when the wrapped `EXTRA_INTENT` is capture-eligible |
@@ -387,7 +387,15 @@ pub fn capture_eligible(facts: &IntentFacts) -> bool {
                 || mime == "*/*"
         }
         "android.intent.action.VIEW" => match facts.data.as_deref() {
-            Some(uri) => uri.starts_with("http://") || uri.starts_with("https://"),
+            Some(uri) => {
+                uri.starts_with("http://")
+                    || uri.starts_with("https://")
+                    || (facts
+                        .mime_type
+                        .as_deref()
+                        .is_some_and(|mime| mime.starts_with("image/"))
+                        && (uri.starts_with("content://") || uri.starts_with("file://")))
+            }
             None => false,
         },
         ACTION_OPEN_DOCUMENT
@@ -855,6 +863,25 @@ mod tests {
             ..IntentFacts::default()
         };
         assert!(state.capture(&unknown, 0, 0, false, 3).is_none());
+    }
+
+    #[test]
+    fn a_view_of_an_image_uri_is_captured_but_a_text_uri_is_not() {
+        let mut state = IntentState::new();
+        let image = IntentFacts {
+            action: Some("android.intent.action.VIEW".into()),
+            data: Some("file:///sdcard/meow.jpg".into()),
+            mime_type: Some("image/jpeg".into()),
+            ..IntentFacts::default()
+        };
+        assert!(state.capture(&image, 0, 0, false, 1).is_some());
+        let text = IntentFacts {
+            action: Some("android.intent.action.VIEW".into()),
+            data: Some("file:///sdcard/notes.txt".into()),
+            mime_type: Some("text/plain".into()),
+            ..IntentFacts::default()
+        };
+        assert!(state.capture(&text, 0, 0, false, 2).is_none());
     }
 
     #[test]

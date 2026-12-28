@@ -7831,6 +7831,13 @@ fn framework_protected_broadcasts() -> std::result::Result<&'static BTreeSet<Str
         .map_err(Clone::clone)
 }
 
+/// `IPackageManager.isProtectedBroadcast(String)`: whether `action` is one of
+/// the platform's `<protected-broadcast>` actions.
+pub(crate) fn is_protected_broadcast(action: &str) -> bool {
+    PROTECTED_BROADCAST_ACTIONS.contains(&action)
+        || framework_protected_broadcasts().is_ok_and(|set| set.contains(action))
+}
+
 fn broadcast_shares_identity(options: Option<&Bundle>) -> bool {
     options
         .and_then(|bundle| bundle.get(BROADCAST_OPTION_FLAGS))

@@ -10044,19 +10044,20 @@ public final class LaunchMain {
         setFieldForce(cls, ai, "taskAffinity", sPkg);
         boolean first = activity.equals(sActivity);
         String targetActivity = first && !sTargetActivity.isEmpty() ? sTargetActivity : null;
-        if (!first && sAppBase != null) {
+        android.content.pm.ActivityInfo pmInfo = null;
+        if (sAppBase != null) {
             try {
-                android.content.pm.ActivityInfo pmInfo = sAppBase.getPackageManager()
+                pmInfo = sAppBase.getPackageManager()
                         .getActivityInfo(new ComponentName(sPkg, activity), 0);
-                if (pmInfo != null && pmInfo.targetActivity != null
-                        && !pmInfo.targetActivity.isEmpty()) {
-                    targetActivity = pmInfo.targetActivity;
-                }
             } catch (Throwable ignored) {
             }
         }
+        if (!first && pmInfo != null && pmInfo.targetActivity != null
+                && !pmInfo.targetActivity.isEmpty()) {
+            targetActivity = pmInfo.targetActivity;
+        }
         setFieldForce(cls, ai, "targetActivity", targetActivity);
-        setFieldForce(cls, ai, "permission", null);
+        setFieldForce(cls, ai, "permission", pmInfo != null ? pmInfo.permission : null);
         setFieldForce(cls, ai, "launchMode", 0);
         setFieldForce(cls, ai, "theme", activityTheme(activity, first));
         // W24: the activity's own `android:label` (unset when the manifest has
@@ -10075,7 +10076,7 @@ public final class LaunchMain {
         setFieldForce(cls, ai, "configChanges", activityConfigChanges(activity, first));
         setFieldForce(cls, ai, "softInputMode", activitySoftInputMode(activity, first));
         setFieldForce(cls, ai, "uiOptions", 0);
-        setFieldForce(cls, ai, "exported", true);
+        setFieldForce(cls, ai, "exported", pmInfo != null ? pmInfo.exported : true);
         setFieldForce(cls, ai, "enabled", true);
         return ai;
     }
@@ -10484,9 +10485,28 @@ public final class LaunchMain {
         return launchLocalActivity(intent, null, -1);
     }
 
+    /**
+     * Round-trip an Intent through the framework's own {@code writeToParcel} /
+     * {@code CREATOR}, as system_server does before delivering it back to the
+     * app. Reading it back marks it and its nested parcelables with the
+     * framework's "from parcel" local flags (for example
+     * {@code UnsafeIntentLaunchViolation} checks).
+     */
+    static android.content.Intent parcelRoundTripIntent(android.content.Intent intent) {
+        android.os.Parcel p = android.os.Parcel.obtain();
+        try {
+            intent.writeToParcel(p, 0);
+            p.setDataPosition(0);
+            return android.content.Intent.CREATOR.createFromParcel(p);
+        } finally {
+            p.recycle();
+        }
+    }
+
     static boolean launchLocalActivity(android.content.Intent intent, IBinder requester,
             int requestCode) throws Throwable {
-        android.content.ComponentName cn = intent.getComponent();
+        android.content.Intent delivered = parcelRoundTripIntent(intent);
+        android.content.ComponentName cn = delivered.getComponent();
         if (cn == null) return false;
         String activity = cn.getClassName();
         String pkg = cn.getPackageName();
@@ -10502,12 +10522,12 @@ public final class LaunchMain {
         ApplicationInfo appInfo = buildAppInfo();
         Object activityInfo = buildActivityInfoNamed(appInfo, activity);
         Configuration[] cfg = currentAndOverrideConfig(null);
-        Object tx = buildLaunchTransactionForIntent(sClient, token, null, intent, activityInfo, cfg);
+        Object tx = buildLaunchTransactionForIntent(sClient, token, null, delivered, activityInfo, cfg);
         // `FLAG_ACTIVITY_NO_USER_ACTION` (0x0004_0000) clears the pause item's
         // userLeaving flag so the old activity gets no `onUserLeaveHint`.
         // A host-armed task-switch auto-PiP uses the stock PiP pause instead.
         boolean autoEnteringPip = minted.autoEnteringPip;
-        boolean userLeaving = !autoEnteringPip && (intent.getFlags() & 0x0004_0000) == 0;
+        boolean userLeaving = !autoEnteringPip && (delivered.getFlags() & 0x0004_0000) == 0;
         IBinder previous = launchOverCurrent(token, tx, userLeaving, autoEnteringPip);
         if (previous != null) {
             if (!autoEnteringPip) startStopWatcher(token, previous);

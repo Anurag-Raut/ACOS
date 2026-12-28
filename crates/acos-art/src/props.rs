@@ -445,6 +445,8 @@ impl Props {
             // loop -- R1's log flood trigger -- cannot start.
             ("servicemanager.ready", "true"),
             ("ro.build.version.release", "14"),
+            ("ro.build.version.release_or_codename", "14"),
+            ("ro.build.version.release_or_preview_display", "14"),
             // libcutils `ashmem-dev.cpp::has_memfd_support()` is false without
             // these two properties (it logs "memfd: ro.vndk.version not defined"),
             // which sends every ashmem call down the `/dev/ashmem` ioctl path --
@@ -465,8 +467,26 @@ impl Props {
             ("ro.build.version.security_patch", "2024-01-01"),
             ("ro.build.id", "ACOS.ART.34"),
             ("ro.build.display.id", "acos-art-34"),
-            ("ro.build.type", "userdebug"),
-            ("ro.build.tags", "dev-keys"),
+            (
+                "ro.build.fingerprint",
+                "acos/acos_art/acos:14/ACOS.ART.34/12077443:user/release-keys",
+            ),
+            ("ro.build.version.incremental", "12077443"),
+            ("ro.build.type", "user"),
+            ("ro.build.tags", "release-keys"),
+            ("ro.build.date.utc", "1704067200"),
+            ("ro.build.host", "acos"),
+            ("ro.build.user", "android-build"),
+            (
+                "ro.system.build.fingerprint",
+                "acos/acos_art/acos:14/ACOS.ART.34/12077443:user/release-keys",
+            ),
+            ("ro.system.build.date.utc", "1704067200"),
+            ("ro.soc.manufacturer", "ACOS"),
+            ("ro.soc.model", "x86_64"),
+            ("ro.product.first_api_level", "34"),
+            ("ro.product.board", "acos"),
+            ("ro.boot.hardware", "acos"),
             ("ro.build.flavor", "acos_art-x86_64"),
             ("ro.debuggable", "1"),
             ("ro.secure", "0"),
@@ -719,6 +739,10 @@ mod tests {
         assert!(text.contains("ro.debuggable=1\n"));
         let round = Props::parse(&text);
         assert_eq!(round.get("ro.build.version.release"), Some("14"));
+        assert_eq!(p.get("ro.build.version.release_or_codename"), Some("14"));
+        assert_eq!(p.get("ro.build.type"), Some("user"));
+        assert_eq!(p.get("ro.build.tags"), Some("release-keys"));
+        assert_eq!(p.get("ro.product.first_api_level"), Some("34"));
     }
 
     #[test]
