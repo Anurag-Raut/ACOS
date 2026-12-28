@@ -51,6 +51,9 @@ steps:
         - '^RECORD start=ok$'
         - '^RECORD surface=true$'
         - '^RECORD display=true$'
+        - '^RECORD phase=1 color=#cc6600$'
+        - '^RECORD phase=2 color=#0066cc$'
         - '^RECORD stop=ok bytes=[1-9][0-9]+$'
+        - '^VIDEO label=screen w=160 h=284 dur_ms=[23][0-9]{3} frames=[23][0-9] rot=0 color=19 first=#[0-9a-f]{6},#[0-9a-f]{6},#[0-9a-f]{6} last=#[0-9a-f]{6},#[0-9a-f]{6},#[0-9a-f]{6} diff_max=[0-9]+ diff_mean=[0-9.]+ changed=true match=true mm=160x284'
       timeout_ms: 10000
   - assert_no_crash: {}

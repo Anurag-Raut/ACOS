@@ -1,8 +1,8 @@
 version: 1
 name: camera-record-wrong
 description: >-
-  NEGATIVE: camera2 recording produces a non-empty MP4, so claiming a zero-byte
-  RECORD ok must fail with ASSERTION_FAILED.
+  NEGATIVE: camera2 recording decodes to colour-bar frames, so claiming a black
+  first frame must fail with ASSERTION_FAILED.
 app: fixtures/build/apps/camera-probe.apk
 engine: art
 fallback: forbid
@@ -35,6 +35,8 @@ steps:
   - wait_for:
       selector: {id: status, text: {contains: "RECORD ok bytes="}}
       timeout_ms: 30000
-  - assert_text:
-      selector: {id: status}
-      text: {contains: "RECORD ok bytes=0"}
+  - assert_log:
+      tag: cameraprobe
+      patterns:
+        - '^VIDEO label=record w=640 h=480 .* first=#000000,#000000,#000000 .*'
+      timeout_ms: 3000

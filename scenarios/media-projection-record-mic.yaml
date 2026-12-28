@@ -72,7 +72,11 @@ steps:
         - '^RECORDMIC start=ok$'
         - '^RECORDMIC surface=true$'
         - '^RECORDMIC display=true$'
+        - '^RECORDMIC phase=1 color=#cc6600$'
+        - '^RECORDMIC phase=2 color=#0066cc$'
         - '^RECORDMIC stop=ok bytes=[1-9][0-9]+$'
+        - '^VIDEO label=mic w=160 h=284 dur_ms=[23][0-9]{3} frames=[23][0-9] rot=0 color=19 first=#[0-9a-f]{6},#[0-9a-f]{6},#[0-9a-f]{6} last=#[0-9a-f]{6},#[0-9a-f]{6},#[0-9a-f]{6} diff_max=[0-9]+ diff_mean=[0-9.]+ changed=true match=true mm=160x284'
+        - '^AUDIO label=mic sr=44100 ch=1 dur_ms=2[0-9]{3} mm_dur_ms=[23][0-9]{3} frames=[1-9][0-9]{4,} rms=[1-9][0-9]{3,}\.?[0-9]* amp440=[1-9][0-9]{3,}\.?[0-9]* ratio=[0-2]\.[0-9]+ tone=true match=true$'
       timeout_ms: 10000
   - service_ctl:
       module: media.playback

@@ -538,6 +538,13 @@ public final class MainActivity extends Activity {
             if (recorder != null) {
                 recorder.stop();
                 log("RECORD stop=ok bytes=" + out.length());
+                int[][] pts = {{40, 120}, {440, 120}, {520, 120}};
+                int[] expected = {
+                        MpCheck.rgb(255, 255, 255),
+                        MpCheck.rgb(255, 0, 0),
+                        MpCheck.rgb(0, 0, 255),
+                };
+                MpCheck.probeVideo(TAG, out, "record", pts, expected, expected, 60);
                 log("RECORD ok bytes=" + out.length());
             }
         } catch (Throwable t) {

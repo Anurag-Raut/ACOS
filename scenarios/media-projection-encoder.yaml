@@ -44,6 +44,7 @@ steps:
         - '^ENCODER mediarecorder start=ok$'
         - '^ENCODER mediarecorder surface=true$'
         - '^ENCODER mediarecorder stop=ok bytes=[1-9][0-9]+$'
+        - '^VIDEO label=encoder w=64 h=64 dur_ms=[0-9]{3} frames=3 rot=0 color=19 first=#[0-9a-f]{6},#[0-9a-f]{6},#[0-9a-f]{6},#[0-9a-f]{6} last=#[0-9a-f]{6},#[0-9a-f]{6},#[0-9a-f]{6},#[0-9a-f]{6} diff_max=[0-9]+ diff_mean=[0-9.]+ changed=true match=true mm=64x64'
         - '^ENCODER done$'
       timeout_ms: 10000
   - assert_no_crash: {}

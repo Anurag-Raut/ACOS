@@ -49,6 +49,7 @@ public class MainActivity extends Activity {
     private String lastFrameLog = "";
     private boolean recordMode;
     private boolean recordAudio;
+    private View swatch;
     private MediaRecorder screenRecorder;
     private int recordWidth = 160;
     private int recordHeight = 284;
@@ -93,7 +94,7 @@ public class MainActivity extends Activity {
         addButton(root, R.id.rec_seq, "Probe sequential recorders", this::probeRecorderSequential);
         addButton(root, R.id.rec_par, "Probe parallel recorders", this::probeRecorderParallel);
 
-        View swatch = new View(this);
+        swatch = new View(this);
         swatch.setId(R.id.swatch);
         swatch.setBackgroundColor(Color.rgb(0x33, 0x66, 0x99));
         root.addView(swatch, new LinearLayout.LayoutParams(
@@ -241,6 +242,15 @@ public class MainActivity extends Activity {
                 Log.i(TAG, tag + " start=ok");
                 Surface surface = recorder.getSurface();
                 Log.i(TAG, tag + " surface=" + (surface != null));
+                final Handler phaseHandler = new Handler(Looper.getMainLooper());
+                phaseHandler.postDelayed(() -> {
+                    swatch.setBackgroundColor(Color.rgb(0xcc, 0x66, 0x00));
+                    Log.i(TAG, tag + " phase=1 color=#cc6600");
+                }, 1000);
+                phaseHandler.postDelayed(() -> {
+                    swatch.setBackgroundColor(Color.rgb(0x00, 0x66, 0xcc));
+                    Log.i(TAG, tag + " phase=2 color=#0066cc");
+                }, 2000);
                 VirtualDisplay vd = projection.createVirtualDisplay("ScreenRecord",
                         recordWidth, recordHeight, 320,
                         DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
@@ -250,7 +260,17 @@ public class MainActivity extends Activity {
                 Thread.sleep(3000);
                 vd.release();
                 recorder.stop();
+                phaseHandler.removeCallbacksAndMessages(null);
+                runOnUiThread(() -> swatch.setBackgroundColor(Color.rgb(0x33, 0x66, 0x99)));
                 Log.i(TAG, tag + " stop=ok bytes=" + out.length());
+                int[][] pts = {{30, 260}, {80, 250}, {120, 270}};
+                int[] first = {0x336699, 0x336699, 0x336699};
+                int[] last = {0x0066cc, 0x0066cc, 0x0066cc};
+                MpCheck.probeVideo(TAG, out, recordAudio ? "mic" : "screen",
+                        pts, first, last, 45);
+                if (recordAudio) {
+                    MpCheck.probeAudio(TAG, out, "mic", 440.0, 44100, 1);
+                }
                 setStatus(tag + " ok bytes=" + out.length());
             } catch (Throwable t) {
                 Log.i(TAG, tag + " err=" + errOf(t));
@@ -314,7 +334,7 @@ public class MainActivity extends Activity {
     private void logRecorderVideo(String label, File out, int baseColor) {
         int[][] pts = {{4, 20}, {60, 4}, {4, 60}, {60, 60}, {32, 32}};
         int[] expected = {baseColor, baseColor, baseColor, baseColor};
-        MpCheck.probeVideo(TAG, out, label, pts, expected, 40);
+        MpCheck.probeVideo(TAG, out, label, pts, expected, expected, 40);
     }
 
     private void probeRecorderSequential() {
@@ -758,18 +778,27 @@ public class MainActivity extends Activity {
                 Log.i(TAG, "ENCODER mediarecorder start=ok");
                 Surface surface = recorder.getSurface();
                 Log.i(TAG, "ENCODER mediarecorder surface=" + (surface != null));
-                for (int i = 0; i < 3; i++) {
+                int[] colors = {
+                        Color.rgb(0x33, 0x66, 0x99),
+                        Color.rgb(0xcc, 0x66, 0x00),
+                        Color.rgb(0x00, 0x66, 0xcc),
+                };
+                for (int i = 0; i < colors.length; i++) {
                     Canvas canvas = surface.lockCanvas(null);
                     if (canvas == null) {
                         Log.i(TAG, "ENCODER mediarecorder lock=null");
                         break;
                     }
-                    canvas.drawColor(Color.rgb(0x33, 0x66, 0x99));
+                    canvas.drawColor(colors[i]);
                     surface.unlockCanvasAndPost(canvas);
-                    Thread.sleep(100);
+                    Thread.sleep(150);
                 }
                 recorder.stop();
                 Log.i(TAG, "ENCODER mediarecorder stop=ok bytes=" + out.length());
+                int[][] pts = {{4, 20}, {60, 4}, {4, 60}, {60, 60}};
+                int[] first = {0x336699, 0x336699, 0x336699, 0x336699};
+                int[] last = {0x0066cc, 0x0066cc, 0x0066cc, 0x0066cc};
+                MpCheck.probeVideo(TAG, out, "encoder", pts, first, last, 45);
             } catch (Throwable t) {
                 Log.i(TAG, "ENCODER mediarecorder err=" + errOf(t));
             } finally {

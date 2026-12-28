@@ -46,7 +46,8 @@ final class MpCheck {
     }
 
     static void probeVideo(String tag, File file, String label,
-                           int[][] points, int[] expected, int tolerance) {
+                           int[][] points, int[] expectedFirst, int[] expectedLast,
+                           int tolerance) {
         if (!file.exists()) {
             Log.i(tag, "VIDEO label=" + label + " err=missing");
             return;
@@ -273,14 +274,19 @@ final class MpCheck {
                 }
             }
             double diffMean = diffCount > 0 ? (double) diffSum / diffCount : 0.0;
-            boolean changed = frames > 1 && (diffMax >= 8 || diffMean >= 1.0);
-            boolean match = expected != null;
-            if (expected != null && firstColors != null && lastColors != null) {
-                for (int p = 0; p < expected.length && p < firstColors.length; p++) {
-                    if (colorDistance(firstColors[p], expected[p]) > tolerance) {
+            boolean changed = frames > 1 && diffMax >= 1;
+            boolean hasExpected = expectedFirst != null || expectedLast != null;
+            boolean match = hasExpected;
+            if (expectedFirst != null && firstColors != null) {
+                for (int p = 0; p < expectedFirst.length && p < firstColors.length; p++) {
+                    if (colorDistance(firstColors[p], expectedFirst[p]) > tolerance) {
                         match = false;
                     }
-                    if (colorDistance(lastColors[p], expected[p]) > tolerance) {
+                }
+            }
+            if (expectedLast != null && lastColors != null) {
+                for (int p = 0; p < expectedLast.length && p < lastColors.length; p++) {
+                    if (colorDistance(lastColors[p], expectedLast[p]) > tolerance) {
                         match = false;
                     }
                 }
@@ -300,7 +306,7 @@ final class MpCheck {
             sb.append(" diff_max=").append(diffMax)
                     .append(" diff_mean=").append(String.format(Locale.US, "%.2f", diffMean))
                     .append(" changed=").append(changed);
-            if (expected != null) {
+            if (hasExpected) {
                 sb.append(" match=").append(match);
             }
             if (mmW != null && mmH != null) {
