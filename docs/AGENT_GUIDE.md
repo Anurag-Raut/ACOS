@@ -2174,8 +2174,11 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   app-owned software canvases still throw the stock error.** The guest ships
   **ANGLE on SwiftShader's CPU Vulkan ICD**, ON by default
   (`gles: angle-swiftshader` in `acos doctor` and in `acos_capabilities`;
-  `gles: none` when the image did not install it, in which case every app still
-  launches exactly as before). What that buys you: a real EGL context at
+  `gles: none` when the provider is not staged, in which case every app still
+  launches exactly as before and `acos doctor` prints the exact repair command
+  `tools/fetch/art-sysroot.sh --out <path>`; that script stages the provider and
+  builds the ICD with `tools/fetch/build-swiftshader-icd.sh` when needed). What
+  that buys you: a real EGL context at
   `OpenGL ES 3.1` inside the guest, so `Bitmap.wrapHardwareBuffer` +
   `Bitmap.copy(ARGB_8888)`, `Bitmap.Config.HARDWARE` decodes and GPU readbacks
   run on the CPU rasteriser (SwiftShader), including the 1080×2400
