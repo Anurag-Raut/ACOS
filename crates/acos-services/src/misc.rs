@@ -2270,6 +2270,8 @@ pub struct InputState {
     pub port_associations: std::collections::BTreeMap<String, i32>,
     /// Runtime input-port to display unique-id associations.
     pub unique_id_associations: std::collections::BTreeMap<String, String>,
+    /// Input devices disabled via `disableInputDevice`.
+    pub disabled_devices: std::collections::BTreeSet<i32>,
     /// Non-fatal unsupported-API notes.
     pub unsupported: Vec<crate::host::UnsupportedNote>,
 }
@@ -2285,6 +2287,7 @@ impl InputState {
             pointer_icon_type: 1000,
             port_associations: std::collections::BTreeMap::new(),
             unique_id_associations: std::collections::BTreeMap::new(),
+            disabled_devices: std::collections::BTreeSet::new(),
             unsupported: Vec::new(),
         }
     }
@@ -2487,6 +2490,30 @@ impl ServiceObject for InputService {
                 if let Some(l) = args.first().and_then(Value::as_binder) {
                     state.listeners.push(l.0);
                 }
+                Vec::new()
+            }
+            "isInputDeviceEnabled" => {
+                let device_id = args.first().and_then(Value::as_int).unwrap_or(0);
+                let enabled =
+                    (device_id == 0 || device_id == -1) && !state.disabled_devices.contains(&device_id);
+                vec![Value::Bool(enabled)]
+            }
+            "enableInputDevice" => {
+                self.enforce(
+                    "android.permission.DISABLE_INPUT_DEVICE",
+                    "Requires DISABLE_INPUT_DEVICE permission",
+                )?;
+                let device_id = args.first().and_then(Value::as_int).unwrap_or(0);
+                state.disabled_devices.remove(&device_id);
+                Vec::new()
+            }
+            "disableInputDevice" => {
+                self.enforce(
+                    "android.permission.DISABLE_INPUT_DEVICE",
+                    "Requires DISABLE_INPUT_DEVICE permission",
+                )?;
+                let device_id = args.first().and_then(Value::as_int).unwrap_or(0);
+                state.disabled_devices.insert(device_id);
                 Vec::new()
             }
             "hasKeys" => {
@@ -5415,5 +5442,66 @@ mod tests {
         )
         .unwrap();
         assert_eq!(loc_decoded, vec![Value::Int(29)]);
+    }
+
+    #[test]
+    fn input_manager_enable_disable_device() {
+        let mut host = crate::host::ServiceHost::standard();
+        let binder = host.check_service("input").unwrap().unwrap();
+        let is_enabled = host
+            .method("android.hardware.input.IInputManager", "isInputDeviceEnabled")
+            .unwrap()
+            .clone();
+        let disable = host
+            .method("android.hardware.input.IInputManager", "disableInputDevice")
+            .unwrap()
+            .clone();
+        let enable = host
+            .method("android.hardware.input.IInputManager", "enableInputDevice")
+            .unwrap()
+            .clone();
+
+        let call_is_enabled = |host: &mut crate::host::ServiceHost, id: i32| {
+            let mut req = crate::codec::build_request(
+                "android.hardware.input.IInputManager",
+                &is_enabled,
+                &[Value::Int(id)],
+            )
+            .unwrap();
+            req.set_data_position(0);
+            let mut rep = acos_parcel::Parcel::new();
+            host.transact(binder, is_enabled.code, &mut req, &mut rep, 0)
+                .unwrap();
+            rep.set_data_position(0);
+            crate::codec::parse_reply("android.hardware.input.IInputManager", &is_enabled, &mut rep)
+                .unwrap()
+        };
+
+        assert_eq!(call_is_enabled(&mut host, 0), vec![Value::Bool(true)]);
+        assert_eq!(call_is_enabled(&mut host, 99), vec![Value::Bool(false)]);
+
+        let mut req = crate::codec::build_request(
+            "android.hardware.input.IInputManager",
+            &disable,
+            &[Value::Int(0)],
+        )
+        .unwrap();
+        req.set_data_position(0);
+        let mut rep = acos_parcel::Parcel::new();
+        host.transact(binder, disable.code, &mut req, &mut rep, 0)
+            .unwrap();
+        assert_eq!(call_is_enabled(&mut host, 0), vec![Value::Bool(false)]);
+
+        let mut req = crate::codec::build_request(
+            "android.hardware.input.IInputManager",
+            &enable,
+            &[Value::Int(0)],
+        )
+        .unwrap();
+        req.set_data_position(0);
+        let mut rep = acos_parcel::Parcel::new();
+        host.transact(binder, enable.code, &mut req, &mut rep, 0)
+            .unwrap();
+        assert_eq!(call_is_enabled(&mut host, 0), vec![Value::Bool(true)]);
     }
 }
