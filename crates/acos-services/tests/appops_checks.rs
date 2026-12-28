@@ -15,7 +15,7 @@ use acos_services::declared::{
     MODE_ERRORED, MODE_IGNORED,
 };
 use acos_services::exception::{EX_ILLEGAL_ARGUMENT, EX_SECURITY};
-use acos_services::host::{ServiceHost, ServiceObject};
+use acos_services::host::{ServiceHost, ServiceObject, GUEST_BINDER_TAG};
 use acos_services::permissions::PermissionStore;
 use acos_services::value::Value;
 use acos_services::ServiceError;
@@ -459,8 +459,6 @@ fn malformed_operation_codes_raise_illegal_argument() {
 fn unsupported_operations_are_rejected_explicitly() {
     let mut svc = AppOpsService::new(Arc::new(Mutex::new(AppOpsState::new())));
     for name in [
-        "startWatchingMode",
-        "startWatchingModeWithFlags",
         "startWatchingNoted",
         "startWatchingAsyncNoted",
         "getHistoricalOps",
@@ -486,6 +484,78 @@ fn unsupported_operations_are_rejected_explicitly() {
         .call(IFACE, method("shouldCollectNotes"), &[Value::Int(26)])
         .expect("shouldCollectNotes is implemented");
     assert_eq!(reply.reply, vec![Value::Bool(true)]);
+}
+
+#[test]
+fn watching_mode_retains_callback_and_reports_set_mode() {
+    let state = Arc::new(Mutex::new(AppOpsState::new()));
+    let mut svc = AppOpsService::new(Arc::clone(&state));
+    let callback = acos_parcel::BinderId(GUEST_BINDER_TAG | 0x77);
+    let start = svc
+        .call(
+            IFACE,
+            method("startWatchingModeWithFlags"),
+            &[
+                Value::Int(66),
+                Value::Str(Some(PKG.to_string())),
+                Value::Int(2),
+                Value::Binder(Some(callback)),
+            ],
+        )
+        .expect("startWatchingModeWithFlags answers");
+    assert!(start.reply.is_empty());
+    assert_eq!(svc.drain_retained(), vec![callback]);
+    assert!(svc.drain_retained().is_empty());
+
+    let set = svc
+        .call(
+            IFACE,
+            method("setMode"),
+            &[
+                Value::Int(66),
+                Value::Int(APP_UID),
+                Value::Str(Some(PKG.to_string())),
+                Value::Int(0),
+            ],
+        )
+        .expect("setMode answers");
+    assert_eq!(set.deliveries.len(), 1);
+    let delivery = &set.deliveries[0];
+    assert_eq!(delivery.target, callback);
+    assert_eq!(delivery.interface, "com.android.internal.app.IAppOpsCallback");
+    assert_eq!(delivery.code, 1);
+    assert_eq!(delivery.method, "opChanged");
+    let mut data = delivery.data.clone();
+    data.set_data_position(0);
+    data.enforce_interface("com.android.internal.app.IAppOpsCallback")
+        .expect("callback interface token");
+    assert_eq!(data.read_int32().unwrap(), 66);
+    assert_eq!(data.read_int32().unwrap(), APP_UID);
+    assert_eq!(data.read_string16().unwrap().as_deref(), Some(PKG));
+
+    let other_package = svc
+        .call(
+            IFACE,
+            method("setMode"),
+            &[
+                Value::Int(66),
+                Value::Int(APP_UID),
+                Value::Str(Some("other.package".to_string())),
+                Value::Int(0),
+            ],
+        )
+        .expect("setMode other package answers");
+    assert!(other_package.deliveries.is_empty());
+
+    let stop = svc
+        .call(
+            IFACE,
+            method("stopWatchingMode"),
+            &[Value::Binder(Some(callback))],
+        )
+        .expect("stopWatchingMode answers");
+    assert!(stop.reply.is_empty());
+    assert_eq!(svc.drain_released(), vec![callback]);
 }
 
 #[test]
