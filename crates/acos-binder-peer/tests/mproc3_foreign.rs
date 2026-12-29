@@ -178,6 +178,36 @@ fn the_owners_reply_is_relayed_back_as_the_callers_reply() {
 }
 
 #[test]
+fn an_owner_status_reply_is_relayed_as_a_status_reply() {
+    let (mut peer, _, node) = peer_with_a_service();
+    let req = Frame::plain(F_REQ, 42, PING_TRANSACTION, 0, node, Vec::new());
+    let out = peer.handle_tagged(TAG_PRIMARY, req);
+    let (_, forwarded) = out
+        .iter()
+        .find(|(_, f)| f.ty == F_TXN)
+        .expect("the transaction was forwarded");
+    let status = (-2147483646i32).to_le_bytes().to_vec();
+    let owner_reply = Frame::plain(
+        acos_binder_peer::F_REP,
+        forwarded.seq,
+        0,
+        acos_binder_peer::TF_STATUS_CODE,
+        0,
+        status.clone(),
+    );
+    let out = peer.handle_tagged(1, owner_reply);
+    let (dest, relayed) = out
+        .iter()
+        .find(|(_, f)| f.ty == F_RSP)
+        .expect("the status reply was relayed");
+    assert_eq!(*dest, TAG_PRIMARY);
+    assert_eq!(relayed.seq, 42, "with the caller's own sequence number");
+    assert_eq!(relayed.code, 0);
+    assert_eq!(relayed.flags & acos_binder_peer::TF_STATUS_CODE, acos_binder_peer::TF_STATUS_CODE);
+    assert_eq!(relayed.data, status, "the status payload is unchanged");
+}
+
+#[test]
 fn a_one_way_transaction_is_forwarded_without_a_pending_reply() {
     let (mut peer, _, node) = peer_with_a_service();
     let req = Frame::plain(

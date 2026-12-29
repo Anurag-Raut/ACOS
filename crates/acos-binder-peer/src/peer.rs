@@ -1860,15 +1860,24 @@ impl Peer {
     /// Returns `None` when the reply belongs to a reverse delivery instead (the
     /// pre-MPROC3 case, which keeps its existing logging path).
     fn relay_foreign_reply(&mut self, owner: u32, frame: &Frame) -> Option<(u32, Frame)> {
-        let (caller, caller_seq, node) = self.pending_foreign.remove(&(owner, frame.seq))?;
+        let (caller, caller_seq, _node) = self.pending_foreign.remove(&(owner, frame.seq))?;
         if !self.process(caller).is_some_and(ProcessConn::connected) {
             return None;
         }
         if frame.flags & TF_STATUS_CODE != 0 {
-            // libbinder never reached `onTransact` in the owner: the call failed.
+            // The owner's libbinder wrote a status reply (for example an
+            // uncaught RuntimeException becomes UNKNOWN_TRANSACTION and an
+            // empty reply). Relay the status unchanged so the caller sees the
+            // same BR_REPLY with TF_STATUS_CODE the kernel would deliver.
             self.reverse_failed = self.reverse_failed.saturating_add(1);
-            let base = Frame::plain(F_RSP, caller_seq, 0, 0, 0, Vec::new());
-            let reply = self.error_reply(&base, &ServiceError::UnknownBinder { handle: node });
+            let reply = Frame::plain(
+                F_RSP,
+                caller_seq,
+                0,
+                TF_STATUS_CODE,
+                0,
+                frame.data.clone(),
+            );
             return Some((caller, reply));
         }
         let data = self.import_parcel_for(owner, frame);

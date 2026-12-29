@@ -43,6 +43,8 @@ use acos_protocol::Event;
 use crate::codec;
 use crate::error::{codes, Result, ServiceError};
 use crate::exception::{write_exception, write_no_exception, EX_SERVICE_SPECIFIC};
+
+const DUMP_TRANSACTION: u32 = 0x5F44_4D50;
 use crate::trace::{self, CallTrace, TraceSink};
 
 /// Ceiling on binder owner records (one per app binder the service layer saw).
@@ -5392,6 +5394,29 @@ impl ServiceHost {
         )
     }
 
+    fn dump_binder_output(&self, descriptor: &str, fd: std::os::fd::BorrowedFd<'_>) {
+        if descriptor != "android.os.IPowerManager" {
+            return;
+        }
+        let (present, charging, wake_locks) = self
+            .power_state()
+            .map(|state| {
+                let state = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (
+                    state.battery_present,
+                    state.charging,
+                    state.wake_locks.len(),
+                )
+            })
+            .unwrap_or((false, false, 0));
+        let text = format!(
+            "POWER MANAGER (dumpsys power)\n  battery_present={present}\n  charging={charging}\n  wake_locks={wake_locks}\n"
+        );
+        let _ = rustix::io::write(fd, text.as_bytes());
+    }
+
     fn pms_mut(&mut self) -> Result<&mut crate::pms::PmsService> {
         let object = self.ensure("android.content.pm.IPackageManager")?;
         object
@@ -5525,6 +5550,26 @@ impl ServiceHost {
             .copied()
             .unwrap_or("<unknown>")
             .to_string();
+
+        if code == DUMP_TRANSACTION {
+            let fd = data.read_file_descriptor()?;
+            let args = data.read_string16_array()?;
+            if let Some(fd) = fd {
+                if let Some(borrowed) = data.borrowed_file_descriptor(fd) {
+                    self.dump_binder_output(binder_descriptor.as_str(), borrowed);
+                }
+            }
+            if !oneway {
+                reply.reset();
+                write_no_exception(reply);
+            }
+            return Ok(CallInfo {
+                interface: binder_descriptor,
+                method: "dump".into(),
+                args: format!("{} arg(s)", args.map_or(0, |a| a.len())),
+                reply: "<dump>".into(),
+            });
+        }
 
         // The interface token is authoritative (it is what `enforceInterface`
         // checks). A missing token is a malformed request.

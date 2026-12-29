@@ -356,6 +356,9 @@ struct slot {
     uint8_t* offs;
     size_t offs_size;
     uint32_t status;
+    // F_RSP `flags` bits that belong in BR_REPLY (TF_STATUS_CODE): the data is
+    // the status word libbinder wrote for a failed reply.
+    uint32_t reply_flags;
     // v4: the sender identity carried by the F_RSP header, reported as
     // BR_REPLY's `binder_transaction_data.sender_pid/sender_euid` (BINDERPID).
     uint32_t sender_pid;
@@ -1578,6 +1581,7 @@ static void dispatch_frame(uint32_t type, struct fhdr* h, uint8_t* payload, int*
             s->data_size = (size_t)h->data_size;
             s->offs_size = (size_t)h->offsets_size;
             s->status = h->code;
+            s->reply_flags = h->flags & TF_STATUS_CODE;
             s->sender_pid = h->sender_pid;
             s->sender_euid = h->sender_euid;
             s->dead = (h->flags & E3G_RSP_DEAD) != 0;
@@ -2026,7 +2030,7 @@ static int build_reply(struct slot* s) {
     tr.target.ptr = 0;
     tr.cookie = 0;
     tr.code = 0;
-    tr.flags = 0;
+    tr.flags = s->reply_flags;
     // v4: the reply's sender is the process that sent it (the host), the same
     // thing the kernel reports for BR_REPLY.
     tr.sender_pid = (int32_t)s->sender_pid;
