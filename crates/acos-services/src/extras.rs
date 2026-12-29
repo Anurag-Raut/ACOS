@@ -1358,9 +1358,17 @@ impl ServiceObject for PowerService {
             | "isLowPowerStandbySupported"
             | "isLowPowerStandbyEnabled"
             | "isExemptFromLowPowerStandby"
+            | "isReasonAllowedInLowPowerStandby"
+            | "isFeatureAllowedInLowPowerStandby"
             | "isScreenBrightnessBoosted"
             | "isAmbientDisplayAvailable"
             | "isAmbientDisplaySuppressed" => vec![Value::Bool(false)],
+            // Low power standby is unsupported, so its setters have no effect.
+            "setLowPowerStandbyEnabled"
+            | "setLowPowerStandbyActiveDuringMaintenance"
+            | "forceLowPowerStandbyActive"
+            | "setLowPowerStandbyPolicy" => Vec::new(),
+            "getLowPowerStandbyPolicy" => vec![typed_null()],
             // Apps commonly ask whether they are exempt from battery
             // optimisations; on a device with no whitelist the answer is no.
             "isIgnoringBatteryOptimizations" => vec![Value::Bool(false)],

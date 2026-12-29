@@ -110,6 +110,7 @@ pub mod shell_permissions;
 pub mod uri_grants;
 pub mod status_strip;
 pub mod surface_client;
+pub mod time_detector;
 pub mod trace;
 // ADR-0031: the `webviewupdate` peer (`IWebViewUpdateService`).
 pub mod value;

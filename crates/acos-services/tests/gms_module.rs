@@ -590,6 +590,8 @@ fn assert_host_owned_record(
             binder: *binder,
             auto_create: *auto_create,
             binding: 0,
+            include_capabilities: false,
+            waive_priority: false,
         })
         .collect();
     assert_eq!(record.connections, expected);

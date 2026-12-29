@@ -2057,6 +2057,7 @@ impl<'a> Sandbox<'a> {
         }
         a.push("--tmpfs".into());
         a.push("/".into());
+        let _ = fs::create_dir_all(r.sysroot.join("system/app"));
         a.push("--ro-bind".into());
         a.push(r.sysroot.join("system").into());
         a.push("/system".into());
@@ -2104,13 +2105,30 @@ impl<'a> Sandbox<'a> {
             // this run's private root (S4). Nothing else under <data> is visible.
             a.push("--dir".into());
             a.push("/data".into());
-            for sub in ["system", "app", "overlay", "lib", "shim"] {
+            for sub in ["system", "overlay", "lib", "shim"] {
                 let host = r.data.join(sub);
                 if host.exists() {
                     a.push("--ro-bind".into());
                     a.push(host.into());
                     a.push(format!("/data/{sub}").into());
                 }
+            }
+            let shared_app = r.data.join("app");
+            if shared_app.exists() {
+                a.push("--tmpfs".into());
+                a.push("/data/app".into());
+                let mut entries: Vec<_> = fs::read_dir(&shared_app)?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                entries.sort_by_key(|entry| entry.file_name());
+                for entry in entries {
+                    let name = entry.file_name();
+                    a.push("--ro-bind".into());
+                    a.push(entry.path().into());
+                    a.push(Path::new("/data/app").join(&name).into_os_string());
+                }
+                a.push("--chmod".into());
+                a.push("0111".into());
+                a.push("/data/app".into());
             }
             for f in ["apex-info-list.xml", props::PROPS_FILE] {
                 let host = r.data.join(f);
@@ -2170,6 +2188,18 @@ impl<'a> Sandbox<'a> {
                 a.push("--bind".into());
                 a.push(app_data.clone().into());
                 a.push("/data/app-data".into());
+                a.push("--dir".into());
+                a.push("/data/cache".into());
+                a.push("--dir".into());
+                a.push("/data/user".into());
+                a.push("--symlink".into());
+                a.push("/data/app-data".into());
+                a.push("/data/user/0".into());
+                a.push("--dir".into());
+                a.push("/data/user_de".into());
+                a.push("--symlink".into());
+                a.push("/data/app-data/.device-protected".into());
+                a.push("/data/user_de/0".into());
                 if self.seccomp_guest || zygote_session_launcher {
                     let package = process_package.clone().ok_or_else(|| {
                         Error::Layout(
@@ -2274,7 +2304,7 @@ impl<'a> Sandbox<'a> {
         a.push("--ro-bind".into());
         a.push("/sys".into());
         a.push("/sys".into());
-        let mut fixed_dirs = vec!["/vendor", "/product", "/system_ext"];
+        let mut fixed_dirs = vec!["/vendor", "/product", "/system_ext", "/cache"];
         if run_root.is_none() {
             // Present only in the shared-tree layout; a run gets /data/tmp from
             // its own root instead (`--dir` over a bind would be redundant).
@@ -3602,7 +3632,7 @@ mod tests {
             }
         }
         // 2. Each shared input is read-only, including the boot image.
-        for sub in ["system", "app", "overlay", "lib", "shim", "img"] {
+        for sub in ["system", "overlay", "lib", "shim", "img"] {
             let src = data.join(sub).display().to_string();
             let dst = format!("/data/{sub}");
             assert!(
@@ -3610,6 +3640,16 @@ mod tests {
                 "{sub} must be --ro-bind in a run ({src} -> {dst}): {argv:?}"
             );
         }
+        assert!(
+            argv.windows(2)
+                .any(|w| w[0] == "--tmpfs" && w[1] == "/data/app"),
+            "/data/app must be an ephemeral read-only-listing view"
+        );
+        assert!(
+            argv.windows(3)
+                .any(|w| w[0] == "--chmod" && w[1] == "0111" && w[2] == "/data/app"),
+            "/data/app must hide its entries from the guest"
+        );
         assert!(
             has_pair(
                 &argv,
@@ -4386,6 +4426,24 @@ mod tests {
         assert!(
             !has_pair(&argv, "--bind", &view, "/storage/emulated/0"),
             "the volume parent must be read-only: {argv:?}"
+        );
+        assert!(
+            has_pair(&argv, "--symlink", "/data/app-data", "/data/user/0"),
+            "the CE package path must resolve to app-data: {argv:?}"
+        );
+        assert!(
+            has_pair(
+                &argv,
+                "--symlink",
+                "/data/app-data/.device-protected",
+                "/data/user_de/0"
+            ),
+            "the DE package path must resolve to app-data: {argv:?}"
+        );
+        assert!(
+            argv.windows(2)
+                .any(|pair| pair[0] == "--dir" && pair[1] == "/data/cache"),
+            "the download cache directory must exist: {argv:?}"
         );
         let parent = crate::session_data::storage_root_for(&app_data);
         let sibling_view = sibling.view_root.to_string_lossy().to_string();

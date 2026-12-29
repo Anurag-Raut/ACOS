@@ -41,7 +41,9 @@ use acos_parcel::{BinderId, BinderKind, FlatObject, Parcel};
 use acos_services::{codes, exception, registry, ServiceError, ServiceHost};
 
 use crate::protocol::{
-    Frame, F_DEATH, F_HELLO, F_REF, F_REP, F_REQ, F_RSP, F_TXN, F_UNREF, INTERFACE_TRANSACTION,
+    Frame, F_DEATH, F_HELLO, F_IDENTITY, F_KILL, F_REF, F_REP, F_REQ, F_RSP, F_TXN,
+    F_UNREF,
+    INTERFACE_TRANSACTION,
     PING_TRANSACTION, PROTOCOL_VERSION, REF_RELEASE, RSP_DEAD, SUI_BRIDGE_TRANSACTION, TF_ONE_WAY,
     TF_STATUS_CODE,
 };
@@ -1133,6 +1135,17 @@ impl Peer {
         state.process(tag).map(|p| p.uid).filter(|uid| *uid != 0)
     }
 
+    fn effective_process_uid(&mut self, tag: u32) -> Option<u32> {
+        if let Some(uid) = self.process(tag).and_then(|conn| conn.verified_uid) {
+            if uid != 0 && uid != acos_parcel::UNAUTHENTICATED_UID {
+                return Some(uid);
+            }
+        }
+        self.process_uid(tag)
+            .and_then(|uid| u32::try_from(uid).ok())
+            .filter(|uid| *uid != 0)
+    }
+
     /// BINDERPID: the caller identity a transaction from process `tag` runs
     /// with, i.e. what `Binder.getCallingUid/Pid` must answer inside the host
     /// service that handles it.
@@ -1416,6 +1429,53 @@ impl Peer {
                     }
                 }
                 return out;
+            }
+            F_IDENTITY => {
+                // The driver's host-visible pid (v6): read from SO_PEERCRED
+                // when the serve loop admitted the connection. A peer driven
+                // directly by tests has no socket identity and answers 0.
+                let pid = self
+                    .process(tag)
+                    .map(|conn| conn.pid)
+                    .filter(|pid| *pid > 0)
+                    .map_or(0, |pid| pid as u32);
+                out.push((
+                    tag,
+                    Frame::plain(F_IDENTITY, frame.seq, pid, 0, 0, Vec::new()),
+                ));
+            }
+            F_KILL => {
+                let pid = frame.code as i32;
+                let sig = frame.flags as i32;
+                let caller_uid = self.effective_process_uid(tag);
+                let target_tag = self.conns.iter().enumerate().find_map(|(index, conn)| {
+                    conn.as_ref()
+                        .filter(|conn| conn.connected && conn.pid == pid)
+                        .map(|_| index as u32)
+                });
+                let code = if pid <= 0 || !(0..=64).contains(&sig) {
+                    libc::EINVAL as u32
+                } else if let Some(target_tag) = target_tag {
+                    let target_uid = self.effective_process_uid(target_tag);
+                    if caller_uid.is_none() || target_uid != caller_uid {
+                        libc::EPERM as u32
+                    } else {
+                        let rc = unsafe { libc::kill(pid, sig) };
+                        if rc == 0 {
+                            0
+                        } else {
+                            std::io::Error::last_os_error()
+                                .raw_os_error()
+                                .unwrap_or(libc::EINVAL) as u32
+                        }
+                    }
+                } else {
+                    libc::ESRCH as u32
+                };
+                out.push((
+                    tag,
+                    Frame::plain(F_KILL, frame.seq, code, 0, 0, Vec::new()),
+                ));
             }
             F_UNREF => {
                 if frame.target & NODE_TAG != 0 {
@@ -1770,10 +1830,9 @@ impl Peer {
         // with the *caller's* identity, exactly as the kernel would deliver it.
         // The relay is the peer's, but the sender is not: the caller's uid and
         // pid come from its own connection, so a guest -> guest call reports the
-        // real caller and not `system_server`. Each guest has its own PID
-        // namespace, so the target must see the caller's namespace-local pid
-        // (the value its driver wrote in the request), not the host pid in the
-        // process record; `AttributionSource` compares the two inside the target.
+        // real caller and not `system_server`. v6: the driver knows its
+        // host-visible pid (`F_IDENTITY`), which is what its `Process.myPid()`
+        // and header report, so both sides of the process boundary agree.
         let (caller_euid, caller_pid) = self.caller_identity(tag, frame);
         let delivered_pid = if frame.sender_pid != 0 {
             frame.sender_pid
@@ -1801,15 +1860,24 @@ impl Peer {
     /// Returns `None` when the reply belongs to a reverse delivery instead (the
     /// pre-MPROC3 case, which keeps its existing logging path).
     fn relay_foreign_reply(&mut self, owner: u32, frame: &Frame) -> Option<(u32, Frame)> {
-        let (caller, caller_seq, node) = self.pending_foreign.remove(&(owner, frame.seq))?;
+        let (caller, caller_seq, _node) = self.pending_foreign.remove(&(owner, frame.seq))?;
         if !self.process(caller).is_some_and(ProcessConn::connected) {
             return None;
         }
         if frame.flags & TF_STATUS_CODE != 0 {
-            // libbinder never reached `onTransact` in the owner: the call failed.
+            // The owner's libbinder wrote a status reply (for example an
+            // uncaught RuntimeException becomes UNKNOWN_TRANSACTION and an
+            // empty reply). Relay the status unchanged so the caller sees the
+            // same BR_REPLY with TF_STATUS_CODE the kernel would deliver.
             self.reverse_failed = self.reverse_failed.saturating_add(1);
-            let base = Frame::plain(F_RSP, caller_seq, 0, 0, 0, Vec::new());
-            let reply = self.error_reply(&base, &ServiceError::UnknownBinder { handle: node });
+            let reply = Frame::plain(
+                F_RSP,
+                caller_seq,
+                0,
+                TF_STATUS_CODE,
+                0,
+                frame.data.clone(),
+            );
             return Some((caller, reply));
         }
         let data = self.import_parcel_for(owner, frame);
@@ -3953,5 +4021,31 @@ mod strict_identity_tests {
             "strict caller identity must use only verified_uid, not the ATMS fallback"
         );
         assert_eq!(pid, 1234);
+    }
+    #[test]
+    fn f_kill_routes_to_known_same_uid_process_and_reports_errors() {
+        let mut peer = Peer::new();
+        let self_pid = std::process::id() as i32;
+        peer.register_process_with_pid(0, "com.example.a", 1111)
+            .expect("caller");
+        peer.register_process_with_pid(1, "com.example.a", self_pid)
+            .expect("target");
+        peer.conns[0].as_mut().expect("caller").verified_uid = Some(10192);
+        peer.conns[1].as_mut().expect("target").verified_uid = Some(10192);
+
+        let probe = peer.handle_tagged(0, Frame::plain(F_KILL, 7, self_pid as u32, 0, 0, Vec::new()));
+        assert_eq!(probe.len(), 1);
+        assert_eq!((probe[0].0, probe[0].1.ty, probe[0].1.seq), (0, F_KILL, 7));
+        assert_eq!(probe[0].1.code, 0, "signal 0 to a same-uid process succeeds");
+
+        let unknown = peer.handle_tagged(0, Frame::plain(F_KILL, 8, 999999, 0, 0, Vec::new()));
+        assert_eq!(unknown[0].1.code, libc::ESRCH as u32);
+
+        let bad_sig = peer.handle_tagged(0, Frame::plain(F_KILL, 9, self_pid as u32, 99, 0, Vec::new()));
+        assert_eq!(bad_sig[0].1.code, libc::EINVAL as u32);
+
+        peer.conns[1].as_mut().expect("target").verified_uid = Some(10193);
+        let cross_uid = peer.handle_tagged(0, Frame::plain(F_KILL, 10, self_pid as u32, 0, 0, Vec::new()));
+        assert_eq!(cross_uid[0].1.code, libc::EPERM as u32);
     }
 }

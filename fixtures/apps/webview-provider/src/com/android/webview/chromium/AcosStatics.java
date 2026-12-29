@@ -81,7 +81,7 @@ public final class AcosStatics implements android.webkit.WebViewFactoryProvider.
         }
         if (callback != null) {
             final ValueCallback done = callback;
-            new Handler(Looper.getMainLooper()).post(() -> done.onReceiveValue(Boolean.TRUE));
+            new Handler(Looper.getMainLooper()).post(() -> done.onReceiveValue(Boolean.FALSE));
         }
     }
 

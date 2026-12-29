@@ -980,6 +980,61 @@ impl std::fmt::Debug for ProcessDeathHook {
     }
 }
 
+/// One `IUidObserver` registration.
+#[derive(Debug, Clone)]
+struct UidObserverRegistration {
+    observer: u64,
+    which: i32,
+    cutpoint: i32,
+    uids: Option<Vec<i32>>,
+    /// Last proc state reported to this registration, for cutpoint filtering.
+    last_proc_states: std::collections::BTreeMap<i32, i32>,
+}
+
+/// One tracked `UidRecord`: the reported state and idle flag of a live uid.
+#[derive(Debug, Clone)]
+struct UidRecordState {
+    set_proc_state: i32,
+    set_capability: i32,
+    idle: bool,
+    set_idle: bool,
+    proc_state_seq: i64,
+}
+
+impl UidRecordState {
+    fn new() -> Self {
+        Self {
+            set_proc_state: 20,
+            set_capability: 0,
+            idle: true,
+            set_idle: false,
+            proc_state_seq: 0,
+        }
+    }
+}
+
+/// One raw uid change event, kept for shell observers such as `am watch-uids`.
+#[derive(Debug, Clone)]
+pub struct UidChangeEvent {
+    pub id: u64,
+    pub uid: i32,
+    pub change: i32,
+    pub proc_state: i32,
+    pub capability: i32,
+    pub seq: i64,
+}
+
+const UID_CHANGE_GONE: i32 = 1 << 0;
+const UID_CHANGE_IDLE: i32 = 1 << 1;
+const UID_CHANGE_ACTIVE: i32 = 1 << 2;
+const UID_CHANGE_CACHED: i32 = 1 << 3;
+const UID_CHANGE_UNCACHED: i32 = 1 << 4;
+const UID_CHANGE_CAPABILITY: i32 = 1 << 5;
+const UID_CHANGE_PROCSTATE: i32 = 1 << 31;
+const UID_STATE_NONEXISTENT: i32 = 20;
+const UID_STATE_RECEIVER: i32 = 11;
+const UID_STATE_TRANSIENT_BACKGROUND: i32 = 8;
+
 /// The mini-ATMS state machine.
 #[derive(Debug)]
 pub struct AtmsState {
@@ -1084,6 +1139,9 @@ pub struct AtmsState {
     /// which case a granted permission answers from `granted_permissions`.
     pub runtime_permissions:
         Option<std::sync::Arc<std::sync::Mutex<crate::permissions::PermissionStore>>>,
+    /// Session URI permission grant table shared with `IUriGrantsManager`.
+    pub uri_grants:
+        Option<std::sync::Arc<std::sync::Mutex<crate::uri_grants::UriGrantStore>>>,
     /// SYSUI2: the result seam for a **system-UI app** (the notification
     /// shade). Published by the module that owns the app's records
     /// ([`crate::host::SystemUiResultSink`]); called from
@@ -1116,6 +1174,20 @@ pub struct AtmsState {
     pub guest_providers: std::collections::BTreeMap<String, GuestProvider>,
     /// Callers waiting for a provider process to publish.
     pub provider_waiters: Vec<ProviderWaiter>,
+    /// Registered `IUidObserver` callbacks.
+    uid_observers: Vec<UidObserverRegistration>,
+    /// Tracked uid records, mirroring AOSP's active `UidRecord`s.
+    uid_records: std::collections::BTreeMap<i32, UidRecordState>,
+    /// Ordered raw uid change events for shell watchers.
+    uid_event_log: Vec<UidChangeEvent>,
+    /// Next event id.
+    uid_event_next_id: u64,
+    /// Pending `IUidObserver` oneway deliveries.
+    pub(crate) pending_uid_deliveries: Vec<crate::host::PendingDelivery>,
+    /// Manifest receivers whose owning package has no attached process yet.
+    /// The process is started on demand and the receiver is delivered once
+    /// the process attaches (`BroadcastQueue` cold start).
+    deferred_manifest_receivers: Vec<crate::ams::PendingManifestReceiver>,
     /// Registered `IIntentReceiver` callbacks as host-held strong references.
     /// `registerReceiver` takes one, `unregisterReceiver` drops it, and the
     /// module detach / session teardown releases whatever is left
@@ -1162,7 +1234,6 @@ pub struct AtmsState {
     pub supports_picture_in_picture: bool,
     pub pip: PipState,
     pub gl_es_version: i32,
-    uri_grants: Vec<(u32, String, i32)>,
 }
 
 impl AtmsState {
@@ -1209,6 +1280,7 @@ impl AtmsState {
             unsupported: Vec::new(),
             granted_permissions: vec!["android.permission.INTERNET".into()],
             runtime_permissions: None,
+            uri_grants: None,
             system_ui_result_sink: crate::host::SystemUiResultSinkSlot::default(),
             process_death_hook: None,
             clock_ms: 1,
@@ -1220,6 +1292,12 @@ impl AtmsState {
             provider_registry: crate::provider::ProviderRegistry::new(),
             guest_providers: std::collections::BTreeMap::new(),
             provider_waiters: Vec::new(),
+            uid_observers: Vec::new(),
+            uid_records: std::collections::BTreeMap::new(),
+            uid_event_log: Vec::new(),
+            uid_event_next_id: 1,
+            pending_uid_deliveries: Vec::new(),
+            deferred_manifest_receivers: Vec::new(),
             refs: crate::refs::GuestRefs::new(),
             primary_package: None,
             primary_activity: None,
@@ -1234,7 +1312,6 @@ impl AtmsState {
             supports_picture_in_picture: false,
             pip: PipState::default(),
             gl_es_version: 0x0003_0000,
-            uri_grants: Vec::new(),
         }
     }
 
@@ -1914,6 +1991,16 @@ impl AtmsState {
             .map(|a| process_tag_of(a.token))
     }
 
+    /// Whether `uid` owns the process hosting the focused activity
+    /// (`WindowManagerService.isUidFocused`).
+    #[must_use]
+    pub fn is_uid_focused(&self, uid: i32) -> bool {
+        let Some(tag) = self.top_process_tag() else {
+            return false;
+        };
+        self.process(tag).is_some_and(|process| process.uid == uid)
+    }
+
     /// `ProcessList.fillInProcMemInfoLOSP` for `process`, or the
     /// default-constructed `RunningAppProcessInfo` when there is none.
     ///
@@ -1926,16 +2013,9 @@ impl AtmsState {
     fn running_app_process_info(&self, process: Option<&ProcessRecord>) -> Parcelable {
         // ActivityManager.RunningAppProcessInfo.FLAG_HAS_ACTIVITIES.
         const FLAG_HAS_ACTIVITIES: i32 = 1 << 2;
-        // ProcessStateEnum.
-        const STATE_TOP: i32 = 2;
-        const STATE_IMPORTANT_FOREGROUND: i32 = 6;
-        const STATE_SERVICE: i32 = 10;
-        const STATE_CACHED_ACTIVITY: i32 = 16;
-        const STATE_CACHED_EMPTY: i32 = 19;
         // RunningAppProcessInfo.IMPORTANCE_*.
         const IMPORTANCE_FOREGROUND: i32 = 100;
-        const IMPORTANCE_SERVICE: i32 = 300;
-        const IMPORTANCE_CACHED: i32 = 400;
+        const IMPORTANCE_GONE: i32 = 1000;
         let class = "android.app.ActivityManager$RunningAppProcessInfo";
         let Some(process) = process else {
             return Parcelable::ordered(
@@ -1954,27 +2034,24 @@ impl AtmsState {
                     Value::Int(0),
                     Value::Parcelable(Parcelable::Null),
                     Value::Int(0),
-                    Value::Int(STATE_IMPORTANT_FOREGROUND),
+                    Value::Int(6),
                     Value::Int(0),
                     Value::Long(0),
                 ],
             );
         };
         let has_activities = self.process_live_activities(process.tag).next().is_some();
-        let live = self.process_live_activities(process.tag).any(|a| {
-            matches!(
-                a.lifecycle,
-                ActivityLifecycle::Started | ActivityLifecycle::Resumed
-            )
-        });
-        let (importance, process_state) = if live {
-            (IMPORTANCE_FOREGROUND, STATE_TOP)
-        } else if self.ams.service_work_for_package(&process.package_name) {
-            (IMPORTANCE_SERVICE, STATE_SERVICE)
-        } else if has_activities {
-            (IMPORTANCE_CACHED, STATE_CACHED_ACTIVITY)
-        } else {
-            (IMPORTANCE_CACHED, STATE_CACHED_EMPTY)
+        let (process_state, _) = self.process_proc_state(process);
+        let importance = match process_state {
+            20 => IMPORTANCE_GONE,
+            14..=19 => 400,
+            13 => 350,
+            12 => 325,
+            10..=11 => 300,
+            8..=9 => 230,
+            6..=7 => 200,
+            4..=5 => 125,
+            _ => 100,
         };
         let flags = if has_activities { FLAG_HAS_ACTIVITIES } else { 0 };
         let focused = self.top_process_tag() == Some(process.tag);
@@ -5221,6 +5298,741 @@ impl AtmsState {
         self.primary_package.as_deref()
     }
 
+    /// Per-process derived proc state and capability, from the activity and
+    /// service facts the host tracks.
+    #[must_use]
+    pub fn process_proc_state(&self, process: &ProcessRecord) -> (i32, i32) {
+        // ProcessStateEnum / UidRecord capability bits.
+        const STATE_TOP: i32 = 2;
+        const STATE_FOREGROUND_SERVICE: i32 = 4;
+        const STATE_SERVICE: i32 = 10;
+        const STATE_CACHED_ACTIVITY: i32 = 16;
+        const STATE_CACHED_EMPTY: i32 = 19;
+        const CAP_ALL: i32 = 0x7f;
+        const CAP_NETWORK: i32 = (1 << 3) | (1 << 5);
+        const CAP_LOCATION: i32 = 1 << 0;
+        const CAP_CAMERA: i32 = 1 << 1;
+        const CAP_MICROPHONE: i32 = 1 << 2;
+        const FGS_LOCATION: i32 = 1 << 3;
+        const FGS_CAMERA: i32 = 1 << 6;
+        const FGS_MICROPHONE: i32 = 1 << 7;
+        let tag = process.tag;
+        let top = self.process_live_activities(tag).any(|activity| {
+            matches!(
+                activity.lifecycle,
+                ActivityLifecycle::Started | ActivityLifecycle::Resumed
+            )
+        });
+        let has_activity = self.process_live_activities(tag).next().is_some();
+        let mut foreground_service = false;
+        let mut capability = 0;
+        if self.ams.host_services.enabled {
+            for record in self.ams.host_services.starts.records() {
+                if record.package != process.package_name || !record.foreground.active {
+                    continue;
+                }
+                foreground_service = true;
+                let service_type = record.foreground.service_type;
+                if service_type & FGS_LOCATION != 0 {
+                    capability |= CAP_LOCATION;
+                }
+                if service_type & FGS_CAMERA != 0 {
+                    capability |= CAP_CAMERA;
+                }
+                if service_type & FGS_MICROPHONE != 0 {
+                    capability |= CAP_MICROPHONE;
+                }
+            }
+        }
+        let state = if top {
+            STATE_TOP
+        } else if foreground_service {
+            STATE_FOREGROUND_SERVICE
+        } else if self.ams.service_work_for_package(&process.package_name) {
+            STATE_SERVICE
+        } else if has_activity {
+            STATE_CACHED_ACTIVITY
+        } else {
+            STATE_CACHED_EMPTY
+        };
+        let capability = match state {
+            STATE_TOP => CAP_ALL | capability,
+            STATE_FOREGROUND_SERVICE => CAP_NETWORK | capability,
+            _ => 0,
+        };
+        (state, capability)
+    }
+
+    /// The current process state and capability of each running uid.
+    ///
+    /// ACOS has no OOM adjuster, so the state follows the same facts
+    /// `running_app_process_info` uses: visible activity (`TOP`), active
+    /// foreground service (`FOREGROUND_SERVICE`), started or bound service
+    /// (`SERVICE`), stopped activity (`CACHED_ACTIVITY`), or `CACHED_EMPTY`.
+    /// Bindings from a top process make the service `BOUND_TOP`, propagate
+    /// `BFSL`, and pass the client capability for `BIND_INCLUDE_CAPABILITIES`,
+    /// using the AOSP default capability for each process state.
+    #[must_use]
+    pub fn uid_snapshot_entries(&self) -> Vec<(i32, i32, i32)> {
+        const STATE_TOP: i32 = 2;
+        const STATE_BOUND_TOP: i32 = 3;
+        const STATE_FOREGROUND_SERVICE: i32 = 4;
+        const STATE_BOUND_FGS: i32 = 5;
+        const CAP_BFSL: i32 = 1 << 4;
+        const CAP_NETWORK: i32 = (1 << 3) | (1 << 5);
+        const CAP_ALL: i32 = 0x7f;
+        fn default_capability(state: i32, type_caps: i32) -> i32 {
+            match state {
+                STATE_TOP => CAP_ALL | type_caps,
+                STATE_BOUND_TOP => CAP_BFSL | CAP_NETWORK,
+                STATE_FOREGROUND_SERVICE => CAP_NETWORK | type_caps,
+                STATE_BOUND_FGS => CAP_NETWORK,
+                _ => 0,
+            }
+        }
+        let mut tags: Vec<u32> = Vec::new();
+        let mut states: Vec<i32> = Vec::new();
+        let mut type_caps: Vec<i32> = Vec::new();
+        let mut propagated: Vec<i32> = Vec::new();
+        for process in &self.processes {
+            if process.uid < 0 {
+                continue;
+            }
+            let (state, capability) = self.process_proc_state(process);
+            let extra = if state == STATE_FOREGROUND_SERVICE {
+                capability & !CAP_NETWORK
+            } else {
+                0
+            };
+            tags.push(process.tag);
+            states.push(state);
+            type_caps.push(extra);
+            propagated.push(0);
+        }
+        let effective = |state: i32, extra: i32, prop: i32| -> i32 {
+            let mut capability = default_capability(state, extra) | prop;
+            if state > STATE_BOUND_FGS {
+                capability &= !CAP_BFSL;
+            }
+            capability
+        };
+        if self.ams.host_services.enabled && !tags.is_empty() {
+            for _ in 0..3 {
+                let mut changed = false;
+                for bound in &self.ams.host_services.services {
+                    for (target, process) in self.processes.iter().enumerate() {
+                        if process.uid < 0 || target >= tags.len() {
+                            continue;
+                        }
+                        let owns = match bound.owner_tag {
+                            Some(owner) => owner == process.tag,
+                            None => {
+                                bound.package == process.package_name
+                                    && bound.process_name == process.process_name
+                            }
+                        };
+                        if !owns {
+                            continue;
+                        }
+                        for connection in &bound.connections {
+                            let client_tag = process_tag_of(connection.binder);
+                            if client_tag == process.tag {
+                                continue;
+                            }
+                            let Some(client) = tags.iter().position(|tag| *tag == client_tag)
+                            else {
+                                continue;
+                            };
+                            let client_state = states[client];
+                            let client_cap =
+                                effective(client_state, type_caps[client], propagated[client]);
+                            let mut prop = 0;
+                            if client_state < STATE_FOREGROUND_SERVICE {
+                                prop |= CAP_BFSL;
+                            } else if client_cap & CAP_BFSL != 0 {
+                                prop |= CAP_BFSL;
+                            }
+                            if !connection.waive_priority && connection.include_capabilities {
+                                prop |= client_cap;
+                            }
+                            let new_prop = propagated[target] | prop;
+                            if new_prop != propagated[target] {
+                                propagated[target] = new_prop;
+                                changed = true;
+                            }
+                            if connection.waive_priority {
+                                continue;
+                            }
+                            let candidate = if client_state <= STATE_BOUND_TOP {
+                                STATE_BOUND_TOP
+                            } else if client_state <= STATE_BOUND_FGS {
+                                STATE_BOUND_FGS
+                            } else {
+                                states[target]
+                            };
+                            if candidate < states[target] {
+                                states[target] = candidate;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+        let mut by_uid: std::collections::BTreeMap<i32, (i32, i32)> =
+            std::collections::BTreeMap::new();
+        for (index, process) in self.processes.iter().enumerate() {
+            if process.uid < 0 || index >= tags.len() {
+                continue;
+            }
+            let capability =
+                effective(states[index], type_caps[index], propagated[index]);
+            let entry = by_uid
+                .entry(process.uid)
+                .or_insert((states[index], capability));
+            if states[index] < entry.0 {
+                entry.0 = states[index];
+            }
+            entry.1 |= capability;
+        }
+        by_uid
+            .into_iter()
+            .map(|(uid, (state, capability))| (uid, state, capability))
+            .collect()
+    }
+
+    fn uid_observer_watches(registration: &UidObserverRegistration, uid: i32) -> bool {
+        registration
+            .uids
+            .as_ref()
+            .map_or(true, |uids| uids.contains(&uid))
+    }
+
+    fn push_uid_observer_call(
+        &mut self,
+        observer: u64,
+        code: u32,
+        method: &'static str,
+        values: &[Value],
+    ) {
+        let mut data = acos_parcel::Parcel::new();
+        if data.write_interface_token("android.app.IUidObserver").is_err() {
+            return;
+        }
+        for value in values {
+            match value {
+                Value::Int(v) => data.write_int32(*v),
+                Value::Long(v) => data.write_int64(*v),
+                Value::Bool(v) => data.write_int32(i32::from(*v)),
+                _ => return,
+            }
+        }
+        self.pending_uid_deliveries.push(crate::host::PendingDelivery {
+            target: acos_parcel::BinderId(observer),
+            interface: "android.app.IUidObserver".to_string(),
+            code,
+            method: method.to_string(),
+            data,
+        });
+    }
+
+    fn append_uid_event(
+        &mut self,
+        uid: i32,
+        change: i32,
+        proc_state: i32,
+        capability: i32,
+        seq: i64,
+    ) {
+        let id = self.uid_event_next_id;
+        self.uid_event_next_id = id.wrapping_add(1);
+        self.uid_event_log.push(UidChangeEvent {
+            id,
+            uid,
+            change,
+            proc_state,
+            capability,
+            seq,
+        });
+        if self.uid_event_log.len() > 8192 {
+            self.uid_event_log.drain(..4096);
+        }
+        self.dispatch_uid_event(uid, change, proc_state, capability, seq);
+    }
+
+    /// Deliver one change record to every registered `IUidObserver` in AOSP
+    /// order, honoring each registration's mask, cutpoint and uid filter.
+    fn dispatch_uid_event(
+        &mut self,
+        uid: i32,
+        change: i32,
+        proc_state: i32,
+        capability: i32,
+        seq: i64,
+    ) {
+        if self.uid_observers.is_empty() {
+            return;
+        }
+        let mut observers = std::mem::take(&mut self.uid_observers);
+        for registration in &mut observers {
+            if !Self::uid_observer_watches(registration, uid) {
+                continue;
+            }
+            if change == UID_CHANGE_PROCSTATE && registration.which & 1 == 0 {
+                continue;
+            }
+            if change & UID_CHANGE_IDLE != 0 {
+                if registration.which & (1 << 2) != 0 {
+                    self.push_uid_observer_call(
+                        registration.observer,
+                        3,
+                        "onUidIdle",
+                        &[Value::Int(uid), Value::Bool(false)],
+                    );
+                }
+            } else if change & UID_CHANGE_ACTIVE != 0 && registration.which & (1 << 3) != 0 {
+                self.push_uid_observer_call(
+                    registration.observer,
+                    2,
+                    "onUidActive",
+                    &[Value::Int(uid)],
+                );
+            }
+            if registration.which & (1 << 4) != 0 {
+                if change & UID_CHANGE_CACHED != 0 {
+                    self.push_uid_observer_call(
+                        registration.observer,
+                        6,
+                        "onUidCachedChanged",
+                        &[Value::Int(uid), Value::Bool(true)],
+                    );
+                } else if change & UID_CHANGE_UNCACHED != 0 {
+                    self.push_uid_observer_call(
+                        registration.observer,
+                        6,
+                        "onUidCachedChanged",
+                        &[Value::Int(uid), Value::Bool(false)],
+                    );
+                }
+            }
+            if change & UID_CHANGE_GONE != 0 {
+                if registration.which & 2 != 0 {
+                    self.push_uid_observer_call(
+                        registration.observer,
+                        1,
+                        "onUidGone",
+                        &[Value::Int(uid), Value::Bool(false)],
+                    );
+                }
+                registration.last_proc_states.remove(&uid);
+            } else {
+                let mut report = registration.which & 1 != 0;
+                if report && registration.cutpoint >= 0 {
+                    match registration.last_proc_states.get(&uid).copied() {
+                        Some(last) => {
+                            let last_above = last <= registration.cutpoint;
+                            let new_above = proc_state <= registration.cutpoint;
+                            report = last_above != new_above;
+                        }
+                        None => report = proc_state != UID_STATE_NONEXISTENT,
+                    }
+                }
+                if registration.which & (1 << 5) != 0
+                    && change & UID_CHANGE_CAPABILITY != 0
+                {
+                    report = true;
+                }
+                if report {
+                    if registration.cutpoint >= 0 {
+                        registration.last_proc_states.insert(uid, proc_state);
+                    }
+                    self.push_uid_observer_call(
+                        registration.observer,
+                        4,
+                        "onUidStateChanged",
+                        &[
+                            Value::Int(uid),
+                            Value::Int(proc_state),
+                            Value::Long(seq),
+                            Value::Int(capability),
+                        ],
+                    );
+                }
+            }
+        }
+        self.uid_observers = observers;
+    }
+
+    /// Register one uid observer. AOSP sends no initial snapshot.
+    pub fn register_uid_observer(
+        &mut self,
+        observer: u64,
+        which: i32,
+        cutpoint: i32,
+        uids: Option<Vec<i32>>,
+    ) {
+        self.uid_observers
+            .retain(|registration| registration.observer != observer);
+        self.uid_observers.push(UidObserverRegistration {
+            observer,
+            which,
+            cutpoint,
+            uids,
+            last_proc_states: std::collections::BTreeMap::new(),
+        });
+    }
+
+    pub fn unregister_uid_observer(&mut self, observer: u64) {
+        self.uid_observers
+            .retain(|registration| registration.observer != observer);
+    }
+
+    pub fn add_uid_to_observer(&mut self, token: u64, uid: i32) {
+        for registration in &mut self.uid_observers {
+            if registration.observer == token {
+                if let Some(uids) = &mut registration.uids {
+                    if !uids.contains(&uid) {
+                        uids.push(uid);
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    pub fn remove_uid_from_observer(&mut self, token: u64, uid: i32) {
+        for registration in &mut self.uid_observers {
+            if registration.observer == token {
+                if let Some(uids) = &mut registration.uids {
+                    uids.retain(|watched| *watched != uid);
+                }
+                break;
+            }
+        }
+    }
+
+    /// Reconcile the tracked `UidRecord`s with the live process facts and
+    /// produce AOSP change records for every transition.
+    pub fn refresh_uid_observers(&mut self) {
+        let snapshot: std::collections::BTreeMap<i32, (i32, i32)> = self
+            .uid_snapshot_entries()
+            .into_iter()
+            .map(|(uid, state, capability)| (uid, (state, capability)))
+            .collect();
+        let live_uids: std::collections::BTreeSet<i32> = snapshot.keys().copied().collect();
+        // AOSP keeps a uid whose foreground service start is still required
+        // or that is on a device-idle allowlist from going idle while it is
+        // background.
+        let now = std::time::Instant::now();
+        let allowlisted: std::collections::BTreeSet<i32> = self
+            .processes
+            .iter()
+            .filter(|process| {
+                process.uid >= 0
+                    && (self.ams.package_on_device_idle_allowlist(&process.package_name, now)
+                        || self.ams.host_services.starts.records().iter().any(|record| {
+                            record.start_requested
+                                && record.foreground.required
+                                && (record.package == process.package_name
+                                    || record.process_name == process.process_name)
+                        }))
+            })
+            .map(|process| process.uid)
+            .collect();
+        for (&uid, &(proc_state, capability)) in &snapshot {
+            let record = self
+                .uid_records
+                .entry(uid)
+                .or_insert_with(UidRecordState::new);
+            let mut change = 0;
+            let is_background =
+                proc_state >= UID_STATE_TRANSIENT_BACKGROUND && !allowlisted.contains(&uid);
+            if is_background {
+                if record.idle && !record.set_idle {
+                    change |= UID_CHANGE_IDLE;
+                }
+            } else if record.idle {
+                change |= UID_CHANGE_ACTIVE;
+                record.idle = false;
+            }
+            let was_cached = record.set_proc_state > UID_STATE_RECEIVER;
+            let is_cached = proc_state > UID_STATE_RECEIVER;
+            if was_cached != is_cached || record.set_proc_state == UID_STATE_NONEXISTENT {
+                change |= if is_cached {
+                    UID_CHANGE_CACHED
+                } else {
+                    UID_CHANGE_UNCACHED
+                };
+            }
+            if record.set_capability != capability {
+                change |= UID_CHANGE_CAPABILITY;
+            }
+            if record.set_proc_state != proc_state {
+                change |= UID_CHANGE_PROCSTATE;
+                record.proc_state_seq = record.proc_state_seq.wrapping_add(1);
+            }
+            record.set_proc_state = proc_state;
+            record.set_capability = capability;
+            record.set_idle = record.idle;
+            let seq = record.proc_state_seq;
+            if change != 0 {
+                self.append_uid_event(uid, change, proc_state, capability, seq);
+            }
+        }
+        let gone: Vec<i32> = self
+            .uid_records
+            .keys()
+            .filter(|uid| !live_uids.contains(*uid))
+            .copied()
+            .collect();
+        for uid in gone {
+            if let Some(record) = self.uid_records.remove(&uid) {
+                self.append_uid_event(
+                    uid,
+                    UID_CHANGE_GONE | UID_CHANGE_PROCSTATE,
+                    record.set_proc_state,
+                    record.set_capability,
+                    record.proc_state_seq,
+                );
+            }
+        }
+    }
+
+    /// Raw change events after `since`, plus the latest event id. The first
+    /// call with `None` returns no events so a watcher never sees a snapshot.
+    #[must_use]
+    pub fn uid_events_since(&self, since: Option<u64>) -> (u64, Vec<UidChangeEvent>) {
+        let cursor = self.uid_event_next_id.saturating_sub(1);
+        let events = match since {
+            Some(since) => self
+                .uid_event_log
+                .iter()
+                .filter(|event| event.id > since)
+                .cloned()
+                .collect(),
+            None => Vec::new(),
+        };
+        (cursor, events)
+    }
+
+    /// Stop all started services hosted by processes of `uid`.
+    pub fn stop_uid_services_in_background(&mut self, uid: i32) {
+        let packages: Vec<String> = self
+            .processes
+            .iter()
+            .filter(|process| process.uid == uid && !process.package_name.is_empty())
+            .map(|process| process.package_name.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        self.ams.stop_started_services_for_packages(&packages);
+    }
+
+    fn emit_uid_idle_and_state(&mut self, uid: i32, proc_state: i32, capability: i32, seq: i64) {
+        if let Some(record) = self.uid_records.get_mut(&uid) {
+            record.idle = true;
+            record.set_idle = true;
+        }
+        self.append_uid_event(
+            uid,
+            UID_CHANGE_IDLE | UID_CHANGE_PROCSTATE,
+            proc_state,
+            capability,
+            seq,
+        );
+    }
+
+    /// `ActivityManagerService.runInBackgroundDisabled`: a `RUN_IN_BACKGROUND`
+    /// deny stops an already-idle running uid or reports an absent uid idle.
+    pub fn run_in_background_disabled(&mut self, uid: i32) {
+        self.refresh_uid_observers();
+        if let Some(record) = self.uid_records.get(&uid).cloned() {
+            if record.idle {
+                self.stop_uid_services_in_background(uid);
+                self.emit_uid_idle_and_state(
+                    uid,
+                    record.set_proc_state,
+                    record.set_capability,
+                    record.proc_state_seq,
+                );
+                self.refresh_uid_observers();
+            }
+        } else {
+            self.stop_uid_services_in_background(uid);
+            self.append_uid_event(
+                uid,
+                UID_CHANGE_IDLE | UID_CHANGE_PROCSTATE,
+                UID_STATE_NONEXISTENT,
+                0,
+                0,
+            );
+        }
+    }
+
+    /// `ActivityManagerService.makePackageIdle`: mark the package's live uids
+    /// idle and stop their started services.
+    pub fn make_package_idle(&mut self, package: &str, user_id: i32) -> Result<()> {
+        self.refresh_uid_observers();
+        let mut uids: Vec<i32> = self
+            .processes
+            .iter()
+            .filter(|process| {
+                process.package_name == package
+                    && (user_id < 0 || process.uid.div_euclid(100_000) == user_id)
+            })
+            .map(|process| process.uid)
+            .collect();
+        uids.sort_unstable();
+        uids.dedup();
+        for uid in uids {
+            let Some(record) = self.uid_records.get(&uid).cloned() else {
+                continue;
+            };
+            let allowlisted = self
+                .processes
+                .iter()
+                .any(|process| {
+                    process.uid == uid
+                        && self
+                            .ams
+                            .package_on_device_idle_allowlist(
+                                &process.package_name,
+                                std::time::Instant::now(),
+                            )
+                });
+            if !allowlisted {
+                self.stop_uid_services_in_background(uid);
+            }
+            self.emit_uid_idle_and_state(
+                uid,
+                record.set_proc_state,
+                record.set_capability,
+                record.proc_state_seq,
+            );
+        }
+        self.refresh_uid_observers();
+        Ok(())
+    }
+
+    /// A foreground-process snapshot for `am observe-foreground-process`:
+    /// `(pid, uid, proc_state, top)` for each live process with a pid.
+    #[must_use]
+    pub fn foreground_process_snapshot(&self) -> Vec<(i32, i32, i32, bool)> {
+        let top_tag = self.top_process_tag();
+        let mut out: Vec<(i32, i32, i32, bool)> = self
+            .processes
+            .iter()
+            .filter(|process| process.pid > 0 && process.uid >= 0)
+            .map(|process| {
+                let (state, _) = self.process_proc_state(process);
+                (
+                    process.pid,
+                    process.uid,
+                    state,
+                    top_tag == Some(process.tag),
+                )
+            })
+            .collect();
+        out.sort_by_key(|entry| entry.0);
+        out
+    }
+
+    /// Effective app-op mode for `(uid, package, code)` from the session's
+    /// shared `AppOpsState` and permission table.
+    #[must_use]
+    pub fn app_op_mode_for_uid(&self, code: i32, uid: i32, package: &str) -> i32 {
+        let store = self
+            .runtime_permissions
+            .as_ref()
+            .map(|store| store.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let state = self.ams.appops.as_ref().map(|state| {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        match state {
+            Some(state) => crate::declared::app_op_mode(
+                &state,
+                code,
+                uid,
+                package,
+                store.as_deref(),
+            ),
+            None => {
+                let empty = crate::declared::AppOpsState::new();
+                crate::declared::app_op_mode(&empty, code, uid, package, store.as_deref())
+            }
+        }
+    }
+
+    /// Enforce `INTERACT_ACROSS_USERS_FULL` when `target_uid` belongs to a
+    /// different Android user than `calling_uid`.
+    pub fn check_uid_cross_user(
+        &self,
+        operation: &str,
+        target_uid: i32,
+        calling_uid: i32,
+    ) -> Result<()> {
+        if target_uid >= 0
+            && target_uid.div_euclid(100_000) != calling_uid.div_euclid(100_000)
+            && self.check_permission_for_uid(
+                "android.permission.INTERACT_ACROSS_USERS_FULL",
+                calling_uid,
+            ) != 0
+        {
+            return Err(ServiceError::android(
+                crate::exception::EX_SECURITY,
+                format!(
+                    "Permission Denial: {operation} from pid={} uid={calling_uid} requires android.permission.INTERACT_ACROSS_USERS_FULL",
+                    acos_parcel::calling_pid()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// `ActivityManagerService.isUidActive`: a live uid whose last reported
+    /// idle state is false.
+    #[must_use]
+    pub fn is_uid_active(&self, uid: i32) -> bool {
+        self.uid_records.get(&uid).is_some_and(|record| !record.set_idle)
+    }
+
+    /// `ActivityManagerService.getUidProcessState`.
+    #[must_use]
+    pub fn uid_process_state(&self, uid: i32) -> i32 {
+        self.uid_snapshot_entries()
+            .iter()
+            .find(|&&(entry_uid, _, _)| entry_uid == uid)
+            .map_or(UID_STATE_NONEXISTENT, |&(_, state, _)| state)
+    }
+
+    /// `ActivityManagerService.getUidProcessCapabilities`.
+    #[must_use]
+    pub fn uid_process_capabilities(&self, uid: i32) -> i32 {
+        self.uid_snapshot_entries()
+            .iter()
+            .find(|&&(entry_uid, _, _)| entry_uid == uid)
+            .map_or(0, |&(_, _, capability)| capability)
+    }
+
+    /// `ActivityManagerService.getPackageProcessState`: the lowest proc state
+    /// among live processes that host `package`.
+    #[must_use]
+    pub fn package_process_state(&self, package: &str) -> i32 {
+        self.processes
+            .iter()
+            .filter(|process| {
+                process.package_name == package || process.process_name == package
+            })
+            .map(|process| self.process_proc_state(process).0)
+            .min()
+            .unwrap_or(UID_STATE_NONEXISTENT)
+    }
+
     /// `checkPermission`: the shared runtime table first, then install-time.
     /// `IActivityManager.checkPermission`'s answer for one **uid**
     /// (BINDERPID): AOSP asks the permission state for the calling uid, so two
@@ -5403,43 +6215,6 @@ impl AtmsState {
             .activity_package(result_to)
             .filter(|package| !package.is_empty())?;
         Some((package, caller.activity.clone()))
-    }
-
-    fn grant_uri_permission_to_package(&mut self, package: &str, uri: &str, mode_flags: i32) {
-        let mode = mode_flags & 0x3;
-        if mode == 0 || !uri.starts_with("content://") {
-            return;
-        }
-        let target_uid = self
-            .runtime_permissions
-            .as_ref()
-            .and_then(|store| store.lock().ok()?.uid_for_package(package));
-        let Some(uid) = target_uid else {
-            return;
-        };
-        if let Some((_, _, existing)) = self
-            .uri_grants
-            .iter_mut()
-            .find(|(u, granted_uri, _)| *u == uid && granted_uri == uri)
-        {
-            *existing |= mode;
-        } else {
-            self.uri_grants.push((uid, uri.to_string(), mode));
-        }
-    }
-
-    fn has_uri_grant(&self, uid: u32, uri: &str, mode_flags: i32) -> bool {
-        let app_id = uid % 100_000;
-        if app_id == 0 || app_id == 1000 {
-            return true;
-        }
-        let needed = mode_flags & 0x3;
-        if needed == 0 {
-            return false;
-        }
-        self.uri_grants
-            .iter()
-            .any(|(u, granted_uri, mode)| *u == uid && granted_uri == uri && (*mode & needed) == needed)
     }
 
     fn token_accessible(&self, token: u64, caller_uid: u32, caller_pid: i32) -> bool {
@@ -7687,12 +8462,30 @@ impl AtmsState {
     /// installed HOME activity, pauses a displaced foreground activity with
     /// `userLeaving=true`, and queues the pending resumes.
     pub fn launch_home(&mut self) -> Result<i32> {
-        let intent = crate::ams::IntentFacts {
+        let mut intent = crate::ams::IntentFacts {
             action: Some("android.intent.action.MAIN".into()),
             categories: vec!["android.intent.category.HOME".into()],
             ..Default::default()
         };
-        let home_component = self.ams.manifests.resolve_activity(&intent).ok();
+        // Several packages can declare a HOME activity (CTS stubs do). Android
+        // resolves through the preferred home; prefer the session launcher
+        // when present and otherwise take the first manifest match instead of
+        // treating HOME as ambiguous.
+        let mut candidates = self.ams.manifests.matching_activities(&intent);
+        let home_component = if let Some(index) = candidates
+            .iter()
+            .position(|c| c.package == crate::modules::launcher::LAUNCHER_PACKAGE)
+        {
+            let component = candidates.remove(index);
+            intent.component = Some((component.package.clone(), component.class.clone()));
+            Some(component)
+        } else {
+            let component = candidates.into_iter().next();
+            if let Some(component) = &component {
+                intent.component = Some((component.package.clone(), component.class.clone()));
+            }
+            component
+        };
         let top = self.foreground_activity_index();
         let code = self
             .ams
@@ -8151,7 +8944,7 @@ impl AtmsService {
             categories: vec!["android.intent.category.HOME".into()],
             ..Default::default()
         };
-        state.ams.manifests.resolve_activity(&intent).is_ok()
+        !state.ams.manifests.matching_activities(&intent).is_empty()
     }
 
     /// The seeded primary package (tests/inspection).
@@ -8435,11 +9228,16 @@ impl AtmsService {
                     "ActivityManagerBroadcast",
                     acos_protocol::LogLevel::Warn,
                     format!(
-                        "manifest receiver {}/{} not delivered: no running process for the package",
+                        "manifest receiver {}/{} waiting for the package process",
                         receiver.package, receiver.class
                     ),
                 );
-                state.ams.manifest_receiver_undelivered(&receiver);
+                state.ams.request_process_for_package(
+                    &receiver.package,
+                    &receiver.class,
+                    "broadcast",
+                );
+                state.deferred_manifest_receivers.push(receiver);
             } else {
                 manifest_receivers.push(receiver);
             }
@@ -8518,18 +9316,39 @@ impl AtmsService {
     /// the process, which this host cannot decide on its own.
     pub fn take_manifest_receiver_matches(&mut self) -> Vec<crate::ams::PendingManifestReceiver> {
         let mut state = self.state.lock().unwrap();
-        let matches = state.ams.take_pending_manifest_receivers();
-        for receiver in &matches {
-            if state.attached_thread_for_package(&receiver.package).is_none() {
+        let mut queued = state.ams.take_pending_manifest_receivers();
+        queued.extend(std::mem::take(&mut state.deferred_manifest_receivers));
+        let mut matches = Vec::new();
+        for receiver in queued {
+            if !state.ams.manifest_receiver_still_active(&receiver) {
+                continue;
+            }
+            if state.attached_thread_for_package(&receiver.package).is_some() {
+                matches.push(receiver);
+                continue;
+            }
+            let already_deferred = state.deferred_manifest_receivers.iter().any(|pending| {
+                pending.package == receiver.package
+                    && pending.class == receiver.class
+                    && pending.owner_uid == receiver.owner_uid
+                    && pending.intent == receiver.intent
+            });
+            if !already_deferred {
                 state.log_event(
                     "ActivityManagerBroadcast",
                     acos_protocol::LogLevel::Warn,
                     format!(
-                        "manifest receiver {}/{} not delivered: no running process for the package",
+                        "manifest receiver {}/{} waiting for the package process",
                         receiver.package, receiver.class
                     ),
                 );
             }
+            state.ams.request_process_for_package(
+                &receiver.package,
+                &receiver.class,
+                "broadcast",
+            );
+            state.deferred_manifest_receivers.push(receiver);
         }
         matches
     }
@@ -8928,6 +9747,21 @@ impl AtmsService {
                 }
                 vec![Value::List(Some(tasks))]
             }
+            (AtmsInterface::ActivityTaskManager, "removeRootTasksWithActivityTypes") => {
+                // Every ACOS activity is a standard activity in a root task.
+                let types = match args.first() {
+                    Some(Value::IntArray(Some(types))) => types.clone(),
+                    _ => Vec::new(),
+                };
+                if types.contains(&1) {
+                    let task_ids: Vec<i32> =
+                        state.ams.tasks.iter().map(|task| task.id).collect();
+                    for task_id in task_ids {
+                        state.remove_task(task_id);
+                    }
+                }
+                Vec::new()
+            }
             (AtmsInterface::ActivityTaskManager, "getTasks")
             | (AtmsInterface::ActivityManager, "getTasks") => {
                 let max_num = args.first().and_then(Value::as_int).unwrap_or(0);
@@ -8962,6 +9796,109 @@ impl AtmsService {
                 let uid = args.get(2).and_then(Value::as_int).unwrap_or(-1);
                 let answer = state.check_permission_for_uid(permission, uid);
                 vec![Value::Int(answer)]
+            }
+            (AtmsInterface::ActivityManager, "checkUriPermission")
+            | (AtmsInterface::ActivityManager, "checkUriPermissions") => {
+                let multiple = method.name == "checkUriPermissions";
+                let uri_text = |value: Option<&Value>| -> String {
+                    value
+                        .and_then(Value::as_parcelable)
+                        .and_then(|p| p.field(1))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string()
+                };
+                let (uid_index, mode_index, user_index) = if multiple {
+                    (2, 3, 4)
+                } else {
+                    (2, 3, 4)
+                };
+                let uid = args.get(uid_index).and_then(Value::as_int).unwrap_or(-1);
+                let mode = args.get(mode_index).and_then(Value::as_int).unwrap_or(0);
+                let user_id = args.get(user_index).and_then(Value::as_int).unwrap_or(0);
+                let package = state.ams.pms.as_ref().and_then(|pms| {
+                    pms.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .name_for_uid(uid)
+                });
+                let check_one = |value: Option<&Value>| -> i32 {
+                    let uri = uri_text(value);
+                    state.uri_grants.as_ref().map_or(
+                        if uid == 0 { 0 } else { -1 },
+                        |store| {
+                            store
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .check(uid, package.as_deref(), &uri, mode, user_id)
+                        },
+                    )
+                };
+                if multiple {
+                    let answers = match args.first() {
+                        Some(Value::List(Some(items))) => {
+                            items.iter().map(|item| check_one(Some(item))).collect()
+                        }
+                        _ => Vec::new(),
+                    };
+                    vec![Value::IntArray(Some(answers))]
+                } else {
+                    vec![Value::Int(check_one(args.first()))]
+                }
+            }
+            (AtmsInterface::ActivityManager, "grantUriPermission") => {
+                let target = args.get(1).and_then(Value::as_str).unwrap_or_default();
+                let uri = args
+                    .get(2)
+                    .and_then(Value::as_parcelable)
+                    .and_then(|p| p.field(1))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let mode = args.get(3).and_then(Value::as_int).unwrap_or(0);
+                let user_id = args.get(4).and_then(Value::as_int).unwrap_or(0);
+                if !target.is_empty() && !uri.is_empty() {
+                    let from_uid = acos_parcel::calling_uid();
+                    let from_package = state
+                        .ams
+                        .pms
+                        .as_ref()
+                        .and_then(|pms| {
+                            pms.lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .name_for_uid(i32::try_from(from_uid).unwrap_or(-1))
+                        })
+                        .unwrap_or_default();
+                    if let Some(store) = state.uri_grants.as_ref() {
+                        store
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .grant(
+                                uri.to_string(),
+                                target.to_string(),
+                                from_package,
+                                user_id,
+                                mode,
+                            );
+                    }
+                }
+                Vec::new()
+            }
+            (AtmsInterface::ActivityManager, "revokeUriPermission") => {
+                let target = args.get(1).and_then(Value::as_str);
+                let uri = args
+                    .get(2)
+                    .and_then(Value::as_parcelable)
+                    .and_then(|p| p.field(1))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let mode = args.get(3).and_then(Value::as_int).unwrap_or(0);
+                let user_id = args.get(4).and_then(Value::as_int).unwrap_or(0);
+                if let Some(store) = state.uri_grants.as_ref() {
+                    store
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .revoke(target, uri, user_id, mode);
+                }
+                Vec::new()
             }
             (AtmsInterface::ActivityManager, "forceStopPackage")
             | (AtmsInterface::ActivityManager, "forceStopPackageEvenWhenStopping") => {
@@ -9091,6 +10028,24 @@ impl AtmsService {
                     .filter(|permission| !permission.is_empty())
                     .map(str::to_string);
                 let flags = args.get(flags_index).and_then(Value::as_int).unwrap_or(0);
+                let user_id = args
+                    .get(flags_index.wrapping_sub(1))
+                    .and_then(Value::as_int)
+                    .unwrap_or(0);
+                let calling_uid = acos_parcel::calling_uid();
+                if crate::ams::registers_for_another_user(user_id, calling_uid)
+                    && state.check_permission_for_uid(
+                        "android.permission.INTERACT_ACROSS_USERS_FULL",
+                        i32::try_from(calling_uid).unwrap_or(-1),
+                    ) != 0
+                {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_SECURITY,
+                        format!(
+                            "Permission Denial: registerReceiver from {package} asks to run as user {user_id} but is calling from uid {calling_uid}; this requires android.permission.INTERACT_ACROSS_USERS_FULL"
+                        ),
+                    ));
+                }
                 let mut registration = receiver_registration(
                     receiver,
                     package,
@@ -9098,7 +10053,7 @@ impl AtmsService {
                     flags,
                     filter,
                 );
-                registration.uid = acos_parcel::calling_uid();
+                registration.uid = calling_uid;
                 registration.required_permission = required_permission;
                 let sticky = state.register_receiver(registration)?;
                 state.ams.note_receiver_caller(receiver, caller);
@@ -9179,30 +10134,6 @@ impl AtmsService {
                     Some(h) => Value::TypedObject(h),
                     None => Value::TypedObject(Parcelable::Null),
                 }]
-            }
-            (AtmsInterface::ActivityManager, "checkUriPermission") => {
-                let uri = args
-                    .first()
-                    .and_then(Value::as_parcelable)
-                    .and_then(crate::cursor::uri_string)
-                    .unwrap_or_default();
-                let uid = args.get(2).and_then(Value::as_int).unwrap_or(-1);
-                let mode = args.get(3).and_then(Value::as_int).unwrap_or(0);
-                let granted = u32::try_from(uid)
-                    .ok()
-                    .is_some_and(|u| state.has_uri_grant(u, &uri, mode));
-                vec![Value::Int(if granted { 0 } else { -1 })]
-            }
-            (AtmsInterface::ActivityManager, "grantUriPermission") => {
-                let target_pkg = args.get(1).and_then(Value::as_str).unwrap_or_default();
-                let uri = args
-                    .get(2)
-                    .and_then(Value::as_parcelable)
-                    .and_then(crate::cursor::uri_string)
-                    .unwrap_or_default();
-                let mode = args.get(3).and_then(Value::as_int).unwrap_or(0);
-                state.grant_uri_permission_to_package(target_pkg, &uri, mode);
-                Vec::new()
             }
             (AtmsInterface::ActivityManager, "publishContentProviders") => {
                 let publisher_thread = binder_u64(args.first());
@@ -9578,19 +10509,218 @@ impl AtmsService {
             // caller is found by its kernel pid; a caller the host has no record of
             // leaves `outState` as the framework constructed it (AOSP
             // `if (proc != null)`), which is the default-constructed info below.
+            (AtmsInterface::ActivityManager, "registerUidObserver")
+            | (AtmsInterface::ActivityManager, "registerUidObserverForUids") => {
+                let calling_uid =
+                    i32::try_from(acos_parcel::calling_uid()).unwrap_or(-1);
+                if state.check_permission_for_uid(
+                    "android.permission.PACKAGE_USAGE_STATS",
+                    calling_uid,
+                ) != 0
+                {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_SECURITY,
+                        format!(
+                            "Permission denial for <registerUidObserver> from pid={}, uid={calling_uid} which requires PACKAGE_USAGE_STATS permission",
+                            acos_parcel::calling_pid()
+                        ),
+                    ));
+                }
+                let observer = binder_u64(args.first());
+                let which = args.get(1).and_then(Value::as_int).unwrap_or(0);
+                let cutpoint = args.get(2).and_then(Value::as_int).unwrap_or(0);
+                let uids = if method.name == "registerUidObserverForUids" {
+                    match args.get(4) {
+                        Some(Value::IntArray(Some(items))) => Some(items.clone()),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                state.register_uid_observer(observer, which, cutpoint, uids);
+                if method.name == "registerUidObserverForUids" {
+                    vec![Value::Binder(Some(acos_parcel::BinderId(observer)))]
+                } else {
+                    Vec::new()
+                }
+            }
+            (AtmsInterface::ActivityManager, "unregisterUidObserver") => {
+                let observer = binder_u64(args.first());
+                state.unregister_uid_observer(observer);
+                Vec::new()
+            }
+            (AtmsInterface::ActivityManager, "addUidToObserver") => {
+                let calling_uid =
+                    i32::try_from(acos_parcel::calling_uid()).unwrap_or(-1);
+                if state.check_permission_for_uid(
+                    "android.permission.PACKAGE_USAGE_STATS",
+                    calling_uid,
+                ) != 0
+                {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_SECURITY,
+                        format!(
+                            "Permission denial for <registerUidObserver> from pid={}, uid={calling_uid} which requires PACKAGE_USAGE_STATS permission",
+                            acos_parcel::calling_pid()
+                        ),
+                    ));
+                }
+                let token = binder_u64(args.first());
+                let uid = args.get(2).and_then(Value::as_int).unwrap_or(-1);
+                state.add_uid_to_observer(token, uid);
+                Vec::new()
+            }
+            (AtmsInterface::ActivityManager, "removeUidFromObserver") => {
+                let calling_uid =
+                    i32::try_from(acos_parcel::calling_uid()).unwrap_or(-1);
+                if state.check_permission_for_uid(
+                    "android.permission.PACKAGE_USAGE_STATS",
+                    calling_uid,
+                ) != 0
+                {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_SECURITY,
+                        format!(
+                            "Permission denial for <registerUidObserver> from pid={}, uid={calling_uid} which requires PACKAGE_USAGE_STATS permission",
+                            acos_parcel::calling_pid()
+                        ),
+                    ));
+                }
+                let token = binder_u64(args.first());
+                let uid = args.get(2).and_then(Value::as_int).unwrap_or(-1);
+                state.remove_uid_from_observer(token, uid);
+                Vec::new()
+            }
+            (AtmsInterface::ActivityManager, "isUidActive") => {
+                let calling_uid = acos_parcel::calling_uid();
+                if state.check_permission_for_uid(
+                    "android.permission.PACKAGE_USAGE_STATS",
+                    i32::try_from(calling_uid).unwrap_or(-1),
+                ) != 0
+                {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_SECURITY,
+                        format!(
+                            "Permission denial for <isUidActive> from pid={}, uid={calling_uid} which requires PACKAGE_USAGE_STATS permission",
+                            acos_parcel::calling_pid()
+                        ),
+                    ));
+                }
+                state.refresh_uid_observers();
+                let uid = args.first().and_then(Value::as_int).unwrap_or(-1);
+                vec![Value::Bool(state.is_uid_active(uid))]
+            }
+            (AtmsInterface::ActivityManager, "getUidProcessState") => {
+                let calling_uid = acos_parcel::calling_uid();
+                let calling_uid_i = i32::try_from(calling_uid).unwrap_or(-1);
+                if state.check_permission_for_uid(
+                    "android.permission.PACKAGE_USAGE_STATS",
+                    calling_uid_i,
+                ) != 0
+                {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_SECURITY,
+                        format!(
+                            "Permission denial for <getUidProcessState> from pid={}, uid={calling_uid} which requires PACKAGE_USAGE_STATS permission",
+                            acos_parcel::calling_pid()
+                        ),
+                    ));
+                }
+                let uid = args.first().and_then(Value::as_int).unwrap_or(-1);
+                state.check_uid_cross_user("getUidProcessState", uid, calling_uid_i)?;
+                vec![Value::Int(state.uid_process_state(uid))]
+            }
+            (AtmsInterface::ActivityManager, "getUidProcessCapabilities") => {
+                let calling_uid = acos_parcel::calling_uid();
+                let calling_uid_i = i32::try_from(calling_uid).unwrap_or(-1);
+                if state.check_permission_for_uid(
+                    "android.permission.PACKAGE_USAGE_STATS",
+                    calling_uid_i,
+                ) != 0
+                {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_SECURITY,
+                        format!(
+                            "Permission denial for <getUidProcessState> from pid={}, uid={calling_uid} which requires PACKAGE_USAGE_STATS permission",
+                            acos_parcel::calling_pid()
+                        ),
+                    ));
+                }
+                let uid = args.first().and_then(Value::as_int).unwrap_or(-1);
+                state.check_uid_cross_user("getUidProcessCapabilities", uid, calling_uid_i)?;
+                vec![Value::Int(state.uid_process_capabilities(uid))]
+            }
+            (AtmsInterface::ActivityManager, "getPackageProcessState") => {
+                let package = args.first().and_then(Value::as_str).unwrap_or_default();
+                let calling_uid = i32::try_from(acos_parcel::calling_uid()).unwrap_or(-1);
+                if state.check_permission_for_uid(
+                    "android.permission.PACKAGE_USAGE_STATS",
+                    calling_uid,
+                ) != 0
+                {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_SECURITY,
+                        format!(
+                            "Permission denial for <getPackageProcessState> from pid={}, uid={calling_uid} which requires PACKAGE_USAGE_STATS permission",
+                            acos_parcel::calling_pid()
+                        ),
+                    ));
+                }
+                vec![Value::Int(state.package_process_state(package))]
+            }
+            (AtmsInterface::ActivityManager, "makePackageIdle") => {
+                let calling_uid = i32::try_from(acos_parcel::calling_uid()).unwrap_or(-1);
+                if state.check_permission_for_uid(
+                    "android.permission.FORCE_STOP_PACKAGES",
+                    calling_uid,
+                ) != 0
+                {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_SECURITY,
+                        format!(
+                            "Permission Denial: makePackageIdle() from pid={}, uid={calling_uid} requires android.permission.FORCE_STOP_PACKAGES",
+                            acos_parcel::calling_pid()
+                        ),
+                    ));
+                }
+                let package = args.first().and_then(Value::as_str).unwrap_or_default();
+                let user_id = args.get(1).and_then(Value::as_int).unwrap_or(-1);
+                state.make_package_idle(package, user_id)?;
+                Vec::new()
+            }
+            (AtmsInterface::ActivityManager, "setDeterministicUidIdle") => Vec::new(),
             (AtmsInterface::ActivityManager, "isBackgroundRestricted") => {
                 let package = args.first().and_then(Value::as_str).unwrap_or_default();
-                let calling_uid = acos_parcel::calling_uid();
+                let calling_uid = i32::try_from(acos_parcel::calling_uid()).unwrap_or(-1);
                 let package_uid = state
-                    .ams
-                    .manifests
-                    .package(package)
-                    .map(|record| record.uid)
+                    .runtime_permissions
+                    .as_ref()
+                    .and_then(|store| {
+                        store
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .uid_for_package(package)
+                    })
+                    .and_then(|uid| i32::try_from(uid).ok())
+                    .or_else(|| {
+                        state
+                            .ams
+                            .manifests
+                            .package(package)
+                            .map(|record| record.uid)
+                    })
+                    .or_else(|| {
+                        state
+                            .processes
+                            .iter()
+                            .find(|process| process.package_name == package)
+                            .map(|process| process.uid)
+                    })
                     .or_else(|| {
                         (package == crate::pms::PLATFORM_PACKAGE)
                             .then_some(crate::permissions::SYSTEM_UID as i32)
                     });
-                if package_uid != i32::try_from(calling_uid).ok() {
+                if package_uid != Some(calling_uid) {
                     return Err(ServiceError::android(
                         crate::exception::EX_ILLEGAL_ARGUMENT,
                         format!(
@@ -9598,7 +10728,22 @@ impl AtmsService {
                         ),
                     ));
                 }
-                vec![Value::Bool(false)]
+                let mode = state.app_op_mode_for_uid(70, calling_uid, package);
+                vec![Value::Bool(mode != crate::declared::MODE_ALLOWED)]
+            }
+            (AtmsInterface::ActivityManager, "switchUser") => {
+                let target = args.first().and_then(Value::as_int).unwrap_or(-1);
+                vec![Value::Bool(target >= 0)]
+            }
+            (AtmsInterface::ActivityManager, "setStopUserOnSwitch") => {
+                // ACOS has one user and never switches users.
+                Vec::new()
+            }
+            (AtmsInterface::ActivityManager, "getCurrentUser") => {
+                vec![crate::declared::UserState::new().user_info()]
+            }
+            (AtmsInterface::ActivityManager, "getCurrentUserId") => {
+                vec![Value::Int(crate::declared::USER_SYSTEM)]
             }
             (AtmsInterface::ActivityManager, "getServices") => {
                 let max_num = args.first().and_then(Value::as_int).unwrap_or(0);
@@ -10202,6 +11347,74 @@ impl AtmsService {
                 } else {
                     false
                 };
+                let background_start_denied = if interface == "android.app.IActivityManager"
+                    && method.name == "startService"
+                    && !matches!(args.get(3), Some(Value::Bool(true)))
+                {
+                    let component = args
+                        .get(1)
+                        .and_then(crate::ams::intent_from_value)
+                        .and_then(|intent| state.ams.manifests.find_service(&intent));
+                    component.and_then(|component| {
+                        let key = format!("{}/{}", component.package, component.class);
+                        let already_started = state
+                            .ams
+                            .host_services
+                            .starts
+                            .records()
+                            .iter()
+                            .any(|record| {
+                                record.package == component.package
+                                    && record.class == component.class
+                                    && record.start_requested
+                            })
+                            || state
+                                .ams
+                                .services
+                                .get(&key)
+                                .is_some_and(|service| service.started);
+                        if already_started {
+                            return None;
+                        }
+                        let package_uid = state
+                            .ams
+                            .manifests
+                            .package(&component.package)
+                            .map(|package| package.uid)
+                            .unwrap_or(-1);
+                        let process = state.processes.iter().find(|process| {
+                            process.package_name == component.package
+                                || (package_uid >= 0 && process.uid == package_uid)
+                        });
+                        let uid = process.map(|process| process.uid).unwrap_or(package_uid);
+                        if uid < 0 {
+                            return None;
+                        }
+                        let has_activity = process.is_some_and(|process| {
+                            state.activities.iter().any(|activity| {
+                                !activity.finished
+                                    && process_tag_of(activity.token) == process.tag
+                            })
+                        });
+                        if has_activity {
+                            return None;
+                        }
+                        if state.ams.package_on_device_idle_allowlist(
+                            &component.package,
+                            std::time::Instant::now(),
+                        ) {
+                            return None;
+                        }
+                        state.refresh_uid_observers();
+                        let idle = state
+                            .uid_records
+                            .get(&uid)
+                            .map_or(true, |record| record.idle);
+                        idle.then_some(uid)
+                    })
+                } else {
+                    None
+                };
                 let before_launch_tokens: Vec<u64> = state
                     .ams
                     .pending_launches
@@ -10211,6 +11424,17 @@ impl AtmsService {
                 let result = if invalid_result_sender {
                     Some(CallResult {
                         reply: vec![Value::Binder(None)],
+                        deliveries: Vec::new(),
+                    })
+                } else if let Some(uid) = background_start_denied {
+                    Some(CallResult {
+                        reply: vec![Value::TypedObject(Parcelable::ordered(
+                            "android.content.ComponentName",
+                            vec![
+                                Value::Str(Some("?".to_string())),
+                                Value::Str(Some(format!("app is in background uid {uid}"))),
+                            ],
+                        ))],
                         deliveries: Vec::new(),
                     })
                 } else {
@@ -10242,7 +11466,19 @@ impl AtmsService {
                     })
                     .collect();
                 for (pkg, uri, mode) in new_grant_launches {
-                    state.grant_uri_permission_to_package(&pkg, &uri, mode);
+                    let target_known = state
+                        .runtime_permissions
+                        .as_ref()
+                        .and_then(|store| store.lock().ok()?.uid_for_package(&pkg))
+                        .is_some();
+                    if target_known {
+                        if let Some(store) = state.uri_grants.as_ref() {
+                            store
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .grant(uri, pkg, String::new(), 0, mode);
+                        }
+                    }
                 }
                 if let Some((Some(old_token), before)) = auto_pip_start {
                     if result.reply.first().and_then(Value::as_int)
@@ -10299,6 +11535,9 @@ impl AtmsService {
                 state.flush_pending_activity_results();
                 deliveries.extend(take_receiver_deliveries(state));
                 deliveries.extend(drain_lifecycle_deliveries(state));
+                deliveries.extend(std::mem::take(&mut state.ams.pending_intent_deliveries));
+                state.refresh_uid_observers();
+                deliveries.extend(std::mem::take(&mut state.pending_uid_deliveries));
                 return Ok(CallResult {
                     reply: result.reply,
                     deliveries,
@@ -10365,6 +11604,8 @@ impl AtmsService {
             });
         }
         let _ = parcelable::has_codec("android.app.servertransaction.ClientTransaction");
+        state.refresh_uid_observers();
+        deliveries.extend(std::mem::take(&mut state.pending_uid_deliveries));
         Ok(CallResult { reply, deliveries })
     }
 }
@@ -10916,5 +12157,38 @@ mod get_mime_type_filter_tests {
             .unwrap()
             .expect("empty bundle");
         assert!(bundle.entries.is_empty());
+    }
+
+    #[test]
+    fn current_user_is_the_single_system_user() {
+        let state = Arc::new(Mutex::new(AtmsState::new()));
+        let mut service = AtmsService::new(
+            AtmsInterface::ActivityManager,
+            state,
+            Wiring::default(),
+        );
+        let id_method = acos_aidl::lookup_by_name(
+            "android.app.IActivityManager",
+            "getCurrentUserId",
+        )
+        .expect("method");
+        let id = service
+            .call("android.app.IActivityManager", id_method, &[])
+            .expect("call");
+        assert_eq!(id.reply, vec![Value::Int(0)]);
+
+        let user_method = acos_aidl::lookup_by_name(
+            "android.app.IActivityManager",
+            "getCurrentUser",
+        )
+        .expect("method");
+        let user = service
+            .call("android.app.IActivityManager", user_method, &[])
+            .expect("call");
+        let Value::TypedObject(parcelable) = &user.reply[0] else {
+            panic!("getCurrentUser must return a UserInfo parcelable");
+        };
+        assert_eq!(parcelable.class(), Some("android.content.pm.UserInfo"));
+        assert_eq!(parcelable.field(0), Some(&Value::Int(0)));
     }
 }

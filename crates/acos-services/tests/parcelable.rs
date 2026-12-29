@@ -2109,7 +2109,7 @@ fn zero_span_char_sequence_and_partial_size_configuration_buckets_decode() {
     complex.write_int32(parcelable::val::CHARSEQUENCE);
     complex.write_int32(0);
     complex.write_string8("styled").unwrap();
-    complex.write_int32(13);
+    complex.write_int32(30);
     complex.set_data_position(0);
     assert!(matches!(
         parcelable::read_dynamic(&mut complex),
@@ -2156,6 +2156,22 @@ fn parcelable_ibinder_courier_round_trips() {
     let decoded =
         parcelable::read_payload(parcelable::PARCELABLE_IBINDER_CLASS, &mut parcel)
             .expect("read ParcelableIBinder");
+    assert_eq!(decoded, value);
+    parcel.enforce_no_data_avail().expect("no trailing bytes");
+}
+
+#[test]
+fn compatibility_ibinder_parcelable_round_trips() {
+    let value = Parcelable::ordered(
+        parcelable::IBINDER_PARCELABLE_CLASS,
+        vec![Value::Binder(Some(acos_parcel::BinderId(9)))],
+    );
+    let mut parcel = acos_parcel::Parcel::new();
+    parcelable::write_payload(&mut parcel, &value).expect("write IBinderParcelable");
+    parcel.set_data_position(0);
+    let decoded =
+        parcelable::read_payload(parcelable::IBINDER_PARCELABLE_CLASS, &mut parcel)
+            .expect("read IBinderParcelable");
     assert_eq!(decoded, value);
     parcel.enforce_no_data_avail().expect("no trailing bytes");
 }

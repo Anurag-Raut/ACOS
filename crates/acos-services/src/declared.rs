@@ -1007,6 +1007,37 @@ fn check_app_op_mode_value(mode: i32) -> Result<()> {
     }
 }
 
+/// The effective app-op mode for one `(uid, package, code)`, using the
+/// session's stored overrides and permission table exactly as
+/// `IAppOpsService` checks do.
+pub fn app_op_mode(
+    state: &AppOpsState,
+    code: i32,
+    uid: i32,
+    package: &str,
+    store: Option<&crate::permissions::PermissionStore>,
+) -> i32 {
+    if code < 0 || code as usize >= APP_OPS.len() {
+        return MODE_ERRORED;
+    }
+    mode_for_with_state(state, code, uid, package, store)
+}
+
+/// Whether a broadcast receiver is allowed `code` for `uid`/`package`.
+#[must_use]
+pub fn receiver_app_op_allowed(
+    state: &AppOpsState,
+    code: i32,
+    uid: u32,
+    package: &str,
+    store: Option<&crate::permissions::PermissionStore>,
+) -> bool {
+    let Ok(uid) = i32::try_from(uid) else {
+        return false;
+    };
+    mode_for_with_state(state, code, uid, package, store) == MODE_ALLOWED
+}
+
 fn enforce_manage_app_ops_modes(
     store: Option<&crate::permissions::PermissionStore>,
 ) -> Result<()> {
@@ -2170,6 +2201,25 @@ impl ServiceObject for AppOpsService {
 pub struct PermissionState {
     /// Recorded runtime-permission mutations.
     pub mutations: Vec<(String, String, i32)>,
+    /// Registered attribution sources: `(token binder id, source identity)`.
+    pub attribution_sources: Vec<(Option<u64>, String)>,
+}
+
+pub(crate) fn attribution_source_identity(
+    source: &crate::parcelable::AttributionSourceData,
+) -> String {
+    let mut identity = format!(
+        "{}|{}|{}|{}",
+        source.pid,
+        source.uid,
+        source.package_name.as_deref().unwrap_or_default(),
+        source.attribution_tag.as_deref().unwrap_or_default()
+    );
+    if let Some(next) = source.next.as_deref() {
+        identity.push('>');
+        identity.push_str(&attribution_source_identity(next));
+    }
+    identity
 }
 
 impl PermissionState {
@@ -2236,7 +2286,77 @@ impl ServiceObject for PermissionService {
                     .check_uid_permission(uid as u32, &permission);
                 vec![Value::Int(answer)]
             }
+            "registerAttributionSource" => {
+                let Some(source) = args.first().map(|value| {
+                    crate::parcelable::attribution_source_state_data(value).map_err(|detail| {
+                        ServiceError::BadRequest {
+                            interface: interface.to_string(),
+                            method: method.name.clone(),
+                            detail,
+                        }
+                    })
+                }) else {
+                    return Err(unsupported(interface, method));
+                };
+                let source = source?;
+                let token = source.token.map(|binder| binder.0);
+                let identity = attribution_source_identity(&source);
+                if let Some(store) = self.store.as_ref() {
+                    store
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .register_attribution_source(token, identity);
+                } else {
+                    let mut state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.attribution_sources.retain(|(id, _)| *id != token);
+                    state.attribution_sources.push((token, identity));
+                }
+                Vec::new()
+            }
+            "isRegisteredAttributionSource" => {
+                let Some(source) = args.first().map(|value| {
+                    crate::parcelable::attribution_source_state_data(value).map_err(|detail| {
+                        ServiceError::BadRequest {
+                            interface: interface.to_string(),
+                            method: method.name.clone(),
+                            detail,
+                        }
+                    })
+                }) else {
+                    return Err(unsupported(interface, method));
+                };
+                let source = source?;
+                let token = source.token.map(|binder| binder.0);
+                let identity = attribution_source_identity(&source);
+                let registered = if let Some(store) = self.store.as_ref() {
+                    store
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .is_attribution_source_registered(token, &identity)
+                } else {
+                    self.state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .attribution_sources
+                        .iter()
+                        .any(|(id, known)| *id == token && *known == identity)
+                };
+                vec![Value::Bool(registered)]
+            }
             "isPermissionRevokedByPolicy" => vec![Value::Bool(false)],
+            "revokePostNotificationPermissionWithoutKillForTest" => {
+                let package = str_arg(args, 0);
+                if let Some(store) = self.store.as_ref() {
+                    store
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .revoke_post_notification_without_kill(&package);
+                }
+                Vec::new()
+            }
             "getAllowlistedRestrictedPermissions" | "getSplitPermissions" => {
                 vec![Value::List(Some(Vec::new()))]
             }
@@ -2301,16 +2421,35 @@ impl UserState {
         }
     }
 
-    fn user_info(&self) -> Value {
-        // `android.content.pm.UserInfo.writeToParcel`: id, name, flags, iconPath,
-        // (optional) userType, (optional) restricted profile parent.
+    /// The single user's `UserInfo` parcelable value.
+    pub(crate) fn user_info(&self) -> Value {
+        // Single full system user: FLAG_PRIMARY | FLAG_ADMIN | FLAG_INITIALIZED
+        // | FLAG_FULL | FLAG_SYSTEM | FLAG_MAIN, matching
+        // `UserTypeFactory.getDefaultTypeFullSystem`.
+        const USER_FLAGS: i32 = 0x0000_0001
+            | 0x0000_0002
+            | 0x0000_0010
+            | 0x0000_0400
+            | 0x0000_0800
+            | 0x0000_4000;
         Value::TypedObject(crate::value::Parcelable::ordered(
             "android.content.pm.UserInfo",
             vec![
                 Value::Int(self.user_id),
                 Value::Str8(Some(self.name.clone())),
-                Value::Int(0),
                 Value::Str8(None),
+                Value::Int(USER_FLAGS),
+                Value::Str8(Some("android.os.usertype.full.SYSTEM".to_string())),
+                Value::Int(0),
+                Value::Long(0),
+                Value::Long(0),
+                Value::Str8(None),
+                Value::Bool(false),
+                Value::Bool(false),
+                Value::Int(-10000),
+                Value::Bool(false),
+                Value::Int(-10000),
+                Value::Int(0),
             ],
         ))
     }

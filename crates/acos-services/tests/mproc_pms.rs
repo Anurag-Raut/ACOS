@@ -477,3 +477,53 @@ fn a_duplicate_install_is_a_structured_error() {
         .expect_err("installing the same package twice is refused");
     assert!(format!("{error}").contains("already installed"), "{error}");
 }
+
+#[test]
+fn resolve_intent_answers_synthetic_chooser_and_resolver_activities() {
+    let mut pms = pms(state());
+    let chooser = call(
+        &mut pms,
+        "resolveIntent",
+        &[
+            intent("android.intent.action.CHOOSER", &[]),
+            Value::Str(None),
+            Value::Long(0),
+            Value::Int(0),
+        ],
+    );
+    let Value::TypedObject(ri) = &chooser[0] else {
+        panic!("expected ResolveInfo, got {:?}", chooser[0]);
+    };
+    let ai = resolve_info_activity(ri);
+    assert_eq!(
+        ai.field(0).and_then(Value::as_str),
+        Some("com.android.internal.app.ChooserActivity")
+    );
+    assert_eq!(ai.field(1).and_then(Value::as_str), Some("android"));
+    let app = activity_app_info(ai);
+    assert_eq!(app.field(2).and_then(Value::as_str), Some("android"));
+    assert_eq!(app.field(45).and_then(Value::as_int), Some(1000));
+
+    let resolver = call(
+        &mut pms,
+        "resolveIntent",
+        &[
+            intent(
+                "android.intent.action.MAIN",
+                &["android.intent.category.LAUNCHER"],
+            ),
+            Value::Str(None),
+            Value::Long(0),
+            Value::Int(0),
+        ],
+    );
+    let Value::TypedObject(ri) = &resolver[0] else {
+        panic!("expected ResolveInfo, got {:?}", resolver[0]);
+    };
+    let ai = resolve_info_activity(ri);
+    assert_eq!(
+        ai.field(0).and_then(Value::as_str),
+        Some("com.android.internal.app.ResolverActivity")
+    );
+    assert_eq!(ai.field(1).and_then(Value::as_str), Some("android"));
+}

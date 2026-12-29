@@ -1496,6 +1496,8 @@ fn configure_result_sets_configured_and_cancel_deletes_widget() {
             .all(|widget| widget["id"].as_i64() != Some(i64::from(id))),
         "a cancelled configure deletes the widget id: {state:?}"
     );
+    // The widget broadcasts wait for the provider process with their own deadline.
+    host.atms().expect("ams state").lock().unwrap().ams.ordered_broadcasts.clear();
     assert!(
         host.next_timed_deadline().is_none(),
         "a cancelled configure leaves no periodic update timer"

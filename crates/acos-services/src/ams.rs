@@ -1848,19 +1848,36 @@ impl ManifestDb {
     pub fn resolve_activity_start(
         &self,
         intent: &IntentFacts,
+        filter_non_exported: bool,
     ) -> Result<Option<DeclaredComponent>> {
         if intent.component.is_some() {
             // Explicit starts resolve directly: `ResolveInfo.handleAllWebDataURI`
             // is not set for them and there is no chooser.
             return self.resolve_activity(intent).map(Some);
         }
+        if intent.action.is_none() && intent.data.is_none() && intent.mime_type.is_none() {
+            return Ok(None);
+        }
         let require_default = intent.flags & REQUIRE_DEFAULT != 0;
         let require_non_browser = intent.flags & REQUIRE_NON_BROWSER != 0;
         let web = is_web_intent(intent);
-        let matches = self.matching_activities(intent);
+        let mut matches = self.matching_activities(intent);
+        let filtered_non_exported = filter_non_exported && intent.package.is_none();
+        if filtered_non_exported {
+            matches.retain(|component| component.exported);
+        }
         if matches.is_empty() {
             if require_default || (require_non_browser && web) {
                 return Ok(None);
+            }
+            if filtered_non_exported {
+                return Err(ServiceError::IllegalState {
+                    component: "ams",
+                    detail: format!(
+                        "no exported activity matches action {:?}",
+                        intent.action
+                    ),
+                });
             }
             return self.resolve_activity(intent).map(Some);
         }
@@ -2062,6 +2079,9 @@ impl ManifestDb {
                 .into_iter()
                 .collect();
         }
+        if intent.action.is_none() && intent.data.is_none() && intent.mime_type.is_none() {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         for package in &self.packages {
             if let Some(filter_pkg) = &intent.package {
@@ -2144,6 +2164,12 @@ impl ManifestDb {
             return Ok(component);
         }
 
+        if intent.action.is_none() && intent.data.is_none() && intent.mime_type.is_none() {
+            return Err(ServiceError::IllegalState {
+                component: "ams",
+                detail: format!("no {} matches an empty intent", kind.as_str()),
+            });
+        }
         let mut matches: Vec<DeclaredComponent> = Vec::new();
         for package in &self.packages {
             if let Some(filter_pkg) = &intent.package {
@@ -3071,6 +3097,14 @@ pub const FLAG_INCLUDE_STOPPED_PACKAGES: i32 = 0x0000_0020;
 /// receivers hear the broadcast; no manifest `<receiver>` is instantiated.
 pub const FLAG_RECEIVER_REGISTERED_ONLY: i32 = 0x4000_0000;
 
+/// `Intent.FLAG_RECEIVER_INCLUDE_BACKGROUND`: allow a manifest receiver of an
+/// implicit broadcast to run without a foreground process.
+pub const FLAG_RECEIVER_INCLUDE_BACKGROUND: i32 = 0x0100_0000;
+
+/// `Intent.FLAG_RECEIVER_EXCLUDE_BACKGROUND`: never start a background process
+/// for this broadcast's manifest receivers.
+pub const FLAG_RECEIVER_EXCLUDE_BACKGROUND: i32 = 0x0080_0000;
+
 /// `Intent.FLAG_RECEIVER_NO_ABORT`: an ordered receiver's abort is ignored.
 pub const FLAG_RECEIVER_NO_ABORT: i32 = 0x0800_0000;
 
@@ -3267,6 +3301,8 @@ pub struct AmsState {
         Option<std::sync::Arc<std::sync::Mutex<crate::permissions::PermissionStore>>>,
     /// The session's package-manager state, for component enabled settings.
     pub pms: Option<std::sync::Arc<std::sync::Mutex<crate::pms::PmsState>>>,
+    /// The session's shared AppOps state, for broadcast `appOp` checks.
+    pub appops: Option<std::sync::Arc<std::sync::Mutex<crate::declared::AppOpsState>>>,
     /// Next task id.
     next_task_id: i32,
     /// Next activity token.
@@ -3296,6 +3332,8 @@ pub struct AmsState {
     /// pool of `IIntentSender` binders `registry::install` registers
     /// (MODNOTIF4).
     pub intent_senders: crate::pending_intent::SenderTable,
+    /// Pending `IResultReceiver.send` deliveries for cancelled senders.
+    pub pending_intent_deliveries: Vec<crate::host::PendingDelivery>,
     /// MPROC7: `onNewIntent` deliveries the host still owes a process
     /// (`FLAG_ACTIVITY_SINGLE_TOP` to an activity that is already the top).
     pub pending_new_intents: Vec<(u64, IntentFacts)>,
@@ -3339,6 +3377,10 @@ pub struct AmsState {
     pub shortcuts: Option<std::sync::Arc<std::sync::Mutex<crate::extras::ShortcutState>>>,
     /// Packages currently in the stopped state (`ApplicationInfo.FLAG_STOPPED`).
     pub stopped_packages: BTreeSet<String>,
+    /// Persistent device-idle (battery optimization) allowlist packages.
+    pub device_idle_whitelist: BTreeSet<String>,
+    /// Temporary device-idle allowlist entries, keyed by package with expiry.
+    pub device_idle_temp_whitelist: BTreeMap<String, std::time::Instant>,
     /// Active process state summaries (`AppExitInfoTracker.mActiveAppStateSummary`),
     /// keyed by calling uid and pid.
     pub process_state_summaries: BTreeMap<(u32, i32), Option<Vec<u8>>>,
@@ -3381,6 +3423,53 @@ impl AmsState {
             pms.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .set_package_stopped(package, false);
+        }
+    }
+
+    /// Whether `package` is on the persistent or a live temporary device-idle
+    /// allowlist right now.
+    #[must_use]
+    pub fn package_on_device_idle_allowlist(
+        &self,
+        package: &str,
+        now: std::time::Instant,
+    ) -> bool {
+        self.device_idle_whitelist.contains(package)
+            || self
+                .device_idle_temp_whitelist
+                .get(package)
+                .is_some_and(|expiry| *expiry > now)
+    }
+
+    /// Add or remove `package` from the persistent device-idle allowlist.
+    pub fn set_device_idle_whitelist(&mut self, package: &str, enabled: bool) {
+        if package.is_empty() {
+            return;
+        }
+        if enabled {
+            self.device_idle_whitelist.insert(package.to_string());
+        } else {
+            self.device_idle_whitelist.remove(package);
+        }
+    }
+
+    /// Add `package` to the temporary allowlist for `duration`, or remove it
+    /// when `remove` is true.
+    pub fn set_device_idle_temp_whitelist(
+        &mut self,
+        package: &str,
+        duration: Option<std::time::Duration>,
+        remove: bool,
+    ) {
+        if package.is_empty() {
+            return;
+        }
+        if remove {
+            self.device_idle_temp_whitelist.remove(package);
+        } else {
+            let duration = duration.unwrap_or_else(|| std::time::Duration::from_secs(600));
+            self.device_idle_temp_whitelist
+                .insert(package.to_string(), std::time::Instant::now() + duration);
         }
     }
 
@@ -3568,6 +3657,35 @@ impl AmsState {
         } else {
             None
         }
+    }
+
+    /// Whether `uid` resolves implicit intents only to exported components
+    /// (`IMPLICIT_INTENTS_ONLY_MATCH_EXPORTED_COMPONENTS`, enabled for
+    /// targetSdk 34+ apps).
+    fn caller_filters_non_exported_activities(&self) -> bool {
+        let uid = acos_parcel::calling_uid();
+        let app_id = uid % 100_000;
+        if app_id == 0 || app_id == crate::permissions::SYSTEM_UID {
+            return false;
+        }
+        self.package_for_uid(uid)
+            .and_then(|package| self.manifests.package(&package).map(|record| record.target_sdk))
+            .flatten()
+            .is_some_and(|sdk| sdk >= 34)
+    }
+
+    fn receiver_allowed_app_op(&self, code: i32, uid: u32, package: &str) -> bool {
+        let Some(appops) = self.appops.as_ref() else {
+            return true;
+        };
+        let store = self
+            .runtime_permissions
+            .as_ref()
+            .map(|store| store.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let state = appops
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::declared::receiver_app_op_allowed(&state, code, uid, package, store.as_deref())
     }
 
     fn sender_for_uid(&self, uid: u32) -> BroadcastSender {
@@ -3779,6 +3897,9 @@ impl AmsState {
         sender: &BroadcastSender,
         action: Option<&str>,
         required_permissions: &[String],
+        excluded_permissions: &[String],
+        app_op: Option<i32>,
+        implicit_export_required: bool,
     ) -> bool {
         let permission = receiver.required_permission.as_deref();
         if self.component_permission(permission, sender.uid, None, true)
@@ -3798,6 +3919,18 @@ impl AmsState {
                 receiver_package: receiver.package.clone(),
                 receiver_class: None,
                 permission: permission.map(str::to_string),
+            });
+            return true;
+        }
+        if implicit_export_required && !receiver_exported(receiver.flags) {
+            self.broadcast_skips.push(BroadcastSkipDiagnostic {
+                reason: "implicit broadcast to non-exported receiver".to_string(),
+                action: action.map(str::to_string),
+                sender_uid: sender.uid,
+                receiver_uid: Some(receiver.uid),
+                receiver_package: receiver.package.clone(),
+                receiver_class: None,
+                permission: None,
             });
             return true;
         }
@@ -3836,7 +3969,57 @@ impl AmsState {
             });
             return true;
         }
+        if let Some(code) = app_op {
+            if !self.receiver_allowed_app_op(code, receiver.uid, &receiver.package) {
+                self.broadcast_skips.push(BroadcastSkipDiagnostic {
+                    reason: format!("receiver app op {code} denied"),
+                    action: action.map(str::to_string),
+                    sender_uid: sender.uid,
+                    receiver_uid: Some(receiver.uid),
+                    receiver_package: receiver.package.clone(),
+                    receiver_class: None,
+                    permission: None,
+                });
+                return true;
+            }
+        }
+        if let Some(excluded) = excluded_permissions.iter().find(|permission| {
+            self.component_permission(Some(permission.as_str()), receiver.uid, None, true)
+                == crate::permissions::PERMISSION_GRANTED
+        }) {
+            self.broadcast_skips.push(BroadcastSkipDiagnostic {
+                reason: format!("excluded receiver permission {excluded}"),
+                action: action.map(str::to_string),
+                sender_uid: sender.uid,
+                receiver_uid: Some(receiver.uid),
+                receiver_package: receiver.package.clone(),
+                receiver_class: None,
+                permission: Some(excluded.clone()),
+            });
+            return true;
+        }
         false
+    }
+
+    /// AOSP `BroadcastSkipPolicy.isSignaturePerm`: the sender's required
+    /// receiver permissions are non-empty and every one is a pure signature
+    /// permission. Unknown or non-signature permissions do not qualify.
+    fn required_permissions_are_signature(&self, permissions: &[String]) -> bool {
+        if permissions.is_empty() {
+            return false;
+        }
+        let store = self.runtime_permissions.as_ref().map(|store| {
+            store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        permissions.iter().all(|permission| {
+            let level = match store.as_deref() {
+                Some(store) => store.permission_protection_level(permission),
+                None => crate::permission_catalog::platform_protection_level(permission),
+            };
+            level.is_some_and(|level| (level & (0x0f | 0x10)) == 0x2)
+        })
     }
 
     fn skip_manifest_receiver(
@@ -3845,6 +4028,10 @@ impl AmsState {
         sender: &BroadcastSender,
         action: Option<&str>,
         required_permissions: &[String],
+        excluded_permissions: &[String],
+        app_op: Option<i32>,
+        implicit_export_required: bool,
+        disallow_background_start: bool,
     ) -> bool {
         let owner_uid = self
             .manifests
@@ -3880,6 +4067,18 @@ impl AmsState {
                 return true;
             }
         }
+        if implicit_export_required && !component.exported {
+            self.broadcast_skips.push(BroadcastSkipDiagnostic {
+                reason: "implicit broadcast to non-exported receiver".to_string(),
+                action: action.map(str::to_string),
+                sender_uid: sender.uid,
+                receiver_uid: Some(owner_uid),
+                receiver_package: component.package.clone(),
+                receiver_class: Some(component.class.clone()),
+                permission: None,
+            });
+            return true;
+        }
         if self.component_permission(
             component.permission.as_deref(),
             sender.uid,
@@ -3907,6 +4106,23 @@ impl AmsState {
             });
             return true;
         }
+        let target_sdk = self
+            .manifests
+            .package(&component.package)
+            .and_then(|record| record.target_sdk)
+            .unwrap_or(0);
+        if disallow_background_start && target_sdk >= 26 {
+            self.broadcast_skips.push(BroadcastSkipDiagnostic {
+                reason: "implicit broadcast to manifest receiver in background app".to_string(),
+                action: action.map(str::to_string),
+                sender_uid: sender.uid,
+                receiver_uid: Some(owner_uid),
+                receiver_package: component.package.clone(),
+                receiver_class: Some(component.class.clone()),
+                permission: None,
+            });
+            return true;
+        }
         if let Some(missing) = self.missing_receiver_permission(owner_uid, required_permissions) {
             self.broadcast_skips.push(BroadcastSkipDiagnostic {
                 reason: "required receiver permission".to_string(),
@@ -3916,6 +4132,35 @@ impl AmsState {
                 receiver_package: component.package.clone(),
                 receiver_class: Some(component.class.clone()),
                 permission: Some(missing.clone()),
+            });
+            return true;
+        }
+        if let Some(code) = app_op {
+            if !self.receiver_allowed_app_op(code, owner_uid, &component.package) {
+                self.broadcast_skips.push(BroadcastSkipDiagnostic {
+                    reason: format!("receiver app op {code} denied"),
+                    action: action.map(str::to_string),
+                    sender_uid: sender.uid,
+                    receiver_uid: Some(owner_uid),
+                    receiver_package: component.package.clone(),
+                    receiver_class: Some(component.class.clone()),
+                    permission: None,
+                });
+                return true;
+            }
+        }
+        if let Some(excluded) = excluded_permissions.iter().find(|permission| {
+            self.component_permission(Some(permission.as_str()), owner_uid, None, true)
+                == crate::permissions::PERMISSION_GRANTED
+        }) {
+            self.broadcast_skips.push(BroadcastSkipDiagnostic {
+                reason: format!("excluded receiver permission {excluded}"),
+                action: action.map(str::to_string),
+                sender_uid: sender.uid,
+                receiver_uid: Some(owner_uid),
+                receiver_package: component.package.clone(),
+                receiver_class: Some(component.class.clone()),
+                permission: Some(excluded.clone()),
             });
             return true;
         }
@@ -3956,6 +4201,9 @@ impl AmsState {
                 &sticky.sender,
                 sticky.intent.action.as_deref(),
                 &[],
+                &[],
+                None,
+                false,
             ) {
                 allowed.push(sticky);
             }
@@ -4428,7 +4676,11 @@ impl AmsState {
         // `Intent` alone (MPROC7: `Instrumentation.execStartActivity` passes 0 in
         // `startFlags`).
         let flags = intent.flags;
-        let component = match self.manifests.resolve_activity_start(intent) {
+        let filter_non_exported = self.caller_filters_non_exported_activities();
+        let component = match self
+            .manifests
+            .resolve_activity_start(intent, filter_non_exported)
+        {
             Ok(Some(component)) => {
                 self.clear_package_stopped(&component.package);
                 component
@@ -4810,7 +5062,11 @@ impl AmsState {
     ) -> Result<i32> {
         check_start_flags(0, intent.flags)?;
         let flags = intent.flags;
-        let component = match self.manifests.resolve_activity_start(intent) {
+        let filter_non_exported = self.caller_filters_non_exported_activities();
+        let component = match self
+            .manifests
+            .resolve_activity_start(intent, filter_non_exported)
+        {
             Ok(Some(component)) => component,
             Ok(None) => return Ok(START_NOT_FOUND),
             Err(ServiceError::IllegalState { .. }) => return Ok(START_NOT_FOUND),
@@ -6077,6 +6333,8 @@ impl AmsState {
                         BroadcastOptions {
                             share_identity: options.share_identity,
                             required_permissions: &required,
+                            excluded_permissions: &[],
+                            app_op: None,
                             result_extras: None,
                             allowed_uids: None,
                         },
@@ -6208,6 +6466,42 @@ impl AmsState {
                 bind_count: 0,
             });
         Ok(Some((component.package, component.class)))
+    }
+
+    /// Stop every started service of `packages` (AOSP
+    /// `ActiveServices.stopInBackgroundLocked`), leaving bound connections
+    /// alone. Returns whether any started service was stopped.
+    pub fn stop_started_services_for_packages(&mut self, packages: &[String]) -> bool {
+        let mut stopped = false;
+        for package in packages {
+            let classes: Vec<String> = if self.host_services.enabled {
+                self.host_services
+                    .starts
+                    .records()
+                    .iter()
+                    .filter(|record| &record.package == package && record.start_requested)
+                    .map(|record| record.class.clone())
+                    .collect()
+            } else {
+                self.services
+                    .values()
+                    .filter(|service| &service.package == package && service.started)
+                    .map(|service| service.class.clone())
+                    .collect()
+            };
+            for class in classes {
+                let key = format!("{package}/{class}");
+                if let Some(service) = self.services.get_mut(&key) {
+                    service.started = false;
+                    if service.bind_count == 0 {
+                        self.services.remove(&key);
+                    }
+                }
+                self.host_services.record_stop(package, &class);
+                stopped = true;
+            }
+        }
+        stopped
     }
 
     /// `stopService`: stop a started service. Returns whether anything stopped
@@ -6372,6 +6666,13 @@ impl AmsState {
     /// Queue a process for a provider authority resolution.
     pub fn request_provider_process(&mut self, package: &str, class: &str, process_name: &str) {
         self.request_process_for(package, class, "getContentProvider", process_name, false);
+    }
+
+    /// Ask the launcher for the process that runs a package-level component
+    /// (`broadcast` receivers), matching AOSP's cold-start of a stopped or
+    /// absent broadcast target.
+    pub fn request_process_for_package(&mut self, package: &str, class: &str, reason: &str) {
+        self.request_process_for(package, class, reason, package, false);
     }
 
     pub fn request_service_process(&mut self, component: &DeclaredComponent, reason: &str) {
@@ -6714,6 +7015,22 @@ impl AmsState {
         let ordered = result_to != 0;
         let result_extras = options.result_extras.cloned();
         let exclude_stopped = intent.flags & FLAG_INCLUDE_STOPPED_PACKAGES == 0;
+        let explicit_component = intent.component.is_some();
+        let implicit = intent.package.as_deref().is_none_or(|p| p.is_empty())
+            && !explicit_component;
+        let auth_can_access_unexported = sender.uid % 100_000 == 0
+            || sender.uid % 100_000 == crate::permissions::SYSTEM_UID;
+        let implicit_export_required = implicit
+            && !auth_can_access_unexported
+            && self
+                .manifests
+                .package(&sender.package)
+                .and_then(|record| record.target_sdk)
+                .is_some_and(|sdk| sdk >= 34);
+        let disallow_background_start = intent.flags & FLAG_RECEIVER_EXCLUDE_BACKGROUND != 0
+            || (implicit
+                && intent.flags & FLAG_RECEIVER_INCLUDE_BACKGROUND == 0
+                && !self.required_permissions_are_signature(options.required_permissions));
         let mut targets: Vec<(i32, OrderedReceiverTarget)> = Vec::new();
 
         if !registered_only {
@@ -6723,7 +7040,10 @@ impl AmsState {
                         continue;
                     }
                 }
-                if exclude_stopped && self.is_package_stopped(&component.package) {
+                if exclude_stopped
+                    && !explicit_component
+                    && self.is_package_stopped(&component.package)
+                {
                     let owner_uid = self
                         .manifests
                         .package(&component.package)
@@ -6739,7 +7059,16 @@ impl AmsState {
                     });
                     continue;
                 }
-                if self.skip_manifest_receiver(&component, sender, action, options.required_permissions) {
+                if self.skip_manifest_receiver(
+                    &component,
+                    sender,
+                    action,
+                    options.required_permissions,
+                    options.excluded_permissions,
+                    options.app_op,
+                    implicit_export_required,
+                    disallow_background_start,
+                ) {
                     continue;
                 }
                 let priority = self.manifests.receiver_priority(&component, intent);
@@ -6790,7 +7119,7 @@ impl AmsState {
             } else {
                 receiver.package.clone()
             };
-            if exclude_stopped && self.is_package_stopped(&owner_package) {
+            if exclude_stopped && !explicit_component && self.is_package_stopped(&owner_package) {
                 self.broadcast_skips.push(BroadcastSkipDiagnostic {
                     reason: "package stopped".to_string(),
                     action: action.map(str::to_string),
@@ -6807,7 +7136,15 @@ impl AmsState {
                     continue;
                 }
             }
-            if self.skip_dynamic_receiver(&receiver, sender, action, options.required_permissions) {
+            if self.skip_dynamic_receiver(
+                &receiver,
+                sender,
+                action,
+                options.required_permissions,
+                options.excluded_permissions,
+                options.app_op,
+                implicit_export_required,
+            ) {
                 continue;
             }
             targets.push((
@@ -7120,6 +7457,7 @@ impl AmsState {
         if record.finished_receiver == 0 {
             return;
         }
+        let ordered = record.ordered;
         self.pending_receivers.push(PendingReceiver {
             receiver: record.finished_receiver,
             owner_package: String::new(),
@@ -7129,9 +7467,22 @@ impl AmsState {
             result_code: record.result_code,
             result_data: record.result_data,
             result_extras: record.result_extras,
-            ordered: false,
+            ordered,
             initial_sticky: false,
         });
+    }
+
+    /// Whether a manifest receiver is still the active receiver of an ordered
+    /// broadcast record, so a deferred delivery is not stale after a timeout.
+    pub(crate) fn manifest_receiver_still_active(
+        &self,
+        receiver: &PendingManifestReceiver,
+    ) -> bool {
+        self.ordered_broadcasts.iter().any(|record| {
+            record.current_receiver == 0
+                && record.current_uid == receiver.owner_uid
+                && record.intent == receiver.intent
+        })
     }
 
     /// The manifest receivers of unordered broadcasts that wait for their process,
@@ -7248,6 +7599,8 @@ impl AmsState {
     }
 
     pub(crate) fn notify_cancelled_intent_senders(&mut self) {
+        self.pending_intent_deliveries
+            .extend(self.intent_senders.drain_cancel_listener_deliveries());
         let cancelled = self.intent_senders.drain_cancelled();
         if cancelled.is_empty() {
             return;
@@ -7680,6 +8033,15 @@ const HONOURED_INTENT_FLAGS: i32 = NEW_TASK
     | NO_ANIMATION
     | INTENT_URI_GRANT_FLAGS;
 
+/// `UserController.handleIncomingUser`: the root and system uids may use any
+/// user, and `USER_CURRENT_OR_SELF` (-3) falls back to the caller's user.
+pub(crate) fn registers_for_another_user(user_id: i32, calling_uid: u32) -> bool {
+    const USER_CURRENT_OR_SELF: i32 = -3;
+    user_id != USER_CURRENT_OR_SELF
+        && !matches!(calling_uid, 0 | crate::permissions::SYSTEM_UID)
+        && u32::try_from(user_id).ok() != Some(calling_uid / 100_000)
+}
+
 /// Refuse a start whose Binder `startFlags` hold a bit ACOS does not honour.
 /// `Intent` flags are never refused: `ActivityStarter` only reads defined bits
 /// and delivers the rest unchanged.
@@ -7692,7 +8054,7 @@ pub(crate) fn check_start_flags(start_flags: i32, intent_flags: i32) -> Result<(
         NO_ANIMATION,
         NO_USER_ACTION,
     );
-    if start_flags & !START_FLAG_ONLY_IF_NEEDED == 0 {
+    if start_flags & !(START_FLAG_ONLY_IF_NEEDED | NEW_TASK) == 0 {
         return Ok(());
     }
     let method = format!("startActivity startFlags {start_flags:#x}");
@@ -7781,6 +8143,8 @@ pub fn dispatch(
 /// explicit `caller_tag` (used by `AtmsService::call` so cross-process calls
 /// into tag 0 record the caller rather than pretending tag 0 asked itself).
 pub const BROADCAST_OPTION_FLAGS: &str = "android:broadcast.flags";
+pub const BROADCAST_OPTION_REQUIRE_ALL: &str = "android:broadcast.requireAllOfPermissions";
+pub const BROADCAST_OPTION_REQUIRE_NONE: &str = "android:broadcast.requireNoneOfPermissions";
 pub const BROADCAST_FLAG_SHARE_IDENTITY: i32 = 1 << 4;
 pub const RECEIVER_VISIBLE_TO_INSTANT_APPS: i32 = 0x1;
 pub const RECEIVER_EXPORTED: i32 = 0x2;
@@ -7797,6 +8161,12 @@ pub struct BroadcastOptions<'a> {
     /// `requiredPermissions` (`sendBroadcast(intent, receiverPermission)`): the
     /// receiving app must hold every one of them.
     pub required_permissions: &'a [String],
+    /// `excludedPermissions` (`BroadcastOptions.setRequireNoneOfPermissions`):
+    /// a receiver holding any one of them is skipped.
+    pub excluded_permissions: &'a [String],
+    /// `appOp` (`sendOrderedBroadcast(..., appOp, ...)`): each receiver must
+    /// be allowed this operation.
+    pub app_op: Option<i32>,
     /// `resultExtras` (`broadcastIntent`'s initial result extras).
     pub result_extras: Option<&'a Bundle>,
     /// Optional package-visibility allowlist of receiver UIDs.
@@ -7856,11 +8226,27 @@ fn framework_protected_broadcasts() -> std::result::Result<&'static BTreeSet<Str
         .map_err(Clone::clone)
 }
 
+/// `IPackageManager.isProtectedBroadcast(String)`: whether `action` is one of
+/// the platform's `<protected-broadcast>` actions.
+pub(crate) fn is_protected_broadcast(action: &str) -> bool {
+    PROTECTED_BROADCAST_ACTIONS.contains(&action)
+        || framework_protected_broadcasts().is_ok_and(|set| set.contains(action))
+}
+
 fn broadcast_shares_identity(options: Option<&Bundle>) -> bool {
     options
         .and_then(|bundle| bundle.get(BROADCAST_OPTION_FLAGS))
         .and_then(Value::as_int)
         .is_some_and(|flags| flags & BROADCAST_FLAG_SHARE_IDENTITY != 0)
+}
+
+fn bundle_string_array(bundle: Option<&Bundle>, key: &str) -> Vec<String> {
+    match bundle.and_then(|bundle| bundle.get(key)) {
+        Some(Value::StringArray(Some(items))) | Some(Value::StringList(Some(items))) => {
+            items.iter().flatten().cloned().collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
 fn ordered_broadcast_unsupported() -> ServiceError {
@@ -7912,6 +8298,43 @@ pub fn dispatch_with_caller(
     };
 
     let reply = match method.name.as_str() {
+        "startInstrumentation" => {
+            let component = value(0)
+                .and_then(Value::as_parcelable)
+                .and_then(|parcelable| match parcelable {
+                    Parcelable::Ordered { class, values }
+                        if class == "android.content.ComponentName" =>
+                    {
+                        match (values.first().and_then(Value::as_str), values.get(1).and_then(Value::as_str)) {
+                            (Some(package), Some(class)) => {
+                                Some((package.to_string(), class.to_string()))
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                });
+            let declared = component.as_ref().is_some_and(|(package, class)| {
+                state.pms.as_ref().is_some_and(|pms| {
+                    let pms = pms.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    pms.lookup(Some(package)).is_some_and(|record| {
+                        let fq = acos_apk::manifest::fq_name(package, class);
+                        record
+                            .instrumentations
+                            .iter()
+                            .any(|inst| inst.name == *class || inst.name == fq)
+                    })
+                })
+            });
+            if declared {
+                return Err(ServiceError::UnsupportedAndroidApi {
+                    interface: interface.to_string(),
+                    code: method.code,
+                    method: "startInstrumentation (active instrumentation is not supported)".into(),
+                });
+            }
+            vec![Value::Bool(false)]
+        }
         "startActivity" | "startActivityWithFeature" | "startActivityAsUser" => {
             let positions = start_activity_args(interface, &method.name).ok_or_else(|| {
                 ServiceError::BadRequest {
@@ -8154,6 +8577,12 @@ pub fn dispatch_with_caller(
                 .unwrap_or(0);
             vec![Value::Int(state.host_services.foreground_service_type(token))]
         }
+        "updateServiceGroup" => {
+            // AOSP records the connection's service group/importance for LRU
+            // trimming; ACOS does not evict connections by group, so the call
+            // is accepted without changing state.
+            Vec::new()
+        }
         "unbindService" => {
             let connection = value(0)
                 .and_then(Value::as_binder)
@@ -8187,10 +8616,29 @@ pub fn dispatch_with_caller(
                 .and_then(Value::as_str)
                 .map(str::to_string);
             let flags = value(filter_index + 3).and_then(Value::as_int).unwrap_or(0);
+            let user_id = value(filter_index + 2)
+                .and_then(Value::as_int)
+                .unwrap_or(0);
+            let calling_uid = acos_parcel::calling_uid();
+            if registers_for_another_user(user_id, calling_uid)
+                && state.component_permission(
+                    Some("android.permission.INTERACT_ACROSS_USERS_FULL"),
+                    calling_uid,
+                    None,
+                    true,
+                ) != crate::permissions::PERMISSION_GRANTED
+            {
+                return Err(ServiceError::android(
+                    crate::exception::EX_SECURITY,
+                    format!(
+                        "Permission Denial: registerReceiver from {package} asks to run as user {user_id} but is calling from uid {calling_uid}; this requires android.permission.INTERACT_ACROSS_USERS_FULL"
+                    ),
+                ));
+            }
             let sticky = state.install_dynamic_receiver(
                 receiver,
                 &package,
-                acos_parcel::calling_uid(),
+                calling_uid,
                 required_permission,
                 filter,
                 flags,
@@ -8229,14 +8677,29 @@ pub fn dispatch_with_caller(
                 .map(str::to_string);
             let result_extras = typed_bundle_at(args, result_index + 3);
             let sticky = matches!(value(sticky_index), Some(Value::Bool(true)));
-            let share_identity = broadcast_shares_identity(
-                value(sticky_index - 2).and_then(Value::as_bundle),
-            );
+            let app_op = value(sticky_index - 3).and_then(Value::as_int).and_then(|code| {
+                (code >= 0 && code != 96).then_some(code)
+            });
+            let options_bundle = typed_bundle_at(args, sticky_index - 2);
+            let share_identity = broadcast_shares_identity(options_bundle.as_ref());
             let sender = state.sender_for_uid(acos_parcel::calling_uid());
-            let required_permissions: Vec<String> = match value(required_index) {
+            let mut required_permissions: Vec<String> = match value(required_index) {
                 Some(Value::StringArray(Some(items))) => items.iter().flatten().cloned().collect(),
                 _ => Vec::new(),
             };
+            required_permissions.extend(bundle_string_array(
+                options_bundle.as_ref(),
+                BROADCAST_OPTION_REQUIRE_ALL,
+            ));
+            let mut excluded_permissions = bundle_string_array(
+                options_bundle.as_ref(),
+                BROADCAST_OPTION_REQUIRE_NONE,
+            );
+            if method.name == "broadcastIntentWithFeature" {
+                if let Some(Value::StringArray(Some(items))) = value(required_index + 1) {
+                    excluded_permissions.extend(items.iter().flatten().cloned());
+                }
+            }
             state.enforce_protected_broadcast(&intent, &sender)?;
             if sticky {
                 if result_to != 0 {
@@ -8260,6 +8723,8 @@ pub fn dispatch_with_caller(
                 BroadcastOptions {
                     share_identity,
                     required_permissions: &required_permissions,
+                    excluded_permissions: &excluded_permissions,
+                    app_op,
                     result_extras: result_extras.as_ref(),
                     allowed_uids: None,
                 },
@@ -8416,6 +8881,27 @@ pub fn dispatch_with_caller(
             let who = value(3 + base).and_then(Value::as_str).map(str::to_string);
             let sender = state
                 .sender_for_pending_intent_creator(acos_parcel::calling_uid(), package)?;
+            let targets_u = state
+                .manifests
+                .package(package)
+                .and_then(|record| record.target_sdk)
+                .is_some_and(|sdk| sdk >= 34);
+            if targets_u
+                && kind != crate::pending_intent::TYPE_ACTIVITY_RESULT
+                && crate::pending_intent::is_disallowed_mutable_implicit(flags, &intents)
+            {
+                return Err(ServiceError::android(
+                    crate::exception::EX_ILLEGAL_ARGUMENT,
+                    format!(
+                        "{package}: Targeting U+ (version 34 and above) disallows creating or \
+                         retrieving a PendingIntent with FLAG_MUTABLE, an implicit Intent within \
+                         and without FLAG_NO_CREATE and FLAG_ALLOW_UNSAFE_IMPLICIT_INTENT for \
+                         security reasons. To retrieve an already existing PendingIntent, use \
+                         FLAG_NO_CREATE, however, to create a new PendingIntent with an implicit \
+                         Intent use FLAG_IMMUTABLE."
+                    ),
+                ));
+            }
             let binder = state.intent_senders.get_intent_sender_with_key(
                 kind,
                 package,
@@ -8460,6 +8946,62 @@ pub fn dispatch_with_caller(
             state.notify_cancelled_intent_senders();
             Vec::new()
         }
+        "registerIntentSenderCancelListenerEx" => {
+            let binder = value(0).and_then(Value::as_binder).map(|b| b.0).unwrap_or(0);
+            let receiver = value(1).and_then(Value::as_binder).map(|b| b.0).unwrap_or(0);
+            let registered = state
+                .intent_senders
+                .register_cancel_listener(binder, receiver);
+            vec![Value::Bool(registered)]
+        }
+        "unregisterIntentSenderCancelListener" => {
+            let binder = value(0).and_then(Value::as_binder).map(|b| b.0).unwrap_or(0);
+            let receiver = value(1).and_then(Value::as_binder).map(|b| b.0).unwrap_or(0);
+            state
+                .intent_senders
+                .unregister_cancel_listener(binder, receiver);
+            Vec::new()
+        }
+        "queryIntentComponentsForIntentSender" => {
+            let binder = value(0).and_then(Value::as_binder).map(|b| b.0).unwrap_or(0);
+            let match_flags = value(1).and_then(Value::as_long).unwrap_or(0);
+            let Some(record) = state.intent_senders.record(binder).cloned() else {
+                return Ok(Some(CallResult {
+                    reply: vec![Value::TypedObject(Parcelable::Null)],
+                    deliveries: Vec::new(),
+                }));
+            };
+            if record.kind == crate::pending_intent::TYPE_ACTIVITY_RESULT {
+                return Err(ServiceError::android(
+                    crate::exception::EX_ILLEGAL_STATE,
+                    format!("Unsupported intent sender type: {}", record.kind),
+                ));
+            }
+            let Some(intent) = record.intents.last() else {
+                return Ok(Some(CallResult {
+                    reply: vec![Value::TypedObject(Parcelable::Null)],
+                    deliveries: Vec::new(),
+                }));
+            };
+            let resolved_type = record.resolved_types.last().cloned().flatten();
+            let parcelable = state
+                .pms
+                .as_ref()
+                .map(|pms| {
+                    let mut pms = pms
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    crate::pms::query_intent_components_for_sender(
+                        &mut pms,
+                        record.kind,
+                        intent,
+                        resolved_type.as_deref(),
+                        match_flags,
+                    )
+                })
+                .unwrap_or(Parcelable::Null);
+            vec![Value::TypedObject(parcelable)]
+        }
         "getInfoForIntentSender" => {
             let binder = value(0)
                 .and_then(Value::as_binder)
@@ -8479,6 +9021,7 @@ pub fn dispatch_with_caller(
             let record = state.intent_senders.record(binder);
             vec![Value::TypedObject(Parcelable::ordered(
                 "android.app.ActivityManager$PendingIntentInfo",
+
                 vec![
                     Value::Str(Some(record.map(|r| r.package.clone()).unwrap_or_default())),
                     Value::Int(record.map(|r| r.uid).unwrap_or(0)),

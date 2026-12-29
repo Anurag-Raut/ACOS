@@ -2338,7 +2338,9 @@ impl SecondaryPool {
             class.to_string()
         };
         spec.kind = match request.reason.as_str() {
-            "bindService" | "startService" | "getContentProvider" => SpawnKind::Service,
+            "bindService" | "startService" | "getContentProvider" | "broadcast" => {
+                SpawnKind::Service
+            }
             _ => SpawnKind::Activity,
         };
         match spec.kind {
@@ -20721,6 +20723,7 @@ fn service_request(
             .host_mut()
             .shell_uimode_night()
             .map(|value| serde_json::json!({"value": value})),
+        "shell_deviceidle" => peer.host_mut().shell_deviceidle(request),
         "shell_thermal" => {
             let status = request
                 .get("status")
@@ -20784,6 +20787,70 @@ fn service_request(
                     )
                     .map(|_| serde_json::json!({}))
             })
+        }
+        "shell_wifi" => {
+            let Some(enabled) = request.get("enabled").and_then(|v| v.as_bool()) else {
+                return serde_json::json!({
+                    "ok": false, "cmd": "services", "op": op, "code": "BAD_REQUEST",
+                    "error": "shell_wifi needs boolean `enabled`",
+                });
+            };
+            let attached = modules
+                .attached()
+                .iter()
+                .any(|(id, _)| *id == acos_services::modules::wifi::MODULE_ID);
+            if !attached {
+                if let Err(error) = modules.attach_live(
+                    peer.host_mut(),
+                    acos_services::modules::wifi::MODULE_ID,
+                    acos_services::module::Profile::Scripted,
+                    &acos_services::module::ModuleConfig::default(),
+                ) {
+                    return serde_json::json!({
+                        "ok": false, "cmd": "services", "op": op, "code": "BAD_REQUEST",
+                        "error": error.to_string(),
+                    });
+                }
+            }
+            let args = if !enabled && acos_services::network::networked() {
+                serde_json::json!({"on": false, "keep_network": true})
+            } else {
+                serde_json::json!({"on": enabled})
+            };
+            modules
+                .control(
+                    peer.host_mut(),
+                    acos_services::modules::wifi::MODULE_ID,
+                    "enable",
+                    &args,
+                )
+                .map(|_| serde_json::json!({}))
+        }
+        "shell_device_config" => {
+            let text = |key: &str| request.get(key).and_then(|v| v.as_str());
+            peer.host_mut()
+                .shell_device_config(
+                    text("verb").unwrap_or(""),
+                    text("namespace").unwrap_or(""),
+                    text("key").unwrap_or(""),
+                    text("value"),
+                )
+                .map(|value| serde_json::json!({"value": value}))
+        }
+        "shell_time_detector" => peer
+            .host_mut()
+            .shell_time_detector(&request)
+            .map(|value| serde_json::json!({"value": value})),
+        "shell_alarm_set_time" => {
+            let Some(millis) = request.get("value").and_then(|v| v.as_i64()) else {
+                return serde_json::json!({
+                    "ok": false, "cmd": "services", "op": op, "code": "BAD_REQUEST",
+                    "error": "shell_alarm_set_time needs integer `value`",
+                });
+            };
+            peer.host_mut()
+                .shell_alarm_set_time(millis)
+                .map(|()| serde_json::json!({}))
         }
         "start_activity" | "broadcast" => {
             let intent = match shell_intent(request.get("intent")) {
@@ -20863,6 +20930,113 @@ fn service_request(
             }
             Err(error) => Err(error),
         },
+        "shell_uid_snapshot" => {
+            let Some(atms) = peer.host_mut().atms() else {
+                return serde_json::json!({
+                    "ok": false, "cmd": "services", "op": op, "code": "BAD_REQUEST",
+                    "error": "this session has no activity manager state",
+                });
+            };
+            let state = atms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let uids: Vec<serde_json::Value> = state
+                .uid_snapshot_entries()
+                .into_iter()
+                .map(|(uid, state, capability)| {
+                    serde_json::json!({
+                        "uid": uid,
+                        "state": state,
+                        "capability": capability,
+                    })
+                })
+                .collect();
+            Ok(serde_json::json!({ "uids": uids }))
+        }
+        "shell_uid_events" => {
+            let Some(atms) = peer.host_mut().atms() else {
+                return serde_json::json!({
+                    "ok": false, "cmd": "services", "op": op, "code": "BAD_REQUEST",
+                    "error": "this session has no activity manager state",
+                });
+            };
+            let since = request.get("since").and_then(|v| v.as_u64());
+            let mut state = atms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.refresh_uid_observers();
+            let (cursor, events) = state.uid_events_since(since);
+            let events: Vec<serde_json::Value> = events
+                .into_iter()
+                .map(|event| {
+                    serde_json::json!({
+                        "id": event.id,
+                        "uid": event.uid,
+                        "change": event.change,
+                        "proc_state": event.proc_state,
+                        "capability": event.capability,
+                        "seq": event.seq,
+                    })
+                })
+                .collect();
+            Ok(serde_json::json!({ "cursor": cursor, "events": events }))
+        }
+        "shell_make_uid_idle" => {
+            let Some(package) = request
+                .get("package")
+                .and_then(|v| v.as_str())
+                .filter(|p| !p.is_empty())
+            else {
+                return serde_json::json!({
+                    "ok": false, "cmd": "services", "op": op, "code": "BAD_REQUEST",
+                    "error": "shell_make_uid_idle needs a non-empty string `package`",
+                });
+            };
+            let user = request
+                .get("user")
+                .and_then(|v| v.as_i64())
+                .and_then(|v| i32::try_from(v).ok())
+                .unwrap_or(-1);
+            let Some(atms) = peer.host_mut().atms() else {
+                return serde_json::json!({
+                    "ok": false, "cmd": "services", "op": op, "code": "BAD_REQUEST",
+                    "error": "this session has no activity manager state",
+                });
+            };
+            let mut state = atms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.make_package_idle(package, user).map(|()| {
+                serde_json::json!({ "package": package })
+            })
+        }
+        "shell_kill_all" => Ok(serde_json::json!({ "killed": 0 })),
+        "shell_memory_factor" | "shell_memory_factor_reset" => Ok(serde_json::json!({})),
+        "shell_memory_factor_show" => Ok(serde_json::json!({ "factor": "<UNKNOWN>" })),
+        "shell_foreground_state" => {
+            let Some(atms) = peer.host_mut().atms() else {
+                return serde_json::json!({
+                    "ok": false, "cmd": "services", "op": op, "code": "BAD_REQUEST",
+                    "error": "this session has no activity manager state",
+                });
+            };
+            let state = atms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let processes: Vec<serde_json::Value> = state
+                .foreground_process_snapshot()
+                .into_iter()
+                .map(|(pid, uid, proc_state, top)| {
+                    serde_json::json!({
+                        "pid": pid,
+                        "uid": uid,
+                        "state": proc_state,
+                        "top": top,
+                    })
+                })
+                .collect();
+            Ok(serde_json::json!({ "processes": processes }))
+        }
         "force_stop" => {
             let Some(package) = request.get("package").and_then(|v| v.as_str()) else {
                 return serde_json::json!({

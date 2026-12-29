@@ -471,8 +471,11 @@ impl AppInfo {
                 Value::Int(0), // compatibleWidthLimitDp
                 Value::Int(0), // largestWidthLimitDp
                 Value::Cond {
-                    present: false,
-                    values: Vec::new(),
+                    present: true,
+                    values: vec![
+                        Value::Long(0x4121_7664_9172_527a),
+                        Value::Long(-5488_2192_4914_8527_255),
+                    ],
                 }, // storageUuid
                 Value::Str8(Some(self.source_dir.clone())), // scanSourceDir
                 Value::Str8(Some(self.public_source_dir.clone())), // scanPublicSourceDir
@@ -1035,6 +1038,30 @@ fn resolve_info_parcelable(component: Parcelable, system: i32) -> Parcelable {
     resolve_info_parcelable_with(component, system, None, -1)
 }
 
+fn synthetic_resolve_info(class: &str) -> Parcelable {
+    let mut app = AppInfo::for_package("android", 1000, "android");
+    app.flags = FLAG_SYSTEM;
+    let activity = ActivityInfo {
+        name: class.to_string(),
+        package_name: "android".to_string(),
+        launch_mode: 0,
+        document_launch_mode: 0,
+        max_recents: 0,
+        flags: 0,
+        theme: 0,
+        label_res: 0,
+        non_localized_label: None,
+        exported: true,
+        parent_activity_name: String::new(),
+        meta_data: Vec::new(),
+        declared: ActivityDeclaration::default(),
+    };
+    resolve_info_parcelable(
+        activity.to_parcelable_with_flags_and_enabled(&app, 0, true),
+        1,
+    )
+}
+
 fn resolve_info_parcelable_with(
     component: Parcelable,
     system: i32,
@@ -1158,6 +1185,121 @@ fn filter_parcelable(filter: &crate::ams::Filter) -> Parcelable {
             },
         ],
     )
+}
+
+/// `IActivityManager.queryIntentComponentsForIntentSender`: resolve a pending
+/// sender's request intent against the installed packages.
+#[must_use]
+pub fn query_intent_components_for_sender(
+    state: &mut PmsState,
+    kind: i32,
+    intent: &crate::ams::IntentFacts,
+    resolved_type: Option<&str>,
+    flags: i64,
+) -> crate::value::Parcelable {
+    use crate::pending_intent::{
+        TYPE_ACTIVITY, TYPE_BROADCAST, TYPE_FOREGROUND_SERVICE, TYPE_SERVICE,
+    };
+    let mut intent = intent.clone();
+    if intent.component.is_none() && intent.mime_type.is_none() {
+        intent.mime_type = resolved_type
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+    }
+    let items = match kind {
+        TYPE_ACTIVITY => {
+            let matches = matching_activity_records(state, &intent, flags);
+            matches
+                .iter()
+                .map(|matched| {
+                    let enabled = state.is_component_enabled(
+                        &matched.declared.package,
+                        &matched.declared.class,
+                    );
+                    let component = matched.activity.to_parcelable_with_flags_and_enabled(
+                        &matched.app,
+                        flags,
+                        enabled,
+                    );
+                    Value::Parcelable(resolve_info_parcelable(
+                        component,
+                        i32::from((matched.app.flags & 1) != 0),
+                    ))
+                })
+                .collect()
+        }
+        TYPE_SERVICE | TYPE_FOREGROUND_SERVICE | TYPE_BROADCAST => {
+            let receivers = kind == TYPE_BROADCAST;
+            let db = crate::ams::ManifestDb {
+                packages: state.packages.iter().map(|r| r.manifest.clone()).collect(),
+                ..Default::default()
+            };
+            let declared = if receivers {
+                db.matching_receivers(&intent)
+            } else {
+                db.matching_services(&intent)
+            };
+            let mut infos = Vec::new();
+            for declared in declared {
+                if intent.is_excluding_stopped() && state.is_package_stopped(&declared.package) {
+                    continue;
+                }
+                let enabled = state.is_component_enabled(&declared.package, &declared.class);
+                if !enabled && flags & MATCH_DISABLED_COMPONENTS == 0 {
+                    continue;
+                }
+                let Some(record) = state.lookup(Some(&declared.package)) else {
+                    continue;
+                };
+                let system = i32::from((record.app.flags & 1) != 0);
+                let component = if receivers {
+                    let split = record.manifest.component_splits.get(&declared.class).cloned();
+                    ActivityInfo {
+                        name: declared.class.clone(),
+                        package_name: declared.package.clone(),
+                        launch_mode: 0,
+                        document_launch_mode: 0,
+                        declared: ActivityDeclaration {
+                            split_name: split,
+                            ..Default::default()
+                        },
+                        max_recents: 0,
+                        flags: 0,
+                        theme: 0,
+                        label_res: 0,
+                        non_localized_label: None,
+                        exported: declared.exported,
+                        parent_activity_name: String::new(),
+                        meta_data: Vec::new(),
+                    }
+                    .to_parcelable_with_flags_and_enabled(&record.app, flags, enabled)
+                } else {
+                    let Some(service) = record
+                        .services
+                        .iter()
+                        .find(|service| service.name == declared.class)
+                    else {
+                        continue;
+                    };
+                    let split = record
+                        .manifest
+                        .component_splits
+                        .get(&service.name)
+                        .map(String::as_str);
+                    service.to_parcelable_with_flags_enabled_and_split(
+                        &record.app,
+                        flags,
+                        enabled,
+                        split,
+                    )
+                };
+                infos.push(Value::Parcelable(resolve_info_parcelable(component, system)));
+            }
+            infos
+        }
+        _ => Vec::new(),
+    };
+    parcelable::parceled_list_of(items)
 }
 
 fn matching_activity_records(
@@ -1720,6 +1862,12 @@ impl Default for FeatureTable {
             ("android.hardware.touchscreen.multitouch", true, 0),
             ("android.hardware.touchscreen.multitouch.distinct", true, 0),
             ("android.hardware.faketouch", true, 0),
+            ("android.hardware.screen.portrait", true, 0),
+            ("android.hardware.ram.normal", true, 0),
+            ("android.hardware.location", true, 0),
+            ("android.hardware.location.gps", true, 0),
+            ("android.hardware.location.network", true, 0),
+            ("android.hardware.bluetooth", true, 0),
             ("android.hardware.type.watch", false, 0),
             (
                 "android.hardware.vulkan.level",
@@ -1735,6 +1883,7 @@ impl Default for FeatureTable {
             ("android.software.picture_in_picture", false, 0),
             ("android.software.app_widgets", false, 0),
             ("android.software.input_methods", false, 0),
+            ("android.software.autofill", true, 0),
         ] {
             t.features.push((name.into(), enabled, version));
         }
@@ -2730,6 +2879,148 @@ const PRIVATE_FLAG_PRIVILEGED: i32 = 1 << 3;
 /// `ApplicationInfo.PRIVATE_FLAG_REQUEST_LEGACY_EXTERNAL_STORAGE`.
 const PRIVATE_FLAG_REQUEST_LEGACY_EXTERNAL_STORAGE: i32 = 1 << 29;
 const PRIVATE_FLAG_SIGNED_WITH_PLATFORM_KEY: i32 = 1 << 20;
+/// The package that hosts the `android.ext.shared` system library.
+pub const EXT_SERVICES_PACKAGE: &str = "com.google.android.ext.services";
+/// The platform package installer component package.
+pub const PACKAGE_INSTALLER_PACKAGE: &str = "com.android.packageinstaller";
+/// The shell package (`Shell.apk` on an Android image).
+pub const SHELL_PACKAGE: &str = "com.android.shell";
+const PACKAGE_INSTALLER_CLASS: &str = "com.android.packageinstaller.InstallStart";
+const ACTION_INSTALL_PACKAGE: &str = "android.intent.action.INSTALL_PACKAGE";
+const CATEGORY_DEFAULT: &str = "android.intent.category.DEFAULT";
+const PACKAGE_MIME_TYPE: &str = "application/vnd.android.package-archive";
+/// `PackageManager.MATCH_SYSTEM_ONLY`.
+const MATCH_SYSTEM_ONLY: i64 = 0x0010_0000;
+
+fn synthetic_system_record(package: &str, uid: i32, privileged: bool) -> InstalledPackage {
+    let mut app = AppInfo::for_package(package, uid, package);
+    app.flags = FLAG_SYSTEM;
+    if privileged {
+        app.private_flags |= PRIVATE_FLAG_PRIVILEGED;
+    }
+    let source = if privileged {
+        format!("/system/priv-app/{package}/{package}.apk")
+    } else {
+        format!("/system/app/{package}/{package}.apk")
+    };
+    app.source_dir = source.clone();
+    app.public_source_dir = source;
+    let package_info = PackageInfo {
+        package_name: package.to_string(),
+        split_names: Vec::new(),
+        version_code: 1,
+        version_name: "1.0".to_string(),
+        base_revision_code: 0,
+        split_revision_codes: Vec::new(),
+        application: app.clone(),
+        activities: Vec::new(),
+        receivers: Vec::new(),
+        services: Vec::new(),
+        providers: Vec::new(),
+        requested_permissions: Vec::new(),
+        first_install_time: 0,
+        last_update_time: 0,
+        signatures: Vec::new(),
+        signature_scheme: 0,
+    };
+    InstalledPackage {
+        app,
+        package: package_info,
+        providers: Vec::new(),
+        services: Vec::new(),
+        app_enabled: true,
+        granted_permissions: Vec::new(),
+        declared_permissions: Vec::new(),
+        installer_package: None,
+        initiating_package: None,
+        package_source: 0,
+        queries_packages: Vec::new(),
+        queries_intents: Vec::new(),
+        queries_providers: Vec::new(),
+        force_queryable: false,
+        version_code_major: 0,
+        apk_path: PathBuf::new(),
+        split_apk_paths: Vec::new(),
+        file_sha256: None,
+        manifest: crate::ams::PackageRecord {
+            package: package.to_string(),
+            uid,
+            ..crate::ams::PackageRecord::default()
+        },
+        instrumentations: Vec::new(),
+        widget_providers: Vec::new(),
+    }
+}
+
+fn synthetic_shell_record() -> InstalledPackage {
+    let mut record = synthetic_system_record(SHELL_PACKAGE, crate::ams::SHELL_UID as i32, true);
+    for app in [&mut record.app, &mut record.package.application] {
+        app.source_dir = PLATFORM_GUEST_APK.into();
+        app.public_source_dir = PLATFORM_GUEST_APK.into();
+    }
+    record.package.requested_permissions = crate::shell_permissions::SHELL_PERMISSIONS
+        .iter()
+        .map(|permission| (*permission).to_string())
+        .collect();
+    record
+}
+
+fn synthetic_installer_record() -> InstalledPackage {
+    let mut record = synthetic_system_record(PACKAGE_INSTALLER_PACKAGE, 1000, true);
+    let filter = crate::ams::Filter {
+        actions: vec![ACTION_INSTALL_PACKAGE.to_string()],
+        categories: vec![CATEGORY_DEFAULT.to_string()],
+        schemes: vec!["content".to_string(), "file".to_string()],
+        mime_types: vec![PACKAGE_MIME_TYPE.to_string()],
+        ..crate::ams::Filter::default()
+    };
+    let declared = crate::ams::DeclaredComponent {
+        package: PACKAGE_INSTALLER_PACKAGE.to_string(),
+        class: PACKAGE_INSTALLER_CLASS.to_string(),
+        exported: true,
+        permission: None,
+        launch_mode: 0,
+        filters: vec![filter],
+    };
+    let activity = ActivityInfo {
+        name: PACKAGE_INSTALLER_CLASS.to_string(),
+        package_name: PACKAGE_INSTALLER_PACKAGE.to_string(),
+        launch_mode: 0,
+        document_launch_mode: 0,
+        max_recents: 0,
+        flags: 0,
+        theme: 0,
+        label_res: 0,
+        non_localized_label: None,
+        exported: true,
+        parent_activity_name: String::new(),
+        meta_data: Vec::new(),
+        declared: ActivityDeclaration::default(),
+    };
+    record.manifest.activities.push(declared);
+    record.package.activities.push(activity);
+    record
+}
+
+/// Synthetic system packages that the framework expects to be installed on
+/// every device: the shared-library host and the package installer.
+fn synthetic_system_package(package: &str) -> Option<&'static InstalledPackage> {
+    match package {
+        EXT_SERVICES_PACKAGE => {
+            static RECORD: std::sync::OnceLock<InstalledPackage> = std::sync::OnceLock::new();
+            Some(RECORD.get_or_init(|| synthetic_system_record(EXT_SERVICES_PACKAGE, 1000, false)))
+        }
+        PACKAGE_INSTALLER_PACKAGE => {
+            static RECORD: std::sync::OnceLock<InstalledPackage> = std::sync::OnceLock::new();
+            Some(RECORD.get_or_init(synthetic_installer_record))
+        }
+        SHELL_PACKAGE => {
+            static RECORD: std::sync::OnceLock<InstalledPackage> = std::sync::OnceLock::new();
+            Some(RECORD.get_or_init(synthetic_shell_record))
+        }
+        _ => None,
+    }
+}
 
 /// The image's own `android` package, read from its `framework-res.apk` on the
 /// first query and cached. A Session that never asks never opens the file.
@@ -4386,11 +4677,13 @@ impl PmsState {
     /// never pay for reading the image's `framework-res.apk`.
     #[must_use]
     pub fn query_package(&self, package: Option<&str>) -> Option<&InstalledPackage> {
-        self.lookup(package).or_else(|| {
-            (package == Some(PLATFORM_PACKAGE))
-                .then(|| self.platform.record())
-                .flatten()
-        })
+        self.lookup(package)
+            .or_else(|| {
+                (package == Some(PLATFORM_PACKAGE))
+                    .then(|| self.platform.record())
+                    .flatten()
+            })
+            .or_else(|| package.and_then(synthetic_system_package))
     }
 
     /// Set or clear `ApplicationInfo.FLAG_STOPPED` on `package`.
@@ -5513,6 +5806,24 @@ impl ServiceObject for PmsService {
                     Value::StringArray(Some(names.into_iter().map(Some).collect()))
                 }]
             }
+            "getServicesSystemSharedLibraryPackageName"
+            | "getSharedSystemSharedLibraryPackageName" => {
+                vec![Value::Str(Some(EXT_SERVICES_PACKAGE.to_string()))]
+            }
+            "isProtectedBroadcast" => {
+                let [Value::Str(action)] = args else {
+                    return Err(ServiceError::BadRequest {
+                        interface: interface.to_string(),
+                        method: method.name.clone(),
+                        detail: "isProtectedBroadcast expects (String action)".into(),
+                    });
+                };
+                vec![Value::Bool(
+                    action
+                        .as_deref()
+                        .is_some_and(crate::ams::is_protected_broadcast),
+                )]
+            }
             "getSharedLibraries" => {
                 let libraries = SystemLibraries::current();
                 let platform = state.query_package(Some(PLATFORM_PACKAGE));
@@ -5564,9 +5875,11 @@ impl ServiceObject for PmsService {
             "getPackagesForUid" => {
                 let uid = args.first().and_then(Value::as_int).unwrap_or(FIXTURE_UID);
                 let packages = state.packages_for_uid(uid);
-                vec![Value::StringArray(Some(
-                    packages.into_iter().map(Some).collect(),
-                ))]
+                vec![if packages.is_empty() {
+                    Value::StringArray(None)
+                } else {
+                    Value::StringArray(Some(packages.into_iter().map(Some).collect()))
+                }]
             }
             // `checkUidPermission(String permission, int uid) -> int`: the
             // permission answer **for a uid**, which is what the framework's
@@ -5988,6 +6301,50 @@ impl ServiceObject for PmsService {
                         declared,
                     });
                 }
+                if flags & MATCH_SYSTEM_ONLY != 0 {
+                    resolved.retain(|m| m.app.flags & FLAG_SYSTEM != 0);
+                }
+                if state.lookup(Some(PACKAGE_INSTALLER_PACKAGE)).is_none() {
+                    if let Some(record) = synthetic_system_package(PACKAGE_INSTALLER_PACKAGE) {
+                        if flags & MATCH_SYSTEM_ONLY == 0 || record.app.flags & FLAG_SYSTEM != 0 {
+                            let package_ok = intent.package.as_deref().is_none_or(|package| {
+                                package == PACKAGE_INSTALLER_PACKAGE
+                            });
+                            let component_ok = match &intent.component {
+                                Some((package, class)) => {
+                                    package == PACKAGE_INSTALLER_PACKAGE
+                                        && record
+                                            .package
+                                            .activities
+                                            .iter()
+                                            .any(|activity| &activity.name == class)
+                                }
+                                None => true,
+                            };
+                            if package_ok && component_ok {
+                                for declared in record.manifest.activities.iter().filter(|declared| {
+                                    declared
+                                        .filters
+                                        .iter()
+                                        .any(|filter| filter.matches(&intent))
+                                }) {
+                                    if let Some(activity) = record
+                                        .package
+                                        .activities
+                                        .iter()
+                                        .find(|activity| activity.name == declared.class)
+                                    {
+                                        resolved.push(ResolvedActivity {
+                                            app: record.app.clone(),
+                                            activity: activity.clone(),
+                                            declared: declared.clone(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 cache_intent_activities(resolved.clone());
                 if resolved.is_empty() {
                     state.note_gms_intent_probe(&intent);
@@ -6003,24 +6360,50 @@ impl ServiceObject for PmsService {
                     )
                 };
                 if method.name == "resolveIntent" {
-                    // Pick the same winner ATMS starts: highest filter priority,
-                    // then highest specificity (`a host-specific deep link beats
-                    // a scheme-only browser filter`), preserving manifest order
-                    // on a full tie.
-                    let best = resolved.iter().enumerate().max_by_key(|(index, m)| {
-                        let score = m
-                            .declared
+                    let score = |m: &ResolvedActivity| -> (i32, u32, bool) {
+                        m.declared
                             .filters
                             .iter()
                             .filter(|f| f.matches(&intent))
-                            .map(|f| (f.priority, f.specificity(&intent)))
+                            .map(|f| {
+                                (
+                                    f.priority,
+                                    f.specificity(&intent),
+                                    f.categories
+                                        .iter()
+                                        .any(|c| c == "android.intent.category.DEFAULT"),
+                                )
+                            })
                             .max()
-                            .unwrap_or((0, 0));
-                        (score, std::cmp::Reverse(*index))
-                    });
-                    match best.map(|(_, m)| m) {
-                        Some(first) => vec![Value::TypedObject(to_resolve_info(first))],
-                        None => vec![Value::TypedObject(Parcelable::Null)],
+                            .unwrap_or((0, 0, false))
+                    };
+                    let synthetic = if resolved.is_empty()
+                        && intent.action.as_deref() == Some(crate::intents::ACTION_CHOOSER)
+                    {
+                        Some("com.android.internal.app.ChooserActivity")
+                    } else if resolved.len() > 1 {
+                        let top = score(resolved.first().expect("resolved is not empty"));
+                        resolved
+                            .iter()
+                            .all(|m| score(m) == top)
+                            .then_some("com.android.internal.app.ResolverActivity")
+                    } else {
+                        None
+                    };
+                    if let Some(class) = synthetic {
+                        vec![Value::TypedObject(synthetic_resolve_info(class))]
+                    } else {
+                        // Pick the same winner ATMS starts: highest filter priority,
+                        // then highest specificity (`a host-specific deep link beats
+                        // a scheme-only browser filter`), preserving manifest order
+                        // on a full tie.
+                        let best = resolved.iter().enumerate().max_by_key(|(index, m)| {
+                            (score(m), std::cmp::Reverse(*index))
+                        });
+                        match best.map(|(_, m)| m) {
+                            Some(first) => vec![Value::TypedObject(to_resolve_info(first))],
+                            None => vec![Value::TypedObject(Parcelable::Null)],
+                        }
                     }
                 } else {
                     let items: Vec<Value> = resolved
@@ -6567,6 +6950,78 @@ pub use crate::package_installer::{PackageInstallerService, PACKAGE_INSTALLER_DE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_package_exposes_its_requested_permissions() {
+        let state = PmsState::new();
+        let shell = state
+            .query_package(Some(SHELL_PACKAGE))
+            .expect("the shell package is a synthetic system package");
+        assert_eq!(shell.app.uid, crate::ams::SHELL_UID as i32);
+        assert!(
+            shell
+                .package
+                .requested_permissions
+                .iter()
+                .any(|permission| permission == "android.permission.WRITE_SECURE_SETTINGS")
+        );
+        assert!(
+            shell
+                .package
+                .requested_permissions
+                .iter()
+                .any(|permission| permission == "android.permission.INTERACT_ACROSS_USERS_FULL")
+        );
+
+        let mut svc = PmsService::new(
+            std::sync::Arc::new(std::sync::Mutex::new(PmsState::new())),
+            crate::host::Wiring::default(),
+        );
+        let method = acos_aidl::lookup_by_name(
+            "android.content.pm.IPackageManager",
+            "getPackageInfo",
+        )
+        .expect("method");
+        let reply = svc
+            .call(
+                "android.content.pm.IPackageManager",
+                method,
+                &[
+                    Value::Str(Some(SHELL_PACKAGE.into())),
+                    Value::Long(0),
+                    Value::Int(0),
+                ],
+            )
+            .expect("getPackageInfo");
+        let Some(Value::TypedObject(info)) = reply.reply.first() else {
+            panic!("expected PackageInfo, got {reply:?}");
+        };
+        assert_eq!(info.class(), Some("android.content.pm.PackageInfo"));
+    }
+
+    #[test]
+    fn application_info_reports_the_default_storage_uuid_and_shell_resources() {
+        let state = PmsState::new();
+        let shell = state
+            .query_package(Some(SHELL_PACKAGE))
+            .expect("the shell package is a synthetic system package");
+        assert_eq!(shell.app.source_dir, PLATFORM_GUEST_APK);
+        assert_eq!(shell.app.public_source_dir, PLATFORM_GUEST_APK);
+        let parcel = shell.app.to_parcelable();
+        let fields = parcel.fields().expect("ordered fields");
+        assert!(
+            fields.iter().any(|field| matches!(
+                field,
+                Value::Cond { present: true, values }
+                    if values
+                        == &vec![
+                            Value::Long(0x4121_7664_9172_527a),
+                            Value::Long(-5488_2192_4914_8527_255),
+                        ]
+            )),
+            "storageUuid must carry StorageManager.UUID_DEFAULT: {fields:?}"
+        );
+    }
 
     /// `android.software.webview` is a package fact, not a device constant
     /// (ADR-0031): the feature is false with no provider package installed —

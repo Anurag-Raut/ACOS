@@ -1222,6 +1222,10 @@ impl Module for JobsModule {
                         Arc::clone(pms),
                         wiring.nodes,
                     )
+                    .with_time_control(
+                        wiring.guest_commands,
+                        wiring.guest_clock_offset_ms,
+                    )
                     .scoped_over_core(),
                 ) as Box<dyn ServiceObject>,
                 None => Box::new(AlarmService::new(Arc::clone(&reg_alarms)).scoped_over_core())
@@ -1876,7 +1880,11 @@ mod tests {
         let am_binder = host.check_service("activity").unwrap().unwrap();
         let get_method =
             acos_aidl::lookup_by_name("android.app.IActivityManager", "getIntentSender").unwrap();
-        let intent = IntentFacts::action(action).to_parcelable();
+        let intent = IntentFacts {
+            package: Some(pkg.to_string()),
+            ..IntentFacts::action(action)
+        }
+        .to_parcelable();
         let args = vec![
             crate::value::Value::Int(TYPE_BROADCAST),
             crate::value::Value::Str(Some(pkg.to_string())),

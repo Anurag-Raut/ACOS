@@ -61,6 +61,7 @@ typedef __builtin_va_list va_list;
 #define SYS_connect 42
 #define SYS_gettid 186
 #define SYS_tgkill 234
+#define SYS_getpriority 140
 #define SYS_setpriority 141
 #elif defined(__aarch64__)
 #define SYS_read 63
@@ -69,6 +70,7 @@ typedef __builtin_va_list va_list;
 #define SYS_close 57
 #define SYS_tgkill 131
 #define SYS_gettid 178
+#define SYS_getpriority 141
 #define SYS_setpriority 140
 #define SYS_socket 198
 #define SYS_connect 203
@@ -744,12 +746,55 @@ static int guest_thread_target(int which, int who) {
   return self_in_guest_pidns();
 }
 
+#define VPRIO_SLOTS 128
+static int vprio_tid[VPRIO_SLOTS];
+static int vprio_nice[VPRIO_SLOTS];
+
+static int guest_target_tid(int which, int who) {
+  if (!guest_thread_target(which, who)) return -1;
+  if (who == 0) return (int)sys0(SYS_gettid);
+  if (who < 0) return -1;
+  return who;
+}
+
+static int vprio_lookup(int tid, int *nice) {
+  for (int i = 0; i < VPRIO_SLOTS; i++) {
+    if (__atomic_load_n(&vprio_tid[i], __ATOMIC_ACQUIRE) == tid) {
+      *nice = __atomic_load_n(&vprio_nice[i], __ATOMIC_RELAXED);
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static void vprio_store(int tid, int nice) {
+  if (tid <= 0) return;
+  for (int i = 0; i < VPRIO_SLOTS; i++) {
+    if (__atomic_load_n(&vprio_tid[i], __ATOMIC_ACQUIRE) == tid) {
+      __atomic_store_n(&vprio_nice[i], nice, __ATOMIC_RELAXED);
+      return;
+    }
+  }
+  for (int i = 0; i < VPRIO_SLOTS; i++) {
+    int zero = 0;
+    if (__atomic_compare_exchange_n(&vprio_tid[i], &zero, tid, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+      __atomic_store_n(&vprio_nice[i], nice, __ATOMIC_RELAXED);
+      return;
+    }
+  }
+  __atomic_store_n(&vprio_tid[0], tid, __ATOMIC_RELAXED);
+  __atomic_store_n(&vprio_nice[0], nice, __ATOMIC_RELAXED);
+}
+
 int setpriority(int which, int who, int prio) {
   static int clamped_once = 0;
   static int refused_once = 0;
   int requested = prio;
   int guest_target = guest_thread_target(which, who);
+  int target_tid = guest_target_tid(which, who);
   if (prio < 0 && guest_target) {
+    if (target_tid > 0) vprio_store(target_tid, requested < -20 ? -20 : requested);
     prio = 0;
     if (!clamped_once) {
       clamped_once = 1;
@@ -760,9 +805,13 @@ int setpriority(int which, int who, int prio) {
     }
   }
   long r = sys3(SYS_setpriority, which, who, prio);
-  if (r == 0) return 0;
+  if (r == 0) {
+    if (target_tid > 0 && requested >= 0) vprio_store(target_tid, requested > 19 ? 19 : requested);
+    return 0;
+  }
   long err = -r;
   if ((err == 1 || err == 13) && guest_target) {
+    if (target_tid > 0) vprio_store(target_tid, requested < -20 ? -20 : requested);
     if (requested >= 0 && !refused_once) {
       refused_once = 1;
       __android_log_print(5, "AcosPriority",
@@ -774,6 +823,18 @@ int setpriority(int which, int who, int prio) {
   }
   if (__errno) *__errno() = (int) err;
   return -1;
+}
+
+int getpriority(int which, int who) {
+  int tid = guest_target_tid(which, who);
+  int nice = 0;
+  if (tid > 0 && vprio_lookup(tid, &nice)) return nice;
+  long r = sys2(SYS_getpriority, which, who);
+  if (r < 0) {
+    if (__errno) *__errno() = (int)-r;
+    return -1;
+  }
+  return (int)r - 20;
 }
 
 extern void *dlsym(void *handle, const char *name);

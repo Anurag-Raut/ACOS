@@ -509,6 +509,31 @@ pub static SPECS: &[ParcelableSpec] = &[
     // out of string payload bytes and threw
     // `OutOfMemoryError: Failed to allocate a 7676737936 byte allocation at
     // Parcel.createString8Array` for `getPackageInfo(pkg, 0x100024c0)`.
+    // `android.content.pm.UserInfo.writeToParcel` (API 34,
+    // `UserInfo.java:558`): 15 calls, including the API-34 `userType` string,
+    // timestamps and profile fields. `IUserManager.getUsers` returns a
+    // `List<UserInfo>`, and Bedstead's permission bootstrap needs it.
+    ParcelableSpec {
+        class: "android.content.pm.UserInfo",
+        fields: &[
+            FieldOp::Int,    // id
+            FieldOp::Str8,   // name
+            FieldOp::Str8,   // iconPath
+            FieldOp::Int,    // flags
+            FieldOp::Str8,   // userType
+            FieldOp::Int,    // serialNumber
+            FieldOp::Long,   // creationTime
+            FieldOp::Long,   // lastLoggedInTime
+            FieldOp::Str8,   // lastLoggedInFingerprint
+            FieldOp::Bool,   // partial
+            FieldOp::Bool,   // preCreated
+            FieldOp::Int,    // profileGroupId
+            FieldOp::Bool,   // guestToRemove
+            FieldOp::Int,    // restrictedProfileParentId
+            FieldOp::Int,    // profileBadge
+        ],
+        verification: Verification::Full,
+    },
     ParcelableSpec {
         class: "android.content.pm.PackageInfo",
         fields: &[
@@ -3107,6 +3132,21 @@ pub fn attribution_source_data(
     parse_attribution_source(parcelable, ATTRIBUTION_SOURCE_CLASS, 1)
 }
 
+/// Decode an `android.content.AttributionSourceState` typed object argument.
+pub fn attribution_source_state_data(
+    value: &Value,
+) -> std::result::Result<AttributionSourceData, String> {
+    let parcelable = match value {
+        Value::TypedObject(p) | Value::Parcelable(p) | Value::NamedParcelable(p) => p,
+        other => {
+            return Err(format!(
+                "expected AttributionSourceState typed object, got {other:?}"
+            ))
+        }
+    };
+    parse_attribution_source(parcelable, ATTRIBUTION_SOURCE_STATE_CLASS, 1)
+}
+
 /// Decode the `AttributionSourceState` at the read position of a raw transaction.
 pub(crate) fn read_attribution_source_state(parcel: &mut Parcel) -> Result<AttributionSourceData> {
     if !parcel.read_parcelable_marker()? {
@@ -4327,7 +4367,7 @@ fn read_known_payload(class: &str, parcel: &mut Parcel) -> Result<Option<Parcela
     if class == crate::modules::location::LOCATION_CLASS {
         return crate::modules::location::read_location_value(parcel).map(Some);
     }
-    if class == PARCELABLE_IBINDER_CLASS {
+    if class == PARCELABLE_IBINDER_CLASS || class == IBINDER_PARCELABLE_CLASS {
         let value = read_field(FieldOp::Binder, parcel)?;
         return Ok(Some(Parcelable::Ordered {
             class: class.to_string(),
@@ -4439,7 +4479,7 @@ pub fn write_payload(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
     if class == CLIP_DATA_PARCEL_CLASS {
         return write_clip_parcelable(parcel, value);
     }
-    if class == PARCELABLE_IBINDER_CLASS {
+    if class == PARCELABLE_IBINDER_CLASS || class == IBINDER_PARCELABLE_CLASS {
         if values.len() != 1 {
             return Err(ServiceError::BadReply {
                 interface: "parcelable".into(),
@@ -4588,19 +4628,26 @@ fn class_of(p: &Parcelable) -> &str {
 }
 
 /// Read `TextUtils.writeToParcel`: an `int` kind (`1` plain, `0` a `Spanned`),
-/// then a `String8`. A `Spanned` carries `ParcelableSpan` entries followed by
-/// `int 0`; each entry is its type id, payload, and start/end/flags.
+/// then a `String8`. A `Spanned` carries spans as `[type word][span payload]
+/// [start][end][flags]` until the `0` terminator. The text itself is enough for
+/// the clipboard facts; each span payload is skipped by the same field order as
+/// the framework span class writes it (`TextUtils$1.createFromParcel`).
 pub(crate) fn read_char_sequence(parcel: &mut Parcel) -> Result<Option<String>> {
     match parcel.read_int32()? {
         1 => Ok(parcel.read_string8()?),
         0 => {
             let text = parcel.read_string8()?;
             loop {
-                let type_id = parcel.read_int32()?;
-                if type_id == 0 {
-                    break;
+                let span_type = parcel.read_int32()?;
+                if span_type == 0 {
+                    return Ok(text);
                 }
-                skip_char_sequence_span(parcel, type_id)?;
+                if !(1..=29).contains(&span_type) {
+                    return Err(unsupported(&format!(
+                        "android.text.Spanned (span type {span_type})"
+                    )));
+                }
+                skip_span_payload(parcel, span_type)?;
                 let _start = parcel.read_int32()?;
                 let _end = parcel.read_int32()?;
                 let _flags = parcel.read_int32()?;
@@ -4611,40 +4658,161 @@ pub(crate) fn read_char_sequence(parcel: &mut Parcel) -> Result<Option<String>> 
     }
 }
 
-fn skip_char_sequence_span(parcel: &mut Parcel, type_id: i32) -> Result<()> {
-    let skip_ints = |parcel: &mut Parcel, count: usize| -> Result<()> {
-        for _ in 0..count {
-            let _ = parcel.read_int32()?;
-        }
-        Ok(())
-    };
-    match type_id {
-        1 | 11 => {
+/// Skip one `ParcelableSpan.writeToParcelInternal` payload. `span_type` is the
+/// id `TextUtils.writeToParcel` wrote from `ParcelableSpan.getSpanTypeIdInternal`
+/// and `TextUtils$1.createFromParcel` switches on.
+fn skip_span_payload(parcel: &mut Parcel, span_type: i32) -> Result<()> {
+    match span_type {
+        // AlignmentSpan$Standard: writeString
+        1 => {
             let _ = parcel.read_string16()?;
         }
-        2 | 12 | 20 | 21 | 25 | 27 | 28 => {
+        // ForegroundColorSpan, BackgroundColorSpan: writeInt
+        2 | 12 => {
             let _ = parcel.read_int32()?;
         }
+        // RelativeSizeSpan, ScaleXSpan: writeFloat
         3 | 4 => {
             let _ = parcel.read_float()?;
         }
+        // StrikethroughSpan, UnderlineSpan, SuperscriptSpan, SubscriptSpan
         5 | 6 | 14 | 15 => {}
-        7 | 10 | 16 => skip_ints(parcel, 2)?,
-        8 => skip_ints(parcel, 4)?,
-        9 => skip_ints(parcel, 3)?,
+        // StyleSpan: writeInt, writeInt
+        7 => {
+            let _ = parcel.read_int32()?;
+            let _ = parcel.read_int32()?;
+        }
+        // BulletSpan: writeInt x4
+        8 => {
+            for _ in 0..4 {
+                let _ = parcel.read_int32()?;
+            }
+        }
+        // QuoteSpan: writeInt x3
+        9 => {
+            for _ in 0..3 {
+                let _ = parcel.read_int32()?;
+            }
+        }
+        // LeadingMarginSpan$Standard: writeInt x2
+        10 => {
+            let _ = parcel.read_int32()?;
+            let _ = parcel.read_int32()?;
+        }
+        // URLSpan, TypefaceSpan: writeString
+        11 | 13 => {
+            let _ = parcel.read_string16()?;
+        }
+        // AbsoluteSizeSpan: writeInt x2
+        16 => {
+            let _ = parcel.read_int32()?;
+            let _ = parcel.read_int32()?;
+        }
+        // TextAppearanceSpan: string, style, size, two nullable ColorStateList
+        // payloads, LeakyTypefaceStorage (two ints), weight, nullable LocaleList
+        // parcelable, 3 floats, shadow color, 3 booleans, letter spacing, 2 strings.
+        17 => {
+            let _ = parcel.read_string16()?;
+            let _ = parcel.read_int32()?;
+            let _ = parcel.read_int32()?;
+            for _ in 0..2 {
+                if parcel.read_int32()? != 0 {
+                    skip_color_state_list(parcel)?;
+                }
+            }
+            let _ = parcel.read_int32()?;
+            let _ = parcel.read_int32()?;
+            let _ = parcel.read_int32()?;
+            if let Some(class) = parcel.read_string16()? {
+                if class != "android.os.LocaleList" {
+                    return Err(unsupported(&format!(
+                        "android.text.style.TextAppearanceSpan ({class})"
+                    )));
+                }
+                let _ = parcel.read_string8()?;
+            }
+            for _ in 0..3 {
+                let _ = parcel.read_float()?;
+            }
+            let _ = parcel.read_int32()?;
+            for _ in 0..3 {
+                let _ = parcel.read_bool()?;
+            }
+            let _ = parcel.read_float()?;
+            let _ = parcel.read_string16()?;
+            let _ = parcel.read_string16()?;
+        }
+        // Annotation: writeString x2
         18 => {
             let _ = parcel.read_string16()?;
             let _ = parcel.read_string16()?;
         }
+        // SuggestionSpan: string array, int, two strings, then four
+        // (int, float) pairs.
+        19 => {
+            let _ = parcel.read_string16_array()?;
+            let _ = parcel.read_int32()?;
+            let _ = parcel.read_string16()?;
+            let _ = parcel.read_string16()?;
+            for _ in 0..4 {
+                let _ = parcel.read_int32()?;
+                let _ = parcel.read_float()?;
+            }
+        }
+        // SpellCheckSpan, SuggestionRangeSpan, AccessibilityClickableSpan,
+        // LineBackgroundSpan$Standard, LineHeightSpan$Standard: writeInt
+        20 | 21 | 25 | 27 | 28 => {
+            let _ = parcel.read_int32()?;
+        }
+        // EasyEditSpan: writeParcelable(PendingIntent), then writeByte. A null
+        // intent is the common shape; a non-null PendingIntent is refused.
+        22 => {
+            if parcel.read_string16()?.is_some() {
+                return Err(unsupported(
+                    "android.text.style.EasyEditSpan (non-null PendingIntent)",
+                ));
+            }
+            let _ = parcel.read_byte()?;
+        }
+        // LocaleSpan: LocaleList.writeToParcel (one String8)
+        23 => {
+            let _ = parcel.read_string8()?;
+        }
+        // TtsSpan: writeString, writePersistableBundle
+        24 => {
+            let _ = parcel.read_string16()?;
+            let _ = read_bundle(parcel)?;
+        }
+        // AccessibilityURLSpan: URLSpan.writeToParcelInternal (string) followed
+        // by AccessibilityClickableSpan.writeToParcel (int).
+        26 => {
+            let _ = parcel.read_string16()?;
+            let _ = parcel.read_int32()?;
+        }
+        // AccessibilityReplacementSpan: nested writeCharSequence.
         29 => {
             let _ = read_char_sequence(parcel)?;
         }
-        _ => {
-            return Err(unsupported(&format!(
-                "android.text.Spanned span type {type_id}"
-            )))
-        }
+        _ => return Err(unsupported(&format!("android.text.Spanned (span type {span_type})"))),
     }
+    Ok(())
+}
+
+/// Skip a `ColorStateList.writeToParcel` payload: the state-spec count, each
+/// `int[]` state spec, then the colors `int[]`.
+fn skip_color_state_list(parcel: &mut Parcel) -> Result<()> {
+    let count = parcel.read_int32()?;
+    if count < 0 {
+        return Err(ServiceError::BadRequest {
+            interface: "android.content.res.ColorStateList".into(),
+            method: "readFromParcel".into(),
+            detail: format!("negative ColorStateList state count {count}"),
+        });
+    }
+    for _ in 0..count {
+        let _ = parcel.read_int32_array()?;
+    }
+    let _ = parcel.read_int32_array()?;
     Ok(())
 }
 
@@ -5820,6 +5988,10 @@ pub fn read_bundle(parcel: &mut Parcel) -> Result<Option<Bundle>> {
 /// The codec key for `android.content.Intent`.
 pub const INTENT_CLASS: &str = "android.content.Intent";
 pub const PARCELABLE_IBINDER_CLASS: &str = "androidx.test.internal.util.ParcelableIBinder";
+/// CTS `com.android.compatibility.common.util.IBinderParcelable`: a one-field
+/// wrapper around `writeStrongBinder`, used in `ServiceTest` Intents.
+pub const IBINDER_PARCELABLE_CLASS: &str =
+    "com.android.compatibility.common.util.IBinderParcelable";
 pub const SIZE_CONFIGURATION_BUCKETS_CLASS: &str = "android.window.SizeConfigurationBuckets";
 
 /// `ParceledListSlice<T>` has a variable payload (count, element class name,
@@ -6254,6 +6426,16 @@ pub struct ClipShape {
     pub html: Option<String>,
     /// The first item's `Uri` string (`None` when it carries no `Uri`).
     pub uri: Option<String>,
+    /// `ClipDescription.getTimestamp()` as read from the clip.
+    pub timestamp: i64,
+    /// `ClipDescription.isStyledText()` as read from the clip.
+    pub is_styled: bool,
+    /// `ClipDescription.getClassificationStatus()` as read from the clip.
+    pub classification_status: i32,
+    /// Byte offset of `mTimeStamp` from the start of the clip payload.
+    pub timestamp_offset: usize,
+    /// Byte offset of `mClassificationStatus` from the start of the clip payload.
+    pub classification_offset: usize,
 }
 
 /// Write a one-item `android.content.ClipData` payload (`writeToParcel` order,
@@ -6308,6 +6490,39 @@ pub fn read_clip_shape(parcel: &mut Parcel) -> Result<ClipShape> {
     read_clip_data(parcel, true)
 }
 
+/// Rewrite a stored clip payload's inline `ClipDescription` timestamp and
+/// classification status, as `ClipboardService.setPrimaryClipInternalNoClassifyLocked`
+/// and `startClassificationLocked` do on the platform. Every other byte is
+/// preserved, so the framework's `ClipDescription.CREATOR` reads the same
+/// shape with the new fields.
+pub fn stamp_clip_description(
+    bytes: &mut [u8],
+    shape: &ClipShape,
+    timestamp: i64,
+    classification_status: i32,
+) -> Result<()> {
+    let bad = |what: &str| ServiceError::BadReply {
+        interface: CLIP_DATA_CLASS.into(),
+        method: "writeToParcel".into(),
+        detail: format!("stored clip {what} is outside the clip payload"),
+    };
+    let ts_end = shape.timestamp_offset.checked_add(8).ok_or_else(|| bad("timestamp"))?;
+    if ts_end > bytes.len() || ts_end > shape.description_len {
+        return Err(bad("timestamp"));
+    }
+    bytes[shape.timestamp_offset..ts_end].copy_from_slice(&timestamp.to_le_bytes());
+    let class_end = shape
+        .classification_offset
+        .checked_add(4)
+        .ok_or_else(|| bad("classification status"))?;
+    if class_end > bytes.len() || class_end > shape.description_len {
+        return Err(bad("classification status"));
+    }
+    bytes[shape.classification_offset..class_end]
+        .copy_from_slice(&classification_status.to_le_bytes());
+    Ok(())
+}
+
 fn read_clip_data(parcel: &mut Parcel, allow_payloads: bool) -> Result<ClipShape> {
     // The shape is part of the structured error: "which ClipData field is not
     // modelled" is what tells a caller whether their share can be captured.
@@ -6340,9 +6555,11 @@ fn read_clip_data(parcel: &mut Parcel, allow_payloads: bool) -> Result<ClipShape
     // `PersistableBundle mExtras`: the `writeBundle` shape (`-1` null, `0` the
     // framework's empty fast path, else `[length][magic][count][entries]`).
     let _ = read_bundle(parcel)?;
-    let _time_stamp = parcel.read_int64()?;
-    let _is_styled = parcel.read_bool()?;
-    let _classification_status = parcel.read_int32()?;
+    shape.timestamp_offset = parcel.data_position() - start;
+    shape.timestamp = parcel.read_int64()?;
+    shape.is_styled = parcel.read_bool()?;
+    shape.classification_offset = parcel.data_position() - start;
+    shape.classification_status = parcel.read_int32()?;
     // `confidencesToBundle()`: a real Bundle (`writeBundle` shape).
     let _ = read_bundle(parcel)?;
     shape.description_len = parcel.data_position() - start;

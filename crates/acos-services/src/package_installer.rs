@@ -889,6 +889,8 @@ impl PackageInstallerState {
         let options = BroadcastOptions {
             share_identity: false,
             required_permissions: &[],
+            excluded_permissions: &[],
+            app_op: None,
             result_extras: None,
             allowed_uids: Some(allowed_uids),
         };

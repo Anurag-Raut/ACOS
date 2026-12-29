@@ -34,7 +34,7 @@ pub use peer::{
     NODE_TAG, PROC_MASK, PROC_SHIFT,
 };
 pub use protocol::{
-    accept, close_frame_fds, listen, read_frame, write_frame, Frame, F_DEATH, F_HELLO, F_REF,
+    accept, close_frame_fds, listen, read_frame, write_frame, Frame, F_DEATH, F_HELLO, F_IDENTITY, F_KILL, F_REF,
     F_REP, F_REQ, F_RSP, F_TXN, F_UNREF, MAX_PROCESSES, MAX_PROCESS_TAG, PING_TRANSACTION,
     PROTOCOL_VERSION, REF_ACQUIRE, REF_RELEASE, RSP_DEAD, SUI_BRIDGE_TRANSACTION, TAG_PRIMARY,
     TF_ONE_WAY, TF_STATUS_CODE,

@@ -23,6 +23,39 @@ use acos_services::ServiceError;
 const PERMISSION_DESCRIPTOR: &str = "android.permission.IPermissionManager";
 const CAMERA: &str = "android.permission.CAMERA";
 
+#[test]
+fn revoke_post_notification_without_kill_works_through_core_and_the_module() {
+    use acos_services::declared::{PermissionService, PermissionState};
+    use acos_services::host::ServiceObject;
+    use acos_services::permissions::PERMISSION_DENIED;
+
+    let store = std::sync::Arc::new(std::sync::Mutex::new(PermissionStore::default()));
+    store.lock().unwrap().package = "com.acos.probe".into();
+    store
+        .lock()
+        .unwrap()
+        .grant_runtime("com.acos.probe", "android.permission.POST_NOTIFICATIONS");
+    assert_eq!(
+        store.lock().unwrap().check("android.permission.POST_NOTIFICATIONS"),
+        acos_services::permissions::PERMISSION_GRANTED
+    );
+    let mut core = PermissionService::with_store(
+        std::sync::Arc::new(std::sync::Mutex::new(PermissionState::new())),
+        std::sync::Arc::clone(&store),
+    );
+    let m = method(
+        PERMISSION_DESCRIPTOR,
+        "revokePostNotificationPermissionWithoutKillForTest",
+    );
+    let args = [Value::Str(Some("com.acos.probe".into())), Value::Int(0)];
+    core.call(PERMISSION_DESCRIPTOR, m, &args)
+        .expect("core permission service accepts the test hook");
+    assert_eq!(
+        store.lock().unwrap().check("android.permission.POST_NOTIFICATIONS"),
+        PERMISSION_DENIED
+    );
+}
+
 fn method(interface: &str, name: &str) -> &'static acos_aidl::MethodInfo {
     acos_aidl::lookup_by_name(interface, name)
         .unwrap_or_else(|| panic!("{interface}::{name} is in the image's table"))
@@ -383,4 +416,72 @@ fn the_launch_config_pre_grants_and_pre_denies() {
         acos_services::permissions::PERMISSION_DENIED
     );
     assert!(!store.should_show_rationale("android.permission.POST_NOTIFICATIONS"));
+}
+
+fn attribution_source(pid: i32, uid: i32, package: &str, tag: &str, token: u64) -> Value {
+    Value::Parcelable(acos_services::Parcelable::ordered(
+        "android.content.AttributionSourceState",
+        vec![
+            Value::Int(0),
+            Value::Int(pid),
+            Value::Int(uid),
+            Value::Str(Some(package.to_string())),
+            Value::Str(Some(tag.to_string())),
+            Value::Binder(Some(BinderId(token))),
+            Value::StringArray(None),
+            Value::List(None),
+        ],
+    ))
+}
+
+#[test]
+fn attribution_source_registration_is_exact_and_replaces_per_token() {
+    let mut host = ServiceHost::standard();
+    let source = attribution_source(123, 10192, "dev.acos.fixtures.helloviews", "tag1", 700);
+    call(
+        &mut host,
+        "permission",
+        PERMISSION_DESCRIPTOR,
+        "registerAttributionSource",
+        &[source.clone()],
+    )
+    .expect("register");
+    let registered = |host: &mut ServiceHost, value: Value| -> bool {
+        call(
+            host,
+            "permission",
+            PERMISSION_DESCRIPTOR,
+            "isRegisteredAttributionSource",
+            &[value],
+        )
+        .expect("isRegistered")
+        .first()
+        .and_then(Value::as_bool)
+        .expect("bool")
+    };
+    assert!(registered(&mut host, source.clone()));
+    assert!(!registered(
+        &mut host,
+        attribution_source(124, 10192, "dev.acos.fixtures.helloviews", "tag1", 700)
+    ));
+    assert!(!registered(
+        &mut host,
+        attribution_source(123, 10192, "dev.acos.fixtures.helloviews", "tag2", 700)
+    ));
+    assert!(!registered(
+        &mut host,
+        attribution_source(123, 10192, "dev.acos.fixtures.helloviews", "tag1", 701)
+    ));
+
+    let replacement = attribution_source(123, 10192, "dev.acos.fixtures.helloviews", "tag2", 700);
+    call(
+        &mut host,
+        "permission",
+        PERMISSION_DESCRIPTOR,
+        "registerAttributionSource",
+        &[replacement.clone()],
+    )
+    .expect("replace");
+    assert!(!registered(&mut host, source));
+    assert!(registered(&mut host, replacement));
 }

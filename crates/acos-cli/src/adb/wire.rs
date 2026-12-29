@@ -197,6 +197,29 @@ impl Stream {
             }
         }
     }
+
+    fn stdin_ready(&mut self) -> bool {
+        loop {
+            match self.input.try_recv() {
+                Ok(chunk) => {
+                    self.pending.extend_from_slice(&chunk);
+                    if write_packet(&self.writer, A_OKAY, self.local, self.remote, &[]).is_err() {
+                        return true;
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => return true,
+            }
+        }
+        if self.framing == Framing::Raw {
+            return !self.pending.is_empty();
+        }
+        if self.pending.len() < 5 {
+            return false;
+        }
+        let len = u32::from_le_bytes(self.pending[1..5].try_into().expect("4 bytes")) as usize;
+        len <= MAX_PAYLOAD && self.pending.len() >= 5 + len
+    }
 }
 
 /// What an `OPEN` asks for.
@@ -485,5 +508,9 @@ impl acos_services::shell::ShellIo for Stream {
 
     fn is_closed(&mut self) -> bool {
         Stream::is_closed(self)
+    }
+
+    fn stdin_ready(&mut self) -> bool {
+        Stream::stdin_ready(self)
     }
 }

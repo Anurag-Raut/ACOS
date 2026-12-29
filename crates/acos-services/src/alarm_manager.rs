@@ -526,6 +526,8 @@ pub struct AlarmService {
     nodes: Option<crate::host::NodeRegistrar>,
     broadcasts: Vec<IntentFacts>,
     scoped_over_core: bool,
+    guest_commands: Option<Arc<Mutex<Vec<crate::host::GuestCommand>>>>,
+    guest_clock_offset_ms: Option<Arc<std::sync::atomic::AtomicI64>>,
 }
 
 fn android(code: i32, message: impl Into<String>) -> ServiceError {
@@ -601,6 +603,8 @@ impl AlarmService {
             nodes: None,
             broadcasts: Vec::new(),
             scoped_over_core: false,
+            guest_commands: None,
+            guest_clock_offset_ms: None,
         }
     }
 
@@ -613,6 +617,8 @@ impl AlarmService {
             nodes: None,
             broadcasts: Vec::new(),
             scoped_over_core: false,
+            guest_commands: None,
+            guest_clock_offset_ms: None,
         }
     }
 
@@ -634,7 +640,20 @@ impl AlarmService {
             nodes: Some(nodes),
             broadcasts: Vec::new(),
             scoped_over_core: false,
+            guest_commands: None,
+            guest_clock_offset_ms: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_time_control(
+        mut self,
+        guest_commands: Arc<Mutex<Vec<crate::host::GuestCommand>>>,
+        guest_clock_offset_ms: Arc<std::sync::atomic::AtomicI64>,
+    ) -> Self {
+        self.guest_commands = Some(guest_commands);
+        self.guest_clock_offset_ms = Some(guest_clock_offset_ms);
+        self
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, AlarmState> {
@@ -681,6 +700,21 @@ impl AlarmService {
         }
         let pms = pms.lock().unwrap_or_else(PoisonError::into_inner);
         pms.check_permission_for(Some(package), "android.permission.UPDATE_DEVICE_STATS") == 0
+    }
+
+    fn holds_permission(&self, uid: i32, permission: &str) -> bool {
+        let Some(pms) = &self.pms else {
+            return !is_application_uid(uid as u32);
+        };
+        let pms = pms.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(store) = pms.runtime_permissions.as_ref() {
+            let store = store
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            return store.check_uid_permission(uid as u32, permission)
+                == crate::permissions::PERMISSION_GRANTED;
+        }
+        !is_application_uid(uid as u32) || pms.check_permission_for(None, permission) == 0
     }
 
     /// `AlarmManagerService.mService.set` + `setImpl`.
@@ -857,6 +891,44 @@ impl ServiceObject for AlarmService {
                     self.announce_if_changed(&mut state);
                 }
                 Vec::new()
+            }
+            // boolean setTime(long millis): require SET_TIME, then move the
+            // guest wall clock through the shared time controls.
+            "setTime" => {
+                let uid = acos_parcel::calling_uid() as i32;
+                if !self.holds_permission(uid, "android.permission.SET_TIME") {
+                    return Err(android(
+                        EX_SECURITY,
+                        format!(
+                            "Caller uid {uid} does not have android.permission.SET_TIME"
+                        ),
+                    ));
+                }
+                let millis = args.first().and_then(Value::as_long).unwrap_or(0);
+                if let (Some(commands), Some(offset)) =
+                    (&self.guest_commands, &self.guest_clock_offset_ms)
+                {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_err(|error| {
+                            android(EX_ILLEGAL_STATE, format!("host clock error: {error}"))
+                        })?
+                        .as_millis();
+                    let now = i64::try_from(now)
+                        .map_err(|_| android(EX_ILLEGAL_STATE, "host clock out of range"))?;
+                    let offset_ms = millis
+                        .checked_sub(now)
+                        .ok_or_else(|| android(EX_ILLEGAL_STATE, "time out of range"))?;
+                    offset.store(offset_ms, std::sync::atomic::Ordering::Relaxed);
+                    commands
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(crate::host::GuestCommand::SetTime {
+                            process: 0,
+                            offset_ms,
+                        });
+                }
+                vec![Value::Bool(true)]
             }
             // No idle deadline is scheduled; `Long.MAX_VALUE` is the platform's
             // "no next wake from idle" value.
@@ -1577,20 +1649,43 @@ mod tests {
     }
 
     #[test]
-    fn alarm_time_controls_are_unsupported_not_fake_success() {
+    fn set_time_requires_set_time_and_set_time_zone_stays_unsupported() {
         let state = Arc::new(Mutex::new(AlarmState::new()));
         let mut svc = AlarmService::with_pms(state, pms_for("dev.acos.app", 10001));
-        for name in ["setTimeZone", "setTime"] {
-            let err = svc
-                .call(DESCRIPTOR, method(name), &[Value::Str(Some("x".into()))])
-                .expect_err("alarm service must not fake time control success");
-            assert_eq!(err.code(), "UNSUPPORTED_ANDROID_API");
-            match err {
-                ServiceError::UnsupportedAndroidApi { method, .. } => {
-                    assert_eq!(method, name);
-                }
-                other => panic!("expected UnsupportedAndroidApi, got {other:?}"),
-            }
-        }
+        let err = svc
+            .call(DESCRIPTOR, method("setTimeZone"), &[Value::Str(Some("x".into()))])
+            .expect_err("alarm service must not fake time zone control success");
+        assert_eq!(err.code(), "UNSUPPORTED_ANDROID_API");
+        let _uid = CallingUidGuard::set(10001);
+        let err = svc
+            .call(DESCRIPTOR, method("setTime"), &[Value::Long(1_900_000_000_000)])
+            .expect_err("an application without SET_TIME must be refused");
+        assert_eq!(err.exception_code(), EX_SECURITY);
+    }
+
+    #[test]
+    fn set_time_from_shell_moves_guest_clock_and_queues_time_command() {
+        let state = Arc::new(Mutex::new(AlarmState::new()));
+        let pms = pms_for("dev.acos.app", 10001);
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let offset = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let mut svc = AlarmService::with_pms(state, pms)
+            .with_time_control(Arc::clone(&commands), Arc::clone(&offset));
+        let _uid = CallingUidGuard::set(2000);
+        let target = 1_900_000_000_000i64;
+        let reply = svc
+            .call(DESCRIPTOR, method("setTime"), &[Value::Long(target)])
+            .expect("shell holds SET_TIME");
+        assert_eq!(reply.reply, vec![Value::Bool(true)]);
+        let offset_ms = offset.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(offset_ms > 0);
+        let queued = commands.lock().unwrap();
+        assert_eq!(
+            queued.as_slice(),
+            &[crate::host::GuestCommand::SetTime {
+                process: 0,
+                offset_ms,
+            }]
+        );
     }
 }

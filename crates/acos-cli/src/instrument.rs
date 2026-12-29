@@ -35,6 +35,7 @@ struct LiveState {
 struct LiveRunner {
     session_id: String,
     out: PathBuf,
+    shell_dir: PathBuf,
     state: Mutex<Option<LiveState>>,
 }
 
@@ -64,30 +65,32 @@ impl ShellRunner for LiveRunner {
     }
 
     fn run_shell(&self, command: &str, io: &mut dyn acos_services::shell::ShellIo) -> io::Result<u8> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let string_error = |error: String| io::Error::new(io::ErrorKind::Other, error);
-        let Some(state) = state.as_mut() else {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                "the test has no live session",
-            ));
+        let device = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(state) = state.as_mut() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "the test has no live session",
+                ));
+            };
+            if state.device.is_none() {
+                let guest = state.session.guest().map_err(string_error)?;
+                let backend = Arc::new(LiveBackend {
+                    session: Arc::clone(&state.session),
+                    token: guest.token,
+                });
+                let device = Device::standalone(
+                    backend,
+                    self.shell_dir.clone(),
+                    self.session_id.clone(),
+                )
+                .map_err(string_error)?;
+                state.device = Some(device);
+            }
+            Arc::clone(state.device.as_ref().expect("device is created above"))
         };
-        if state.device.is_none() {
-            let guest = state.session.guest().map_err(string_error)?;
-            let backend = Arc::new(LiveBackend {
-                session: Arc::clone(&state.session),
-                token: guest.token,
-            });
-            let device = Device::standalone(
-                backend,
-                self.out.join(".shell"),
-                self.session_id.clone(),
-            )
-            .map_err(string_error)?;
-            state.device = Some(device);
-        }
-        let device = state.device.as_ref().expect("device is created above");
-        let result = crate::adb::run_shell_command(device, command, io);
+        let result = crate::adb::run_shell_command(&device, command, io);
         for line in device.take_unknown_shell_commands() {
             let record = json!({
                 "kind": "UNSUPPORTED_SHELL_COMMAND",
@@ -420,6 +423,7 @@ pub fn run_instrumentation(request: &InstrumentationRequest) -> Result<Report, B
     let runner = Arc::new(LiveRunner {
         session_id: session_id.clone(),
         out: out.clone(),
+        shell_dir: data.path().join(".shell"),
         state: Mutex::new(None),
     });
     let runner_handle: ShellRunnerHandle = Arc::clone(&runner) as Arc<dyn ShellRunner>;

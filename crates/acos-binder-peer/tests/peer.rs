@@ -1,9 +1,9 @@
 //! The peer acceptance tests: a `Frame` in, `Frame`s out, no socket needed.
 
 use acos_binder_peer::{
-    frame_from_parcel, import_parcel, peer_node, Frame, Peer, F_HELLO, F_REF, F_REQ, F_RSP,
-    F_TXN, F_UNREF, JAVA_TAG, NODE_TAG, PROTOCOL_VERSION, REF_RELEASE, SUI_BRIDGE_TRANSACTION,
-    TF_ONE_WAY,
+    frame_from_parcel, import_parcel, peer_node, Frame, Peer, F_HELLO, F_IDENTITY, F_REF, F_REQ,
+    F_RSP, F_TXN, F_UNREF, JAVA_TAG, NODE_TAG, PROTOCOL_VERSION, REF_RELEASE,
+    SUI_BRIDGE_TRANSACTION, TF_ONE_WAY,
 };
 use acos_parcel::{BinderId, Parcel};
 use acos_services::codec;
@@ -1373,4 +1373,25 @@ fn a_guest_bound_frame_names_the_host_as_its_sender() {
     let mut control = Frame::plain(F_REF, 0, REF_RELEASE, 0, 3, Vec::new());
     peer.stamp_sender(&mut control);
     assert_eq!((control.sender_pid, control.sender_euid), (0, 0));
+}
+
+/// The v6 identity query answers with the connection's host-visible pid (read
+/// from SO_PEERCRED by the serve loop), on the querying process's own tag.
+#[test]
+fn an_identity_query_answers_with_the_connections_host_pid() {
+    let mut peer = Peer::new();
+    peer.register_process_with_pid(4, "com.example.p", 4321)
+        .expect("register");
+    let out = peer.handle_tagged(4, Frame::plain(F_IDENTITY, 9, 0, 0, 0, Vec::new()));
+    assert_eq!(out.len(), 1, "one reply frame");
+    assert_eq!(out[0].0, 4, "routed to the querying connection");
+    assert_eq!(out[0].1.ty, F_IDENTITY);
+    assert_eq!(out[0].1.seq, 9, "query seq echoed");
+    assert_eq!(out[0].1.code, 4321, "host pid from the process connection");
+
+    // A peer with no socket identity for the tag answers 0, never a guess.
+    let mut bare = Peer::new();
+    let out = bare.handle_tagged(1, Frame::plain(F_IDENTITY, 2, 0, 0, 0, Vec::new()));
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].1.code, 0);
 }

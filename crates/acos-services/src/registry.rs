@@ -165,6 +165,10 @@ pub const NAMES: &[(&str, &str)] = &[
         "device_identifiers",
         "android.os.IDeviceIdentifiersPolicyService",
     ),
+    (
+        "time_detector",
+        "android.app.timedetector.ITimeDetectorService",
+    ),
 ];
 
 /// Names in [`NAMES`] that are backed by an **aux** binder rather than a service
@@ -400,10 +404,12 @@ pub fn install_with_handles_and_insets(
     let permissions = Arc::new(Mutex::new(crate::permissions::PermissionStore::new()));
     let locale = Arc::new(Mutex::new(crate::extras::LocaleState::new()));
     let uimode = Arc::new(Mutex::new(crate::declared::UiModeState::new()));
+    let uri_grants = Arc::new(Mutex::new(crate::uri_grants::UriGrantStore::new()));
     let mut atms_state = crate::atms::AtmsState::new();
     atms_state.uimode = Some(Arc::clone(&uimode));
     atms_state.wms = Some(Arc::clone(&wms_state));
     atms_state.runtime_permissions = Some(Arc::clone(&permissions));
+    atms_state.uri_grants = Some(Arc::clone(&uri_grants));
     atms_state.ams.runtime_permissions = Some(Arc::clone(&permissions));
     // MPROC5: ATMS publishes the foreground process tag here (`top_process`).
     atms_state.top_process = Some(Arc::clone(&top_process));
@@ -420,7 +426,6 @@ pub fn install_with_handles_and_insets(
     // Zero guest processes and zero allocations until a file is actually picked.
     let picker = Arc::new(Mutex::new(crate::picker_provider::PickerRegistry::new()));
     let shared = Arc::new(Mutex::new(crate::shared_storage::SharedStorage::default()));
-    let uri_grants = Arc::new(Mutex::new(crate::uri_grants::UriGrantStore::new()));
     let pms_shared = Arc::new(Mutex::new(crate::pms::PmsState::hello_views()));
     let atms = Arc::new(Mutex::new(atms_state));
     if let Some(sessions) = wms_install
@@ -510,6 +515,10 @@ pub fn install_with_handles_and_insets(
     // session's capability-prompt state (`gms_probed`).
     let appops = Arc::new(Mutex::new(crate::declared::AppOpsState::new()));
     host.set_appops_state(Arc::clone(&appops));
+    atms.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .ams
+        .appops = Some(Arc::clone(&appops));
     {
         let mut pms_guard = pms_shared
             .lock()
@@ -599,6 +608,10 @@ pub fn install_with_handles_and_insets(
     host.set_power_state(Some(Arc::clone(&power)));
     let thermal = Arc::new(Mutex::new(crate::extras::ThermalState::new()));
     host.set_thermal_state(Some(Arc::clone(&thermal)));
+    let time_detector = Arc::new(Mutex::new(crate::time_detector::TimeDetectorState::new()));
+    host.set_time_detector_state(Some(Arc::clone(&time_detector)));
+    let device_config = Arc::new(Mutex::new(crate::time_detector::DeviceConfigState::default()));
+    host.set_device_config_state(Some(Arc::clone(&device_config)));
     let alarm = Arc::new(Mutex::new(crate::alarm_manager::AlarmState::new()));
     let notification_for_atms = Arc::clone(&notification);
     {
@@ -872,6 +885,13 @@ pub fn install_with_handles_and_insets(
         Box::new(crate::extras::DeviceIdentifiersService::new()),
     );
     host.register_dynamic_named(
+        crate::time_detector::SERVICE_NAME,
+        crate::time_detector::DESCRIPTOR,
+        Box::new(crate::time_detector::TimeDetectorService::new(
+            time_detector,
+        )),
+    );
+    host.register_dynamic_named(
         "uri_grants",
         crate::uri_grants::DESCRIPTOR,
         Box::new(crate::uri_grants::UriGrantsService::with_store(
@@ -936,11 +956,19 @@ pub fn install_with_handles_and_insets(
         },
     );
 
-    // T-39: clipboard + the declared service set.
+    // T-39: clipboard + the declared service set. Read access needs the
+    // permission table, the focused uid and the default IME; auto-clear reads
+    // the clipboard DeviceConfig namespace from the settings state.
+    let clipboard_permissions = Arc::clone(&permissions);
+    let clipboard_atms = Arc::clone(&atms);
+    let clipboard_settings = Arc::clone(&settings);
     host.register("clipboard", "android.content.IClipboard", move |_w| {
-        Box::new(crate::clipboard::ClipboardService::new(Arc::clone(
-            &clipboard,
-        ))) as Box<dyn ServiceObject>
+        Box::new(
+            crate::clipboard::ClipboardService::new(Arc::clone(&clipboard))
+                .with_permissions(Arc::clone(&clipboard_permissions))
+                .with_atms(Arc::clone(&clipboard_atms))
+                .with_settings(Arc::clone(&clipboard_settings)),
+        ) as Box<dyn ServiceObject>
     });
     host.register(
         "appops",
@@ -1071,11 +1099,14 @@ pub fn install_with_handles_and_insets(
     );
     let alarm_pms = Arc::clone(&pms_shared);
     host.register("alarm", "android.app.IAlarmManager", move |w| {
-        Box::new(crate::alarm_manager::AlarmService::with_pms_and_nodes(
-            Arc::clone(&alarm),
-            Arc::clone(&alarm_pms),
-            w.nodes,
-        )) as Box<dyn ServiceObject>
+        Box::new(
+            crate::alarm_manager::AlarmService::with_pms_and_nodes(
+                Arc::clone(&alarm),
+                Arc::clone(&alarm_pms),
+                w.nodes,
+            )
+            .with_time_control(w.guest_commands, w.guest_clock_offset_ms),
+        ) as Box<dyn ServiceObject>
     });
     // TrafficStats only needs the binder to resolve; a real network manager is
     // out of scope on a device with no network.

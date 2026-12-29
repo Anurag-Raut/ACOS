@@ -109,9 +109,39 @@ pub struct LibraryEntry {
 }
 
 /// Built-in shared libraries (Java and native), in SystemConfig insertion order.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SystemLibraries {
     entries: Vec<LibraryEntry>,
+}
+
+impl Default for SystemLibraries {
+    fn default() -> Self {
+        let mut libraries = Self {
+            entries: Vec::new(),
+        };
+        libraries.put(LibraryEntry {
+            info: SharedLibraryInfo {
+                path: None,
+                package_name: None,
+                code_paths: None,
+                name: "android.ext.shared".to_string(),
+                version: VERSION_UNDEFINED,
+                library_type: LIB_TYPE_BUILTIN,
+                declaring_package: Some(VersionedPackage {
+                    package_name: "com.google.android.ext.services".to_string(),
+                    version_code: 1,
+                }),
+                dependent_packages: None,
+                dependencies: None,
+                is_native: false,
+            },
+            on_bootclasspath_since: None,
+            on_bootclasspath_before: None,
+            can_be_safely_ignored: false,
+            dependency_names: Vec::new(),
+        });
+        libraries
+    }
 }
 
 impl SystemLibraries {

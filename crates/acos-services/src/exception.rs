@@ -93,6 +93,34 @@ pub fn write_exception(reply: &mut Parcel, code: i32, message: &str) -> Result<(
     Ok(())
 }
 
+/// Write an `EX_PARCELABLE` exception whose cause is a framework `Exception`
+/// subclass (`Parcel.writeException` layout).
+///
+/// The `ParcelableException` payload is a `writeParcelable` frame: the outer
+/// class name, then the cause class name and cause message written by
+/// `ParcelableException.writeToParcel`.
+/// `SystemClock.currentNetworkTimeMillis` catches this and calls
+/// `maybeRethrow(DateTimeException.class)`.
+pub fn write_parcelable_exception(
+    reply: &mut Parcel,
+    cause_class: &str,
+    cause_message: &str,
+) -> Result<(), ParcelError> {
+    reply.write_int32(EX_PARCELABLE);
+    reply.write_string16(&format!("{cause_class}: {cause_message}"))?;
+    reply.write_int32(0); // remote stack-trace payload: none
+    let size_position = reply.data_position();
+    reply.write_int32(0); // payload size, filled in below
+    reply.write_string16("android.os.ParcelableException")?;
+    reply.write_string16(cause_class)?;
+    reply.write_string16(cause_message)?;
+    let end_position = reply.data_position();
+    reply.set_data_position(size_position);
+    reply.write_int32((end_position - size_position) as i32);
+    reply.set_data_position(end_position);
+    Ok(())
+}
+
 /// Read an AIDL reply header, returning the exception code.
 pub fn read_exception(reply: &mut Parcel) -> Result<i32, ParcelError> {
     reply.read_int32()

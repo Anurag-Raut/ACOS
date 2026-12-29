@@ -595,7 +595,7 @@ const CONTROL_OPS: [ControlOp; 7] = [
     },
     ControlOp {
         name: "enable",
-        args: "{on, autoconnect?} (scripted) — WIFI_STATE_CHANGED; off drops the connection (refused while the `network` module is `real`: use `acos_net offline`)",
+        args: "{on, autoconnect?, keep_network?} (scripted) — WIFI_STATE_CHANGED; off drops the connection (refused while the `network` module is `real` unless `keep_network` keeps the relay default network up: use `acos_net offline`)",
     },
     ControlOp {
         name: "connect",
@@ -2107,6 +2107,18 @@ fn control_enable(
             )))
         }
     };
+    // `svc wifi disable` turns off the Wi-Fi radio while the session's real
+    // network relay keeps carrying traffic. Keep the default network state up
+    // in that case (as a phone does when mobile data stays connected).
+    let keep_network = match args.get("keep_network") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(other) => {
+            return Err(rejected(format!(
+                "`keep_network` must be a boolean, got {other}"
+            )))
+        }
+    };
     let (was_enabled, was_connected) = {
         let state = lock(shared);
         (state.enabled, state.is_associated())
@@ -2119,7 +2131,7 @@ fn control_enable(
             "callbacks_queued": 0,
         }));
     }
-    if !on && was_connected {
+    if !on && was_connected && !keep_network {
         refuse_while_networked("enable {on: false}")?;
     }
     let mut matched = 0;
@@ -2139,10 +2151,14 @@ fn control_enable(
         {
             let mut state = lock(shared);
             state.enabled = false;
-            state.network_up = false;
+            if !keep_network {
+                state.network_up = false;
+            }
         }
         if was_connected {
-            callbacks += move_default_network(host, false);
+            if !keep_network {
+                callbacks += move_default_network(host, false);
+            }
             matched += network_state_broadcast(host, shared, permissions, false)?;
         }
         matched += wifi_state_broadcast(host, WIFI_STATE_DISABLED, WIFI_STATE_DISABLING)?;

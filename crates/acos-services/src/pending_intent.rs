@@ -74,6 +74,8 @@ pub const FLAG_UPDATE_CURRENT: i32 = 0x0800_0000;
 pub const FLAG_IMMUTABLE: i32 = 0x0400_0000;
 /// `PendingIntent.FLAG_MUTABLE`.
 pub const FLAG_MUTABLE: i32 = 0x0200_0000;
+/// `PendingIntent.FLAG_ALLOW_UNSAFE_IMPLICIT_INTENT`.
+pub const FLAG_ALLOW_UNSAFE_IMPLICIT_INTENT: i32 = 0x0100_0000;
 
 /// The three flags `getIntentSender` strips before keying the record
 /// (`ActivityManagerService.getIntentSender`).
@@ -221,6 +223,8 @@ pub struct PendingIntentRecord {
     pub options: Option<Bundle>,
     /// `PendingIntentRecord.canceled`.
     pub cancelled: bool,
+    /// `IResultReceiver` binders registered through `addCancelListener`.
+    pub cancel_listeners: Vec<u64>,
     /// Every send the system performed (evidence).
     pub sends: Vec<SendEvidence>,
 }
@@ -327,6 +331,7 @@ pub struct SenderTable {
     registrar: Option<crate::host::NodeRegistrar>,
     atms: Option<Weak<Mutex<crate::atms::AtmsState>>>,
     cancelled_senders: Vec<u64>,
+    cancel_listener_deliveries: Vec<crate::host::PendingDelivery>,
 }
 
 impl SenderTable {
@@ -478,10 +483,7 @@ impl SenderTable {
                 }
                 return Ok(Some(binder));
             }
-            if let Some(record) = self.records.get_mut(&binder) {
-                record.cancelled = true;
-                self.cancelled_senders.push(binder);
-            }
+            self.mark_cancelled(binder);
         } else if flags & FLAG_NO_CREATE != 0 {
             return Ok(None);
         }
@@ -500,6 +502,7 @@ impl SenderTable {
                 sender,
                 options,
                 cancelled: false,
+                cancel_listeners: Vec::new(),
                 sends: Vec::new(),
                 activity,
                 who,
@@ -508,25 +511,38 @@ impl SenderTable {
         Ok(Some(binder))
     }
 
-    /// `IActivityManager.cancelIntentSender`: cancel the record behind `binder`.
-    pub fn cancel(&mut self, binder: u64) -> bool {
-        match self.records.get_mut(&binder) {
+    fn mark_cancelled(&mut self, binder: u64) -> bool {
+        let listeners = match self.records.get_mut(&binder) {
             Some(record) if !record.cancelled => {
                 record.cancelled = true;
-                self.cancelled_senders.push(binder);
-                true
+                std::mem::take(&mut record.cancel_listeners)
             }
-            _ => false,
+            _ => return false,
+        };
+        self.cancelled_senders.push(binder);
+        for receiver in listeners {
+            self.cancel_listener_deliveries
+                .push(result_receiver_delivery(receiver));
         }
+        true
+    }
+
+    /// `IActivityManager.cancelIntentSender`: cancel the record behind `binder`.
+    pub fn cancel(&mut self, binder: u64) -> bool {
+        self.mark_cancelled(binder)
     }
 
     /// Cancel every live record created by `package`.
     pub fn cancel_package(&mut self, package: &str) -> usize {
+        let binders: Vec<u64> = self
+            .records
+            .iter()
+            .filter(|(_, record)| record.package == package && !record.cancelled)
+            .map(|(binder, _)| *binder)
+            .collect();
         let mut cancelled = 0;
-        for (binder, record) in &mut self.records {
-            if record.package == package && !record.cancelled {
-                record.cancelled = true;
-                self.cancelled_senders.push(*binder);
+        for binder in binders {
+            if self.mark_cancelled(binder) {
                 cancelled += 1;
             }
         }
@@ -535,13 +551,45 @@ impl SenderTable {
 
     /// Store the evidence of one send against the record behind `binder`.
     pub fn record_send(&mut self, binder: u64, evidence: SendEvidence) {
+        let cancelled = self
+            .records
+            .get(&binder)
+            .is_some_and(|record| record.flags & FLAG_ONE_SHOT != 0 && !record.cancelled);
+        if cancelled {
+            self.mark_cancelled(binder);
+        }
         if let Some(record) = self.records.get_mut(&binder) {
-            if record.flags & FLAG_ONE_SHOT != 0 && !record.cancelled {
-                record.cancelled = true;
-                self.cancelled_senders.push(binder);
-            }
             record.sends.push(evidence);
         }
+    }
+
+    /// `IActivityManager.registerIntentSenderCancelListenerEx`: register the
+    /// caller's `IResultReceiver` for cancellation of the record behind `binder`.
+    pub fn register_cancel_listener(&mut self, binder: u64, receiver: u64) -> bool {
+        match self.records.get_mut(&binder) {
+            Some(record) if !record.cancelled => {
+                if !record.cancel_listeners.contains(&receiver) {
+                    record.cancel_listeners.push(receiver);
+                }
+                true
+            }
+            Some(_) => false,
+            None => true,
+        }
+    }
+
+    /// `IActivityManager.unregisterIntentSenderCancelListener`.
+    pub fn unregister_cancel_listener(&mut self, binder: u64, receiver: u64) {
+        if let Some(record) = self.records.get_mut(&binder) {
+            record
+                .cancel_listeners
+                .retain(|listener| *listener != receiver);
+        }
+    }
+
+    /// Drain the `IResultReceiver.send` deliveries queued by cancellations.
+    pub fn drain_cancel_listener_deliveries(&mut self) -> Vec<crate::host::PendingDelivery> {
+        std::mem::take(&mut self.cancel_listener_deliveries)
     }
 
     /// The guest released its reference to a sender node. The record is
@@ -572,6 +620,35 @@ impl SenderTable {
 #[must_use]
 pub fn binder_id(id: u64) -> BinderId {
     BinderId(id)
+}
+
+fn result_receiver_delivery(receiver: u64) -> crate::host::PendingDelivery {
+    let info = acos_aidl::lookup_by_name("com.android.internal.os.IResultReceiver", "send")
+        .expect("IResultReceiver.send is in the AIDL table");
+    let args = vec![
+        crate::value::Value::Int(0),
+        crate::value::Value::Bundle(None),
+    ];
+    let data =
+        crate::codec::build_request("com.android.internal.os.IResultReceiver", info, &args)
+            .unwrap_or_default();
+    crate::host::PendingDelivery {
+        target: acos_parcel::BinderId(receiver),
+        interface: "com.android.internal.os.IResultReceiver".into(),
+        code: info.code,
+        method: info.name.clone(),
+        data,
+    }
+}
+
+/// `PendingIntent.isNewMutableDisallowedImplicitPendingIntent`.
+pub(crate) fn is_disallowed_mutable_implicit(flags: i32, intents: &[IntentFacts]) -> bool {
+    flags & FLAG_NO_CREATE == 0
+        && flags & FLAG_MUTABLE != 0
+        && flags & FLAG_ALLOW_UNSAFE_IMPLICIT_INTENT == 0
+        && intents
+            .iter()
+            .any(|intent| intent.component.is_none() && intent.package.is_none())
 }
 
 /// One `android.content.IIntentSender` node.

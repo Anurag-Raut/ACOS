@@ -172,6 +172,66 @@ impl UriGrantStore {
         }
         self.persist_state();
     }
+
+    /// Answer `IActivityManager.checkUriPermission` for `uid`: root and system
+    /// are granted everything, other uids need a matching grant for `package`.
+    #[must_use]
+    pub fn check(
+        &self,
+        uid: i32,
+        package: Option<&str>,
+        uri: &str,
+        mode_flags: i32,
+        user_id: i32,
+    ) -> i32 {
+        if uid == 0 || uid == i32::try_from(crate::permissions::SYSTEM_UID).unwrap_or(1000) {
+            return crate::permissions::PERMISSION_GRANTED;
+        }
+        if package.is_none() || uri.is_empty() {
+            return crate::permissions::PERMISSION_DENIED;
+        }
+        let requested = mode_flags & (MODE_READ | MODE_WRITE);
+        if requested == 0 {
+            return crate::permissions::PERMISSION_DENIED;
+        }
+        let granted = self.grants.iter().any(|grant| {
+            grant.uri == uri
+                && grant.target_user_id == user_id
+                && Some(grant.target_package.as_str()) == package
+                && (grant.mode_flags & requested) == requested
+        });
+        if granted {
+            crate::permissions::PERMISSION_GRANTED
+        } else {
+            crate::permissions::PERMISSION_DENIED
+        }
+    }
+
+    /// Remove `mode_flags` from grants for `uri`. A `None` target package
+    /// revokes matching grants for every package.
+    pub fn revoke(
+        &mut self,
+        target_package: Option<&str>,
+        uri: &str,
+        user_id: i32,
+        mode_flags: i32,
+    ) {
+        let requested = mode_flags & (MODE_READ | MODE_WRITE);
+        if requested == 0 || uri.is_empty() {
+            return;
+        }
+        for grant in &mut self.grants {
+            if grant.uri == uri
+                && grant.target_user_id == user_id
+                && target_package.is_none_or(|package| grant.target_package == package)
+            {
+                grant.mode_flags &= !requested;
+            }
+        }
+        self.grants
+            .retain(|grant| grant.mode_flags != 0 || grant.persistable);
+        self.persist_state();
+    }
 }
 
 /// `android.app.IUriGrantsManager`: URI permission grants held in memory for

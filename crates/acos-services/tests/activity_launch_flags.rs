@@ -877,7 +877,6 @@ fn no_user_action_clears_user_leaving_and_default_keeps_it() {
 #[test]
 fn unsupported_start_flags_are_refused_before_mutation() {
     for (intent_flags, start_flags) in [
-        (CLEAR_TASK, NEW_TASK),
         (0, NEW_CLEAR),
         (NEW_CLEAR, 2),
         (NEW_CLEAR, ONLY_IF_NEEDED | 2),
@@ -920,7 +919,6 @@ fn a_refused_start_does_not_adopt_its_caller() {
     for (flags, start_flags) in [
         (NEW_CLEAR, 2),
         (NEW_CLEAR, ONLY_IF_NEEDED | 2),
-        (CLEAR_TASK, NEW_TASK | ONLY_IF_NEEDED),
         (NEW_CLEAR | NO_ANIMATION, 4),
     ] {
         session

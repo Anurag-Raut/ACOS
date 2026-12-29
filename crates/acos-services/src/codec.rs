@@ -222,6 +222,38 @@ pub fn read_args_override(
                 Value::List(Some(holders)),
             ]))
         }
+        // `checkUriPermissions(List<Uri>, int pid, int uid, int modeFlags,
+        // int userId, IBinder callerToken)`: the generated table has the
+        // erased `java.util.List` element type, but the image writes a typed
+        // list whose elements are `android.net.Uri`.
+        ("android.app.IActivityManager", 54) => {
+            let count = parcel.read_int32()?;
+            let mut uris = Vec::new();
+            for _ in 0..count.max(0) {
+                let present = parcel.read_int32()?;
+                if present == 0 {
+                    uris.push(Value::Parcelable(Parcelable::Null));
+                } else {
+                    uris.push(Value::Parcelable(parcelable::read_payload(
+                        "android.net.Uri",
+                        parcel,
+                    )?));
+                }
+            }
+            let pid = parcel.read_int32()?;
+            let uid = parcel.read_int32()?;
+            let mode_flags = parcel.read_int32()?;
+            let user_id = parcel.read_int32()?;
+            let caller_token = parcel.read_strong_binder()?;
+            Ok(Some(vec![
+                Value::List(Some(uris)),
+                Value::Int(pid),
+                Value::Int(uid),
+                Value::Int(mode_flags),
+                Value::Int(user_id),
+                Value::Binder(caller_token),
+            ]))
+        }
         _ => Ok(None),
     }
 }

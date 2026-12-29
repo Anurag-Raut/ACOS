@@ -65,19 +65,27 @@ fn service() -> (ClipboardService, Arc<Mutex<ClipboardState>>) {
 }
 
 #[test]
-fn set_then_get_replays_the_framework_bytes_verbatim() {
+fn set_then_get_stamps_the_description_and_preserves_the_clip() {
     let clip = hex_bytes(REAL_CLIP_DATA);
     let (mut service, state) = service();
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
     let mut reply = Parcel::new();
     assert!(service
         .raw_transact(DESCRIPTOR, code("setPrimaryClip"), &mut request_set(&clip), &mut reply)
         .unwrap());
+    let after = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
     assert!(state.lock().unwrap().has_primary_clip());
     assert!(
         state.lock().unwrap().has_clipboard_text(),
         "the text is read from the clip, not guessed"
     );
-    {
+    let (description_len, stored) = {
         let state = state.lock().unwrap();
         let facts = state.description().expect("facts");
         assert_eq!(facts.label, "");
@@ -85,7 +93,30 @@ fn set_then_get_replays_the_framework_bytes_verbatim() {
         assert_eq!(facts.text.as_deref(), Some("Shared from ACOS"));
         assert_eq!(facts.html, None);
         assert_eq!(facts.uri, None);
-    }
+        let len = facts.description_bytes.len();
+        (len, state.primary.as_ref().expect("clip").bytes.clone())
+    };
+    let mut original = Parcel::new();
+    original.unmarshall(&clip);
+    let original_shape =
+        acos_services::parcelable::read_clip_shape(&mut original).expect("original shape");
+    assert_eq!(description_len, original_shape.description_len);
+    let mut decoded = Parcel::new();
+    decoded.unmarshall(&stored);
+    let shape = acos_services::parcelable::read_clip_shape(&mut decoded).expect("stored shape");
+    assert_eq!(shape.text.as_deref(), Some("Shared from ACOS"));
+    assert_eq!(shape.is_styled, original_shape.is_styled);
+    assert!(
+        shape.timestamp >= before && shape.timestamp <= after,
+        "timestamp {} is in [{before}, {after}]",
+        shape.timestamp
+    );
+    assert_eq!(shape.classification_status, 2, "classification not performed");
+    assert_eq!(
+        &stored[description_len..],
+        &clip[original_shape.description_len..],
+        "everything after the stamped description is unchanged"
+    );
 
     let mut reply = Parcel::new();
     assert!(service
@@ -95,7 +126,7 @@ fn set_then_get_replays_the_framework_bytes_verbatim() {
     assert_eq!(reply.read_int32().unwrap(), 0, "no exception");
     assert_eq!(reply.read_int32().unwrap(), 1, "typed object present");
     let rest = reply.marshall()[8..].to_vec();
-    assert_eq!(rest, clip, "the clip comes back byte for byte");
+    assert_eq!(rest, stored, "the stamped clip comes back unchanged");
 }
 
 #[test]
@@ -108,7 +139,7 @@ fn a_spanned_clip_stores_and_replays_its_text_and_spans() {
     acos_services::parcelable::write_bundle(&mut parcel, None).unwrap();
     parcel.write_int64(0);
     parcel.write_bool(false);
-    parcel.write_int32(1);
+    parcel.write_int32(2);
     acos_services::parcelable::write_bundle(
         &mut parcel,
         Some(&acos_services::value::Bundle::new()),
@@ -160,7 +191,12 @@ fn a_spanned_clip_stores_and_replays_its_text_and_spans() {
     reply.set_data_position(0);
     assert_eq!(reply.read_int32().unwrap(), 0, "no exception");
     assert_eq!(reply.read_int32().unwrap(), 1, "typed object present");
-    assert_eq!(&reply.marshall()[8..], &clip[..]);
+    // `ClipboardService.setPrimaryClipInternal` stamps the description.
+    let stamp = 44..52;
+    let mut stored = reply.marshall()[8..].to_vec();
+    assert_ne!(stored[stamp.clone()], [0; 8], "the clip is stamped");
+    stored[stamp].fill(0);
+    assert_eq!(stored, clip);
 }
 
 #[test]
@@ -174,10 +210,22 @@ fn the_description_is_the_clips_leading_bytes() {
     let facts = state.lock().unwrap().description().cloned().unwrap();
     assert_eq!(facts.mime_types, vec!["text/plain".to_string()]);
     assert_eq!(facts.item_count, 1);
-    // label(null: 1,-1) mime(1,"text/plain") extras(0|-1) timestamp isStyled
-    // classification confidences — everything before the icon word.
-    assert_eq!(&facts.description_bytes[..], &clip[..facts.description_bytes.len()]);
     let at = facts.description_bytes.len();
+    let mut original = Parcel::new();
+    original.unmarshall(&clip);
+    let shape = acos_services::parcelable::read_clip_shape(&mut original).expect("original shape");
+    assert_eq!(at, shape.description_len);
+    // label(null: 1,-1) mime(1,"text/plain") extras(0|-1) timestamp isStyled
+    // classification confidences — everything before the icon word. The
+    // description is the clip's leading bytes with the stamped fields changed.
+    assert_eq!(
+        &facts.description_bytes[..shape.timestamp_offset],
+        &clip[..shape.timestamp_offset]
+    );
+    assert_eq!(
+        &facts.description_bytes[shape.classification_offset + 4..],
+        &clip[shape.classification_offset + 4..at]
+    );
     assert_eq!(&clip[at..at + 4], &0i32.to_le_bytes(), "icon word follows the description");
     assert_eq!(&clip[at + 4..at + 8], &1i32.to_le_bytes(), "then the item count");
 
@@ -193,7 +241,11 @@ fn the_description_is_the_clips_leading_bytes() {
     reply.set_data_position(0);
     assert_eq!(reply.read_int32().unwrap(), 0);
     assert_eq!(reply.read_int32().unwrap(), 1);
-    assert_eq!(&reply.marshall()[8..], &clip[..at], "ClipDescription.CREATOR reads the same bytes");
+    assert_eq!(
+        &reply.marshall()[8..],
+        &facts.description_bytes[..],
+        "ClipDescription.CREATOR reads the stored description bytes"
+    );
 }
 
 #[test]
@@ -351,4 +403,81 @@ fn the_clip_writer_round_trips_html_and_uri_shapes() {
     assert!(!shape.has_text);
     assert!(shape.has_uri);
     assert!(!shape.has_intent);
+}
+
+/// A `Spanned` clip item carries span type ids and payloads between the text
+/// and the span terminator. The clipboard reader skips them, keeps the
+/// description's `isStyledText` flag, and still stamps timestamp/classification.
+#[test]
+fn spanned_item_text_is_read_and_the_styled_flag_survives() {
+    let mut p = Parcel::new();
+    // ClipDescription: label "label", one mime type, no extras.
+    p.write_int32(1);
+    p.write_string8("label").unwrap();
+    p.write_int32(1);
+    p.write_string16("text/plain").unwrap();
+    p.write_int32(-1);
+    p.write_int64(0);
+    p.write_bool(true); // isStyledText
+    p.write_int32(1); // CLASSIFICATION_NOT_COMPLETE
+    p.write_int32(0); // empty confidence Bundle
+    p.write_int32(0); // no icon
+    p.write_int32(1); // one item
+    // Text: Spanned kind 0, text, then UnderlineSpan (type 6, no payload) and
+    // StyleSpan (type 7, two ints), each with start/end/flags, then terminator.
+    p.write_int32(0);
+    p.write_string8("Hello this is some text").unwrap();
+    p.write_int32(6);
+    p.write_int32(0);
+    p.write_int32(5);
+    p.write_int32(0);
+    p.write_int32(7);
+    p.write_int32(1);
+    p.write_int32(1);
+    p.write_int32(6);
+    p.write_int32(10);
+    p.write_int32(0);
+    p.write_int32(0);
+    p.write_string8_opt(None).unwrap(); // html
+    for _ in 0..4 {
+        p.write_int32(0); // intent, uri, activityInfo, textLinks
+    }
+    let clip = p.marshall();
+    let mut original = Parcel::new();
+    original.unmarshall(&clip);
+    let original_shape =
+        acos_services::parcelable::read_clip_shape(&mut original).expect("parse spanned clip");
+    assert_eq!(original_shape.text.as_deref(), Some("Hello this is some text"));
+    assert!(original_shape.is_styled);
+
+    let (mut service, state) = service();
+    let mut reply = Parcel::new();
+    service
+        .raw_transact(DESCRIPTOR, code("setPrimaryClip"), &mut request_set(&clip), &mut reply)
+        .unwrap();
+    let facts = state.lock().unwrap().description().cloned().unwrap();
+    assert_eq!(facts.text.as_deref(), Some("Hello this is some text"));
+    let desc = &facts.description_bytes;
+    assert_eq!(desc.len(), original_shape.description_len);
+    let ts = original_shape.timestamp_offset;
+    assert_eq!(desc[ts + 8], 1, "the styled flag is preserved after stamping");
+    let stamp = i64::from_le_bytes(desc[ts..ts + 8].try_into().unwrap());
+    assert!(stamp > 0, "timestamp is stamped");
+    let class_at = original_shape.classification_offset;
+    let class = i32::from_le_bytes(desc[class_at..class_at + 4].try_into().unwrap());
+    assert_eq!(class, 2, "classification not performed");
+
+    let mut reply = Parcel::new();
+    service
+        .raw_transact(
+            DESCRIPTOR,
+            code("getPrimaryClipDescription"),
+            &mut request_plain(),
+            &mut reply,
+        )
+        .unwrap();
+    reply.set_data_position(0);
+    assert_eq!(reply.read_int32().unwrap(), 0);
+    assert_eq!(reply.read_int32().unwrap(), 1);
+    assert_eq!(&reply.marshall()[8..], &desc[..], "description bytes keep the styled flag");
 }

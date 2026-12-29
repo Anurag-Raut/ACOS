@@ -1965,6 +1965,7 @@ impl ServiceObject for WmsService {
             // while connecting, before it adds its overlay window.
             "isKeyguardLocked" => vec![Value::Bool(state.is_keyguard_locked())],
             "isKeyguardSecure" => vec![Value::Bool(state.is_keyguard_secure())],
+            "disableKeyguard" | "reenableKeyguard" => Vec::new(),
             "getWindowInsets" => {
                 let display = args.first().and_then(Value::as_int).unwrap_or(0);
                 if display != state.wm.display.id {

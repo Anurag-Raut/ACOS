@@ -309,14 +309,20 @@ enum {
     F_HELLO = 5,
     F_REF = 6,
     F_DEATH = 7,
-    F_UNREF = 8
+    F_UNREF = 8,
+    F_IDENTITY = 9,
+    F_KILL = 10
 };
 enum { REF_ACQUIRE = 1, REF_RELEASE = 2 };
 // v4: the header's last 8 bytes carry the sender's pid and euid instead of
 // being `reserved`. A v3 peer wrote zeros there, so a v4 driver reads them as
 // the "unknown sender" a v3 build reported (`Binder.getCallingPid()` = 0) —
 // nothing a v3 peer sends is misread. v5 adds driver -> peer `F_UNREF`.
-#define ACOS_WIRE_VERSION 5
+// v6 adds the `F_IDENTITY` query/reply: the peer answers the host-visible pid
+// read from SO_PEERCRED, which replaces the namespace-local getpid().
+// v7 adds `F_KILL`: a cross-process signal request routed through the peer,
+// because each guest process lives in its own PID namespace.
+#define ACOS_WIRE_VERSION 7
 
 // `F_RSP` flag (MPROC5b): the peer refused because the target process is dead.
 // The caller must see `BR_DEAD_REPLY` (DeadObjectException), not the generic
@@ -350,6 +356,9 @@ struct slot {
     uint8_t* offs;
     size_t offs_size;
     uint32_t status;
+    // F_RSP `flags` bits that belong in BR_REPLY (TF_STATUS_CODE): the data is
+    // the status word libbinder wrote for a failed reply.
+    uint32_t reply_flags;
     // v4: the sender identity carried by the F_RSP header, reported as
     // BR_REPLY's `binder_transaction_data.sender_pid/sender_euid` (BINDERPID).
     uint32_t sender_pid;
@@ -432,6 +441,13 @@ struct drv {
     pthread_cond_t cv_txn;   // incoming transaction queued
     pthread_cond_t cv_own;   // the incoming-queue owner changed (CLOCK_MONOTONIC)
     pthread_cond_t cv_rsp;   // any reply slot filled
+    pthread_cond_t cv_pid;   // F_IDENTITY reply arrived (CLOCK_MONOTONIC)
+    pthread_cond_t cv_kill;  // F_KILL reply arrived (CLOCK_MONOTONIC)
+    uint32_t host_pid;       // host-visible pid from F_IDENTITY; 0 = unknown
+    uint32_t kill_seq;       // next F_KILL request sequence
+    uint32_t kill_reply_seq; // sequence currently awaited
+    int kill_pending;
+    int kill_result;         // 0/errno, -1 while waiting
     struct inq *in_head, *in_tail;
     // BR_RELEASE + BR_DECREFS owed to the guest: node work is per process (the
     // kernel queues it on `proc->todo`), so any reading thread delivers it.
@@ -459,6 +475,102 @@ struct drv {
 };
 
 static struct drv g;
+
+#ifndef ACOS_DRIVER_HOST_TEST
+// v6: every guest process has its own PID namespace and bwrap starts it at the
+// same small pid, so namespace-local getpid() cannot distinguish two guest
+// processes. The peer's pre-handshake identity (`F_IDENTITY` -> SO_PEERCRED)
+// is the pid the system side records and the number Process.myPid() must
+// return. libc's getpid (and the PLT references in libjavacore/libbinder) are
+// interposed here so Process.myPid() and IPCThreadState::mCallingPid agree.
+// Self-directed kill/tgkill/setpgid still need the namespace-local pid because
+// the kernel resolves pids in the caller's namespace.
+static int send_frame(uint32_t type, uint32_t seq, uint32_t code, uint32_t flags, uint64_t target,
+                      const void* data, size_t dsize, const void* offs, size_t osize, int* fds,
+                      int nfds);
+
+static int peer_kill(uint32_t pid, int sig) {
+  struct timespec until;
+  clock_gettime(CLOCK_MONOTONIC, &until);
+  until.tv_sec += 2;
+  pthread_mutex_lock(&g.mu);
+  if (g.kill_pending || g.sock < 0) {
+    pthread_mutex_unlock(&g.mu);
+    return EAGAIN;
+  }
+  uint32_t seq = ++g.kill_seq;
+  g.kill_pending = 1;
+  g.kill_reply_seq = seq;
+  g.kill_result = -1;
+  pthread_mutex_unlock(&g.mu);
+  if (send_frame(F_KILL, seq, pid, (uint32_t)sig, 0, NULL, 0, NULL, 0, NULL, 0) != 0) {
+    pthread_mutex_lock(&g.mu);
+    g.kill_pending = 0;
+    g.kill_result = -1;
+    pthread_mutex_unlock(&g.mu);
+    return EIO;
+  }
+  pthread_mutex_lock(&g.mu);
+  while (g.kill_result < 0 && g.kill_pending) {
+    if (pthread_cond_timedwait(&g.cv_kill, &g.mu, &until) == ETIMEDOUT) break;
+  }
+  int result = g.kill_result;
+  g.kill_pending = 0;
+  g.kill_result = -1;
+  pthread_mutex_unlock(&g.mu);
+  return result < 0 ? EIO : result;
+}
+
+static pid_t raw_self_pid(void) {
+    return (pid_t)syscall(__NR_getpid);
+}
+
+static pid_t raw_self_tid(void) {
+    return (pid_t)syscall(__NR_gettid);
+}
+
+pid_t getpid(void) {
+    uint32_t host = __atomic_load_n(&g.host_pid, __ATOMIC_ACQUIRE);
+    return host != 0 ? (pid_t)host : raw_self_pid();
+}
+
+int kill(pid_t pid, int sig) {
+    uint32_t host_pid = __atomic_load_n(&g.host_pid, __ATOMIC_ACQUIRE);
+    if (pid > 0 && pid == (pid_t)host_pid)
+        pid = raw_self_pid();
+    if (pid > 0 && pid == raw_self_pid()) {
+        // Seccomp denies kill(2). Route a self-signal through tgkill(2), which
+        // is bounded to this process's thread group, so Process.killProcess()
+        // ends the guest process as it does on a device.
+        return (int)syscall(__NR_tgkill, pid, raw_self_tid(), sig);
+    }
+    if (pid > 0 && host_pid != 0 && g.sock >= 0) {
+        int err = peer_kill((uint32_t)pid, sig);
+        if (err == 0) return 0;
+        errno = err;
+        return -1;
+    }
+    return (int)syscall(__NR_kill, pid, sig);
+}
+
+int tgkill(int tgid, int tid, int sig) {
+    if (tgid > 0 && tgid == (int)__atomic_load_n(&g.host_pid, __ATOMIC_ACQUIRE))
+        tgid = (int)raw_self_pid();
+    return (int)syscall(__NR_tgkill, tgid, tid, sig);
+}
+
+int setpgid(pid_t pid, pid_t pgid) {
+    if (pid > 0 && pid == (pid_t)__atomic_load_n(&g.host_pid, __ATOMIC_ACQUIRE))
+        pid = raw_self_pid();
+    return (int)syscall(__NR_setpgid, pid, pgid);
+}
+
+pid_t getpgid(pid_t pid) {
+    if (pid > 0 && pid == (pid_t)__atomic_load_n(&g.host_pid, __ATOMIC_ACQUIRE))
+        pid = raw_self_pid();
+    return (pid_t)syscall(__NR_getpgid, pid);
+}
+#endif  // !ACOS_DRIVER_HOST_TEST
 
 // State every guest thread can touch at once, kept apart from `g.mu` (which is
 // only the transport queues and reply slots):
@@ -1215,10 +1327,11 @@ static int send_frame(uint32_t type, uint32_t seq, uint32_t code, uint32_t flags
     h.target = target;
     h.data_size = dsize;
     h.offsets_size = osize;
-    // v4: this driver's own identity. The guest's `getpid()` is namespace-local
-    // (`--unshare-pid`) and its euid is the sandbox uid, so the peer derives the
-    // caller from the accepted socket and the activity manager instead; these
-    // fields are evidence/diagnostics, never the peer's source of truth.
+    // v4/v6: this driver's own identity. After `F_IDENTITY` getpid() reports
+    // the host-visible pid from SO_PEERCRED (the namespace-local pid is only
+    // the fallback); the euid is the sandbox uid, so the peer still derives the
+    // caller from the accepted socket and the activity manager. These fields
+    // name the caller when one guest relays into another.
     h.sender_pid = (uint32_t)getpid();
     h.sender_euid = (uint32_t)geteuid();
     if (dsize > E3G_MAX_TXN || osize > E3G_MAX_TXN || dsize + osize > E3G_MAX_TXN) {
@@ -1468,6 +1581,7 @@ static void dispatch_frame(uint32_t type, struct fhdr* h, uint8_t* payload, int*
             s->data_size = (size_t)h->data_size;
             s->offs_size = (size_t)h->offsets_size;
             s->status = h->code;
+            s->reply_flags = h->flags & TF_STATUS_CODE;
             s->sender_pid = h->sender_pid;
             s->sender_euid = h->sender_euid;
             s->dead = (h->flags & E3G_RSP_DEAD) != 0;
@@ -1527,6 +1641,19 @@ static void dispatch_frame(uint32_t type, struct fhdr* h, uint8_t* payload, int*
             WARN("unexpected hello from peer (version %u, driver speaks %d)", h->seq,
                  ACOS_WIRE_VERSION);
             break;
+        case F_IDENTITY: {
+            __atomic_store_n(&g.host_pid, h->code, __ATOMIC_RELEASE);
+            pthread_cond_broadcast(&g.cv_pid);
+            TRACE("tid=%d identity: host pid=%u", (int)syscall(__NR_gettid), h->code);
+            break;
+        }
+        case F_KILL: {
+            if (g.kill_pending && h->seq == g.kill_reply_seq) {
+                g.kill_result = (int)h->code;
+                pthread_cond_broadcast(&g.cv_kill);
+            }
+            break;
+        }
         default:
             WARN("unexpected frame type %u", type);
             break;
@@ -1586,9 +1713,24 @@ static int connect_peer(void) {
         }
         TRACE("tid=%d hello: wire protocol v%d tag=%lu name=%s", (int)syscall(__NR_gettid),
               ACOS_WIRE_VERSION, tag, name);
+        if (send_frame(F_IDENTITY, 0, 0, 0, 0, NULL, 0, NULL, 0, NULL, 0) != 0)
+            WARN("identity request to peer failed");
     }
     pthread_create(&g.reader, NULL, reader_main, NULL);
     g.reader_started = 1;
+    {
+        struct timespec until;
+        clock_gettime(CLOCK_MONOTONIC, &until);
+        until.tv_sec += 2;
+        pthread_mutex_lock(&g.mu);
+        while (__atomic_load_n(&g.host_pid, __ATOMIC_ACQUIRE) == 0) {
+            if (pthread_cond_timedwait(&g.cv_pid, &g.mu, &until) == ETIMEDOUT) break;
+        }
+        uint32_t host_pid = __atomic_load_n(&g.host_pid, __ATOMIC_ACQUIRE);
+        pthread_mutex_unlock(&g.mu);
+        if (host_pid != 0) DBG("identity: host pid=%u", host_pid);
+        else WARN("peer sent no host identity; using namespace-local pid");
+    }
     DBG("connected to peer at %s", path);
     return 0;
 }
@@ -1610,6 +1752,8 @@ static void driver_init(int fd) {
             pthread_condattr_init(&own_attr);
             pthread_condattr_setclock(&own_attr, CLOCK_MONOTONIC);
             pthread_cond_init(&g.cv_own, &own_attr);
+            pthread_cond_init(&g.cv_pid, &own_attr);
+            pthread_cond_init(&g.cv_kill, &own_attr);
             pthread_condattr_destroy(&own_attr);
         }
         pthread_cond_init(&g.cv_rsp, NULL);
@@ -1886,7 +2030,7 @@ static int build_reply(struct slot* s) {
     tr.target.ptr = 0;
     tr.cookie = 0;
     tr.code = 0;
-    tr.flags = 0;
+    tr.flags = s->reply_flags;
     // v4: the reply's sender is the process that sent it (the host), the same
     // thing the kernel reports for BR_REPLY.
     tr.sender_pid = (int32_t)s->sender_pid;
