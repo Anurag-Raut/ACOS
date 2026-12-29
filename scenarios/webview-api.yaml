@@ -106,7 +106,7 @@ steps:
       timeout_ms: 20000
   - assert_text:
       selector: {id: status}
-      text: {contains: "storage null"}
+      text: {contains: "storage \"v\""}
       timeout_ms: 20000
   - assert_text:
       selector: {id: status}
@@ -134,11 +134,11 @@ steps:
       timeout_ms: 20000
   - assert_text:
       selector: {id: status}
-      text: {contains: "restored 1 Again third 2/3"}
+      text: {contains: "restored 1 Third 2/3"}
       timeout_ms: 20000
   - assert_text:
       selector: {id: status}
-      text: {contains: "restored 2 Again second 1/3"}
+      text: {contains: "restored 2 Second 1/3"}
       timeout_ms: 20000
   - assert_text:
       selector: {id: status}

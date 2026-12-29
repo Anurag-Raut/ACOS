@@ -259,6 +259,8 @@ public final class WebViewChromiumCore {
     private volatile WebViewClient mPageStartedClient;
     /** What `getUrl()` says for the documents of `loadDataWithBaseURL`, by base URL. */
     private final Map<String, String> mHistoryUrls = new java.util.concurrent.ConcurrentHashMap<>();
+    /** The document a `loadDataWithBaseURL` visit loaded, by its history URL. */
+    private final Map<String, String[]> mSavedDocuments = new java.util.concurrent.ConcurrentHashMap<>();
     /** The same for a document without a base URL, which the engine shows as `data:`. */
     private volatile String mBlankHistoryUrl;
     /** The URL shown for a `loadDataWithBaseURL` document whose base URL is `data:`. */
@@ -1676,6 +1678,7 @@ public final class WebViewChromiumCore {
         mBlankHistoryUrl = null;
         mDataBaseShownUrl = null;
         mHistoryUrls.remove(documentUrl(url));
+        mSavedDocuments.remove(url);
         JSONObject params = params();
         try {
             params.put("view", mView);
@@ -1857,6 +1860,11 @@ public final class WebViewChromiumCore {
                 params.put("baseUrl", baseUrl);
             }
             String history = historyUrl == null || historyUrl.isEmpty() ? "about:blank" : historyUrl;
+            mSavedDocuments.put(history, new String[] {
+                    baseUrl == null ? "" : baseUrl,
+                    mime == null ? "text/html" : mime,
+                    base64 ? "base64" : "utf8",
+                    payload});
             if (baseUrl == null || baseUrl.isEmpty()) {
                 mBlankHistoryUrl = history;
                 mDataBaseShownUrl = null;
@@ -2970,11 +2978,53 @@ public final class WebViewChromiumCore {
         try {
             params.put("view", mView);
             params.put("action", "state");
-            return mTransport.call("view.history", params).result();
-        } catch (Exception e) {
-            Log.w(TAG, "view.history state failed: " + e);
+        } catch (org.json.JSONException e) {
             return null;
         }
+        JSONObject state = null;
+        for (int attempt = 0; attempt < 60; attempt++) {
+            try {
+                state = mTransport.call("view.history", params).result();
+            } catch (Exception e) {
+                if (attempt == 0) {
+                    Log.w(TAG, "view.history state failed: " + e);
+                }
+                state = null;
+            }
+            String expected = mUrl;
+            if (state != null && (expected == null || expected.isEmpty()
+                    || historyHasUrl(state, expected))) {
+                return state;
+            }
+            try {
+                Thread.sleep(20);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return state;
+            }
+        }
+        return state;
+    }
+
+    /** Whether the finished page has reached the engine history yet. */
+    private boolean historyHasUrl(JSONObject state, String url) {
+        JSONArray entries = state.optJSONArray("entries");
+        if (entries == null) {
+            return false;
+        }
+        String shown = shownUrl(url);
+        for (int i = 0; i < entries.length(); i++) {
+            JSONObject entry = entries.optJSONObject(i);
+            String entryUrl = entry == null ? null : entry.optString("url", "");
+            if (entryUrl == null) {
+                continue;
+            }
+            if (entryUrl.equals(url) || entryUrl.equals(shown)
+                    || shownUrl(entryUrl).equals(shown)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void historyMove(String action) {
@@ -3006,7 +3056,7 @@ public final class WebViewChromiumCore {
             return;
         }
         if (target < history.engineStart || target >= history.engineEnd) {
-            openRestored(history.entries, target);
+            openRestored(history.entries, target, true);
             return;
         }
         try {
@@ -3016,13 +3066,43 @@ public final class WebViewChromiumCore {
         }
     }
 
-    private void openRestored(List<String[]> entries, int index) {
+    /** The data URL that a saved `loadDataWithBaseURL` document decodes to. */
+    private static String savedDataUrl(JSONObject doc) {
+        String base = doc.optString("base", "");
+        String mime = doc.optString("mime", "text/html");
+        String encoding = doc.optString("encoding", "utf8");
+        String payload = doc.optString("data", "");
+        if ("base64".equalsIgnoreCase(encoding)) {
+            return "data:" + mime + ";base64," + payload;
+        }
+        String html = payload;
+        if (!base.isEmpty() && mime.toLowerCase(java.util.Locale.ROOT).contains("html")
+                && !html.toLowerCase(java.util.Locale.ROOT).contains("<base")) {
+            String escaped = base.replace("&", "&amp;").replace("\"", "&quot;")
+                    .replace("<", "&lt;").replace(">", "&gt;");
+            html = "<base href=\"" + escaped + "\">" + html;
+        }
+        return "data:" + mime + ";base64," + Base64.encodeToString(
+                html.getBytes(java.nio.charset.StandardCharsets.UTF_8), Base64.NO_WRAP);
+    }
+
+    private void openRestored(List<String[]> entries, int index, boolean useSavedDocument) {
         mRestoredBack = new ArrayList<>(entries.subList(0, index));
         mRestoredForward = new ArrayList<>(entries.subList(index + 1, entries.size()));
-        mRestoredCurrent = entries.get(index);
+        String[] current = entries.get(index);
+        mRestoredCurrent = current;
         mHistoryJump = true;
-        mTitle = entries.get(index)[1];
-        loadUrl(entries.get(index)[0], null, null, true);
+        mTitle = current[1];
+        if (useSavedDocument && current.length > 3) {
+            try {
+                String dataUrl = savedDataUrl(new JSONObject(current[3]));
+                loadUrl(dataUrl, null, null, true);
+                mHistoryUrls.put(documentUrl(dataUrl), current[2]);
+                return;
+            } catch (org.json.JSONException ignored) {
+            }
+        }
+        loadUrl(current[0], null, null, true);
     }
 
     void clearHistory() {
@@ -3070,7 +3150,20 @@ public final class WebViewChromiumCore {
         }
         JSONArray entries = new JSONArray();
         for (String[] entry : history.entries) {
-            entries.put(new JSONArray(java.util.Arrays.asList(entry)));
+            JSONArray item = new JSONArray(java.util.Arrays.asList(entry));
+            String[] doc = mSavedDocuments.get(entry[2]);
+            if (doc == null) {
+                doc = mSavedDocuments.get(entry[0]);
+            }
+            if (doc != null) {
+                try {
+                    item.put(new JSONObject().put("base", doc[0]).put("mime", doc[1])
+                            .put("encoding", doc[2]).put("data", doc[3]).toString());
+                } catch (org.json.JSONException e) {
+                    throw failure("saveState", e);
+                }
+            }
+            entries.put(item);
         }
         try {
             out.putByteArray(STATE_KEY, new JSONObject().put("index", history.index)
@@ -3095,11 +3188,17 @@ public final class WebViewChromiumCore {
             List<String[]> entries = new ArrayList<>();
             for (int i = 0; i < raw.length(); i++) {
                 JSONArray entry = raw.getJSONArray(i);
-                entries.add(new String[] {
-                        entry.getString(0), entry.getString(1), entry.getString(2)});
+                if (entry.length() > 3) {
+                    entries.add(new String[] {
+                            entry.getString(0), entry.getString(1), entry.getString(2),
+                            entry.getString(3)});
+                } else {
+                    entries.add(new String[] {
+                            entry.getString(0), entry.getString(1), entry.getString(2)});
+                }
             }
             int index = state.getInt("index");
-            openRestored(entries, index);
+            openRestored(entries, index, true);
             return listOf(entries, index);
         } catch (Exception e) {
             Log.w(TAG, "restoreState failed: " + e);
@@ -3890,15 +3989,18 @@ public final class WebViewChromiumCore {
         }
         Bitmap previous = mFrame;
         boolean changed = previous == null || !previous.sameAs(decoded);
-        mFrame = decoded;
-        mFrameSeq = seq;
-        mFrameDirty = false;
-        if (mFrameDirtyDuringFlight) {
-            // The page changed while this frame was being produced: pull again
-            // instead of painting the pre-change pixels forever (a tap's down
-            // and up invalidations can straddle one render).
-            mFrameDirtyDuringFlight = false;
-            mFrameDirty = true;
+        synchronized (mFrameLock) {
+            mFrame = decoded;
+            mFrameSeq = seq;
+            mFrameDirty = false;
+            if (mFrameDirtyDuringFlight) {
+                // The page changed while this frame was being produced: pull again
+                // instead of painting the pre-change pixels forever (a tap's down
+                // and up invalidations can straddle one render).
+                mFrameDirtyDuringFlight = false;
+                mFrameDirty = true;
+            }
+            mFrameLock.notifyAll();
         }
         WebView target = mWebView;
         Log.i(TAG, "frame decoded view=" + mView + " " + decoded.getWidth() + "x"
@@ -4169,7 +4271,59 @@ public final class WebViewChromiumCore {
         mPictureListener = listener;
     }
 
+    /** Flush queued page scripts and wait for a compositor frame that follows them. */
+    private void awaitFreshFrame() {
+        java.util.concurrent.ExecutorService js = mJsExecutor;
+        try {
+            js.submit(() -> {}).get(1500, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (Exception ignored) {
+        }
+        long deadline = android.os.SystemClock.uptimeMillis() + 1500;
+        synchronized (mFrameLock) {
+            while (mFrameInFlight) {
+                long left = deadline - android.os.SystemClock.uptimeMillis();
+                if (left <= 0) {
+                    break;
+                }
+                try {
+                    mFrameLock.wait(Math.min(left, 25));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+        }
+        long startSeq = mFrameSeq;
+        while (android.os.SystemClock.uptimeMillis() < deadline) {
+            synchronized (mFrameLock) {
+                if (mFrameSeq != startSeq && !mFrameDirty && !mFrameInFlight) {
+                    return;
+                }
+                if (!mFrameInFlight) {
+                    mFrameDirty = true;
+                }
+            }
+            requestFrame();
+            synchronized (mFrameLock) {
+                if (mFrameSeq != startSeq && !mFrameDirty && !mFrameInFlight) {
+                    return;
+                }
+                long left = deadline - android.os.SystemClock.uptimeMillis();
+                if (left <= 0) {
+                    return;
+                }
+                try {
+                    mFrameLock.wait(Math.min(left, 25));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+        }
+    }
+
     android.graphics.Picture capturePicture() {
+        awaitFreshFrame();
         android.graphics.Picture picture = new android.graphics.Picture();
         Canvas canvas = picture.beginRecording(Math.max(mWidth, 1), Math.max(mHeight, 1));
         canvas.drawColor(mBackgroundColor);
@@ -4227,18 +4381,48 @@ public final class WebViewChromiumCore {
 
     /** `*` clears every origin. Without a live page it happens before the next one loads. */
     static void clearStorage(String origin) {
+        java.util.List<WebViewChromiumCore> live = new ArrayList<>();
+        java.util.List<String> snapshots = new ArrayList<>();
         for (WebViewChromiumCore core : sCores.values()) {
             if (core.mCreated) {
-                try {
-                    core.request("view.clearStorage", core.params().put("origin", origin));
-                    return;
-                } catch (Exception e) {
-                    throw failure("WebStorage.delete", e);
-                }
+                live.add(core);
+                String quoted = JSONObject.quote(origin == null ? "" : origin);
+                snapshots.add(core.evaluateNow(
+                        "(" + quoted + " === '*' || location.origin === " + quoted
+                                + ") ? JSON.stringify(Object.entries(localStorage)) : null"));
             }
         }
-        if ("*".equals(origin)) {
+        boolean cleared = false;
+        for (WebViewChromiumCore core : live) {
+            if (cleared) {
+                break;
+            }
+            try {
+                core.request("view.clearStorage", core.params().put("origin", origin));
+                cleared = true;
+            } catch (Exception e) {
+                throw failure("WebStorage.delete", e);
+            }
+        }
+        if (live.isEmpty() && "*".equals(origin)) {
             sClearStorage = true;
+        }
+        for (int i = 0; i < live.size(); i++) {
+            String raw = snapshots.get(i);
+            if (raw == null || "null".equals(raw)) {
+                continue;
+            }
+            try {
+                Object parsed = new org.json.JSONTokener(raw).nextValue();
+                JSONArray pairs = new JSONArray(String.valueOf(parsed));
+                for (int j = 0; j < pairs.length(); j++) {
+                    JSONArray pair = pairs.getJSONArray(j);
+                    live.get(i).evaluateNow("localStorage.setItem("
+                            + JSONObject.quote(pair.getString(0)) + ","
+                            + JSONObject.quote(pair.getString(1)) + ")");
+                }
+            } catch (Exception ignored) {
+            }
         }
     }
 
@@ -4471,6 +4655,7 @@ public final class WebViewChromiumCore {
             } finally {
                 synchronized (mFrameLock) {
                     mFrameInFlight = false;
+                    mFrameLock.notifyAll();
                 }
                 boolean wanted;
                 synchronized (mVisualCallbacks) {
