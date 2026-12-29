@@ -235,6 +235,8 @@ pub struct LiveHandles {
     pub uri_grants: std::sync::Arc<std::sync::Mutex<crate::uri_grants::UriGrantStore>>,
     /// Per-app locale choices and override configs (`ILocaleManager`).
     pub locale: std::sync::Arc<std::sync::Mutex<crate::extras::LocaleState>>,
+    /// Shared settings state (`content://settings`).
+    pub settings: std::sync::Arc<std::sync::Mutex<crate::provider::SettingsState>>,
     /// Session account state (`IAccountManager`).
     pub account: std::sync::Arc<std::sync::Mutex<crate::account::AccountState>>,
 }
@@ -321,6 +323,17 @@ pub fn install_with_handles_and_insets(
     // `AccessibilityWindowManager` -> `TYPE_WINDOWS_CHANGED`).
     let settings = Arc::new(Mutex::new(crate::provider::SettingsState::new()));
     host.set_settings(&settings);
+    let initial_font_scale = settings
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(crate::provider::Namespace::System, "font_scale")
+        .and_then(|value| value.parse::<f32>().ok())
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .unwrap_or(1.0);
+    wms_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .set_font_scale(initial_font_scale);
     let a11y = Arc::new(Mutex::new(crate::misc::A11yState::with_settings(
         Arc::clone(&settings),
     )));
@@ -434,6 +447,7 @@ pub fn install_with_handles_and_insets(
         uimode: Arc::clone(&uimode),
         uri_grants: Arc::clone(&uri_grants),
         locale: Arc::clone(&locale),
+        settings: Arc::clone(&settings),
         account: Arc::new(Mutex::new(crate::account::AccountState::new(
             Arc::clone(&pms_shared),
             host.node_registrar(),

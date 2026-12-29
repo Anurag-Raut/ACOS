@@ -294,6 +294,8 @@ pub struct WindowManager {
     pub focused_task: Option<i32>,
     top_activity: Option<u64>,
     pub ui_mode: i32,
+    /// Live display font scale (`Settings.System.FONT_SCALE`), 1.0 by default.
+    pub font_scale: f32,
     /// Live display locale (`wm set-locale`), or `None` for the reference
     /// `en-US` configuration. Stored in normalized BCP-47 form.
     pub locale: Option<String>,
@@ -328,6 +330,7 @@ impl WindowManager {
             focused_task: None,
             top_activity: None,
             ui_mode: 0x11,
+            font_scale: 1.0,
             locale: None,
             app_locales: HashMap::new(),
             app_supported_locales: HashMap::new(),
@@ -606,6 +609,7 @@ impl WindowManager {
             task.as_ref(),
             self.ui_mode,
             app_locale.as_deref().or(self.locale.as_deref()),
+            self.font_scale,
         );
         let attached_frame = if crate::layers::WindowKind::of(params.type_)
             == crate::layers::WindowKind::SubWindow
@@ -1119,6 +1123,7 @@ impl WindowManager {
             task.as_ref(),
             self.ui_mode,
             app_locale.as_deref().or(self.locale.as_deref()),
+            self.font_scale,
         );
         let (state, controls, resized_frames) = {
             let record = self
@@ -1373,11 +1378,22 @@ impl WindowManager {
     /// `overrideConfig` line.
     #[must_use]
     pub fn merged_configuration(&self) -> MergedConfiguration {
-        reference_merged_configuration_with_locale(&self.display, self.ui_mode, self.locale.as_deref())
+        reference_merged_configuration_with_locale(
+            &self.display,
+            self.ui_mode,
+            self.locale.as_deref(),
+            self.font_scale,
+        )
     }
 
     pub fn set_ui_mode(&mut self, ui_mode: i32) {
         self.ui_mode = ui_mode;
+    }
+
+    pub fn set_font_scale(&mut self, font_scale: f32) {
+        if font_scale.is_finite() && font_scale > 0.0 {
+            self.font_scale = font_scale;
+        }
     }
 
     pub fn set_locale(&mut self, locale: Option<String>) {
@@ -2606,6 +2622,7 @@ pub fn reference_merged_configuration_with_locale(
     display: &DisplaySpec,
     ui_mode: i32,
     locale: Option<&str>,
+    font_scale: f32,
 ) -> MergedConfiguration {
     let frozen = !display.insets_mode.is_report()
         && display.rotation == 0
@@ -2625,7 +2642,7 @@ pub fn reference_merged_configuration_with_locale(
         screen_layout_for_dp_with_dir(long_dp, short_dp, rtl)
     };
     let cfg = Configuration {
-        font_scale: 1.0,
+        font_scale,
         mcc: 310,
         mnc: 260,
         locale_list: Some(locale.unwrap_or("en-US").to_string()),
@@ -2679,7 +2696,7 @@ pub fn reference_merged_configuration_with_ui_mode(
     display: &DisplaySpec,
     ui_mode: i32,
 ) -> MergedConfiguration {
-    reference_merged_configuration_with_locale(display, ui_mode, None)
+    reference_merged_configuration_with_locale(display, ui_mode, None, 1.0)
 }
 
 /// Per-task `MergedConfiguration` (`docs/MULTIWINDOW_PLAN.md` §4.1).
@@ -2704,7 +2721,7 @@ pub fn merged_configuration_for_task_with_ui_mode(
     task: Option<&TaskRecord>,
     ui_mode: i32,
 ) -> MergedConfiguration {
-    merged_configuration_for_task_with_ui_mode_and_locale(display, task, ui_mode, None)
+    merged_configuration_for_task_with_ui_mode_and_locale(display, task, ui_mode, None, 1.0)
 }
 
 #[must_use]
@@ -2713,8 +2730,9 @@ pub fn merged_configuration_for_task_with_ui_mode_and_locale(
     task: Option<&TaskRecord>,
     ui_mode: i32,
     locale: Option<&str>,
+    font_scale: f32,
 ) -> MergedConfiguration {
-    let base = reference_merged_configuration_with_locale(display, ui_mode, locale);
+    let base = reference_merged_configuration_with_locale(display, ui_mode, locale, font_scale);
     let Some(task) = task.filter(|t| t.is_multi_window()) else {
         return base;
     };
@@ -2819,6 +2837,18 @@ mod tests {
     }
 
     #[test]
+    fn font_scale_reaches_every_merged_configuration_copy() {
+        let display = DisplaySpec::reference_with_insets(InsetsMode::Carve);
+        let mut wm = WindowManager::new(display);
+        assert_eq!(wm.merged_configuration().global.font_scale, 1.0);
+        wm.set_font_scale(1.3);
+        let cfg = wm.merged_configuration();
+        assert_eq!(cfg.global.font_scale, 1.3);
+        assert_eq!(cfg.override_config.font_scale, 1.3);
+        assert_eq!(cfg.merged.font_scale, 1.3);
+    }
+
+    #[test]
     fn locale_and_density_update_merged_configuration() {
         let display = DisplaySpec::reference_with_insets(InsetsMode::Carve);
         assert_eq!(normalize_locale("fr_FR"), Some("fr-FR".to_string()));
@@ -2834,14 +2864,14 @@ mod tests {
         assert!(!locale_is_rtl("fr-FR"));
         assert!(!locale_is_rtl("en-US"));
 
-        let fr = reference_merged_configuration_with_locale(&display, 0x11, Some("fr-FR"));
+        let fr = reference_merged_configuration_with_locale(&display, 0x11, Some("fr-FR"), 1.0);
         assert_eq!(fr.global.locale_list.as_deref(), Some("fr-FR"));
         assert_eq!(fr.override_config.locale_list.as_deref(), Some("fr-FR"));
         assert_eq!(fr.merged.locale_list.as_deref(), Some("fr-FR"));
         assert!(fr.global.user_set_locale);
         assert_eq!(fr.global.screen_layout, REFERENCE_SCREEN_LAYOUT);
 
-        let ar = reference_merged_configuration_with_locale(&display, 0x11, Some("ar-EG"));
+        let ar = reference_merged_configuration_with_locale(&display, 0x11, Some("ar-EG"), 1.0);
         assert_eq!(ar.global.screen_layout & 0xc0, 0x80, "LAYOUTDIR_RTL");
         assert_eq!(ar.global.screen_layout & 0x2f, REFERENCE_SCREEN_LAYOUT & 0x2f);
 
@@ -2894,14 +2924,14 @@ mod tests {
         wm.set_app_locale("dev.acos.app", Some("fr,ar".to_string()));
         let resolved = wm.effective_locale_for(Some("dev.acos.app"));
         assert_eq!(resolved.as_deref(), Some("ar,fr,en-US"));
-        let cfg = reference_merged_configuration_with_locale(&display, 0x11, resolved.as_deref());
+        let cfg = reference_merged_configuration_with_locale(&display, 0x11, resolved.as_deref(), 1.0);
         assert_eq!(cfg.global.locale_list.as_deref(), Some("ar,fr,en-US"));
         assert_eq!(cfg.global.screen_layout & 0xc0, 0x80, "LAYOUTDIR_RTL");
 
         wm.set_app_locale("dev.acos.app", Some("fr,de".to_string()));
         let resolved = wm.effective_locale_for(Some("dev.acos.app"));
         assert_eq!(resolved.as_deref(), Some("de,fr,en-US"));
-        let cfg = reference_merged_configuration_with_locale(&display, 0x11, resolved.as_deref());
+        let cfg = reference_merged_configuration_with_locale(&display, 0x11, resolved.as_deref(), 1.0);
         assert_eq!(cfg.global.screen_layout & 0xc0, 0x40, "LAYOUTDIR_LTR");
     }
 

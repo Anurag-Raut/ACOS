@@ -4638,6 +4638,7 @@ pub(crate) fn launch_session(
         acos_wm::wms::effective_locale(app_locale.as_deref(), system_locale.as_deref())
             .unwrap_or_else(|| "en-US".to_string());
     sb.env("ACOSLAUNCH_LOCALE", &effective_locale);
+    sb.env("ACOSLAUNCH_FONT_SCALE", &system_font_scale(&live).to_string());
     sb.env(
         "ACOSLAUNCH_INITIAL_ROTATION",
         &shared_rotation.load(Ordering::Relaxed).to_string(),
@@ -13254,6 +13255,47 @@ fn drain_app_locales(
     }
 }
 
+fn system_font_scale(live: &acos_services::registry::LiveHandles) -> f32 {
+    live.settings
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(acos_services::provider::Namespace::System, "font_scale")
+        .and_then(|value| value.parse::<f32>().ok())
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .unwrap_or(1.0)
+}
+
+/// Send a `Settings.System.FONT_SCALE` change to every guest process.
+fn drain_app_font_scale(
+    live: &acos_services::registry::LiveHandles,
+    guest_stdin: &mut Option<GuestProbeChannel>,
+    secondary: &mut SecondaryPool,
+    current_font_scale: &mut f32,
+) {
+    use std::io::Write as _;
+    let next = system_font_scale(live);
+    if (next - *current_font_scale).abs() < 0.0001 {
+        return;
+    }
+    live.wms
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .set_font_scale(next);
+    let line = format!("FONTSCALE {next}\n");
+    if let Some(writer) = guest_stdin.as_mut() {
+        if writer.write_all(line.as_bytes()).is_ok() && writer.flush().is_ok() {
+            *current_font_scale = next;
+        }
+    }
+    for guest in secondary.guests.values_mut() {
+        if let Some(writer) = guest.control.as_mut() {
+            let _ = writer
+                .write_all(line.as_bytes())
+                .and_then(|()| writer.flush());
+        }
+    }
+}
+
 /// U3: drain app-originated orientation requests and apply the effective
 /// (highest-generation) one to every active process. Requests for a secondary
 /// process that has not spawned yet are deferred up to 10 s and reported when
@@ -15636,6 +15678,7 @@ fn interactive_serve(
     let mut density_cmds_sent: u64 = 0;
     let mut reload_cmds_sent: u64 = 0;
     let mut theme_cmds_sent: u64 = 0;
+    let mut current_font_scale = system_font_scale(live);
     let mut pending_split_focus: Option<(String, String)> = None;
     let startup_deadline = started + startup_budget;
     // P9: the drain thread signals this on every parsed probe sample, so the
@@ -15710,6 +15753,12 @@ fn interactive_serve(
             &mut guest_stdin,
             secondary,
             &mut locale_cmds_sent,
+        );
+        drain_app_font_scale(
+            live,
+            &mut guest_stdin,
+            secondary,
+            &mut current_font_scale,
         );
         let _ = drain_pip_commands(live, &mut guest_stdin, secondary);
         while let Ok(request) = spawn_rx.try_recv() {
@@ -16042,6 +16091,12 @@ fn interactive_serve(
             &mut guest_stdin,
             secondary,
             &mut locale_cmds_sent,
+        );
+        drain_app_font_scale(
+            live,
+            &mut guest_stdin,
+            secondary,
+            &mut current_font_scale,
         );
         let _ = drain_pip_commands(live, &mut guest_stdin, secondary);
         // MPROC5c: the idle kill runs before every wait, and the wait itself is

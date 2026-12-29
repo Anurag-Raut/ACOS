@@ -3144,6 +3144,43 @@ public final class LaunchMain {
                     | android.content.pm.ActivityInfo.CONFIG_SMALLEST_SCREEN_SIZE
                     | android.content.pm.ActivityInfo.CONFIG_SCREEN_LAYOUT;
 
+    /**
+     * Apply a live `Settings.System.FONT_SCALE` change to the process
+     * configuration, then deliver it to every activity exactly as
+     * `ActivityThread.handleConfigurationChanged` does for AMS.
+     */
+    static void applyFontScale(float scale) {
+        if (!Float.isFinite(scale) || scale <= 0.0f) {
+            System.out.println("ACOSLAUNCH MARK font-scale-bad-value " + scale);
+            return;
+        }
+        final float previous = sFontScale;
+        try {
+            Object thread = sThread;
+            if (thread == null) throw new IllegalStateException("no ActivityThread");
+            Configuration current = currentGlobalConfiguration(thread);
+            if (Math.abs(current.fontScale - scale) < 0.0001f
+                    && Math.abs(sFontScale - scale) < 0.0001f) {
+                return;
+            }
+            sFontScale = scale;
+            Configuration cfg = new Configuration(current);
+            cfg.fontScale = scale;
+            setFieldForce(Configuration.class, cfg, "seq", 0);
+            Configuration delta = new Configuration();
+            delta.fontScale = scale;
+            LiveConfigResult result = dispatchLiveConfiguration(thread, cfg, delta,
+                    android.content.pm.ActivityInfo.CONFIG_FONT_SCALE);
+            System.out.println("ACOSLAUNCH MARK font_scale font_scale=" + scale
+                    + " relaunch=" + result.relaunch
+                    + " via=" + result.rung);
+            System.out.flush();
+        } catch (Throwable t) {
+            sFontScale = previous;
+            t.printStackTrace(System.out);
+        }
+    }
+
     /** Result for the activity whose token is the session's resumed activity. */
     static final class LiveConfigResult {
         boolean relaunch;
@@ -4713,6 +4750,21 @@ public final class LaunchMain {
                                 @Override
                                 public void run() {
                                     applyDensity(dpi);
+                                }
+                            });
+                        } else if (word.toUpperCase().startsWith("FONTSCALE ")) {
+                            final float scale;
+                            try {
+                                scale = Float.parseFloat(word.substring(10).trim());
+                            } catch (Throwable bad) {
+                                System.out.println("ACOSLAUNCH MARK font-scale-bad-arg line="
+                                        + word);
+                                continue;
+                            }
+                            main.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    applyFontScale(scale);
                                 }
                             });
                         } else if (word.toUpperCase().startsWith("WINDOW ")
@@ -9325,6 +9377,7 @@ public final class LaunchMain {
     static int PANEL_W = envInt("ACOSLAUNCH_WIDTH", 1080);
     static int PANEL_H = envInt("ACOSLAUNCH_PANEL_HEIGHT", 2400);
     static int DENSITY_DPI = envInt("ACOSLAUNCH_DENSITY", 420);
+    static float sFontScale = envFloat("ACOSLAUNCH_FONT_SCALE", 1.0f);
     /**
      * The display's nominal refresh rate, the same value `acos-services`'
      * `DisplayInfo` serves (`60.000004` is what the API-34 emulator reports).
@@ -9357,6 +9410,18 @@ public final class LaunchMain {
         try {
             String v = System.getenv(name);
             if (v != null && v.trim().length() > 0) return Integer.parseInt(v.trim());
+        } catch (Throwable ignored) {
+        }
+        return fallback;
+    }
+
+    static float envFloat(String name, float fallback) {
+        try {
+            String v = System.getenv(name);
+            if (v != null && v.trim().length() > 0) {
+                float parsed = Float.parseFloat(v.trim());
+                if (Float.isFinite(parsed) && parsed > 0.0f) return parsed;
+            }
         } catch (Throwable ignored) {
         }
         return fallback;
@@ -9593,7 +9658,7 @@ public final class LaunchMain {
         cfg.orientation = PANEL_W > PANEL_H
                 ? Configuration.ORIENTATION_LANDSCAPE
                 : Configuration.ORIENTATION_PORTRAIT;
-        cfg.fontScale = 1.0f;
+        cfg.fontScale = sFontScale;
         sLocale = resolveLocaleTags(sLocale, sThread);
         int computed = screenLayoutForDp(Math.max(wDp, hDp), Math.min(wDp, hDp),
                 localeIsRtl(sLocale));

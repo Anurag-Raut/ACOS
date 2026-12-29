@@ -978,6 +978,11 @@ impl WmsState {
         self.wm.set_locale(locale);
     }
 
+    /// Apply the live `Settings.System.FONT_SCALE` to the display configuration.
+    pub fn set_font_scale(&mut self, font_scale: f32) {
+        self.wm.set_font_scale(font_scale);
+    }
+
     #[must_use]
     pub fn locale(&self) -> Option<&str> {
         self.wm.locale()
