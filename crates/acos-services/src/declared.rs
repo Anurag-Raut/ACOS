@@ -2600,8 +2600,8 @@ struct QueuedToast {
 #[derive(Debug, Clone, Default)]
 struct ToastDeps {
     permissions: Option<Arc<Mutex<crate::permissions::PermissionStore>>>,
-    atms: Option<Arc<Mutex<crate::atms::AtmsState>>>,
-    a11y: Option<Arc<Mutex<crate::misc::A11yState>>>,
+    atms: Option<std::sync::Weak<Mutex<crate::atms::AtmsState>>>,
+    a11y: Option<std::sync::Weak<Mutex<crate::misc::A11yState>>>,
     pms: Option<Arc<Mutex<crate::pms::PmsState>>>,
 }
 
@@ -2632,23 +2632,25 @@ impl ToastDeps {
     }
 
     fn app_is_foreground(&self, uid: u32) -> bool {
-        match &self.atms {
-            Some(atms) => atms
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_uid_foreground(uid),
-            None => true,
-        }
+        let Some(atms) = self.atms.as_ref().and_then(std::sync::Weak::upgrade) else {
+            return true;
+        };
+        let foreground = atms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_uid_foreground(uid);
+        foreground
     }
 
     fn package_in_foreground_for_toast(&self, uid: u32) -> bool {
-        match &self.atms {
-            Some(atms) => atms
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .has_resumed_activity(uid),
-            None => true,
-        }
+        let Some(atms) = self.atms.as_ref().and_then(std::sync::Weak::upgrade) else {
+            return true;
+        };
+        let foreground = atms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .has_resumed_activity(uid);
+        foreground
     }
 
     fn exempt_from_rate_limiting(&self, package: &str, uid: u32) -> bool {
@@ -2679,7 +2681,7 @@ impl ToastDeps {
     }
 
     fn toast_a11y_deliveries(&self, package: &str, text: &str) -> Vec<crate::host::PendingDelivery> {
-        let Some(a11y) = &self.a11y else {
+        let Some(a11y) = self.a11y.as_ref().and_then(std::sync::Weak::upgrade) else {
             return Vec::new();
         };
         let mut state = a11y
@@ -2698,7 +2700,7 @@ impl ToastDeps {
     }
 
     fn non_interactive_timeout_ms(&self) -> u32 {
-        let Some(a11y) = &self.a11y else {
+        let Some(a11y) = self.a11y.as_ref().and_then(std::sync::Weak::upgrade) else {
             return 0;
         };
         let state = a11y
@@ -2748,8 +2750,8 @@ pub fn notification_state_with_toast_dependencies(
     NotificationState {
         toast_deps: ToastDeps {
             permissions: Some(permissions),
-            atms: Some(atms),
-            a11y: Some(a11y),
+            atms: Some(Arc::downgrade(&atms)),
+            a11y: Some(Arc::downgrade(&a11y)),
             pms: Some(pms),
         },
         ..NotificationState::default()
