@@ -462,8 +462,6 @@ fn file_response_denied_by_policy(
 
 const POPUP_BLOCK_SOURCE: &str = "(function(){if(window.__acos_popup_orig_open)return;var o=window.open;window.__acos_popup_orig_open=o;window.open=function(){try{var w=o.apply(window,arguments);if(w){w.close();}}catch(e){}return null;};})();";
 const POPUP_RESTORE_SOURCE: &str = "(()=>{if(window.__acos_popup_orig_open){try{window.open=window.__acos_popup_orig_open;}catch(e){}try{delete window.__acos_popup_orig_open;}catch(e){}}})();";
-const AUTO_POPUP_BLOCK_SOURCE: &str = "(function(){if(window.__acos_auto_popup_orig)return;var o=window.open;window.__acos_auto_popup_orig=o;window.open=function(){try{if(!navigator.userActivation||!navigator.userActivation.isActive)return null;}catch(e){}return o.apply(window,arguments);};})();";
-const AUTO_POPUP_RESTORE_SOURCE: &str = "(()=>{if(window.__acos_auto_popup_orig){try{window.open=window.__acos_auto_popup_orig;}catch(e){}try{delete window.__acos_auto_popup_orig;}catch(e){}}})();";
 
 const IMAGE_CONTROL_TEMPLATE: &str = r#"
 (() => {
@@ -858,7 +856,7 @@ impl Default for EngineSettings {
             text_zoom_script: None,
             mixed_content_mode: 1,
             support_multiple_windows: false,
-            java_script_can_open_windows_automatically: false,
+            java_script_can_open_windows_automatically: true,
             popup_block_script: None,
             image_script: None,
             file_iframe_script: None,
@@ -4291,12 +4289,17 @@ impl View {
         self.apply_fetch_patterns()?;
         self.seed_frame_tree();
         self.call(
+            "Emulation.setDefaultBackgroundColorOverride",
+            json!({"color": {"r": 0, "g": 0, "b": 0, "a": 0}}),
+            self.browser.call_timeout,
+        )?;
+        self.call(
             "Target.setAutoAttach",
             json!({
                 "autoAttach": true,
                 "waitForDebuggerOnStart": true,
                 "flatten": true,
-                "filter": [{"type": "service_worker"}],
+                "filter": [{"type": "worker"}, {"type": "service_worker"}],
             }),
             self.browser.call_timeout,
         )?;
@@ -4403,12 +4406,16 @@ impl View {
             ("Accessibility.enable", json!({})),
             ("Log.enable", json!({})),
             (
+                "Emulation.setDefaultBackgroundColorOverride",
+                json!({"color": {"r": 0, "g": 0, "b": 0, "a": 0}}),
+            ),
+            (
                 "Target.setAutoAttach",
                 json!({
                     "autoAttach": true,
                     "waitForDebuggerOnStart": true,
                     "flatten": true,
-                    "filter": [{"type": "service_worker"}],
+                    "filter": [{"type": "worker"}, {"type": "service_worker"}],
                 }),
             ),
         ] {
@@ -4630,16 +4637,11 @@ impl View {
             }
         }
         self.cookies_blocked.store(blocked, Ordering::SeqCst);
-        let filter = if blocked {
-            json!([{"type": "worker"}, {"type": "service_worker"}])
-        } else {
-            json!([{"type": "service_worker"}])
-        };
         let attach = json!({
             "autoAttach": true,
             "waitForDebuggerOnStart": true,
             "flatten": true,
-            "filter": filter,
+            "filter": [{"type": "worker"}, {"type": "service_worker"}],
         });
         self.call("Target.setAutoAttach", attach, timeout)?;
         self.apply_fetch_patterns()
@@ -4962,12 +4964,16 @@ impl View {
             ("Accessibility.enable", json!({})),
             ("Log.enable", json!({})),
             (
+                "Emulation.setDefaultBackgroundColorOverride",
+                json!({"color": {"r": 0, "g": 0, "b": 0, "a": 0}}),
+            ),
+            (
                 "Target.setAutoAttach",
                 json!({
                     "autoAttach": true,
                     "waitForDebuggerOnStart": true,
                     "flatten": true,
-                    "filter": [{"type": "service_worker"}],
+                    "filter": [{"type": "worker"}, {"type": "service_worker"}],
                 }),
             ),
         ] {
@@ -5358,17 +5364,16 @@ impl View {
         // width (measured: the wide arm's 980 CSS px page came out at 343 with a
         // 0.35 overview scale still in force). Reset to 100 % before the
         // navigation; `apply_overview_scale` re-fits the new document afterwards.
-        self.call(
-            "Emulation.setPageScaleFactor",
-            json!({"pageScaleFactor": 1.0}),
-            self.browser.call_timeout,
-        )?;
-        self.call(
-            "Emulation.setDefaultBackgroundColorOverride",
-            json!({"color": {"r": 0, "g": 0, "b": 0, "a": 0}}),
-            self.browser.call_timeout,
-        )?;
-        *self.page_scale.lock().expect("page scale") = 1.0;
+        let reset_scale = self.viewport_options().overview
+            || (*self.page_scale.lock().expect("page scale") - 1.0).abs() > f64::EPSILON;
+        if reset_scale {
+            self.call(
+                "Emulation.setPageScaleFactor",
+                json!({"pageScaleFactor": 1.0}),
+                self.browser.call_timeout,
+            )?;
+            *self.page_scale.lock().expect("page scale") = 1.0;
+        }
         if self.nav.supersede_same_url(url) {
             let _ = self.call("Page.stopLoading", json!({}), self.browser.call_timeout);
         }
@@ -6113,8 +6118,6 @@ impl View {
             }
         }
         let image_changed = prev.image_mode() != next.image_mode();
-        let auto_popup_changed = prev.java_script_can_open_windows_automatically
-            != next.java_script_can_open_windows_automatically;
         let file_iframe_changed = prev.file_iframe_access_allowed()
             != next.file_iframe_access_allowed();
         let cookie_changed = accept_third_party
@@ -6203,7 +6206,7 @@ impl View {
             *self.viewport_options.lock().expect("viewport options") = viewport;
         }
         let reset_zoom = support_zoom_changed && !next.support_zoom;
-        if popup_changed || auto_popup_changed {
+        if popup_changed {
             if let Some(id) = prev.popup_block_script.as_deref() {
                 let _ = self.call(
                     "Page.removeScriptToEvaluateOnNewDocument",
@@ -6212,17 +6215,10 @@ impl View {
                 );
                 next.popup_block_script = None;
             }
-            let block_source = if !next.support_multiple_windows {
-                Some(POPUP_BLOCK_SOURCE)
-            } else if !next.java_script_can_open_windows_automatically {
-                Some(AUTO_POPUP_BLOCK_SOURCE)
-            } else {
-                None
-            };
-            if let Some(source) = block_source {
+            if !next.support_multiple_windows {
                 let res = self.call(
                     "Page.addScriptToEvaluateOnNewDocument",
-                    json!({"runImmediately": true, "source": source}),
+                    json!({"runImmediately": true, "source": POPUP_BLOCK_SOURCE}),
                     self.browser.call_timeout,
                 )?;
                 next.popup_block_script = res["identifier"].as_str().map(str::to_string);
@@ -6230,11 +6226,6 @@ impl View {
                 let _ = self.call(
                     "Runtime.evaluate",
                     json!({"expression": POPUP_RESTORE_SOURCE}),
-                    self.browser.call_timeout,
-                );
-                let _ = self.call(
-                    "Runtime.evaluate",
-                    json!({"expression": AUTO_POPUP_RESTORE_SOURCE}),
                     self.browser.call_timeout,
                 );
             }

@@ -2927,7 +2927,7 @@ impl Conn {
             "frameId": frame_id, "isForMainFrame": is_main_frame,
             "hasGesture": has_gesture, "isRedirect": is_redirect,
         });
-        if is_local_loopback_url(&url) {
+        if view.intercepts_loopback() && is_local_loopback_url(&url) {
             params["postData"] = json!(post_data.as_deref().unwrap_or(""));
         }
         let answer = self.host_request("req.intercept", params);

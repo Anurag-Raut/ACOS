@@ -671,7 +671,6 @@ fn spawn_root_router(
                     "autoAttach": true,
                     "waitForDebuggerOnStart": true,
                     "flatten": true,
-                    "filter": [{"type": "page"}, {"type": "shared_worker"}],
                 }),
                 None,
                 browser.call_timeout,

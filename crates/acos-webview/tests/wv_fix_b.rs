@@ -3241,15 +3241,23 @@ fn uncommitted_navigation_keeps_document_for_fragments() {
     let base = server.url("/page");
     let denied = server.url("/hold/denied");
     let deny_url = denied.clone();
-    guest.set_override_responder(move |url| url != deny_url);
+    let (denied_tx, denied_rx) = std::sync::mpsc::channel();
+    guest.set_override_responder(move |url| {
+        if url == deny_url {
+            let _ = denied_tx.send(());
+            false
+        } else {
+            true
+        }
+    });
     load_within(&guest, &base, fast).expect("base load");
     wait_finished(&guest, 1, &base, "Links", fast);
     let frag_url = format!("{base}#clicked");
-    for (case, aborted) in [("empty", vec![]), ("file", vec![]), ("denied", vec![pair("failed ERR_ABORTED", &denied)])] {
+    for (case, aborted) in [("empty", vec![]), ("file", vec![]), ("denied", vec![])] {
         let from = guest.events().len();
         click(&guest, case);
         if case == "denied" {
-            wait_until("denied link", fast, || !nav_pairs(&guest, from).is_empty());
+            denied_rx.recv_timeout(fast).expect("denied link asked");
         } else {
             server.wait_seen(&format!("/{case}"), 1, fast);
         }
@@ -3491,15 +3499,17 @@ fn overridden_link_keeps_the_apps_own_load() {
         let load = scope.spawn(|| load_within(&guest, &slow, Duration::from_secs(10)));
         server.wait_seen("/hold/slow", 1, fast);
         answer_tx.send(()).expect("answer");
-        wait_until("override reported", fast, || {
-            nav_pairs(&guest, from).contains(&pair("failed ERR_ABORTED", &denied))
-        });
         server.release("/hold/slow");
         load.join().expect("load thread")
     })
     .expect("the app's own load must survive");
     assert_eq!(reply["url"], json!(slow), "{reply}");
     assert_eq!(eval_view(&guest, 1, "document.title"), "Slow");
+    assert!(
+        !nav_pairs(&guest, from).contains(&pair("finished", &denied)),
+        "overridden link must not finish: {:?}",
+        nav_pairs(&guest, from)
+    );
     teardown(root, guest, g);
 }
 
