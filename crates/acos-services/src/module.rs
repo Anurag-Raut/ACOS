@@ -3154,6 +3154,7 @@ impl RegistryState {
                 "system.permissions": "auto-attached at launch as real when the APK manifest declares a dangerous permission (including an app-declared dangerous permission) and no services spec names system.permissions; an explicit spec (including off) always wins; an auto-attached spec whose system APK is missing is skipped as off and reported via auto",
                 "webview": "auto-attached at launch as real when the APK manifest declares feature android.software.webview or its DEX references android.webkit.WebView/WebViewClient/WebChromeClient/WebSettings and no services spec names webview; an explicit spec (including off) always wins; an auto-attached spec whose system APK is missing is skipped as off and reported via auto (an explicit real spec still refuses with SYSTEM_APK_MISSING)",
                 "accessibility": "auto-attached at launch as real with config introspection:true when the APK bundles lib/x86_64/libflutter.so (Flutter semantics) and no services spec names accessibility; an explicit spec (including off) always wins; an auto-attached spec whose system APK is missing is skipped as off and reported via auto",
+                "location": "auto-attached at launch as scripted when the APK manifest declares android.permission.ACCESS_MOCK_LOCATION or its DEX references a LocationManager test-provider method (addTestProvider, removeTestProvider, setTestProviderLocation, setTestProviderEnabled) and no services spec names location; an explicit spec (including off) always wins",
                 "media.session": "auto-attached as scripted on the first valid ISessionManager.createSession transaction when the module is off and no explicit services spec or manual attach/detach names it; malformed or unrelated calls leave it off; the one-shot attach reports auto: first media.session transaction on success and never claims playback",
                 "media.playback": "auto-attached as real on the first call that needs audio output, focus, a codec, an extractor or a media player when the module is off and no explicit services spec or manual detach names it; volume keys, stream volume, audio mode and capture policy never attach it; the attach reports auto: first media.playback transaction, a null audio sink records PCM and no speaker is claimed; codecs load inside the app only when the app uses one; an explicit off always wins",
                 "net.wifi": "auto-attached as scripted on the first wifi or servicediscovery service lookup when the module is off and no explicit services spec or manual attach/detach names it; the attach publishes android.hardware.wifi before the binder is returned and reports auto: first wifi service lookup with fidelity_label net.wifi:simulated(first-use); an explicit off always wins",
@@ -3197,7 +3198,11 @@ impl RegistryState {
              the manifest declares `android.software.webview` or its DEX references \
              `android.webkit.WebView`, `accessibility` (`real`, `config: \
              {introspection: true}`) when the APK bundles `lib/x86_64/libflutter.so` \
-             (Flutter semantics), `system.settings` (`real`) when the DEX names a \
+             (Flutter semantics), `location` (`scripted`) when the manifest declares \
+             `android.permission.ACCESS_MOCK_LOCATION` or the DEX references a \
+             `LocationManager` test-provider method (`addTestProvider`, \
+             `removeTestProvider`, `setTestProviderLocation`, \
+             `setTestProviderEnabled`), `system.settings` (`real`) when the DEX names a \
              handled `android.settings.*` action, `system.wallpaper` (`real`) when \
              the manifest declares `android.software.live_wallpaper` or its DEX \
              references live wallpaper APIs, `system.media-projection` (`real`) when \
