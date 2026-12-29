@@ -612,7 +612,7 @@ public class MainActivity extends Activity {
             int rowStride = plane.getRowStride();
             int pixelStride = plane.getPixelStride();
             int x = w / 2;
-            int y = h / 2;
+            int y = h * 7 / 8;
             int off = y * rowStride + x * pixelStride;
             String px = "out-of-range";
             if (off >= 0 && off + 3 < buf.limit()) {
