@@ -852,6 +852,42 @@ pub fn schedule_transaction_request(transaction: &Parcelable) -> Result<Parcel> 
     )
 }
 
+#[must_use]
+pub fn configuration_change_item(ui_mode: i32) -> Parcelable {
+    Parcelable::ordered(
+        "android.app.servertransaction.ConfigurationChangeItem",
+        vec![
+            Value::TypedObject(process_configuration_with_ui_mode(ui_mode)),
+            Value::Int(0),
+        ],
+    )
+}
+
+pub fn configuration_change_delivery(
+    app_thread: BinderId,
+    ui_mode: i32,
+) -> Result<crate::host::PendingDelivery> {
+    let info = acos_aidl::lookup_by_name("android.app.IApplicationThread", "scheduleTransaction")
+        .ok_or_else(|| ServiceError::UnsupportedAndroidApi {
+        interface: "android.app.IApplicationThread".into(),
+        code: 0,
+        method: "scheduleTransaction".into(),
+    })?;
+    let tx = client_transaction(None, None, vec![configuration_change_item(ui_mode)]);
+    let data = crate::codec::build_request(
+        "android.app.IApplicationThread",
+        &info,
+        &[Value::TypedObject(tx)],
+    )?;
+    Ok(crate::host::PendingDelivery {
+        target: app_thread,
+        interface: "android.app.IApplicationThread".into(),
+        code: info.code,
+        method: "scheduleTransaction".into(),
+        data,
+    })
+}
+
 impl AtmsState {
     /// MPROC7: encode the launch recorded for `package` for its **running**
     /// process, adopting a host-minted activity token.

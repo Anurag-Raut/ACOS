@@ -333,6 +333,7 @@ fn serve_inner(
     }
     let mut outcome = ServeOutcome::default();
     let mut conns: Vec<Conn> = Vec::new();
+    let mut delayed_replies: Vec<(std::time::Instant, u32, Frame)> = Vec::new();
     let mut active_listeners: Vec<ListenerEntry> = Vec::new();
     // The listener is closed by the caller (it owns the fd); a `close` here
     // would be a use-after-close for the accept loop below.
@@ -430,12 +431,15 @@ fn serve_inner(
         // launcher stops the session. With nothing queued the wait is
         // **unbounded** (REL3I3): an idle session has zero wakeups, instead of
         // the fixed poll tick that used to be its only drain.
-        let timeout = match peer.next_timed_deadline() {
+        let earliest_delayed = delayed_replies.iter().map(|(due, _, _)| *due).min();
+        let next_deadline = match (peer.next_timed_deadline(), earliest_delayed) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let timeout = match next_deadline {
             None => -1,
             Some(deadline) => {
                 let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                // Round **up**: waking 1 ms early ticks before the deadline and
-                // then sleeps again, which is the poll the deadline replaces.
                 let ms = remaining.as_micros().saturating_add(999) / 1000;
                 i32::try_from(ms).unwrap_or(i32::MAX)
             }
@@ -450,6 +454,32 @@ fn serve_inner(
                 unsafe { libc::close(c.fd) };
             }
             return Err(e);
+        }
+        if !delayed_replies.is_empty() {
+            let now = std::time::Instant::now();
+            let mut ready = Vec::new();
+            let mut keep = Vec::new();
+            for item in delayed_replies.drain(..) {
+                if item.0 <= now {
+                    ready.push((item.1, item.2));
+                } else {
+                    keep.push(item);
+                }
+            }
+            delayed_replies = keep;
+            if !ready.is_empty() {
+                let mut dummy_index = 0usize;
+                deliver_outs(
+                    peer,
+                    &mut conns,
+                    &mut fds,
+                    base,
+                    &mut dummy_index,
+                    ready,
+                    &mut outcome,
+                    dbg,
+                );
+            }
         }
         if fds[mounts_index].revents & libc::POLLIN != 0 {
             if let Some(mounts) = peer.shared_mounts() {
@@ -778,16 +808,43 @@ fn serve_inner(
             if dbg {
                 eprintln!("peer-trace: process {tag}: handle -> {} frames", outs.len());
             }
-            deliver_outs(
-                peer,
-                &mut conns,
-                &mut fds,
-                base,
-                &mut index,
-                outs,
-                &mut outcome,
-                dbg,
-            );
+            let has_config_change = outs.iter().any(|(_, f)| {
+                f.ty == crate::protocol::F_TXN
+                    && f.code == 54
+                    && f.data
+                        .windows(b"C\0o\0n\0f\0i\0g\0u\0r\0a\0t\0i\0o\0n\0C\0h\0a\0n\0g\0e\0I\0t\0e\0m\0".len())
+                        .any(|w| w == b"C\0o\0n\0f\0i\0g\0u\0r\0a\0t\0i\0o\0n\0C\0h\0a\0n\0g\0e\0I\0t\0e\0m\0")
+            });
+            if has_config_change && outs.iter().any(|(_, f)| f.ty == crate::protocol::F_RSP) {
+                let (replies, deliveries): (Vec<_>, Vec<_>) = outs
+                    .into_iter()
+                    .partition(|(_, f)| f.ty == crate::protocol::F_RSP);
+                deliver_outs(
+                    peer,
+                    &mut conns,
+                    &mut fds,
+                    base,
+                    &mut index,
+                    deliveries,
+                    &mut outcome,
+                    dbg,
+                );
+                let due = std::time::Instant::now() + std::time::Duration::from_millis(20);
+                for (rtag, rframe) in replies {
+                    delayed_replies.push((due, rtag, rframe));
+                }
+            } else {
+                deliver_outs(
+                    peer,
+                    &mut conns,
+                    &mut fds,
+                    base,
+                    &mut index,
+                    outs,
+                    &mut outcome,
+                    dbg,
+                );
+            }
             let _ = std::io::stderr().flush();
         }
     }

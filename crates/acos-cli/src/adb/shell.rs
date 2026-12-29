@@ -500,7 +500,10 @@ fn cmd(shell: &mut Shell<'_>, args: &[&str]) -> Output {
         ["appops", rest @ ..] => appops(shell, rest),
         ["deviceidle", rest @ ..] => deviceidle(shell, rest),
         ["input", rest @ ..] => input(shell, rest),
-        ["uimode", "night", rest @ ..] => night_mode(shell, rest),
+        ["uimode", rest @ ..] => uimode(shell, rest),
+        ["power", "set-mode", mode] if matches!(*mode, "0" | "1") => {
+            settings(shell, &["put", "global", "low_power", mode])
+        }
         ["battery", rest @ ..] => battery(shell, rest),
         ["thermalservice", rest @ ..] => thermalservice(shell, rest),
         ["device_config", rest @ ..] => device_config(shell, rest),
@@ -1019,39 +1022,30 @@ fn appops(shell: &mut Shell<'_>, args: &[&str]) -> Output {
     }
 }
 
-fn night_mode(shell: &mut Shell<'_>, args: &[&str]) -> Output {
+fn uimode(shell: &mut Shell<'_>, args: &[&str]) -> Output {
     if args.is_empty() {
-        let id = shell.session_id();
-        return match shell
-            .engine
-            .service_op(&id, json!({"op": "shell_uimode_night"}))
-        {
-            Ok(reply) if reply.get("ok").and_then(serde_json::Value::as_bool) != Some(false) => {
-                let value = reply
-                    .get("value")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("no");
-                Output::ok(format!("Night mode: {value}\n"))
-            }
-            Ok(reply) => Output::fail(
-                reply
-                    .get("error")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("command failed"),
-            ),
-            Err(error) => Output::fail(error),
-        };
+        return unsupported("cmd uimode", args);
     }
-    let (label, theme) = match args {
-        ["yes"] => ("yes", "dark"),
-        ["no"] => ("no", "light"),
-        _ => return unsupported("cmd uimode night", args),
-    };
-    shell
+    let id = shell.session_id();
+    match shell
         .engine
-        .ctl(&shell.session_id(), "ui", "set_theme", json!({"theme": theme}))
-        .map(|_| Output::ok(format!("Night mode: {label}\n")))
-        .into()
+        .service_op(&id, json!({"op": "shell_uimode", "args": args}))
+    {
+        Ok(reply) if reply.get("ok").and_then(serde_json::Value::as_bool) != Some(false) => {
+            let value = reply
+                .get("value")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            Output::ok(value.to_string())
+        }
+        Ok(reply) => Output::fail(
+            reply
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("command failed"),
+        ),
+        Err(error) => Output::fail(error),
+    }
 }
 
 fn pidof(shell: &mut Shell<'_>, args: &[&str]) -> Output {

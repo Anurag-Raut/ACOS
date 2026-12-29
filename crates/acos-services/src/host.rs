@@ -818,6 +818,7 @@ pub struct ServiceHost {
     /// The `IStatusBarService` state, so a module can install the system-UI
     /// action behind `expandNotificationsPanel`.
     statusbar: Option<std::sync::Arc<std::sync::Mutex<crate::declared::StatusBarState>>>,
+    uimode: Option<std::sync::Arc<std::sync::Mutex<crate::declared::UiModeState>>>,
     /// The accessibility module's state, when a session installed it. The
     /// dispatcher needs it for the two system -> app steps that are not an
     /// `IAccessibilityManager` call: capturing the app thread from
@@ -1260,6 +1261,7 @@ impl ServiceHost {
             constructions: 0,
             notification: None,
             statusbar: None,
+            uimode: None,
             a11y: None,
             account: None,
             connectivity: None,
@@ -3552,6 +3554,13 @@ impl ServiceHost {
         self.statusbar.as_ref().map(std::sync::Arc::clone)
     }
 
+    pub fn set_uimode_state(
+        &mut self,
+        state: std::sync::Arc<std::sync::Mutex<crate::declared::UiModeState>>,
+    ) {
+        self.uimode = Some(state);
+    }
+
     /// Publish the session's `PendingIntent` delivery path (called by
     /// [`crate::registry::install`]).
     pub fn set_pending_intent_fire(&mut self, fire: FireSender) {
@@ -4860,6 +4869,178 @@ impl ServiceHost {
         })
     }
 
+    pub fn shell_uimode(&mut self, request: &serde_json::Value) -> Result<String> {
+        let args: Vec<&str> = request
+            .get("args")
+            .and_then(serde_json::Value::as_array)
+            .map(|a| a.iter().filter_map(serde_json::Value::as_str).collect())
+            .unwrap_or_default();
+        let Some(uimode) = self.uimode.clone() else {
+            return Err(ServiceError::Internal("no uimode state".into()));
+        };
+        let settings = self.settings();
+        let persist = |st: &crate::declared::UiModeState| {
+            if st.car_mode_enabled {
+                return;
+            }
+            if let Some(settings) = &settings {
+                let mut s = settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                s.put(
+                    crate::provider::Namespace::Secure,
+                    "ui_night_mode",
+                    &st.night_mode.to_string(),
+                );
+                s.put(
+                    crate::provider::Namespace::Secure,
+                    "ui_night_mode_custom_type",
+                    &st.custom_night_mode_type.to_string(),
+                );
+                s.put(
+                    crate::provider::Namespace::Secure,
+                    "dark_theme_custom_start_time",
+                    &st.custom_start_us.to_string(),
+                );
+                s.put(
+                    crate::provider::Namespace::Secure,
+                    "dark_theme_custom_end_time",
+                    &st.custom_end_us.to_string(),
+                );
+            }
+        };
+        let (out, changed_ui_mode) = match args.as_slice() {
+            ["night"] => {
+                let st = uimode.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let label = match st.night_mode {
+                    crate::declared::MODE_NIGHT_YES => "yes",
+                    crate::declared::MODE_NIGHT_AUTO => "auto",
+                    crate::declared::MODE_NIGHT_CUSTOM => {
+                        if st.custom_night_mode_type == crate::declared::MODE_NIGHT_CUSTOM_TYPE_BEDTIME {
+                            "custom_bedtime"
+                        } else {
+                            "custom_schedule"
+                        }
+                    }
+                    _ => "no",
+                };
+                (format!("Night mode: {label}\n"), None)
+            }
+            ["night", val] => {
+                let (mode, custom_type, label) = match *val {
+                    "yes" => (
+                        crate::declared::MODE_NIGHT_YES,
+                        crate::declared::MODE_NIGHT_CUSTOM_TYPE_UNKNOWN,
+                        "yes",
+                    ),
+                    "no" => (
+                        crate::declared::MODE_NIGHT_NO,
+                        crate::declared::MODE_NIGHT_CUSTOM_TYPE_UNKNOWN,
+                        "no",
+                    ),
+                    "auto" => (
+                        crate::declared::MODE_NIGHT_AUTO,
+                        crate::declared::MODE_NIGHT_CUSTOM_TYPE_UNKNOWN,
+                        "auto",
+                    ),
+                    "custom_schedule" => (
+                        crate::declared::MODE_NIGHT_CUSTOM,
+                        crate::declared::MODE_NIGHT_CUSTOM_TYPE_SCHEDULE,
+                        "custom_schedule",
+                    ),
+                    "custom_bedtime" => (
+                        crate::declared::MODE_NIGHT_CUSTOM,
+                        crate::declared::MODE_NIGHT_CUSTOM_TYPE_BEDTIME,
+                        "custom_bedtime",
+                    ),
+                    other => {
+                        return Err(ServiceError::BadRequest {
+                            interface: "uimode".into(),
+                            method: "night".into(),
+                            detail: format!("unknown night mode: {other}"),
+                        });
+                    }
+                };
+                let mut st = uimode.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                st.set_night_mode(mode);
+                st.custom_night_mode_type = custom_type;
+                persist(&st);
+                let ui_mode = st.ui_mode();
+                (format!("Night mode: {label}\n"), Some(ui_mode))
+            }
+            ["time", which @ ("start" | "end"), raw] => {
+                let parts: Vec<&str> = raw.split(':').collect();
+                let (h, m, s) = match parts.as_slice() {
+                    [h, m] => (h.parse::<i64>().ok(), m.parse::<i64>().ok(), Some(0i64)),
+                    [h, m, s] => (h.parse::<i64>().ok(), m.parse::<i64>().ok(), s.parse::<i64>().ok()),
+                    _ => (None, None, None),
+                };
+                let (Some(h), Some(m), Some(s)) = (h, m, s) else {
+                    return Err(ServiceError::BadRequest {
+                        interface: "uimode".into(),
+                        method: "time".into(),
+                        detail: format!("bad time: {raw}"),
+                    });
+                };
+                let us = (h * 3600 + m * 60 + s) * 1_000_000;
+                let mut st = uimode.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if *which == "start" {
+                    st.custom_start_us = us;
+                } else {
+                    st.custom_end_us = us;
+                }
+                persist(&st);
+                (format!("Night mode custom {which} time: {raw}\n"), None)
+            }
+            ["car"] => {
+                let st = uimode.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let label = if st.car_mode_enabled { "yes" } else { "no" };
+                (format!("Car mode: {label}\n"), None)
+            }
+            ["car", val @ ("yes" | "no")] => {
+                let mut st = uimode.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if *val == "yes" {
+                    st.car_mode_priorities.entry(0).or_insert_with(String::new);
+                } else {
+                    st.car_mode_priorities.remove(&0);
+                }
+                st.car_mode_enabled = !st.car_mode_priorities.is_empty();
+                let mode = st.night_mode;
+                st.set_night_mode(mode);
+                (format!("Car mode: {val}\n"), Some(st.ui_mode()))
+            }
+            _ => {
+                return Err(ServiceError::BadRequest {
+                    interface: "uimode".into(),
+                    method: "shell".into(),
+                    detail: format!("unsupported uimode args: {args:?}"),
+                });
+            }
+        };
+        if let Some(ui_mode) = changed_ui_mode {
+            let threads: Vec<u64> = self
+                .atms
+                .as_ref()
+                .and_then(|state| state.lock().ok())
+                .map(|state| {
+                    state
+                        .processes
+                        .iter()
+                        .filter_map(|p| p.app_thread)
+                        .filter(|&t| t != 0)
+                        .collect()
+                })
+                .unwrap_or_default();
+            for thread in threads {
+                if let Ok(delivery) = crate::client_transaction::configuration_change_delivery(
+                    BinderId(thread),
+                    ui_mode,
+                ) {
+                    self.deliveries.push(delivery);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// `settings get|put|delete|list` on the session's settings provider state.
     /// `Ok(None)` is an unset key. A put bumps the generation the framework's
     /// settings cache checks; content observers are not notified.
@@ -4987,7 +5168,7 @@ impl ServiceHost {
         let Some(settings) = self.settings() else {
             return Vec::new();
         };
-        let (mut deliveries, core) = {
+        let (mut deliveries, core, uimode_deliveries, power_ui_mode) = {
             let mut state = settings
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -5003,8 +5184,39 @@ impl ServiceHost {
             let core = state
                 .take_core_settings_dirty()
                 .then(|| Self::core_settings_bundle(&state));
-            (deliveries, core)
+            let mut uimode_deliveries = Vec::new();
+            let mut power_ui_mode = None;
+            if let Some(uimode) = &self.uimode {
+                let mut ui = uimode.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                uimode_deliveries = ui.sync_contrast_deliveries(&state);
+                power_ui_mode = ui.sync_power_save(&state);
+            }
+            (deliveries, core, uimode_deliveries, power_ui_mode)
         };
+        deliveries.extend(uimode_deliveries);
+        if let Some(ui_mode) = power_ui_mode {
+            let threads: Vec<u64> = self
+                .atms
+                .as_ref()
+                .and_then(|state| state.lock().ok())
+                .map(|state| {
+                    state
+                        .processes
+                        .iter()
+                        .filter_map(|p| p.app_thread)
+                        .filter(|&t| t != 0)
+                        .collect()
+                })
+                .unwrap_or_default();
+            for thread in threads {
+                if let Ok(delivery) = crate::client_transaction::configuration_change_delivery(
+                    BinderId(thread),
+                    ui_mode,
+                ) {
+                    deliveries.push(delivery);
+                }
+            }
+        }
         if let Some(bundle) = core {
             let threads: Vec<u64> = self
                 .atms
@@ -5021,7 +5233,7 @@ impl ServiceHost {
                 .unwrap_or_default();
             for thread in threads {
                 let mut data = Parcel::new();
-                data.write_interface_token("android.app.IApplicationThread");
+                let _ = data.write_interface_token("android.app.IApplicationThread");
                 data.write_int32(1);
                 let _ = crate::parcelable::write_bundle(&mut data, Some(&bundle));
                 deliveries.push(PendingDelivery {
