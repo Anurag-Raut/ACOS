@@ -1051,6 +1051,7 @@ pub struct PackageRecord {
     pub disabled: std::collections::BTreeSet<String>,
     /// Component class name -> declaring split name for split-APK components.
     pub component_splits: std::collections::BTreeMap<String, String>,
+    pub component_attribution_tags: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 impl PackageRecord {
@@ -1058,6 +1059,7 @@ impl PackageRecord {
     #[must_use]
     pub fn from_manifest(manifest: &acos_apk::manifest::Manifest, uid: i32) -> Self {
         let mut component_splits = std::collections::BTreeMap::new();
+        let mut component_attribution_tags = std::collections::BTreeMap::new();
         for c in manifest
             .activities
             .iter()
@@ -1065,11 +1067,12 @@ impl PackageRecord {
             .chain(&manifest.receivers)
             .chain(&manifest.providers)
         {
+            let fq = acos_apk::manifest::fq_name(&manifest.package, &c.name);
             if let Some(split_name) = &c.split_name {
-                component_splits.insert(
-                    acos_apk::manifest::fq_name(&manifest.package, &c.name),
-                    split_name.clone(),
-                );
+                component_splits.insert(fq.clone(), split_name.clone());
+            }
+            if let Some(tags) = &c.attribution_tags {
+                component_attribution_tags.insert(fq, tags.clone());
             }
         }
         Self {
@@ -1105,6 +1108,7 @@ impl PackageRecord {
                 .map(|c| acos_apk::manifest::fq_name(&manifest.package, &c.name))
                 .collect(),
             component_splits,
+            component_attribution_tags,
         }
     }
 
@@ -1138,6 +1142,9 @@ impl PackageRecord {
             let dc = DeclaredComponent::from_apk(&self.package, c);
             if let Some(split_name) = c.split_name.as_ref().or(manifest.split.as_ref()) {
                 self.component_splits.insert(dc.class.clone(), split_name.clone());
+            }
+            if let Some(tags) = &c.attribution_tags {
+                self.component_attribution_tags.insert(dc.class.clone(), tags.clone());
             }
             if c.enabled == Some(false) {
                 self.disabled.insert(dc.class.clone());
@@ -3824,7 +3831,10 @@ impl AmsState {
                 message: format!("Permission Denial: registerReceiver from isolated uid {uid}"),
             });
         }
-        if !caller_is_system(uid) && package != "android" && !self.package_matches_uid(package, uid)
+        if !receiver_is_null
+            && !caller_is_system(uid)
+            && package != "android"
+            && !self.package_matches_uid(package, uid)
         {
             return Err(ServiceError::Android {
                 code: crate::exception::EX_SECURITY,
@@ -9242,6 +9252,7 @@ fn provider_holder_parcelable(provider: &ProviderRecord) -> Parcelable {
         grant_uri_permissions: false,
         init_order: provider.init_order,
         meta_data: Vec::new(),
+        attribution_tags: None,
     }
     .to_parcelable(&app);
     // `ContentProviderHolder.writeToParcel` (API 34).

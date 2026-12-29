@@ -556,6 +556,7 @@ pub fn synthetic_manifest() -> acos_apk::manifest::Manifest {
             task_affinity: None,
             parent_activity_name: None,
             split_name: None,
+            attribution_tags: None,
         }],
         receivers: Vec::new(),
         providers: Vec::new(),

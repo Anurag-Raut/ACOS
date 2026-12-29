@@ -661,6 +661,7 @@ pub struct ActivityDeclaration {
     pub target_activity: Option<String>,
     /// `ComponentInfo.splitName` when declared in a split APK.
     pub split_name: Option<String>,
+    pub attribution_tags: Option<Vec<String>>,
     /// `ActivityInfo.lockTaskLaunchMode` (`LOCK_TASK_LAUNCH_MODE_*`).
     pub lock_task_launch_mode: i32,
 }
@@ -675,6 +676,7 @@ impl Default for ActivityDeclaration {
             task_affinity: None,
             target_activity: None,
             split_name: None,
+            attribution_tags: None,
             lock_task_launch_mode: 0,
         }
     }
@@ -707,6 +709,7 @@ impl ActivityDeclaration {
             task_affinity: (!affinity.is_empty()).then_some(affinity),
             target_activity: component.target_activity.clone(),
             split_name: component.split_name.clone().or_else(|| manifest.split.clone()),
+            attribution_tags: component.attribution_tags.clone(),
             lock_task_launch_mode: component.lock_task_mode.unwrap_or(0),
         }
     }
@@ -743,7 +746,12 @@ impl ActivityInfo {
                 Value::Parcelable(app.to_parcelable_with_flags(flags)), // ComponentInfo.applicationInfo
                 Value::Str8(Some(self.package_name.clone())),
                 Value::Str8(self.declared.split_name.clone()),
-                Value::StringArray(None),
+                Value::StringArray(
+                    self.declared
+                        .attribution_tags
+                        .as_ref()
+                        .map(|tags| tags.iter().cloned().map(Some).collect()),
+                ),
                 Value::Int(0),                                          // descriptionRes
                 Value::Int(i32::from(enabled)),                         // enabled
                 Value::Int(i32::from(self.exported)),
@@ -815,6 +823,7 @@ pub struct ProviderInfo {
     pub init_order: i32,
     /// `<provider>` `<meta-data>` (`Component.metaData`); see [`GET_META_DATA`].
     pub meta_data: Vec<MetaDataEntry>,
+    pub attribution_tags: Option<Vec<String>>,
 }
 
 impl ProviderInfo {
@@ -854,7 +863,11 @@ impl ProviderInfo {
                 Value::Parcelable(app.to_parcelable_with_flags(flags)), // ComponentInfo.applicationInfo
                 Value::Str8(Some(self.process_name.clone())),
                 Value::Str8(split_name.map(str::to_string)),
-                Value::StringArray(None), // attributionTags
+                Value::StringArray(
+                    self.attribution_tags
+                        .as_ref()
+                        .map(|tags| tags.iter().cloned().map(Some).collect()),
+                ),
                 Value::Int(0),            // descriptionRes
                 Value::Int(1),
                 Value::Int(i32::from(self.exported)),
@@ -895,6 +908,7 @@ impl ProviderInfo {
             grant_uri_permissions: f.get(20)?.as_int()? != 0,
             init_order: f.get(25)?.as_int()?,
             meta_data: Vec::new(),
+            attribution_tags: None,
         })
     }
 
@@ -927,6 +941,7 @@ pub struct ServiceInfo {
     pub foreground_service_type: i32,
     /// `<service>` `<meta-data>` (`Component.metaData`); see [`GET_META_DATA`].
     pub meta_data: Vec<MetaDataEntry>,
+    pub attribution_tags: Option<Vec<String>>,
 }
 
 impl ServiceInfo {
@@ -973,7 +988,11 @@ impl ServiceInfo {
                 Value::Parcelable(app.to_parcelable_with_flags(flags)),
                 Value::Str8(Some(self.process_name.clone())),
                 Value::Str8(split_name.map(str::to_string)),
-                Value::StringArray(None), // attributionTags
+                Value::StringArray(
+                    self.attribution_tags
+                        .as_ref()
+                        .map(|tags| tags.iter().cloned().map(Some).collect()),
+                ),
                 Value::Int(0),            // descriptionRes
                 Value::Int(i32::from(enabled)),
                 Value::Int(i32::from(self.exported)),
@@ -1000,6 +1019,7 @@ impl ServiceInfo {
             flags: f.get(18)?.as_int()?,
             foreground_service_type: f.get(19)?.as_int()?,
             meta_data: Vec::new(),
+            attribution_tags: None,
         })
     }
 
@@ -2482,6 +2502,7 @@ impl InstalledPackage {
                     grant_uri_permissions: c.grant_uri_permissions.unwrap_or(false),
                     init_order: c.init_order.unwrap_or(0),
                     meta_data: c.meta_data.clone(),
+                    attribution_tags: c.attribution_tags.clone(),
                 });
             }
         }
@@ -2507,6 +2528,7 @@ impl InstalledPackage {
                     },
                     foreground_service_type: c.foreground_service_type.unwrap_or(0),
                     meta_data: c.meta_data.clone(),
+                    attribution_tags: c.attribution_tags.clone(),
                 }
             })
             .collect();
@@ -2623,6 +2645,7 @@ impl InstalledPackage {
                     },
                     foreground_service_type: c.foreground_service_type.unwrap_or(0),
                     meta_data: c.meta_data.clone(),
+                    attribution_tags: c.attribution_tags.clone(),
                 }
             })
             .collect();
@@ -5710,6 +5733,11 @@ impl ServiceObject for PmsService {
                         return None;
                     }
                     let split = r.manifest.component_splits.get(&declared.class).cloned();
+                    let attribution_tags = r
+                        .manifest
+                        .component_attribution_tags
+                        .get(&declared.class)
+                        .cloned();
                     let info = ActivityInfo {
                         name: declared.class.clone(),
                         package_name: declared.package.clone(),
@@ -5717,6 +5745,7 @@ impl ServiceObject for PmsService {
                         document_launch_mode: 0,
                         declared: ActivityDeclaration {
                             split_name: split,
+                            attribution_tags,
                             ..Default::default()
                         },
                         max_recents: 0,
@@ -7154,6 +7183,7 @@ mod tests {
             grant_uri_permissions: false,
             init_order: 0,
             meta_data: Vec::new(),
+            attribution_tags: None,
         }
     }
 
@@ -7168,6 +7198,7 @@ mod tests {
             flags: 0,
             foreground_service_type: 0,
             meta_data: Vec::new(),
+            attribution_tags: None,
         }
     }
 
@@ -7576,6 +7607,7 @@ mod tests {
             flags: 0,
             foreground_service_type: 0,
             meta_data: Vec::new(),
+            attribution_tags: None,
         });
         assert!(pms.is_service_enabled(&pkg, &svc_class));
         pms.packages[0].app_enabled = false;
@@ -7609,6 +7641,7 @@ mod tests {
                 flags: 0,
                 foreground_service_type: 0,
                 meta_data: Vec::new(),
+                attribution_tags: None,
             },
             ServiceInfo {
                 name: format!("{pkg}.OtherService"),
@@ -7620,6 +7653,7 @@ mod tests {
                 flags: 0,
                 foreground_service_type: 0,
                 meta_data: Vec::new(),
+                attribution_tags: None,
             },
         ];
         state.primary_mut().manifest.services = vec![

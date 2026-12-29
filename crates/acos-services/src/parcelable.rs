@@ -1918,6 +1918,35 @@ pub static SPECS: &[ParcelableSpec] = &[
         fields: &[FieldOp::Bool, FieldOp::Int],
         verification: Verification::Full,
     },
+    ParcelableSpec {
+        class: "android.app.servertransaction.ConfigurationChangeItem",
+        fields: &[
+            FieldOp::Typed("android.content.res.Configuration"),
+            FieldOp::Int,
+        ],
+        verification: Verification::Full,
+    },
+    ParcelableSpec {
+        class: "android.view.KeyEvent",
+        fields: &[
+            FieldOp::Int,       // PARCEL_TOKEN_KEY_EVENT
+            FieldOp::Int,       // mId
+            FieldOp::Int,       // mDeviceId
+            FieldOp::Int,       // mSource
+            FieldOp::Int,       // mDisplayId
+            FieldOp::ByteArray, // mHmac
+            FieldOp::Int,       // mAction
+            FieldOp::Int,       // mKeyCode
+            FieldOp::Int,       // mRepeatCount
+            FieldOp::Int,       // mMetaState
+            FieldOp::Int,       // mScanCode
+            FieldOp::Int,       // mFlags
+            FieldOp::Long,      // mDownTime
+            FieldOp::Long,      // mEventTime
+            FieldOp::Str16,     // mCharacters
+        ],
+        verification: Verification::Full,
+    },
     //   ActivityResultItem: writeTypedList(mResultInfoList).
     ParcelableSpec {
         class: "android.app.servertransaction.ActivityResultItem",

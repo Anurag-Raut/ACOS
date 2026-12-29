@@ -61,6 +61,7 @@
             task_affinity: None,
             parent_activity_name: None,
             split_name: None,
+            attribution_tags: None,
         };
         let declared = DeclaredComponent::from_apk("pkg", &component);
         let suffix = &declared.filters[0].paths;
@@ -107,6 +108,7 @@
             task_affinity: None,
             parent_activity_name: None,
             split_name: None,
+            attribution_tags: None,
         };
         let exported =
             |e, n| DeclaredComponent::from_apk("pkg", &component(e, n)).exported;
@@ -188,6 +190,7 @@
             target_sdk: None,
             disabled: Default::default(),
             component_splits: Default::default(),
+            component_attribution_tags: Default::default(),
         });
         db
     }
@@ -1613,6 +1616,7 @@
             target_sdk: None,
             disabled: Default::default(),
             component_splits: Default::default(),
+            component_attribution_tags: Default::default(),
         });
         state.manifests = db;
 
@@ -1755,6 +1759,7 @@
             target_sdk: None,
             disabled: Default::default(),
             component_splits: Default::default(),
+            component_attribution_tags: Default::default(),
         });
         state.manifests = db;
 
@@ -2074,6 +2079,7 @@
             target_sdk: None,
             disabled: Default::default(),
             component_splits: Default::default(),
+            component_attribution_tags: Default::default(),
         });
         state.manifests = db;
         state.register_receiver(
@@ -2205,6 +2211,7 @@
             target_sdk: None,
             disabled: Default::default(),
             component_splits: Default::default(),
+            component_attribution_tags: Default::default(),
         });
         state
     }
@@ -2705,6 +2712,7 @@
             target_sdk: None,
             disabled: Default::default(),
             component_splits: Default::default(),
+            component_attribution_tags: Default::default(),
         });
         assert_eq!(
             manifest_state
@@ -2868,6 +2876,7 @@
             target_sdk: None,
             disabled: Default::default(),
             component_splits: Default::default(),
+            component_attribution_tags: Default::default(),
         });
         state.intent_senders.bind_nodes(vec![730]);
         acos_parcel::registry::push_calling_identity(10_120, 81);

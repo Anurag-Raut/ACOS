@@ -1351,8 +1351,8 @@ impl ServiceObject for PowerService {
                 vec![Value::Bool(matches!(level, 1 | 6 | 10))]
             }
             "isInteractive" | "isDisplayInteractive" => vec![Value::Bool(true)],
-            "isPowerSaveMode"
-            | "areAutoPowerSaveModesEnabled"
+            "isPowerSaveMode" => vec![Value::Bool(self.global_int("low_power", 0)? != 0)],
+            "areAutoPowerSaveModesEnabled"
             | "isDeviceIdleMode"
             | "isLightDeviceIdleMode"
             | "isLowPowerStandbySupported"
@@ -1378,7 +1378,16 @@ impl ServiceObject for PowerService {
             }
             "getLastShutdownReason" | "getLastSleepReason" => vec![Value::Int(0)],
             "getPowerSaveState" => vec![typed_null()],
-            "setPowerModeChecked" | "setPowerSaveModeEnabled" | "setAdaptivePowerSaveEnabled" => {
+            "setPowerSaveModeEnabled" => {
+                self.require_any_permission(
+                    "setPowerSaveModeEnabled",
+                    &[PERMISSION_DEVICE_POWER, PERMISSION_POWER_SAVER],
+                )?;
+                let mode = args.first().and_then(Value::as_bool).unwrap_or(false);
+                self.set_global_int("low_power", i32::from(mode))?;
+                vec![Value::Bool(true)]
+            }
+            "setPowerModeChecked" | "setAdaptivePowerSaveEnabled" => {
                 vec![Value::Bool(false)]
             }
             "setDynamicPowerSaveHint" => {

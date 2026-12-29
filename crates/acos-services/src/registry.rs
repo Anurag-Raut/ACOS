@@ -1006,10 +1006,19 @@ pub fn install_with_handles_and_insets(
         Box::new(crate::declared::UserService::new(Arc::clone(&users))) as Box<dyn ServiceObject>
     });
     let uimode_wms = Arc::clone(&wms_state);
+    let uimode_atms = Arc::clone(&atms);
+    let uimode_pms = Arc::clone(&pms_shared);
+    let uimode_perms = Arc::clone(&permissions);
+    let uimode_settings = Arc::clone(&settings);
+    host.set_uimode_state(Arc::clone(&uimode));
     host.register("uimode", "android.app.IUiModeManager", move |_w| {
         Box::new(
             crate::declared::UiModeService::new(Arc::clone(&uimode))
-                .with_wms(Arc::clone(&uimode_wms)),
+                .with_wms(Arc::clone(&uimode_wms))
+                .with_atms(Arc::clone(&uimode_atms))
+                .with_pms(Arc::clone(&uimode_pms))
+                .with_permissions(Arc::clone(&uimode_perms))
+                .with_settings(Arc::clone(&uimode_settings)),
         ) as Box<dyn ServiceObject>
     });
     // The runtime plays the system-UI role for toasts, so it needs the state.
@@ -1024,13 +1033,19 @@ pub fn install_with_handles_and_insets(
             ))) as Box<dyn ServiceObject>
         },
     );
+    let statusbar_perms = Arc::clone(&permissions);
+    let statusbar_pms = Arc::clone(&pms_shared);
+    let statusbar_atms = Arc::clone(&atms);
     host.register(
         "statusbar",
         "com.android.internal.statusbar.IStatusBarService",
         move |_w| {
-            Box::new(crate::declared::StatusBarService::new(Arc::clone(
-                &statusbar,
-            ))) as Box<dyn ServiceObject>
+            Box::new(
+                crate::declared::StatusBarService::new(Arc::clone(&statusbar))
+                    .with_permissions(Arc::clone(&statusbar_perms))
+                    .with_pms(Arc::clone(&statusbar_pms))
+                    .with_atms(Arc::clone(&statusbar_atms)),
+            ) as Box<dyn ServiceObject>
         },
     );
     host.register(

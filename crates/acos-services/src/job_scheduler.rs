@@ -726,6 +726,7 @@ mod tests {
                 flags: 0,
                 foreground_service_type: 0,
                 meta_data: Vec::new(),
+                attribution_tags: None,
             },
             ServiceInfo {
                 name: format!("{pkg_a}.NoPermJobService"),
@@ -737,6 +738,7 @@ mod tests {
                 flags: 0,
                 foreground_service_type: 0,
                 meta_data: Vec::new(),
+                attribution_tags: None,
             },
         ];
         pms.uid_packages = vec![(10001, pkg_a)];
@@ -759,6 +761,7 @@ mod tests {
             flags: 0,
             foreground_service_type: 0,
             meta_data: Vec::new(),
+            attribution_tags: None,
         }];
         pms.packages.push(other);
         pms.uid_packages.push((10002, "dev.acos.other".to_string()));

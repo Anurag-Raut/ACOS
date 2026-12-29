@@ -2587,13 +2587,23 @@ pub const MODE_NIGHT_NO: i32 = 1;
 pub const MODE_NIGHT_YES: i32 = 2;
 pub const MODE_NIGHT_CUSTOM: i32 = 3;
 pub const MODE_NIGHT_CUSTOM_TYPE_UNKNOWN: i32 = -1;
+pub const MODE_NIGHT_CUSTOM_TYPE_SCHEDULE: i32 = 0;
+pub const MODE_NIGHT_CUSTOM_TYPE_BEDTIME: i32 = 1;
 pub const MODE_ATTENTION_THEME_OVERLAY_OFF: i32 = 1000;
 pub const UI_MODE_TYPE_MASK: i32 = 0x0f;
 pub const UI_MODE_TYPE_NORMAL: i32 = 1;
+pub const UI_MODE_TYPE_CAR: i32 = 3;
 pub const UI_MODE_NIGHT_MASK: i32 = 0x30;
 pub const UI_MODE_NIGHT_UNDEFINED: i32 = 0x00;
 pub const UI_MODE_NIGHT_NO: i32 = 0x10;
 pub const UI_MODE_NIGHT_YES: i32 = 0x20;
+const DEFAULT_PRIORITY: i32 = 0;
+const DISABLE_CAR_MODE_ALL_PRIORITIES: i32 = 0x2;
+const PROJECTION_TYPE_NONE: i32 = 0;
+const PROJECTION_TYPE_AUTOMOTIVE: i32 = 1;
+const DEFAULT_CUSTOM_START_US: i64 = 22 * 3600 * 1_000_000;
+const DEFAULT_CUSTOM_END_US: i64 = 6 * 3600 * 1_000_000;
+const DAY_US: i64 = 86_400 * 1_000_000;
 
 #[must_use]
 pub const fn ui_mode_for_night_mode(night_mode: i32) -> i32 {
@@ -2609,6 +2619,20 @@ pub const fn ui_mode_for_night_mode(night_mode: i32) -> i32 {
 pub struct UiModeState {
     pub night_mode: i32,
     pub custom_night_mode_type: i32,
+    pub computed_night_mode: bool,
+    pub last_bedtime_requested_night_mode: bool,
+    pub override_night_mode_on: bool,
+    pub override_night_mode_off: bool,
+    pub custom_start_us: i64,
+    pub custom_end_us: i64,
+    pub car_mode_priorities: std::collections::BTreeMap<i32, String>,
+    pub car_mode_enabled: bool,
+    pub power_save: bool,
+    pub cur_ui_mode: i32,
+    pub projection_holders: std::collections::BTreeMap<i32, Vec<(String, BinderId)>>,
+    pub projection_listeners: Vec<(BinderId, i32)>,
+    pub contrast_callbacks: Vec<BinderId>,
+    pub last_contrast: Option<f32>,
     pub app_night_modes: std::collections::BTreeMap<u32, i32>,
     pub pending_app_ui_mode: Option<(u32, i32)>,
     pub mutations: Vec<String>,
@@ -2617,20 +2641,29 @@ pub struct UiModeState {
 impl UiModeState {
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            night_mode: MODE_NIGHT_NO,
-            custom_night_mode_type: MODE_NIGHT_CUSTOM_TYPE_UNKNOWN,
-            app_night_modes: std::collections::BTreeMap::new(),
-            pending_app_ui_mode: None,
-            mutations: Vec::new(),
-        }
+        Self::new_with_night_mode(MODE_NIGHT_NO)
     }
 
     #[must_use]
     pub fn new_with_night_mode(night_mode: i32) -> Self {
+        let computed = night_mode == MODE_NIGHT_YES;
         Self {
             night_mode,
             custom_night_mode_type: MODE_NIGHT_CUSTOM_TYPE_UNKNOWN,
+            computed_night_mode: computed,
+            last_bedtime_requested_night_mode: false,
+            override_night_mode_on: false,
+            override_night_mode_off: false,
+            custom_start_us: DEFAULT_CUSTOM_START_US,
+            custom_end_us: DEFAULT_CUSTOM_END_US,
+            car_mode_priorities: std::collections::BTreeMap::new(),
+            car_mode_enabled: false,
+            power_save: false,
+            cur_ui_mode: ui_mode_for_night_mode(night_mode),
+            projection_holders: std::collections::BTreeMap::new(),
+            projection_listeners: Vec::new(),
+            contrast_callbacks: Vec::new(),
+            last_contrast: None,
             app_night_modes: std::collections::BTreeMap::new(),
             pending_app_ui_mode: None,
             mutations: Vec::new(),
@@ -2639,11 +2672,69 @@ impl UiModeState {
 
     pub fn set_night_mode(&mut self, night_mode: i32) {
         self.night_mode = night_mode;
-        self.custom_night_mode_type = MODE_NIGHT_CUSTOM_TYPE_UNKNOWN;
+        self.custom_night_mode_type = if night_mode == MODE_NIGHT_CUSTOM {
+            MODE_NIGHT_CUSTOM_TYPE_SCHEDULE
+        } else {
+            MODE_NIGHT_CUSTOM_TYPE_UNKNOWN
+        };
+        self.override_night_mode_on = false;
+        self.override_night_mode_off = false;
+        self.recompute_ui_mode();
+    }
+
+    fn recompute_ui_mode(&mut self) -> bool {
+        let mode_type = if self.car_mode_enabled {
+            UI_MODE_TYPE_CAR
+        } else {
+            UI_MODE_TYPE_NORMAL
+        };
+        let mut activate = match self.night_mode {
+            MODE_NIGHT_YES => true,
+            MODE_NIGHT_NO => false,
+            MODE_NIGHT_CUSTOM => {
+                if self.custom_night_mode_type == MODE_NIGHT_CUSTOM_TYPE_BEDTIME {
+                    self.last_bedtime_requested_night_mode
+                } else {
+                    self.compute_custom_schedule_active()
+                }
+            }
+            _ => self.computed_night_mode,
+        };
+        if self.night_mode != MODE_NIGHT_YES && self.night_mode != MODE_NIGHT_NO {
+            if self.override_night_mode_on && !activate {
+                activate = true;
+            } else if self.override_night_mode_off && activate {
+                activate = false;
+            }
+        }
+        self.computed_night_mode = activate;
+        let night_bits = if (self.power_save && !self.car_mode_enabled) || self.computed_night_mode {
+            UI_MODE_NIGHT_YES
+        } else {
+            UI_MODE_NIGHT_NO
+        };
+        let next = mode_type | night_bits;
+        let changed = next != self.cur_ui_mode;
+        self.cur_ui_mode = next;
+        changed
+    }
+
+    fn compute_custom_schedule_active(&self) -> bool {
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() % 86_400);
+        let now_us = (now_secs as i64) * 1_000_000;
+        if self.custom_start_us < self.custom_end_us {
+            now_us >= self.custom_start_us && now_us < self.custom_end_us
+        } else if self.custom_start_us > self.custom_end_us {
+            now_us >= self.custom_start_us || now_us < self.custom_end_us
+        } else {
+            false
+        }
     }
 
     pub fn set_application_night_mode(&mut self, uid: u32, mode: i32) -> i32 {
-        if mode == MODE_NIGHT_AUTO {
+        if matches!(mode, MODE_NIGHT_AUTO | MODE_NIGHT_CUSTOM) {
             self.app_night_modes.remove(&uid);
         } else {
             self.app_night_modes.insert(uid, mode);
@@ -2663,7 +2754,12 @@ impl UiModeState {
 
     #[must_use]
     pub fn ui_mode_for_uid(&self, uid: u32) -> i32 {
-        ui_mode_for_night_mode(self.effective_night_mode_for_uid(uid))
+        let mode_type = self.cur_ui_mode & UI_MODE_TYPE_MASK;
+        match self.app_night_modes.get(&uid).copied() {
+            Some(MODE_NIGHT_YES) => mode_type | UI_MODE_NIGHT_YES,
+            Some(MODE_NIGHT_NO) => mode_type | UI_MODE_NIGHT_NO,
+            _ => self.cur_ui_mode,
+        }
     }
 
     pub fn take_pending_app_ui_mode(&mut self) -> Option<(u32, i32)> {
@@ -2672,30 +2768,229 @@ impl UiModeState {
 
     #[must_use]
     pub const fn is_night_mode(&self) -> bool {
-        self.night_mode == MODE_NIGHT_YES
+        (self.cur_ui_mode & UI_MODE_NIGHT_MASK) == UI_MODE_NIGHT_YES
     }
 
     #[must_use]
     pub const fn ui_mode(&self) -> i32 {
-        ui_mode_for_night_mode(self.night_mode)
+        self.cur_ui_mode
+    }
+
+    pub fn sync_contrast_deliveries(
+        &mut self,
+        settings: &crate::provider::SettingsState,
+    ) -> Vec<crate::host::PendingDelivery> {
+        let contrast = settings
+            .get(crate::provider::Namespace::Secure, "contrast_level")
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(0.0);
+        let prev = self.last_contrast.unwrap_or(f32::MAX);
+        if (prev - contrast).abs() < 1e-10 {
+            return Vec::new();
+        }
+        self.last_contrast = Some(contrast);
+        self.contrast_callbacks
+            .iter()
+            .map(|&target| {
+                let mut data = acos_parcel::Parcel::new();
+                let _ = data.write_interface_token("android.app.IUiModeManagerCallback");
+                data.write_float(contrast);
+                crate::host::PendingDelivery {
+                    target,
+                    interface: "android.app.IUiModeManagerCallback".into(),
+                    code: 1,
+                    method: "notifyContrastChanged".into(),
+                    data,
+                }
+            })
+            .collect()
+    }
+
+    pub fn sync_power_save(&mut self, settings: &crate::provider::SettingsState) -> Option<i32> {
+        let low_power = settings
+            .get(crate::provider::Namespace::Global, "low_power")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        if self.power_save == low_power {
+            return None;
+        }
+        self.power_save = low_power;
+        self.recompute_ui_mode().then_some(self.cur_ui_mode)
+    }
+
+    fn active_projection_packages(&self, projection_type: i32) -> (i32, Vec<String>) {
+        let mut active = PROJECTION_TYPE_NONE;
+        let mut packages = Vec::new();
+        for (&key, holders) in &self.projection_holders {
+            if (projection_type & key) != 0 && !holders.is_empty() {
+                active |= key;
+                for (pkg, _) in holders {
+                    packages.push(pkg.clone());
+                }
+            }
+        }
+        (active, packages)
+    }
+
+    fn projection_deliveries(&self, changed_type: i32) -> Vec<crate::host::PendingDelivery> {
+        let mut out = Vec::new();
+        for &(listener, listen_mask) in &self.projection_listeners {
+            if (changed_type & listen_mask) != 0 {
+                let (active, packages) = self.active_projection_packages(listen_mask);
+                out.push(Self::projection_delivery(listener, active, &packages));
+            }
+        }
+        out
+    }
+
+    fn projection_delivery(
+        target: BinderId,
+        active_types: i32,
+        packages: &[String],
+    ) -> crate::host::PendingDelivery {
+        let mut data = acos_parcel::Parcel::new();
+        let _ = data.write_interface_token("android.app.IOnProjectionStateChangedListener");
+        data.write_int32(active_types);
+        data.write_int32(packages.len() as i32);
+        for pkg in packages {
+            let _ = data.write_string16(pkg);
+        }
+        crate::host::PendingDelivery {
+            target,
+            interface: "android.app.IOnProjectionStateChangedListener".into(),
+            code: 1,
+            method: "onProjectionStateChanged".into(),
+            data,
+        }
     }
 }
 
 pub struct UiModeService {
     state: Arc<Mutex<UiModeState>>,
     wms: Option<Arc<Mutex<crate::wms::WmsState>>>,
+    atms: Option<Arc<Mutex<crate::atms::AtmsState>>>,
+    pms: Option<Arc<Mutex<crate::pms::PmsState>>>,
+    permissions: Option<Arc<Mutex<crate::permissions::PermissionStore>>>,
+    settings: Option<Arc<Mutex<crate::provider::SettingsState>>>,
 }
 
 impl UiModeService {
     #[must_use]
     pub fn new(state: Arc<Mutex<UiModeState>>) -> Self {
-        Self { state, wms: None }
+        Self {
+            state,
+            wms: None,
+            atms: None,
+            pms: None,
+            permissions: None,
+            settings: None,
+        }
     }
 
     #[must_use]
     pub fn with_wms(mut self, wms: Arc<Mutex<crate::wms::WmsState>>) -> Self {
         self.wms = Some(wms);
         self
+    }
+
+    #[must_use]
+    pub fn with_atms(mut self, atms: Arc<Mutex<crate::atms::AtmsState>>) -> Self {
+        self.atms = Some(atms);
+        self
+    }
+
+    #[must_use]
+    pub fn with_pms(mut self, pms: Arc<Mutex<crate::pms::PmsState>>) -> Self {
+        self.pms = Some(pms);
+        self
+    }
+
+    #[must_use]
+    pub fn with_permissions(
+        mut self,
+        permissions: Arc<Mutex<crate::permissions::PermissionStore>>,
+    ) -> Self {
+        self.permissions = Some(permissions);
+        self
+    }
+
+    #[must_use]
+    pub fn with_settings(mut self, settings: Arc<Mutex<crate::provider::SettingsState>>) -> Self {
+        self.settings = Some(settings);
+        self
+    }
+
+    fn has_permission(&self, permission: &str) -> bool {
+        let caller = acos_parcel::calling_uid();
+        match &self.permissions {
+            Some(store) => {
+                store
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .check_uid_permission(caller, permission)
+                    == crate::permissions::PERMISSION_GRANTED
+            }
+            None => matches!(caller % 100_000, 0 | 1000 | 2000),
+        }
+    }
+
+    fn enforce_permission(&self, permission: &str, method: &str) -> Result<()> {
+        if self.has_permission(permission) {
+            Ok(())
+        } else {
+            Err(ServiceError::android(
+                crate::exception::EX_SECURITY,
+                format!(
+                    "{method}: uid {} requires {permission}",
+                    acos_parcel::calling_uid()
+                ),
+            ))
+        }
+    }
+
+    fn assert_legit(&self, package: Option<&str>) -> Result<()> {
+        let caller = acos_parcel::calling_uid();
+        if matches!(caller % 100_000, 0 | 1000 | 2000) {
+            return Ok(());
+        }
+        let Some(pms) = &self.pms else {
+            return Ok(());
+        };
+        let Some(pkg) = package else {
+            return Err(ServiceError::android(
+                crate::exception::EX_SECURITY,
+                "Caller claimed bogus packageName: null.",
+            ));
+        };
+        let ok = pms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup(Some(pkg))
+            .is_some_and(|rec| rec.app.uid as u32 == caller);
+        if ok {
+            Ok(())
+        } else {
+            Err(ServiceError::android(
+                crate::exception::EX_SECURITY,
+                format!("Caller claimed bogus packageName: {pkg}."),
+            ))
+        }
+    }
+
+    fn assert_single_projection_type(projection_type: i32) -> Result<()> {
+        if projection_type == 0 || (projection_type & (projection_type - 1)) != 0 {
+            return Err(ServiceError::android(
+                crate::exception::EX_ILLEGAL_ARGUMENT,
+                "Must specify exactly one projection type.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn enforce_projection_permissions(&self, projection_type: i32, method: &str) -> Result<()> {
+        if (projection_type & PROJECTION_TYPE_AUTOMOTIVE) != 0 {
+            self.enforce_permission("android.permission.TOGGLE_AUTOMOTIVE_PROJECTION", method)?;
+        }
+        Ok(())
     }
 
     fn sync_wms(&self, ui_mode: i32) {
@@ -2705,6 +3000,232 @@ impl UiModeService {
                 .wm
                 .set_ui_mode(ui_mode);
         }
+    }
+
+    fn persist_night_mode(&self, state: &UiModeState) {
+        if state.car_mode_enabled {
+            return;
+        }
+        let Some(settings) = &self.settings else {
+            return;
+        };
+        let mut settings = settings.lock().unwrap_or_else(|e| e.into_inner());
+        settings.put(
+            crate::provider::Namespace::Secure,
+            "ui_night_mode",
+            &state.night_mode.to_string(),
+        );
+        settings.put(
+            crate::provider::Namespace::Secure,
+            "ui_night_mode_custom_type",
+            &state.custom_night_mode_type.to_string(),
+        );
+        settings.put(
+            crate::provider::Namespace::Secure,
+            "dark_theme_custom_start_time",
+            &state.custom_start_us.to_string(),
+        );
+        settings.put(
+            crate::provider::Namespace::Secure,
+            "dark_theme_custom_end_time",
+            &state.custom_end_us.to_string(),
+        );
+    }
+
+    fn restore_night_mode_from_settings(&self, state: &mut UiModeState) {
+        let Some(settings) = &self.settings else {
+            return;
+        };
+        let settings = settings.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mode) = settings
+            .get(crate::provider::Namespace::Secure, "ui_night_mode")
+            .and_then(|v| v.parse::<i32>().ok())
+        {
+            state.night_mode = mode;
+        }
+        if let Some(ct) = settings
+            .get(
+                crate::provider::Namespace::Secure,
+                "ui_night_mode_custom_type",
+            )
+            .and_then(|v| v.parse::<i32>().ok())
+        {
+            state.custom_night_mode_type = ct;
+        } else {
+            state.custom_night_mode_type = if state.night_mode == MODE_NIGHT_CUSTOM {
+                MODE_NIGHT_CUSTOM_TYPE_SCHEDULE
+            } else {
+                MODE_NIGHT_CUSTOM_TYPE_UNKNOWN
+            };
+        }
+        if let Some(start) = settings
+            .get(
+                crate::provider::Namespace::Secure,
+                "dark_theme_custom_start_time",
+            )
+            .and_then(|v| v.parse::<i64>().ok())
+        {
+            state.custom_start_us = start;
+        }
+        if let Some(end) = settings
+            .get(
+                crate::provider::Namespace::Secure,
+                "dark_theme_custom_end_time",
+            )
+            .and_then(|v| v.parse::<i64>().ok())
+        {
+            state.custom_end_us = end;
+        }
+        state.override_night_mode_on = false;
+        state.override_night_mode_off = false;
+    }
+
+    fn config_deliveries_for_all(&self, state: &UiModeState) -> Vec<crate::host::PendingDelivery> {
+        let Some(atms) = &self.atms else {
+            return Vec::new();
+        };
+        let procs: Vec<(u32, u64)> = atms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .processes
+            .iter()
+            .filter_map(|p| p.app_thread.filter(|&t| t != 0).map(|t| (p.uid as u32, t)))
+            .collect();
+        let mut out = Vec::new();
+        for (uid, thread) in procs {
+            let ui_mode = state.ui_mode_for_uid(uid);
+            match crate::client_transaction::configuration_change_delivery(BinderId(thread), ui_mode) {
+                Ok(delivery) => out.push(delivery),
+                Err(err) => eprintln!("acos-services: configuration_change_delivery failed: {err}"),
+            }
+        }
+        out
+    }
+
+    fn config_deliveries_for_uid(
+        &self,
+        uid: u32,
+        ui_mode: i32,
+    ) -> Vec<crate::host::PendingDelivery> {
+        let Some(atms) = &self.atms else {
+            return Vec::new();
+        };
+        let threads: Vec<u64> = atms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .processes
+            .iter()
+            .filter(|p| p.uid as u32 == uid)
+            .filter_map(|p| p.app_thread.filter(|&t| t != 0))
+            .collect();
+        let mut out = Vec::new();
+        for thread in threads {
+            if let Ok(delivery) =
+                crate::client_transaction::configuration_change_delivery(BinderId(thread), ui_mode)
+            {
+                out.push(delivery);
+            }
+        }
+        out
+    }
+
+    fn set_night_mode_internal(
+        &self,
+        mode: i32,
+        custom_type: i32,
+        method_name: &str,
+    ) -> Result<Vec<crate::host::PendingDelivery>> {
+        match mode {
+            MODE_NIGHT_NO | MODE_NIGHT_YES | MODE_NIGHT_AUTO => {}
+            MODE_NIGHT_CUSTOM => {
+                if !matches!(
+                    custom_type,
+                    MODE_NIGHT_CUSTOM_TYPE_SCHEDULE | MODE_NIGHT_CUSTOM_TYPE_BEDTIME
+                ) {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        format!("Can't set the custom type to {custom_type}"),
+                    ));
+                }
+            }
+            other => {
+                return Err(ServiceError::android(
+                    crate::exception::EX_ILLEGAL_ARGUMENT,
+                    format!("Unknown mode: {other}"),
+                ));
+            }
+        }
+        let (ui_mode, deliveries) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.mutations.push(method_name.to_string());
+            if let Some(settings) = &self.settings {
+                let s = settings.lock().unwrap_or_else(|e| e.into_inner());
+                state.power_save = s
+                    .get(crate::provider::Namespace::Global, "low_power")
+                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            }
+            let effective_custom = if mode == MODE_NIGHT_CUSTOM {
+                custom_type
+            } else {
+                MODE_NIGHT_CUSTOM_TYPE_UNKNOWN
+            };
+            let mut deliveries = Vec::new();
+            if state.night_mode != mode || state.custom_night_mode_type != effective_custom {
+                state.night_mode = mode;
+                state.custom_night_mode_type = effective_custom;
+                state.override_night_mode_on = false;
+                state.override_night_mode_off = false;
+                self.persist_night_mode(&state);
+                let apply_now = !matches!(mode, MODE_NIGHT_AUTO | MODE_NIGHT_CUSTOM)
+                    || effective_custom == MODE_NIGHT_CUSTOM_TYPE_BEDTIME
+                    || state.car_mode_enabled;
+                if apply_now && state.recompute_ui_mode() {
+                    deliveries = self.config_deliveries_for_all(&state);
+                }
+            }
+            (state.ui_mode(), deliveries)
+        };
+        self.sync_wms(ui_mode);
+        Ok(deliveries)
+    }
+
+    fn set_night_mode_activated_internal(
+        &self,
+        custom_type: i32,
+        active: bool,
+        method_name: &str,
+    ) -> (bool, Vec<crate::host::PendingDelivery>) {
+        if !self.has_permission("android.permission.MODIFY_DAY_NIGHT_MODE") {
+            return (false, Vec::new());
+        }
+        let (ok, ui_mode, deliveries) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.mutations.push(method_name.to_string());
+            if custom_type == MODE_NIGHT_CUSTOM_TYPE_BEDTIME {
+                state.last_bedtime_requested_night_mode = active;
+            }
+            if custom_type != state.custom_night_mode_type {
+                return (false, Vec::new());
+            }
+            if matches!(state.night_mode, MODE_NIGHT_AUTO | MODE_NIGHT_CUSTOM) {
+                state.override_night_mode_on = active;
+                state.override_night_mode_off = !active;
+            } else if state.night_mode == MODE_NIGHT_NO && active {
+                state.night_mode = MODE_NIGHT_YES;
+            } else if state.night_mode == MODE_NIGHT_YES && !active {
+                state.night_mode = MODE_NIGHT_NO;
+            }
+            let changed = state.recompute_ui_mode();
+            self.persist_night_mode(&state);
+            let deliveries = if changed {
+                self.config_deliveries_for_all(&state)
+            } else {
+                Vec::new()
+            };
+            (true, state.ui_mode(), deliveries)
+        };
+        self.sync_wms(ui_mode);
+        (ok, deliveries)
     }
 }
 
@@ -2718,88 +3239,352 @@ impl ServiceObject for UiModeService {
         if interface != "android.app.IUiModeManager" {
             return Err(unsupported(interface, method));
         }
+        let mut deliveries = Vec::new();
         let reply = match method.name.as_str() {
-            "getCurrentModeType" => vec![Value::Int(UI_MODE_TYPE_NORMAL)],
+            "addCallback" => {
+                if let Some(cb) = args.first().and_then(Value::as_binder) {
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.mutations.push(method.name.clone());
+                    if !state.contrast_callbacks.contains(&cb) {
+                        state.contrast_callbacks.push(cb);
+                    }
+                    if state.last_contrast.is_none() {
+                        let initial = self
+                            .settings
+                            .as_ref()
+                            .and_then(|s| {
+                                s.lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .get(crate::provider::Namespace::Secure, "contrast_level")
+                            })
+                            .and_then(|v| v.parse::<f32>().ok())
+                            .unwrap_or(0.0);
+                        state.last_contrast = Some(initial);
+                    }
+                }
+                vec![]
+            }
+            "removeCallback" => {
+                if let Some(cb) = args.first().and_then(Value::as_binder) {
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.contrast_callbacks.retain(|&id| id != cb);
+                }
+                vec![]
+            }
+            "enableCarMode" => {
+                let _flags = int_arg(args, 0);
+                let priority = int_arg(args, 1);
+                let calling_pkg = args.get(2).and_then(Value::as_str);
+                if priority != DEFAULT_PRIORITY {
+                    self.enforce_permission(
+                        "android.permission.ENTER_CAR_MODE_PRIORITIZED",
+                        "enableCarMode",
+                    )?;
+                }
+                self.assert_legit(calling_pkg)?;
+                let pkg = calling_pkg.unwrap_or("").to_string();
+                let ui_mode = {
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.mutations.push(method.name.clone());
+                    if !state.car_mode_priorities.contains_key(&priority)
+                        && !state.car_mode_priorities.values().any(|p| p == &pkg)
+                    {
+                        state.car_mode_priorities.insert(priority, pkg);
+                    }
+                    state.car_mode_enabled = !state.car_mode_priorities.is_empty();
+                    if state.recompute_ui_mode() {
+                        deliveries = self.config_deliveries_for_all(&state);
+                    }
+                    state.ui_mode()
+                };
+                self.sync_wms(ui_mode);
+                vec![]
+            }
+            "disableCarMode" | "disableCarModeByCallingPackage" => {
+                let flags = int_arg(args, 0);
+                let calling_pkg = if method.name == "disableCarModeByCallingPackage" {
+                    args.get(1).and_then(Value::as_str)
+                } else {
+                    None
+                };
+                let caller = acos_parcel::calling_uid();
+                let is_system = matches!(caller % 100_000, 0 | 1000);
+                let is_shell = (caller % 100_000) == 2000;
+                if !is_system && !is_shell {
+                    self.assert_legit(calling_pkg)?;
+                }
+                let car_flags = if is_system {
+                    flags
+                } else {
+                    flags & !DISABLE_CAR_MODE_ALL_PRIORITIES
+                };
+                let ui_mode = {
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.mutations.push(method.name.clone());
+                    let priority = calling_pkg
+                        .and_then(|pkg| {
+                            state
+                                .car_mode_priorities
+                                .iter()
+                                .find_map(|(&prio, p)| (p == pkg).then_some(prio))
+                        })
+                        .unwrap_or(DEFAULT_PRIORITY);
+                    let is_disable_all = (car_flags & DISABLE_CAR_MODE_ALL_PRIORITIES) != 0;
+                    let is_default = priority == DEFAULT_PRIORITY;
+                    let is_owner = calling_pkg.is_some_and(|pkg| {
+                        state
+                            .car_mode_priorities
+                            .get(&priority)
+                            .is_some_and(|owner| owner == pkg)
+                    });
+                    if is_default || is_owner || is_disable_all {
+                        if is_disable_all {
+                            state.car_mode_priorities.clear();
+                        } else {
+                            state.car_mode_priorities.remove(&priority);
+                        }
+                    }
+                    let was_car = state.car_mode_enabled;
+                    state.car_mode_enabled = !state.car_mode_priorities.is_empty();
+                    if was_car && !state.car_mode_enabled {
+                        self.restore_night_mode_from_settings(&mut state);
+                    }
+                    if state.recompute_ui_mode() {
+                        deliveries = self.config_deliveries_for_all(&state);
+                    }
+                    state.ui_mode()
+                };
+                self.sync_wms(ui_mode);
+                vec![]
+            }
+            "getCurrentModeType" => {
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                vec![Value::Int(state.cur_ui_mode & UI_MODE_TYPE_MASK)]
+            }
             "getNightMode" => {
                 let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 vec![Value::Int(state.night_mode)]
             }
             "setNightMode" | "setNightModeForUser" | "setNightModeForUserWithDisplay" => {
                 let mode = int_arg(args, 0);
-                match mode {
-                    MODE_NIGHT_NO | MODE_NIGHT_YES => {
-                        let ui_mode = {
-                            let mut state =
-                                self.state.lock().unwrap_or_else(|e| e.into_inner());
-                            state.set_night_mode(mode);
-                            state.mutations.push(method.name.clone());
-                            state.ui_mode()
-                        };
-                        self.sync_wms(ui_mode);
-                        vec![]
-                    }
-                    MODE_NIGHT_AUTO | MODE_NIGHT_CUSTOM => {
-                        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        state.mutations.push(method.name.clone());
-                        return Err(unsupported(interface, method));
-                    }
-                    other => {
-                        return Err(ServiceError::android(
-                            crate::exception::EX_ILLEGAL_ARGUMENT,
-                            format!("Unknown mode: {other}"),
-                        ));
-                    }
-                }
-            }
-            "setNightModeActivated" | "setNightModeActivatedForCustomMode" => {
-                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                let custom_type = if method.name == "setNightModeActivatedForCustomMode" {
-                    int_arg(args, 0)
+                let custom_type = if mode == MODE_NIGHT_CUSTOM {
+                    MODE_NIGHT_CUSTOM_TYPE_SCHEDULE
                 } else {
-                    state.custom_night_mode_type
+                    MODE_NIGHT_CUSTOM_TYPE_UNKNOWN
                 };
-                if custom_type != state.custom_night_mode_type
-                    || !matches!(state.night_mode, MODE_NIGHT_NO | MODE_NIGHT_YES)
-                {
-                    vec![Value::Bool(false)]
-                } else {
-                    let active = if method.name == "setNightModeActivatedForCustomMode" {
-                        args.get(1).and_then(Value::as_bool).unwrap_or(false)
-                    } else {
-                        args.first().and_then(Value::as_bool).unwrap_or(false)
-                    };
-                    if active && state.night_mode == MODE_NIGHT_NO {
-                        state.set_night_mode(MODE_NIGHT_YES);
-                    } else if !active && state.night_mode == MODE_NIGHT_YES {
-                        state.set_night_mode(MODE_NIGHT_NO);
-                    }
-                    let ui_mode = state.ui_mode();
-                    drop(state);
-                    self.sync_wms(ui_mode);
-                    vec![Value::Bool(true)]
-                }
+                deliveries = self.set_night_mode_internal(mode, custom_type, &method.name)?;
+                vec![]
+            }
+            "setNightModeCustomType" => {
+                self.enforce_permission(
+                    "android.permission.MODIFY_DAY_NIGHT_MODE",
+                    "setNightModeCustomType",
+                )?;
+                let custom_type = int_arg(args, 0);
+                deliveries =
+                    self.set_night_mode_internal(MODE_NIGHT_CUSTOM, custom_type, &method.name)?;
+                vec![]
             }
             "getNightModeCustomType" => {
+                self.enforce_permission(
+                    "android.permission.MODIFY_DAY_NIGHT_MODE",
+                    "getNightModeCustomType",
+                )?;
                 let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 vec![Value::Int(state.custom_night_mode_type)]
             }
-            "getAttentionModeThemeOverlay" => vec![Value::Int(MODE_ATTENTION_THEME_OVERLAY_OFF)],
-            "getContrast" => vec![Value::Float(0.0)],
-            "isNightModeLocked" | "isUiModeLocked" | "isUiModeLockedForUser" => {
-                vec![Value::Bool(false)]
+            "getAttentionModeThemeOverlay" => {
+                self.enforce_permission(
+                    "android.permission.MODIFY_DAY_NIGHT_MODE",
+                    "getAttentionModeThemeOverlay",
+                )?;
+                vec![Value::Int(MODE_ATTENTION_THEME_OVERLAY_OFF)]
             }
-            "addCallback" | "removeCallback" => {
+            "setNightModeActivated" => {
+                let active = args.first().and_then(Value::as_bool).unwrap_or(false);
+                let custom_type = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .custom_night_mode_type;
+                let (ok, delivs) =
+                    self.set_night_mode_activated_internal(custom_type, active, &method.name);
+                deliveries = delivs;
+                vec![Value::Bool(ok)]
+            }
+            "setNightModeActivatedForCustomMode" => {
+                let custom_type = int_arg(args, 0);
+                let active = args.get(1).and_then(Value::as_bool).unwrap_or(false);
+                let (ok, delivs) =
+                    self.set_night_mode_activated_internal(custom_type, active, &method.name);
+                deliveries = delivs;
+                vec![Value::Bool(ok)]
+            }
+            "getCustomNightModeStart" => {
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                vec![Value::Long(state.custom_start_us)]
+            }
+            "setCustomNightModeStart" => {
+                let time = args.first().and_then(Value::as_long).unwrap_or(-1);
+                if (0..DAY_US).contains(&time) {
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.mutations.push(method.name.clone());
+                    state.custom_start_us = time;
+                    self.persist_night_mode(&state);
+                    if state.night_mode == MODE_NIGHT_CUSTOM && state.recompute_ui_mode() {
+                        deliveries = self.config_deliveries_for_all(&state);
+                    }
+                }
+                vec![]
+            }
+            "getCustomNightModeEnd" => {
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                vec![Value::Long(state.custom_end_us)]
+            }
+            "setCustomNightModeEnd" => {
+                let time = args.first().and_then(Value::as_long).unwrap_or(-1);
+                if (0..DAY_US).contains(&time) {
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.mutations.push(method.name.clone());
+                    state.custom_end_us = time;
+                    self.persist_night_mode(&state);
+                    if state.night_mode == MODE_NIGHT_CUSTOM && state.recompute_ui_mode() {
+                        deliveries = self.config_deliveries_for_all(&state);
+                    }
+                }
+                vec![]
+            }
+            "requestProjection" => {
+                let binder = args.first().and_then(Value::as_binder).unwrap_or(BinderId::NULL);
+                let projection_type = int_arg(args, 1);
+                let calling_pkg = args.get(2).and_then(Value::as_str);
+                self.assert_legit(calling_pkg)?;
+                Self::assert_single_projection_type(projection_type)?;
+                self.enforce_projection_permissions(projection_type, "requestProjection")?;
+                let pkg = calling_pkg.unwrap_or("").to_string();
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.mutations.push(method.name.clone());
+                let holders = state.projection_holders.entry(projection_type).or_default();
+                if holders.iter().any(|(p, _)| p == &pkg) {
+                    vec![Value::Bool(true)]
+                } else if projection_type == PROJECTION_TYPE_AUTOMOTIVE && !holders.is_empty() {
+                    vec![Value::Bool(false)]
+                } else {
+                    holders.push((pkg, binder));
+                    deliveries = state.projection_deliveries(projection_type);
+                    vec![Value::Bool(true)]
+                }
+            }
+            "releaseProjection" => {
+                let projection_type = int_arg(args, 0);
+                let calling_pkg = args.get(1).and_then(Value::as_str);
+                self.assert_legit(calling_pkg)?;
+                Self::assert_single_projection_type(projection_type)?;
+                self.enforce_projection_permissions(projection_type, "releaseProjection")?;
+                let pkg = calling_pkg.unwrap_or("");
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.mutations.push(method.name.clone());
+                let removed = if let Some(holders) = state.projection_holders.get_mut(&projection_type) {
+                    let before = holders.len();
+                    holders.retain(|(p, _)| p != pkg);
+                    holders.len() != before
+                } else {
+                    false
+                };
+                if removed {
+                    deliveries = state.projection_deliveries(projection_type);
+                }
+                vec![Value::Bool(removed)]
+            }
+            "addOnProjectionStateChangedListener" => {
+                self.enforce_permission(
+                    "android.permission.READ_PROJECTION_STATE",
+                    "addOnProjectionStateChangedListener",
+                )?;
+                let listener = args.first().and_then(Value::as_binder);
+                let projection_type = int_arg(args, 1);
+                if let Some(listener) = listener {
+                    if projection_type != PROJECTION_TYPE_NONE {
+                        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if !state
+                            .projection_listeners
+                            .iter()
+                            .any(|&(l, p)| l == listener && p == projection_type)
+                        {
+                            state.projection_listeners.push((listener, projection_type));
+                            let (active, packages) =
+                                state.active_projection_packages(projection_type);
+                            if !packages.is_empty() {
+                                deliveries.push(UiModeState::projection_delivery(
+                                    listener, active, &packages,
+                                ));
+                            }
+                        }
+                    }
+                }
+                vec![]
+            }
+            "removeOnProjectionStateChangedListener" => {
+                self.enforce_permission(
+                    "android.permission.READ_PROJECTION_STATE",
+                    "removeOnProjectionStateChangedListener",
+                )?;
+                if let Some(listener) = args.first().and_then(Value::as_binder) {
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.projection_listeners.retain(|&(l, _)| l != listener);
+                }
+                vec![]
+            }
+            "getProjectingPackages" => {
+                self.enforce_permission(
+                    "android.permission.READ_PROJECTION_STATE",
+                    "getProjectingPackages",
+                )?;
+                let projection_type = int_arg(args, 0);
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let (_, packages) = state.active_projection_packages(projection_type);
+                vec![Value::StringList(Some(
+                    packages.into_iter().map(Some).collect(),
+                ))]
+            }
+            "getActiveProjectionTypes" => {
+                self.enforce_permission(
+                    "android.permission.READ_PROJECTION_STATE",
+                    "getActiveProjectionTypes",
+                )?;
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut flag = PROJECTION_TYPE_NONE;
+                for (&key, holders) in &state.projection_holders {
+                    if !holders.is_empty() {
+                        flag |= key;
+                    }
+                }
+                vec![Value::Int(flag)]
+            }
+            "getContrast" => {
+                let contrast = self
+                    .settings
+                    .as_ref()
+                    .and_then(|s| {
+                        s.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(crate::provider::Namespace::Secure, "contrast_level")
+                    })
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .unwrap_or(0.0);
                 self.state
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .mutations
-                    .push(method.name.clone());
-                vec![]
+                    .last_contrast = Some(contrast);
+                vec![Value::Float(contrast)]
+            }
+            "isNightModeLocked" | "isUiModeLocked" | "isUiModeLockedForUser" => {
+                vec![Value::Bool(false)]
             }
             "setApplicationNightMode" => {
                 let mode = int_arg(args, 0);
                 match mode {
-                    MODE_NIGHT_AUTO | MODE_NIGHT_NO | MODE_NIGHT_YES => {
+                    MODE_NIGHT_AUTO | MODE_NIGHT_NO | MODE_NIGHT_YES | MODE_NIGHT_CUSTOM => {
                         let uid = acos_parcel::calling_uid();
                         let ui_mode = {
                             let mut state =
@@ -2808,12 +3593,8 @@ impl ServiceObject for UiModeService {
                             state.set_application_night_mode(uid, mode)
                         };
                         self.sync_wms(ui_mode);
+                        deliveries = self.config_deliveries_for_uid(uid, ui_mode);
                         vec![]
-                    }
-                    MODE_NIGHT_CUSTOM => {
-                        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        state.mutations.push(method.name.clone());
-                        return Err(unsupported(interface, method));
                     }
                     other => {
                         return Err(ServiceError::android(
@@ -2823,30 +3604,9 @@ impl ServiceObject for UiModeService {
                     }
                 }
             }
-            "setNightModeCustomType"
-            | "setAttentionModeThemeOverlay"
-            | "enableCarMode"
-            | "disableCarMode"
-            | "disableCarModeByCallingPackage"
-            | "setDesktopMode"
-            | "setCarMode"
-            | "addContrastChangeListener"
-            | "removeContrastChangeListener"
-            | "setCustomNightModeStart"
-            | "setCustomNightModeEnd" => {
-                self.state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .mutations
-                    .push(method.name.clone());
-                return Err(unsupported(interface, method));
-            }
             _ => return Err(unsupported(interface, method)),
         };
-        Ok(CallResult {
-            reply,
-            deliveries: Vec::new(),
-        })
+        Ok(CallResult { reply, deliveries })
     }
 }
 
@@ -3037,6 +3797,7 @@ pub struct NotificationState {
     /// `setNotificationDelegate(callingPkg, delegate)` per calling package; a
     /// null/empty delegate clears it (`NotificationManagerService`).
     pub delegates: std::collections::BTreeMap<String, String>,
+    pub private_notifications_disallowed: bool,
     /// Every toast the framework asked the (in-process) system service to show,
     /// in order. This is the real `Toast.show()` -> `INotificationManager`
     /// request, with the text the framework serialised.
@@ -3917,8 +4678,23 @@ impl ServiceObject for NotificationService {
                 }
                 Vec::new()
             }
+            "setPrivateNotificationsAllowed" => {
+                let allow = args.first().and_then(Value::as_bool).unwrap_or(true);
+                let mut st = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                st.private_notifications_disallowed = !allow;
+                Vec::new()
+            }
+            "getPrivateNotificationsAllowed" => {
+                let st = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                vec![Value::Bool(!st.private_notifications_disallowed)]
+            }
             "setInterruptionFilter"
-            | "setPrivateNotificationsAllowed"
             | "clearRequestedListenerHints"
             | "requestHintsFromListener"
             | "silenceNotificationSound" => Vec::new(),
@@ -3932,15 +4708,27 @@ impl ServiceObject for NotificationService {
 }
 
 // ---------------------------------------------------------------------------
-// IStatusBarService (minimal)
+// IStatusBarService
 // ---------------------------------------------------------------------------
 
-/// `IStatusBarService` state: panels/IME/icon transactions are recorded no-ops.
+const TILE_ADD_REQUEST_ERROR_MISMATCHED_PACKAGE: i32 = 1000;
+const TILE_ADD_REQUEST_ERROR_REQUEST_IN_PROGRESS: i32 = 1001;
+const TILE_ADD_REQUEST_ERROR_BAD_COMPONENT: i32 = 1002;
+const TILE_ADD_REQUEST_ERROR_NOT_CURRENT_USER: i32 = 1003;
+const TILE_ADD_REQUEST_ERROR_APP_NOT_IN_FOREGROUND: i32 = 1004;
+
+/// `IStatusBarService` state.
 pub struct StatusBarState {
     /// Method names of the recorded calls, in order.
     pub calls: Vec<String>,
     /// `setImeWindowStatus` visibility values.
     pub ime_status: Vec<(BinderId, i32)>,
+    /// Per-(user_id, token) disable flags `(what1, what2)`.
+    pub disable_flags: std::collections::BTreeMap<(i32, BinderId), (i32, i32)>,
+    pub nav_bar_mode: i32,
+    pub last_system_key: i32,
+    pub pending_tile_requests: std::collections::BTreeSet<String>,
+    pub nearby_media_providers: Vec<BinderId>,
     /// SYSUI2: the system-UI action behind `expandNotificationsPanel`.
     expand_hook: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
 }
@@ -3950,6 +4738,9 @@ impl std::fmt::Debug for StatusBarState {
         f.debug_struct("StatusBarState")
             .field("calls", &self.calls)
             .field("ime_status", &self.ime_status)
+            .field("disable_flags", &self.disable_flags)
+            .field("nav_bar_mode", &self.nav_bar_mode)
+            .field("last_system_key", &self.last_system_key)
             .field("has_expand_hook", &self.expand_hook.is_some())
             .finish()
     }
@@ -3960,6 +4751,11 @@ impl Default for StatusBarState {
         Self {
             calls: Vec::new(),
             ime_status: Vec::new(),
+            disable_flags: std::collections::BTreeMap::new(),
+            nav_bar_mode: 0,
+            last_system_key: 0,
+            pending_tile_requests: std::collections::BTreeSet::new(),
+            nearby_media_providers: Vec::new(),
             expand_hook: None,
         }
     }
@@ -3987,13 +4783,77 @@ impl StatusBarState {
 /// `IStatusBarService` handler.
 pub struct StatusBarService {
     state: Arc<Mutex<StatusBarState>>,
+    permissions: Option<Arc<Mutex<crate::permissions::PermissionStore>>>,
+    pms: Option<Arc<Mutex<crate::pms::PmsState>>>,
+    atms: Option<Arc<Mutex<crate::atms::AtmsState>>>,
 }
 
 impl StatusBarService {
     /// Wrap shared state.
     #[must_use]
     pub fn new(state: Arc<Mutex<StatusBarState>>) -> Self {
-        Self { state }
+        Self {
+            state,
+            permissions: None,
+            pms: None,
+            atms: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_permissions(
+        mut self,
+        permissions: Arc<Mutex<crate::permissions::PermissionStore>>,
+    ) -> Self {
+        self.permissions = Some(permissions);
+        self
+    }
+
+    #[must_use]
+    pub fn with_pms(mut self, pms: Arc<Mutex<crate::pms::PmsState>>) -> Self {
+        self.pms = Some(pms);
+        self
+    }
+
+    #[must_use]
+    pub fn with_atms(mut self, atms: Arc<Mutex<crate::atms::AtmsState>>) -> Self {
+        self.atms = Some(atms);
+        self
+    }
+
+    fn enforce_permission(&self, permission: &str, method: &str) -> Result<()> {
+        let caller = acos_parcel::calling_uid();
+        let allowed = match &self.permissions {
+            Some(store) => {
+                store
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .check_uid_permission(caller, permission)
+                    == crate::permissions::PERMISSION_GRANTED
+            }
+            None => matches!(caller % 100_000, 0 | 1000 | 2000),
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(ServiceError::android(
+                crate::exception::EX_SECURITY,
+                format!("{method}: uid {caller} requires {permission}"),
+            ))
+        }
+    }
+
+    fn tile_callback_delivery(callback: BinderId, result: i32) -> crate::host::PendingDelivery {
+        let mut data = acos_parcel::Parcel::new();
+        let _ = data.write_interface_token("com.android.internal.statusbar.IAddTileResultCallback");
+        data.write_int32(result);
+        crate::host::PendingDelivery {
+            target: callback,
+            interface: "com.android.internal.statusbar.IAddTileResultCallback".into(),
+            code: 1,
+            method: "onTileRequest".into(),
+            data,
+        }
     }
 }
 
@@ -4002,6 +4862,7 @@ impl ServiceObject for StatusBarService {
         if interface != "com.android.internal.statusbar.IStatusBarService" {
             return Err(unsupported(interface, method));
         }
+        let mut deliveries = Vec::new();
         let reply = match method.name.as_str() {
             "expandNotificationsPanel" => {
                 let hook = {
@@ -4014,27 +4875,227 @@ impl ServiceObject for StatusBarService {
                 }
                 Vec::new()
             }
-            "collapsePanels"
-            | "togglePanel"
-            | "expandSettingsPanel"
+            "collapsePanels" | "togglePanel" => {
+                self.enforce_permission("android.permission.STATUS_BAR", &method.name)?;
+                self.state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .calls
+                    .push(method.name.clone());
+                Vec::new()
+            }
+            "handleSystemKey" => {
+                self.enforce_permission("android.permission.STATUS_BAR", &method.name)?;
+                let key_code = args
+                    .first()
+                    .and_then(Value::as_parcelable)
+                    .and_then(|p| p.field(7))
+                    .and_then(Value::as_int)
+                    .unwrap_or(0);
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.calls.push(method.name.clone());
+                state.last_system_key = key_code;
+                Vec::new()
+            }
+            "getLastSystemKey" => {
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                vec![Value::Int(state.last_system_key)]
+            }
+            "disable" | "disableForUser" | "disable2" | "disable2ForUser" => {
+                let what = int_arg(args, 0);
+                let token = args
+                    .get(1)
+                    .and_then(Value::as_binder)
+                    .unwrap_or(BinderId::NULL);
+                let user_id = if method.name.ends_with("ForUser") {
+                    int_arg(args, 3)
+                } else {
+                    0
+                };
+                let is_two = method.name.starts_with("disable2");
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.calls.push(method.name.clone());
+                let entry = state.disable_flags.entry((user_id, token)).or_insert((0, 0));
+                if is_two {
+                    entry.1 = what;
+                } else {
+                    entry.0 = what;
+                }
+                if *entry == (0, 0) {
+                    state.disable_flags.remove(&(user_id, token));
+                }
+                Vec::new()
+            }
+            "getDisableFlags" => {
+                let token = args
+                    .first()
+                    .and_then(Value::as_binder)
+                    .unwrap_or(BinderId::NULL);
+                let user_id = int_arg(args, 1);
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let (w1, w2) = if token != BinderId::NULL {
+                    state
+                        .disable_flags
+                        .get(&(user_id, token))
+                        .copied()
+                        .unwrap_or((0, 0))
+                } else {
+                    state
+                        .disable_flags
+                        .iter()
+                        .filter(|((u, _), _)| *u == user_id)
+                        .fold((0, 0), |(a1, a2), (_, &(b1, b2))| (a1 | b1, a2 | b2))
+                };
+                vec![Value::IntArray(Some(vec![w1, w2]))]
+            }
+            "setNavBarMode" => {
+                self.enforce_permission("android.permission.STATUS_BAR", &method.name)?;
+                let mode = int_arg(args, 0);
+                if mode != 0 && mode != 1 {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        format!("Invalid nav bar mode: {mode}"),
+                    ));
+                }
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.calls.push(method.name.clone());
+                state.nav_bar_mode = mode;
+                Vec::new()
+            }
+            "getNavBarMode" => {
+                self.enforce_permission("android.permission.STATUS_BAR", &method.name)?;
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                vec![Value::Int(state.nav_bar_mode)]
+            }
+            "requestAddTile" => {
+                let comp = args.first().and_then(Value::as_parcelable);
+                let pkg = comp
+                    .and_then(|c| c.field(0))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let cls = comp
+                    .and_then(|c| c.field(1))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let user_id = int_arg(args, 3);
+                let callback = args.get(4).and_then(Value::as_binder);
+                self.state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .calls
+                    .push(method.name.clone());
+                let caller = acos_parcel::calling_uid();
+                let mut error_code = None;
+                if user_id != 0 {
+                    error_code = Some(TILE_ADD_REQUEST_ERROR_NOT_CURRENT_USER);
+                } else if let Some(pms) = &self.pms {
+                    let pms = pms.lock().unwrap_or_else(|e| e.into_inner());
+                    match pms.lookup(Some(&pkg)) {
+                        None => {
+                            error_code = Some(TILE_ADD_REQUEST_ERROR_MISMATCHED_PACKAGE);
+                        }
+                        Some(installed) => {
+                            if !matches!(caller % 100_000, 0 | 1000 | 2000)
+                                && installed.app.uid as u32 != caller
+                            {
+                                error_code = Some(TILE_ADD_REQUEST_ERROR_MISMATCHED_PACKAGE);
+                            } else {
+                                let svc = installed.services.iter().find(|s| s.name == cls);
+                                let valid = svc.is_some_and(|s| {
+                                    s.exported
+                                        && pms.is_component_enabled(&pkg, &cls)
+                                        && s.permission
+                                            == "android.permission.BIND_QUICK_SETTINGS_TILE"
+                                });
+                                if !valid {
+                                    error_code = Some(TILE_ADD_REQUEST_ERROR_BAD_COMPONENT);
+                                }
+                            }
+                        }
+                    }
+                }
+                if error_code.is_none() {
+                    let in_foreground = self.atms.as_ref().is_none_or(|atms| {
+                        atms.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .has_resumed_activity(caller)
+                    });
+                    if !in_foreground {
+                        error_code = Some(TILE_ADD_REQUEST_ERROR_APP_NOT_IN_FOREGROUND);
+                    }
+                }
+                if error_code.is_none() {
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if !state.pending_tile_requests.insert(pkg) {
+                        error_code = Some(TILE_ADD_REQUEST_ERROR_REQUEST_IN_PROGRESS);
+                    }
+                }
+                if let (Some(cb), Some(code)) = (callback, error_code) {
+                    deliveries.push(Self::tile_callback_delivery(cb, code));
+                }
+                Vec::new()
+            }
+            "cancelRequestAddTile" => {
+                let pkg = args.first().and_then(Value::as_str).unwrap_or("");
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.calls.push(method.name.clone());
+                state.pending_tile_requests.remove(pkg);
+                Vec::new()
+            }
+            "registerNearbyMediaDevicesProvider" => {
+                self.enforce_permission(
+                    "android.permission.MEDIA_CONTENT_CONTROL",
+                    &method.name,
+                )?;
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.calls.push(method.name.clone());
+                if let Some(provider) = args.first().and_then(Value::as_binder) {
+                    if !state.nearby_media_providers.contains(&provider) {
+                        state.nearby_media_providers.push(provider);
+                    }
+                }
+                Vec::new()
+            }
+            "unregisterNearbyMediaDevicesProvider" => {
+                self.enforce_permission(
+                    "android.permission.MEDIA_CONTENT_CONTROL",
+                    &method.name,
+                )?;
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.calls.push(method.name.clone());
+                if let Some(provider) = args.first().and_then(Value::as_binder) {
+                    state.nearby_media_providers.retain(|&p| p != provider);
+                }
+                Vec::new()
+            }
+            "updateMediaTapToTransferSenderDisplay"
+            | "updateMediaTapToTransferReceiverDisplay" => {
+                self.enforce_permission(
+                    "android.permission.MEDIA_CONTENT_CONTROL",
+                    &method.name,
+                )?;
+                self.state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .calls
+                    .push(method.name.clone());
+                Vec::new()
+            }
+            "expandSettingsPanel"
             | "setIcon"
             | "setIconVisibility"
             | "removeIcon"
             | "onPanelRevealed"
             | "onPanelHidden"
             | "clearNotificationEffects"
-            | "disable"
-            | "disableForUser"
-            | "disable2"
-            | "disable2ForUser"
             | "showInattentiveSleepWarning"
             | "dismissInattentiveSleepWarning"
             | "startTracing"
             | "stopTracing"
             | "suppressAmbientDisplay"
-            | "requestTileServiceListeningState"
-            | "cancelRequestAddTile"
-            | "setNavBarMode" => {
+            | "requestTileServiceListeningState" => {
                 self.state.lock().unwrap().calls.push(method.name.clone());
                 Vec::new()
             }
@@ -4051,18 +5112,10 @@ impl ServiceObject for StatusBarService {
                     .push((token, visibility));
                 Vec::new()
             }
-            "getDisableFlags" => vec![Value::IntArray(Some(vec![0, 0]))],
             "isTracing" => vec![Value::Bool(false)],
-            "getLastSystemKey" => vec![Value::Int(0)],
-            "getNavBarMode" => vec![Value::Int(0)],
-            // System-level effects (shutdown, reboot, biometric dialogs, tiles):
-            // ACOS cannot perform them; report unsupported rather than success.
             _ => return Err(unsupported(interface, method)),
         };
-        Ok(CallResult {
-            reply,
-            deliveries: Vec::new(),
-        })
+        Ok(CallResult { reply, deliveries })
     }
 }
 

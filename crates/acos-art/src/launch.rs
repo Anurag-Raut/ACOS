@@ -20727,6 +20727,10 @@ fn service_request(
             .host_mut()
             .shell_uimode_night()
             .map(|value| serde_json::json!({"value": value})),
+        "shell_uimode" => peer
+            .host_mut()
+            .shell_uimode(request)
+            .map(|value| serde_json::json!({"value": value})),
         "shell_deviceidle" => peer.host_mut().shell_deviceidle(request),
         "shell_thermal" => {
             let status = request
