@@ -1005,6 +1005,8 @@ pub struct AtmsState {
     /// record per process is enough here because ACOS schedules one task per
     /// process, and it is what the cross-process pause/stop/resume rule reads.
     pub tops: std::collections::BTreeMap<u32, u64>,
+    /// Tokens with a PauseActivityItem queued but no `activityPaused` report yet.
+    pause_issued: std::collections::BTreeSet<u64>,
     /// MPROC5: lifecycle `ClientTransaction`s queued for a **specific**
     /// process's `IApplicationThread`. `AtmsService::call` encodes them into
     /// `PendingDelivery`s; the peer routes each to the process that owns the
@@ -1176,6 +1178,7 @@ impl AtmsState {
             transactions: Vec::new(),
             pending_app_thread_calls: Vec::new(),
             tops: std::collections::BTreeMap::new(),
+            pause_issued: std::collections::BTreeSet::new(),
             previous_top: None,
             home_leave_target: None,
             home_leave_paused: None,
@@ -3175,6 +3178,7 @@ impl AtmsState {
     /// `illegal transition Stop from Uncreated` (MPROC5b run0/run1).
     pub fn activity_resumed(&mut self, token: u64, resumed: bool) -> Result<()> {
         let index = self.ensure_known(token)?;
+        self.pause_issued.remove(&token);
         if !resumed {
             self.activities[index].resumed = false;
             return Ok(());
@@ -3395,16 +3399,8 @@ impl AtmsState {
                     continue;
                 }
             }
-            if resumed {
-                self.queue_lifecycle(
-                    other_tag,
-                    other_token,
-                    ClientTransactionItem::PauseActivity {
-                        finished: false,
-                        user_leaving,
-                        auto_entering_pip: false,
-                    },
-                );
+            if resumed && !self.pause_issued.contains(&other_token) {
+                self.queue_pause(other_tag, other_token, user_leaving);
             }
             if home_leaving && resumed {
                 // Stock lets an activity enter PiP from `onUserLeaveHint`/
@@ -3628,16 +3624,68 @@ impl AtmsState {
         else {
             return;
         };
-        if self.pip_task_is_fullscreen(self.token_task_id(top).unwrap_or(task)) {
-            self.queue_lifecycle(
-                tag,
-                top,
-                ClientTransactionItem::PauseActivity {
-                    finished: false,
-                    user_leaving,
-                    auto_entering_pip: false,
-                },
-            );
+        if self.pip_task_is_fullscreen(self.token_task_id(top).unwrap_or(task))
+            && !self.pause_issued.contains(&top)
+        {
+            self.queue_pause(tag, top, user_leaving);
+        }
+    }
+
+    fn queue_pause(&mut self, tag: u32, token: u64, user_leaving: bool) {
+        self.pause_issued.insert(token);
+        self.queue_lifecycle(
+            tag,
+            token,
+            ClientTransactionItem::PauseActivity {
+                finished: false,
+                user_leaving,
+                auto_entering_pip: false,
+            },
+        );
+    }
+
+    /// Pause the resumed tops of other processes that a launch to `next`
+    /// covers, before the new activity is launched.
+    pub fn pause_other_process_tops_for(&mut self, next: u64, user_leaving: bool) {
+        if self.is_shade_overlay(next) {
+            return;
+        }
+        let next_tag = process_tag_of(next);
+        let losers: Vec<(u32, u64)> = self
+            .tops
+            .iter()
+            .filter(|(tag, top)| **tag != next_tag && **top != next)
+            .map(|(tag, top)| (*tag, *top))
+            .collect();
+        for (other_tag, other_token) in losers {
+            if self
+                .pip
+                .pinned
+                .as_ref()
+                .is_some_and(|pinned| pinned.token == other_token)
+                || self.pause_issued.contains(&other_token)
+            {
+                continue;
+            }
+            let Some(record) = self
+                .activities
+                .iter()
+                .find(|a| a.token == other_token)
+            else {
+                continue;
+            };
+            if record.finished
+                || self
+                    .ams
+                    .activities
+                    .iter()
+                    .any(|a| a.token == other_token && a.finished)
+            {
+                continue;
+            }
+            if record.resumed || matches!(record.lifecycle, ActivityLifecycle::Resumed) {
+                self.queue_pause(other_tag, other_token, user_leaving);
+            }
         }
     }
 
@@ -4119,6 +4167,7 @@ impl AtmsState {
     /// Report `activityPaused`.
     pub fn activity_paused(&mut self, token: u64) -> Result<()> {
         let index = self.ensure_known(token)?;
+        self.pause_issued.remove(&token);
         // AOSP `ActivityRecord.activityPaused` ignores a report from an
         // activity that is no longer the pausing one (an app that starts and
         // immediately finishes, or a late callback after pause). The state is
@@ -4228,6 +4277,7 @@ impl AtmsState {
     /// Report `activityDestroyed`.
     pub fn activity_destroyed(&mut self, token: u64) -> Result<()> {
         self.ensure_known(token)?;
+        self.pause_issued.remove(&token);
         self.saved_instance_states.remove(&token);
         self.transition(token, Transition::Destroy)?;
         self.discard_queued_orientation_for(token);
@@ -5047,6 +5097,12 @@ impl AtmsState {
         }
         self.pending_lifecycle_calls
             .retain(|call| !is_superseded(call));
+        if withdrawn
+            .iter()
+            .any(|item| matches!(item, ClientTransactionItem::PauseActivity { .. }))
+        {
+            self.pause_issued.remove(&token);
+        }
         self.log_event(
             "ActivityManagerResult",
             acos_protocol::LogLevel::Debug,

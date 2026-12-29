@@ -150,6 +150,40 @@ fn a_cross_process_resume_pauses_then_stops_the_previous_top() {
 }
 
 #[test]
+fn a_cross_process_launch_pauses_the_previous_top_once() {
+    let mut atms = state();
+    let a = token(0, 0x111);
+    create_and_start(&mut atms, a, "dev.acos.fixtures.proca/.ProcAActivity");
+    atms.activity_resumed(a, true).expect("A resumes");
+    atms.pending_lifecycle_calls.clear();
+
+    let b = token(1, 0x211);
+    create_and_start(&mut atms, b, "dev.acos.fixtures.procb/.ProcBActivity");
+    atms.pause_other_process_tops_for(b, true);
+    assert_eq!(
+        atms.pending_lifecycle_calls.len(),
+        1,
+        "the launch pauses the covered top before B resumes"
+    );
+    assert_eq!(
+        encoded(&atms.pending_lifecycle_calls[0]),
+        ("PauseActivityItem".to_string(), a)
+    );
+    atms.pending_lifecycle_calls.clear();
+
+    atms.activity_resumed(b, true).expect("B resumes");
+    assert_eq!(
+        atms.pending_lifecycle_calls.len(),
+        1,
+        "B's resume adds the stop without a second pause"
+    );
+    assert_eq!(
+        encoded(&atms.pending_lifecycle_calls[0]),
+        ("StopActivityItem".to_string(), a)
+    );
+}
+
+#[test]
 fn finishing_the_new_top_resumes_the_activity_below_in_the_other_process() {
     let mut atms = state();
     let a = token(0, 0x102);
