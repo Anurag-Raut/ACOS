@@ -565,6 +565,7 @@ fn gesture_host() -> (
         params.type_ = acos_wm::layers::TYPE_APPLICATION;
         params.width = 400;
         params.height = 400;
+        params.flags = acos_wm::layers::FLAG_NOT_TOUCH_MODAL;
         let added = wms
             .wm
             .add_to_display_as_user(session, GESTURE_WINDOW, params, 0)

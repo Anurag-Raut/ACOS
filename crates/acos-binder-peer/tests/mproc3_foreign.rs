@@ -128,6 +128,26 @@ fn a_forwarded_transaction_names_the_calling_app_not_the_host() {
 }
 
 #[test]
+fn a_forwarded_transaction_keeps_the_callers_guest_pid() {
+    let mut peer = Peer::new();
+    peer.register_process_with_pid(1, "dev.acos.fixtures.helloviews", 4242)
+        .expect("tag 1 connects");
+    let (_, node) = app_binder_reply(&mut peer, TAG_PRIMARY);
+    let uid = peer.process_uid(1).expect("the process's uid");
+    let req = Frame::plain(F_REQ, 42, PING_TRANSACTION, 0, node, Vec::new()).sent_by(2, 0);
+    let (_, forwarded) = peer
+        .handle_tagged(1, req)
+        .into_iter()
+        .find(|(_, f)| f.ty == F_TXN)
+        .expect("the transaction was forwarded");
+    assert_eq!(
+        (forwarded.sender_euid, forwarded.sender_pid),
+        (uid as u32, 2),
+        "the target must see the caller's namespace-local pid"
+    );
+}
+
+#[test]
 fn the_owners_reply_is_relayed_back_as_the_callers_reply() {
     let (mut peer, _, node) = peer_with_a_service();
     let req = Frame::plain(F_REQ, 42, PING_TRANSACTION, 0, node, Vec::new());

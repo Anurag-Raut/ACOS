@@ -72,7 +72,7 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public void clearSslPreferences() {
-
+        mCore.clearSslPreferences();
     }
     @Override
     public void clearView() {
@@ -84,8 +84,7 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public android.print.PrintDocumentAdapter createPrintDocumentAdapter(java.lang.String p0) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.createPrintDocumentAdapter(Ljava/lang/String;)Landroid/print/PrintDocumentAdapter;");
+        return mCore.createPrintDocumentAdapter(p0);
     }
     @Override
     public android.webkit.WebMessagePort[] createWebMessageChannel() {
@@ -218,24 +217,19 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public android.webkit.WebViewClient getWebViewClient() {
-        return mCore.client();
+        return mCore.visibleClient();
     }
     @Override
     public android.webkit.WebViewRenderProcess getWebViewRenderProcess() {
-        return new WebViewRenderProcess() {
-            @Override
-            public boolean terminate() {
-                return false;
-            }
-        };
+        return mCore.renderProcess();
     }
     @Override
     public android.webkit.WebViewRenderProcessClient getWebViewRenderProcessClient() {
-        return mRenderProcessClient;
+        return mCore.renderProcessClient();
     }
     @Override
     public android.view.View getZoomControls() {
-        return null;
+        return mCore.zoomControls();
     }
     @Override
     public void goBack() {
@@ -437,7 +431,7 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public void setWebViewRenderProcessClient(java.util.concurrent.Executor p0, android.webkit.WebViewRenderProcessClient p1) {
-        mRenderProcessClient = p1;
+        mCore.setRenderProcessClient(p0, p1);
     }
     @Override
     public boolean showFindDialog(java.lang.String p0, boolean p1) {

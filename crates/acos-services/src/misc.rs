@@ -2260,6 +2260,20 @@ impl ServiceObject for A11yService {
 pub struct InputState {
     /// Registered `IInputDevicesChangedListener` binders.
     pub listeners: Vec<u64>,
+    /// PIDs that registered an `ITabletModeChangedListener`.
+    pub tablet_mode_listeners: Vec<i32>,
+    /// Last accepted `tryPointerSpeed` value.
+    pub pointer_speed: i32,
+    /// Last accepted `setPointerIconType` / `setCustomPointerIcon` type.
+    pub pointer_icon_type: i32,
+    /// Runtime input-port to display-port associations.
+    pub port_associations: std::collections::BTreeMap<String, i32>,
+    /// Runtime input-port to display unique-id associations.
+    pub unique_id_associations: std::collections::BTreeMap<String, String>,
+    /// Input devices disabled via `disableInputDevice`.
+    pub disabled_devices: std::collections::BTreeSet<i32>,
+    /// Non-fatal unsupported-API notes.
+    pub unsupported: Vec<crate::host::UnsupportedNote>,
 }
 
 impl InputState {
@@ -2268,7 +2282,19 @@ impl InputState {
     pub fn new() -> Self {
         Self {
             listeners: Vec::new(),
+            tablet_mode_listeners: Vec::new(),
+            pointer_speed: 0,
+            pointer_icon_type: 1000,
+            port_associations: std::collections::BTreeMap::new(),
+            unique_id_associations: std::collections::BTreeMap::new(),
+            disabled_devices: std::collections::BTreeSet::new(),
+            unsupported: Vec::new(),
         }
+    }
+
+    /// Drain non-fatal unsupported-API notes.
+    pub fn take_unsupported(&mut self) -> Vec<crate::host::UnsupportedNote> {
+        std::mem::take(&mut self.unsupported)
     }
 }
 
@@ -2281,13 +2307,62 @@ impl Default for InputState {
 /// `IInputManager` handler.
 pub struct InputService {
     state: Arc<Mutex<InputState>>,
+    permissions: Option<Arc<Mutex<crate::permissions::PermissionStore>>>,
+    input: Option<Arc<Mutex<crate::window_session::input_dispatch::InputDispatch>>>,
 }
 
 impl InputService {
     /// Wrap shared state.
     #[must_use]
     pub fn new(state: Arc<Mutex<InputState>>) -> Self {
-        Self { state }
+        Self {
+            state,
+            permissions: None,
+            input: None,
+        }
+    }
+
+    /// Attach the session's runtime permission table.
+    #[must_use]
+    pub fn with_permissions(
+        mut self,
+        permissions: Option<Arc<Mutex<crate::permissions::PermissionStore>>>,
+    ) -> Self {
+        self.permissions = permissions;
+        self
+    }
+
+    /// Attach the live input dispatcher that publishes channel messages.
+    #[must_use]
+    pub fn with_input(
+        mut self,
+        input: Arc<Mutex<crate::window_session::input_dispatch::InputDispatch>>,
+    ) -> Self {
+        self.input = Some(input);
+        self
+    }
+
+    fn has_permission(&self, uid: u32, permission: &str) -> bool {
+        if let Some(store) = &self.permissions {
+            let guard = store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return guard.check_uid_permission(uid, permission)
+                == crate::permissions::PERMISSION_GRANTED;
+        }
+        let app_id = uid % 100_000;
+        app_id == 0 || app_id == crate::permissions::SYSTEM_UID
+    }
+
+    fn enforce(&self, permission: &str, message: &str) -> Result<()> {
+        if self.has_permission(acos_parcel::calling_uid(), permission) {
+            Ok(())
+        } else {
+            Err(ServiceError::android(
+                crate::exception::EX_SECURITY,
+                message.to_string(),
+            ))
+        }
     }
 
     /// The `KeyCharacterMap` payload for a synthetic `InputDevice` (W16).
@@ -2417,18 +2492,271 @@ impl ServiceObject for InputService {
                 }
                 Vec::new()
             }
-            "isInTabletMode" | "isMicMuted" => vec![Value::Int(0)],
-            "cancelCurrentTouch"
-            | "setPointerIconType"
-            | "setCustomPointerIcon"
-            | "requestPointerCapture"
-            | "pilferPointers"
-            | "addPortAssociation"
-            | "removePortAssociation"
-            | "addUniqueIdAssociation"
-            | "removeUniqueIdAssociation"
-            | "tryPointerSpeed"
-            | "registerTabletModeChangedListener" => Vec::new(),
+            "isInputDeviceEnabled" => {
+                let device_id = args.first().and_then(Value::as_int).unwrap_or(0);
+                let enabled =
+                    (device_id == 0 || device_id == -1) && !state.disabled_devices.contains(&device_id);
+                vec![Value::Bool(enabled)]
+            }
+            "enableInputDevice" => {
+                self.enforce(
+                    "android.permission.DISABLE_INPUT_DEVICE",
+                    "Requires DISABLE_INPUT_DEVICE permission",
+                )?;
+                let device_id = args.first().and_then(Value::as_int).unwrap_or(0);
+                state.disabled_devices.remove(&device_id);
+                Vec::new()
+            }
+            "disableInputDevice" => {
+                self.enforce(
+                    "android.permission.DISABLE_INPUT_DEVICE",
+                    "Requires DISABLE_INPUT_DEVICE permission",
+                )?;
+                let device_id = args.first().and_then(Value::as_int).unwrap_or(0);
+                state.disabled_devices.insert(device_id);
+                Vec::new()
+            }
+            "hasKeys" => {
+                const MAX_HAS_KEYS_LEN: i32 = 1024;
+                let device_id = args.first().and_then(Value::as_int).unwrap_or(0);
+                let source_mask = args.get(1).and_then(Value::as_int).unwrap_or(-1);
+                let key_codes = match args.get(2) {
+                    Some(Value::IntArray(Some(codes))) => codes.as_slice(),
+                    _ => &[],
+                };
+                let out_len = args.get(3).and_then(Value::as_int).unwrap_or(-1);
+                if out_len > MAX_HAS_KEYS_LEN {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        "keyExists length exceeds maximum",
+                    ));
+                }
+                if out_len < 0 {
+                    vec![Value::Bool(false), Value::BooleanArray(None)]
+                } else {
+                    let count = (out_len as usize).min(key_codes.len());
+                    let maps = crate::keychars::stock();
+                    let keyboard_match =
+                        (device_id == -1 || device_id == -2) && (source_mask & 0x0000_0101) != 0;
+                    let mut exists = vec![false; out_len as usize];
+                    if keyboard_match {
+                        if let Some(kcm) = maps.virtual_keyboard.as_ref().or(maps.generic.as_ref())
+                        {
+                            for i in 0..count {
+                                let code = key_codes[i];
+                                exists[i] = kcm.keys.binary_search_by_key(&code, |k| k.key_code).is_ok();
+                            }
+                        }
+                    }
+                    vec![Value::Bool(true), Value::BooleanArray(Some(exists))]
+                }
+            }
+            "getKeyCodeForKeyLocation" => {
+                let device_id = args.first().and_then(Value::as_int).unwrap_or(0);
+                let location_key_code = args.get(1).and_then(Value::as_int).unwrap_or(0);
+                let mapped = if device_id == -1 || device_id == 0 {
+                    location_key_code
+                } else {
+                    0
+                };
+                vec![Value::Int(mapped)]
+            }
+            "isMicMuted" => vec![Value::Int(0)],
+            "isInTabletMode" => {
+                self.enforce(
+                    "android.permission.TABLET_MODE",
+                    "Requires TABLET_MODE permission",
+                )?;
+                vec![Value::Int(0)]
+            }
+            "registerTabletModeChangedListener" => {
+                self.enforce(
+                    "android.permission.TABLET_MODE",
+                    "Requires TABLET_MODE_LISTENER permission",
+                )?;
+                if args.first().and_then(Value::as_binder).is_none() {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_NULL_POINTER,
+                        "event must not be null",
+                    ));
+                }
+                let pid = acos_parcel::calling_pid();
+                if state.tablet_mode_listeners.contains(&pid) {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_ILLEGAL_STATE,
+                        "The calling process has already registered a TabletModeChangedListener.",
+                    ));
+                }
+                state.tablet_mode_listeners.push(pid);
+                Vec::new()
+            }
+            "tryPointerSpeed" => {
+                self.enforce(
+                    "android.permission.SET_POINTER_SPEED",
+                    "Requires SET_POINTER_SPEED permission",
+                )?;
+                let speed = args.first().and_then(Value::as_int).unwrap_or(0);
+                if !(-7..=7).contains(&speed) {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        "speed out of range",
+                    ));
+                }
+                state.pointer_speed = speed;
+                state.unsupported.push(crate::host::UnsupportedNote {
+                    interface: interface.to_string(),
+                    code: method.code,
+                    method: method.name.clone(),
+                    message: "pointer speed is recorded but not applied to native input".into(),
+                });
+                Vec::new()
+            }
+            "setPointerIconType" => {
+                let icon_type = args.first().and_then(Value::as_int).unwrap_or(0);
+                if icon_type == -1 {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        "Use setCustomPointerIcon to set custom pointers",
+                    ));
+                }
+                state.pointer_icon_type = icon_type;
+                state.unsupported.push(crate::host::UnsupportedNote {
+                    interface: interface.to_string(),
+                    code: method.code,
+                    method: method.name.clone(),
+                    message: "pointer icon is recorded but not applied to native input".into(),
+                });
+                Vec::new()
+            }
+            "setCustomPointerIcon" => {
+                let icon = args.first().and_then(Value::as_parcelable);
+                if !matches!(icon, Some(p) if !matches!(p, Parcelable::Null)) {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_NULL_POINTER,
+                        "icon must not be null",
+                    ));
+                }
+                state.pointer_icon_type = -1;
+                state.unsupported.push(crate::host::UnsupportedNote {
+                    interface: interface.to_string(),
+                    code: method.code,
+                    method: method.name.clone(),
+                    message: "custom pointer icon is recorded but not applied to native input"
+                        .into(),
+                });
+                Vec::new()
+            }
+            "requestPointerCapture" => {
+                let token = args
+                    .first()
+                    .and_then(Value::as_binder)
+                    .map(|binder| binder.0);
+                let Some(token) = token else {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_NULL_POINTER,
+                        "event must not be null",
+                    ));
+                };
+                let enabled = args.get(1).and_then(Value::as_bool).unwrap_or(false);
+                let published = self.input.as_ref().is_some_and(|input| {
+                    input
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .publish_pointer_capture(acos_parcel::BinderId(token), enabled)
+                        .is_ok()
+                });
+                if !published {
+                    state.unsupported.push(crate::host::UnsupportedNote {
+                        interface: interface.to_string(),
+                        code: method.code,
+                        method: method.name.clone(),
+                        message: "pointer capture token has no live input channel".into(),
+                    });
+                }
+                Vec::new()
+            }
+            "cancelCurrentTouch" => {
+                self.enforce(
+                    "android.permission.MONITOR_INPUT",
+                    "Requires MONITOR_INPUT permission",
+                )?;
+                state.unsupported.push(crate::host::UnsupportedNote {
+                    interface: interface.to_string(),
+                    code: method.code,
+                    method: method.name.clone(),
+                    message: "current touch cancellation is not applied".into(),
+                });
+                Vec::new()
+            }
+            "pilferPointers" => {
+                self.enforce(
+                    "android.permission.MONITOR_INPUT",
+                    "Requires MONITOR_INPUT permission",
+                )?;
+                if args.first().and_then(Value::as_binder).is_none() {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_NULL_POINTER,
+                        "inputChannelToken must not be null",
+                    ));
+                }
+                state.unsupported.push(crate::host::UnsupportedNote {
+                    interface: interface.to_string(),
+                    code: method.code,
+                    method: method.name.clone(),
+                    message: "pointer pilfering is not applied to active gestures".into(),
+                });
+                Vec::new()
+            }
+            "addPortAssociation" | "removePortAssociation"
+            | "addUniqueIdAssociation" | "removeUniqueIdAssociation" => {
+                self.enforce(
+                    "android.permission.ASSOCIATE_INPUT_DEVICE_TO_DISPLAY",
+                    "Requires ASSOCIATE_INPUT_DEVICE_TO_DISPLAY permission",
+                )?;
+                let port = args
+                    .first()
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        ServiceError::android(
+                            crate::exception::EX_NULL_POINTER,
+                            "inputPort must not be null",
+                        )
+                    })?
+                    .to_string();
+                match method.name.as_str() {
+                    "addPortAssociation" => {
+                        let display_port = args.get(1).and_then(Value::as_int).unwrap_or(0);
+                        state.port_associations.insert(port, display_port);
+                    }
+                    "removePortAssociation" => {
+                        state.port_associations.remove(&port);
+                    }
+                    "addUniqueIdAssociation" => {
+                        let unique_id = args
+                            .get(1)
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                ServiceError::android(
+                                    crate::exception::EX_NULL_POINTER,
+                                    "displayUniqueId must not be null",
+                                )
+                            })?
+                            .to_string();
+                        state.unique_id_associations.insert(port, unique_id);
+                    }
+                    _ => {
+                        state.unique_id_associations.remove(&port);
+                    }
+                }
+                state.unsupported.push(crate::host::UnsupportedNote {
+                    interface: interface.to_string(),
+                    code: method.code,
+                    method: method.name.clone(),
+                    message: "input-display association is recorded but not applied to native input"
+                        .into(),
+                });
+                Vec::new()
+            }
             _ => {
                 return Err(ServiceError::UnsupportedAndroidApi {
                     interface: interface.to_string(),
@@ -2441,6 +2769,13 @@ impl ServiceObject for InputService {
             reply,
             deliveries: Vec::new(),
         })
+    }
+
+    fn drain_unsupported(&mut self) -> Vec<crate::host::UnsupportedNote> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_unsupported()
     }
 }
 
@@ -5052,5 +5387,146 @@ mod tests {
             err,
             ServiceError::UnsupportedAndroidApi { code: 70, .. }
         ));
+    }
+
+    #[test]
+    fn input_manager_has_keys_and_key_location() {
+        let mut host = crate::host::ServiceHost::standard();
+        let binder = host.check_service("input").unwrap().unwrap();
+        let method = host
+            .method("android.hardware.input.IInputManager", "hasKeys")
+            .expect("hasKeys method")
+            .clone();
+        let mut data = crate::codec::build_request(
+            "android.hardware.input.IInputManager",
+            &method,
+            &[
+                Value::Int(-2),
+                Value::Int(-1),
+                Value::IntArray(Some(vec![29, 9999])),
+                Value::Int(2),
+            ],
+        )
+        .unwrap();
+        data.set_data_position(0);
+        let mut reply = acos_parcel::Parcel::new();
+        host.transact(binder, method.code, &mut data, &mut reply, 0)
+            .unwrap();
+        reply.set_data_position(0);
+        let decoded =
+            crate::codec::parse_reply("android.hardware.input.IInputManager", &method, &mut reply)
+                .unwrap();
+        assert_eq!(decoded[0], Value::Bool(true));
+        if let Value::BooleanArray(Some(flags)) = &decoded[1] {
+            assert_eq!(flags.len(), 2);
+            assert!(!flags[1]);
+        } else {
+            panic!("expected BooleanArray reply");
+        }
+
+        let loc_method = host
+            .method(
+                "android.hardware.input.IInputManager",
+                "getKeyCodeForKeyLocation",
+            )
+            .expect("getKeyCodeForKeyLocation method")
+            .clone();
+        let mut loc_data = crate::codec::build_request(
+            "android.hardware.input.IInputManager",
+            &loc_method,
+            &[Value::Int(-1), Value::Int(29)],
+        )
+        .unwrap();
+        loc_data.set_data_position(0);
+        let mut loc_reply = acos_parcel::Parcel::new();
+        host.transact(binder, loc_method.code, &mut loc_data, &mut loc_reply, 0)
+            .unwrap();
+        loc_reply.set_data_position(0);
+        let loc_decoded = crate::codec::parse_reply(
+            "android.hardware.input.IInputManager",
+            &loc_method,
+            &mut loc_reply,
+        )
+        .unwrap();
+        assert_eq!(loc_decoded, vec![Value::Int(29)]);
+
+        let mut bad_req = crate::codec::build_request(
+            "android.hardware.input.IInputManager",
+            &method,
+            &[
+                Value::Int(-2),
+                Value::Int(-1),
+                Value::IntArray(Some(vec![29])),
+                Value::Int(i32::MAX),
+            ],
+        )
+        .unwrap();
+        bad_req.set_data_position(0);
+        let mut bad_reply = acos_parcel::Parcel::new();
+        let err = host
+            .transact(binder, method.code, &mut bad_req, &mut bad_reply, 0)
+            .expect_err("oversized out_len must be refused");
+        assert_eq!(err.code(), "SERVICE_ANDROID_EXCEPTION");
+    }
+
+    #[test]
+    fn input_manager_enable_disable_device() {
+        let mut host = crate::host::ServiceHost::standard();
+        let binder = host.check_service("input").unwrap().unwrap();
+        let is_enabled = host
+            .method("android.hardware.input.IInputManager", "isInputDeviceEnabled")
+            .unwrap()
+            .clone();
+        let disable = host
+            .method("android.hardware.input.IInputManager", "disableInputDevice")
+            .unwrap()
+            .clone();
+        let enable = host
+            .method("android.hardware.input.IInputManager", "enableInputDevice")
+            .unwrap()
+            .clone();
+
+        let call_is_enabled = |host: &mut crate::host::ServiceHost, id: i32| {
+            let mut req = crate::codec::build_request(
+                "android.hardware.input.IInputManager",
+                &is_enabled,
+                &[Value::Int(id)],
+            )
+            .unwrap();
+            req.set_data_position(0);
+            let mut rep = acos_parcel::Parcel::new();
+            host.transact(binder, is_enabled.code, &mut req, &mut rep, 0)
+                .unwrap();
+            rep.set_data_position(0);
+            crate::codec::parse_reply("android.hardware.input.IInputManager", &is_enabled, &mut rep)
+                .unwrap()
+        };
+
+        assert_eq!(call_is_enabled(&mut host, 0), vec![Value::Bool(true)]);
+        assert_eq!(call_is_enabled(&mut host, 99), vec![Value::Bool(false)]);
+
+        let mut req = crate::codec::build_request(
+            "android.hardware.input.IInputManager",
+            &disable,
+            &[Value::Int(0)],
+        )
+        .unwrap();
+        req.set_data_position(0);
+        let mut rep = acos_parcel::Parcel::new();
+        host.transact(binder, disable.code, &mut req, &mut rep, 0)
+            .unwrap();
+        assert_eq!(call_is_enabled(&mut host, 0), vec![Value::Bool(false)]);
+
+        let mut req = crate::codec::build_request(
+            "android.hardware.input.IInputManager",
+            &enable,
+            &[Value::Int(0)],
+        )
+        .unwrap();
+        req.set_data_position(0);
+        let mut rep = acos_parcel::Parcel::new();
+        host.transact(binder, enable.code, &mut req, &mut rep, 0)
+            .unwrap();
+        assert_eq!(call_is_enabled(&mut host, 0), vec![Value::Bool(true)]);
     }
 }

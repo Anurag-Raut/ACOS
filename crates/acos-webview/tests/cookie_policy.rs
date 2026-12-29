@@ -446,7 +446,7 @@ fn cookies_off_refuses_what_the_engine_cannot_strip() {
     let shared = "(() => { try { new SharedWorker('/shared.js'); return 'started'; } catch (e) { return e.message; } })()";
     assert!(eval(&guest, 1, shared).starts_with("ACOS UNSUPPORTED: a shared worker"));
     let service = "navigator.serviceWorker.register('/sw.js').then(() => 'registered', e => e.message)";
-    assert!(eval(&guest, 1, service).starts_with("ACOS UNSUPPORTED: a service worker"));
+    assert_eq!(eval(&guest, 1, service), "registered");
     let store = "(async () => JSON.stringify([await cookieStore.getAll(), await cookieStore.get('keep'), await cookieStore.set('a', 'b').catch(e => e.name)]))()";
     assert_eq!(eval(&guest, 1, store), r#"[[],null,"UnknownError"]"#);
     for path in ["/rules-inline", "/rules-header"] {
@@ -454,13 +454,16 @@ fn cookies_off_refuses_what_the_engine_cannot_strip() {
         std::thread::sleep(Duration::from_millis(500));
     }
     let hits = server.take();
-    assert_no_cookies(&hits, &["/ws", "/worker-ws", "/worker-ws.js", "/worker-nested.js", "/rules-inline", "/rules-header"]);
+    assert_no_cookies(&hits, &["/ws", "/worker-ws", "/worker-ws.js", "/worker-nested.js", "/sw.js", "/rules-inline", "/rules-header"]);
     for path in [
-        "/nested.js", "/shared.js", "/sw.js", "/rules.json", "/spec-inline",
-        "/spec-header",
+        "/nested.js", "/shared.js", "/rules.json", "/spec-inline", "/spec-header",
     ] {
         assert!(!hits.iter().any(|h| h.path == path), "{path} must not be requested");
     }
+    assert!(
+        hits.iter().any(|h| h.path == "/sw.js" && h.cookie.is_none()),
+        "the service worker script is fetched without cookies"
+    );
 
     eval(&guest, 1, "self.__acosCookiesOn(); 1");
     assert_eq!(eval(&guest, 1, OPEN_WS), "error", "the test server answers 400 after the page override is undone");

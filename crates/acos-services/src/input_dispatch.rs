@@ -117,6 +117,8 @@ pub struct InputDispatch {
     /// The window the dispatcher last sent `FOCUS(true)` to. Only a change
     /// publishes, so a repeated `set_focus` is free.
     focused: Option<u64>,
+    /// The window that currently holds pointer capture, if any.
+    pointer_capture: Option<u64>,
     relayouts: usize,
     events: Vec<InputEvent>,
     plan: Option<Injection>,
@@ -219,6 +221,9 @@ impl InputDispatch {
         }
         if let Some(old) = previous {
             let token = BinderId(old);
+            if self.pointer_capture == Some(old) {
+                let _ = self.publish_pointer_capture(token, false);
+            }
             if self.tokens.contains(&old) {
                 self.publish_focus(token, false)?;
             }
@@ -250,6 +255,53 @@ impl InputDispatch {
             detail: format!("hasFocus={has_focus}"),
         });
         Ok(seq)
+    }
+
+    /// Publish the `CAPTURE(pointerCaptureEnabled)` message on `token`'s
+    /// channel. `InputDispatcher::setPointerCaptureLocked` sends this when a
+    /// window requests or releases pointer capture, and the receiver's
+    /// `onPointerCaptureEvent` turns it into `View.onPointerCaptureChange`.
+    pub fn publish_pointer_capture(&mut self, token: BinderId, enabled: bool) -> Result<u32> {
+        if enabled {
+            if let Some(previous) = self.pointer_capture {
+                if previous != token.0 && self.tokens.contains(&previous) {
+                    let old = BinderId(previous);
+                    if let Some(publisher) = self.registry.publisher_mut(old) {
+                        let seq = publisher.capture(false)?;
+                        self.events.push(InputEvent::Published {
+                            token: old,
+                            seq,
+                            kind: "capture",
+                            detail: "pointerCaptureEnabled=false".into(),
+                        });
+                    }
+                }
+            }
+        }
+        let Some(publisher) = self.registry.publisher_mut(token) else {
+            return Err(ChannelError::Malformed("unknown input token"));
+        };
+        let seq = publisher.capture(enabled)?;
+        self.pointer_capture = if enabled {
+            Some(token.0)
+        } else if self.pointer_capture == Some(token.0) {
+            None
+        } else {
+            self.pointer_capture
+        };
+        self.events.push(InputEvent::Published {
+            token,
+            seq,
+            kind: "capture",
+            detail: format!("pointerCaptureEnabled={enabled}"),
+        });
+        Ok(seq)
+    }
+
+    /// The window that currently holds pointer capture, if any.
+    #[must_use]
+    pub fn pointer_capture(&self) -> Option<BinderId> {
+        self.pointer_capture.map(BinderId)
     }
 
     /// Write the W2 `out InputChannel` body from the registry, then drop this
@@ -933,6 +985,12 @@ impl InputDispatch {
             return Err(ChannelError::Malformed("no input channel for the key event"));
         };
         event.event_id = publisher.allocate_event_id();
+        const FLAG_LONG_PRESS: i32 = 0x80;
+        if event.repeat_count == 1 {
+            event.flags |= FLAG_LONG_PRESS;
+        } else {
+            event.flags &= !FLAG_LONG_PRESS;
+        }
         let dispatch = publisher.publish_key(&event)?;
         self.events.push(InputEvent::Published {
             token,
@@ -1146,6 +1204,9 @@ impl InputDispatch {
         if self.focused == Some(token.0) {
             self.focused = None;
         }
+        if self.pointer_capture == Some(token.0) {
+            self.pointer_capture = None;
+        }
         if was {
             self.events.push(InputEvent::Closed { token });
             self.removals += 1;
@@ -1338,6 +1399,45 @@ impl InputHost {
             });
         }
         None
+    }
+
+    /// Live windows above `primary` that watch outside touches at `(x, y)`.
+    #[must_use]
+    pub fn outside_touch_targets(
+        &self,
+        x: f32,
+        y: f32,
+        primary: BinderId,
+    ) -> Vec<(BinderId, (i32, i32))> {
+        let Some(stack) = self.stack.as_ref() else {
+            return Vec::new();
+        };
+        let point = acos_wm::geom::PointI::new(x as i32, y as i32);
+        let candidates = {
+            let wms = stack
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            wms.wm
+                .outside_touch_watchers(point, Some(primary.0))
+                .into_iter()
+                .map(|window| {
+                    let origin = wms
+                        .wm
+                        .windows
+                        .get(&window)
+                        .map(|record| (record.frame.left, record.frame.top))
+                        .unwrap_or((0, 0));
+                    (window, origin)
+                })
+                .collect::<Vec<_>>()
+        };
+        candidates
+            .into_iter()
+            .filter_map(|(window, origin)| {
+                let token = BinderId(window);
+                self.is_live(token).then_some((token, origin))
+            })
+            .collect()
     }
 
     /// The live window tokens (`{:#x}` strings), for diagnostics.
@@ -1871,12 +1971,32 @@ impl InputHost {
             let Some(target) = self.touch_target(hit_x, hit_y) else {
                 return Err((no_touch_target(hit_x, hit_y), false));
             };
+            let watchers = if (action & 0xff) == crate::input_channel::ACTION_DOWN {
+                self.outside_touch_targets(hit_x, hit_y, target.token)
+            } else {
+                Vec::new()
+            };
             let local: Vec<(i32, f32, f32)> = pointers
                 .iter()
                 .map(|&(id, x, y)| (id, x - target.origin.0 as f32, y - target.origin.1 as f32))
                 .collect();
             let gesture = {
                 let mut dispatch = lock(&self.state);
+                for (watcher_token, watcher_origin) in watchers {
+                    let watcher_local = [(
+                        pointers[0].0,
+                        pointers[0].1 - watcher_origin.0 as f32,
+                        pointers[0].2 - watcher_origin.1 as f32,
+                    )];
+                    dispatch.raw_origin = (watcher_origin.0 as f32, watcher_origin.1 as f32);
+                    let _ = dispatch.inject_motion_frame(
+                        watcher_token,
+                        crate::input_channel::ACTION_OUTSIDE,
+                        down_time,
+                        event_time,
+                        &watcher_local,
+                    );
+                }
                 dispatch.raw_origin = (target.origin.0 as f32, target.origin.1 as f32);
                 let gesture = dispatch.inject_motion_frame(
                     target.token,
@@ -1952,6 +2072,55 @@ impl InputHost {
                 dispatch.inject_key_event(
                     token, action, code, meta_state, device_id, down_time, event_time,
                 )
+            })
+            .map_err(|err| (err, false))?;
+        self.collect(&token, &gesture, ack_wait)
+            .map_err(|err| (err, true))
+    }
+
+    pub fn key_longpress_checked(
+        &self,
+        code: i32,
+        meta_state: i32,
+        device_id: i32,
+        down_time: i64,
+        ack_wait: Duration,
+    ) -> std::result::Result<InjectedGesture, (ChannelError, bool)> {
+        const LONG_PRESS_NS: i64 = 500_000_000;
+        let make = |action, repeat_count, event_time| crate::input_channel::KeyEvent {
+            event_id: 0,
+            device_id,
+            source: crate::input_channel::SOURCE_KEYBOARD,
+            display_id: 0,
+            action,
+            flags: 0,
+            key_code: code,
+            scan_code: 0,
+            meta_state,
+            repeat_count,
+            down_time,
+            event_time,
+            hmac: [0u8; 32],
+        };
+        let down = make(crate::input_channel::KEY_ACTION_DOWN, 0, down_time);
+        let repeat = make(
+            crate::input_channel::KEY_ACTION_DOWN,
+            1,
+            down_time.saturating_add(LONG_PRESS_NS),
+        );
+        let up = make(
+            crate::input_channel::KEY_ACTION_UP,
+            0,
+            down_time.saturating_add(LONG_PRESS_NS + 50_000_000),
+        );
+        let (token, gesture) = lock(&self.state)
+            .publish_on_focused(|dispatch, token| {
+                let mut g = dispatch.publish_key_event(token, down)?;
+                let g2 = dispatch.publish_key_event(token, repeat)?;
+                g.dispatches.extend(g2.dispatches);
+                let g3 = dispatch.publish_key_event(token, up)?;
+                g.dispatches.extend(g3.dispatches);
+                Ok(g)
             })
             .map_err(|err| (err, false))?;
         self.collect(&token, &gesture, ack_wait)
@@ -2318,7 +2487,9 @@ mod touch_target_tests {
     use crate::input_channel::{InputMessage, LoopbackConsumer};
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     use acos_wm::display::DEFAULT_INSETS_MODE;
-    use acos_wm::layers::{FLAG_NOT_FOCUSABLE, FLAG_NOT_TOUCHABLE, TYPE_APPLICATION};
+    use acos_wm::layers::{
+        FLAG_NOT_FOCUSABLE, FLAG_NOT_TOUCHABLE, FLAG_NOT_TOUCH_MODAL, TYPE_APPLICATION,
+    };
 
     const ACTIVITY: u64 = 0x5a01;
     const DIALOG: u64 = 0x5a02;
@@ -2346,6 +2517,7 @@ mod touch_target_tests {
             dialog.type_ = TYPE_APPLICATION;
             dialog.width = 600;
             dialog.height = 400;
+            dialog.flags = FLAG_NOT_TOUCH_MODAL;
             wms.wm
                 .add_to_display_as_user(session, BinderId(DIALOG), dialog, 0)
                 .expect("add dialog");

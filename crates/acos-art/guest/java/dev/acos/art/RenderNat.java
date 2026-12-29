@@ -71,6 +71,12 @@ public final class RenderNat {
     public static native int cameraSinkRelease(int streamId);
 
     /**
+     * Bind the natives of {@code android.os.PerformanceHintManager} to the
+     * local fake performance-hint manager. Returns 1 on success, -1 on error.
+     */
+    public static native int registerPerformanceHint();
+
+    /**
      * Bind the natives of {@code android.view.TextureViewOverlay}. Returns 1 on
      * success, 0 when the sysroot has no such class, -1 on a missing symbol.
      */

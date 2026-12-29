@@ -51,6 +51,7 @@
             no_history: None,
             exclude_from_recents: None,
             document_launch_mode: None,
+            lock_task_mode: None,
             max_recents: None,
             auto_remove_from_recents: None,
             supports_picture_in_picture: None,
@@ -96,6 +97,7 @@
             no_history: None,
             exclude_from_recents: None,
             document_launch_mode: None,
+            lock_task_mode: None,
             max_recents: None,
             auto_remove_from_recents: None,
             supports_picture_in_picture: None,
@@ -177,6 +179,11 @@
                 class: "dev.acos.fixtures.svcprovider.EchoProvider".into(),
                 authority: "dev.acos.fixtures.svcprovider".into(),
                 exported: false,
+                process_name: "dev.acos.fixtures.svcprovider".into(),
+                read_permission: String::new(),
+                write_permission: String::new(),
+                grant_uri_permissions: false,
+                init_order: 0,
             }],
             target_sdk: None,
             disabled: Default::default(),
@@ -5632,3 +5639,27 @@
         assert!(state.ordered_broadcasts.is_empty());
         assert!(state.pending_ordered_broadcasts.is_empty());
     }
+
+#[test]
+fn service_process_name_keeps_the_declared_secondary_process() {
+    let mut db = ManifestDb::new();
+    db.service_processes.insert(
+        ("pkg".into(), "pkg.Remote".into()),
+        ("pkg:remote".into(), false),
+    );
+    db.service_processes.insert(
+        ("pkg".into(), "pkg.Isolated".into()),
+        ("pkg:iso".into(), true),
+    );
+    db.service_processes.insert(
+        ("pkg".into(), "pkg.Local".into()),
+        ("pkg".into(), false),
+    );
+    assert_eq!(db.service_process_name("pkg", "pkg.Remote"), "pkg:remote");
+    assert_eq!(
+        db.service_process_name("pkg", "pkg.Isolated"),
+        "pkg:iso:pkg.Isolated"
+    );
+    assert_eq!(db.service_process_name("pkg", "pkg.Local"), "pkg");
+    assert_eq!(db.service_process_name("pkg", "pkg.Unknown"), "pkg");
+}

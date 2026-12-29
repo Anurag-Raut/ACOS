@@ -235,6 +235,10 @@ pub struct LiveHandles {
     pub uri_grants: std::sync::Arc<std::sync::Mutex<crate::uri_grants::UriGrantStore>>,
     /// Per-app locale choices and override configs (`ILocaleManager`).
     pub locale: std::sync::Arc<std::sync::Mutex<crate::extras::LocaleState>>,
+    /// Shared settings state (`content://settings`).
+    pub settings: std::sync::Arc<std::sync::Mutex<crate::provider::SettingsState>>,
+    /// Session account state (`IAccountManager`).
+    pub account: std::sync::Arc<std::sync::Mutex<crate::account::AccountState>>,
 }
 
 /// Install the standard ACOS service set on `host`.
@@ -300,9 +304,10 @@ pub fn install_with_handles_and_insets(
     // It also installs the compositor-**client** node (C1) and returns its
     // shared state; the session installs it first so `relayout` can bind the
     // window's `SurfaceControl` to a real layer (W5).
-    let (_frame_clock, compositor) = crate::compositor_client::install_full(
+    let (_frame_clock, compositor) = crate::compositor_client::install_full_with_wms(
         host,
         crate::compositor_client::DisplayDescriptor::reference(),
+        Some(Arc::clone(&wms_state)),
     );
 
     // W1/MPROC5c: the `IWindowSession` node is created **per openSession call**
@@ -318,6 +323,17 @@ pub fn install_with_handles_and_insets(
     // `AccessibilityWindowManager` -> `TYPE_WINDOWS_CHANGED`).
     let settings = Arc::new(Mutex::new(crate::provider::SettingsState::new()));
     host.set_settings(&settings);
+    let initial_font_scale = settings
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(crate::provider::Namespace::System, "font_scale")
+        .and_then(|value| value.parse::<f32>().ok())
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .unwrap_or(1.0);
+    wms_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .set_font_scale(initial_font_scale);
     let a11y = Arc::new(Mutex::new(crate::misc::A11yState::with_settings(
         Arc::clone(&settings),
     )));
@@ -405,7 +421,16 @@ pub fn install_with_handles_and_insets(
     let picker = Arc::new(Mutex::new(crate::picker_provider::PickerRegistry::new()));
     let shared = Arc::new(Mutex::new(crate::shared_storage::SharedStorage::default()));
     let uri_grants = Arc::new(Mutex::new(crate::uri_grants::UriGrantStore::new()));
+    let pms_shared = Arc::new(Mutex::new(crate::pms::PmsState::hello_views()));
     let atms = Arc::new(Mutex::new(atms_state));
+    if let Some(sessions) = wms_install
+        .sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_mut()
+    {
+        sessions.set_atms(Arc::clone(&atms));
+    }
     // The handles a live session drives: the same input producer the window
     // sessions use, the compositor state, the window state, the intent capture
     // target, the foreground process tag and the activity manager's state.
@@ -422,6 +447,11 @@ pub fn install_with_handles_and_insets(
         uimode: Arc::clone(&uimode),
         uri_grants: Arc::clone(&uri_grants),
         locale: Arc::clone(&locale),
+        settings: Arc::clone(&settings),
+        account: Arc::new(Mutex::new(crate::account::AccountState::new(
+            Arc::clone(&pms_shared),
+            host.node_registrar(),
+        ))),
     };
     host.set_capability_prompts(Arc::clone(&prompts));
     host.set_picker_registry(Arc::clone(&picker));
@@ -472,7 +502,6 @@ pub fn install_with_handles_and_insets(
     // from the package manager (lazily, after the APK is installed) instead of
     // trusting the launch config, and the dispatcher needs the state for the
     // system -> app bind (`attachApplication` / `publishService`).
-    let pms_shared = Arc::new(Mutex::new(crate::pms::PmsState::hello_views()));
     atms.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .ams
@@ -513,6 +542,8 @@ pub fn install_with_handles_and_insets(
             Arc::clone(&package_installer_state),
         )),
     );
+    let account_state = Arc::clone(&live.account);
+    host.set_account_state(Arc::clone(&account_state));
     {
         let mut a11y_state = a11y
             .lock()
@@ -551,13 +582,23 @@ pub fn install_with_handles_and_insets(
     let clipboard = crate::clipboard::shared();
     let permission = Arc::new(Mutex::new(crate::declared::PermissionState::new()));
     let users = Arc::new(Mutex::new(crate::declared::UserState::new()));
-    let notification = Arc::new(Mutex::new(crate::declared::NotificationState::new()));
+    let notification = Arc::new(Mutex::new(
+        crate::declared::notification_state_with_toast_dependencies(
+            Arc::clone(&permissions),
+            Arc::clone(&atms),
+            Arc::clone(&a11y),
+            Arc::clone(&pms_shared),
+        ),
+    ));
     let statusbar = Arc::new(Mutex::new(crate::declared::StatusBarState::new()));
     let connectivity = Arc::new(Mutex::new(crate::connectivity::ConnectivityState::new()));
     host.set_connectivity_state(Some(Arc::clone(&connectivity)));
     let shortcuts = Arc::new(Mutex::new(crate::extras::ShortcutState::new()));
     let jobs = Arc::new(Mutex::new(crate::job_scheduler::JobState::new()));
     let power = Arc::new(Mutex::new(crate::extras::PowerState::new()));
+    host.set_power_state(Some(Arc::clone(&power)));
+    let thermal = Arc::new(Mutex::new(crate::extras::ThermalState::new()));
+    host.set_thermal_state(Some(Arc::clone(&thermal)));
     let alarm = Arc::new(Mutex::new(crate::alarm_manager::AlarmState::new()));
     let notification_for_atms = Arc::clone(&notification);
     {
@@ -848,8 +889,14 @@ pub fn install_with_handles_and_insets(
                 .with_pms(Arc::clone(&content_pms)),
         ) as Box<dyn ServiceObject>
     });
+    let input_dispatch = Arc::clone(input_host.state());
+    let input_permissions = Arc::clone(&permissions);
     host.register("input", "android.hardware.input.IInputManager", move |_w| {
-        Box::new(crate::misc::InputService::new(Arc::clone(&input))) as Box<dyn ServiceObject>
+        Box::new(
+            crate::misc::InputService::new(Arc::clone(&input))
+                .with_permissions(Some(Arc::clone(&input_permissions)))
+                .with_input(Arc::clone(&input_dispatch)),
+        ) as Box<dyn ServiceObject>
     });
 
     // T-38: the in-process IME. `IInputMethodSession`/`IImeTracker` are
@@ -991,14 +1038,26 @@ pub fn install_with_handles_and_insets(
             Arc::clone(&jobs_pms),
         )) as Box<dyn ServiceObject>
     });
+    let power_permissions = Arc::clone(&permissions);
+    let power_settings = Arc::clone(&settings);
     host.register("power", "android.os.IPowerManager", move |_w| {
-        Box::new(crate::extras::PowerService::new(Arc::clone(&power))) as Box<dyn ServiceObject>
+        Box::new(crate::extras::PowerService::with_dependencies(
+            Arc::clone(&power),
+            Arc::clone(&power_permissions),
+            Arc::clone(&power_settings),
+        )) as Box<dyn ServiceObject>
     });
+    let account_service = Arc::clone(&account_state);
     host.register("account", "android.accounts.IAccountManager", move |_w| {
-        Box::new(crate::extras::AccountService::new()) as Box<dyn ServiceObject>
+        Box::new(crate::account::AccountService::new(Arc::clone(
+            &account_service,
+        ))) as Box<dyn ServiceObject>
     });
+    let thermal_state = Arc::clone(&thermal);
     host.register("thermalservice", "android.os.IThermalService", move |_w| {
-        Box::new(crate::extras::ThermalService::new()) as Box<dyn ServiceObject>
+        Box::new(crate::extras::ThermalService::with_state(Arc::clone(
+            &thermal_state,
+        ))) as Box<dyn ServiceObject>
     });
     let widget_pms = Arc::clone(&pms_shared);
     host.register(

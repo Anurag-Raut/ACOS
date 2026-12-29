@@ -820,6 +820,8 @@ pub struct ServiceHost {
     /// would keep the settings provider's generation memfd alive after detach
     /// (the conformance kit's `detach-restores` baseline).
     a11y: Option<std::sync::Weak<std::sync::Mutex<crate::misc::A11yState>>>,
+    /// The Session's shared account state and authenticator binds.
+    account: Option<std::sync::Weak<std::sync::Mutex<crate::account::AccountState>>>,
     /// The default-network state the session's `connectivity` service answers
     /// from (`core`'s, or the `network` module's while it is attached). A module
     /// whose own state changes the default network (`net.wifi`) moves it through
@@ -911,6 +913,8 @@ pub struct ServiceHost {
     picker: Option<std::sync::Arc<std::sync::Mutex<crate::picker_provider::PickerRegistry>>>,
     shared_storage: Option<std::sync::Arc<std::sync::Mutex<crate::shared_storage::SharedStorage>>>,
     battery: Option<std::sync::Arc<std::sync::Mutex<crate::modules::battery::BatteryState>>>,
+    power: Option<std::sync::Arc<std::sync::Mutex<crate::extras::PowerState>>>,
+    thermal: Option<std::sync::Arc<std::sync::Mutex<crate::extras::ThermalState>>>,
     wifi: Option<std::sync::Arc<std::sync::Mutex<crate::modules::wifi::WifiState>>>,
     status_strip: Option<
         std::sync::Arc<std::sync::Mutex<crate::status_strip::StatusStripState>>,
@@ -1239,6 +1243,7 @@ impl ServiceHost {
             notification: None,
             statusbar: None,
             a11y: None,
+            account: None,
             connectivity: None,
             a11y_connection: None,
             a11y_window_token: None,
@@ -1266,6 +1271,8 @@ impl ServiceHost {
             picker: None,
             shared_storage: None,
             battery: None,
+            power: None,
+            thermal: None,
             wifi: None,
             status_strip: None,
             status_strip_timezone: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -1316,6 +1323,21 @@ impl ServiceHost {
     /// a window session's process died). A later transaction on the handle
     /// fails structurally instead of reaching a stale object.
     pub fn drop_dynamic_node(&mut self, binder: BinderId) -> bool {
+        let dropped_pending = {
+            let mut queue = self
+                .pending_nodes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let before = queue.len();
+            queue.retain(|node| node.binder.0 != binder.0);
+            queue.len() != before
+        };
+        if dropped_pending {
+            self.binder_descriptors.remove(&binder.0);
+            self.first_use_hooks.remove(&binder.0);
+            self.registry.remove(binder);
+            return true;
+        }
         self.binder_descriptors.remove(&binder.0);
         self.first_use_hooks.remove(&binder.0);
         self.registry.remove(binder);
@@ -2718,6 +2740,15 @@ impl ServiceHost {
 
     pub fn service_process_died_with_binders(&mut self, tag: u32, owned_binders: &[BinderId]) {
         self.notify_process_tag_died(tag);
+        if let Some(notif) = &self.notification {
+            let front_dead = notif
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .process_died(tag, owned_binders);
+            if front_dead {
+                crate::declared::drive_toasts(notif, std::time::Instant::now(), false);
+            }
+        }
         self.release_process_compositor_buffers(tag, owned_binders);
         self.cleanup_process_alarms(tag, owned_binders);
         let dead_alarm_nodes: Vec<BinderId> = {
@@ -3158,6 +3189,29 @@ impl ServiceHost {
         self.a11y = Some(std::sync::Arc::downgrade(&state));
     }
 
+    /// Install the account state the dispatcher hooks into.
+    pub fn set_account_state(
+        &mut self,
+        state: std::sync::Arc<std::sync::Mutex<crate::account::AccountState>>,
+    ) {
+        self.account = Some(std::sync::Arc::downgrade(&state));
+    }
+
+    /// Drain process spawns requested by pending authenticator binds.
+    #[must_use]
+    pub fn take_account_spawn_requests(&mut self) -> Vec<crate::ams::ProcessSpawnRequest> {
+        self.account
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .map(|state| {
+                state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take_spawn_requests()
+            })
+            .unwrap_or_default()
+    }
+
     /// Publish the default-network state the `connectivity` service answers
     /// from. Called by [`crate::registry::install`] for `core`'s service and by
     /// the `network` module while it replaces it (and again, with `core`'s
@@ -3183,6 +3237,52 @@ impl ServiceHost {
         &self,
     ) -> Option<std::sync::Arc<std::sync::Mutex<crate::modules::battery::BatteryState>>> {
         self.battery.clone()
+    }
+
+    pub fn set_power_state(
+        &mut self,
+        state: Option<std::sync::Arc<std::sync::Mutex<crate::extras::PowerState>>>,
+    ) {
+        self.power = state;
+    }
+
+    #[must_use]
+    pub fn power_state(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::extras::PowerState>>> {
+        self.power.clone()
+    }
+
+    pub fn set_thermal_state(
+        &mut self,
+        state: Option<std::sync::Arc<std::sync::Mutex<crate::extras::ThermalState>>>,
+    ) {
+        self.thermal = state;
+    }
+
+    #[must_use]
+    pub fn thermal_state(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::extras::ThermalState>>> {
+        self.thermal.clone()
+    }
+
+    /// `cmd thermalservice override-status` / `reset`: update the shared status
+    /// and queue one `IThermalStatusListener.onStatusChange` per listener.
+    pub fn shell_thermal_status(&mut self, status: i32) -> Result<()> {
+        let Some(thermal) = self.thermal.as_ref() else {
+            return Err(ServiceError::Internal(
+                "no thermal service state in this session".into(),
+            ));
+        };
+        let deliveries = thermal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_status(status);
+        for delivery in deliveries {
+            self.queue_delivery(delivery);
+        }
+        Ok(())
     }
 
     pub fn set_wifi_state(
@@ -4694,6 +4794,17 @@ impl ServiceHost {
         Ok(self.atms_service()?.activity_stack())
     }
 
+    /// Return the session's current night mode label for `cmd uimode night`.
+    pub fn shell_uimode_night(&mut self) -> Result<&'static str> {
+        let mode = self.atms_service()?.night_mode();
+        Ok(match mode {
+            crate::declared::MODE_NIGHT_YES => "yes",
+            crate::declared::MODE_NIGHT_AUTO => "auto",
+            crate::declared::MODE_NIGHT_CUSTOM => "custom_schedule",
+            _ => "no",
+        })
+    }
+
     /// `settings get|put|delete|list` on the session's settings provider state.
     /// `Ok(None)` is an unset key. A put bumps the generation the framework's
     /// settings cache checks; content observers are not notified.
@@ -4718,24 +4829,156 @@ impl ServiceHost {
         let settings = self
             .settings()
             .ok_or_else(|| ServiceError::Internal("no settings provider state".into()))?;
-        let mut settings = settings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match (verb, value) {
-            ("get", _) => Ok(settings.get(namespace, key)),
-            ("list", _) => Ok(Some(
-                settings
-                    .map(namespace)
-                    .iter()
-                    .map(|(key, value)| format!("{key}={value}\n"))
-                    .collect(),
-            )),
-            ("put", Some(value)) => {
-                settings.put(namespace, key, value);
-                Ok(None)
+        let result = {
+            let mut settings = settings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match (verb, value) {
+                ("get", _) => Ok(settings.get(namespace, key)),
+                ("list", _) => Ok(Some(
+                    settings
+                        .map(namespace)
+                        .iter()
+                        .map(|(key, value)| format!("{key}={value}\n"))
+                        .collect(),
+                )),
+                ("put", Some(value)) => {
+                    settings.put(namespace, key, value);
+                    Ok(None)
+                }
+                ("put", None) => Err(refused("put needs a value".into())),
+                ("delete", _) => {
+                    settings.delete(namespace, key);
+                    Ok(None)
+                }
+                _ => Err(refused("use get, put, delete or list".into())),
             }
-            _ => Err(refused("use get, put or list".into())),
+        }?;
+        let pending = self.take_settings_deliveries();
+        if !pending.is_empty() {
+            self.deliveries.extend(pending);
+            if let Some(wake) = &self.delivery_wake {
+                wake.wake();
+            }
         }
+        Ok(result)
+    }
+
+    /// Build the full `CoreSettingsObserver` bundle from the current settings
+    /// state, matching AOSP's secure/system/global maps.
+    fn core_settings_bundle(state: &crate::provider::SettingsState) -> crate::value::Bundle {
+        use crate::provider::Namespace;
+        use crate::value::Value;
+        let mut entries = Vec::new();
+        for key in [
+            "long_press_timeout",
+            "multi_press_timeout",
+            "key_repeat_timeout_ms",
+            "key_repeat_delay_ms",
+        ] {
+            if let Some(value) = state
+                .get(Namespace::Secure, key)
+                .and_then(|v| v.parse::<i32>().ok())
+            {
+                entries.push((key.to_string(), Value::Int(value)));
+            }
+        }
+        if let Some(value) = state.get(Namespace::System, "time_12_24") {
+            entries.push(("time_12_24".to_string(), Value::Str(Some(value))));
+        }
+        for key in [
+            "debug_view_attributes",
+            "angle_gl_driver_all_angle",
+            "enable_gpu_debug_layers",
+            "updatable_driver_all_apps",
+        ] {
+            if let Some(value) = state
+                .get(Namespace::Global, key)
+                .and_then(|v| v.parse::<i32>().ok())
+            {
+                entries.push((key.to_string(), Value::Int(value)));
+            }
+        }
+        for key in [
+            "debug_view_attributes_application_package",
+            "angle_debug_package",
+            "angle_gl_driver_selection_pkgs",
+            "angle_gl_driver_selection_values",
+            "angle_egl_features",
+            "show_angle_in_use_dialog_box",
+            "gpu_debug_app",
+            "gpu_debug_layers",
+            "gpu_debug_layers_gles",
+            "gpu_debug_layer_app",
+            "updatable_driver_production_opt_in_apps",
+            "updatable_driver_prerelease_opt_in_apps",
+            "updatable_driver_production_opt_out_apps",
+            "updatable_driver_production_denylist",
+            "updatable_driver_production_allowlist",
+            "updatable_driver_production_denylists",
+            "updatable_driver_sphal_libraries",
+        ] {
+            if let Some(value) = state.get(Namespace::Global, key) {
+                entries.push((key.to_string(), Value::Str(Some(value))));
+            }
+        }
+        crate::value::Bundle { entries }
+    }
+
+    /// Drain settings-driven deliveries: `IContentObserver.onChangeEtc` for
+    /// changed rows and `IApplicationThread.setCoreSettings` when a
+    /// `CoreSettingsObserver` key changed.
+    fn take_settings_deliveries(&mut self) -> Vec<PendingDelivery> {
+        let Some(settings) = self.settings() else {
+            return Vec::new();
+        };
+        let (mut deliveries, core) = {
+            let mut state = settings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let changed = state.take_pending_notifications();
+            let uris: Vec<String> = changed
+                .into_iter()
+                .map(|(namespace, key)| {
+                    format!("content://settings/{}/{key}", namespace.as_str())
+                })
+                .collect();
+            let deliveries =
+                crate::provider::observer_deliveries(&state, &uris, None, false, 0, 0);
+            let core = state
+                .take_core_settings_dirty()
+                .then(|| Self::core_settings_bundle(&state));
+            (deliveries, core)
+        };
+        if let Some(bundle) = core {
+            let threads: Vec<u64> = self
+                .atms
+                .as_ref()
+                .and_then(|state| state.lock().ok())
+                .map(|state| {
+                    state
+                        .processes
+                        .iter()
+                        .filter_map(|p| p.app_thread)
+                        .filter(|&t| t != 0)
+                        .collect()
+                })
+                .unwrap_or_default();
+            for thread in threads {
+                let mut data = Parcel::new();
+                data.write_interface_token("android.app.IApplicationThread");
+                data.write_int32(1);
+                let _ = crate::parcelable::write_bundle(&mut data, Some(&bundle));
+                deliveries.push(PendingDelivery {
+                    target: BinderId(thread),
+                    interface: "android.app.IApplicationThread".into(),
+                    code: 29,
+                    method: "setCoreSettings".into(),
+                    data,
+                });
+            }
+        }
+        deliveries
     }
 
     /// `cmd appops` operations on the session's live `IAppOpsService`.
@@ -5313,15 +5556,28 @@ impl ServiceHost {
             // flight: a token that is not that one is *its* refusal ("does not
             // match the pending bind"), so the check runs before the general
             // table can claim the call.
-            let job_owns = self
-                .job_bind
+            let account_owns = self
+                .account
                 .as_ref()
                 .and_then(std::sync::Weak::upgrade)
-                .is_some_and(|bind| {
-                    bind.lock()
+                .is_some_and(|state| {
+                    state
+                        .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .owns_token(token)
                 });
+            let job_owns = if account_owns {
+                false
+            } else {
+                self.job_bind
+                    .as_ref()
+                    .and_then(std::sync::Weak::upgrade)
+                    .is_some_and(|bind| {
+                        bind.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .owns_token(token)
+                    })
+            };
             let a11y_pending = if job_owns {
                 None
             } else {
@@ -5338,7 +5594,33 @@ impl ServiceHost {
                     })
             };
             let mut reply_note = "<guest bind>";
-            if job_owns {
+            if account_owns {
+                let account = self
+                    .account
+                    .as_ref()
+                    .and_then(std::sync::Weak::upgrade)
+                    .expect("checked above");
+                let outcome = {
+                    let mut state = account
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.on_publish_service(&args)?
+                };
+                for node in outcome.drop_nodes {
+                    self.drop_dynamic_node(node);
+                }
+                for binder in outcome.retained {
+                    self.retain_binder(binder);
+                }
+                for binder in outcome.released {
+                    self.release_binder(binder);
+                }
+                self.deliveries.extend(outcome.deliveries);
+                for intent in outcome.broadcasts {
+                    let _ = self.broadcast_intent(&intent);
+                }
+                reply_note = "<account bind>";
+            } else if job_owns {
                 let (result, stale_tokens, stale_binders) = {
                     let bind = self
                         .job_bind
@@ -5611,6 +5893,34 @@ impl ServiceHost {
                 }
             }
         }
+        if descriptor == "android.app.IActivityManager" && method.name == "attachApplication" {
+            if let (Some(thread), Some(account)) = (
+                args.first().and_then(crate::value::Value::as_binder),
+                self.account.as_ref().and_then(std::sync::Weak::upgrade),
+            ) {
+                let package = self.ams_state().and_then(|state| {
+                    let state = state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state
+                        .processes
+                        .iter()
+                        .find(|p| p.app_thread == Some(thread.0))
+                        .map(|p| p.package_name.clone())
+                        .filter(|pkg| !pkg.is_empty())
+                });
+                let deliveries = {
+                    let mut state = account
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match package {
+                        Some(package) => state.on_app_attached(&package, thread.0),
+                        None => state.on_primary_app_attached(thread.0),
+                    }
+                };
+                self.deliveries.extend(deliveries);
+            }
+        }
         // MPROC8: AOSP's `ActiveServices` for a guest-initiated bind. Every step
         // runs here, on the thread that owns the service table, and produces the
         // `system -> app` deliveries the peer routes (create/bind to the
@@ -5853,7 +6163,25 @@ impl ServiceHost {
     /// Drain `system -> app` deliveries queued by service handlers.
     pub fn take_deliveries(&mut self) -> Vec<PendingDelivery> {
         let mut out = std::mem::take(&mut self.deliveries);
+        if let Some(account) = self.account.as_ref().and_then(std::sync::Weak::upgrade) {
+            let (deliveries, stale_nodes) = {
+                let mut state = account
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (state.take_deliveries(), state.take_stale_nodes())
+            };
+            for node in stale_nodes {
+                self.drop_dynamic_node(node);
+            }
+            out.extend(deliveries);
+        }
         out.extend(self.take_ams_receiver_deliveries());
+        out.extend(self.take_settings_deliveries());
+        if let Some(notif) = &self.notification {
+            if let Ok(mut st) = notif.lock() {
+                out.extend(st.drain_toast_deliveries());
+            }
+        }
         out
     }
 
@@ -6324,9 +6652,16 @@ impl ServiceHost {
             out.append(&mut object.drain_raw_deliveries());
         }
         out.extend(self.take_ams_receiver_deliveries());
+        out.extend(self.take_settings_deliveries());
         // A control op that changed the accessibility enable set is drained by
         // the peer's idle tick, not by a transaction.
         out.extend(self.take_accessibility_deliveries());
+        if let Some(notif) = &self.notification {
+            crate::declared::drive_toasts(notif, now, false);
+            if let Ok(mut st) = notif.lock() {
+                out.extend(st.drain_toast_deliveries());
+            }
+        }
         out
     }
 
@@ -6355,10 +6690,14 @@ impl ServiceHost {
                     state.ams.next_ordered_broadcast_deadline()
                 })
             });
-        match (modules, ordered) {
-            (Some(modules), Some(ordered)) => Some(modules.min(ordered)),
-            (modules, ordered) => modules.or(ordered),
-        }
+        let toast = self
+            .notification
+            .as_ref()
+            .and_then(|n| n.lock().ok()?.next_toast_deadline());
+        [modules, ordered, toast]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// Drain lifecycle/log events from every constructed service.

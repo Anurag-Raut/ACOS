@@ -541,9 +541,8 @@ impl DisplayInfo {
     /// The reference hello-views display, with any active [`DisplayOverride`]
     /// applied so `getDisplayInfo` / `DisplayMetrics` follow `acos launch`.
     ///
-    /// W7: under `ACOS_WM_INSETS=report` the app area is the full display, the
-    /// same `appWidth`/`appHeight` a device reports for an edge-to-edge app;
-    /// `carve` keeps the pre-W7 application area (`height - status - nav`).
+    /// The `appWidth`/`appHeight` fields follow the display's non-decor frame
+    /// (AOSP `DisplayContent.updateDisplayAndOrientation`), not the app window.
     #[must_use]
     pub fn hello_views() -> Self {
         Self::hello_views_with(acos_wm::display::InsetsMode::from_env(
@@ -551,12 +550,9 @@ impl DisplayInfo {
         ))
     }
 
-    /// W7b: [`Self::hello_views`] with an explicit app-window inset model.
-    ///
-    /// The standard service set passes the WMS model here so `getDisplayInfo`
-    /// and the window frames can never disagree about the app area.
+    /// [`Self::hello_views`] with the explicit app-window inset model selected.
     #[must_use]
-    pub fn hello_views_with(insets_mode: acos_wm::display::InsetsMode) -> Self {
+    pub fn hello_views_with(_insets_mode: acos_wm::display::InsetsMode) -> Self {
         let mut d = Self {
             display_id: 0,
             layer_stack: 0,
@@ -604,17 +600,10 @@ impl DisplayInfo {
             d.logical_width = o.width;
             d.logical_height = o.height;
             d.app_width = o.width;
-            d.app_height = if insets_mode.is_report() {
-                o.height
-            } else {
-                o.app_height()
-            };
+            d.app_height = o.app_height();
             d.density_dpi = o.density_dpi;
             d.physical_x_dpi = o.density_dpi as f32;
             d.physical_y_dpi = o.density_dpi as f32;
-        }
-        if insets_mode.is_report() {
-            d.app_height = d.logical_height;
         }
         d.smallest_nominal_app_width = d.logical_width;
         d.smallest_nominal_app_height = d.app_height;

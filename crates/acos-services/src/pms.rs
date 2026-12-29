@@ -387,6 +387,51 @@ impl AppInfo {
         }
     }
 
+    /// Minimal `ApplicationInfo` for an installed package named by a manifest.
+    ///
+    /// Used when a provider holder only has the manifest record (a pending
+    /// cross-process provider before the owning process publishes).
+    #[must_use]
+    pub fn for_package(package: &str, uid: i32, process_name: &str) -> Self {
+        let source = format!("/data/app/{package}.apk");
+        Self {
+            package_name: package.to_string(),
+            name: String::new(),
+            class_name: String::new(),
+            public_source_dir: source.clone(),
+            source_dir: source,
+            data_dir: format!("/data/user/0/{package}"),
+            device_protected_data_dir: format!("/data/user_de/0/{package}"),
+            credential_protected_data_dir: format!("/data/user/0/{package}"),
+            native_library_dir: "/data/app/lib/x86_64".into(),
+            secondary_native_library_dir: None,
+            native_library_root_dir: None,
+            native_library_root_requires_isa: false,
+            uid,
+            flags: 0,
+            private_flags: 0,
+            target_sdk: 34,
+            min_sdk: 26,
+            process_name: process_name.to_string(),
+            theme: 0,
+            label_res: 0,
+            non_localized_label: None,
+            icon: 0,
+            resource_dirs: Vec::new(),
+            split_names: Vec::new(),
+            split_source_dirs: Vec::new(),
+            split_public_source_dirs: Vec::new(),
+            split_dependencies: None,
+            split_class_loader_names: None,
+            primary_cpu_abi: None,
+            secondary_cpu_abi: None,
+            shared_library_files: Vec::new(),
+            shared_library_infos: Vec::new(),
+            target_sandbox_version: 2,
+            meta_data: Vec::new(),
+        }
+    }
+
     /// Encode in the full `ApplicationInfo.writeToParcel` order (78 fields).
     ///
     /// `metaData` is present only when `flags` contains [`GET_META_DATA`], which
@@ -613,6 +658,8 @@ pub struct ActivityDeclaration {
     pub target_activity: Option<String>,
     /// `ComponentInfo.splitName` when declared in a split APK.
     pub split_name: Option<String>,
+    /// `ActivityInfo.lockTaskLaunchMode` (`LOCK_TASK_LAUNCH_MODE_*`).
+    pub lock_task_launch_mode: i32,
 }
 
 impl Default for ActivityDeclaration {
@@ -625,6 +672,7 @@ impl Default for ActivityDeclaration {
             task_affinity: None,
             target_activity: None,
             split_name: None,
+            lock_task_launch_mode: 0,
         }
     }
 }
@@ -656,6 +704,7 @@ impl ActivityDeclaration {
             task_affinity: (!affinity.is_empty()).then_some(affinity),
             target_activity: component.target_activity.clone(),
             split_name: component.split_name.clone().or_else(|| manifest.split.clone()),
+            lock_task_launch_mode: component.lock_task_mode.unwrap_or(0),
         }
     }
 }
@@ -715,7 +764,7 @@ impl ActivityInfo {
                 )),
                 Value::Int(0), // persistableMode
                 Value::Int(self.max_recents),
-                Value::Int(0), // lockTaskLaunchMode
+                Value::Int(self.declared.lock_task_launch_mode), // lockTaskLaunchMode
                 Value::Cond {
                     present: false,
                     values: Vec::new(),
@@ -2269,10 +2318,7 @@ impl InstalledPackage {
         let mut providers: Vec<ProviderInfo> = Vec::new();
         for c in &merged_manifest.providers {
             let name = acos_apk::manifest::fq_name(&provider_package, &c.name);
-            let process = c
-                .process
-                .clone()
-                .unwrap_or_else(|| provider_package.clone());
+            let process = resolve_process_name(&provider_package, c.process.as_deref());
             let permission = c.permission.clone().unwrap_or_default();
             let exported = c.exported.unwrap_or(false);
             for authority in &c.authorities {

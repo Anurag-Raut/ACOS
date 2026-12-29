@@ -29,7 +29,7 @@ fi
 [ -n "$OUT_JAR" ] || OUT_JAR="$IN_JAR"
 [ -f "$IN_JAR" ] || { echo "build-framework-overlay: missing jar: $IN_JAR" >&2; exit 1; }
 
-OVERLAY_VERSION="acos-framework-overlay/v4"
+OVERLAY_VERSION="acos-framework-overlay/v6"
 jar_dex_has() {
     local name
     for name in $(unzip -Z1 "$IN_JAR" | grep -E '^classes[0-9]*\.dex$'); do

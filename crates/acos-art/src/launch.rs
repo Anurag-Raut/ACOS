@@ -1053,6 +1053,7 @@ struct SecondaryShared {
     relay_root: PathBuf,
     /// The `storage-exec` helper and the FUSE mounts of this Session.
     shared_mounts: Option<(&'static Path, Arc<acos_services::shared_storage::SharedMounts>)>,
+    webview_dir: PathBuf,
     locale: Arc<Mutex<acos_services::extras::LocaleState>>,
     wms: Arc<Mutex<acos_services::wms::WmsState>>,
 }
@@ -1153,6 +1154,7 @@ impl SecondaryShared {
             }
         }
         sb.run_root(&spec.run_root);
+        sb.webview_dir(&self.webview_dir);
         let relay_dir = self.relay_dir(spec.tag);
         crate::secure_private_dir(&relay_dir).map_err(Error::Io)?;
         sb.net_pid_file(Some(&crate::spike_net::guest_pid_file(&relay_dir)));
@@ -1229,6 +1231,7 @@ impl SecondaryShared {
         // delivery to it (and only to it).
         sb.env("ACOS_PROCESS_TAG", &spec.tag.to_string());
         sb.env("ACOS_PROCESS_NAME", &spec.package);
+        sb.env("ACOSLAUNCH_PROCESS_NAME", &spec.process_name);
         if let Some(primary_abi) = spec.layout.primary_cpu_abi.as_deref() {
             sb.env("ACOSLAUNCH_PRIMARY_ABI", primary_abi);
         }
@@ -1803,6 +1806,71 @@ fn isolated_service_specs(
     specs
 }
 
+fn service_process_specs(
+    base: &SecondarySpec,
+    services: &[acos_services::pms::ServiceInfo],
+    seen: &mut Vec<String>,
+    next_tag: &mut u32,
+    run_root_base: &Path,
+    out_base: &Path,
+) -> Vec<SecondarySpec> {
+    let mut specs = Vec::new();
+    for service in services {
+        if service.flags & acos_services::pms::FLAG_ISOLATED_PROCESS != 0
+            || service.process_name == base.package
+            || seen.contains(&service.process_name)
+        {
+            continue;
+        }
+        seen.push(service.process_name.clone());
+        let tag = *next_tag;
+        *next_tag += 1;
+        let mut spec = base.clone();
+        spec.tag = tag;
+        spec.instance = 0;
+        spec.process_name = service.process_name.clone();
+        spec.kind = SpawnKind::Service;
+        spec.service = service.name.clone();
+        spec.activity = String::new();
+        spec.run_root = run_root_base.join("secondary").join(format!("tag-{tag}"));
+        spec.out_dir = out_base.join(format!("process-{tag}"));
+        let _ = fs::create_dir_all(&spec.out_dir);
+        specs.push(spec);
+    }
+    specs
+}
+
+fn provider_process_specs(
+    base: &SecondarySpec,
+    providers: &[acos_services::pms::ProviderInfo],
+    seen: &mut Vec<String>,
+    next_tag: &mut u32,
+    run_root_base: &Path,
+    out_base: &Path,
+) -> Vec<SecondarySpec> {
+    let mut specs = Vec::new();
+    for provider in providers {
+        if provider.process_name == base.package || seen.contains(&provider.process_name) {
+            continue;
+        }
+        seen.push(provider.process_name.clone());
+        let tag = *next_tag;
+        *next_tag += 1;
+        let mut spec = base.clone();
+        spec.tag = tag;
+        spec.instance = 0;
+        spec.process_name = provider.process_name.clone();
+        spec.kind = SpawnKind::Service;
+        spec.service = String::new();
+        spec.activity = String::new();
+        spec.run_root = run_root_base.join("secondary").join(format!("tag-{tag}"));
+        spec.out_dir = out_base.join(format!("process-{tag}"));
+        let _ = fs::create_dir_all(&spec.out_dir);
+        specs.push(spec);
+    }
+    specs
+}
+
 impl SecondaryPool {
     fn new(
         specs: Vec<SecondarySpec>,
@@ -2165,13 +2233,21 @@ impl SecondaryPool {
     }
 
     /// Handle one spawn request. Idempotent: a package that is already running
-    /// gets no second process (the request is the *need*, not the spawn).
+    /// gets no second process (the request is the *need*, not the spawn). A
+    /// guest that closed its peer socket is in shutdown; wait for its child to
+    /// exit so the request respawns it instead of treating it as running.
     fn spawn(
         &mut self,
         request: &acos_services::ams::ProcessSpawnRequest,
         probe_state: &Arc<std::sync::Mutex<ProbeState>>,
         compositor: Arc<std::sync::Mutex<acos_services::surface_client::SurfaceState>>,
     ) {
+        // MPROC7: a guest that exited by itself may still sit in `guests` until
+        // the main loop's next reap. A bind that arrives right after the exit
+        // must respawn it, never mistake the dead child for a running process.
+        for record in self.reap(probe_state) {
+            self.records.push(record);
+        }
         self.drain_package_lifecycle_events();
         // SYSUI2: the session's own app **is** a running process (`tag 0`). A
         // start of one of its Activities (the notification's content sender, an
@@ -2194,16 +2270,32 @@ impl SecondaryPool {
             return;
         }
         if let Some(tag) = self.running_tag(&request.package, &request.process_name) {
-            self.records.push(serde_json::json!({
-                "package": request.package,
-                "process_name": request.process_name,
-                "component": request.component,
-                "reason": request.reason,
-                "tag": tag,
-                "spawned": false,
-                "note": "process already running",
-            }));
-            return;
+            let deadline = Instant::now() + Duration::from_millis(50);
+            while Instant::now() < deadline {
+                let alive = self
+                    .guests
+                    .get_mut(&tag)
+                    .is_some_and(|guest| matches!(guest.child.try_wait(), Ok(None)));
+                if !alive {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            for record in self.reap(probe_state) {
+                self.records.push(record);
+            }
+            if let Some(tag) = self.running_tag(&request.package, &request.process_name) {
+                self.records.push(serde_json::json!({
+                    "package": request.package,
+                    "process_name": request.process_name,
+                    "component": request.component,
+                    "reason": request.reason,
+                    "tag": tag,
+                    "spawned": false,
+                    "note": "process already running",
+                }));
+                return;
+            }
         }
         let spec = self
             .specs
@@ -2268,7 +2360,7 @@ impl SecondaryPool {
             .and_then(|uid| acos_services::pms::PmsState::from_apk_with_uid(&spec.staged, uid).ok())
             .map(|state| {
                 let app_meta = meta_spec(&state.app().meta_data);
-                let providers = provider_spec_of(&state);
+                let providers = provider_spec_of(&state, &spec.process_name);
                 (app_meta, providers)
             })
             .unwrap_or_default();
@@ -2604,10 +2696,10 @@ impl SecondaryPool {
 
 /// The `ProviderInfoList` a bind request carries for one package (K3c), from
 /// that package's own parsed manifest.
-fn provider_spec_of(state: &acos_services::pms::PmsState) -> String {
+fn provider_spec_of(state: &acos_services::pms::PmsState, process_name: &str) -> String {
     let mut seen: Vec<(&str, Vec<&str>, i32)> = Vec::new();
     for p in state.providers() {
-        if p.process_name != state.app().process_name {
+        if p.process_name != process_name {
             continue;
         }
         match seen.iter_mut().find(|(class, _, _)| *class == p.name) {
@@ -3776,6 +3868,11 @@ pub(crate) fn launch_session(
             .unwrap_or_else(|e| e.into_inner())
             .attach_state_file(app_data.join(".acos-uri-grants.json"))
             .map_err(Error::Io)?;
+        live.account
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .attach_state_file(app_data.join(".acos-accounts.json"))
+            .map_err(Error::Io)?;
         let mut locale = live
             .locale
             .lock()
@@ -4446,6 +4543,25 @@ pub(crate) fn launch_session(
             &out,
         ));
     }
+    let mut seen_process_names: Vec<String> = Vec::new();
+    if let Some(state) = &installed {
+        secondary_specs.extend(service_process_specs(
+            &primary_base,
+            &state.primary().services,
+            &mut seen_process_names,
+            &mut next_isolated_tag,
+            run.path(),
+            &out,
+        ));
+        secondary_specs.extend(provider_process_specs(
+            &primary_base,
+            &state.primary().providers,
+            &mut seen_process_names,
+            &mut next_isolated_tag,
+            run.path(),
+            &out,
+        ));
+    }
     for (index, extra) in extras.iter().enumerate() {
         let facts = match extra.uid {
             Some(uid) => acos_services::pms::PmsState::from_apk_with_uid(&extra.staged, uid).ok(),
@@ -4456,6 +4572,22 @@ pub(crate) fn launch_session(
             secondary_specs.extend(isolated_service_specs(
                 base,
                 &state.primary().services,
+                &mut next_isolated_tag,
+                run.path(),
+                &out,
+            ));
+            secondary_specs.extend(service_process_specs(
+                base,
+                &state.primary().services,
+                &mut seen_process_names,
+                &mut next_isolated_tag,
+                run.path(),
+                &out,
+            ));
+            secondary_specs.extend(provider_process_specs(
+                base,
+                &state.primary().providers,
+                &mut seen_process_names,
                 &mut next_isolated_tag,
                 run.path(),
                 &out,
@@ -4510,6 +4642,7 @@ pub(crate) fn launch_session(
         net_join_token_cache: Arc::new(Mutex::new(None)),
         relay_root: run.relay_dir().to_path_buf(),
         shared_mounts: shared_mounts.clone(),
+        webview_dir: webview_socket_dir.clone(),
         locale: Arc::clone(&live.locale),
         wms: Arc::clone(&live.wms),
     };
@@ -4786,6 +4919,7 @@ pub(crate) fn launch_session(
         acos_wm::wms::effective_locale(app_locale.as_deref(), system_locale.as_deref())
             .unwrap_or_else(|| "en-US".to_string());
     sb.env("ACOSLAUNCH_LOCALE", &effective_locale);
+    sb.env("ACOSLAUNCH_FONT_SCALE", &system_font_scale(&live).to_string());
     sb.env(
         "ACOSLAUNCH_INITIAL_ROTATION",
         &shared_rotation.load(Ordering::Relaxed).to_string(),
@@ -4860,7 +4994,9 @@ pub(crate) fn launch_session(
     // the declared entries here as well: it only ever exposes what the app's own
     // manifest says, and it keeps `ProviderInfo.metaData` truthful for a
     // provider that reads it from `attachInfo`.
-    let provider_spec = installed.as_ref().map_or_else(String::new, provider_spec_of);
+    let provider_spec = installed.as_ref().map_or_else(String::new, |state| {
+        provider_spec_of(state, &state.app().process_name)
+    });
     // K3 shipped this OFF because two gaps downstream of the delivery made it a
     // net regression. Both are fixed, so delivery is the default (K4
     // results/compat/K4.md):
@@ -10596,7 +10732,10 @@ fn drain_permission_kills(
         for record in secondary.kill_for_permission(&kill.package, kill.uid, &kill.reason) {
             evidence.push(record);
         }
-        if secondary.targets_primary(&kill.package, kill.uid) && !primary_killed {
+        if !kill.background_only
+            && secondary.targets_primary(&kill.package, kill.uid)
+            && !primary_killed
+        {
             kill_guest(child, cgroup);
             atms.lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -13398,6 +13537,47 @@ fn drain_app_locales(
     }
 }
 
+fn system_font_scale(live: &acos_services::registry::LiveHandles) -> f32 {
+    live.settings
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(acos_services::provider::Namespace::System, "font_scale")
+        .and_then(|value| value.parse::<f32>().ok())
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .unwrap_or(1.0)
+}
+
+/// Send a `Settings.System.FONT_SCALE` change to every guest process.
+fn drain_app_font_scale(
+    live: &acos_services::registry::LiveHandles,
+    guest_stdin: &mut Option<GuestProbeChannel>,
+    secondary: &mut SecondaryPool,
+    current_font_scale: &mut f32,
+) {
+    use std::io::Write as _;
+    let next = system_font_scale(live);
+    if (next - *current_font_scale).abs() < 0.0001 {
+        return;
+    }
+    live.wms
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .set_font_scale(next);
+    let line = format!("FONTSCALE {next}\n");
+    if let Some(writer) = guest_stdin.as_mut() {
+        if writer.write_all(line.as_bytes()).is_ok() && writer.flush().is_ok() {
+            *current_font_scale = next;
+        }
+    }
+    for guest in secondary.guests.values_mut() {
+        if let Some(writer) = guest.control.as_mut() {
+            let _ = writer
+                .write_all(line.as_bytes())
+                .and_then(|()| writer.flush());
+        }
+    }
+}
+
 /// U3: drain app-originated orientation requests and apply the effective
 /// (highest-generation) one to every active process. Requests for a secondary
 /// process that has not spawned yet are deferred up to 10 s and reported when
@@ -15781,6 +15961,7 @@ fn interactive_serve(
     let mut density_cmds_sent: u64 = 0;
     let mut reload_cmds_sent: u64 = 0;
     let mut theme_cmds_sent: u64 = 0;
+    let mut current_font_scale = system_font_scale(live);
     let mut pending_split_focus: Option<(String, String)> = None;
     let startup_deadline = started + startup_budget;
     // P9: the drain thread signals this on every parsed probe sample, so the
@@ -15855,6 +16036,12 @@ fn interactive_serve(
             &mut guest_stdin,
             secondary,
             &mut locale_cmds_sent,
+        );
+        drain_app_font_scale(
+            live,
+            &mut guest_stdin,
+            secondary,
+            &mut current_font_scale,
         );
         let _ = drain_pip_commands(live, &mut guest_stdin, secondary);
         while let Ok(request) = spawn_rx.try_recv() {
@@ -16187,6 +16374,12 @@ fn interactive_serve(
             &mut guest_stdin,
             secondary,
             &mut locale_cmds_sent,
+        );
+        drain_app_font_scale(
+            live,
+            &mut guest_stdin,
+            secondary,
+            &mut current_font_scale,
         );
         let _ = drain_pip_commands(live, &mut guest_stdin, secondary);
         // MPROC5c: the idle kill runs before every wait, and the wait itself is
@@ -17176,6 +17369,13 @@ fn interactive_serve(
                 let now_ns = acos_services::input_channel::monotonic_nanos();
                 let key_wait = Duration::from_millis(250);
                 let res = match event_type {
+                    "longpress" => live.input.key_longpress_checked(
+                        code,
+                        meta_state,
+                        device_id,
+                        now_ns,
+                        key_wait,
+                    ),
                     "down" => live.input.key_event_checked(
                         acos_services::input_channel::KEY_ACTION_DOWN,
                         code,
@@ -20517,6 +20717,74 @@ fn service_request(
                 .map(|value| serde_json::json!({"value": value}))
         }
         "shell_appops" => peer.host_mut().shell_appops(request),
+        "shell_uimode_night" => peer
+            .host_mut()
+            .shell_uimode_night()
+            .map(|value| serde_json::json!({"value": value})),
+        "shell_thermal" => {
+            let status = request
+                .get("status")
+                .and_then(|value| value.as_i64())
+                .and_then(|value| i32::try_from(value).ok());
+            let Some(status) = status else {
+                return serde_json::json!({
+                    "ok": false, "cmd": "services", "op": op, "code": "BAD_REQUEST",
+                    "error": "shell_thermal needs integer `status`",
+                });
+            };
+            peer.host_mut()
+                .shell_thermal_status(status)
+                .map(|()| serde_json::json!({}))
+        }
+        "shell_battery" => {
+            let action = request.get("action").and_then(|value| value.as_str()).unwrap_or("");
+            let bad = |detail: String| acos_services::ServiceError::BadRequest {
+                interface: "battery".into(),
+                method: action.to_string(),
+                detail,
+            };
+            let number = request.get("value").and_then(|value| value.as_i64());
+            let control = match action {
+                "unplug" => Ok(("set", serde_json::json!({"charging": false}))),
+                "reset" => Ok(("reset", serde_json::Value::Null)),
+                "set_ac" => match number {
+                    Some(0) => Ok(("set", serde_json::json!({"charging": false}))),
+                    Some(1) => Ok(("set", serde_json::json!({"charging": true}))),
+                    _ => Err(bad("set ac needs 0 or 1".into())),
+                },
+                "set_level" => match number {
+                    Some(level) if (0..=100).contains(&level) => {
+                        Ok(("set", serde_json::json!({"level": level})))
+                    }
+                    _ => Err(bad("set level needs an integer in 0..=100".into())),
+                },
+                other => Err(bad(format!(
+                    "unknown battery action {other:?}; use unplug, reset, set ac 0|1, set level N"
+                ))),
+            };
+            control.and_then(|(control_op, args)| {
+                let attached = modules
+                    .attached()
+                    .iter()
+                    .any(|(id, _)| *id == acos_services::modules::battery::MODULE_ID);
+                if !attached {
+                    modules.attach_live(
+                        peer.host_mut(),
+                        acos_services::modules::battery::MODULE_ID,
+                        acos_services::module::Profile::Scripted,
+                        &acos_services::module::ModuleConfig::default(),
+                    )?;
+                }
+                modules
+                    .control(
+                        peer.host_mut(),
+                        acos_services::modules::battery::MODULE_ID,
+                        control_op,
+                        &args,
+                    )
+                    .map(|_| serde_json::json!({}))
+            })
+        }
         "start_activity" | "broadcast" => {
             let intent = match shell_intent(request.get("intent")) {
                 Ok(intent) => intent,

@@ -352,8 +352,10 @@ impl HostServices {
         }
         let process_name = if service_info.flags & crate::pms::FLAG_ISOLATED_PROCESS != 0 {
             format!("{}:{}", service_info.process_name, service_info.name)
-        } else {
+        } else if service_info.process_name.is_empty() {
             resolved.package.clone()
+        } else {
+            service_info.process_name.clone()
         };
         let mut record = BoundService {
             package: resolved.package.clone(),

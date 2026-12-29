@@ -731,6 +731,13 @@ impl InjectRequest {
         }
     }
 
+    pub fn key_event(&self) -> Option<KeyEvent> {
+        match &self.event {
+            InjectedEvent::Key(event) => Some(*event),
+            InjectedEvent::Motion(_) => None,
+        }
+    }
+
     /// Decode `IUiAutomationConnection.injectInputEvent(InputEvent, boolean
     /// sync, boolean waitForAnimations)`: a typed `InputEvent` followed by two
     /// booleans.
@@ -988,6 +995,58 @@ impl Injector {
         request: &InjectRequest,
         (token, origin): (BinderId, (i32, i32)),
     ) -> Injected {
+        const META_META_MASK: i32 = 0x0007_0000;
+        const KEYCODE_BACK: i32 = 4;
+        const KEYCODE_DEL: i32 = 67;
+        const KEYCODE_ESCAPE: i32 = 111;
+        const KEY_ACTION_DOWN: i32 = 0;
+        const KEY_ACTION_UP: i32 = 1;
+
+        if let InjectedEvent::Key(event) = &request.event {
+            if (event.meta_state & META_META_MASK) != 0
+                && matches!(event.key_code, KEYCODE_DEL | KEYCODE_ESCAPE)
+            {
+                if event.action == KEY_ACTION_DOWN && event.repeat_count == 0 {
+                    let mut down = *event;
+                    down.key_code = KEYCODE_BACK;
+                    down.meta_state = 0;
+                    let mut up = down;
+                    up.action = KEY_ACTION_UP;
+                    let published = {
+                        let mut dispatch = self
+                            .input
+                            .state()
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let _ = dispatch.publish_key_event(token, down);
+                        dispatch.publish_key_event(token, up)
+                    };
+                    return match published {
+                        Ok(gesture) => match gesture.dispatches.last() {
+                            Some(last) if request.mode == INJECT_WAIT_FOR_FINISHED => {
+                                Injected::Pending {
+                                    token,
+                                    seq: last.seq,
+                                }
+                            }
+                            _ => Injected::Done(true),
+                        },
+                        Err(_) => Injected::Done(false),
+                    };
+                }
+                return Injected::Done(true);
+            }
+        }
+
+        let watchers = match &request.event {
+            InjectedEvent::Motion(samples)
+                if !samples.is_empty() && (samples[0].action & 0xff) == ACTION_DOWN =>
+            {
+                self.input
+                    .outside_touch_targets(samples[0].x(0), samples[0].y(0), token)
+            }
+            _ => Vec::new(),
+        };
         let published = {
             let mut dispatch = self
                 .input
@@ -995,8 +1054,17 @@ impl Injector {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match &request.event {
-                InjectedEvent::Key(event) => dispatch.publish_key_event(token, *event),
+                InjectedEvent::Key(event) => {
+                    dispatch.publish_key_event(token, *event)
+                }
                 InjectedEvent::Motion(samples) => {
+                    for (watcher_token, watcher_origin) in watchers {
+                        let mut outside = samples[0].clone();
+                        outside.action = crate::input_channel::ACTION_OUTSIDE;
+                        outside.transform.tx = -watcher_origin.0 as f32;
+                        outside.transform.ty = -watcher_origin.1 as f32;
+                        let _ = dispatch.inject_motion_series(watcher_token, &[outside]);
+                    }
                     let events: Vec<_> = samples
                         .iter()
                         .map(|sample| {
@@ -1032,6 +1100,7 @@ impl Injector {
 
     /// `true` when the window finished sequence `seq`, or the window is gone.
     pub fn is_finished(&self, token: BinderId, seq: u32) -> bool {
+        let _ = crate::ime::service_pending_keys();
         let mut dispatch = self
             .input
             .state()

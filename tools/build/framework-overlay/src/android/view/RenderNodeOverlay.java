@@ -12,6 +12,7 @@ import android.view.animation.AnimationUtils;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
@@ -34,7 +35,7 @@ import java.util.WeakHashMap;
  * A switched window stays switched until it closes. When the native part does not
  * know the libhwui build, no window switches and the stock exception stays.
  */
-public final class RenderNodeOverlay {
+public final class RenderNodeOverlay implements Runnable {
     private static final int PFLAG_DRAWN = 0x20;
     private static final int PFLAG_DRAWING_CACHE_VALID = 0x8000;
     private static final int PFLAG_INVALIDATED = 0x80000000;
@@ -48,6 +49,10 @@ public final class RenderNodeOverlay {
     private static final Field ANIMATING = field(ATTACH_INFO.getType(), "mPendingAnimatingRenderNodes");
     private static final Field WINDOW_LEFT = field(ATTACH_INFO.getType(), "mWindowLeft");
     private static final Field WINDOW_TOP = field(ATTACH_INFO.getType(), "mWindowTop");
+    private static final Field TREE_OBSERVER = field(ATTACH_INFO.getType(), "mTreeObserver");
+    private static final Field HANDLER = field(ATTACH_INFO.getType(), "mHandler");
+    private static final Method CAPTURE_FRAME_COMMIT = method(
+            ViewTreeObserver.class, "captureFrameCommitCallbacks");
     private static final Field NODE_POINTER = field(RenderNode.class, "mNativeRenderNode");
     private static final Field EFFECT_POINTER = field(RenderEffect.class, "mNativeRenderEffect");
     private static final Method SET_EFFECT = method(
@@ -62,6 +67,13 @@ public final class RenderNodeOverlay {
     private static final WeakHashMap<RenderNode, Object[]> EFFECTS = new WeakHashMap<>();
     /** Nodes without a view that were raised. */
     private static final WeakHashMap<RenderNode, Boolean> RAISED = new WeakHashMap<>();
+    /** Nodes that have asked for position updates. */
+    private static final WeakHashMap<RenderNode, Boolean> POSITION_NODES = new WeakHashMap<>();
+    private static final Field NODE_POSITION_LISTENER = field(
+            RenderNode.class, "mCompositePositionUpdateListener");
+    private static final Method POSITION_CHANGED = method(
+            "android.graphics.RenderNode$PositionUpdateListener", "positionChanged",
+            long.class, int.class, int.class, int.class, int.class);
     private static final ThreadLocal<RenderNodeOverlay> DRAWING = new ThreadLocal<>();
 
     private Canvas canvas;
@@ -70,8 +82,22 @@ public final class RenderNodeOverlay {
     private long replay;
     private final float[] light = new float[5];
     private DisplayMetrics display;
+    private List<Runnable> commitCallbacks;
 
     private RenderNodeOverlay() {}
+
+    private RenderNodeOverlay(List<Runnable> commitCallbacks) {
+        this.commitCallbacks = commitCallbacks;
+    }
+
+    @Override
+    public void run() {
+        List<Runnable> callbacks = commitCallbacks;
+        if (callbacks == null) return;
+        for (int i = 0; i < callbacks.size(); i++) {
+            callbacks.get(i).run();
+        }
+    }
 
     private static native boolean nAvailable();
 
@@ -110,6 +136,35 @@ public final class RenderNodeOverlay {
         }
     }
 
+    /** {@code RenderNode.addPositionUpdateListener}: remember the node for software frames. */
+    public static void onPositionListener(RenderNode node, Object listener) {
+        synchronized (WINDOWS) {
+            POSITION_NODES.put(node, Boolean.TRUE);
+        }
+    }
+
+    /** Notify the position listeners of the nodes in a software window. */
+    private static void notifyPositionListeners(View view) {
+        View root = view.getRootView();
+        List<RenderNode> nodes = new ArrayList<>();
+        synchronized (WINDOWS) {
+            nodes.addAll(POSITION_NODES.keySet());
+        }
+        for (int i = 0; i < nodes.size(); i++) {
+            RenderNode node = nodes.get(i);
+            Object host = get(NODE_HOST, node);
+            View owner = host == null ? null : (View) get(HOST_VIEW, host);
+            if (owner == null || owner.getRootView() != root
+                    || !owner.isAttachedToWindow() || !owner.isShown()) {
+                continue;
+            }
+            Object listener = get(NODE_POSITION_LISTENER, node);
+            if (listener != null) {
+                call(POSITION_CHANGED, listener, 0L, 0, 0, 0, 0);
+            }
+        }
+    }
+
     private static <T> void remember(WeakHashMap<RenderNode, T> nodes, RenderNode node, T value) {
         synchronized (WINDOWS) {
             if (value != null) {
@@ -144,6 +199,22 @@ public final class RenderNodeOverlay {
     }
 
     /**
+     * Drain and dispatch {@code ViewTreeObserver.registerFrameCommitCallback} listeners
+     * after {@code Surface.unlockCanvasAndPost} commits a software frame.
+     */
+    public static void onSoftwareFrameCommitted(Object attachInfo) {
+        if (attachInfo == null) return;
+        Object observer = get(TREE_OBSERVER, attachInfo);
+        if (observer == null) return;
+        @SuppressWarnings("unchecked")
+        List<Runnable> callbacks = (List<Runnable>) call(CAPTURE_FRAME_COMMIT, observer);
+        if (callbacks == null || callbacks.isEmpty()) return;
+        android.os.Handler handler = (android.os.Handler) get(HANDLER, attachInfo);
+        if (handler == null) return;
+        handler.postAtFrontOfQueue(new RenderNodeOverlay(callbacks));
+    }
+
+    /**
      * {@code mView.draw(canvas)} in {@code ViewRootImpl.drawSoftware}. The frame that
      * switches the window covers only the dirty area, so a full frame follows it.
      */
@@ -163,6 +234,7 @@ public final class RenderNodeOverlay {
         int save = canvas.save();
         DRAWING.set(window);
         try {
+            notifyPositionListeners(view);
             view.draw(canvas);
         } finally {
             DRAWING.remove();
@@ -344,6 +416,14 @@ public final class RenderNodeOverlay {
             field.setAccessible(true);
             return field;
         } catch (NoSuchFieldException e) {
+            throw new IllegalStateException("RenderNode overlay", e);
+        }
+    }
+
+    private static Method method(String owner, String name, Class<?>... parameters) {
+        try {
+            return method(Class.forName(owner), name, parameters);
+        } catch (ClassNotFoundException e) {
             throw new IllegalStateException("RenderNode overlay", e);
         }
     }

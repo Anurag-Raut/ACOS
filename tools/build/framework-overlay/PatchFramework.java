@@ -60,6 +60,8 @@ public final class PatchFramework {
     private static final List<String> DRAW_SOFTWARE_PARAMS = Arrays.asList(
             "Landroid/view/Surface;", "Landroid/view/View$AttachInfo;", "I", "I", "Z",
             "Landroid/graphics/Rect;", "Landroid/graphics/Rect;");
+    private static final List<String> INVALIDATE_CHILD_IN_PARENT_PARAMS = Arrays.asList(
+            "[I", "Landroid/graphics/Rect;");
     private static final ImmutableMethodReference SOFTWARE_COPY = new ImmutableMethodReference(
             HELPER, "softwareCopy",
             Arrays.asList("Landroid/graphics/Bitmap;"), "Landroid/graphics/Bitmap;");
@@ -187,7 +189,7 @@ public final class PatchFramework {
     private static final Map<String, Object[]> REPLAY_CLASSES = new HashMap<>();
     static {
         REPLAY_CLASSES.put(CANVAS, new Object[] {"canvas", 1});
-        REPLAY_CLASSES.put(RENDER_NODE, new Object[] {"rendernode", 2});
+        REPLAY_CLASSES.put(RENDER_NODE, new Object[] {"rendernode", 3});
         REPLAY_CLASSES.put(RENDER_EFFECT, new Object[] {"rendereffect", 6});
         REPLAY_CLASSES.put(VIEW, new Object[] {"view", 3});
         REPLAY_CLASSES.put(VIEW_ROOT, new Object[] {"viewroot", 2});
@@ -220,6 +222,10 @@ public final class PatchFramework {
             }
             if (name.equals("setElevation")) {
                 return prependCall(body, 2, replayHelper("onElevation", "V", RENDER_NODE, "F"));
+            }
+            if (name.equals("addPositionUpdateListener")) {
+                return prependCall(body, 2,
+                        replayHelper("onPositionListener", "V", RENDER_NODE, OBJECT));
             }
             return null;
         }
@@ -264,22 +270,42 @@ public final class PatchFramework {
         return b.getMethodImplementation();
     }
 
-    /** Replace {@code mView.draw(canvas)} in {@code drawSoftware}. */
+    /**
+     * Replace {@code mView.draw(canvas)} in {@code drawSoftware} and invoke
+     * {@code RenderNodeOverlay.onSoftwareFrameCommitted(attachInfo)} right after
+     * {@code surface.unlockCanvasAndPost(canvas)} succeeds.
+     */
     private static MethodImplementation drawWindowWithHelper(MethodImplementation original) {
         MutableMethodImplementation impl = new MutableMethodImplementation(original);
+        boolean patchedDraw = false;
+        boolean patchedCommit = false;
+        int attachInfoReg = impl.getRegisterCount() - 6;
         List<? extends Instruction> instructions = impl.getInstructions();
-        for (int i = 0; i < instructions.size(); i++) {
+        for (int i = instructions.size() - 1; i >= 0; i--) {
             MethodReference called = calledMethod(instructions.get(i));
-            if (called != null && called.getDefiningClass().equals(VIEW)
+            if (called == null) continue;
+            if (called.getDefiningClass().equals(SURFACE)
+                    && called.getName().equals("unlockCanvasAndPost")) {
+                impl.addInstruction(i + 1, new BuilderInstruction3rc(
+                        Opcode.INVOKE_STATIC_RANGE, attachInfoReg, 1,
+                        replayHelper("onSoftwareFrameCommitted", "V", OBJECT)));
+                patchedCommit = true;
+            } else if (!patchedDraw && called.getDefiningClass().equals(VIEW)
                     && called.getName().equals("draw")) {
                 FiveRegisterInstruction call = (FiveRegisterInstruction) instructions.get(i);
                 impl.replaceInstruction(i, new BuilderInstruction35c(Opcode.INVOKE_STATIC, 2,
                         call.getRegisterC(), call.getRegisterD(), 0, 0, 0,
                         replayHelper("drawWindow", "V", VIEW, CANVAS)));
-                return impl;
+                patchedDraw = true;
             }
         }
-        throw new IllegalStateException("drawSoftware View.draw not found");
+        if (!patchedDraw) {
+            throw new IllegalStateException("drawSoftware View.draw not found");
+        }
+        if (!patchedCommit) {
+            throw new IllegalStateException("drawSoftware unlockCanvasAndPost not found");
+        }
+        return impl;
     }
 
     /** Ask the helper instead of {@code isHardwareAccelerated()}; null without such a call. */
@@ -344,6 +370,26 @@ public final class PatchFramework {
     }
 
     /**
+     * Drop {@code checkThread()} in {@code ViewRootImpl.invalidateChildInParent}
+     * so software-window {@code View.invalidate()} matches the hardware path
+     * ({@code onDescendantInvalidated}, which has no thread check on API 34).
+     */
+    private static MethodImplementation stripCheckThread(MethodImplementation original) {
+        MutableMethodImplementation impl = new MutableMethodImplementation(original);
+        List<? extends Instruction> instructions = impl.getInstructions();
+        for (int i = 0; i < instructions.size(); i++) {
+            MethodReference called = calledMethod(instructions.get(i));
+            if (called != null && called.getDefiningClass().equals(VIEW_ROOT)
+                    && called.getName().equals("checkThread")
+                    && called.getParameterTypes().isEmpty()) {
+                impl.replaceInstruction(i, new BuilderInstruction10x(Opcode.NOP));
+                return impl;
+            }
+        }
+        throw new IllegalStateException("invalidateChildInParent checkThread not found");
+    }
+
+    /**
      * The register that holds the literal 1 at instruction {@code end}: set by a
      * {@code const/4 vN, 1} in the straight-line prefix of {@code drawSoftware}
      * and not written again before {@code end}. Fails closed when the prefix has
@@ -399,10 +445,15 @@ public final class PatchFramework {
         }
         if (cls.getType().equals(VIEW_ROOT)) {
             boolean drawSoftware = false;
+            boolean invalidateChildInParent = false;
             for (Method m : cls.getMethods()) {
                 if (matches(m, "drawSoftware", DRAW_SOFTWARE_PARAMS, "Z")) drawSoftware = true;
+                if (matches(m, "invalidateChildInParent",
+                        INVALIDATE_CHILD_IN_PARENT_PARAMS, "Landroid/view/ViewParent;")) {
+                    invalidateChildInParent = true;
+                }
             }
-            if (!drawSoftware) {
+            if (!drawSoftware || !invalidateChildInParent) {
                 throw new IllegalStateException("target method missing in " + cls.getType());
             }
             return new PatchedClass(cls, "viewroot");
@@ -471,6 +522,14 @@ public final class PatchFramework {
                 MethodImplementation orig = m.getImplementation();
                 if (orig == null) throw new IllegalStateException("drawSoftware has no code");
                 return new PatchedMethod(m, enableHwInDrawSoftware(orig));
+            }
+            if (kind.equals("viewroot") && matches(m, "invalidateChildInParent",
+                    INVALIDATE_CHILD_IN_PARENT_PARAMS, "Landroid/view/ViewParent;")) {
+                MethodImplementation orig = m.getImplementation();
+                if (orig == null) {
+                    throw new IllegalStateException("invalidateChildInParent has no code");
+                }
+                return new PatchedMethod(m, stripCheckThread(orig));
             }
             if (kind.equals("surface") && matches(m, "lockHardwareCanvas",
                     Collections.emptyList(), "Landroid/graphics/Canvas;")) {

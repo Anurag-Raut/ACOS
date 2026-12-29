@@ -199,7 +199,7 @@ public class WebViewChromiumViewDelegate implements WebViewProvider.ViewDelegate
     }
     @Override
     public boolean requestChildRectangleOnScreen(android.view.View p0, android.graphics.Rect p1, boolean p2) {
-        return false;
+        return mProvider.core().requestChildRectangleOnScreen(p0, p1, p2);
     }
     @Override
     public boolean requestFocus(int p0, android.graphics.Rect p1) {

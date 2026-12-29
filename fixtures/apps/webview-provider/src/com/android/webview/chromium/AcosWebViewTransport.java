@@ -146,10 +146,17 @@ public final class AcosWebViewTransport {
 
         /** `hello` must be the first frame (`WIRE.md` §6). */
         public JSONObject hello(String client) throws IOException {
+            return hello(client, null);
+        }
+
+        public JSONObject hello(String client, String dataDirSuffix) throws IOException {
             JSONObject params = new JSONObject();
             try {
                 params.put("proto", 2);
                 params.put("client", client);
+                if (dataDirSuffix != null && !dataDirSuffix.isEmpty()) {
+                    params.put("dataDirSuffix", dataDirSuffix);
+                }
             } catch (org.json.JSONException e) {
                 throw new TransportException("BAD_REQUEST", e.toString());
             }

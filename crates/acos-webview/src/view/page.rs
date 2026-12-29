@@ -310,6 +310,36 @@ const DAMAGE_SHIM_SOURCE: &str = r#"
 })();
 "#;
 
+const TITLE_SHIM_SOURCE: &str = r#"
+(() => {
+  if (window.__acosTitleWatch) return;
+  let last = null;
+  const send = () => {
+    const title = document.title || '';
+    if (title === last) return;
+    last = title;
+    if (typeof window.__acos_webapi === 'function') {
+      try {
+        window.__acos_webapi(JSON.stringify({
+          kind: 'title', title, main: window.top === window,
+        }));
+      } catch (e) {}
+    }
+  };
+  const watch = () => {
+    if (document.documentElement) {
+      new MutationObserver(send).observe(document, {
+        subtree: true, childList: true, characterData: true,
+      });
+      send();
+    }
+  };
+  Object.defineProperty(window, '__acosTitleWatch', { value: true });
+  if (document.documentElement) watch();
+  else window.addEventListener('DOMContentLoaded', watch, { once: true });
+})();
+"#;
+
 const TIMERS_PAUSED_SOURCE: &str = "if (typeof window.__acosSetTimersPaused === 'function') window.__acosSetTimersPaused(true);";
 const TIMERS_RESUMED_SOURCE: &str = "if (typeof window.__acosSetTimersPaused === 'function') window.__acosSetTimersPaused(false);";
 const TIMERS_CALL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -597,6 +627,24 @@ fn origin_of(url: &str) -> String {
     format!("{scheme}://{host}").to_ascii_lowercase()
 }
 
+fn ssl_host_key(url: &str) -> String {
+    let (_, rest) = url.split_once("://").unwrap_or(("", url));
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = authority.rsplit('@').next().unwrap_or(authority);
+    if let Some(rest) = hostport.strip_prefix('[') {
+        return rest
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+    }
+    hostport
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(hostport)
+        .to_ascii_lowercase()
+}
+
 fn host_from_origin(origin: &str) -> String {
     let authority = origin
         .split_once("://")
@@ -665,7 +713,7 @@ fn console_text(args: &Value) -> String {
 }
 
 /// Whether a document names an `http` address other than an XML namespace.
-fn names_http_resource(document: &[u8]) -> bool {
+pub(crate) fn names_http_resource(document: &[u8]) -> bool {
     String::from_utf8_lossy(document)
         .to_ascii_lowercase()
         .split("http://")
@@ -683,6 +731,7 @@ impl View {
             self.forget_document(url);
             return self.load_url(url);
         }
+        self.wait_prior_renders();
         let ticket = self.reserve_navigation_ticket();
         let wait = self.run_navigation_ticket(ticket, || {
             self.forget_document(url);
@@ -729,6 +778,7 @@ impl View {
             document: Some(Document { mime, body }),
             ..MainRequest::default()
         };
+        self.wait_prior_renders();
         let ticket = self.reserve_navigation_ticket();
         let wait = self.run_navigation_ticket(ticket, || {
             self.arm_main_request(base, request)?;
@@ -931,13 +981,34 @@ impl View {
     /// `WebView.zoomBy` (`factor`) and `WebView.setInitialScale` (`scale`).
     /// The page's own limits apply.
     pub fn zoom(&self, factor: Option<f64>, scale: Option<f64>) -> Result<Value> {
-        let limits = self.read_page_scale_limits();
+        let mut limits = self.read_page_scale_limits();
+        let vp = self.viewport();
+        let css_width = (vp.width as f64 / vp.density).round().max(1.0);
+        let mobile = self.viewport_options().wide;
+        limits.max = limits.max.min(if mobile { 5.0 } else { 4.0 });
+        if mobile {
+            let layout = self
+                .call("Page.getLayoutMetrics", json!({}), self.browser.call_timeout)
+                .ok()
+                .and_then(|m| m["contentSize"]["width"].as_f64())
+                .filter(|w| w.is_finite() && *w > 0.0)
+                .unwrap_or(css_width);
+            if layout > css_width {
+                limits.min = limits.min.max(css_width / layout);
+            } else {
+                limits.min = limits.min.max(1.0);
+            }
+        } else {
+            limits.min = limits.min.max(1.0);
+        }
         let current = *self.page_scale.lock().expect("page scale");
         let wanted = scale.unwrap_or(current * factor.unwrap_or(1.0));
         if !wanted.is_finite() || wanted <= 0.0 {
             return Err(Error::proto(code::BAD_REQUEST, "zoom needs a positive scale"));
         }
-        let next = if limits.scalable || scale.is_some() {
+        let next = if scale.is_some() {
+            wanted.clamp(0.01, limits.max)
+        } else if limits.scalable {
             wanted.clamp(limits.min, limits.max)
         } else {
             current
@@ -1022,6 +1093,7 @@ impl View {
         for source in [
             TIMERS_SHIM_SOURCE,
             DAMAGE_SHIM_SOURCE,
+            TITLE_SHIM_SOURCE,
             GEOLOCATION_SHIM_SOURCE,
             PERMISSION_SHIM_SOURCE,
             FULLSCREEN_SHIM_SOURCE,
@@ -1342,6 +1414,19 @@ impl View {
         };
         let error_type = p["errorType"].as_str().unwrap_or("ERR_CERT_INVALID").to_string();
         let url = p["requestURL"].as_str().unwrap_or("").to_string();
+        if self
+            .allowed_ssl_hosts
+            .lock()
+            .expect("allowed ssl")
+            .contains(&ssl_host_key(&url))
+        {
+            let _ = self.call(
+                "Security.handleCertificateError",
+                json!({"eventId": event_id, "action": "continue"}),
+                self.browser.call_timeout,
+            );
+            return Vec::new();
+        }
         {
             let mut pending = self.pending_ssl.lock().expect("pending ssl");
             if pending.len() >= 256 {
@@ -1349,11 +1434,22 @@ impl View {
             }
             pending.insert(event_id);
         }
+        self.pending_ssl_urls
+            .lock()
+            .expect("pending ssl urls")
+            .insert(event_id, url.clone());
         vec![ViewEvent::SslError {
             event_id,
             error_type,
             url,
         }]
+    }
+
+    pub fn clear_ssl_preferences(&self) {
+        self.allowed_ssl_hosts
+            .lock()
+            .expect("allowed ssl")
+            .clear();
     }
 
     /// Answer a paused TLS certificate error (`continue` or `cancel`).
@@ -1372,6 +1468,27 @@ impl View {
                 ));
             }
         };
+        if cdp_action == "continue" {
+            if let Some(url) = self
+                .pending_ssl_urls
+                .lock()
+                .expect("pending ssl urls")
+                .remove(&event_id)
+            {
+                let key = ssl_host_key(&url);
+                if !key.is_empty() {
+                    self.allowed_ssl_hosts
+                        .lock()
+                        .expect("allowed ssl")
+                        .insert(key);
+                }
+            }
+        } else {
+            self.pending_ssl_urls
+                .lock()
+                .expect("pending ssl urls")
+                .remove(&event_id);
+        }
         self.call(
             "Security.handleCertificateError",
             json!({"eventId": event_id, "action": cdp_action}),
@@ -1697,7 +1814,7 @@ impl View {
     /// Collect the page's declared `<link rel="icon">` and `apple-touch-icon` links.
     /// Touch icon links are always reported without a network request; a favicon
     /// is downloaded only after the app opened the icon database.
-    pub fn collect_icons(&self, _page_url: &str) -> Result<Value> {
+    pub fn collect_icons(&self, page_url: &str) -> Result<Value> {
         if self.closed.load(Ordering::SeqCst)
             || self.dialog_open.load(Ordering::SeqCst)
             || !self.pending_auth.lock().expect("pending auth").is_empty()
@@ -1733,8 +1850,25 @@ impl View {
             Duration::from_secs(4),
         )?;
         let mut info = res["result"]["value"].clone();
+        if !info.is_object() {
+            info = json!({"pageUrl": page_url, "iconUrl": null, "touchIcons": []});
+        }
         if !self.icon_downloads.load(Ordering::SeqCst) {
             return Ok(info);
+        }
+        let has_icon = info["iconUrl"].as_str().is_some_and(|url| !url.is_empty());
+        if !has_icon {
+            let page = info["pageUrl"]
+                .as_str()
+                .filter(|url| !url.is_empty())
+                .unwrap_or(page_url);
+            if let Some((scheme, rest)) = page.split_once("://") {
+                let scheme = scheme.to_ascii_lowercase();
+                let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+                if (scheme == "http" || scheme == "https") && !authority.is_empty() {
+                    info["iconUrl"] = json!(format!("{scheme}://{authority}/favicon.ico"));
+                }
+            }
         }
         let Some(icon_url) = info["iconUrl"]
             .as_str()
@@ -1756,42 +1890,18 @@ impl View {
     }}
     return btoa(bin);
   }};
-  const loadImg = (url, cors) => new Promise((resolve) => {{
-    const img = new Image();
-    if (cors) img.crossOrigin = 'anonymous';
-    img.onload = () => {{
-      if (!img.naturalWidth || !img.naturalHeight) {{ resolve(null); return; }}
-      try {{
-        const c = document.createElement('canvas');
-        c.width = Math.min(img.naturalWidth, 256);
-        c.height = Math.min(img.naturalHeight, 256);
-        c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-        const dataUrl = c.toDataURL('image/png');
-        const idx = dataUrl.indexOf('base64,');
-        resolve(idx >= 0 ? dataUrl.slice(idx + 7) : null);
-      }} catch (_) {{
-        resolve(null);
-      }}
-    }};
-    img.onerror = () => resolve(null);
-    img.src = url;
-  }});
-  let iconB64 = await loadImg(iconUrl, true);
-  if (!iconB64 && iconUrl.startsWith('data:')) {{
-    iconB64 = await loadImg(iconUrl, false);
+  try {{
+    const resp = await Promise.race([
+      fetch(iconUrl),
+      new Promise((resolve) => setTimeout(() => resolve(null), 2500)),
+    ]);
+    if (!resp || !resp.ok || resp.status !== 200) return null;
+    const ct = (resp.headers.get('content-type') || '').toLowerCase();
+    if (!ct.includes('image/')) return null;
+    return toBase64(await resp.arrayBuffer());
+  }} catch (e) {{
+    return null;
   }}
-  if (!iconB64 && !iconUrl.startsWith('data:')) {{
-    try {{
-      const resp = await fetch(iconUrl);
-      if (resp.ok && resp.status === 200) {{
-        const ct = (resp.headers.get('content-type') || '').toLowerCase();
-        if (ct.includes('image/png') || ct.includes('image/jpeg') || ct.includes('image/webp') || ct.includes('image/gif')) {{
-          iconB64 = toBase64(await resp.arrayBuffer());
-        }}
-      }}
-    }} catch (_) {{}}
-  }}
-  return iconB64;
 }})({url_literal})"#
         );
         let loaded = self.call(

@@ -3033,14 +3033,36 @@ fn execute_cipher(
             ));
         };
         let modulus_len = (record.meta.key_size / 8).max(0) as usize;
+        let mut input = data.to_vec();
         if encrypting {
-            if padding == "NoPadding" && data.len() != modulus_len {
+            if padding == "PKCS1Padding" {
+                if input.len() + 11 > modulus_len {
+                    return Err(KsRefusal::new(
+                        op_status::ILLEGAL_BLOCK_SIZE,
+                        "RSA input length must not exceed modulus size minus 11",
+                    ));
+                }
+                let mut block = Vec::with_capacity(modulus_len);
+                block.push(0);
+                block.push(1);
+                block.resize(modulus_len - input.len() - 1, 0xff);
+                block.push(0);
+                block.extend_from_slice(&input);
+                input = block;
+            } else if padding == "NoPadding" {
+                if input.len() != modulus_len {
+                    return Err(KsRefusal::new(
+                        op_status::ILLEGAL_BLOCK_SIZE,
+                        "RSA input length must match the modulus size",
+                    ));
+                }
+            } else if padding == "OAEPPadding" {
                 return Err(KsRefusal::new(
-                    op_status::ILLEGAL_BLOCK_SIZE,
-                    "RSA input length must match the modulus size",
+                    op_status::INCOMPATIBLE_PADDING,
+                    "OAEP encryption is not permitted for a private key",
                 ));
             }
-            if data.is_empty() {
+            if input.is_empty() {
                 return Err(KsRefusal::new(
                     op_status::ILLEGAL_BLOCK_SIZE,
                     "input must not be empty",
@@ -3051,25 +3073,13 @@ fn execute_cipher(
         let key_path = key_temp.path().to_string_lossy().into_owned();
         let mut options: Vec<String> = vec![
             "pkeyutl".to_string(),
-            if encrypting { "-encrypt" } else { "-decrypt" }.to_string(),
+            "-decrypt".to_string(),
             "-keyform".to_string(),
             "DER".to_string(),
             "-inkey".to_string(),
             key_path,
         ];
-        if padding == "PKCS1Padding" {
-            // OpenSSL 3 enables implicit rejection for PKCS#1 v1.5 decrypt, so
-            // bad padding returns pseudorandom bytes with success. Decrypt raw
-            // and unpad ourselves to report BAD_PADDING deterministically.
-            options.extend([
-                "-pkeyopt".to_string(),
-                if encrypting {
-                    "rsa_padding_mode:pkcs1".to_string()
-                } else {
-                    "rsa_padding_mode:none".to_string()
-                },
-            ]);
-        } else if padding == "OAEPPadding" {
+        if padding == "OAEPPadding" {
             let transform_digest = oaep_digest_from_padding(padding_raw).unwrap_or("SHA-1");
             let digest = op
                 .oaep_digest
@@ -3094,7 +3104,7 @@ fn execute_cipher(
         }
         let args: Vec<&str> = options.iter().map(String::as_str).collect();
         let max_out = modulus_len.max(4096) + 64;
-        let result = openssl_pipe(&args, data, max_out);
+        let result = openssl_pipe(&args, &input, max_out);
         if !key_temp.wipe_and_unlink() {
             return Err(KsRefusal::new(
                 op_status::INVALID_KEY,

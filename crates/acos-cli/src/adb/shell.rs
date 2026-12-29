@@ -85,6 +85,7 @@ type Handler = fn(&mut Shell<'_>, &[&str]) -> Output;
 /// writes to `Shell::io` while it runs when `Shell::piped` is false.
 pub(super) const COMMANDS: &[(&str, Handler)] = &[
     ("am", am::am),
+    ("appops", appops),
     ("cat", files::cat),
     ("cmd", cmd),
     ("cp", files::cp),
@@ -497,8 +498,59 @@ fn cmd(shell: &mut Shell<'_>, args: &[&str]) -> Output {
         ["appops", rest @ ..] => appops(shell, rest),
         ["input", rest @ ..] => input(shell, rest),
         ["uimode", "night", rest @ ..] => night_mode(shell, rest),
+        ["battery", rest @ ..] => battery(shell, rest),
+        ["thermalservice", rest @ ..] => thermalservice(shell, rest),
         _ => unsupported("cmd", args),
     }
+}
+
+/// Run a `services` control request whose successful answer prints nothing.
+fn service_command(shell: &mut Shell<'_>, request: serde_json::Value) -> Output {
+    let id = shell.session_id();
+    match shell.engine.service_op(&id, request) {
+        Ok(reply) if reply.get("ok").and_then(serde_json::Value::as_bool) != Some(false) => {
+            Output::default()
+        }
+        Ok(reply) => Output::fail(
+            reply
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("command failed"),
+        ),
+        Err(error) => Output::fail(error),
+    }
+}
+
+fn battery(shell: &mut Shell<'_>, args: &[&str]) -> Output {
+    let request = match args {
+        ["unplug"] => json!({"op": "shell_battery", "action": "unplug"}),
+        ["reset"] => json!({"op": "shell_battery", "action": "reset"}),
+        ["set", "ac", value] => match *value {
+            "0" => json!({"op": "shell_battery", "action": "set_ac", "value": 0}),
+            "1" => json!({"op": "shell_battery", "action": "set_ac", "value": 1}),
+            _ => return Output::fail(format!("Error: invalid ac state {value}")),
+        },
+        ["set", "level", value] => match value.parse::<i32>() {
+            Ok(level) if (0..=100).contains(&level) => {
+                json!({"op": "shell_battery", "action": "set_level", "value": level})
+            }
+            _ => return Output::fail(format!("Error: invalid battery level {value}")),
+        },
+        _ => return unsupported("cmd battery", args),
+    };
+    service_command(shell, request)
+}
+
+fn thermalservice(shell: &mut Shell<'_>, args: &[&str]) -> Output {
+    let status = match args {
+        ["override-status", value] => match value.parse::<i32>() {
+            Ok(status) if (0..=6).contains(&status) => status,
+            _ => return Output::fail(format!("Error: invalid thermal status {value}")),
+        },
+        ["reset"] => 0,
+        _ => return unsupported("cmd thermalservice", args),
+    };
+    service_command(shell, json!({"op": "shell_thermal", "status": status}))
 }
 
 fn appops(shell: &mut Shell<'_>, args: &[&str]) -> Output {
@@ -748,15 +800,37 @@ fn appops(shell: &mut Shell<'_>, args: &[&str]) -> Output {
 }
 
 fn night_mode(shell: &mut Shell<'_>, args: &[&str]) -> Output {
-    let theme = match args {
-        ["yes"] => "dark",
-        ["no"] => "light",
+    if args.is_empty() {
+        let id = shell.session_id();
+        return match shell
+            .engine
+            .service_op(&id, json!({"op": "shell_uimode_night"}))
+        {
+            Ok(reply) if reply.get("ok").and_then(serde_json::Value::as_bool) != Some(false) => {
+                let value = reply
+                    .get("value")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("no");
+                Output::ok(format!("Night mode: {value}\n"))
+            }
+            Ok(reply) => Output::fail(
+                reply
+                    .get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("command failed"),
+            ),
+            Err(error) => Output::fail(error),
+        };
+    }
+    let (label, theme) = match args {
+        ["yes"] => ("yes", "dark"),
+        ["no"] => ("no", "light"),
         _ => return unsupported("cmd uimode night", args),
     };
     shell
         .engine
         .ctl(&shell.session_id(), "ui", "set_theme", json!({"theme": theme}))
-        .map(|_| Output::ok(format!("Night mode: {}\n", args[0])))
+        .map(|_| Output::ok(format!("Night mode: {label}\n")))
         .into()
 }
 
@@ -814,8 +888,11 @@ fn input(shell: &mut Shell<'_>, args: &[&str]) -> Output {
                 .map(|()| Output::default())
                 .into()
         }
+        ["keyevent", "--longpress", keys @ ..] if !keys.is_empty() => {
+            keyevent(shell, keys, true)
+        }
         ["keyevent", keys @ ..] if !keys.is_empty() && !keys[0].starts_with('-') => {
-            keyevent(shell, keys)
+            keyevent(shell, keys, false)
         }
         _ => unsupported("input", args),
     }
@@ -854,7 +931,7 @@ fn touch(shell: &Shell<'_>, from: (f32, f32), to: (f32, f32), duration_ms: u64) 
     result.map(|()| Output::default()).into()
 }
 
-fn keyevent(shell: &Shell<'_>, keys: &[&str]) -> Output {
+fn keyevent(shell: &Shell<'_>, keys: &[&str], longpress: bool) -> Output {
     let mut codes = Vec::new();
     for key in keys {
         match keycode(key) {
@@ -866,10 +943,11 @@ fn keyevent(shell: &Shell<'_>, keys: &[&str]) -> Output {
         }
     }
     let id = shell.session_id();
+    let event_type = if longpress { "longpress" } else { "press" };
     let result = (|| {
         for code in codes {
             if code != KEYCODE_WAKEUP {
-                shell.engine.panel_key(&id, code, "press", 0, 0, None)?;
+                shell.engine.panel_key(&id, code, event_type, 0, 0, None)?;
             }
         }
         Ok::<(), String>(())
@@ -943,6 +1021,21 @@ fn wm(shell: &mut Shell<'_>, args: &[&str]) -> Output {
         ["size", ..] => Err("acos: the display size is fixed when a session starts; use \
                              `acos_launch {display}`"
             .into()),
+        ["get-ignore-orientation-request"]
+        | ["get-ignore-orientation-request", "-d", "0"]
+        | ["get-ignore-orientation-request", "--display", "0"] => {
+            Ok(Output::ok("ignoreOrientationRequest false for displayId=0\n"))
+        }
+        ["set-ignore-orientation-request", value]
+        | ["set-ignore-orientation-request", "-d", "0", value]
+        | ["set-ignore-orientation-request", "--display", "0", value] => match *value {
+            "false" | "0" => Ok(Output::default()),
+            "true" | "1" => Err(
+                "acos: ignore-orientation-request=true is not supported on this display".into(),
+            ),
+            _ => Err(format!("Error: bad boolean {value}")),
+        },
+        ["dismiss-keyguard"] => Ok(Output::default()),
         _ => return unsupported("wm", args),
     };
     result.into()
@@ -955,13 +1048,20 @@ const ANIMATION_SCALES: [&str; 3] = [
 ];
 
 fn settings(shell: &mut Shell<'_>, args: &[&str]) -> Output {
-    let args = match args {
-        ["--user", _, rest @ ..] => rest,
-        _ => args,
-    };
+    let mut filtered = Vec::with_capacity(args.len());
+    let mut iter = args.iter();
+    while let Some(&arg) = iter.next() {
+        if arg == "--user" {
+            let _ = iter.next();
+            continue;
+        }
+        filtered.push(arg);
+    }
+    let args: &[&str] = &filtered;
     let (verb, namespace, key, value) = match args {
         ["get", namespace, key] => ("get", *namespace, *key, None),
         ["put", namespace, key, value] => ("put", *namespace, *key, Some(*value)),
+        ["delete", namespace, key] => ("delete", *namespace, *key, None),
         ["list", namespace] => ("list", *namespace, "", None),
         _ => return unsupported("settings", args),
     };

@@ -660,6 +660,37 @@ pub struct PipActionFired {
     pub start_result: i32,
 }
 
+/// A content provider published by a guest process.
+#[derive(Debug, Clone)]
+pub struct GuestProvider {
+    /// Authority key this entry answers.
+    pub authority: String,
+    /// Owning package.
+    pub package: String,
+    /// Provider class.
+    pub class: String,
+    /// Resolved provider process name.
+    pub process_name: String,
+    /// Published `IContentProvider` binder id.
+    pub binder: u64,
+    /// Full `ProviderInfo` payload from the published holder.
+    pub info: Parcelable,
+    /// Process tag that published the provider.
+    pub publisher_tag: u32,
+}
+
+/// A caller blocked in `ActivityThread.acquireProvider` waiting for a provider
+/// process to publish.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderWaiter {
+    /// Requested authority.
+    pub authority: String,
+    /// Caller's `IApplicationThread` binder id.
+    pub caller_thread: u64,
+    /// Requested user id.
+    pub user_id: i32,
+}
+
 /// MPROC5/SYSUI4: one `IApplicationThread` lifecycle call queued for a
 /// specific process's app thread.
 ///
@@ -682,6 +713,34 @@ pub struct PendingLifecycleCall {
     pub method: String,
     /// Encoded call arguments.
     pub args: Vec<Value>,
+}
+
+const WINDOWING_MODE_FULLSCREEN: i32 = 1;
+const WINDOWING_MODE_PINNED: i32 = 2;
+const WINDOWING_MODE_FREEFORM: i32 = 5;
+const INVALID_WINDOWING_MODE: i32 = -1;
+const LOCK_TASK_MODE_NONE: i32 = 0;
+const LOCK_TASK_MODE_LOCKED: i32 = 1;
+const LOCK_TASK_MODE_PINNED: i32 = 2;
+const LOCK_TASK_LAUNCH_MODE_NEVER: i32 = 1;
+const LOCK_TASK_LAUNCH_MODE_ALWAYS: i32 = 2;
+const LOCK_TASK_LAUNCH_MODE_IF_ALLOWLISTED: i32 = 3;
+const LOCK_TASK_AUTH_DONT_LOCK: i32 = 0;
+const LOCK_TASK_AUTH_PINNABLE: i32 = 1;
+const LOCK_TASK_AUTH_LAUNCHABLE: i32 = 2;
+const LOCK_TASK_AUTH_ALLOWLISTED: i32 = 3;
+const LOCK_TASK_AUTH_LAUNCHABLE_PRIV: i32 = 4;
+const FULLSCREEN_MODE_REQUEST_EXIT: i32 = 0;
+const FULLSCREEN_MODE_REQUEST_ENTER: i32 = 1;
+const FULLSCREEN_RESULT_APPROVED: i32 = 0;
+const FULLSCREEN_RESULT_FAILED_NOT_IN_FULLSCREEN_WITH_HISTORY: i32 = 1;
+const FULLSCREEN_RESULT_FAILED_NOT_TOP_FOCUSED: i32 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockTaskStartOutcome {
+    Ignored,
+    PinnedPrompt,
+    Started,
 }
 
 /// One activity record.
@@ -742,6 +801,12 @@ pub struct ActivityRecord {
     pub immersive: bool,
     /// `ActivityRecord.occludesParent` (`convertFromTranslucent`/`convertToTranslucent`).
     pub occludes_parent: bool,
+    /// `WindowConfiguration.WINDOWING_MODE_*` for this activity's task.
+    pub windowing_mode: i32,
+    /// `Task.mMultiWindowRestoreWindowingMode` (`-1` when no restore mode).
+    pub restore_windowing_mode: i32,
+    /// `ActivityRecord.requestedVrComponent`.
+    pub requested_vr_component: Option<String>,
 }
 
 impl ActivityRecord {
@@ -770,6 +835,9 @@ impl ActivityRecord {
             recents_screenshot_enabled: true,
             immersive: false,
             occludes_parent: true,
+            windowing_mode: WINDOWING_MODE_FULLSCREEN,
+            restore_windowing_mode: INVALID_WINDOWING_MODE,
+            requested_vr_component: None,
         }
     }
 }
@@ -937,6 +1005,8 @@ pub struct AtmsState {
     /// record per process is enough here because ACOS schedules one task per
     /// process, and it is what the cross-process pause/stop/resume rule reads.
     pub tops: std::collections::BTreeMap<u32, u64>,
+    /// Tokens with a PauseActivityItem queued but no `activityPaused` report yet.
+    pause_issued: std::collections::BTreeSet<u64>,
     /// MPROC5: lifecycle `ClientTransaction`s queued for a **specific**
     /// process's `IApplicationThread`. `AtmsService::call` encodes them into
     /// `PendingDelivery`s; the peer routes each to the process that owns the
@@ -945,6 +1015,10 @@ pub struct AtmsState {
     pub pending_lifecycle_calls: Vec<PendingLifecycleCall>,
     /// Resumed activities that still need `IApplicationThread.scheduleEnterAnimationComplete`.
     pub pending_enter_animation_complete: Vec<(u32, u64)>,
+    /// Activities whose current resume has already armed the enter-animation delivery.
+    enter_animation_reported: std::collections::BTreeSet<u64>,
+    /// Resumed activities waiting for their first window draw.
+    awaiting_enter_animation_draw: std::collections::BTreeSet<u64>,
     /// Current display rotation (`Surface.ROTATION_*`, `0..=3`).
     pub display_rotation: u8,
     /// User rotation preference (`0..=3`).
@@ -990,6 +1064,18 @@ pub struct AtmsState {
     /// the same `CallResult::deliveries` path the `IApplicationThread`
     /// deliveries use (a `F_TXN` frame to the guest's Java binder).
     pub pending_reverse_calls: Vec<(u64, String, String, Vec<Value>)>,
+    /// `LockTaskController.mLockTaskModeState` (`LOCK_TASK_MODE_*`).
+    pub lock_task_mode: i32,
+    /// `Task.mLockTaskUid` (`0` for a system-started lock task).
+    pub lock_task_uid: i32,
+    lock_task_effective_uid: i32,
+    lock_task_token: Option<u64>,
+    lock_task_task_id: Option<i32>,
+    /// `LockTaskController.mLockTaskPackages` (user 0 allowlist).
+    pub lock_task_packages: Vec<String>,
+    /// `LockTaskController.mLockTaskFeatures` (user 0).
+    pub lock_task_features: i32,
+    unsupported: Vec<crate::host::UnsupportedNote>,
     /// Granted permissions (install-time manifest grants; the runtime table in
     /// [`crate::permissions`] wins for a permission it has an answer for).
     pub granted_permissions: Vec<String>,
@@ -1026,6 +1112,10 @@ pub struct AtmsState {
     /// The authorities backed by Rust providers (`settings`, …), with the
     /// reference counts `getContentProvider` maintains.
     pub provider_registry: crate::provider::ProviderRegistry,
+    /// Providers published by guest processes, keyed by authority.
+    pub guest_providers: std::collections::BTreeMap<String, GuestProvider>,
+    /// Callers waiting for a provider process to publish.
+    pub provider_waiters: Vec<ProviderWaiter>,
     /// Registered `IIntentReceiver` callbacks as host-held strong references.
     /// `registerReceiver` takes one, `unregisterReceiver` drops it, and the
     /// module detach / session teardown releases whatever is left
@@ -1089,11 +1179,14 @@ impl AtmsState {
             transactions: Vec::new(),
             pending_app_thread_calls: Vec::new(),
             tops: std::collections::BTreeMap::new(),
+            pause_issued: std::collections::BTreeSet::new(),
             previous_top: None,
             home_leave_target: None,
             home_leave_paused: None,
             pending_lifecycle_calls: Vec::new(),
             pending_enter_animation_complete: Vec::new(),
+            enter_animation_reported: std::collections::BTreeSet::new(),
+            awaiting_enter_animation_draw: std::collections::BTreeSet::new(),
             display_rotation: 0,
             user_rotation: 0,
             accelerometer_rotation: true,
@@ -1106,6 +1199,14 @@ impl AtmsState {
             orientation_targets: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             top_process: None,
             pending_reverse_calls: Vec::new(),
+            lock_task_mode: LOCK_TASK_MODE_NONE,
+            lock_task_uid: 0,
+            lock_task_effective_uid: -1,
+            lock_task_token: None,
+            lock_task_task_id: None,
+            lock_task_packages: Vec::new(),
+            lock_task_features: 0,
+            unsupported: Vec::new(),
             granted_permissions: vec!["android.permission.INTERNET".into()],
             runtime_permissions: None,
             system_ui_result_sink: crate::host::SystemUiResultSinkSlot::default(),
@@ -1117,6 +1218,8 @@ impl AtmsState {
             ams: crate::ams::AmsState::new(),
             receiver_registrations: Vec::new(),
             provider_registry: crate::provider::ProviderRegistry::new(),
+            guest_providers: std::collections::BTreeMap::new(),
+            provider_waiters: Vec::new(),
             refs: crate::refs::GuestRefs::new(),
             primary_package: None,
             primary_activity: None,
@@ -1367,6 +1470,19 @@ impl AtmsState {
         }
     }
 
+    /// Kill `package`'s background processes; the primary process keeps running.
+    pub fn kill_background_processes(&mut self, package: &str) {
+        if package.is_empty() {
+            return;
+        }
+        if let Some(store) = self.runtime_permissions.as_ref() {
+            store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .request_background_kill(package);
+        }
+    }
+
     /// The `IApplicationThread` of the attached process that runs `package`'s
     /// components — the process a device would instantiate a manifest
     /// `<receiver>` in (`ActivityManagerService.getProcessRecordLocked`).
@@ -1456,6 +1572,107 @@ impl AtmsState {
         }
     }
 
+    /// Register a caller waiting for a remote provider process to publish.
+    pub fn add_provider_waiter(&mut self, authority: &str, caller_thread: u64, user_id: i32) {
+        if caller_thread == 0 {
+            return;
+        }
+        if self.provider_waiters.iter().any(|waiter| {
+            waiter.authority == authority
+                && waiter.caller_thread == caller_thread
+                && waiter.user_id == user_id
+        }) {
+            return;
+        }
+        self.provider_waiters.push(ProviderWaiter {
+            authority: authority.to_string(),
+            caller_thread,
+            user_id,
+        });
+    }
+
+    /// Record providers from `publishContentProviders` and wake waiters.
+    pub fn note_guest_provider_published(&mut self, publisher_tag: u32, holder: &Parcelable) {
+        let Some(info) = holder
+            .field(0)
+            .and_then(Value::as_parcelable)
+            .filter(|payload| !matches!(payload, Parcelable::Null))
+        else {
+            return;
+        };
+        let Some(binder) = holder
+            .field(1)
+            .and_then(Value::as_binder)
+            .map(|binder| binder.0)
+            .filter(|binder| *binder != 0)
+        else {
+            return;
+        };
+        let class = info
+            .field(0)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let package = info
+            .field(1)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let process_name = info
+            .field(10)
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .map_or_else(|| package.clone(), str::to_string);
+        let authorities: Vec<String> = info
+            .field(17)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .split(';')
+            .filter(|authority| !authority.is_empty())
+            .map(str::to_string)
+            .collect();
+        for authority in authorities {
+            let entry = GuestProvider {
+                authority: authority.clone(),
+                package: package.clone(),
+                class: class.clone(),
+                process_name: process_name.clone(),
+                binder,
+                info: info.clone(),
+                publisher_tag,
+            };
+            self.guest_providers.insert(authority.clone(), entry);
+            let waiters: Vec<ProviderWaiter> = self
+                .provider_waiters
+                .iter()
+                .filter(|waiter| waiter.authority == authority)
+                .cloned()
+                .collect();
+            self.provider_waiters
+                .retain(|waiter| waiter.authority != authority);
+            if waiters.is_empty() {
+                continue;
+            }
+            let Some(entry) = self.guest_providers.get(&authority) else {
+                continue;
+            };
+            let payload = guest_provider_holder_parcelable(entry);
+            for waiter in waiters {
+                self.pending_reverse_calls.push((
+                    waiter.caller_thread,
+                    "android.app.IApplicationThread".to_string(),
+                    "notifyContentProviderPublishStatus".to_string(),
+                    vec![
+                        Value::TypedObject(payload.clone()),
+                        Value::Str(Some(authority.clone())),
+                        Value::Int(waiter.user_id),
+                        Value::Bool(true),
+                    ],
+                ));
+            }
+        }
+    }
+
     pub fn process_started(&mut self, tag: u32, package: &str, uid: i32, pid: i32) {
         let mapped_name = self.process_names.get(&tag).cloned();
         if let Some(existing) = self.process_mut(tag) {
@@ -1536,6 +1753,8 @@ impl AtmsState {
                 .as_ref()
                 .is_some_and(|top| top.load(std::sync::atomic::Ordering::Relaxed) == tag);
         self.processes.retain(|p| p.tag != tag);
+        self.guest_providers
+            .retain(|_, provider| provider.publisher_tag != tag);
         self.tops.remove(&tag);
         self.activities.retain(|a| process_tag_of(a.token) != tag);
         let live_tokens: std::collections::BTreeSet<u64> =
@@ -1607,6 +1826,63 @@ impl AtmsState {
                 && process_tag_of(a.token) == tag
                 && !a.finished
                 && a.lifecycle != ActivityLifecycle::Destroyed
+        })
+    }
+
+    fn process_owner_uid(&self, process: &ProcessRecord) -> Option<u32> {
+        if process.uid > 0 {
+            return u32::try_from(process.uid).ok();
+        }
+        let store = self.runtime_permissions.as_ref()?;
+        let store = store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if process.package_name.is_empty() {
+            return None;
+        }
+        store.uid_for_package(&process.package_name)
+    }
+
+    fn activity_uid(&self, token: u64) -> Option<u32> {
+        let tag = process_tag_of(token);
+        if let Some(process) = self.processes.iter().find(|p| p.tag == tag) {
+            if let Some(uid) = self.process_owner_uid(process) {
+                return Some(uid);
+            }
+        }
+        let package = self.activity_package(token)?;
+        let store = self.runtime_permissions.as_ref()?;
+        store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .uid_for_package(&package)
+    }
+
+    /// `ActivityTaskManagerService.hasResumedActivity(uid)`: whether `uid`
+    /// owns a live activity that is still resumed.
+    #[must_use]
+    pub fn has_resumed_activity(&self, uid: u32) -> bool {
+        self.activities.iter().any(|a| {
+            a.token != FIXTURE_ACTIVITY_TOKEN
+                && !a.finished
+                && a.lifecycle != ActivityLifecycle::Destroyed
+                && (a.resumed || a.lifecycle == ActivityLifecycle::Resumed)
+                && self.activity_uid(a.token) == Some(uid)
+        })
+    }
+
+    /// `ActivityManager.getUidImportance(uid) == IMPORTANCE_FOREGROUND`: any
+    /// live started or resumed activity owned by `uid`.
+    #[must_use]
+    pub fn is_uid_foreground(&self, uid: u32) -> bool {
+        self.activities.iter().any(|a| {
+            a.token != FIXTURE_ACTIVITY_TOKEN
+                && !a.finished
+                && matches!(
+                    a.lifecycle,
+                    ActivityLifecycle::Started | ActivityLifecycle::Resumed
+                )
+                && self.activity_uid(a.token) == Some(uid)
         })
     }
 
@@ -2162,15 +2438,18 @@ impl AtmsState {
                 if let Some(a) = self.activities.iter_mut().find(|a| a.token == token) {
                     a.resumed = true;
                 }
+                self.clear_enter_animation_state(token);
                 self.emit(LifecycleState::Resumed, Some(&name));
             }
             Transition::Pause => {
                 if let Some(a) = self.activities.iter_mut().find(|a| a.token == token) {
                     a.resumed = false;
                 }
+                self.clear_enter_animation_state(token);
                 self.emit(LifecycleState::Paused, Some(&name));
             }
             Transition::Stop => {
+                self.clear_enter_animation_state(token);
                 self.emit(LifecycleState::Stopped, Some(&name));
                 self.emit(LifecycleState::SaveInstanceState, Some(&name));
             }
@@ -2178,9 +2457,11 @@ impl AtmsState {
                 if let Some(a) = self.activities.iter_mut().find(|a| a.token == token) {
                     a.finished = true;
                 }
+                self.clear_enter_animation_state(token);
                 self.emit(LifecycleState::Destroyed, Some(&name));
             }
             Transition::Relaunch => {
+                self.clear_enter_animation_state(token);
                 self.emit(LifecycleState::Recreated, Some(&name));
             }
         }
@@ -2919,6 +3200,7 @@ impl AtmsState {
     /// `illegal transition Stop from Uncreated` (MPROC5b run0/run1).
     pub fn activity_resumed(&mut self, token: u64, resumed: bool) -> Result<()> {
         let index = self.ensure_known(token)?;
+        self.pause_issued.remove(&token);
         if !resumed {
             self.activities[index].resumed = false;
             return Ok(());
@@ -2942,7 +3224,7 @@ impl AtmsState {
                 self.enqueue_pending_finishes();
                 if !self.activities[index].finished {
                     self.after_activity_resumed(token);
-                    self.queue_enter_animation_complete(token);
+                    self.arm_enter_animation_complete(token);
                 }
                 self.recompute_orientation_for_top();
                 return Ok(());
@@ -2960,10 +3242,66 @@ impl AtmsState {
         self.enqueue_pending_finishes();
         if !self.activities[index].finished {
             self.after_activity_resumed(token);
-            self.queue_enter_animation_complete(token);
+            self.arm_enter_animation_complete(token);
         }
         self.recompute_orientation_for_top();
         Ok(())
+    }
+
+    /// Arm the one enter-animation delivery for this resume.
+    ///
+    /// Without a window manager a resume delivers at once. With one, the
+    /// delivery waits until the activity's window has finished its first draw.
+    fn arm_enter_animation_complete(&mut self, token: u64) {
+        if !self.enter_animation_reported.insert(token) {
+            return;
+        }
+        let drawn = match &self.wms {
+            Some(wms) => wms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .activity_window_drawn(token),
+            None => true,
+        };
+        if drawn {
+            self.queue_enter_animation_complete(token);
+        } else {
+            self.awaiting_enter_animation_draw.insert(token);
+        }
+    }
+
+    fn clear_enter_animation_state(&mut self, token: u64) {
+        self.enter_animation_reported.remove(&token);
+        self.awaiting_enter_animation_draw.remove(&token);
+        self.pending_enter_animation_complete
+            .retain(|(_, pending)| *pending != token);
+    }
+
+    /// Report that the window owned by `token` finished its first draw.
+    ///
+    /// Returns the `scheduleEnterAnimationComplete` delivery when the activity
+    /// was waiting for that draw.
+    pub fn activity_drawn(&mut self, token: u64) -> Vec<PendingDelivery> {
+        if !self.awaiting_enter_animation_draw.remove(&token) {
+            return Vec::new();
+        }
+        let resumed = self.activities.iter().any(|activity| {
+            activity.token == token
+                && activity.lifecycle == ActivityLifecycle::Resumed
+                && !activity.finished
+        });
+        if !resumed {
+            return Vec::new();
+        }
+        let tag = self.activity_tag(token);
+        encode_lifecycle_call(
+            self,
+            tag,
+            "scheduleEnterAnimationComplete",
+            vec![Value::Binder(Some(acos_parcel::BinderId(token)))],
+        )
+        .into_iter()
+        .collect()
     }
 
     fn queue_enter_animation_complete(&mut self, token: u64) {
@@ -3083,16 +3421,8 @@ impl AtmsState {
                     continue;
                 }
             }
-            if resumed {
-                self.queue_lifecycle(
-                    other_tag,
-                    other_token,
-                    ClientTransactionItem::PauseActivity {
-                        finished: false,
-                        user_leaving,
-                        auto_entering_pip: false,
-                    },
-                );
+            if resumed && !self.pause_issued.contains(&other_token) {
+                self.queue_pause(other_tag, other_token, user_leaving);
             }
             if home_leaving && resumed {
                 // Stock lets an activity enter PiP from `onUserLeaveHint`/
@@ -3316,16 +3646,68 @@ impl AtmsState {
         else {
             return;
         };
-        if self.pip_task_is_fullscreen(self.token_task_id(top).unwrap_or(task)) {
-            self.queue_lifecycle(
-                tag,
-                top,
-                ClientTransactionItem::PauseActivity {
-                    finished: false,
-                    user_leaving,
-                    auto_entering_pip: false,
-                },
-            );
+        if self.pip_task_is_fullscreen(self.token_task_id(top).unwrap_or(task))
+            && !self.pause_issued.contains(&top)
+        {
+            self.queue_pause(tag, top, user_leaving);
+        }
+    }
+
+    fn queue_pause(&mut self, tag: u32, token: u64, user_leaving: bool) {
+        self.pause_issued.insert(token);
+        self.queue_lifecycle(
+            tag,
+            token,
+            ClientTransactionItem::PauseActivity {
+                finished: false,
+                user_leaving,
+                auto_entering_pip: false,
+            },
+        );
+    }
+
+    /// Pause the resumed tops of other processes that a launch to `next`
+    /// covers, before the new activity is launched.
+    pub fn pause_other_process_tops_for(&mut self, next: u64, user_leaving: bool) {
+        if self.is_shade_overlay(next) {
+            return;
+        }
+        let next_tag = process_tag_of(next);
+        let losers: Vec<(u32, u64)> = self
+            .tops
+            .iter()
+            .filter(|(tag, top)| **tag != next_tag && **top != next)
+            .map(|(tag, top)| (*tag, *top))
+            .collect();
+        for (other_tag, other_token) in losers {
+            if self
+                .pip
+                .pinned
+                .as_ref()
+                .is_some_and(|pinned| pinned.token == other_token)
+                || self.pause_issued.contains(&other_token)
+            {
+                continue;
+            }
+            let Some(record) = self
+                .activities
+                .iter()
+                .find(|a| a.token == other_token)
+            else {
+                continue;
+            };
+            if record.finished
+                || self
+                    .ams
+                    .activities
+                    .iter()
+                    .any(|a| a.token == other_token && a.finished)
+            {
+                continue;
+            }
+            if record.resumed || matches!(record.lifecycle, ActivityLifecycle::Resumed) {
+                self.queue_pause(other_tag, other_token, user_leaving);
+            }
         }
     }
 
@@ -3807,6 +4189,7 @@ impl AtmsState {
     /// Report `activityPaused`.
     pub fn activity_paused(&mut self, token: u64) -> Result<()> {
         let index = self.ensure_known(token)?;
+        self.pause_issued.remove(&token);
         // AOSP `ActivityRecord.activityPaused` ignores a report from an
         // activity that is no longer the pausing one (an app that starts and
         // immediately finishes, or a late callback after pause). The state is
@@ -3916,6 +4299,7 @@ impl AtmsState {
     /// Report `activityDestroyed`.
     pub fn activity_destroyed(&mut self, token: u64) -> Result<()> {
         self.ensure_known(token)?;
+        self.pause_issued.remove(&token);
         self.saved_instance_states.remove(&token);
         self.transition(token, Transition::Destroy)?;
         self.discard_queued_orientation_for(token);
@@ -4112,6 +4496,7 @@ impl AtmsState {
             return Ok(());
         }
         self.activities[index].finished = true;
+        self.clear_enter_animation_state(token);
         self.activities[index].result_code = result_code;
         self.saved_instance_states.remove(&token);
         if result_data.is_some() {
@@ -4734,6 +5119,12 @@ impl AtmsState {
         }
         self.pending_lifecycle_calls
             .retain(|call| !is_superseded(call));
+        if withdrawn
+            .iter()
+            .any(|item| matches!(item, ClientTransactionItem::PauseActivity { .. }))
+        {
+            self.pause_issued.remove(&token);
+        }
         self.log_event(
             "ActivityManagerResult",
             acos_protocol::LogLevel::Debug,
@@ -6285,6 +6676,309 @@ impl AtmsState {
         self.activities.iter().rposition(active)
     }
 
+    /// Drain non-fatal unsupported-API notes.
+    pub fn take_unsupported(&mut self) -> Vec<crate::host::UnsupportedNote> {
+        std::mem::take(&mut self.unsupported)
+    }
+
+    fn note_unsupported(
+        &mut self,
+        interface: &str,
+        method: &MethodInfo,
+        message: impl Into<String>,
+    ) {
+        self.unsupported.push(crate::host::UnsupportedNote {
+            interface: interface.to_string(),
+            code: method.code,
+            method: method.name.clone(),
+            message: message.into(),
+        });
+    }
+
+    fn caller_has_permission(&self, uid: u32, permission: &str) -> bool {
+        let app_id = crate::permissions::app_id(uid);
+        if app_id == 0 || app_id == crate::permissions::SYSTEM_UID {
+            return true;
+        }
+        if let Some(store) = self.runtime_permissions.as_ref() {
+            let guard = store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !guard.uid_grants.is_empty() {
+                return guard.check_uid_permission(uid, permission)
+                    == crate::permissions::PERMISSION_GRANTED;
+            }
+        }
+        self.check_permission_for_uid(permission, i32::try_from(uid).unwrap_or(-1)) == 0
+    }
+
+    fn enforce_task_permission(&self, func: &str, uid: u32) -> Result<()> {
+        if self.caller_has_permission(uid, "android.permission.MANAGE_ACTIVITY_TASKS")
+            || self.caller_has_permission(uid, "android.permission.MANAGE_ACTIVITY_STACKS")
+        {
+            return Ok(());
+        }
+        Err(ServiceError::android(
+            crate::exception::EX_SECURITY,
+            format!(
+                "Permission Denial: {func} from pid={} uid={uid} requires android.permission.MANAGE_ACTIVITY_TASKS",
+                acos_parcel::calling_pid()
+            ),
+        ))
+    }
+
+    fn clear_lock_task_state(&mut self) {
+        self.lock_task_mode = LOCK_TASK_MODE_NONE;
+        self.lock_task_uid = 0;
+        self.lock_task_effective_uid = -1;
+        self.lock_task_token = None;
+        self.lock_task_task_id = None;
+    }
+
+    fn activity_lock_task_auth(&self, token: u64) -> i32 {
+        let Some(record) = self
+            .activities
+            .iter()
+            .find(|record| record.token == token && !record.finished)
+        else {
+            return LOCK_TASK_AUTH_DONT_LOCK;
+        };
+        let package = self.package_for_activity(record);
+        let launch_mode = self
+            .ams
+            .manifests
+            .activity_lock_task_mode(&package, &record.activity);
+        let allowlisted = !package.is_empty()
+            && self
+                .lock_task_packages
+                .iter()
+                .any(|listed| listed == &package);
+        lock_task_auth_from_manifest(launch_mode, allowlisted)
+    }
+
+    fn start_lock_task_mode(
+        &mut self,
+        token: u64,
+        is_system_caller: bool,
+        calling_uid: u32,
+    ) -> Result<LockTaskStartOutcome> {
+        let Some(index) = self
+            .activities
+            .iter()
+            .position(|activity| activity.token == token && !activity.finished)
+        else {
+            return Ok(LockTaskStartOutcome::Ignored);
+        };
+        let auth = self.activity_lock_task_auth(token);
+        if auth == LOCK_TASK_AUTH_DONT_LOCK {
+            return Ok(LockTaskStartOutcome::Ignored);
+        }
+        if !is_system_caller {
+            if auth == LOCK_TASK_AUTH_PINNABLE {
+                return Ok(LockTaskStartOutcome::PinnedPrompt);
+            }
+            let top = self
+                .foreground_activity_index()
+                .map(|foreground| self.activities[foreground].token);
+            if top != Some(token) {
+                return Err(ServiceError::android(
+                    crate::exception::EX_ILLEGAL_ARGUMENT,
+                    "Invalid task, not in foreground",
+                ));
+            }
+            if self.lock_task_mode == LOCK_TASK_MODE_PINNED {
+                self.clear_lock_task_state();
+            }
+        }
+        let package = self.package_for_activity(&self.activities[index]);
+        let task_id = self.activities[index].task_id;
+        let effective_uid = self
+            .ams
+            .manifests
+            .package(&package)
+            .map(|record| record.uid)
+            .unwrap_or_else(|| i32::try_from(calling_uid).unwrap_or(-1));
+        self.lock_task_mode = if is_system_caller {
+            LOCK_TASK_MODE_PINNED
+        } else {
+            LOCK_TASK_MODE_LOCKED
+        };
+        self.lock_task_uid = if is_system_caller {
+            0
+        } else {
+            i32::try_from(calling_uid).unwrap_or(-1)
+        };
+        self.lock_task_effective_uid = effective_uid;
+        self.lock_task_token = Some(token);
+        self.lock_task_task_id = Some(task_id);
+        Ok(LockTaskStartOutcome::Started)
+    }
+
+    fn stop_lock_task_mode(
+        &mut self,
+        token: Option<u64>,
+        is_system_caller: bool,
+        calling_uid: u32,
+    ) -> Result<()> {
+        if self.lock_task_mode == LOCK_TASK_MODE_NONE {
+            return Ok(());
+        }
+        if let Some(token) = token {
+            let Some(index) = self
+                .activities
+                .iter()
+                .position(|activity| activity.token == token)
+            else {
+                return Ok(());
+            };
+            if let Some(locked_task) = self.lock_task_task_id {
+                if self.activities[index].task_id != locked_task {
+                    return Ok(());
+                }
+            }
+        }
+        if is_system_caller {
+            if self.lock_task_mode == LOCK_TASK_MODE_PINNED {
+                self.clear_lock_task_state();
+            }
+            return Ok(());
+        }
+        if token.is_none() {
+            return Err(ServiceError::android(
+                crate::exception::EX_ILLEGAL_ARGUMENT,
+                "can't stop LockTask for null task",
+            ));
+        }
+        let uid = i32::try_from(calling_uid).unwrap_or(-1);
+        if uid != self.lock_task_uid
+            && !(self.lock_task_uid == 0 && uid == self.lock_task_effective_uid)
+            && !self.caller_has_permission(
+                calling_uid,
+                "android.permission.MANAGE_ACTIVITY_TASKS",
+            )
+        {
+            return Err(ServiceError::android(
+                crate::exception::EX_SECURITY,
+                format!(
+                    "Invalid uid, expected {} callingUid={uid} effectiveUid={}",
+                    self.lock_task_uid, self.lock_task_effective_uid
+                ),
+            ));
+        }
+        self.clear_lock_task_state();
+        Ok(())
+    }
+
+    fn update_lock_task_packages(&mut self, packages: Vec<String>) {
+        self.lock_task_packages = packages;
+        if let Some(token) = self.lock_task_token {
+            let auth = self.activity_lock_task_auth(token);
+            if self.lock_task_mode == LOCK_TASK_MODE_LOCKED
+                && !matches!(
+                    auth,
+                    LOCK_TASK_AUTH_ALLOWLISTED
+                        | LOCK_TASK_AUTH_LAUNCHABLE
+                        | LOCK_TASK_AUTH_LAUNCHABLE_PRIV
+                )
+            {
+                self.clear_lock_task_state();
+            }
+        }
+        if self.lock_task_mode == LOCK_TASK_MODE_NONE {
+            if let Some(index) = self.foreground_activity_index() {
+                let token = self.activities[index].token;
+                if self.activity_lock_task_auth(token) == LOCK_TASK_AUTH_LAUNCHABLE {
+                    let package = self.package_for_activity(&self.activities[index]);
+                    let effective_uid = self
+                        .ams
+                        .manifests
+                        .package(&package)
+                        .map(|record| record.uid)
+                        .unwrap_or(-1);
+                    let task_id = self.activities[index].task_id;
+                    self.lock_task_mode = LOCK_TASK_MODE_LOCKED;
+                    self.lock_task_uid = 0;
+                    self.lock_task_effective_uid = effective_uid;
+                    self.lock_task_token = Some(token);
+                    self.lock_task_task_id = Some(task_id);
+                }
+            }
+        }
+    }
+
+    fn has_vr_feature(&self) -> bool {
+        let Some(pms) = self.ams.pms.as_ref() else {
+            return false;
+        };
+        pms.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .has_system_feature("android.hardware.vr.high_performance")
+    }
+
+    fn request_multiwindow_fullscreen(
+        &mut self,
+        token: u64,
+        request: i32,
+        callback: Option<u64>,
+        deliveries: &mut Vec<PendingDelivery>,
+    ) -> Result<()> {
+        let Some(index) = self
+            .activities
+            .iter()
+            .position(|activity| activity.token == token && !activity.finished)
+        else {
+            return Ok(());
+        };
+        let result = if self.activities[index].windowing_mode == WINDOWING_MODE_PINNED {
+            FULLSCREEN_RESULT_APPROVED
+        } else {
+            let top = self
+                .foreground_activity_index()
+                .map(|foreground| self.activities[foreground].token);
+            if top != Some(token) {
+                FULLSCREEN_RESULT_FAILED_NOT_TOP_FOCUSED
+            } else if request == FULLSCREEN_MODE_REQUEST_EXIT {
+                if self.activities[index].windowing_mode != WINDOWING_MODE_FULLSCREEN
+                    || self.activities[index].restore_windowing_mode == INVALID_WINDOWING_MODE
+                {
+                    FULLSCREEN_RESULT_FAILED_NOT_IN_FULLSCREEN_WITH_HISTORY
+                } else {
+                    FULLSCREEN_RESULT_APPROVED
+                }
+            } else {
+                FULLSCREEN_RESULT_APPROVED
+            }
+        };
+        if result == FULLSCREEN_RESULT_APPROVED {
+            if request == FULLSCREEN_MODE_REQUEST_ENTER {
+                self.activities[index].restore_windowing_mode =
+                    self.activities[index].windowing_mode;
+                self.activities[index].windowing_mode = WINDOWING_MODE_FULLSCREEN;
+            } else if request == FULLSCREEN_MODE_REQUEST_EXIT {
+                let target = self.activities[index].restore_windowing_mode;
+                self.activities[index].restore_windowing_mode = INVALID_WINDOWING_MODE;
+                self.activities[index].windowing_mode = target;
+            }
+        }
+        if let Some(callback) = callback.filter(|callback| *callback != 0) {
+            let mut data = acos_parcel::Parcel::new();
+            data.write_interface_token(crate::a11y_bind::REMOTE_CALLBACK)
+                .map_err(ServiceError::Parcel)?;
+            data.write_int32(1);
+            let mut bundle = crate::value::Bundle::new();
+            bundle.put("result", Value::Int(result));
+            parcelable::write_bundle(&mut data, Some(&bundle))?;
+            deliveries.push(PendingDelivery {
+                target: acos_parcel::BinderId(callback),
+                interface: crate::a11y_bind::REMOTE_CALLBACK.to_string(),
+                code: 1,
+                method: "sendResult".into(),
+                data,
+            });
+        }
+        Ok(())
+    }
+
     /// Agent control: enter PiP for the foreground activity using its stored
     /// parameters (or stock empty defaults).
     pub fn host_enter_picture_in_picture(&mut self) -> Result<PipControlTransition> {
@@ -7098,6 +7792,8 @@ impl AtmsService {
         method: &str,
         authority: &str,
         caller: &str,
+        caller_thread: u64,
+        user_id: i32,
         state: &mut AtmsState,
     ) -> Option<Parcelable> {
         if let Some(entry) = state.provider_registry.acquire(method, authority, caller) {
@@ -7118,6 +7814,9 @@ impl AtmsService {
                 meta_data: Vec::new(),
             }
             .to_parcelable(&app);
+            // `ContentProviderHolder.writeToParcel` (API 34):
+            // `info.writeToParcel` (no marker), provider `writeStrongBinder`,
+            // connection `writeStrongBinder`, `noReleaseNeeded`, `mLocal`.
             return Some(Parcelable::ordered(
                 "android.app.ContentProviderHolder",
                 vec![
@@ -7129,42 +7828,122 @@ impl AtmsService {
                         None
                     }),
                     Value::Int(i32::from(entry.no_release_needed)),
+                    // The provider is served in this process, so `mLocal` is true.
                     Value::Int(1),
                 ],
             ));
         }
-        let published = state
+        if let Some(entry) = state.guest_providers.get(authority) {
+            return Some(guest_provider_holder_parcelable(entry));
+        }
+        if let Some(published) = state
             .ams
             .get_content_provider(authority)
-            .filter(|record| record.binder != 0)?;
-        let app = crate::pms::AppInfo::hello_views_fallback(std::path::Path::new(&format!(
-            "{}.apk",
-            published.package
-        )));
-        let provider_info = crate::pms::ProviderInfo {
-            name: published.class.clone(),
-            package_name: published.package.clone(),
-            authority: published.authority.clone(),
-            process_name: published.package.clone(),
-            read_permission: String::new(),
-            write_permission: String::new(),
-            exported: true,
-            grant_uri_permissions: true,
-            init_order: published.init_order,
-            meta_data: Vec::new(),
+            .filter(|record| record.binder != 0)
+        {
+            let app = crate::pms::AppInfo::hello_views_fallback(std::path::Path::new(&format!(
+                "{}.apk",
+                published.package
+            )));
+            let provider_info = crate::pms::ProviderInfo {
+                name: published.class.clone(),
+                package_name: published.package.clone(),
+                authority: published.authority.clone(),
+                process_name: published.package.clone(),
+                read_permission: String::new(),
+                write_permission: String::new(),
+                exported: true,
+                grant_uri_permissions: true,
+                init_order: published.init_order,
+                meta_data: Vec::new(),
+            }
+            .to_parcelable(&app);
+            return Some(Parcelable::ordered(
+                "android.app.ContentProviderHolder",
+                vec![
+                    Value::Parcelable(provider_info),
+                    Value::Binder(Some(acos_parcel::BinderId(published.binder))),
+                    Value::Binder(None),
+                    Value::Int(1),
+                    Value::Int(i32::from(caller == published.package)),
+                ],
+            ));
         }
-        .to_parcelable(&app);
-        Some(Parcelable::ordered(
-            "android.app.ContentProviderHolder",
-            vec![
-                Value::Parcelable(provider_info),
-                Value::Binder(Some(acos_parcel::BinderId(published.binder))),
-                Value::Binder(None),
-                Value::Int(1),
-                Value::Int(i32::from(caller == published.package)),
-            ],
-        ))
+        let declared = state.ams.manifests.resolve_provider(authority)?;
+        let caller_tag = process_tag_of(caller_thread);
+        let caller_process = state
+            .process(caller_tag)
+            .map(|process| process.process_name.clone())
+            .filter(|name| !name.is_empty())
+            .or_else(|| {
+                (caller_tag == 0)
+                    .then(|| state.primary_package.clone())
+                    .flatten()
+                    .filter(|package| {
+                        declared.process_name == *package || declared.process_name == declared.package
+                    })
+            })
+            .unwrap_or_default();
+        if !caller_process.is_empty() && declared.process_name == caller_process {
+            return Some(declared_provider_holder(&declared, state, true));
+        }
+        state.add_provider_waiter(authority, caller_thread, user_id);
+        state.ams.request_provider_process(
+            &declared.package,
+            &declared.class,
+            &declared.process_name,
+        );
+        Some(declared_provider_holder(&declared, state, false))
     }
+}
+
+fn guest_provider_holder_parcelable(entry: &GuestProvider) -> Parcelable {
+    Parcelable::ordered(
+        "android.app.ContentProviderHolder",
+        vec![
+            Value::Parcelable(entry.info.clone()),
+            Value::Binder(Some(acos_parcel::BinderId(entry.binder))),
+            Value::Binder(None),
+            Value::Int(1),
+            Value::Int(0),
+        ],
+    )
+}
+
+fn declared_provider_holder(
+    declared: &crate::ams::DeclaredProvider,
+    state: &AtmsState,
+    local: bool,
+) -> Parcelable {
+    let uid = state
+        .ams
+        .manifests
+        .package(&declared.package)
+        .map_or(crate::pms::FIXTURE_UID, |package| package.uid);
+    let app = crate::pms::AppInfo::for_package(&declared.package, uid, &declared.process_name);
+    let info = crate::pms::ProviderInfo {
+        name: declared.class.clone(),
+        package_name: declared.package.clone(),
+        authority: declared.authority.clone(),
+        process_name: declared.process_name.clone(),
+        read_permission: declared.read_permission.clone(),
+        write_permission: declared.write_permission.clone(),
+        exported: declared.exported,
+        grant_uri_permissions: declared.grant_uri_permissions,
+        init_order: declared.init_order,
+        meta_data: Vec::new(),
+    }
+    .to_parcelable(&app);
+    Parcelable::ordered(
+        "android.app.ContentProviderHolder",
+        vec![
+            Value::Parcelable(info),
+            Value::Binder(None),
+            Value::Binder(None),
+            Value::Int(0),
+            Value::Int(i32::from(local)),
+        ],
+    )
 }
 
 impl AtmsService {
@@ -7522,6 +8301,17 @@ impl AtmsService {
         self.state.lock().unwrap().ams.activity_stack()
     }
 
+    /// Return the session's current night mode (`MODE_NIGHT_*`).
+    pub fn night_mode(&self) -> i32 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .uimode
+            .as_ref()
+            .map(|u| u.lock().unwrap_or_else(|e| e.into_inner()).night_mode)
+            .unwrap_or(crate::declared::MODE_NIGHT_NO)
+    }
+
     /// The broadcast candidates skipped since `from`, as `reason` lines.
     pub(crate) fn broadcast_skips_since(&mut self, from: usize) -> Vec<String> {
         let state = self.state.lock().unwrap();
@@ -7775,8 +8565,6 @@ impl AtmsService {
 fn drain_lifecycle_deliveries(state: &mut AtmsState) -> Vec<crate::host::PendingDelivery> {
     let lifecycle = std::mem::take(&mut state.pending_lifecycle_calls);
     let enters = std::mem::take(&mut state.pending_enter_animation_complete);
-    let trace_lifecycle = std::env::var_os("ACOS_ATMS_TRACE").is_some();
-    let mut deliveries = Vec::new();
     let mut calls: Vec<(u32, String, Vec<Value>)> = lifecycle
         .into_iter()
         .map(|call| (call.tag, call.method, call.args))
@@ -7788,53 +8576,57 @@ fn drain_lifecycle_deliveries(state: &mut AtmsState) -> Vec<crate::host::Pending
             vec![Value::Binder(Some(acos_parcel::BinderId(token)))],
         ));
     }
-    for (tag, name, values) in calls {
-        if trace_lifecycle {
-            eprintln!(
-                "ACOSATMS deliver tag={tag} method={name} app_thread={:?}",
-                state
-                    .processes
-                    .iter()
-                    .find(|p| p.tag == tag)
-                    .and_then(|p| p.app_thread)
-            );
-        }
-        let Some(app_thread) = state
-            .processes
-            .iter()
-            .find(|p| p.tag == tag)
-            .and_then(|p| p.app_thread)
-        else {
-            state.log_event(
-                "ActivityManagerLifecycle",
-                acos_protocol::LogLevel::Warn,
-                format!("tag={tag} has no IApplicationThread; {name} not delivered"),
-            );
-            continue;
-        };
-        let Some(info) = acos_aidl::lookup_by_name("android.app.IApplicationThread", &name)
-        else {
-            continue;
-        };
-        let Ok(data) =
-            crate::codec::build_request("android.app.IApplicationThread", info, &values)
-        else {
-            state.log_event(
-                "ActivityManagerLifecycle",
-                acos_protocol::LogLevel::Warn,
-                format!("tag={tag} {name} could not be encoded"),
-            );
-            continue;
-        };
-        deliveries.push(PendingDelivery {
-            target: acos_parcel::BinderId(app_thread),
-            interface: "android.app.IApplicationThread".into(),
-            code: info.code,
-            method: name,
-            data,
-        });
+    calls
+        .into_iter()
+        .filter_map(|(tag, name, values)| encode_lifecycle_call(state, tag, &name, values))
+        .collect()
+}
+
+fn encode_lifecycle_call(
+    state: &mut AtmsState,
+    tag: u32,
+    name: &str,
+    values: Vec<Value>,
+) -> Option<crate::host::PendingDelivery> {
+    if std::env::var_os("ACOS_ATMS_TRACE").is_some() {
+        eprintln!(
+            "ACOSATMS deliver tag={tag} method={name} app_thread={:?}",
+            state
+                .processes
+                .iter()
+                .find(|p| p.tag == tag)
+                .and_then(|p| p.app_thread)
+        );
     }
-    deliveries
+    let Some(app_thread) = state
+        .processes
+        .iter()
+        .find(|p| p.tag == tag)
+        .and_then(|p| p.app_thread)
+    else {
+        state.log_event(
+            "ActivityManagerLifecycle",
+            acos_protocol::LogLevel::Warn,
+            format!("tag={tag} has no IApplicationThread; {name} not delivered"),
+        );
+        return None;
+    };
+    let info = acos_aidl::lookup_by_name("android.app.IApplicationThread", name)?;
+    let Ok(data) = crate::codec::build_request("android.app.IApplicationThread", info, &values) else {
+        state.log_event(
+            "ActivityManagerLifecycle",
+            acos_protocol::LogLevel::Warn,
+            format!("tag={tag} {name} could not be encoded"),
+        );
+        return None;
+    };
+    Some(PendingDelivery {
+        target: acos_parcel::BinderId(app_thread),
+        interface: "android.app.IApplicationThread".into(),
+        code: info.code,
+        method: name.to_string(),
+        data,
+    })
 }
 
 fn encode_receiver_deliveries(
@@ -8192,6 +8984,31 @@ impl AtmsService {
                 state.force_stop_package(package);
                 vec![]
             }
+            (AtmsInterface::ActivityManager, "killBackgroundProcesses") => {
+                let calling_uid = acos_parcel::calling_uid();
+                let uid = i32::try_from(calling_uid).unwrap_or(-1);
+                let allowed = calling_uid % 100_000 == 2000
+                    || state.check_permission_for_uid(
+                        "android.permission.KILL_BACKGROUND_PROCESSES",
+                        uid,
+                    ) == 0
+                    || state.check_permission_for_uid(
+                        "android.permission.RESTART_PACKAGES",
+                        uid,
+                    ) == 0;
+                if !allowed {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_SECURITY,
+                        format!(
+                            "Permission Denial: killBackgroundProcesses() from pid={}, uid={calling_uid} requires android.permission.KILL_BACKGROUND_PROCESSES",
+                            std::process::id()
+                        ),
+                    ));
+                }
+                let package = args.first().and_then(Value::as_str).unwrap_or_default();
+                state.kill_background_processes(package);
+                vec![]
+            }
             (AtmsInterface::ActivityManager, "attachApplication") => {
                 let app_thread = args.first().and_then(Value::as_binder).map(|b| b.0);
                 let seq = args.get(1).and_then(Value::as_long).unwrap_or(0);
@@ -8327,12 +9144,16 @@ impl AtmsService {
                 // `dev.acos.fixtures.counter` for the `settings` lookup,
                 // `ContentResolver.acquireProvider` got `null`, and
                 // `Settings$NameValueCache` NPE'd before `Activity.onCreate`.
+                let caller_thread = binder_u64(args.first());
                 let caller = args.get(1).and_then(Value::as_str).unwrap_or_default();
                 let authority = args.get(2).and_then(Value::as_str).unwrap_or_default();
+                let user_id = args.get(3).and_then(Value::as_int).unwrap_or(0);
                 let holder = self.content_provider_holder(
                     "getContentProvider",
                     authority,
                     caller,
+                    caller_thread,
+                    user_id,
                     state,
                 );
                 vec![match holder {
@@ -8345,10 +9166,13 @@ impl AtmsService {
                 // IBinder token, String callingPackage)`.
                 let authority = args.first().and_then(Value::as_str).unwrap_or_default();
                 let caller = args.get(3).and_then(Value::as_str).unwrap_or_default();
+                let user_id = args.get(1).and_then(Value::as_int).unwrap_or(0);
                 let holder = self.content_provider_holder(
                     "getContentProviderExternal",
                     authority,
                     caller,
+                    0,
+                    user_id,
                     state,
                 );
                 vec![match holder {
@@ -8378,6 +9202,24 @@ impl AtmsService {
                     .unwrap_or_default();
                 let mode = args.get(3).and_then(Value::as_int).unwrap_or(0);
                 state.grant_uri_permission_to_package(target_pkg, &uri, mode);
+                Vec::new()
+            }
+            (AtmsInterface::ActivityManager, "publishContentProviders") => {
+                let publisher_thread = binder_u64(args.first());
+                let tag = process_tag_of(publisher_thread);
+                if let Some(Value::List(Some(items))) = args.get(1) {
+                    let mut records = Vec::new();
+                    for item in items {
+                        let Some(holder) = item.as_parcelable() else {
+                            continue;
+                        };
+                        if let Some(record) = crate::ams::provider_from_holder(holder) {
+                            records.push(record);
+                        }
+                        state.note_guest_provider_published(tag, holder);
+                    }
+                    state.ams.publish_content_providers(records);
+                }
                 Vec::new()
             }
             (AtmsInterface::ActivityManager, "getMimeTypeFilterAsync") => {
@@ -8488,6 +9330,94 @@ impl AtmsService {
                 vec![Value::Binder(Some(acos_parcel::BinderId(
                     state.controller_binder,
                 )))]
+            }
+            (AtmsInterface::ActivityTaskManager, "isInLockTaskMode")
+            | (AtmsInterface::ActivityManager, "isInLockTaskMode") => {
+                vec![Value::Bool(state.lock_task_mode != LOCK_TASK_MODE_NONE)]
+            }
+            (AtmsInterface::ActivityTaskManager, "getLockTaskModeState")
+            | (AtmsInterface::ActivityManager, "getLockTaskModeState") => {
+                vec![Value::Int(state.lock_task_mode)]
+            }
+            (AtmsInterface::ActivityTaskManager, "updateLockTaskPackages")
+            | (AtmsInterface::ActivityManager, "updateLockTaskPackages") => {
+                let calling_uid = acos_parcel::calling_uid();
+                let app_id = crate::permissions::app_id(calling_uid);
+                if app_id != 0
+                    && app_id != crate::permissions::SYSTEM_UID
+                    && !state.caller_has_permission(
+                        calling_uid,
+                        "android.permission.UPDATE_LOCK_TASK_PACKAGES",
+                    )
+                {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_SECURITY,
+                        format!(
+                            "Permission Denial: updateLockTaskPackages() from pid={} uid={calling_uid} requires android.permission.UPDATE_LOCK_TASK_PACKAGES",
+                            acos_parcel::calling_pid()
+                        ),
+                    ));
+                }
+                state.update_lock_task_packages(strings(args.get(1)));
+                Vec::new()
+            }
+            (AtmsInterface::ActivityTaskManager, "startSystemLockTaskMode")
+            | (AtmsInterface::ActivityManager, "startSystemLockTaskMode") => {
+                let calling_uid = acos_parcel::calling_uid();
+                state.enforce_task_permission("startSystemLockTaskMode", calling_uid)?;
+                let task_id = args.first().and_then(Value::as_int).unwrap_or(-1);
+                if let Some(index) = state
+                    .activities
+                    .iter()
+                    .position(|activity| activity.task_id == task_id && !activity.finished)
+                {
+                    let token = state.activities[index].token;
+                    state.start_lock_task_mode(token, true, calling_uid)?;
+                }
+                Vec::new()
+            }
+            (AtmsInterface::ActivityTaskManager, "stopSystemLockTaskMode") => {
+                let calling_uid = acos_parcel::calling_uid();
+                state.enforce_task_permission("stopSystemLockTaskMode", calling_uid)?;
+                state.stop_lock_task_mode(None, true, calling_uid)?;
+                Vec::new()
+            }
+            (AtmsInterface::ActivityTaskManager, "updateLockTaskFeatures") => {
+                let calling_uid = acos_parcel::calling_uid();
+                let app_id = crate::permissions::app_id(calling_uid);
+                if app_id != 0
+                    && app_id != crate::permissions::SYSTEM_UID
+                    && !state.caller_has_permission(
+                        calling_uid,
+                        "android.permission.UPDATE_LOCK_TASK_PACKAGES",
+                    )
+                {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_SECURITY,
+                        format!(
+                            "Permission Denial: updateLockTaskFeatures() from pid={} uid={calling_uid} requires android.permission.UPDATE_LOCK_TASK_PACKAGES",
+                            acos_parcel::calling_pid()
+                        ),
+                    ));
+                }
+                state.lock_task_features = args.get(1).and_then(Value::as_int).unwrap_or(0);
+                Vec::new()
+            }
+            (AtmsInterface::ActivityManager, "isVrModePackageEnabled") => {
+                if !state.has_vr_feature() {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_UNSUPPORTED_OPERATION,
+                        "VR mode not supported on this device!",
+                    ));
+                }
+                let Some(package) = component_name_package(args.first()) else {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        "packageName must not be null",
+                    ));
+                };
+                let _ = package;
+                vec![Value::Bool(false)]
             }
             (AtmsInterface::ActivityTaskManager, "reportAssistContextExtras") => Vec::new(),
             (AtmsInterface::ActivityTaskManager, "getDeviceConfigurationInfo") => {
@@ -8809,25 +9739,341 @@ impl AtmsService {
                 }
                 Vec::new()
             }
-            (AtmsInterface::ClientController, "setShouldDockBigOverlays")
-            | (AtmsInterface::ClientController, "toggleFreeformWindowingMode")
-            | (AtmsInterface::ClientController, "requestMultiwindowFullscreen")
-            | (AtmsInterface::ClientController, "startLockTaskModeByToken")
-            | (AtmsInterface::ClientController, "stopLockTaskModeByToken")
-            | (AtmsInterface::ClientController, "showLockTaskEscapeMessage")
-            | (AtmsInterface::ClientController, "setInheritShowWhenLocked")
-            | (AtmsInterface::ClientController, "setAllowCrossUidActivitySwitchFromBelow")
-            | (AtmsInterface::ClientController, "invalidateHomeTaskSnapshot")
-            | (AtmsInterface::ClientController, "registerRemoteAnimations")
-            | (AtmsInterface::ClientController, "unregisterRemoteAnimations")
-            | (AtmsInterface::ClientController, "splashScreenAttached")
-            | (AtmsInterface::ClientController, "requestCompatCameraControl")
-            | (AtmsInterface::ClientController, "enableTaskLocaleOverride") => Vec::new(),
+            (AtmsInterface::ClientController, "setShouldDockBigOverlays") => {
+                let token = binder_u64(args.first());
+                if state
+                    .activities
+                    .iter()
+                    .any(|activity| activity.token == token && !activity.finished)
+                {
+                    state.note_unsupported(
+                        interface,
+                        method,
+                        "setShouldDockBigOverlays is recorded but has no window effect",
+                    );
+                }
+                Vec::new()
+            }
+            (AtmsInterface::ClientController, "toggleFreeformWindowingMode") => {
+                let token = binder_u64(args.first());
+                let Some(index) = state
+                    .activities
+                    .iter()
+                    .position(|activity| activity.token == token && !activity.finished)
+                else {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        format!(
+                            "toggleFreeformWindowingMode: No activity record matching token={token:#x}"
+                        ),
+                    ));
+                };
+                let mode = state.activities[index].windowing_mode;
+                if mode != WINDOWING_MODE_FREEFORM && mode != WINDOWING_MODE_FULLSCREEN {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_ILLEGAL_STATE,
+                        "toggleFreeformWindowingMode: You can only toggle between fullscreen and freeform.",
+                    ));
+                }
+                if mode == WINDOWING_MODE_FREEFORM {
+                    state.activities[index].windowing_mode = WINDOWING_MODE_FULLSCREEN;
+                } else {
+                    let package = state.package_for_activity(&state.activities[index]);
+                    let activity = state.activities[index].activity.clone();
+                    if state
+                        .ams
+                        .manifests
+                        .non_resizeable_activities
+                        .contains(&(package, activity))
+                    {
+                        return Err(ServiceError::android(
+                            crate::exception::EX_ILLEGAL_STATE,
+                            "This activity is currently not freeform-enabled",
+                        ));
+                    }
+                    state.activities[index].windowing_mode = WINDOWING_MODE_FREEFORM;
+                }
+                state.note_unsupported(
+                    interface,
+                    method,
+                    "freeform windowing mode is recorded but not applied to window manager",
+                );
+                Vec::new()
+            }
+            (AtmsInterface::ClientController, "requestMultiwindowFullscreen") => {
+                let token = binder_u64(args.first());
+                let request = args
+                    .get(1)
+                    .and_then(Value::as_int)
+                    .unwrap_or(FULLSCREEN_MODE_REQUEST_EXIT);
+                let callback = args.get(2).and_then(Value::as_binder).map(|b| b.0);
+                state.request_multiwindow_fullscreen(token, request, callback, &mut deliveries)?;
+                Vec::new()
+            }
+            (AtmsInterface::ClientController, "startLockTaskModeByToken") => {
+                let token = binder_u64(args.first());
+                if let LockTaskStartOutcome::PinnedPrompt = state.start_lock_task_mode(
+                    token,
+                    false,
+                    acos_parcel::calling_uid(),
+                )? {
+                    state.note_unsupported(
+                        interface,
+                        method,
+                        "app pinning confirmation prompt is not available",
+                    );
+                }
+                Vec::new()
+            }
+            (AtmsInterface::ClientController, "stopLockTaskModeByToken") => {
+                let token = args.first().and_then(Value::as_binder).map(|b| b.0);
+                state.stop_lock_task_mode(token, false, acos_parcel::calling_uid())?;
+                Vec::new()
+            }
+            (AtmsInterface::ClientController, "showLockTaskEscapeMessage") => {
+                let token = binder_u64(args.first());
+                if state.lock_task_mode == LOCK_TASK_MODE_PINNED
+                    && state
+                        .activities
+                        .iter()
+                        .any(|activity| activity.token == token && !activity.finished)
+                {
+                    state.note_unsupported(
+                        interface,
+                        method,
+                        "lock task escape toast is not shown",
+                    );
+                }
+                Vec::new()
+            }
+            (AtmsInterface::ClientController, "setInheritShowWhenLocked") => {
+                let token = binder_u64(args.first());
+                if state
+                    .activities
+                    .iter()
+                    .any(|activity| activity.token == token && !activity.finished)
+                {
+                    state.note_unsupported(
+                        interface,
+                        method,
+                        "setInheritShowWhenLocked is recorded but has no window effect",
+                    );
+                }
+                Vec::new()
+            }
+            (AtmsInterface::ClientController, "setAllowCrossUidActivitySwitchFromBelow") => {
+                let token = binder_u64(args.first());
+                if state
+                    .activities
+                    .iter()
+                    .any(|activity| activity.token == token && !activity.finished)
+                {
+                    state.note_unsupported(
+                        interface,
+                        method,
+                        "setAllowCrossUidActivitySwitchFromBelow is recorded but has no window effect",
+                    );
+                }
+                Vec::new()
+            }
+            (AtmsInterface::ClientController, "invalidateHomeTaskSnapshot") => {
+                let token = args.first().and_then(Value::as_binder).map(|b| b.0);
+                if token.is_none() || token == Some(0) {
+                    state.enforce_task_permission(
+                        "invalidateHomeTaskSnapshot",
+                        acos_parcel::calling_uid(),
+                    )?;
+                    state.note_unsupported(
+                        interface,
+                        method,
+                        "home task snapshot cache invalidation is not applied",
+                    );
+                } else if state
+                    .activities
+                    .iter()
+                    .any(|activity| Some(activity.token) == token && !activity.finished)
+                {
+                    state.note_unsupported(
+                        interface,
+                        method,
+                        "home task snapshot cache invalidation is not applied",
+                    );
+                }
+                Vec::new()
+            }
+            (AtmsInterface::ClientController, "registerRemoteAnimations") => {
+                let calling_uid = acos_parcel::calling_uid();
+                if !state.caller_has_permission(
+                    calling_uid,
+                    "android.permission.CONTROL_REMOTE_APP_TRANSITION_ANIMATIONS",
+                ) {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_SECURITY,
+                        format!(
+                            "Permission Denial: registerRemoteAnimations from pid={} uid={calling_uid} requires android.permission.CONTROL_REMOTE_APP_TRANSITION_ANIMATIONS",
+                            acos_parcel::calling_pid()
+                        ),
+                    ));
+                }
+                if !matches!(args.get(1).and_then(Value::as_parcelable), Some(parcelable) if !matches!(parcelable, Parcelable::Null))
+                {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_NULL_POINTER,
+                        "definition must not be null",
+                    ));
+                }
+                let token = binder_u64(args.first());
+                if state
+                    .activities
+                    .iter()
+                    .any(|activity| activity.token == token && !activity.finished)
+                {
+                    state.note_unsupported(
+                        interface,
+                        method,
+                        "remote animations are not applied to transitions",
+                    );
+                }
+                Vec::new()
+            }
+            (AtmsInterface::ClientController, "unregisterRemoteAnimations") => {
+                let calling_uid = acos_parcel::calling_uid();
+                if !state.caller_has_permission(
+                    calling_uid,
+                    "android.permission.CONTROL_REMOTE_APP_TRANSITION_ANIMATIONS",
+                ) {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_SECURITY,
+                        format!(
+                            "Permission Denial: unregisterRemoteAnimations from pid={} uid={calling_uid} requires android.permission.CONTROL_REMOTE_APP_TRANSITION_ANIMATIONS",
+                            acos_parcel::calling_pid()
+                        ),
+                    ));
+                }
+                let token = binder_u64(args.first());
+                if state
+                    .activities
+                    .iter()
+                    .any(|activity| activity.token == token && !activity.finished)
+                {
+                    state.note_unsupported(
+                        interface,
+                        method,
+                        "remote animations are not applied to transitions",
+                    );
+                }
+                Vec::new()
+            }
+            (AtmsInterface::ClientController, "splashScreenAttached") => {
+                let token = binder_u64(args.first());
+                if state
+                    .activities
+                    .iter()
+                    .any(|activity| activity.token == token && !activity.finished)
+                {
+                    state.note_unsupported(
+                        interface,
+                        method,
+                        "splash screen attachment is not applied",
+                    );
+                }
+                Vec::new()
+            }
+            (AtmsInterface::ClientController, "requestCompatCameraControl") => {
+                let token = binder_u64(args.first());
+                if state
+                    .activities
+                    .iter()
+                    .any(|activity| activity.token == token && !activity.finished)
+                {
+                    state.note_unsupported(
+                        interface,
+                        method,
+                        "camera compat control is not applied",
+                    );
+                }
+                Vec::new()
+            }
+            (AtmsInterface::ClientController, "enableTaskLocaleOverride") => {
+                let calling_uid = acos_parcel::calling_uid();
+                if crate::permissions::app_id(calling_uid) == crate::permissions::SYSTEM_UID {
+                    let token = binder_u64(args.first());
+                    if state
+                        .activities
+                        .iter()
+                        .any(|activity| activity.token == token && !activity.finished)
+                    {
+                        state.note_unsupported(
+                            interface,
+                            method,
+                            "task locale override is not applied",
+                        );
+                    }
+                }
+                Vec::new()
+            }
             (AtmsInterface::ClientController, "isRequestedToLaunchInTaskFragment") => {
                 vec![Value::Bool(false)]
             }
-            (AtmsInterface::ClientController, "setVrMode") => vec![Value::Int(1)],
+            (AtmsInterface::ClientController, "setVrMode") => {
+                if !state.has_vr_feature() {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_UNSUPPORTED_OPERATION,
+                        "VR mode not supported on this device!",
+                    ));
+                }
+                let token = binder_u64(args.first());
+                let Some(index) = state
+                    .activities
+                    .iter()
+                    .position(|activity| activity.token == token && !activity.finished)
+                else {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        "Activity token is not in a root task",
+                    ));
+                };
+                let enabled = args.get(1).and_then(Value::as_bool).unwrap_or(false);
+                let component = component_name_package(args.get(2));
+                let mut result = 0;
+                if let Some(package) = component.as_deref() {
+                    let installed = state.ams.pms.as_ref().is_some_and(|pms| {
+                        pms.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .lookup(Some(package))
+                            .is_some()
+                    });
+                    result = if installed { -2 } else { -1 };
+                }
+                if result == 0 {
+                    state.activities[index].requested_vr_component =
+                        if enabled { component } else { None };
+                    state.note_unsupported(
+                        interface,
+                        method,
+                        "VR mode is recorded but no VR service is active",
+                    );
+                }
+                vec![Value::Int(result)]
+            }
             (AtmsInterface::ClientController, "dismissKeyguard") => {
+                let message_present =
+                    matches!(args.get(2), Some(Value::Cond { present: true, .. }));
+                if message_present {
+                    let calling_uid = acos_parcel::calling_uid();
+                    if !state.caller_has_permission(
+                        calling_uid,
+                        "android.permission.SHOW_KEYGUARD_MESSAGE",
+                    ) {
+                        return Err(ServiceError::android(
+                            crate::exception::EX_SECURITY,
+                            format!(
+                                "Permission Denial: dismissKeyguard from pid={} uid={calling_uid} requires android.permission.SHOW_KEYGUARD_MESSAGE",
+                                acos_parcel::calling_pid()
+                            ),
+                        ));
+                    }
+                }
                 let token = binder_u64(args.first());
                 let callback = binder_u64(args.get(1));
                 let visible = token != 0
@@ -8853,8 +10099,38 @@ impl AtmsService {
                 }
                 Vec::new()
             }
-            (AtmsInterface::ClientController, "reportActivityFullyDrawn")
-            | (AtmsInterface::ClientController, "overridePendingTransition") => Vec::new(),
+            (AtmsInterface::ClientController, "reportActivityFullyDrawn") => {
+                let token = binder_u64(args.first());
+                if state
+                    .activities
+                    .iter()
+                    .any(|activity| activity.token == token && !activity.finished)
+                {
+                    state.note_unsupported(
+                        interface,
+                        method,
+                        "fully drawn reporting is not applied",
+                    );
+                }
+                Vec::new()
+            }
+            (AtmsInterface::ClientController, "overridePendingTransition")
+            | (AtmsInterface::ClientController, "overrideActivityTransition")
+            | (AtmsInterface::ClientController, "clearOverrideActivityTransition") => {
+                let token = binder_u64(args.first());
+                if state
+                    .activities
+                    .iter()
+                    .any(|activity| activity.token == token && !activity.finished)
+                {
+                    state.note_unsupported(
+                        interface,
+                        method,
+                        "activity transition override is not applied",
+                    );
+                }
+                Vec::new()
+            }
             (AtmsInterface::ClientController, "getRequestedOrientation") => {
                 let token = binder_u64(args.first());
                 let requested = state.requested_orientation(
@@ -8864,9 +10140,6 @@ impl AtmsService {
                 )?;
                 vec![Value::Int(requested)]
             }
-            (AtmsInterface::ClientController, "overrideActivityTransition")
-            | (AtmsInterface::ClientController, "clearOverrideActivityTransition")
-            | (AtmsInterface::ClientController, "overridePendingTransition") => Vec::new(),
             (AtmsInterface::ClientController, "setPictureInPictureParams") => {
                 let token = binder_u64(args.first());
                 state.set_picture_in_picture_params(
@@ -9138,6 +10411,13 @@ impl ServiceObject for AtmsService {
         self.state.lock().unwrap().refs.release_all()
     }
 
+    fn drain_unsupported(&mut self) -> Vec<crate::host::UnsupportedNote> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_unsupported()
+    }
+
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         Some(self)
     }
@@ -9145,6 +10425,39 @@ impl ServiceObject for AtmsService {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
+}
+
+fn lock_task_auth_from_manifest(launch_mode: i32, allowlisted: bool) -> i32 {
+    match launch_mode {
+        LOCK_TASK_LAUNCH_MODE_NEVER => LOCK_TASK_AUTH_DONT_LOCK,
+        LOCK_TASK_LAUNCH_MODE_ALWAYS => LOCK_TASK_AUTH_LAUNCHABLE_PRIV,
+        LOCK_TASK_LAUNCH_MODE_IF_ALLOWLISTED => {
+            if allowlisted {
+                LOCK_TASK_AUTH_LAUNCHABLE
+            } else {
+                LOCK_TASK_AUTH_PINNABLE
+            }
+        }
+        0 => {
+            if allowlisted {
+                LOCK_TASK_AUTH_ALLOWLISTED
+            } else {
+                LOCK_TASK_AUTH_PINNABLE
+            }
+        }
+        _ => LOCK_TASK_AUTH_DONT_LOCK,
+    }
+}
+
+fn component_name_package(value: Option<&Value>) -> Option<String> {
+    let parcelable = value?.as_parcelable()?;
+    let Parcelable::Ordered { class, values } = parcelable else {
+        return None;
+    };
+    if class != "android.content.ComponentName" {
+        return None;
+    }
+    values.first().and_then(Value::as_str).map(str::to_string)
 }
 
 fn binder_u64(v: Option<&Value>) -> u64 {

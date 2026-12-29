@@ -55,10 +55,18 @@ pub enum Namespace {
     System,
 }
 
+/// The verb of a `SettingsProvider.call` method name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderVerb {
+    Get,
+    Put,
+    Delete,
+}
+
 impl Namespace {
     /// Parse a provider method (`GET_global`, `PUT_secure`, ...).
     #[must_use]
-    pub fn from_method(method: &str) -> Option<(bool, Self)> {
+    pub fn from_method(method: &str) -> Option<(ProviderVerb, Self)> {
         let (verb, rest) = method.split_once('_')?;
         let ns = match rest {
             "global" => Self::Global,
@@ -67,8 +75,9 @@ impl Namespace {
             _ => return None,
         };
         match verb {
-            "GET" => Some((false, ns)),
-            "PUT" => Some((true, ns)),
+            "GET" => Some((ProviderVerb::Get, ns)),
+            "PUT" => Some((ProviderVerb::Put, ns)),
+            "DELETE" => Some((ProviderVerb::Delete, ns)),
             _ => None,
         }
     }
@@ -334,6 +343,8 @@ pub struct SettingsState {
     pub observers: Vec<ContentObserverEntry>,
     /// Content-change log `(namespace, key)` for evidence.
     pub changes: Vec<(Namespace, String)>,
+    pending_notifications: Vec<(Namespace, String)>,
+    core_settings_dirty: bool,
 }
 
 /// One `IContentObserver` registration from `registerContentObserver`.
@@ -342,6 +353,105 @@ pub struct ContentObserverEntry {
     pub uri: String,
     pub descendants: bool,
     pub binder: u64,
+}
+
+fn is_core_setting(namespace: Namespace, key: &str) -> bool {
+    match namespace {
+        Namespace::Secure => matches!(
+            key,
+            "long_press_timeout"
+                | "multi_press_timeout"
+                | "key_repeat_timeout_ms"
+                | "key_repeat_delay_ms"
+        ),
+        Namespace::System => key == "time_12_24",
+        Namespace::Global => matches!(
+            key,
+            "debug_view_attributes"
+                | "debug_view_attributes_application_package"
+                | "angle_debug_package"
+                | "angle_gl_driver_all_angle"
+                | "angle_gl_driver_selection_pkgs"
+                | "angle_gl_driver_selection_values"
+                | "angle_egl_features"
+                | "show_angle_in_use_dialog_box"
+                | "enable_gpu_debug_layers"
+                | "gpu_debug_app"
+                | "gpu_debug_layers"
+                | "gpu_debug_layers_gles"
+                | "gpu_debug_layer_app"
+                | "updatable_driver_all_apps"
+                | "updatable_driver_production_opt_in_apps"
+                | "updatable_driver_prerelease_opt_in_apps"
+                | "updatable_driver_production_opt_out_apps"
+                | "updatable_driver_production_denylist"
+                | "updatable_driver_production_allowlist"
+                | "updatable_driver_production_denylists"
+                | "updatable_driver_sphal_libraries"
+        ),
+    }
+}
+
+/// Encode `IContentObserver.onChangeEtc` deliveries for every observer that
+/// watches one of `uris`.
+pub fn observer_deliveries(
+    state: &SettingsState,
+    uris: &[String],
+    caller_observer: Option<u64>,
+    self_notify: bool,
+    flags: i32,
+    user: i32,
+) -> Vec<PendingDelivery> {
+    let mut deliveries = Vec::new();
+    if uris.is_empty() {
+        return deliveries;
+    }
+    for entry in &state.observers {
+        if !self_notify && caller_observer.is_some_and(|caller| caller == entry.binder) {
+            continue;
+        }
+        let matched: Vec<&String> = uris
+            .iter()
+            .filter(|uri| content_uri_matches(&entry.uri, entry.descendants, uri))
+            .collect();
+        if matched.is_empty() || entry.binder == 0 {
+            continue;
+        }
+        let mut data = Parcel::new();
+        if data
+            .write_interface_token("android.database.IContentObserver")
+            .is_err()
+        {
+            continue;
+        }
+        let _ = data.write_int32(0);
+        let _ = data.write_int32(i32::try_from(matched.len()).unwrap_or(0));
+        let mut encoded = true;
+        for uri in matched {
+            let value = Parcelable::ordered(
+                "android.net.Uri",
+                vec![Value::Int(1), Value::Str8(Some(uri.clone()))],
+            );
+            data.write_int32(1);
+            if crate::parcelable::write_payload(&mut data, &value).is_err() {
+                encoded = false;
+                break;
+            }
+        }
+        if !encoded {
+            continue;
+        }
+        let _ = data.write_int32(flags);
+        let _ = data.write_int32(user);
+        deliveries.push(PendingDelivery {
+            target: BinderId(entry.binder),
+            interface: "android.database.IContentObserver".to_string(),
+            code: 2,
+            method: "onChangeEtc".to_string(),
+            data,
+        });
+    }
+    deliveries
 }
 
 fn content_uri_matches(registered: &str, descendants: bool, changed: &str) -> bool {
@@ -400,6 +510,8 @@ impl SettingsState {
             generation_sent: [false; 3],
             observers: Vec::new(),
             changes: Vec::new(),
+            pending_notifications: Vec::new(),
+            core_settings_dirty: false,
         };
         // `settings_keys.tsv` (captured from the reference ART run) records the
         // four `System.*` text-keyboard preferences as set to `1`; the
@@ -469,7 +581,33 @@ impl SettingsState {
         self.map_mut(namespace)
             .insert(key.to_string(), value.to_string());
         self.changes.push((namespace, key.to_string()));
+        self.pending_notifications.push((namespace, key.to_string()));
+        self.core_settings_dirty |= is_core_setting(namespace, key);
         self.generation.bump(namespace)
+    }
+
+    /// `DELETE_*`: remove the row when present, bump the generation and
+    /// notify observers.
+    pub fn delete(&mut self, namespace: Namespace, key: &str) -> bool {
+        let removed = self.map_mut(namespace).remove(key).is_some();
+        if !removed {
+            return false;
+        }
+        self.changes.push((namespace, key.to_string()));
+        self.pending_notifications.push((namespace, key.to_string()));
+        self.core_settings_dirty |= is_core_setting(namespace, key);
+        self.generation.bump(namespace);
+        true
+    }
+
+    /// Take the settings rows changed since the last drain.
+    pub fn take_pending_notifications(&mut self) -> Vec<(Namespace, String)> {
+        std::mem::take(&mut self.pending_notifications)
+    }
+
+    /// Take whether a `CoreSettingsObserver` key changed since the last drain.
+    pub fn take_core_settings_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.core_settings_dirty)
     }
 
     /// Current generation for a namespace.
@@ -486,7 +624,7 @@ impl SettingsState {
         if method == "GET_config" {
             return self.get_config(arg);
         }
-        let Some((is_put, namespace)) = Namespace::from_method(method) else {
+        let Some((verb, namespace)) = Namespace::from_method(method) else {
             return Err(ServiceError::UnsupportedAndroidApi {
                 interface: "android.content.IContentProvider".into(),
                 code: 0,
@@ -494,13 +632,21 @@ impl SettingsState {
             });
         };
         let mut bundle = Bundle::new();
-        if is_put {
-            let value = extras
-                .and_then(|b| b.get("value"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            self.put(namespace, arg, &value);
+        if verb == ProviderVerb::Put {
+            match extras.and_then(|b| b.get("value")) {
+                Some(Value::Str(Some(value))) | Some(Value::Str8(Some(value))) => {
+                    self.put(namespace, arg, value);
+                }
+                Some(Value::Str(None)) | Some(Value::Str8(None)) | None => {
+                    self.delete(namespace, arg);
+                }
+                Some(_) => {
+                    self.put(namespace, arg, "");
+                }
+            }
+            bundle.put("value", Value::Skipped);
+        } else if verb == ProviderVerb::Delete {
+            self.delete(namespace, arg);
             bundle.put("value", Value::Skipped);
         } else {
             match self.get(namespace, arg) {
@@ -1307,59 +1453,18 @@ impl ServiceObject for ContentServiceService {
                 let flags = args.get(3).and_then(Value::as_int).unwrap_or(0);
                 let user = args.get(4).and_then(Value::as_int).unwrap_or(0);
                 if !uris.is_empty() {
-                    let entries = self
+                    let state = self
                         .state
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .observers
-                        .clone();
-                    for entry in entries {
-                        if !self_notify && caller_observer.is_some_and(|b| b.0 == entry.binder) {
-                            continue;
-                        }
-                        let matched: Vec<&String> = uris
-                            .iter()
-                            .filter(|uri| {
-                                content_uri_matches(&entry.uri, entry.descendants, uri)
-                            })
-                            .collect();
-                        if matched.is_empty() || entry.binder == 0 {
-                            continue;
-                        }
-                        let mut data = Parcel::new();
-                        if data
-                            .write_interface_token("android.database.IContentObserver")
-                            .is_err()
-                        {
-                            continue;
-                        }
-                        let _ = data.write_int32(0);
-                        let _ = data.write_int32(i32::try_from(matched.len()).unwrap_or(0));
-                        let mut encoded = true;
-                        for uri in matched {
-                            let value = Parcelable::ordered(
-                                "android.net.Uri",
-                                vec![Value::Int(1), Value::Str8(Some(uri.clone()))],
-                            );
-                            data.write_int32(1);
-                            if crate::parcelable::write_payload(&mut data, &value).is_err() {
-                                encoded = false;
-                                break;
-                            }
-                        }
-                        if !encoded {
-                            continue;
-                        }
-                        let _ = data.write_int32(flags);
-                        let _ = data.write_int32(user);
-                        deliveries.push(PendingDelivery {
-                            target: BinderId(entry.binder),
-                            interface: "android.database.IContentObserver".to_string(),
-                            code: 2,
-                            method: "onChangeEtc".to_string(),
-                            data,
-                        });
-                    }
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    deliveries.extend(observer_deliveries(
+                        &state,
+                        &uris,
+                        caller_observer.map(|b| b.0),
+                        self_notify,
+                        flags,
+                        user,
+                    ));
                 }
                 Vec::new()
             }
@@ -1586,5 +1691,73 @@ mod tests {
     fn injected_generation_backing_is_used() {
         let state = SettingsState::with_generation(Box::new(InMemoryGeneration::new()));
         assert_eq!(state.generation(Namespace::Secure), 0);
+    }
+
+    #[test]
+    fn delete_removes_row_and_notifies() {
+        let mut state = SettingsState::new();
+        state.put(Namespace::System, "time_12_24", "24");
+        let before = state.generation(Namespace::System);
+        let _ = state.take_pending_notifications();
+        assert!(state.delete(Namespace::System, "time_12_24"));
+        assert_eq!(state.get(Namespace::System, "time_12_24"), None);
+        assert_eq!(state.generation(Namespace::System), before + 1);
+        assert_eq!(
+            state.take_pending_notifications(),
+            vec![(Namespace::System, "time_12_24".to_string())]
+        );
+        assert!(!state.delete(Namespace::System, "time_12_24"));
+        assert!(state.take_pending_notifications().is_empty());
+    }
+
+    #[test]
+    fn provider_delete_method_and_core_dirty() {
+        let mut state = SettingsState::new();
+        let mut extras = Bundle::new();
+        extras.put("value", Value::Str(Some("1".into())));
+        state
+            .call(
+                "PUT_global",
+                "debug_view_attributes",
+                Some(&extras),
+            )
+            .unwrap();
+        assert!(state.take_core_settings_dirty());
+        state.call("PUT_system", "auto_caps", Some(&extras)).unwrap();
+        assert!(!state.take_core_settings_dirty());
+        state.call("DELETE_global", "debug_view_attributes", None).unwrap();
+        assert_eq!(state.get(Namespace::Global, "debug_view_attributes"), None);
+        assert!(state.take_core_settings_dirty());
+    }
+
+    #[test]
+    fn observer_deliveries_match_descendant_uri() {
+        let mut state = SettingsState::new();
+        state.observers.push(ContentObserverEntry {
+            uri: "content://settings/system/time_12_24".into(),
+            descendants: true,
+            binder: 42,
+        });
+        let deliveries = observer_deliveries(
+            &state,
+            &["content://settings/system/time_12_24".into()],
+            None,
+            false,
+            0,
+            0,
+        );
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].target.0, 42);
+        assert_eq!(deliveries[0].interface, "android.database.IContentObserver");
+        assert_eq!(deliveries[0].method, "onChangeEtc");
+        assert!(observer_deliveries(
+            &state,
+            &["content://settings/system/auto_caps".into()],
+            None,
+            false,
+            0,
+            0,
+        )
+        .is_empty());
     }
 }

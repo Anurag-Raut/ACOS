@@ -980,10 +980,51 @@ pub struct DeclaredProvider {
     pub package: String,
     /// Fully-qualified class name.
     pub class: String,
-    /// `android:authorities` (ACOS models the single declared authority).
+    /// `android:authorities` (one entry per declared authority).
     pub authority: String,
     /// `android:exported`.
     pub exported: bool,
+    /// Resolved `android:process` (package-relative names expanded).
+    pub process_name: String,
+    /// Effective read permission (`android:permission`).
+    pub read_permission: String,
+    /// Effective write permission (`android:permission`).
+    pub write_permission: String,
+    /// `android:grantUriPermissions`.
+    pub grant_uri_permissions: bool,
+    /// `android:initOrder`.
+    pub init_order: i32,
+}
+
+impl DeclaredProvider {
+    fn from_apk(package: &str, c: &acos_apk::manifest::Component) -> Vec<Self> {
+        let class = acos_apk::manifest::fq_name(package, &c.name);
+        let process_name = match c.process.as_deref() {
+            Some(process) if process.starts_with(':') => format!("{package}{process}"),
+            Some(process) => process.to_string(),
+            None => package.to_string(),
+        };
+        let permission = c.permission.clone().unwrap_or_default();
+        let authorities = if c.authorities.is_empty() {
+            vec![c.name.clone()]
+        } else {
+            c.authorities.clone()
+        };
+        authorities
+            .into_iter()
+            .map(|authority| Self {
+                package: package.to_string(),
+                class: class.clone(),
+                authority,
+                exported: c.exported.unwrap_or(false),
+                process_name: process_name.clone(),
+                read_permission: permission.clone(),
+                write_permission: permission.clone(),
+                grant_uri_permissions: c.grant_uri_permissions.unwrap_or(false),
+                init_order: c.init_order.unwrap_or(0),
+            })
+            .collect()
+    }
 }
 
 /// One installed package's reduced manifest.
@@ -1053,16 +1094,7 @@ impl PackageRecord {
             providers: manifest
                 .providers
                 .iter()
-                .map(|c| DeclaredProvider {
-                    package: manifest.package.clone(),
-                    class: acos_apk::manifest::fq_name(&manifest.package, &c.name),
-                    authority: c
-                        .authorities
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| c.name.clone()),
-                    exported: c.exported.unwrap_or(false),
-                })
+                .flat_map(|c| DeclaredProvider::from_apk(&manifest.package, c))
                 .collect(),
             disabled: manifest
                 .activities
@@ -1119,18 +1151,10 @@ impl PackageRecord {
             if let Some(split_name) = c.split_name.as_ref().or(manifest.split.as_ref()) {
                 self.component_splits.insert(class.clone(), split_name.clone());
             }
-            let dp = DeclaredProvider {
-                package: self.package.clone(),
-                class: class.clone(),
-                authority: c
-                    .authorities
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| c.name.clone()),
-                exported: c.exported.unwrap_or(false),
-            };
-            if !self.providers.iter().any(|existing| existing.class == dp.class && existing.authority == dp.authority) {
-                self.providers.push(dp);
+            for dp in DeclaredProvider::from_apk(&self.package, c) {
+                if !self.providers.iter().any(|existing| existing.class == dp.class && existing.authority == dp.authority) {
+                    self.providers.push(dp);
+                }
             }
         }
     }
@@ -1223,6 +1247,8 @@ pub struct ManifestDb {
     pub activity_exclude_from_recents: std::collections::BTreeSet<(String, String)>,
     /// Declared `android:documentLaunchMode` (`DOCUMENT_LAUNCH_*`).
     pub activity_document_launch_modes: std::collections::BTreeMap<(String, String), i32>,
+    /// Declared `android:lockTaskMode` (`LOCK_TASK_LAUNCH_MODE_*`).
+    pub activity_lock_task_modes: std::collections::BTreeMap<(String, String), i32>,
     /// Declared `android:maxRecents`.
     pub activity_max_recents: std::collections::BTreeMap<(String, String), i32>,
     /// Activities declared `android:autoRemoveFromRecents="true"`.
@@ -1412,6 +1438,8 @@ impl ManifestDb {
             .retain(|(name, _)| name != package);
         self.activity_document_launch_modes
             .retain(|(name, _), _| name != package);
+        self.activity_lock_task_modes
+            .retain(|(name, _), _| name != package);
         self.activity_max_recents
             .retain(|(name, _), _| name != package);
         self.activity_auto_remove_from_recents
@@ -1440,7 +1468,8 @@ impl ManifestDb {
             .get(&(package.to_string(), class.to_string()))
         {
             Some((base, true)) => format!("{base}:{class}"),
-            Some((_, false)) | None => package.to_string(),
+            Some((base, false)) => base.clone(),
+            None => package.to_string(),
         }
     }
 
@@ -1505,6 +1534,9 @@ impl ManifestDb {
             }
             if let Some(mode) = activity.document_launch_mode {
                 self.activity_document_launch_modes.insert(key.clone(), mode);
+            }
+            if let Some(mode) = activity.lock_task_mode {
+                self.activity_lock_task_modes.insert(key.clone(), mode);
             }
             if let Some(max) = activity.max_recents {
                 self.activity_max_recents.insert(key.clone(), max);
@@ -1585,6 +1617,20 @@ impl ManifestDb {
             .get(&(package.to_string(), class.to_string()))
             .or_else(|| {
                 self.activity_document_launch_modes
+                    .get(&(package.to_string(), target))
+            })
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// `android:lockTaskMode` of an activity or alias (`LOCK_TASK_LAUNCH_MODE_*`).
+    #[must_use]
+    pub fn activity_lock_task_mode(&self, package: &str, class: &str) -> i32 {
+        let target = self.resolve_activity_alias(package, class);
+        self.activity_lock_task_modes
+            .get(&(package.to_string(), class.to_string()))
+            .or_else(|| {
+                self.activity_lock_task_modes
                     .get(&(package.to_string(), target))
             })
             .copied()
@@ -6323,6 +6369,11 @@ impl AmsState {
         self.request_process_for(package, class, reason, package, false);
     }
 
+    /// Queue a process for a provider authority resolution.
+    pub fn request_provider_process(&mut self, package: &str, class: &str, process_name: &str) {
+        self.request_process_for(package, class, "getContentProvider", process_name, false);
+    }
+
     pub fn request_service_process(&mut self, component: &DeclaredComponent, reason: &str) {
         let process_name = self
             .manifests
@@ -8668,7 +8719,7 @@ fn provider_holder_parcelable(provider: &ProviderRecord) -> Parcelable {
     )
 }
 
-fn provider_from_holder(holder: &Parcelable) -> Option<ProviderRecord> {
+pub(crate) fn provider_from_holder(holder: &Parcelable) -> Option<ProviderRecord> {
     let info = holder.field(0)?.as_parcelable()?;
     Some(ProviderRecord {
         class: info.field(0)?.as_str()?.to_string(),

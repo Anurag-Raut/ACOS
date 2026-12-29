@@ -82,11 +82,15 @@ fn open_session_request() -> Parcel {
 
 /// `IWindowSession$Stub$Proxy.addToDisplayAsUser`, byte for byte.
 fn add_to_display_as_user_request(window: BinderId) -> Parcel {
+    add_to_display_as_user_request_with(window, &app_params())
+}
+
+fn add_to_display_as_user_request_with(window: BinderId, params: &LayoutParams) -> Parcel {
     let mut data = Parcel::new();
     data.write_interface_token(IWINDOW_SESSION).expect("token");
     data.write_strong_binder_opt(Some(window));
     data.write_int32(1); // writeTypedObject(LayoutParams) presence
-    app_params()
+    params
         .write_to_parcel(&mut data)
         .expect("LayoutParams");
     data.write_int32(0); // viewVisibility
@@ -813,4 +817,80 @@ fn unknown_methods_are_structured_unsupported_naming_the_descriptor() {
         other => panic!("expected UNSUPPORTED_ANDROID_API, got {other:?}"),
     }
     assert_eq!(err.code(), acos_services::codes::UNSUPPORTED_ANDROID_API);
+}
+
+#[test]
+fn finish_drawing_delivers_enter_animation_complete_after_resume() {
+    const GUEST_TAG: u64 = 1 << 32;
+    const PKG: &str = "dev.acos.fixtures.enteranimation";
+    const CLASS: &str = "dev.acos.fixtures.enteranimation.MainActivity";
+
+    let mut host = ServiceHost::standard_with_insets(acos_services::wms::InsetsMode::Carve);
+    let atms = host.atms().expect("standard host publishes ATMS");
+    {
+        let mut state = atms.lock().unwrap();
+        state.set_primary_activity(PKG, CLASS);
+        state.process_started(0, PKG, 10_123, 4_001);
+        state.attach_application(0x1000, 7, PKG);
+        state.finish_attach_application(7).expect("attach primary");
+    }
+
+    let session = open_session(&mut host);
+    let window = BinderId(0x5711);
+    let activity = GUEST_TAG | 0x51;
+    let mut params = LayoutParams::application(PKG, CLASS);
+    params.token = Some(BinderId(activity));
+    let mut data = add_to_display_as_user_request_with(window, &params);
+    let mut reply = transact(&mut host, session, ADD_TO_DISPLAY_AS_USER, 0, &mut data)
+        .expect("addToDisplayAsUser");
+    no_exception(&mut reply);
+    let _ = read_add_reply(&mut reply);
+    host.take_deliveries();
+
+    atms.lock()
+        .unwrap()
+        .activity_resumed(activity, true)
+        .expect("activityResumed");
+    assert!(
+        host.take_deliveries().is_empty(),
+        "resume alone does not deliver before the first draw"
+    );
+
+    let mut data = Parcel::new();
+    data.write_interface_token(IWINDOW_SESSION).expect("token");
+    data.write_strong_binder_opt(Some(window));
+    data.write_int32(0); // null postDrawTransaction
+    data.write_int32(0); // seqId
+    data.set_data_position(0);
+    let reply =
+        transact(&mut host, session, FINISH_DRAWING, ONEWAY, &mut data).expect("finishDrawing");
+    assert_eq!(reply.data_avail(), 0);
+
+    let deliveries = host.take_deliveries();
+    assert_eq!(deliveries.len(), 1, "one enter animation delivery");
+    let delivery = &deliveries[0];
+    assert_eq!(delivery.target, BinderId(0x1000));
+    assert_eq!(delivery.interface, "android.app.IApplicationThread");
+    assert_eq!(delivery.method, "scheduleEnterAnimationComplete");
+    let mut frame = delivery.data.clone();
+    frame.set_data_position(0);
+    frame
+        .enforce_interface("android.app.IApplicationThread")
+        .expect("interface token");
+    assert_eq!(
+        frame.read_strong_binder().expect("token argument"),
+        Some(BinderId(activity))
+    );
+
+    let mut data = Parcel::new();
+    data.write_interface_token(IWINDOW_SESSION).expect("token");
+    data.write_strong_binder_opt(Some(window));
+    data.write_int32(0);
+    data.write_int32(1);
+    data.set_data_position(0);
+    transact(&mut host, session, FINISH_DRAWING, ONEWAY, &mut data).expect("second finishDrawing");
+    assert!(
+        host.take_deliveries().is_empty(),
+        "a second finishDrawing delivers nothing for the same resume"
+    );
 }

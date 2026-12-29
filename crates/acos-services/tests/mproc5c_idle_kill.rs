@@ -45,6 +45,9 @@ fn activity(tag: u32, token: u64, lifecycle: ActivityLifecycle) -> ActivityRecor
         recents_screenshot_enabled: true,
         immersive: false,
         occludes_parent: false,
+        windowing_mode: 1,
+        restore_windowing_mode: -1,
+        requested_vr_component: None,
     }
 }
 

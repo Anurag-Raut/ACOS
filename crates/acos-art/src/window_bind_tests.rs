@@ -99,6 +99,7 @@ fn empty_pool(live: &acos_services::registry::LiveHandles) -> SecondaryPool {
         net_join_token_file: None,
         net_join_token_cache: Arc::new(Mutex::new(None)),
         relay_root: none.clone(),
+        webview_dir: none.clone(),
         locale: Arc::clone(&live.locale),
         wms: Arc::clone(&live.wms),
     };

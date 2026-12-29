@@ -164,6 +164,7 @@ fn secondary_command_joins_primary_network_only_when_network_is_real() {
         net_join_token_file: Some(crate::spike_net::join_token_file(&relay_root)),
         net_join_token_cache: Arc::new(Mutex::new(None)),
         relay_root: relay_root.clone(),
+        webview_dir: root_dir.join("webview"),
         locale: Arc::new(Mutex::new(acos_services::extras::LocaleState::new())),
         wms: Arc::new(Mutex::new(acos_services::wms::WmsState::new())),
     };

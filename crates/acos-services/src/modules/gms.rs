@@ -546,6 +546,7 @@ pub fn synthetic_manifest() -> acos_apk::manifest::Manifest {
             no_history: None,
             exclude_from_recents: None,
             document_launch_mode: None,
+            lock_task_mode: None,
             max_recents: None,
             auto_remove_from_recents: None,
             supports_picture_in_picture: None,

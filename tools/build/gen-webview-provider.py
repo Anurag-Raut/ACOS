@@ -68,10 +68,22 @@ STUB_CLASSES = {
     "android/webkit/WebViewFactoryProvider": "interface",
     "android/webkit/WebViewProvider": "interface",
     "android/webkit/WebViewDelegate": "class",
-    "android/webkit/PacProcessor": "class",
+    "android/webkit/PacProcessor": "interface",
     "android/webkit/TokenBindingService": "class",
     "android/webkit/WebViewFactory": "class",
     "android/webkit/WebView": "class",
+}
+
+# Methods of hidden-API types the provider implements; these interfaces are
+# not called by the framework, so METHODS.md does not list them.
+STUB_METHODS = {
+    "android/webkit/PacProcessor": [
+        ("setProxyScript", ["Ljava/lang/String;"], "Z"),
+        ("findProxyForUrl", ["Ljava/lang/String;"], "Ljava/lang/String;"),
+        ("release", [], "V"),
+        ("setNetwork", ["Landroid/net/Network;"], "V"),
+        ("getNetwork", [], "Landroid/net/Network;"),
+    ],
 }
 
 # Nested types the provider references by descriptor; declared inside the stub
@@ -403,6 +415,18 @@ def settings_source(methods, implemented, members="") -> str:
             lines.append(
                 f"    @Override\n    public {ret} {name}({params}) {{\n{body}\n    }}"
             )
+    for name, args, ret, body in (
+        ("setPluginsEnabled", ["boolean"], "void", "        mCore.setPluginsEnabled(p0);"),
+        ("getPluginsEnabled", [], "boolean", "        return mCore.getPluginsEnabled();"),
+        ("setForceDark", ["int"], "void", "        mCore.setForceDark(p0);"),
+        ("getForceDark", [], "int", "        return mCore.getForceDark();"),
+        ("setAlgorithmicDarkeningAllowed", ["boolean"], "void",
+         "        mCore.setAlgorithmicDarkeningAllowed(p0);"),
+        ("isAlgorithmicDarkeningAllowed", [], "boolean",
+         "        return mCore.isAlgorithmicDarkeningAllowed();"),
+    ):
+        params = ", ".join(f"{a} p{i}" for i, a in enumerate(args))
+        lines.append(f"    public {ret} {name}({params}) {{\n{body}\n    }}")
     lines.append("}")
     return "\n".join(lines) + "\n"
 
@@ -472,7 +496,9 @@ def main() -> int:
         for listed, lmethods in methods.items():
             if listed.startswith(binary + "$"):
                 nested_of[listed.split("$", 1)[1]] = lmethods
-        src = stub_source(binary, kind, methods.get(binary, []), nested)
+        src = stub_source(
+            binary, kind, methods.get(binary, []) + STUB_METHODS.get(binary, []), nested
+        )
         if binary == "android/webkit/WebView":
             src = src.replace(
                 "    public class WebViewTransport {}",
@@ -612,7 +638,7 @@ def main() -> int:
             "performLongClick()":
                 "        return mProvider.core().performLongClick();",
             "requestChildRectangleOnScreen(Landroid/view/View;Landroid/graphics/Rect;Z)":
-                "        return false;",
+                "        return mProvider.core().requestChildRectangleOnScreen(p0, p1, p2);",
             "autofill(Landroid/util/SparseArray;)":
                 "        // The provider offers no page fields to autofill.",
             "isVisibleToUserForAutofill(I)": "        return true;",
@@ -769,16 +795,10 @@ def main() -> int:
             "getRendererPriorityWaivedWhenNotVisible()":
                 "        return mPriorityWaivedWhenHidden;",
             "setWebViewRenderProcessClient(Ljava/util/concurrent/Executor;Landroid/webkit/WebViewRenderProcessClient;)":
-                "        mRenderProcessClient = p1;",
-            "getWebViewRenderProcessClient()": "        return mRenderProcessClient;",
-            "getWebViewRenderProcess()":
-                # `false` is Android's answer for a renderer that cannot be ended.
-                "        return new WebViewRenderProcess() {\n"
-                "            @Override\n"
-                "            public boolean terminate() {\n"
-                "                return false;\n"
-                "            }\n"
-                "        };",
+                "        mCore.setRenderProcessClient(p0, p1);",
+            "getWebViewRenderProcessClient()":
+                "        return mCore.renderProcessClient();",
+            "getWebViewRenderProcess()": "        return mCore.renderProcess();",
             "setHttpAuthUsernamePassword(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)":
                 "        WebViewDatabase.getInstance(mCore.webView().getContext())\n"
                 "                .setHttpAuthUsernamePassword(p0, p1, p2, p3);",
@@ -789,7 +809,7 @@ def main() -> int:
             "getTouchIconUrl()": "        return mCore.touchIconUrl();",
             # Android's own provider does nothing in the methods below.
             "clearFormData()": "",
-            "clearSslPreferences()": "",
+            "clearSslPreferences()": "        mCore.clearSslPreferences();",
             "freeMemory()": "",
             "invokeZoomPicker()": "",
             "savePassword(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)": "",
@@ -800,7 +820,7 @@ def main() -> int:
             "overlayHorizontalScrollbar()": "        return true;",
             "overlayVerticalScrollbar()": "        return false;",
             "getVisibleTitleHeight()": "        return 0;",
-            "getZoomControls()": "        return null;",
+            "getZoomControls()": "        return mCore.zoomControls();",
             "savePicture(Landroid/os/Bundle;Ljava/io/File;)": "        return false;",
             "restorePicture(Landroid/os/Bundle;Ljava/io/File;)": "        return false;",
             "dumpViewHierarchyWithProperties(Ljava/io/BufferedWriter;I)": "",
@@ -816,6 +836,8 @@ def main() -> int:
                 "        mCore.addJavascriptInterface(p0, p1);",
             "removeJavascriptInterface(Ljava/lang/String;)":
                 "        mCore.removeJavascriptInterface(p0);",
+            "createPrintDocumentAdapter(Ljava/lang/String;)":
+                "        return mCore.createPrintDocumentAdapter(p0);",
             "createWebMessageChannel()":
                 "        return mCore.createWebMessageChannel();",
             "postMessageToMainFrame(Landroid/webkit/WebMessage;Landroid/net/Uri;)":
@@ -825,7 +847,7 @@ def main() -> int:
             "destroy()": "        mCore.destroy();",
             "setWebViewClient(Landroid/webkit/WebViewClient;)":
                 "        mCore.setWebViewClient(p0);",
-            "getWebViewClient()": "        return mCore.client();",
+            "getWebViewClient()": "        return mCore.visibleClient();",
             "getUrl()": "        return mCore.currentUrl();",
             "getProgress()": "        return mCore.currentProgress();",
             "setNetworkAvailable(Z)": "        mCore.setNetworkAvailable(p0);",
@@ -860,9 +882,13 @@ def main() -> int:
             "createWebView(Landroid/webkit/WebView;Landroid/webkit/WebView$PrivateAccess;)":
                 "        WebViewChromiumCore core = new WebViewChromiumCore(transport(p0));\n"
                 "        core.setGeolocationPermissions(mGeolocation);\n"
+                "        core.setServiceWorkerController(serviceWorkerController());\n"
                 "        core.attach(p0, p1);\n"
                 "        return new WebViewChromium(core);",
             "getCookieManager()": "        return cookieManager();",
+            "createPacProcessor()": "        return new AcosPacProcessor();",
+            "getPacProcessor()": "        return pacProcessor();",
+            "getTracingController()": "        return mTracingController;",
             "getServiceWorkerController()": "        return serviceWorkerController();",
             "getStatics()": "        return statics();",
             "getWebStorage()": "        return mWebStorage;",
@@ -881,6 +907,9 @@ def main() -> int:
             "    private AcosCookieManager mCookieManager;\n"
             "    private AcosServiceWorkerController mServiceWorkerController;\n"
             "    private AcosStatics mStatics;\n"
+            "    private AcosPacProcessor mPacProcessor;\n"
+            "    private final AcosTracingController mTracingController =\n"
+            "            new AcosTracingController();\n"
             "    private final AcosWebViewDatabase mDatabase = new AcosWebViewDatabase();\n"
             "    private final AcosWebStorage mWebStorage = new AcosWebStorage();\n"
             "    private final AcosGeolocationPermissions mGeolocation =\n"
@@ -896,7 +925,12 @@ def main() -> int:
             "     */\n"
             "    synchronized AcosWebViewTransport.Transport transport(android.webkit.WebView view) {\n"
             "        if (mTransport == null) {\n"
-            "            mTransport = AcosSessionSocket.open(SOCKET_PATH);\n"
+            "            String suffix = null;\n"
+            "            try {\n"
+            "                suffix = mDelegate.getDataDirectorySuffix();\n"
+            "            } catch (Throwable ignored) {\n"
+            "            }\n"
+            "            mTransport = AcosSessionSocket.open(SOCKET_PATH, suffix);\n"
             "        }\n"
             "        return mTransport;\n"
             "    }\n\n"
@@ -911,6 +945,12 @@ def main() -> int:
             "            mServiceWorkerController = new AcosServiceWorkerController();\n"
             "        }\n"
             "        return mServiceWorkerController;\n"
+            "    }\n\n"
+            "    synchronized AcosPacProcessor pacProcessor() {\n"
+            "        if (mPacProcessor == null || mPacProcessor.isReleased()) {\n"
+            "            mPacProcessor = new AcosPacProcessor();\n"
+            "        }\n"
+            "        return mPacProcessor;\n"
             "    }\n\n"
             "    synchronized AcosStatics statics() {\n"
             "        if (mStatics == null) {\n"

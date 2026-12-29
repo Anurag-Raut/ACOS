@@ -1,0 +1,146 @@
+# AccountManager probe with a real AbstractAccountAuthenticator declared through
+# the `android.accounts.AccountAuthenticator` metadata XML. The app owns its
+# account type, so add/duplicate/user data/tokens/rename/features and the bound
+# authenticator callbacks (hasFeatures, getAuthToken, confirmCredentials,
+# updateCredentials, addAccount KEY_INTENT) run through the framework.
+# The negative twin is scenarios/negative/account-probe-wrong.yaml.
+version: 1
+name: account-probe
+description: >-
+  account-probe on ART: owner account state, user data, auth tokens, rename,
+  visibility, account listener, hasFeatures and bound authenticator flows
+  answer as Android does.
+app: fixtures/build/apps/account-probe.apk
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 640
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.accountprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "DONE"}}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "addAccount => ok:true"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "duplicateAdd => ok:false"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "getPassword => ok:pw"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "seedUserData => ok:yes"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "setUserData => ok:v"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "setAuthToken => ok:secret"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "invalidateAuthToken => ok:null"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "getAccountsByType => ok:1:alice"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "getAuthenticatorTypes => ok:1"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "hasFeatures => ok:true"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "getAuthToken => ok:tok-oauth2:alice"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "peekGeneratedToken => ok:tok-oauth2"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "confirmCredentials => ok:true:last=true"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "updateCredentials => ok:true"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "addAccount => ok:dev.acos.fixtures.accountprobe.ADD_ACCOUNT"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "renameAccount => ok:bob"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "renamedAccounts => ok:1:bob"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "previousName => ok:alice"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "listenerRegistered => ok:true"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "addCarol => ok:true"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "listener => ok:2"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "removeCarol => ok:true"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "accountsAfterRemove => ok:1"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "visibilitySet => ok:true"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "visibilityGet => ok:1"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "byPackage => ok:1"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "passwordAfterRename => ok:pw"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "tokenAfterRename => ok:tok-oauth2"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "DONE"}
+  - reset: {scope: task}
+  - wait_for:
+      selector: {text: {contains: "restoredCount"}}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "restoredCount => ok:1"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "restoredAccount => ok:bob:dev.acos.fixtures.accountprobe"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "restoredPassword => ok:pw"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "restoredUserData => ok:v"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "restoredToken => ok:tok-oauth2"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "restoredPrevious => ok:alice"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "DONE"}

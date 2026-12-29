@@ -2546,16 +2546,24 @@ public final class SoftwareKeyStore extends Provider {
             } else if (isHmac(algorithm)) {
                 c.digestsSpecified = false;
             } else if ("RSA".equals(algorithm)) {
-                c.sigPaddings = new String[] {"PKCS1"};
-                c.encPaddings = new String[] {KeyPropertiesConstants.PADDING_PKCS1,
+                c.purposes = KeyPropertiesConstants.PURPOSE_ENCRYPT
+                        | KeyPropertiesConstants.PURPOSE_DECRYPT
+                        | KeyPropertiesConstants.PURPOSE_SIGN
+                        | KeyPropertiesConstants.PURPOSE_VERIFY;
+                c.randomizedEncryptionRequired = false;
+                c.sigPaddings = new String[] {"PKCS1", "PSS"};
+                c.encPaddings = new String[] {KeyPropertiesConstants.PADDING_NONE,
+                        KeyPropertiesConstants.PADDING_PKCS1,
                         KeyPropertiesConstants.PADDING_OAEP};
                 c.digestsSpecified = true;
-                c.digests = new String[] {"SHA-1", "SHA-224", "SHA-256", "SHA-384",
-                        "SHA-512", "MD5", "NONE"};
+                c.digests = new String[] {"NONE", "MD5", "SHA-1", "SHA-224", "SHA-256",
+                        "SHA-384", "SHA-512"};
             } else if ("EC".equals(algorithm)) {
+                c.purposes = KeyPropertiesConstants.PURPOSE_SIGN
+                        | KeyPropertiesConstants.PURPOSE_VERIFY;
                 c.digestsSpecified = true;
-                c.digests = new String[] {"SHA-1", "SHA-224", "SHA-256", "SHA-384",
-                        "SHA-512", "NONE"};
+                c.digests = new String[] {"NONE", "SHA-1", "SHA-224", "SHA-256", "SHA-384",
+                        "SHA-512"};
             }
             try {
                 validateConstraints(c);

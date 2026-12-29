@@ -33,7 +33,7 @@ printf '[workspace.package]\nversion = "0.0.1"\n' >"$REPO/Cargo.toml"
 mkdir -p "$REPO/.cache/art/sysroot/system/framework" \
     "$REPO/.cache/art/sysroot/system/fonts" \
     "$REPO/.cache/art/sysroot/bootimg/x86_64"
-printf 'dex\0acos-framework-overlay/v4\0' >"$REPO/.cache/art/sysroot/system/framework/framework.jar"
+printf 'dex\0acos-framework-overlay/v6\0' >"$REPO/.cache/art/sysroot/system/framework/framework.jar"
 printf 'boot image for android-34 x86_64 built unix:1 from 35 boot classpath jars, format 2\n' \
     >"$REPO/.cache/art/sysroot/bootimg/MANIFEST.txt"
 echo font >"$REPO/.cache/art/sysroot/system/fonts/Roboto-Regular.ttf"
@@ -327,12 +327,12 @@ cp "$WORK/lz4-manifest.saved" "$LZ4_MANIFEST"
 # Framework overlay: an older or stock framework.jar is refused before the swap.
 FRAMEWORK_JAR="$REPO/.cache/art/sysroot/system/framework/framework.jar"
 cp "$FRAMEWORK_JAR" "$WORK/framework.saved"
-printf 'dex\0acos-framework-overlay/v3\0Landroid/graphics/HardwareBitmapOverlay;\0' >"$FRAMEWORK_JAR"
-refuses "older framework overlay" "missing framework overlay v4" \
+printf 'dex\0acos-framework-overlay/v4\0Landroid/graphics/HardwareBitmapOverlay;\0' >"$FRAMEWORK_JAR"
+refuses "older framework overlay" "missing framework overlay v6" \
     run_install "$WORK/old-overlay"
 check "older overlay leaves no version" test ! -e "$WORK/old-overlay/share/acos/0.0.1"
 printf 'dex\0android/app/Activity;\0' >"$FRAMEWORK_JAR"
-refuses "stock framework.jar" "stock framework.jar: missing framework overlay v4" \
+refuses "stock framework.jar" "stock framework.jar: missing framework overlay v6" \
     run_install "$WORK/stock-jar"
 check "stock jar leaves no version" test ! -e "$WORK/stock-jar/share/acos/0.0.1"
 cp "$WORK/framework.saved" "$FRAMEWORK_JAR"

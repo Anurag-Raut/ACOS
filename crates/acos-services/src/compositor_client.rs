@@ -127,7 +127,28 @@ pub mod codes {
     /// The image's value. The `android-14.0.0_r75` AIDL order gives 65 (see the
     /// module docs) — a table transcribed from the tag would be eight off.
     pub const GET_MAX_ACQUIRED_BUFFER_COUNT: u32 = 57;
+    /// `addWindowInfosListener(IWindowInfosListener)` → `WindowInfosListenerInfo`.
+    pub const ADD_WINDOW_INFOS_LISTENER: u32 = 58;
+    /// `removeWindowInfosListener(IWindowInfosListener)` → `void`.
+    pub const REMOVE_WINDOW_INFOS_LISTENER: u32 = 59;
 }
+
+const WINDOW_INFOS_LISTENER_DESCRIPTOR: &str = "android.gui.IWindowInfosListener";
+const WINDOW_INFOS_PUBLISHER_DESCRIPTOR: &str = "android.gui.IWindowInfosPublisher";
+const ON_WINDOW_INFOS_CHANGED_CODE: u32 = 1;
+const ACK_WINDOW_INFOS_RECEIVED_CODE: u32 = 1;
+const INPUT_CONFIG_NO_INPUT_CHANNEL: i32 = 1 << 0;
+const INPUT_CONFIG_NOT_VISIBLE: i32 = 1 << 1;
+const INPUT_CONFIG_NOT_FOCUSABLE: i32 = 1 << 2;
+const INPUT_CONFIG_NOT_TOUCHABLE: i32 = 1 << 3;
+const INPUT_CONFIG_PREVENT_SPLITTING: i32 = 1 << 4;
+const INPUT_CONFIG_WATCH_OUTSIDE_TOUCH: i32 = 1 << 9;
+const INPUT_CONFIG_SLIPPERY: i32 = 1 << 10;
+const LP_FLAG_NOT_FOCUSABLE: i32 = 0x0000_0008;
+const LP_FLAG_NOT_TOUCHABLE: i32 = 0x0000_0010;
+const LP_FLAG_WATCH_OUTSIDE_TOUCH: i32 = 0x0004_0000;
+const LP_FLAG_SPLIT_TOUCH: i32 = 0x0080_0000;
+const LP_FLAG_SLIPPERY: i32 = 0x2000_0000;
 
 /// The descriptor every `ISurfaceComposer` transaction carries.
 pub const DESCRIPTOR: &str = "android.gui.ISurfaceComposer";
@@ -197,6 +218,235 @@ pub struct SurfaceComposerService {
     /// `Choreographer` path; recording them is what makes a wrong value visible
     /// in the evidence stream instead of silent.
     connections: Vec<ConnectionRequest>,
+    publisher_binder: BinderId,
+    window_infos: Arc<Mutex<WindowInfosHub>>,
+}
+
+struct WindowInfosHub {
+    wms: Option<Arc<Mutex<crate::wms::WmsState>>>,
+    surface: Arc<Mutex<SurfaceState>>,
+    listeners: Vec<(i64, BinderId, i32)>,
+    next_listener_id: i64,
+    next_vsync_id: i64,
+    unacked: std::collections::BTreeMap<i64, Vec<i64>>,
+    delayed_update: bool,
+    pending_deliveries: Vec<crate::host::PendingDelivery>,
+}
+
+impl WindowInfosHub {
+    fn new(
+        surface: Arc<Mutex<SurfaceState>>,
+        wms: Option<Arc<Mutex<crate::wms::WmsState>>>,
+    ) -> Self {
+        Self {
+            wms,
+            surface,
+            listeners: Vec::new(),
+            next_listener_id: 1,
+            next_vsync_id: 1,
+            unacked: std::collections::BTreeMap::new(),
+            delayed_update: false,
+            pending_deliveries: Vec::new(),
+        }
+    }
+
+    fn build_delivery(&self, target: BinderId, vsync_id: i64) -> crate::host::PendingDelivery {
+        let display = self
+            .surface
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .display();
+        let mut data = Parcel::new();
+        let _ = data.write_interface_token(WINDOW_INFOS_LISTENER_DESCRIPTOR);
+        data.write_parcelable_marker(true);
+        let mut windows = Vec::new();
+        if let Some(wms) = &self.wms {
+            let guard = wms.lock().unwrap_or_else(|e| e.into_inner());
+            let mut records: Vec<_> = guard
+                .wm
+                .windows
+                .values()
+                .filter(|r| r.state != acos_wm::wms::WindowState::Removed)
+                .cloned()
+                .collect();
+            records.sort_by(|a, b| b.z.cmp(&a.z).then_with(|| b.seq.cmp(&a.seq)));
+            for record in records {
+                let owner_pid = guard
+                    .sessions
+                    .get(&record.session)
+                    .and_then(|s| s.process)
+                    .unwrap_or(0) as i32;
+                windows.push((record, owner_pid));
+            }
+        }
+        data.write_uint32(windows.len() as u32);
+        for (record, owner_pid) in &windows {
+            write_window_info(&mut data, record, *owner_pid);
+        }
+        data.write_uint32(1);
+        data.write_int32(0);
+        data.write_int32(display.width);
+        data.write_int32(display.height);
+        data.write_float(1.0);
+        data.write_float(0.0);
+        data.write_float(0.0);
+        data.write_float(0.0);
+        data.write_float(1.0);
+        data.write_float(0.0);
+        data.write_int64(vsync_id);
+        data.write_int64(now_ns() as i64);
+        data.write_strong_binder_opt(None);
+        data.set_data_position(0);
+        crate::host::PendingDelivery {
+            target,
+            interface: WINDOW_INFOS_LISTENER_DESCRIPTOR.into(),
+            code: ON_WINDOW_INFOS_CHANGED_CODE,
+            method: "onWindowInfosChanged".into(),
+            data,
+        }
+    }
+
+    fn add_listener(&mut self, target: BinderId, owner_pid: i32) -> i64 {
+        let listener_id = self.next_listener_id;
+        self.next_listener_id += 1;
+        if let Some((existing_id, _, _)) = self.listeners.iter().find(|(_, b, _)| *b == target) {
+            return *existing_id;
+        }
+        self.listeners.push((listener_id, target, owner_pid));
+        let vsync_id = self.next_vsync_id;
+        self.next_vsync_id += 1;
+        self.unacked.entry(vsync_id).or_default().push(listener_id);
+        let delivery = self.build_delivery(target, vsync_id);
+        self.pending_deliveries.push(delivery);
+        listener_id
+    }
+
+    fn remove_listener(&mut self, target: BinderId) {
+        let removed_ids: Vec<i64> = self
+            .listeners
+            .iter()
+            .filter(|(_, b, _)| *b == target)
+            .map(|(id, _, _)| *id)
+            .collect();
+        self.listeners.retain(|(_, b, _)| *b != target);
+        for id in removed_ids {
+            self.ack_all_for_listener(id);
+        }
+    }
+
+    fn process_died(&mut self, pid: i32) -> Vec<BinderId> {
+        let mut released = Vec::new();
+        let mut removed_ids = Vec::new();
+        self.listeners.retain(|(id, target, owner_pid)| {
+            if *owner_pid == pid {
+                released.push(*target);
+                removed_ids.push(*id);
+                false
+            } else {
+                true
+            }
+        });
+        for id in removed_ids {
+            self.ack_all_for_listener(id);
+        }
+        released
+    }
+
+    fn notify_changed(&mut self) {
+        if self.listeners.is_empty() {
+            return;
+        }
+        if !self.unacked.is_empty() {
+            self.delayed_update = true;
+            return;
+        }
+        self.delayed_update = false;
+        let vsync_id = self.next_vsync_id;
+        self.next_vsync_id += 1;
+        let ids: Vec<i64> = self.listeners.iter().map(|(id, _, _)| *id).collect();
+        let targets: Vec<BinderId> = self.listeners.iter().map(|(_, b, _)| *b).collect();
+        self.unacked.insert(vsync_id, ids);
+        for target in targets {
+            let delivery = self.build_delivery(target, vsync_id);
+            self.pending_deliveries.push(delivery);
+        }
+    }
+
+    fn ack(&mut self, vsync_id: i64, listener_id: i64) {
+        if let Some(ids) = self.unacked.get_mut(&vsync_id) {
+            ids.retain(|id| *id != listener_id);
+            if ids.is_empty() {
+                self.unacked.remove(&vsync_id);
+            }
+        }
+        if self.unacked.is_empty() && self.delayed_update {
+            self.delayed_update = false;
+            self.notify_changed();
+        }
+    }
+
+    fn ack_all_for_listener(&mut self, listener_id: i64) {
+        let vsyncs: Vec<i64> = self.unacked.keys().copied().collect();
+        for vsync_id in vsyncs {
+            self.ack(vsync_id, listener_id);
+        }
+    }
+
+    fn take_deliveries(&mut self) -> Vec<crate::host::PendingDelivery> {
+        std::mem::take(&mut self.pending_deliveries)
+    }
+}
+
+struct WindowInfosPublisherService {
+    hub: Arc<Mutex<WindowInfosHub>>,
+}
+
+impl ServiceObject for WindowInfosPublisherService {
+    fn call(
+        &mut self,
+        interface: &str,
+        method: &MethodInfo,
+        _args: &[crate::value::Value],
+    ) -> SResult<crate::host::CallResult> {
+        Err(ServiceError::UnsupportedAndroidApi {
+            interface: interface.to_string(),
+            code: method.code,
+            method: method.name.clone(),
+        })
+    }
+
+    fn drain_raw_deliveries(&mut self) -> Vec<crate::host::PendingDelivery> {
+        self.hub
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_deliveries()
+    }
+
+    fn raw_transact(
+        &mut self,
+        interface: &str,
+        code: u32,
+        data: &mut Parcel,
+        _reply: &mut Parcel,
+    ) -> SResult<bool> {
+        if interface != WINDOW_INFOS_PUBLISHER_DESCRIPTOR {
+            return Ok(false);
+        }
+        if code == ACK_WINDOW_INFOS_RECEIVED_CODE {
+            let vsync_id = data.read_int64().map_err(perr)?;
+            let listener_id = data.read_int64().map_err(perr)?;
+            self.hub
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .ack(vsync_id, listener_id);
+            return Ok(true);
+        }
+        Err(ServiceError::UnsupportedAndroidApi {
+            interface: interface.to_string(),
+            code,
+            method: format!("code {code}"),
+        })
+    }
 }
 
 /// One recorded `createDisplayEventConnection` call.
@@ -219,12 +469,27 @@ impl SurfaceComposerService {
         display_token: BinderId,
         surface: Arc<Mutex<SurfaceState>>,
     ) -> Self {
+        let window_infos = Arc::new(Mutex::new(WindowInfosHub::new(Arc::clone(&surface), None)));
         Self {
             pool,
             surface,
             display_token,
             connections: Vec::new(),
+            publisher_binder: BinderId::NULL,
+            window_infos,
         }
+    }
+
+    /// Attach a shared `WindowInfosHub` and publisher binder.
+    #[must_use]
+    fn with_window_infos_hub(
+        mut self,
+        window_infos: Arc<Mutex<WindowInfosHub>>,
+        publisher_binder: BinderId,
+    ) -> Self {
+        self.window_infos = window_infos;
+        self.publisher_binder = publisher_binder;
+        self
     }
 
     fn current_display(&self) -> DisplayDescriptor {
@@ -268,10 +533,26 @@ impl ServiceObject for SurfaceComposerService {
     }
 
     fn drain_raw_deliveries(&mut self) -> Vec<crate::host::PendingDelivery> {
-        self.surface
+        let mut out = self
+            .surface
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take_deliveries()
+            .take_deliveries();
+        out.append(
+            &mut self
+                .window_infos
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take_deliveries(),
+        );
+        out
+    }
+
+    fn process_died(&mut self, pid: i32) -> Vec<BinderId> {
+        self.window_infos
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .process_died(pid)
     }
 
     fn raw_transact(
@@ -289,7 +570,12 @@ impl ServiceObject for SurfaceComposerService {
         if interface == surface_client::LEGACY_COMPOSER_DESCRIPTOR {
             return match code {
                 surface_client::SET_TRANSACTION_STATE => {
-                    surface_client::apply_transaction_state(&self.surface, data, reply)
+                    let res = surface_client::apply_transaction_state(&self.surface, data, reply)?;
+                    self.window_infos
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .notify_changed();
+                    Ok(res)
                 }
                 _ => Err(ServiceError::UnsupportedAndroidApi {
                     interface: surface_client::LEGACY_COMPOSER_DESCRIPTOR.to_string(),
@@ -448,6 +734,41 @@ impl ServiceObject for SurfaceComposerService {
                 reply.write_int32(acquired as i32);
                 Ok(true)
             }
+            codes::ADD_WINDOW_INFOS_LISTENER => {
+                let listener = data.read_strong_binder().map_err(perr)?;
+                let owner_pid = acos_parcel::calling_pid();
+                let listener_id = if let Some(target) = listener {
+                    self.window_infos
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .add_listener(target, owner_pid)
+                } else {
+                    0
+                };
+                exception::write_no_exception(reply);
+                reply.write_parcelable_marker(true);
+                write_structured_parcelable(reply, |p| {
+                    p.write_int64(listener_id);
+                    let publisher = if self.publisher_binder.is_null() {
+                        None
+                    } else {
+                        Some(self.publisher_binder)
+                    };
+                    p.write_strong_binder_opt(publisher);
+                });
+                Ok(true)
+            }
+            codes::REMOVE_WINDOW_INFOS_LISTENER => {
+                let listener = data.read_strong_binder().map_err(perr)?;
+                if let Some(target) = listener {
+                    self.window_infos
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove_listener(target);
+                }
+                exception::write_no_exception(reply);
+                Ok(true)
+            }
             _ => Err(ServiceError::UnsupportedAndroidApi {
                 interface: DESCRIPTOR.to_string(),
                 code,
@@ -489,6 +810,8 @@ pub fn method_name(code: u32) -> Option<&'static str> {
         codes::IS_WIDE_COLOR_DISPLAY => "isWideColorDisplay",
         codes::GET_DISPLAY_BRIGHTNESS_SUPPORT => "getDisplayBrightnessSupport",
         codes::GET_MAX_ACQUIRED_BUFFER_COUNT => "getMaxAcquiredBufferCount",
+        codes::ADD_WINDOW_INFOS_LISTENER => "addWindowInfosListener",
+        codes::REMOVE_WINDOW_INFOS_LISTENER => "removeWindowInfosListener",
         _ => return None,
     })
 }
@@ -612,6 +935,106 @@ fn write_composition_preference(reply: &mut Parcel) {
     reply.write_int32(PIXEL_FORMAT_RGBA_8888);
 }
 
+fn write_structured_parcelable(parcel: &mut Parcel, body: impl FnOnce(&mut Parcel)) {
+    let start = parcel.data_position();
+    let objects_before = parcel.objects_count();
+    parcel.write_int32(0);
+    body(parcel);
+    let end = parcel.data_position();
+    let binder_stability_bytes = (parcel.objects_count() - objects_before) * 4;
+    parcel.set_data_position(start);
+    parcel.write_int32((end - start + binder_stability_bytes) as i32);
+    parcel.set_data_position(end);
+}
+
+fn write_window_info(parcel: &mut Parcel, record: &acos_wm::wms::WindowRecord, owner_pid: i32) {
+    let name = record
+        .params
+        .title
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!record.surface_name.is_empty()).then_some(record.surface_name.as_str()))
+        .unwrap_or("Window");
+    let package_name = record.params.package_name.as_deref().unwrap_or("");
+    let window_token = record.callback.or(Some(BinderId(record.id)));
+    let alpha = if record.params.alpha < 0.0 {
+        1.0
+    } else {
+        record.params.alpha.clamp(0.0, 1.0)
+    };
+    let mut input_config = 0;
+    if record.input_channel_handle <= 0 {
+        input_config |= INPUT_CONFIG_NO_INPUT_CHANNEL;
+    }
+    if !record.visible {
+        input_config |= INPUT_CONFIG_NOT_VISIBLE;
+    }
+    if (record.params.flags & LP_FLAG_NOT_FOCUSABLE) != 0 {
+        input_config |= INPUT_CONFIG_NOT_FOCUSABLE;
+    }
+    if (record.params.flags & LP_FLAG_NOT_TOUCHABLE) != 0 {
+        input_config |= INPUT_CONFIG_NOT_TOUCHABLE;
+    }
+    if (record.params.flags & LP_FLAG_SPLIT_TOUCH) == 0 {
+        input_config |= INPUT_CONFIG_PREVENT_SPLITTING;
+    }
+    if (record.params.flags & LP_FLAG_WATCH_OUTSIDE_TOUCH) != 0 {
+        input_config |= INPUT_CONFIG_WATCH_OUTSIDE_TOUCH;
+    }
+    if (record.params.flags & LP_FLAG_SLIPPERY) != 0 {
+        input_config |= INPUT_CONFIG_SLIPPERY;
+    }
+    let width = (record.frame.right - record.frame.left).max(0);
+    let height = (record.frame.bottom - record.frame.top).max(0);
+
+    parcel.write_int32(1);
+    parcel.write_strong_binder_opt(window_token);
+    parcel.write_int64(5_000_000_000);
+    parcel.write_int32(record.id as i32);
+    let _ = parcel.write_string16(name);
+    parcel.write_int32(record.params.flags);
+    parcel.write_int32(record.params.type_);
+    parcel.write_int32(record.frame.left);
+    parcel.write_int32(record.frame.top);
+    parcel.write_int32(record.frame.right);
+    parcel.write_int32(record.frame.bottom);
+    parcel.write_int32(0);
+    parcel.write_float(1.0);
+    parcel.write_float(alpha);
+    parcel.write_float(1.0);
+    parcel.write_float(0.0);
+    parcel.write_float(0.0);
+    parcel.write_float(0.0);
+    parcel.write_float(1.0);
+    parcel.write_float(0.0);
+    parcel.write_int32(0);
+    parcel.write_int32(owner_pid);
+    parcel.write_int32(0);
+    let _ = parcel.write_string16(package_name);
+    parcel.write_int32(input_config);
+    parcel.write_int32(0);
+    write_structured_parcelable(parcel, |p| {
+        p.write_strong_binder_opt(record.params.token);
+        let _ = p.write_string16(name);
+        p.write_int64(5_000);
+    });
+    if width > 0 && height > 0 {
+        parcel.write_int32(20);
+        parcel.write_uint32(1);
+        parcel.write_int32(record.frame.left);
+        parcel.write_int32(record.frame.top);
+        parcel.write_int32(record.frame.right);
+        parcel.write_int32(record.frame.bottom);
+    } else {
+        parcel.write_int32(4);
+        parcel.write_uint32(0);
+    }
+    parcel.write_bool(false);
+    parcel.write_strong_binder_opt(None);
+    parcel.write_strong_binder_opt(window_token);
+    parcel.write_strong_binder_opt(None);
+}
+
 /// The auxiliary binder descriptor `getPhysicalDisplayToken` answers with.
 pub const DISPLAY_TOKEN_DESCRIPTOR: &str = "android.gui.PhysicalDisplayToken";
 
@@ -637,22 +1060,33 @@ pub fn install_full(
     host: &mut crate::host::ServiceHost,
     display: DisplayDescriptor,
 ) -> (Arc<Mutex<ConnectionPool>>, Arc<Mutex<SurfaceState>>) {
+    install_full_with_wms(host, display, None)
+}
+
+/// Install both halves with WMS state so `addWindowInfosListener` can report windows.
+pub fn install_full_with_wms(
+    host: &mut crate::host::ServiceHost,
+    display: DisplayDescriptor,
+    wms: Option<Arc<Mutex<crate::wms::WmsState>>>,
+) -> (Arc<Mutex<ConnectionPool>>, Arc<Mutex<SurfaceState>>) {
     let surface = surface_client::install(host, display);
     let pool = display_events::install(host);
     let token = host.register_aux(DISPLAY_TOKEN_DESCRIPTOR);
-    // `raw_transact`-served (no `acos-aidl` table for `android.gui`), but named,
-    // because `ComposerServiceAIDL` reaches it through `getService("SurfaceFlinger")`.
+    let window_infos = Arc::new(Mutex::new(WindowInfosHub::new(Arc::clone(&surface), wms)));
+    let publisher = host.register_dynamic(
+        WINDOW_INFOS_PUBLISHER_DESCRIPTOR,
+        Box::new(WindowInfosPublisherService {
+            hub: Arc::clone(&window_infos),
+        }),
+    );
     host.register_dynamic_named(
         SERVICE_NAME,
         DESCRIPTOR,
-        Box::new(SurfaceComposerService::new(
-            Arc::clone(&pool),
-            token,
-            Arc::clone(&surface),
-        )),
+        Box::new(
+            SurfaceComposerService::new(Arc::clone(&pool), token, Arc::clone(&surface))
+                .with_window_infos_hub(window_infos, publisher),
+        ),
     );
-    // Same node, the name API-34 `libgui` actually asks for (see
-    // `AIDL_SERVICE_NAME`).
     host.alias_service_name(AIDL_SERVICE_NAME, DESCRIPTOR);
     (pool, surface)
 }
@@ -893,5 +1327,156 @@ mod tests {
         assert_eq!(d.display_id, 0);
         assert_eq!((d.width, d.height), (1080, 2400));
         assert_eq!(d.orientation, 0);
+    }
+
+    #[test]
+    fn add_and_remove_window_infos_listener_deliver_initial_update() {
+        let mut host = crate::host::ServiceHost::new();
+        let wms = Arc::new(Mutex::new(crate::wms::WmsState::new()));
+        let _ = install_full_with_wms(&mut host, DisplayDescriptor::reference(), Some(wms));
+        let sf = host.check_service(SERVICE_NAME).unwrap().unwrap();
+        let listener = BinderId(777);
+
+        let mut req = Parcel::new();
+        req.write_interface_token(DESCRIPTOR).unwrap();
+        req.write_strong_binder(listener);
+        req.set_data_position(0);
+        let mut reply = Parcel::new();
+        host.transact(sf, codes::ADD_WINDOW_INFOS_LISTENER, &mut req, &mut reply, 0)
+            .unwrap();
+        reply.set_data_position(0);
+        assert_eq!(reply.read_int32().unwrap(), 0);
+        assert_eq!(reply.read_int32().unwrap(), 1);
+        let size = reply.read_int32().unwrap();
+        assert!(size > 8);
+        assert_eq!(reply.read_int64().unwrap(), 1);
+        assert!(reply.read_strong_binder().unwrap().is_some());
+        let deliveries = host.take_deliveries();
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].target, listener);
+        assert_eq!(deliveries[0].code, ON_WINDOW_INFOS_CHANGED_CODE);
+
+        let mut rm = Parcel::new();
+        rm.write_interface_token(DESCRIPTOR).unwrap();
+        rm.write_strong_binder(listener);
+        rm.set_data_position(0);
+        let mut rm_reply = Parcel::new();
+        host.transact(
+            sf,
+            codes::REMOVE_WINDOW_INFOS_LISTENER,
+            &mut rm,
+            &mut rm_reply,
+            0,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn window_infos_ack_gating_dead_process_and_flags() {
+        let mut host = crate::host::ServiceHost::new();
+        let surface = surface_client::install(&mut host, DisplayDescriptor::reference());
+        let mut hub = WindowInfosHub::new(surface, None);
+        let l1 = BinderId(1001);
+        let l2 = BinderId(1002);
+        let _id1 = hub.add_listener(l1, 50);
+        let id2 = hub.add_listener(l2, 60);
+        assert_eq!(hub.take_deliveries().len(), 2);
+
+        hub.notify_changed();
+        assert!(hub.take_deliveries().is_empty());
+        assert!(hub.delayed_update);
+
+        let released = hub.process_died(50);
+        assert_eq!(released, vec![l1]);
+        assert!(hub.take_deliveries().is_empty());
+
+        hub.ack(2, id2);
+        let flushed = hub.take_deliveries();
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(flushed[0].target, l2);
+        assert!(!hub.delayed_update);
+
+        let mut p = Parcel::new();
+        let mut record = acos_wm::wms::WindowRecord {
+            id: 1,
+            session: 1,
+            callback: Some(BinderId(99)),
+            params: acos_wm::codec::LayoutParams {
+                alpha: 0.0,
+                flags: LP_FLAG_NOT_FOCUSABLE | LP_FLAG_NOT_TOUCHABLE | LP_FLAG_WATCH_OUTSIDE_TOUCH,
+                ..acos_wm::codec::LayoutParams::default()
+            },
+            frame: acos_wm::geom::RectI { left: 0, top: 0, right: 100, bottom: 100 },
+            display_frame: acos_wm::geom::RectI { left: 0, top: 0, right: 100, bottom: 100 },
+            parent_frame: acos_wm::geom::RectI { left: 0, top: 0, right: 100, bottom: 100 },
+            attached_in_parent: false,
+            visible: true,
+            has_surface: true,
+            surface_handle: None,
+            surface_name: "zero-alpha".into(),
+            input_channel_handle: 1,
+            requested_visible_types: 0,
+            focusable: false,
+            z: 1,
+            seq: 1,
+            kind: acos_wm::layers::WindowKind::Application,
+            relayout_seq: 1,
+            insets_state: acos_wm::codec::InsetsState {
+                display_frame: acos_wm::geom::RectI::default(),
+                display_cutout: acos_wm::codec::Cutout::NoCutout,
+                rounded_corners: None,
+                rounded_corner_frame: acos_wm::geom::RectI::default(),
+                privacy_indicator_bounds: None,
+                display_shape: None,
+                sources: Vec::new(),
+            },
+            insets_controls: acos_wm::codec::InsetsSourceControlArray::default(),
+            state: acos_wm::wms::WindowState::Drawn,
+            first_relayout_done: true,
+            ever_visible: true,
+            last_requested_width: 100,
+            last_requested_height: 100,
+        };
+        write_window_info(&mut p, &record, 50);
+        p.set_data_position(0);
+        assert_eq!(p.read_int32().unwrap(), 1);
+        let _ = p.read_strong_binder().unwrap();
+        let _ = p.read_int64().unwrap();
+        let _ = p.read_int32().unwrap();
+        let _ = p.read_string16().unwrap();
+        let _ = p.read_int32().unwrap();
+        let _ = p.read_int32().unwrap();
+        for _ in 0..5 {
+            let _ = p.read_int32().unwrap();
+        }
+        let _ = p.read_float().unwrap();
+        assert_eq!(p.read_float().unwrap(), 0.0);
+        for _ in 0..6 {
+            let _ = p.read_float().unwrap();
+        }
+        for _ in 0..3 {
+            let _ = p.read_int32().unwrap();
+        }
+        let _ = p.read_string16().unwrap();
+        let cfg = p.read_int32().unwrap();
+        assert_ne!(cfg & INPUT_CONFIG_NOT_FOCUSABLE, 0);
+        assert_ne!(cfg & INPUT_CONFIG_NOT_TOUCHABLE, 0);
+        assert_ne!(cfg & INPUT_CONFIG_WATCH_OUTSIDE_TOUCH, 0);
+        assert_eq!(cfg & INPUT_CONFIG_NOT_VISIBLE, 0);
+
+        record.params.alpha = -1.0;
+        let mut p2 = Parcel::new();
+        write_window_info(&mut p2, &record, 50);
+        p2.set_data_position(0);
+        let _ = p2.read_int32().unwrap();
+        let _ = p2.read_strong_binder().unwrap();
+        let _ = p2.read_int64().unwrap();
+        let _ = p2.read_int32().unwrap();
+        let _ = p2.read_string16().unwrap();
+        for _ in 0..7 {
+            let _ = p2.read_int32().unwrap();
+        }
+        let _ = p2.read_float().unwrap();
+        assert_eq!(p2.read_float().unwrap(), 1.0);
     }
 }

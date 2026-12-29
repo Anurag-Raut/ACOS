@@ -869,3 +869,61 @@ fn off_batterystats_answers_no_battery_state_and_permission_group() {
         .expect_err("no tracked statistics exist off");
     assert_eq!(err.code(), "UNSUPPORTED_ANDROID_API");
 }
+
+#[test]
+fn battery_module_syncs_ipower_manager_state() {
+    let mut session = SessionModules::new();
+    session.attach(&[]).expect("attach core");
+    let (mut host, mut registry) = session.into_parts();
+    let power = host.power_state().expect("IPowerManager shared state");
+    let read = |power: &std::sync::Arc<
+        std::sync::Mutex<acos_services::extras::PowerState>,
+    >| {
+        let guard = power.lock().unwrap();
+        (guard.battery_present, guard.charging)
+    };
+    assert_eq!(read(&power), (false, false));
+
+    registry
+        .attach_live(&mut host, MODULE_ID, Profile::Scripted, &ModuleConfig::default())
+        .expect("attach system.battery:scripted");
+    assert_eq!(read(&power), (true, false));
+
+    registry
+        .control(&mut host, MODULE_ID, "set", &json!({"charging": true}))
+        .expect("set charging");
+    assert_eq!(read(&power), (true, true));
+
+    registry
+        .control(&mut host, MODULE_ID, "set", &json!({"charging": false}))
+        .expect("set discharging");
+    assert_eq!(read(&power), (true, false));
+
+    registry
+        .control(&mut host, MODULE_ID, "set", &json!({"charging": true}))
+        .expect("set charging again");
+    {
+        let mut guard = power.lock().unwrap();
+        guard.discharge_prediction = Some((7200, 0));
+        guard.discharge_prediction_personalized = true;
+    }
+    registry
+        .control(&mut host, MODULE_ID, "reset", &json!({}))
+        .expect("reset");
+    assert_eq!(read(&power), (true, false));
+    {
+        let guard = power.lock().unwrap();
+        assert_eq!(guard.discharge_prediction, Some((7200, 0)));
+        assert!(guard.discharge_prediction_personalized);
+    }
+
+    registry
+        .detach_live(&mut host, MODULE_ID)
+        .expect("detach system.battery");
+    assert_eq!(read(&power), (false, false));
+    {
+        let guard = power.lock().unwrap();
+        assert_eq!(guard.discharge_prediction, None);
+        assert!(!guard.discharge_prediction_personalized);
+    }
+}

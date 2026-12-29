@@ -978,6 +978,11 @@ impl WmsState {
         self.wm.set_locale(locale);
     }
 
+    /// Apply the live `Settings.System.FONT_SCALE` to the display configuration.
+    pub fn set_font_scale(&mut self, font_scale: f32) {
+        self.wm.set_font_scale(font_scale);
+    }
+
     #[must_use]
     pub fn locale(&self) -> Option<&str> {
         self.wm.locale()
@@ -1553,6 +1558,25 @@ impl WmsState {
         self.wm.finish_drawing(window, seq)?;
         self.finish_drawing_count += 1;
         Ok(())
+    }
+
+    /// The activity token carried by `window`'s layout parameters, if any.
+    #[must_use]
+    pub fn activity_token_for_window(&self, window: WindowId) -> Option<u64> {
+        self.wm
+            .windows
+            .get(&window)
+            .and_then(|record| record.params.token)
+            .map(|token| token.0)
+    }
+
+    /// Whether any window of `token` has completed its first draw.
+    #[must_use]
+    pub fn activity_window_drawn(&self, token: u64) -> bool {
+        self.wm.windows.values().any(|record| {
+            record.params.token == Some(BinderId(token))
+                && record.state == acos_wm::wms::WindowState::Drawn
+        })
     }
 
     /// Record a real buffer submission (called by the compositor backend).

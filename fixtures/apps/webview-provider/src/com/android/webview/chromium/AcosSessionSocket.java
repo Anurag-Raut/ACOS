@@ -25,12 +25,16 @@ final class AcosSessionSocket {
     private AcosSessionSocket() {}
 
     static AcosWebViewTransport.Transport open(String path) {
+        return open(path, null);
+    }
+
+    static AcosWebViewTransport.Transport open(String path, String dataDirSuffix) {
         try {
             LocalSocket socket = new LocalSocket();
             socket.connect(new LocalSocketAddress(path, LocalSocketAddress.Namespace.FILESYSTEM));
             AcosWebViewTransport.Socket transport =
                     new AcosWebViewTransport.Socket(socket.getInputStream(), socket.getOutputStream());
-            transport.hello("acos-webview/0.4.0");
+            transport.hello("acos-webview/0.4.0", dataDirSuffix);
             // Close the *socket* when the framed client closes.
             return new Closing(transport, socket);
         } catch (IOException e) {

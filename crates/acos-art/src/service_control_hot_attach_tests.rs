@@ -607,7 +607,7 @@
             mk("com.example.CrashlyticsTie", "com.example.crashlytics2", 99),
             mk("com.example.LateProvider", "com.example.late", -10),
         ];
-        let spec = provider_spec_of(&state);
+        let spec = provider_spec_of(&state, &proc_name);
         let names_and_orders: Vec<(&str, &str)> = spec
             .lines()
             .map(|entry| {
@@ -656,6 +656,7 @@
         let mut state = acos_services::pms::PmsState::new();
         let pkg = state.app().package_name.clone();
         let proc_name = state.app().process_name.clone();
+        let spec_proc = proc_name.clone();
         let raw_val = "a|b;c=d\\e\nf";
         state.packages[state.primary].providers = vec![acos_services::pms::ProviderInfo {
             name: "com.example.MetaProvider".to_string(),
@@ -679,7 +680,7 @@
             ],
         }];
 
-        let spec = provider_spec_of(&state);
+        let spec = provider_spec_of(&state, &spec_proc);
         assert_eq!(
             spec.lines().count(),
             1,

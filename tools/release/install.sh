@@ -272,18 +272,18 @@ copy_tree ".cache/boot/android-34" 1
 copy_tree "crates/acos-art/guest/java" 1
 copy_tree "research/art-feasibility/a-dalvikvm/bootclasspath.txt" 0
 
-# ------------------------------------------------ framework overlay v4
+# ------------------------------------------------ framework overlay v6
 FRAMEWORK_JAR="$DEST/.cache/art/sysroot/system/framework/framework.jar"
 [ -f "$FRAMEWORK_JAR" ] ||
     die "missing framework.jar at $FRAMEWORK_JAR (the sysroot copy is incomplete)"
 [ -f "$DEST/.cache/art/sysroot/system/fonts/Roboto-Regular.ttf" ] ||
     die "the sysroot has no /system/fonts, so no app can start; run tools/fetch/art-sysroot.sh --force and reinstall"
-if grep -aqF 'acos-framework-overlay/v4' "$FRAMEWORK_JAR"; then
-    printf 'framework overlay: v4\n'
+if grep -aqF 'acos-framework-overlay/v6' "$FRAMEWORK_JAR"; then
+    printf 'framework overlay: v6\n'
 elif grep -aqF 'Landroid/graphics/HardwareBitmapOverlay;' "$FRAMEWORK_JAR"; then
-    die "$FRAMEWORK_JAR has an older framework overlay: missing framework overlay v4 (software window surfaces and RenderNodes); run tools/fetch/art-sysroot.sh --force and reinstall"
+    die "$FRAMEWORK_JAR has an older framework overlay: missing framework overlay v6 (software window surfaces, RenderNodes, background View.invalidate); run tools/fetch/art-sysroot.sh --force and reinstall"
 else
-    die "$FRAMEWORK_JAR is the stock framework.jar: missing framework overlay v4 (software window surfaces and RenderNodes); run tools/fetch/art-sysroot.sh --force and reinstall"
+    die "$FRAMEWORK_JAR is the stock framework.jar: missing framework overlay v6 (software window surfaces, RenderNodes, background View.invalidate); run tools/fetch/art-sysroot.sh --force and reinstall"
 fi
 
 # ------------------------------------------------- the WebView provider and system apps

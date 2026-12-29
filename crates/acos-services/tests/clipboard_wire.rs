@@ -99,6 +99,71 @@ fn set_then_get_replays_the_framework_bytes_verbatim() {
 }
 
 #[test]
+fn a_spanned_clip_stores_and_replays_its_text_and_spans() {
+    let mut parcel = Parcel::new();
+    parcel.write_int32(1);
+    parcel.write_string8_opt(None).unwrap();
+    parcel.write_int32(1);
+    parcel.write_string16("text/plain").unwrap();
+    acos_services::parcelable::write_bundle(&mut parcel, None).unwrap();
+    parcel.write_int64(0);
+    parcel.write_bool(false);
+    parcel.write_int32(1);
+    acos_services::parcelable::write_bundle(
+        &mut parcel,
+        Some(&acos_services::value::Bundle::new()),
+    )
+    .unwrap();
+    parcel.write_int32(0);
+    parcel.write_int32(1);
+    parcel.write_int32(0);
+    parcel.write_string8("example").unwrap();
+    parcel.write_int32(11);
+    parcel.write_string16("http://example.com").unwrap();
+    parcel.write_int32(0);
+    parcel.write_int32(7);
+    parcel.write_int32(33);
+    parcel.write_int32(2);
+    parcel.write_int32(0xffff_0000u32 as i32);
+    parcel.write_int32(0);
+    parcel.write_int32(7);
+    parcel.write_int32(17);
+    parcel.write_int32(0);
+    parcel.write_string8_opt(None).unwrap();
+    for _ in 0..4 {
+        parcel.write_int32(0);
+    }
+    let clip = parcel.marshall();
+
+    let (mut service, state) = service();
+    let mut reply = Parcel::new();
+    service
+        .raw_transact(
+            DESCRIPTOR,
+            code("setPrimaryClip"),
+            &mut request_set(&clip),
+            &mut reply,
+        )
+        .unwrap();
+    {
+        let state = state.lock().unwrap();
+        let facts = state.description().expect("facts");
+        assert_eq!(facts.mime_types, vec!["text/plain".to_string()]);
+        assert_eq!(facts.text.as_deref(), Some("example"));
+        assert!(facts.has_text);
+    }
+
+    let mut reply = Parcel::new();
+    service
+        .raw_transact(DESCRIPTOR, code("getPrimaryClip"), &mut request_plain(), &mut reply)
+        .unwrap();
+    reply.set_data_position(0);
+    assert_eq!(reply.read_int32().unwrap(), 0, "no exception");
+    assert_eq!(reply.read_int32().unwrap(), 1, "typed object present");
+    assert_eq!(&reply.marshall()[8..], &clip[..]);
+}
+
+#[test]
 fn the_description_is_the_clips_leading_bytes() {
     let clip = hex_bytes(REAL_CLIP_DATA);
     let (mut service, state) = service();

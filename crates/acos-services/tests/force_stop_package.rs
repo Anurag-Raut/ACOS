@@ -324,3 +324,78 @@ fn force_stop_clears_tasks_services_alarms_jobs_and_notifications() {
     assert!(alarms.lock().expect("lock").alarms.is_empty(), "alarms removed");
     assert!(notification.lock().expect("lock").posted.is_empty(), "notifications removed");
 }
+
+#[test]
+fn kill_background_processes_checks_permission_and_queues_background_only() {
+    let mut host = two_package_host();
+    let uid_b = uid_for(&mut host, PROC_B);
+    {
+        let _identity = IdentityGuard::uid(uid_b as u32);
+        let error = am_call(
+            &mut host,
+            "killBackgroundProcesses",
+            &[Value::Str(Some(PROC_B.to_string())), Value::Int(0)],
+        )
+        .expect_err("an app uid without permission is denied");
+        match error {
+            ServiceError::Android { code, message } => {
+                assert_eq!(code, EX_SECURITY);
+                assert!(message.contains("KILL_BACKGROUND_PROCESSES"), "{message}");
+            }
+            other => panic!("expected SecurityException, got {other:?}"),
+        }
+    }
+    assert!(
+        host.permission_store()
+            .expect("permission store")
+            .lock()
+            .expect("lock")
+            .pending_kills()
+            .is_empty(),
+        "a denied call queues nothing"
+    );
+    {
+        let permissions = host.permission_store().expect("permission store");
+        let mut store = permissions.lock().expect("lock");
+        store.uid_grants.push((
+            uid_b,
+            PROC_B.to_string(),
+            vec!["android.permission.KILL_BACKGROUND_PROCESSES".to_string()],
+        ));
+    }
+    {
+        let _identity = IdentityGuard::uid(uid_b as u32);
+        am_call(
+            &mut host,
+            "killBackgroundProcesses",
+            &[Value::Str(Some(PROC_B.to_string())), Value::Int(0)],
+        )
+        .expect("a granted app uid may call killBackgroundProcesses");
+    }
+    {
+        let _identity = IdentityGuard::uid(2000);
+        am_call(
+            &mut host,
+            "killBackgroundProcesses",
+            &[Value::Str(Some(PROC_B.to_string())), Value::Int(0)],
+        )
+        .expect("shell may call killBackgroundProcesses");
+    }
+    let kills = host
+        .permission_store()
+        .expect("permission store")
+        .lock()
+        .expect("lock")
+        .take_pending_kills();
+    assert_eq!(kills.len(), 2, "granted app and shell queue one kill each");
+    assert!(kills.iter().all(|kill| kill.package == PROC_B && kill.background_only));
+    assert!(
+        host.permission_store()
+            .expect("permission store")
+            .lock()
+            .expect("lock")
+            .pending_kills()
+            .is_empty(),
+        "take_pending_kills drains the queue"
+    );
+}

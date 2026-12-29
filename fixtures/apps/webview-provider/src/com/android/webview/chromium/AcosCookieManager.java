@@ -132,14 +132,14 @@ public final class AcosCookieManager extends CookieManager {
 
     @Override
     public void removeSessionCookies(ValueCallback<Boolean> callback) {
-        boolean ok = true;
+        boolean removed = false;
         try {
-            call("cookie.removeSession", new JSONObject());
+            JSONObject result = call("cookie.removeSession", new JSONObject());
+            removed = result.optInt("removed", 0) > 0;
         } catch (RuntimeException e) {
             Log.w(TAG, "removeSessionCookies failed: " + e);
-            ok = false;
         }
-        postCallback(callback, ok);
+        postCallback(callback, removed);
     }
 
     @Override
@@ -153,14 +153,14 @@ public final class AcosCookieManager extends CookieManager {
 
     @Override
     public void removeAllCookies(ValueCallback<Boolean> callback) {
-        boolean ok = true;
+        boolean removed = false;
         try {
-            call("cookie.removeAll", new JSONObject());
+            JSONObject result = call("cookie.removeAll", new JSONObject());
+            removed = result.optInt("removed", 0) > 0;
         } catch (RuntimeException e) {
             Log.w(TAG, "removeAllCookies failed: " + e);
-            ok = false;
         }
-        postCallback(callback, ok);
+        postCallback(callback, removed);
     }
 
     @Override

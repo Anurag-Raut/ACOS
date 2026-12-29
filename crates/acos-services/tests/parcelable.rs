@@ -2088,15 +2088,31 @@ fn zero_span_char_sequence_and_partial_size_configuration_buckets_decode() {
     );
     parcel.enforce_no_data_avail().expect("no trailing bytes");
 
-    // A styled `CharSequence` (nonzero span id) stays a structured refusal.
+    // A styled `CharSequence` decodes its text when every span is supported.
     let mut styled = acos_parcel::Parcel::new();
     styled.write_int32(parcelable::val::CHARSEQUENCE);
     styled.write_int32(0);
     styled.write_string8("styled").unwrap();
+    styled.write_int32(5);
     styled.write_int32(1);
+    styled.write_int32(3);
+    styled.write_int32(0);
+    styled.write_int32(0);
     styled.set_data_position(0);
+    assert_eq!(
+        parcelable::read_dynamic(&mut styled).unwrap(),
+        acos_services::value::DynamicValue::String(Some("styled".into()))
+    );
+
+    // An unsupported span type stays a structured refusal.
+    let mut complex = acos_parcel::Parcel::new();
+    complex.write_int32(parcelable::val::CHARSEQUENCE);
+    complex.write_int32(0);
+    complex.write_string8("styled").unwrap();
+    complex.write_int32(13);
+    complex.set_data_position(0);
     assert!(matches!(
-        parcelable::read_dynamic(&mut styled),
+        parcelable::read_dynamic(&mut complex),
         Err(acos_services::error::ServiceError::UnsupportedParcelable { .. })
     ));
 

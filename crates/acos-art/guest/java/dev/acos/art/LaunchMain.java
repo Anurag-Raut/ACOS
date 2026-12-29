@@ -65,6 +65,7 @@ import java.util.ArrayList;
 public final class LaunchMain {
     static String sApk;
     static String sPkg;
+    static String sProcessName;
     static String sOut;
     static String sUntil = "application-created";
     static boolean sSystemPropertiesRegistered;
@@ -311,6 +312,27 @@ public final class LaunchMain {
         System.out.flush();
     }
 
+    /** Install Android's MIME map supplier, as zygote's `RuntimeInit.preForkInit` does. */
+    static void installAndroidMimeMap() {
+        try {
+            final Method create = Class.forName("android.content.type.DefaultMimeMapFactory")
+                    .getMethod("create");
+            Method setDefaultSupplier = Class.forName("libcore.content.type.MimeMap")
+                    .getMethod("setDefaultSupplier", java.util.function.Supplier.class);
+            setDefaultSupplier.invoke(null, new java.util.function.Supplier<Object>() {
+                @Override
+                public Object get() {
+                    try {
+                        return create.invoke(null);
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+    }
+
     public static void main(String[] args) {
         long t0 = System.currentTimeMillis();
         // Before any app code or app library, and after a Host Zygote fork: the
@@ -323,6 +345,8 @@ public final class LaunchMain {
         }
         sApk = args[0];
         sPkg = args[1];
+        sProcessName = System.getenv("ACOSLAUNCH_PROCESS_NAME");
+        if (sProcessName == null || sProcessName.length() == 0) sProcessName = sPkg;
         sOut = args[2];
         if (args.length > 3 && args[3] != null && args[3].length() > 0) sUntil = args[3];
         if ("instrumentation".equals(sUntil)) {
@@ -434,6 +458,7 @@ public final class LaunchMain {
             System.out.flush();
             Runtime.getRuntime().halt(1);
         }
+        installAndroidMimeMap();
         System.out.println("ACOSLAUNCH MARK resume-budget ms=" + sResumeMs
                 + " ready_ms=" + sResumeReadyMs);
         System.out.flush();
@@ -833,8 +858,40 @@ public final class LaunchMain {
         });
     }
 
+    private static void initSystemFontMapSharedMemory() {
+        try {
+            Class<?> tf = android.graphics.Typeface.class;
+            java.lang.reflect.Field shmField = tf.getDeclaredField("sSystemFontMapSharedMemory");
+            shmField.setAccessible(true);
+            if (shmField.get(null) != null) {
+                return;
+            }
+            Method loadPreinstalled = tf.getDeclaredMethod("loadPreinstalledSystemFontMap");
+            loadPreinstalled.setAccessible(true);
+            loadPreinstalled.invoke(null);
+            Method getMap = tf.getDeclaredMethod("getSystemFontMap");
+            getMap.setAccessible(true);
+            Object map = getMap.invoke(null);
+            if (!(map instanceof java.util.Map) || ((java.util.Map<?, ?>) map).isEmpty()) {
+                return;
+            }
+            Method serialize = tf.getDeclaredMethod("serializeFontMap", java.util.Map.class);
+            serialize.setAccessible(true);
+            Object shm = serialize.invoke(null, map);
+            if (shm == null) {
+                return;
+            }
+            Method setMap = tf.getDeclaredMethod("setSystemFontMap", android.os.SharedMemory.class);
+            setMap.setAccessible(true);
+            setMap.invoke(null, shm);
+        } catch (Throwable t) {
+            System.out.println("ACOSLAUNCH WARN initSystemFontMapSharedMemory: " + unwrap(t));
+        }
+    }
+
     static void run(long t0) throws Throwable {
         registerNatives();
+        initSystemFontMapSharedMemory();
         initInitialRotation();
         installRuntimeDiagnostics();
         disableWindowRenderer();
@@ -2659,7 +2716,7 @@ public final class LaunchMain {
         PANEL_W = odd ? sBasePanelH : sBasePanelW;
         PANEL_H = odd ? sBasePanelW : sBasePanelH;
         APP_W = PANEL_W;
-        APP_H = REPORT_INSETS ? PANEL_H : PANEL_H - STATUS_INSET - NAV_INSET;
+        APP_H = PANEL_H - STATUS_INSET - NAV_INSET;
     }
 
     /** U3: boot at the host's current display rotation (late-spawned process). */
@@ -3086,6 +3143,43 @@ public final class LaunchMain {
                     | android.content.pm.ActivityInfo.CONFIG_SCREEN_SIZE
                     | android.content.pm.ActivityInfo.CONFIG_SMALLEST_SCREEN_SIZE
                     | android.content.pm.ActivityInfo.CONFIG_SCREEN_LAYOUT;
+
+    /**
+     * Apply a live `Settings.System.FONT_SCALE` change to the process
+     * configuration, then deliver it to every activity exactly as
+     * `ActivityThread.handleConfigurationChanged` does for AMS.
+     */
+    static void applyFontScale(float scale) {
+        if (!Float.isFinite(scale) || scale <= 0.0f) {
+            System.out.println("ACOSLAUNCH MARK font-scale-bad-value " + scale);
+            return;
+        }
+        final float previous = sFontScale;
+        try {
+            Object thread = sThread;
+            if (thread == null) throw new IllegalStateException("no ActivityThread");
+            Configuration current = currentGlobalConfiguration(thread);
+            if (Math.abs(current.fontScale - scale) < 0.0001f
+                    && Math.abs(sFontScale - scale) < 0.0001f) {
+                return;
+            }
+            sFontScale = scale;
+            Configuration cfg = new Configuration(current);
+            cfg.fontScale = scale;
+            setFieldForce(Configuration.class, cfg, "seq", 0);
+            Configuration delta = new Configuration();
+            delta.fontScale = scale;
+            LiveConfigResult result = dispatchLiveConfiguration(thread, cfg, delta,
+                    android.content.pm.ActivityInfo.CONFIG_FONT_SCALE);
+            System.out.println("ACOSLAUNCH MARK font_scale font_scale=" + scale
+                    + " relaunch=" + result.relaunch
+                    + " via=" + result.rung);
+            System.out.flush();
+        } catch (Throwable t) {
+            sFontScale = previous;
+            t.printStackTrace(System.out);
+        }
+    }
 
     /** Result for the activity whose token is the session's resumed activity. */
     static final class LiveConfigResult {
@@ -4656,6 +4750,21 @@ public final class LaunchMain {
                                 @Override
                                 public void run() {
                                     applyDensity(dpi);
+                                }
+                            });
+                        } else if (word.toUpperCase().startsWith("FONTSCALE ")) {
+                            final float scale;
+                            try {
+                                scale = Float.parseFloat(word.substring(10).trim());
+                            } catch (Throwable bad) {
+                                System.out.println("ACOSLAUNCH MARK font-scale-bad-arg line="
+                                        + word);
+                                continue;
+                            }
+                            main.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    applyFontScale(scale);
                                 }
                             });
                         } else if (word.toUpperCase().startsWith("WINDOW ")
@@ -6848,12 +6957,12 @@ public final class LaunchMain {
                 }
             }
         }
-        // TREE1: the node's semantic fields come from the framework's own
+        // TREE1: the node's semantic fields match the framework's own
         // AccessibilityNodeInfo for this View -- the object UiAutomator and every
-        // accessibility service read. createAccessibilityNodeInfo() runs the
-        // View's accessibility delegate (React Native installs
-        // ReactAccessibilityDelegate on every node) and TextView's/EditText's
-        // own rules, so an EditText reports what the platform reports:
+        // accessibility service read. A View with a TouchDelegate and no
+        // accessibility delegate uses its own getters: View fills the node from
+        // TouchDelegate.getTouchDelegateInfo(), and the probe must not call the
+        // app's TouchDelegate:
         //   text  = getText() ?: getHint()   (TextView.getTextForAccessibility)
         //   hint  = getHint()                (TextView sets setHintText(mHint))
         //   desc  = getContentDescription()  (the app's accessibilityLabel)
@@ -6865,32 +6974,34 @@ public final class LaunchMain {
         boolean fromNode = false;
         boolean passwordUnknown = false;
         AccessibilityNodeInfo accessibilityNode = null;
-        try {
-            AccessibilityNodeInfo info = v.createAccessibilityNodeInfo();
-            accessibilityNode = info;
-            if (info != null) {
-                CharSequence cs = info.getText();
-                text = cs == null ? "" : cs.toString();
-                CharSequence h = info.getHintText();
-                hint = h == null ? "" : h.toString();
-                CharSequence cd = info.getContentDescription();
-                contentDescription = cd == null ? "" : cd.toString();
-                // AOSP API 34 TextView.onInitializeAccessibilityNodeInfoInternal sets
-                // the text unconditionally -- getTextForAccessibility() -- and only
-                // *flags* the node with setPassword(true). So a device (and
-                // `uiautomator dump`) exposes a password field's characters and the
-                // flag. ACOS mirrors that and publishes the flag; redacting the text
-                // here would invent a tree the platform never exposes (and did: it
-                // broke refapp-lesson's typed-token assertion).
-                password = info.isPassword();
-                fromNode = true;
+        if (get(v, "mAccessibilityDelegate") != null || v.getTouchDelegate() == null) {
+            try {
+                AccessibilityNodeInfo info = v.createAccessibilityNodeInfo();
+                accessibilityNode = info;
+                if (info != null) {
+                    CharSequence cs = info.getText();
+                    text = cs == null ? "" : cs.toString();
+                    CharSequence h = info.getHintText();
+                    hint = h == null ? "" : h.toString();
+                    CharSequence cd = info.getContentDescription();
+                    contentDescription = cd == null ? "" : cd.toString();
+                    // AOSP API 34 TextView.onInitializeAccessibilityNodeInfoInternal sets
+                    // the text unconditionally -- getTextForAccessibility() -- and only
+                    // *flags* the node with setPassword(true). So a device (and
+                    // `uiautomator dump`) exposes a password field's characters and the
+                    // flag. ACOS mirrors that and publishes the flag; redacting the text
+                    // here would invent a tree the platform never exposes (and did: it
+                    // broke refapp-lesson's typed-token assertion).
+                    password = info.isPassword();
+                    fromNode = true;
+                }
+            } catch (Throwable ignored) {
             }
-        } catch (Throwable ignored) {
         }
         if (!fromNode) {
-            // No node info (a detached/hostile View): fall back to the View's own
-            // fields, keeping TextView's accessibility text rule explicit rather
-            // than inventing a value the platform would not expose.
+            // No node info was read: use the
+            // View's own fields, keeping TextView's accessibility text rule
+            // explicit rather than inventing a value the platform would not expose.
             try {
                 if (v instanceof TextView) {
                     CharSequence cs = ((TextView) v).getText();
@@ -8682,6 +8793,14 @@ public final class LaunchMain {
                 "register_android_os_MessageQueue",
                 "register_android_os_FileObserver",
                 "register_android_os_Process",
+                "register_android_os_MemoryFile",
+                // CTS os module: shared memory and HIDL blobs/binders use
+                // stock JNI; performance hints use the local fake manager.
+                "register_android_os_SharedMemory",
+                "register_android_os_HwBlob",
+                "register_android_os_HwBinder",
+                "register_android_os_HwParcel",
+                "register_android_os_HwRemoteBinder",
                 "register_android_os_GraphicsEnvironment",
                 "register_android_content_StringBlock",
                 "register_android_content_XmlBlock",
@@ -8739,6 +8858,18 @@ public final class LaunchMain {
                 // wall as W4's InputEventReceiver gap).
                 "register_android_view_MotionEvent",
                 "register_android_view_KeyEvent",
+                "register_android_view_SurfaceControlHdrLayerInfoListener",
+                "register_android_view_InputApplicationHandle",
+                "register_android_view_InputWindowHandle",
+                "register_android_view_CompositionSamplingListener",
+                "register_android_view_TunnelModeEnabledListener",
+                "register_android_view_MotionPredictor",
+                "register_android_view_PointerIcon",
+                "register_android_view_VerifiedKeyEvent",
+                "register_android_view_VerifiedMotionEvent",
+                "register_android_window_WindowInfosListener",
+                "register_android_window_ScreenCapture",
+                "register_jni_common",
                 // `ViewRootImpl.performTraversals` -> `dispatchAttachedToWindow`
                 // -> `TextView.drawableStateChanged` -> `StateListAnimator` runs
                 // an `ObjectAnimator`, whose `PropertyValuesHolder` setup uses
@@ -8867,6 +8998,13 @@ public final class LaunchMain {
             }
             if (rc != 1) missing.append(' ').append(n).append('=').append(rc);
         }
+        int performanceHint;
+        try {
+            performanceHint = RenderNat.registerPerformanceHint();
+        } catch (Throwable t) {
+            performanceHint = -1;
+        }
+        if (performanceHint != 1) missing.append(" PerformanceHintManager=").append(performanceHint);
         int textureView;
         try {
             textureView = RenderNat.registerTextureView();
@@ -9043,7 +9181,7 @@ public final class LaunchMain {
         // copies into the activity's `ActivityInfo.theme`; AppCompat activities
         // abort without it (`Theme.AppCompat` check in createSubDecor).
         ai.theme = sAppTheme;
-        ai.processName = sPkg;
+        ai.processName = sProcessName;
         ai.uid = android.os.Process.myUid();
         ai.minSdkVersion = 26;
         ai.targetSdkVersion = sTargetSdk;
@@ -9246,6 +9384,7 @@ public final class LaunchMain {
     static int PANEL_W = envInt("ACOSLAUNCH_WIDTH", 1080);
     static int PANEL_H = envInt("ACOSLAUNCH_PANEL_HEIGHT", 2400);
     static int DENSITY_DPI = envInt("ACOSLAUNCH_DENSITY", 420);
+    static float sFontScale = envFloat("ACOSLAUNCH_FONT_SCALE", 1.0f);
     /**
      * The display's nominal refresh rate, the same value `acos-services`'
      * `DisplayInfo` serves (`60.000004` is what the API-34 emulator reports).
@@ -9256,26 +9395,14 @@ public final class LaunchMain {
     static final float REFRESH_RATE_HZ = 60.000004f;
     static int STATUS_INSET = envInt("ACOSLAUNCH_STATUS_INSET", 128);
     static int NAV_INSET = envInt("ACOSLAUNCH_NAV_INSET", 63);
-    /**
-     * W7: the app-window inset model the host WMS is using. `carve` is the
-     * pre-W7 shim (the app area is the display minus the bars); `report` is
-     * AOSP's model (the app window is the full display and the WMS reports the
-     * bar insets, which DecorView or the app's own padding consumes).
-     *
-     * <p>The guest must derive the same `DisplayInfo.appWidth/appHeight` and
-     * `Configuration` size as the WMS frame, otherwise a `report` run would
-     * still tell the app it owns only the carved rectangle.
-     */
-    static String WM_INSETS = env("ACOSLAUNCH_WM_INSETS", "carve");
-    static boolean REPORT_INSETS = "report".equalsIgnoreCase(WM_INSETS);
     static int sUiMode = "dark".equalsIgnoreCase(env("ACOSLAUNCH_THEME", "light"))
             ? (Configuration.UI_MODE_TYPE_NORMAL | Configuration.UI_MODE_NIGHT_YES)
             : (Configuration.UI_MODE_TYPE_NORMAL | Configuration.UI_MODE_NIGHT_NO);
     /** Live display locale (`wm set-locale`), normalized BCP-47. */
     static String sLocale = env("ACOSLAUNCH_LOCALE", "en-US");
-    /** Device pixels the app area occupies (`appWidth`/`appHeight`). */
+    /** Device pixels in the display's non-decor frame (`appWidth`/`appHeight`). */
     static int APP_W = PANEL_W;
-    static int APP_H = REPORT_INSETS ? PANEL_H : PANEL_H - STATUS_INSET - NAV_INSET;
+    static int APP_H = PANEL_H - STATUS_INSET - NAV_INSET;
 
     static String env(String name, String fallback) {
         try {
@@ -9290,6 +9417,18 @@ public final class LaunchMain {
         try {
             String v = System.getenv(name);
             if (v != null && v.trim().length() > 0) return Integer.parseInt(v.trim());
+        } catch (Throwable ignored) {
+        }
+        return fallback;
+    }
+
+    static float envFloat(String name, float fallback) {
+        try {
+            String v = System.getenv(name);
+            if (v != null && v.trim().length() > 0) {
+                float parsed = Float.parseFloat(v.trim());
+                if (Float.isFinite(parsed) && parsed > 0.0f) return parsed;
+            }
         } catch (Throwable ignored) {
         }
         return fallback;
@@ -9481,7 +9620,10 @@ public final class LaunchMain {
 
     /**
      * Populate display, app, and max bounds on a Configuration's
-     * WindowConfiguration from the current panel size and inset mode.
+     * WindowConfiguration from the current panel size. The root display
+     * configuration's app bounds are the non-decor frame
+     * (DisplayPolicy.DecorInsets.Info.mNonDecorFrame), independent of the
+     * window inset model.
      * Must not call rotatedConfiguration() (which calls displayConfiguration()).
      */
     static void applyDisplayBounds(Configuration cfg) {
@@ -9490,9 +9632,8 @@ public final class LaunchMain {
             return;
         }
         android.graphics.Rect bounds = new android.graphics.Rect(0, 0, PANEL_W, PANEL_H);
-        android.graphics.Rect app = REPORT_INSETS
-                ? new android.graphics.Rect(0, 0, PANEL_W, PANEL_H)
-                : new android.graphics.Rect(0, STATUS_INSET, PANEL_W, PANEL_H - NAV_INSET);
+        android.graphics.Rect app = new android.graphics.Rect(
+                0, STATUS_INSET, PANEL_W, PANEL_H - NAV_INSET);
         try {
             wc.getClass().getMethod("setBounds", android.graphics.Rect.class).invoke(wc, bounds);
             wc.getClass().getMethod("setAppBounds", android.graphics.Rect.class).invoke(wc, app);
@@ -9506,6 +9647,15 @@ public final class LaunchMain {
 
     static Configuration displayConfiguration() {
         Configuration cfg = new Configuration();
+        cfg.mcc = 310;
+        cfg.mnc = 260;
+        cfg.touchscreen = Configuration.TOUCHSCREEN_FINGER;
+        cfg.keyboard = Configuration.KEYBOARD_QWERTY;
+        cfg.keyboardHidden = Configuration.KEYBOARDHIDDEN_NO;
+        cfg.hardKeyboardHidden = Configuration.HARDKEYBOARDHIDDEN_NO;
+        cfg.navigation = Configuration.NAVIGATION_NONAV;
+        cfg.navigationHidden = Configuration.NAVIGATIONHIDDEN_NO;
+        cfg.fontWeightAdjustment = 0;
         cfg.densityDpi = DENSITY_DPI;
         int wDp = dp(PANEL_W);
         int hDp = dp(PANEL_H);
@@ -9515,7 +9665,7 @@ public final class LaunchMain {
         cfg.orientation = PANEL_W > PANEL_H
                 ? Configuration.ORIENTATION_LANDSCAPE
                 : Configuration.ORIENTATION_PORTRAIT;
-        cfg.fontScale = 1.0f;
+        cfg.fontScale = sFontScale;
         sLocale = resolveLocaleTags(sLocale, sThread);
         int computed = screenLayoutForDp(Math.max(wDp, hDp), Math.min(wDp, hDp),
                 localeIsRtl(sLocale));
@@ -9568,7 +9718,7 @@ public final class LaunchMain {
             p.writeInterfaceToken("android.app.IApplicationThread");
             p.writeString(sPkg);                                   // packageName
             p.writeTypedObject(ai, 0);                             // ApplicationInfo
-            p.writeString(sPkg);                                   // processName
+            p.writeString(sProcessName);                           // processName
             p.writeString(null);                                   // sdkSandbox volume
             p.writeTypedObject((android.os.Parcelable) providerList, 0); // ProviderInfoList
             // P4b: the real framework creates the Instrumentation. With a null
@@ -9669,7 +9819,7 @@ public final class LaunchMain {
                 pi.writePermission = f[2].length() == 0 ? null : f[2];
                 pi.exported = "1".equals(f[3]);
                 pi.grantUriPermissions = f.length > 4 && "1".equals(f[4]);
-                pi.processName = sPkg;
+                pi.processName = sProcessName;
                 pi.splitName = componentSplitName(pi.name);
                 pi.applicationInfo = providerAi;
                 pi.enabled = true;
@@ -9976,7 +10126,7 @@ public final class LaunchMain {
      */
     static int activityTheme(String activity, boolean launcherEntry) {
         String table = System.getenv("ACOSLAUNCH_ACTIVITY_THEMES");
-        if (table != null) {
+        if (table != null && !table.isEmpty()) {
             for (String entry : table.split(",")) {
                 int eq = entry.lastIndexOf('=');
                 if (eq <= 0 || !entry.substring(0, eq).equals(activity)) continue;
@@ -9986,7 +10136,14 @@ public final class LaunchMain {
                     break;
                 }
             }
-            return 0;
+        }
+        if (sAppBase != null && activity != null && !activity.isEmpty()) {
+            try {
+                android.content.pm.ActivityInfo pmInfo = sAppBase.getPackageManager()
+                        .getActivityInfo(new android.content.ComponentName(sPkg, activity), 0);
+                if (pmInfo != null) return pmInfo.theme;
+            } catch (Throwable ignored) {
+            }
         }
         return launcherEntry ? sAppTheme : 0;
     }

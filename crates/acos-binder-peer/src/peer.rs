@@ -1254,6 +1254,7 @@ impl Peer {
     /// package with no process).
     pub fn take_spawn_requests(&mut self) -> Vec<acos_services::ams::ProcessSpawnRequest> {
         let mut requests = self.host.take_accessibility_spawn_requests();
+        requests.extend(self.host.take_account_spawn_requests());
         let Ok(object) = self.host.ensure("android.app.IActivityTaskManager") else {
             return requests;
         };
@@ -1769,12 +1770,19 @@ impl Peer {
         // with the *caller's* identity, exactly as the kernel would deliver it.
         // The relay is the peer's, but the sender is not: the caller's uid and
         // pid come from its own connection, so a guest -> guest call reports the
-        // real caller and not `system_server`.
+        // real caller and not `system_server`. Each guest has its own PID
+        // namespace, so the target must see the caller's namespace-local pid
+        // (the value its driver wrote in the request), not the host pid in the
+        // process record; `AttributionSource` compares the two inside the target.
         let (caller_euid, caller_pid) = self.caller_identity(tag, frame);
-        let relayed_pid = match self.process(tag) {
-            Some(conn) if conn.guest_pid != 0 => conn.guest_pid,
-            Some(conn) if conn.pid > 0 => caller_pid.max(0) as u32,
-            _ => guest_namespace_pid(caller_pid).unwrap_or_else(|| caller_pid.max(0) as u32),
+        let delivered_pid = if frame.sender_pid != 0 {
+            frame.sender_pid
+        } else {
+            match self.process(tag) {
+                Some(conn) if conn.guest_pid != 0 => conn.guest_pid,
+                Some(conn) if conn.pid > 0 => caller_pid.max(0) as u32,
+                _ => guest_namespace_pid(caller_pid).unwrap_or_else(|| caller_pid.max(0) as u32),
+            }
         };
         let base = Frame {
             ty: F_TXN,
@@ -1784,7 +1792,7 @@ impl Peer {
             target: u64::from(wire),
             ..Default::default()
         }
-        .sent_by(relayed_pid, caller_euid);
+        .sent_by(delivered_pid, caller_euid);
         (owner, frame_from_parcel(F_TXN, &base, &exported))
     }
 
@@ -2152,16 +2160,42 @@ impl Peer {
     ) -> Result<Option<Parcel>, ServiceError> {
         use acos_services::instrumentation::{Injected, INJECTION_TIMEOUT};
         const KEYCODE_HOME: i32 = 3;
-        if let Some((KEYCODE_HOME, action)) = request.key_action() {
-            let injected = if action == 0 {
-                self.host.launch_home().is_ok()
-            } else {
-                true
-            };
-            let mut reply = Parcel::new();
-            exception::write_no_exception(&mut reply);
-            reply.write_int32(i32::from(injected));
-            return Ok(Some(reply));
+        const META_META_MASK: i32 = 0x0007_0000;
+        const KEYCODE_ENTER: i32 = 66;
+        const KEYCODE_VIDEO_APP_1: i32 = 289;
+        const KEYCODE_DEMO_APP_4: i32 = 304;
+        if let Some(ev) = request.key_event() {
+            if ev.key_code == KEYCODE_HOME
+                || (ev.key_code == KEYCODE_ENTER && (ev.meta_state & META_META_MASK) != 0)
+            {
+                let injected = if ev.action == 0 {
+                    self.host.launch_home().is_ok()
+                } else {
+                    true
+                };
+                let mut reply = Parcel::new();
+                exception::write_no_exception(&mut reply);
+                reply.write_int32(i32::from(injected));
+                return Ok(Some(reply));
+            }
+            if (KEYCODE_VIDEO_APP_1..=KEYCODE_DEMO_APP_4).contains(&ev.key_code) {
+                if ev.action == 0 {
+                    self.log_unsupported(&UnsupportedRecord {
+                        descriptor: "android.hardware.input.IInputManager".into(),
+                        code: 0,
+                        method: "injectInputEvent".into(),
+                        error: codes::UNSUPPORTED_ANDROID_API.into(),
+                        message: format!(
+                            "app launch keycode {} has no target app",
+                            ev.key_code
+                        ),
+                    });
+                }
+                let mut reply = Parcel::new();
+                exception::write_no_exception(&mut reply);
+                reply.write_int32(0);
+                return Ok(Some(reply));
+            }
         }
         if let (Some(seat), Some(target)) = (self.instrumentation.as_mut(), target) {
             if !seat.injector.target_ready(target.0) {

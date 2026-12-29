@@ -5,6 +5,8 @@ import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
+import android.os.Handler;
+import android.os.Looper;
 import android.webkit.ValueCallback;
 import java.util.ArrayList;
 import java.util.List;
@@ -34,6 +36,7 @@ public final class AcosStatics implements android.webkit.WebViewFactoryProvider.
 
     @Override
     public void clearClientCertPreferences(Runnable onCleared) {
+        WebViewChromiumCore.clearClientCertChoices();
         if (onCleared != null) {
             onCleared.run();
         }
@@ -73,15 +76,61 @@ public final class AcosStatics implements android.webkit.WebViewFactoryProvider.
 
     @Override
     public void initSafeBrowsing(Context context, ValueCallback callback) {
-        if (callback != null) {
-            callback.onReceiveValue(Boolean.FALSE);
+        if (context != null) {
+            context.getApplicationContext();
         }
+        if (callback != null) {
+            final ValueCallback done = callback;
+            new Handler(Looper.getMainLooper()).post(() -> done.onReceiveValue(Boolean.TRUE));
+        }
+    }
+
+    private static boolean validSafeBrowsingHost(Object value) {
+        if (!(value instanceof String)) {
+            return false;
+        }
+        String host = (String) value;
+        if (host.isEmpty() || host.length() > 255) {
+            return false;
+        }
+        if ("safe-browsing".equals(host)) {
+            return true;
+        }
+        if (host.startsWith("[")) {
+            if (!host.endsWith("]")) {
+                return false;
+            }
+            String inner = host.substring(1, host.length() - 1);
+            return inner.matches("[0-9A-Fa-f:.]+") && inner.indexOf(':') >= 0;
+        }
+        String name = host.startsWith(".") ? host.substring(1) : host;
+        if (name.isEmpty() || name.startsWith(".") || name.endsWith(".")) {
+            return false;
+        }
+        for (String label : name.split("\\.", -1)) {
+            if (label.isEmpty() || label.length() > 63
+                    || !label.matches("[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?")) {
+                return false;
+            }
+        }
+        return true;
     }
 
     @Override
     public void setSafeBrowsingWhitelist(List hosts, ValueCallback callback) {
+        boolean ok = hosts != null;
+        if (ok) {
+            for (Object host : hosts) {
+                if (!validSafeBrowsingHost(host)) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
         if (callback != null) {
-            callback.onReceiveValue(Boolean.FALSE);
+            final boolean result = ok;
+            final ValueCallback done = callback;
+            new Handler(Looper.getMainLooper()).post(() -> done.onReceiveValue(result));
         }
     }
 

@@ -455,6 +455,14 @@ pub struct Session {
     /// (0: never). Set by [`Session::drop_views`], read by [`Session::miss`].
     pub restarted_generation: AtomicU64,
     pub created: Instant,
+    /// Guest connections attached to this Session. The Session closes only when
+    /// the last one leaves, so a secondary app process can share it.
+    pub connections: AtomicUsize,
+    /// Active data-directory suffixes per connection id. Two processes may not
+    /// share one WebView data directory at once.
+    dir_suffixes: Mutex<Vec<(u64, Option<String>)>>,
+    /// Separate cookie browser contexts for alternate data-directory suffixes.
+    suffix_contexts: Mutex<HashMap<String, String>>,
     _proxy: Option<crate::proxy::ProxyServer>,
 }
 
@@ -466,6 +474,49 @@ impl Session {
             .jar_context
             .clone()
             .unwrap_or_else(|| self.context_id.clone())
+    }
+
+    /// Claim `suffix` for one guest connection. Returns false when another
+    /// connection already uses the same data directory.
+    pub fn attach_dir_suffix(&self, conn: u64, suffix: Option<String>) -> bool {
+        let mut guard = self.dir_suffixes.lock().expect("dir suffixes");
+        let old = guard
+            .iter()
+            .position(|(id, _)| *id == conn)
+            .map(|i| guard.remove(i));
+        if guard.iter().any(|(_, s)| *s == suffix) {
+            if let Some(old) = old {
+                guard.push(old);
+            }
+            return false;
+        }
+        guard.push((conn, suffix));
+        true
+    }
+
+    pub fn detach_dir_suffix(&self, conn: u64) {
+        if let Ok(mut guard) = self.dir_suffixes.lock() {
+            guard.retain(|(id, _)| *id != conn);
+        }
+    }
+
+    /// Cookie browser context for an alternate data-directory suffix; the
+    /// default suffix shares the Session context.
+    pub fn cookie_context_for(
+        &self,
+        browser: &Browser,
+        suffix: Option<&str>,
+    ) -> Result<String> {
+        let Some(suffix) = suffix.filter(|s| !s.is_empty()) else {
+            return Ok(self.cookie_context());
+        };
+        let mut guard = self.suffix_contexts.lock().expect("suffix contexts");
+        if let Some(ctx) = guard.get(suffix) {
+            return Ok(ctx.clone());
+        }
+        let ctx = browser.create_context()?;
+        guard.insert(suffix.to_string(), ctx.clone());
+        Ok(ctx)
     }
 
     /// Start `view` with the Session's cookie policy.
@@ -616,7 +667,12 @@ fn spawn_root_router(
             );
             let _ = browser.cdp.call(
                 "Target.setAutoAttach",
-                json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true}),
+                json!({
+                    "autoAttach": true,
+                    "waitForDebuggerOnStart": true,
+                    "flatten": true,
+                    "filter": [{"type": "page"}, {"type": "shared_worker"}],
+                }),
                 None,
                 browser.call_timeout,
             );
@@ -650,25 +706,31 @@ fn spawn_root_router(
                             .find(|s| info["browserContextId"].as_str() == Some(&s.context_id))
                             .cloned();
                         if let Some(session) = owner {
-                            let mut policy = session.cookies.lock().expect("cookie policy");
-                            if policy.jar_context.is_none() {
-                                policy.worker_started = true;
-                            } else {
-                                eprintln!(
-                                    "acos-webview: UNSUPPORTED: session {}: {kind} refused while \
-                                     CookieManager.setAcceptCookie(false) is active",
-                                    session.id
-                                );
-                                if kind == "service_worker" {
-                                    policy.paused_workers.push(child_session.to_string());
+                            let blocked = {
+                                let mut policy = session.cookies.lock().expect("cookie policy");
+                                if policy.jar_context.is_none() {
+                                    policy.worker_started = true;
+                                    false
                                 } else {
-                                    let _ = browser.cdp.call(
-                                        "Target.closeTarget",
-                                        json!({"targetId": target_id}),
-                                        None,
-                                        Duration::from_secs(5),
+                                    eprintln!(
+                                        "acos-webview: UNSUPPORTED: session {}: {kind} refused \
+                                         while CookieManager.setAcceptCookie(false) is active",
+                                        session.id
                                     );
+                                    if kind == "service_worker" {
+                                        policy.paused_workers.push(child_session.to_string());
+                                    } else {
+                                        let _ = browser.cdp.call(
+                                            "Target.closeTarget",
+                                            json!({"targetId": target_id}),
+                                            None,
+                                            Duration::from_secs(5),
+                                        );
+                                    }
+                                    true
                                 }
+                            };
+                            if blocked {
                                 continue;
                             }
                         }
@@ -813,6 +875,21 @@ fn spawn_root_router(
                             None,
                             Duration::from_secs(5),
                         );
+                    }
+                }
+                "Target.detachedFromTarget" => {
+                    if let Some(session_id) = p["sessionId"].as_str() {
+                        let guard = sessions.lock().expect("sessions");
+                        for session in guard.values() {
+                            let views: Vec<Arc<View>> = session
+                                .views
+                                .lock()
+                                .map(|v| v.values().cloned().collect())
+                                .unwrap_or_default();
+                            for view in views {
+                                view.detach_service_worker(session_id);
+                            }
+                        }
                     }
                 }
                 "Target.targetDestroyed" => {
@@ -1307,6 +1384,9 @@ impl Broker {
             generation: browser.generation,
             restarted_generation: AtomicU64::new(0),
             created: Instant::now(),
+            connections: AtomicUsize::new(0),
+            dir_suffixes: Mutex::new(Vec::new()),
+            suffix_contexts: Mutex::new(HashMap::new()),
             _proxy: proxy,
         });
         sessions.insert(id.to_string(), Arc::clone(&session));
@@ -1407,26 +1487,59 @@ impl Broker {
     pub fn close_session(&self, id: &str) {
         let session = self.sessions.lock().expect("sessions").remove(id);
         if let Some(session) = session {
-            let views: Vec<Arc<View>> = session
-                .views
-                .lock()
-                .map(|v| v.values().cloned().collect())
-                .unwrap_or_default();
-            for view in views {
-                view.close();
-                self.open_views
-                    .fetch_sub(1.min(self.open_views()), Ordering::SeqCst);
-            }
-            if let Ok(browser) = self.browser() {
-                self.sync_gate_views(&browser);
-                let jar = session.cookie_context();
-                if jar != session.context_id {
-                    let _ = browser.dispose_context(&jar);
-                }
-                let _ = browser.dispose_context(&session.context_id);
-            }
+            self.close_session_removed(session);
         }
         self.touch();
+    }
+
+    /// Release one guest connection. The Session closes on the last one.
+    pub fn release_session(&self, session: &Arc<Session>) {
+        let removed = {
+            let mut sessions = self.sessions.lock().expect("sessions");
+            let same = sessions
+                .get(&session.id)
+                .is_some_and(|current| Arc::ptr_eq(current, session));
+            if !same {
+                return;
+            }
+            let live = session.connections.load(Ordering::SeqCst);
+            if live > 1 {
+                session.connections.store(live - 1, Ordering::SeqCst);
+                None
+            } else {
+                sessions.remove(&session.id)
+            }
+        };
+        if let Some(session) = removed {
+            self.close_session_removed(session);
+        }
+        self.touch();
+    }
+
+    fn close_session_removed(&self, session: Arc<Session>) {
+        let views: Vec<Arc<View>> = session
+            .views
+            .lock()
+            .map(|v| v.values().cloned().collect())
+            .unwrap_or_default();
+        for view in views {
+            view.close();
+            self.open_views
+                .fetch_sub(1.min(self.open_views()), Ordering::SeqCst);
+        }
+        if let Ok(browser) = self.browser() {
+            self.sync_gate_views(&browser);
+            let jar = session.cookie_context();
+            if jar != session.context_id {
+                let _ = browser.dispose_context(&jar);
+            }
+            if let Ok(mut suffix_contexts) = session.suffix_contexts.lock() {
+                for (_, ctx) in suffix_contexts.drain() {
+                    let _ = browser.dispose_context(&ctx);
+                }
+            }
+            let _ = browser.dispose_context(&session.context_id);
+        }
     }
 
     /// Clear the HTTP cache for one Session's owned view.
@@ -2009,6 +2122,9 @@ mod tests {
             cookies: Mutex::new(CookiePolicy::default()),
             timers_paused: AtomicBool::new(false),
             timers_lock: Mutex::new(()),
+            connections: AtomicUsize::new(0),
+            dir_suffixes: Mutex::new(Vec::new()),
+            suffix_contexts: Mutex::new(HashMap::new()),
             id: "wv".to_string(),
             context_id: "ctx".to_string(),
             views: Mutex::new(HashMap::new()),

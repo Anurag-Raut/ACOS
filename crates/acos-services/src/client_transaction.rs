@@ -909,6 +909,7 @@ impl AtmsState {
         }
         let user_leaving = launch.intent.flags & crate::ams::NO_USER_ACTION == 0;
         self.pause_process_top_for(tag, token.0, user_leaving);
+        self.pause_other_process_tops_for(token.0, user_leaving);
         Ok(Some(transaction))
     }
 

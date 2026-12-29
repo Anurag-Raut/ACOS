@@ -294,6 +294,8 @@ pub struct WindowManager {
     pub focused_task: Option<i32>,
     top_activity: Option<u64>,
     pub ui_mode: i32,
+    /// Live display font scale (`Settings.System.FONT_SCALE`), 1.0 by default.
+    pub font_scale: f32,
     /// Live display locale (`wm set-locale`), or `None` for the reference
     /// `en-US` configuration. Stored in normalized BCP-47 form.
     pub locale: Option<String>,
@@ -328,6 +330,7 @@ impl WindowManager {
             focused_task: None,
             top_activity: None,
             ui_mode: 0x11,
+            font_scale: 1.0,
             locale: None,
             app_locales: HashMap::new(),
             app_supported_locales: HashMap::new(),
@@ -420,14 +423,22 @@ impl WindowManager {
                 self.window_task.insert(window.0, parent_task);
             }
         }
+        let attached_frame = if kind == crate::layers::WindowKind::SubWindow {
+            params
+                .token
+                .and_then(|parent| self.windows.get(&parent.0).map(|w| w.frame))
+        } else {
+            None
+        };
         let task = self.task_for_new_window(window.0, kind);
-        let frame = compute_frame_for_requested_in_task(
+        let frame = compute_frame_for_requested_attached(
             &self.display,
             &params,
             UNSPECIFIED_LENGTH,
             UNSPECIFIED_LENGTH,
             task.as_ref(),
             false,
+            attached_frame,
         );
         let display_frame = task
             .filter(|t| t.is_multi_window())
@@ -598,7 +609,17 @@ impl WindowManager {
             task.as_ref(),
             self.ui_mode,
             app_locale.as_deref().or(self.locale.as_deref()),
+            self.font_scale,
         );
+        let attached_frame = if crate::layers::WindowKind::of(params.type_)
+            == crate::layers::WindowKind::SubWindow
+        {
+            params
+                .token
+                .and_then(|parent| self.windows.get(&parent.0).map(|w| w.frame))
+        } else {
+            None
+        };
         let record = self
             .windows
             .get_mut(&window)
@@ -613,13 +634,14 @@ impl WindowManager {
         record.params = params;
         record.last_requested_width = requested_width;
         record.last_requested_height = requested_height;
-        record.frame = compute_frame_for_requested_in_task(
+        record.frame = compute_frame_for_requested_attached(
             &display,
             &record.params,
             requested_width,
             requested_height,
             task.as_ref(),
             ime_visible,
+            attached_frame,
         );
         record.display_frame = task
             .filter(|t| t.is_multi_window())
@@ -1101,6 +1123,7 @@ impl WindowManager {
             task.as_ref(),
             self.ui_mode,
             app_locale.as_deref().or(self.locale.as_deref()),
+            self.font_scale,
         );
         let (state, controls, resized_frames) = {
             let record = self
@@ -1296,7 +1319,24 @@ impl WindowManager {
     /// search order; the input host skips the ones with no live input channel).
     #[must_use]
     pub fn hit_test_candidates(&self, point: PointI) -> Vec<WindowId> {
-        self.layer_stack().hit_test_candidates(point)
+        self.layer_stack()
+            .hit_test_candidates_with_modal(point, |window| {
+                Some(
+                    self.task_for_window(window)
+                        .filter(TaskRecord::is_multi_window)
+                        .map_or(self.display.frame, |task| task.bounds),
+                )
+            })
+    }
+
+    /// Windows above `target` watching outside touches at `point`.
+    #[must_use]
+    pub fn outside_touch_watchers(
+        &self,
+        point: PointI,
+        target: Option<WindowId>,
+    ) -> Vec<WindowId> {
+        self.layer_stack().outside_touch_watchers(point, target)
     }
 
     /// The window that may take focus: the topmost focusable fullscreen
@@ -1338,11 +1378,22 @@ impl WindowManager {
     /// `overrideConfig` line.
     #[must_use]
     pub fn merged_configuration(&self) -> MergedConfiguration {
-        reference_merged_configuration_with_locale(&self.display, self.ui_mode, self.locale.as_deref())
+        reference_merged_configuration_with_locale(
+            &self.display,
+            self.ui_mode,
+            self.locale.as_deref(),
+            self.font_scale,
+        )
     }
 
     pub fn set_ui_mode(&mut self, ui_mode: i32) {
         self.ui_mode = ui_mode;
+    }
+
+    pub fn set_font_scale(&mut self, font_scale: f32) {
+        if font_scale.is_finite() && font_scale > 0.0 {
+            self.font_scale = font_scale;
+        }
     }
 
     pub fn set_locale(&mut self, locale: Option<String>) {
@@ -1805,16 +1856,48 @@ pub fn compute_frame_for_requested_in_task(
     task: Option<&TaskRecord>,
     ime_visible: bool,
 ) -> RectI {
+    compute_frame_for_requested_attached(
+        display,
+        params,
+        requested_width,
+        requested_height,
+        task,
+        ime_visible,
+        None,
+    )
+}
+
+#[must_use]
+pub fn compute_frame_for_requested_attached(
+    display: &DisplaySpec,
+    params: &LayoutParams,
+    requested_width: i32,
+    requested_height: i32,
+    task: Option<&TaskRecord>,
+    ime_visible: bool,
+    attached_frame: Option<RectI>,
+) -> RectI {
+    const FLAG_LAYOUT_IN_SCREEN: i32 = 0x0000_0100;
+    const FLAG_LAYOUT_NO_LIMITS: i32 = 0x0000_0200;
+    const TYPE_SYSTEM_ERROR: i32 = 2010;
+    let in_multi_window = task.is_some_and(TaskRecord::is_multi_window);
     let window_bounds = match task {
         Some(t) if t.is_multi_window() => t.window_frame(display.insets_mode),
         _ => display.window_frame(),
     };
-    let out_display_frame = match display.insets_mode {
+    let mut out_display_frame = match display.insets_mode {
         InsetsMode::Carve => window_bounds,
         InsetsMode::Report => fit_insets_frame(display, params, window_bounds, ime_visible),
     };
-    let mut out_parent_frame = out_display_frame;
-    if ime_visible && (params.private_flags & PRIVATE_FLAG_INSET_PARENT_FRAME_BY_IME) != 0 {
+    let layout_in_screen = (params.flags & FLAG_LAYOUT_IN_SCREEN) == FLAG_LAYOUT_IN_SCREEN;
+    let mut out_parent_frame = match attached_frame {
+        Some(af) if !layout_in_screen => af,
+        _ => out_display_frame,
+    };
+    if attached_frame.is_none()
+        && ime_visible
+        && (params.private_flags & PRIVATE_FLAG_INSET_PARENT_FRAME_BY_IME) != 0
+    {
         apply_bar_inset(
             display.bars.ime_visible,
             out_parent_frame,
@@ -1823,6 +1906,12 @@ pub fn compute_frame_for_requested_in_task(
         );
         out_parent_frame.right = out_parent_frame.right.max(out_parent_frame.left);
         out_parent_frame.bottom = out_parent_frame.bottom.max(out_parent_frame.top);
+    }
+    if (params.flags & FLAG_LAYOUT_NO_LIMITS) != 0
+        && params.type_ != TYPE_SYSTEM_ERROR
+        && !in_multi_window
+    {
+        out_display_frame = RectI::new(-100_000, -100_000, 100_000, 100_000);
     }
     let pw = out_parent_frame.width();
     let ph = out_parent_frame.height();
@@ -2533,6 +2622,7 @@ pub fn reference_merged_configuration_with_locale(
     display: &DisplaySpec,
     ui_mode: i32,
     locale: Option<&str>,
+    font_scale: f32,
 ) -> MergedConfiguration {
     let frozen = !display.insets_mode.is_report()
         && display.rotation == 0
@@ -2552,7 +2642,7 @@ pub fn reference_merged_configuration_with_locale(
         screen_layout_for_dp_with_dir(long_dp, short_dp, rtl)
     };
     let cfg = Configuration {
-        font_scale: 1.0,
+        font_scale,
         mcc: 310,
         mnc: 260,
         locale_list: Some(locale.unwrap_or("en-US").to_string()),
@@ -2580,7 +2670,7 @@ pub fn reference_merged_configuration_with_locale(
         compat_smallest_screen_width_dp: smallest_dp,
         window_configuration: WindowConfiguration {
             bounds: display.frame,
-            app_bounds: Some(display.window_frame()),
+            app_bounds: Some(display.app_bounds),
             max_bounds: display.frame,
             windowing_mode: 1, // WINDOWING_MODE_FULLSCREEN
             activity_type: 0,  // ACTIVITY_TYPE_UNDEFINED
@@ -2606,7 +2696,7 @@ pub fn reference_merged_configuration_with_ui_mode(
     display: &DisplaySpec,
     ui_mode: i32,
 ) -> MergedConfiguration {
-    reference_merged_configuration_with_locale(display, ui_mode, None)
+    reference_merged_configuration_with_locale(display, ui_mode, None, 1.0)
 }
 
 /// Per-task `MergedConfiguration` (`docs/MULTIWINDOW_PLAN.md` §4.1).
@@ -2631,7 +2721,7 @@ pub fn merged_configuration_for_task_with_ui_mode(
     task: Option<&TaskRecord>,
     ui_mode: i32,
 ) -> MergedConfiguration {
-    merged_configuration_for_task_with_ui_mode_and_locale(display, task, ui_mode, None)
+    merged_configuration_for_task_with_ui_mode_and_locale(display, task, ui_mode, None, 1.0)
 }
 
 #[must_use]
@@ -2640,8 +2730,9 @@ pub fn merged_configuration_for_task_with_ui_mode_and_locale(
     task: Option<&TaskRecord>,
     ui_mode: i32,
     locale: Option<&str>,
+    font_scale: f32,
 ) -> MergedConfiguration {
-    let base = reference_merged_configuration_with_locale(display, ui_mode, locale);
+    let base = reference_merged_configuration_with_locale(display, ui_mode, locale, font_scale);
     let Some(task) = task.filter(|t| t.is_multi_window()) else {
         return base;
     };
@@ -2746,6 +2837,18 @@ mod tests {
     }
 
     #[test]
+    fn font_scale_reaches_every_merged_configuration_copy() {
+        let display = DisplaySpec::reference_with_insets(InsetsMode::Carve);
+        let mut wm = WindowManager::new(display);
+        assert_eq!(wm.merged_configuration().global.font_scale, 1.0);
+        wm.set_font_scale(1.3);
+        let cfg = wm.merged_configuration();
+        assert_eq!(cfg.global.font_scale, 1.3);
+        assert_eq!(cfg.override_config.font_scale, 1.3);
+        assert_eq!(cfg.merged.font_scale, 1.3);
+    }
+
+    #[test]
     fn locale_and_density_update_merged_configuration() {
         let display = DisplaySpec::reference_with_insets(InsetsMode::Carve);
         assert_eq!(normalize_locale("fr_FR"), Some("fr-FR".to_string()));
@@ -2761,14 +2864,14 @@ mod tests {
         assert!(!locale_is_rtl("fr-FR"));
         assert!(!locale_is_rtl("en-US"));
 
-        let fr = reference_merged_configuration_with_locale(&display, 0x11, Some("fr-FR"));
+        let fr = reference_merged_configuration_with_locale(&display, 0x11, Some("fr-FR"), 1.0);
         assert_eq!(fr.global.locale_list.as_deref(), Some("fr-FR"));
         assert_eq!(fr.override_config.locale_list.as_deref(), Some("fr-FR"));
         assert_eq!(fr.merged.locale_list.as_deref(), Some("fr-FR"));
         assert!(fr.global.user_set_locale);
         assert_eq!(fr.global.screen_layout, REFERENCE_SCREEN_LAYOUT);
 
-        let ar = reference_merged_configuration_with_locale(&display, 0x11, Some("ar-EG"));
+        let ar = reference_merged_configuration_with_locale(&display, 0x11, Some("ar-EG"), 1.0);
         assert_eq!(ar.global.screen_layout & 0xc0, 0x80, "LAYOUTDIR_RTL");
         assert_eq!(ar.global.screen_layout & 0x2f, REFERENCE_SCREEN_LAYOUT & 0x2f);
 
@@ -2821,14 +2924,14 @@ mod tests {
         wm.set_app_locale("dev.acos.app", Some("fr,ar".to_string()));
         let resolved = wm.effective_locale_for(Some("dev.acos.app"));
         assert_eq!(resolved.as_deref(), Some("ar,fr,en-US"));
-        let cfg = reference_merged_configuration_with_locale(&display, 0x11, resolved.as_deref());
+        let cfg = reference_merged_configuration_with_locale(&display, 0x11, resolved.as_deref(), 1.0);
         assert_eq!(cfg.global.locale_list.as_deref(), Some("ar,fr,en-US"));
         assert_eq!(cfg.global.screen_layout & 0xc0, 0x80, "LAYOUTDIR_RTL");
 
         wm.set_app_locale("dev.acos.app", Some("fr,de".to_string()));
         let resolved = wm.effective_locale_for(Some("dev.acos.app"));
         assert_eq!(resolved.as_deref(), Some("de,fr,en-US"));
-        let cfg = reference_merged_configuration_with_locale(&display, 0x11, resolved.as_deref());
+        let cfg = reference_merged_configuration_with_locale(&display, 0x11, resolved.as_deref(), 1.0);
         assert_eq!(cfg.global.screen_layout & 0xc0, 0x40, "LAYOUTDIR_LTR");
     }
 
@@ -3597,6 +3700,9 @@ mod tests {
 
         wm.set_top_activity(Some(0x9));
         assert!(wm.layer_stack().z_of(home) < wm.layer_stack().z_of(pip));
+        wm.relayout(sess, pip, pip_params, 1).unwrap();
+        assert_eq!(wm.hit_test_candidates(PointI::new(500, 300)), vec![home]);
+        assert_eq!(wm.hit_test_candidates(PointI::new(500, 2000)), vec![pip, home]);
 
         wm.clear_task_bounds(DEFAULT_TASK_ID);
         wm.raise_task(DEFAULT_TASK_ID);
@@ -3670,6 +3776,9 @@ mod tests {
             detail_relayout.merged_configuration.override_config.window_configuration.windowing_mode,
             WINDOWING_MODE_MULTI_WINDOW
         );
+
+        assert_eq!(wm.hit_test_candidates(PointI::new(500, 300)), vec![main]);
+        assert_eq!(wm.hit_test_candidates(PointI::new(500, 2000)), vec![detail]);
 
         assert_eq!(wm.split_focus_change_at(PointI::new(500, 300)), None);
         assert_eq!(

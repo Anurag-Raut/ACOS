@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -33,6 +33,9 @@ use crate::wire::{
 
 /// How many requests one connection handles concurrently.
 const WORKERS: usize = 4;
+
+/// Connection identity for per-Session data-directory bookkeeping.
+static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
 /// An op that took at least this long is reported in the broker's log (the
 /// normal `ax`/`render`/`input.*` op is milliseconds; the measured pathologies
@@ -519,6 +522,8 @@ pub struct Conn {
     reader: Mutex<Option<BufReader<UnixStream>>>,
     broker: Arc<Broker>,
     session_id: String,
+    conn_id: u64,
+    data_dir_suffix: Mutex<Option<String>>,
     session: Mutex<Option<Arc<Session>>>,
     pending: Mutex<HashMap<String, SyncSender<Value>>>,
     next_host_id: AtomicU32,
@@ -551,6 +556,8 @@ impl Conn {
             reader: Mutex::new(Some(BufReader::new(read_half))),
             broker,
             session_id,
+            conn_id: NEXT_CONN_ID.fetch_add(1, Ordering::SeqCst),
+            data_dir_suffix: Mutex::new(None),
             session: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
             next_host_id: AtomicU32::new(1),
@@ -758,6 +765,11 @@ impl Conn {
             }
         }
         self.closed.store(true, Ordering::SeqCst);
+        // Close both directions so a proxy waiting on this side sees EOF now,
+        // not when the accept loop next drops this connection.
+        if let Ok(w) = self.writer.lock() {
+            let _ = w.get_ref().shutdown(std::net::Shutdown::Both);
+        }
         // Wake every local waiter.
         for (_, tx) in self.pending.lock().expect("pending").drain() {
             let _ = tx.send(
@@ -765,7 +777,8 @@ impl Conn {
             );
         }
         if let Some(session) = self.session.lock().expect("session").as_ref() {
-            self.broker.close_session(&session.id);
+            session.detach_dir_suffix(self.conn_id);
+            self.broker.release_session(session);
         }
         let pumps: Vec<_> = self
             .pumps
@@ -795,7 +808,8 @@ impl Conn {
             // [`Conn::dispatch_render`]; the fair gate
             // ([`crate::fair::FrameGate`]) bounds the per-view engine work.
             if msg["op"].as_str() == Some("render") {
-                self.dispatch_render(msg);
+                let view = self.view_for_frame_order(&msg);
+                self.dispatch_render(msg, view);
                 return;
             }
             if work.send(msg).is_err() {
@@ -823,7 +837,21 @@ impl Conn {
     /// views a guest can name, and a guest that floods `render` after its views
     /// are gone gets a structured `FRAME_FAILED` instead of an unbounded thread
     /// spawn.
-    fn dispatch_render(self: &Arc<Self>, msg: Value) {
+    /// Claim this render op in the view's order before it is spawned, so a
+    /// navigation dispatched after it waits for that frame first.
+    fn view_for_frame_order(&self, msg: &Value) -> Option<Arc<crate::view::View>> {
+        let id = msg["view"].as_i64()?;
+        let session = self.session.lock().ok().and_then(|g| g.clone())?;
+        let view = session.view(id)?;
+        view.note_render_queued();
+        Some(view)
+    }
+
+    fn dispatch_render(
+        self: &Arc<Self>,
+        msg: Value,
+        view: Option<Arc<crate::view::View>>,
+    ) {
         let limit = self.broker.config().max_views * 2 + 4;
         let in_flight = self.frame_pulls.fetch_add(1, Ordering::SeqCst) + 1;
         if in_flight > limit {
@@ -846,6 +874,9 @@ impl Conn {
             .name(format!("wv-frame-{}", in_flight))
             .spawn(move || {
                 conn.dispatch(msg);
+                if let Some(view) = view {
+                    view.note_render_done();
+                }
                 conn.frame_pulls.fetch_sub(1, Ordering::SeqCst);
             });
         if spawned.is_err() {
@@ -919,12 +950,33 @@ impl Conn {
                         "hello session does not match this connection's gate-assigned Session",
                     ));
                 }
+                let suffix = req["dataDirSuffix"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 let session_id = self.session_id.clone();
+                let previous = self.session.lock().expect("session").clone();
                 let session = self.broker.open_session_with_policy(
                     &session_id,
                     self.network.clone(),
                     self.unsupported_log.clone(),
                 )?;
+                if let Some(previous) = previous.as_ref() {
+                    previous.detach_dir_suffix(self.conn_id);
+                }
+                if !session.attach_dir_suffix(self.conn_id, suffix.clone()) {
+                    return Err(Error::proto(
+                        crate::wire::code::BAD_REQUEST,
+                        "Using WebView from more than one process at once with the same data directory is not supported",
+                    ));
+                }
+                let same_session = previous
+                    .as_ref()
+                    .is_some_and(|p| Arc::ptr_eq(p, &session));
+                if !same_session {
+                    session.connections.fetch_add(1, Ordering::SeqCst);
+                }
+                *self.data_dir_suffix.lock().expect("data dir suffix") = suffix;
                 *self.session.lock().expect("session") = Some(Arc::clone(&session));
                 self.hello.store(true, Ordering::SeqCst);
                 let v = self.broker.engine_version()?;
@@ -1085,6 +1137,18 @@ impl Conn {
                     if req["loopbackIntercepts"].as_bool() == Some(true) {
                         view.enable_loopback_intercepts()?;
                     }
+                    if req["resourceEvents"].as_bool() == Some(true) {
+                        view.set_resource_events(true)?;
+                    }
+                    if req["interceptAll"].as_bool() == Some(true) {
+                        view.set_intercept_all(true)?;
+                    }
+                    if req["httpAuthEnabled"].as_bool() == Some(true) {
+                        view.set_http_auth_enabled(true)?;
+                    }
+                    if req["sslErrorEnabled"].as_bool() == Some(true) {
+                        view.set_ssl_error_enabled(true)?;
+                    }
                     if deferred {
                         view.install_deferred_view()?;
                     }
@@ -1178,6 +1242,9 @@ impl Conn {
                 }
                 if let Some(url) = initial_url {
                     let ticket = initial_ticket.expect("initial navigation ticket");
+                    if adopted_target.is_some() {
+                        view.allow_initial_override(&url);
+                    }
                     if let Err(e) = self.spawn_initial_navigation(&view, url, ticket) {
                         let classified = match adopted_target.as_deref() {
                             Some(target) => classify(session, &view, target, e),
@@ -1259,6 +1326,30 @@ impl Conn {
                             )?),
                             None => None,
                         };
+                        if url.starts_with("content://") && post.is_none() {
+                            let answer = self.host_request(
+                                "req.intercept",
+                                json!({
+                                    "view": view.id, "requestId": "content-main",
+                                    "url": url, "method": "GET", "headers": {},
+                                    "resourceType": "Document", "isAsset": false,
+                                    "frameId": "", "isForMainFrame": true,
+                                    "hasGesture": false, "isRedirect": false,
+                                }),
+                            )?;
+                            if answer["action"].as_str() == Some("fulfill") {
+                                let body = answer["bodyB64"].as_str().unwrap_or("");
+                                let mime = answer["mime"].as_str().unwrap_or("text/html");
+                                let r = view.load_data(body, mime, "base64", Some(url))?;
+                                return Ok(Outcome::Value(r));
+                            }
+                            if answer["action"].as_str() == Some("fail") {
+                                return Err(Error::proto(
+                                    code::NAVIGATION_FAILED,
+                                    answer["reason"].as_str().unwrap_or("content load failed"),
+                                ));
+                            }
+                        }
                         let mut request = MainRequest::default();
                         request.headers = headers;
                         request.post = post;
@@ -1276,7 +1367,8 @@ impl Conn {
                             req["mime"].as_str().unwrap_or("text/html"),
                             req["encoding"].as_str().unwrap_or("utf8"),
                             req["baseUrl"].as_str(),
-                        )?;
+                        );
+                        let r = r?;
                         Ok(Outcome::Value(
                             json!({"view": view_id, "url": r["url"], "loadMs": r["loadMs"]}),
                         ))
@@ -1321,6 +1413,13 @@ impl Conn {
                             "requestedWindowVisible": window_visible,
                             "engineApplied": false,
                             "engineVisibility": "unchanged"
+                        })))
+                    }
+                    "view.setNetworkAvailable" => {
+                        let available = req["available"].as_bool().unwrap_or(true);
+                        view.set_network_available(available)?;
+                        Ok(Outcome::Value(json!({
+                            "view": view_id, "available": available
                         })))
                     }
                     "view.settings" => {
@@ -1378,6 +1477,11 @@ impl Conn {
                         )?;
                         r["view"] = json!(view_id);
                         self.nudge_render(&view, "damage");
+                        Ok(Outcome::Value(r))
+                    }
+                    "view.printToPdf" => {
+                        let mut r = view.print_to_pdf(&req["options"])?;
+                        r["view"] = json!(view_id);
                         Ok(Outcome::Value(r))
                     }
                     "view.addJavascriptInterface" => {
@@ -1641,6 +1745,9 @@ impl Conn {
                     "input.setFocus" => {
                         let focused = req["focused"].as_bool().unwrap_or(true);
                         view.set_focus(focused)?;
+                        if focused && req["initialFocus"].as_bool().unwrap_or(false) {
+                            let _ = view.focus_initial_node();
+                        }
                         self.emit_focus_event(&view, false);
                         Ok(Outcome::Value(json!({"view": view_id, "focused": focused})))
                     }
@@ -1802,6 +1909,10 @@ impl Conn {
                         Ok(Outcome::Value(
                             json!({"view": view_id, "enabled": enabled}),
                         ))
+                    }
+                    "view.clearSslPreferences" => {
+                        view.clear_ssl_preferences();
+                        Ok(Outcome::Value(json!({"view": view_id, "cleared": true})))
                     }
                     "view.answerSslError" => {
                         let event_id = req["eventId"].as_i64().ok_or_else(|| {
@@ -2059,6 +2170,15 @@ impl Conn {
                                     "origin": origin,
                                     "resources": payload["resources"],
                                 }),
+                            );
+                        }
+                    }
+                    "title" => {
+                        if payload["main"].as_bool() == Some(true) {
+                            let title = payload["title"].as_str().unwrap_or("").to_string();
+                            self.send_event(
+                                "title.changed",
+                                json!({"view": view.id, "title": title}),
                             );
                         }
                     }
@@ -2370,12 +2490,43 @@ impl Conn {
                         method,
                         resource_type,
                         frame_id,
-                        headers,
+                        mut headers,
                         post_data,
                         is_asset,
                         is_redirect,
+                        service_worker,
                     } => {
+                        if service_worker {
+                            if self.intercepts.fetch_add(1, Ordering::SeqCst) >= MAX_INTERCEPTS {
+                                self.intercepts.fetch_sub(1, Ordering::SeqCst);
+                                let _ =
+                                    view.fail_request(&request_id, "ERR_INSUFFICIENT_RESOURCES");
+                                continue;
+                            }
+                            let conn = Arc::clone(self);
+                            let view = Arc::clone(&view);
+                            std::thread::Builder::new()
+                                .name("wv-sw-intercept".into())
+                                .spawn(move || {
+                                    conn.handle_service_worker_intercept(
+                                        &view,
+                                        request_id,
+                                        url,
+                                        method,
+                                        resource_type,
+                                        frame_id,
+                                        headers,
+                                        is_asset,
+                                        is_redirect,
+                                    );
+                                    conn.intercepts.fetch_sub(1, Ordering::SeqCst);
+                                })
+                                .ok();
+                            continue;
+                        }
                         let mut main_request = None;
+                        let mut method = method;
+                        let mut post_data = post_data;
                         match view.answer_main_request(&url, &method, &resource_type, &frame_id) {
                             Some(MainAnswer::Document { mime, body }) => {
                                 let _ = view.fulfill(
@@ -2384,12 +2535,27 @@ impl Conn {
                                 continue;
                             }
                             Some(MainAnswer::Continue(request))
-                                if !view.intercepts_all() && !view.blocks_network_loads() =>
+                                if !view.intercepts_all()
+                                    && !view.blocks_network_loads()
+                                    && !(view.intercepts_loopback()
+                                        && is_local_loopback_url(&url)) =>
                             {
                                 let _ = view.continue_main_request(&request_id, &headers, &request);
                                 continue;
                             }
-                            Some(MainAnswer::Continue(request)) => main_request = Some(request),
+                            Some(MainAnswer::Continue(request)) => {
+                                if let Some(obj) = headers.as_object_mut() {
+                                    for (name, value) in &request.headers {
+                                        obj.retain(|key, _| !key.eq_ignore_ascii_case(name));
+                                        obj.insert(name.clone(), json!(value));
+                                    }
+                                }
+                                if let Some(body) = &request.post {
+                                    post_data = Some(String::from_utf8_lossy(body).into_owned());
+                                    method = "POST".to_string();
+                                }
+                                main_request = Some(request);
+                            }
                             None => {}
                         }
                         if view.mixed_content_blocked(&url, &resource_type, &frame_id) {
@@ -2411,12 +2577,15 @@ impl Conn {
                         let is_main_frame = view.is_main_frame_request(
                             &resource_type, &frame_id,
                         );
+                        let initial_override = resource_type == "Document"
+                            && is_main_frame
+                            && view.take_initial_override(&url);
                         let override_candidate = resource_type == "Document"
                             && is_main_frame
                             && main_request.is_none()
                             && method != "POST"
                             && !view.is_reloading()
-                            && !view.explicit_navigation_matches(&url);
+                            && (initial_override || !view.explicit_navigation_matches(&url));
                         let guest_intercept = guest_scheme
                             || view.intercepts_all()
                             || (view.intercepts_loopback() && is_local_loopback_url(&url));
@@ -2506,13 +2675,14 @@ impl Conn {
             self.broker.set_accept_cookies(&browser, session, accept)?;
             return Ok(Outcome::Value(json!({"accept": accept})));
         }
-        let ctx = session.cookie_context();
+        let suffix = self.data_dir_suffix.lock().expect("data dir suffix").clone();
+        let ctx = session.cookie_context_for(&browser, suffix.as_deref())?;
         match op {
             "cookie.get" => {
                 let url = req["url"].as_str().ok_or_else(|| {
                     Error::proto(code::BAD_REQUEST, "cookie.get needs url")
                 })?;
-                let Some((scheme, host, req_path)) = parse_cookie_url(url) else {
+                let Some((_scheme, host, req_path)) = parse_cookie_url(url) else {
                     return Ok(Outcome::Value(json!({"value": Value::Null})));
                 };
                 let res = browser.cdp.call(
@@ -2528,9 +2698,6 @@ impl Conn {
                 let mut parts = Vec::new();
                 for cookie in res["cookies"].as_array().cloned().unwrap_or_default() {
                     if cookie_is_expired(&cookie, now) {
-                        continue;
-                    }
-                    if cookie["secure"].as_bool().unwrap_or(false) && scheme != "https" {
                         continue;
                     }
                     let domain = cookie["domain"].as_str().unwrap_or("");
@@ -2571,13 +2738,23 @@ impl Conn {
                 Ok(Outcome::Value(json!({"ok": true})))
             }
             "cookie.removeAll" => {
+                let res = browser.cdp.call(
+                    "Storage.getCookies",
+                    json!({"browserContextId": ctx}),
+                    None,
+                    browser.call_timeout,
+                )?;
+                let removed = res["cookies"]
+                    .as_array()
+                    .map(|cookies| cookies.len())
+                    .unwrap_or(0);
                 browser.cdp.call(
                     "Storage.clearCookies",
                     json!({"browserContextId": ctx}),
                     None,
                     browser.call_timeout,
                 )?;
-                Ok(Outcome::Value(json!({"ok": true})))
+                Ok(Outcome::Value(json!({"ok": true, "removed": removed})))
             }
             "cookie.removeSession" | "cookie.removeExpired" => {
                 let res = browser.cdp.call(
@@ -2808,6 +2985,11 @@ impl Conn {
                     _ => mime.to_string(),
                 });
                 let mut headers = result["headers"].clone();
+                if view.blocks_third_party_cookies_for(&frame_id, &url, is_main_frame) {
+                    if let Some(obj) = headers.as_object_mut() {
+                        obj.retain(|k, _| !k.eq_ignore_ascii_case("set-cookie"));
+                    }
+                }
                 let from_file = view.allow_file_access_from_file_urls() == Some(true);
                 let universal = view.allow_universal_access_from_file_urls() == Some(true);
                 let allowed_origin = if url.starts_with("file://") || url.starts_with("content://") {
@@ -2838,6 +3020,28 @@ impl Conn {
                     }
                 }
                 let reason = result["reason"].as_str().filter(|r| !r.is_empty());
+                let headers = headers;
+                if is_main_frame
+                    && url.starts_with("https://")
+                    && view.always_allows_mixed_content()
+                    && content_type
+                        .as_deref()
+                        .is_some_and(|mime| mime.to_ascii_lowercase().starts_with("text/html"))
+                    && crate::view::page::names_http_resource(&bytes)
+                {
+                    let document = Arc::clone(view);
+                    let data_b64 = crate::view::base64_encode(&bytes);
+                    let mime = content_type
+                        .clone()
+                        .unwrap_or_else(|| "text/html".to_string());
+                    let base = url.clone();
+                    let _ = std::thread::Builder::new()
+                        .name(format!("wv-mixed-{}", view.id))
+                        .spawn(move || {
+                            let _ = document.load_data(&data_b64, &mime, "base64", Some(&base));
+                        });
+                    return;
+                }
                 let _ = view.fulfill(
                     &request_id,
                     &bytes,
@@ -2849,7 +3053,23 @@ impl Conn {
             }
             "fail" => {
                 let reason = result["reason"].as_str().unwrap_or("ERR_FAILED");
-                let _ = view.fail_request(&request_id, reason);
+                if reason.starts_with("ERR_SSL_")
+                    || reason.starts_with("net::ERR_SSL_")
+                    || reason.starts_with("ERR_CERT_")
+                {
+                    let _ = view.fail_request(&request_id, "ERR_ABORTED");
+                    self.send_event(
+                        "navigation.failed",
+                        json!({
+                            "view": view.id,
+                            "url": url,
+                            "code": "NAVIGATION_FAILED",
+                            "message": reason,
+                        }),
+                    );
+                } else {
+                    let _ = view.fail_request(&request_id, reason);
+                }
             }
             _ => {
                 if guest_scheme {
@@ -2866,8 +3086,78 @@ impl Conn {
     }
 }
 
+/// Ask the app's `ServiceWorkerClient` about a request of a service worker and
+/// answer the paused engine request with its response.
+impl Conn {
+    fn handle_service_worker_intercept(
+        &self,
+        view: &Arc<crate::view::View>,
+        request_id: String,
+        url: String,
+        method: String,
+        resource_type: String,
+        frame_id: String,
+        headers: Value,
+        is_asset: bool,
+        is_redirect: bool,
+    ) {
+        let params = json!({
+            "view": view.id, "requestId": request_id, "url": url, "method": method,
+            "headers": &headers, "resourceType": resource_type, "isAsset": is_asset,
+            "frameId": frame_id, "isForMainFrame": false,
+            "hasGesture": false, "isRedirect": is_redirect,
+            "serviceWorker": true,
+        });
+        let result = match self.host_request("req.intercept", params) {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = view.fail_request(&request_id, "ERR_FAILED");
+                return;
+            }
+        };
+        match result["action"].as_str().unwrap_or("continue") {
+            "fulfill" => {
+                let Some(bytes) =
+                    crate::view::base64_decode(result["bodyB64"].as_str().unwrap_or(""))
+                else {
+                    let _ = view.fail_request(&request_id, "ERR_INVALID_RESPONSE");
+                    return;
+                };
+                let status = result["status"].as_u64().unwrap_or(200) as u16;
+                let mime = result["mime"].as_str().filter(|m| !m.is_empty());
+                let encoding = result["encoding"].as_str().filter(|e| !e.is_empty());
+                let content_type = mime.map(|mime| match encoding {
+                    Some(encoding) if !mime.to_ascii_lowercase().contains("charset=") => {
+                        format!("{mime}; charset={encoding}")
+                    }
+                    _ => mime.to_string(),
+                });
+                let reason = result["reason"].as_str().filter(|r| !r.is_empty());
+                let _ = view.fulfill(
+                    &request_id,
+                    &bytes,
+                    status,
+                    reason,
+                    content_type.as_deref(),
+                    result["headers"].clone(),
+                );
+            }
+            "fail" => {
+                let reason = result["reason"].as_str().unwrap_or("ERR_FAILED");
+                let _ = view.fail_request(&request_id, reason);
+            }
+            _ => {
+                let _ = view.continue_request(&request_id, &headers);
+            }
+        }
+    }
+}
+
 fn is_local_loopback_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("http://") else {
+    let Some(rest) = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+    else {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
@@ -3087,6 +3377,14 @@ fn parse_http_date(value: &str) -> Option<i64> {
         let (hour, minute, second) = parse_http_time(parts.next()?)?;
         return unix_from_utc(year, month, day, hour, minute, second);
     }
+    let fields: Vec<&str> = text.split_whitespace().collect();
+    if fields.len() >= 4 {
+        if let (Ok(day), Some(month)) = (fields[0].parse::<i64>(), parse_http_month(fields[1])) {
+            let year = fields[2].parse::<i64>().ok()?;
+            let (hour, minute, second) = parse_http_time(fields[3])?;
+            return unix_from_utc(year, month, day, hour, minute, second);
+        }
+    }
     let mut parts = text.split_whitespace();
     let _weekday = parts.next()?;
     let month = parse_http_month(parts.next()?)?;
@@ -3116,10 +3414,18 @@ fn parse_set_cookie(url: &str, value: &str) -> Result<Value> {
     if name.is_empty() {
         return Err(Error::proto(code::BAD_REQUEST, "cookie name is empty"));
     }
+    let request_path = parse_cookie_url(url)
+        .map(|(_, _, path)| path)
+        .unwrap_or_else(|| "/".to_string());
+    let default_path = match request_path.rfind('/') {
+        Some(0) | None => "/".to_string(),
+        Some(index) => request_path[..index].to_string(),
+    };
     let mut cookie = json!({
         "name": name,
         "value": val.trim(),
-        "url": url
+        "url": url,
+        "path": default_path
     });
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3140,7 +3446,10 @@ fn parse_set_cookie(url: &str, value: &str) -> Result<Value> {
                 cookie["path"] = json!(v);
             }
             "domain" if !v.is_empty() => {
-                cookie["domain"] = json!(v);
+                let domain = v.trim().trim_start_matches('.').to_ascii_lowercase();
+                if !domain.is_empty() {
+                    cookie["domain"] = json!(format!(".{domain}"));
+                }
             }
             "secure" => {
                 cookie["secure"] = json!(true);
@@ -3234,6 +3543,14 @@ mod tests {
             parse_http_date("Sun Nov  6 08:49:37 1994"),
             Some(784_111_777)
         );
+        assert_eq!(
+            parse_http_date("1 Jan 1970 00:00:00 GMT"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_http_date("27 Dec 2026 06:07:08 GMT"),
+            parse_http_date("Sun, 27 Dec 2026 06:07:08 GMT")
+        );
         assert_eq!(parse_http_date("not a date"), None);
         assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
         assert_eq!(parse_http_date("Wed, 31 Dec 1969 23:59:59 GMT"), Some(0));
@@ -3244,6 +3561,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(expired["expires"].as_f64(), Some(0.0));
+        let explicit = parse_set_cookie(
+            "http://www.foo.com/",
+            "e=f; domain=www.foo.com",
+        )
+        .unwrap();
+        assert_eq!(explicit["domain"], json!(".www.foo.com"));
+        assert_eq!(explicit["path"], json!("/"));
+        let nested = parse_set_cookie(
+            "http://www.foo.com/cookie/death.html",
+            "count=41",
+        )
+        .unwrap();
+        assert_eq!(nested["path"], json!("/cookie"));
 
         let cookie =
             parse_set_cookie("http://example.test/", "sid=abc; Expires=Wed, 21 Oct 2026 07:28:00 GMT")
