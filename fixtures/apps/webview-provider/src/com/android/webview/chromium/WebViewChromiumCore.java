@@ -4543,19 +4543,18 @@ public final class WebViewChromiumCore {
 
     // -- keys and wheel -------------------------------------------------------
 
-    /** Route a key to the app's view chain when overridden, else to the page. */
+    /** Route a key through the View chain (OnKeyListener, then onKeyDown/onKeyUp). */
     boolean dispatchKeyEvent(android.view.KeyEvent event) {
-        WebViewClient client = mClient;
-        if (client != null && client.shouldOverrideKeyEvent(mWebView, event)) {
-            WebView.PrivateAccess access = mWebViewPrivate;
-            return access != null && access.super_dispatchKeyEvent(event);
+        WebView.PrivateAccess access = mWebViewPrivate;
+        if (access != null) {
+            return access.super_dispatchKeyEvent(event);
         }
         int action = event.getAction();
         if (action == android.view.KeyEvent.ACTION_DOWN) {
-            return sendKeyToPage(event, true);
+            return onKey(event, true);
         }
         if (action == android.view.KeyEvent.ACTION_UP) {
-            return sendKeyToPage(event, false);
+            return onKey(event, false);
         }
         return false;
     }
