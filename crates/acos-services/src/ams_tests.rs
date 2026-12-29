@@ -5740,16 +5740,22 @@ fn service_process_name_keeps_the_declared_secondary_process() {
             "legacy callers may still resolve non-exported activities"
         );
         assert!(
-            db.resolve_activity_start(&hidden, true)
-                .expect("resolve")
-                .is_none(),
-            "API 34 callers filter non-exported activities"
+            db.resolve_activity_start(&hidden, true).is_err(),
+            "API 34 callers filter non-exported activities and reach the unresolved path"
         );
         let shown = IntentFacts::action("x.SHOWN");
         assert!(db
             .resolve_activity_start(&shown, true)
             .expect("resolve")
             .is_some());
+        let mut packaged = IntentFacts::action("x.HIDDEN");
+        packaged.package = Some("app.pkg".into());
+        assert!(
+            db.resolve_activity_start(&packaged, true)
+                .expect("resolve")
+                .is_some(),
+            "an explicit package skips non-exported filtering"
+        );
 
         let mut state = AmsState::new();
         state.manifests = db;

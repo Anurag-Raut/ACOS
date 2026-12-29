@@ -1862,15 +1862,22 @@ impl ManifestDb {
         let require_non_browser = intent.flags & REQUIRE_NON_BROWSER != 0;
         let web = is_web_intent(intent);
         let mut matches = self.matching_activities(intent);
-        if filter_non_exported {
+        let filtered_non_exported = filter_non_exported && intent.package.is_none();
+        if filtered_non_exported {
             matches.retain(|component| component.exported);
-            if matches.is_empty() {
-                return Ok(None);
-            }
         }
         if matches.is_empty() {
             if require_default || (require_non_browser && web) {
                 return Ok(None);
+            }
+            if filtered_non_exported {
+                return Err(ServiceError::IllegalState {
+                    component: "ams",
+                    detail: format!(
+                        "no exported activity matches action {:?}",
+                        intent.action
+                    ),
+                });
             }
             return self.resolve_activity(intent).map(Some);
         }
