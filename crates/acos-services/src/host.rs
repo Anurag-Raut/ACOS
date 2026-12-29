@@ -2778,6 +2778,20 @@ impl ServiceHost {
 
     pub fn service_process_died_with_binders(&mut self, tag: u32, owned_binders: &[BinderId]) {
         self.notify_process_tag_died(tag);
+        if let Some(sync) = self.sync.as_ref().and_then(std::sync::Weak::upgrade) {
+            let (released, stale_nodes) = {
+                let mut state = sync
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.process_died(owned_binders)
+            };
+            for node in stale_nodes {
+                self.drop_dynamic_node(node);
+            }
+            for binder in released {
+                self.release_binder(binder);
+            }
+        }
         if let Some(notif) = &self.notification {
             let front_dead = notif
                 .lock()
@@ -6446,11 +6460,8 @@ impl ServiceHost {
             }
         }
         if descriptor == "android.app.IActivityManager" && method.name == "attachApplication" {
-            if let (Some(thread), Some(account)) = (
-                args.first().and_then(crate::value::Value::as_binder),
-                self.account.as_ref().and_then(std::sync::Weak::upgrade),
-            ) {
-                let package = self.ams_state().and_then(|state| {
+            if let Some(thread) = args.first().and_then(crate::value::Value::as_binder) {
+                let attached = self.ams_state().and_then(|state| {
                     let state = state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -6458,26 +6469,38 @@ impl ServiceHost {
                         .processes
                         .iter()
                         .find(|p| p.app_thread == Some(thread.0))
-                        .map(|p| p.package_name.clone())
-                        .filter(|pkg| !pkg.is_empty())
+                        .map(|p| {
+                            let package = p.package_name.clone();
+                            let process = if p.process_name.is_empty() {
+                                package.clone()
+                            } else {
+                                p.process_name.clone()
+                            };
+                            (package, process)
+                        })
+                        .filter(|(package, _)| !package.is_empty())
                 });
-                let deliveries = {
-                    let mut state = account
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    match package.as_deref() {
-                        Some(package) => state.on_app_attached(package, thread.0),
-                        None => state.on_primary_app_attached(thread.0),
-                    }
-                };
-                self.deliveries.extend(deliveries);
+                if let Some(account) = self.account.as_ref().and_then(std::sync::Weak::upgrade) {
+                    let deliveries = {
+                        let mut state = account
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        match attached.as_ref() {
+                            Some((package, _)) => state.on_app_attached(package, thread.0),
+                            None => state.on_primary_app_attached(thread.0),
+                        }
+                    };
+                    self.deliveries.extend(deliveries);
+                }
                 if let Some(sync) = self.sync.as_ref().and_then(std::sync::Weak::upgrade) {
                     let sync_deliveries = {
                         let mut state = sync
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        match package.as_deref() {
-                            Some(package) => state.on_app_attached(package, thread.0),
+                        match attached.as_ref() {
+                            Some((package, process)) => {
+                                state.on_app_attached(package, process, thread.0)
+                            }
                             None => state.on_primary_app_attached(thread.0),
                         }
                     };

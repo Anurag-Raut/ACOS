@@ -509,15 +509,30 @@ fn row_from(values: &[SqlValue]) -> Row {
 
 fn parse_mp4_duration_ms(path: &Path) -> Option<i64> {
     use std::io::{Read as _, Seek as _, SeekFrom};
-    let mut file = std::fs::File::open(path).ok()?;
+    let flags = rustix::fs::OFlags::RDONLY
+        | rustix::fs::OFlags::NOFOLLOW
+        | rustix::fs::OFlags::CLOEXEC;
+    let fd = rustix::fs::open(path, flags, rustix::fs::Mode::empty()).ok()?;
+    let mut file = std::fs::File::from(fd);
     let file_len = file.metadata().ok()?.len();
-    fn walk(file: &mut std::fs::File, start: u64, end: u64, depth: u8) -> Option<i64> {
+    let mut boxes = 0u32;
+    fn walk(
+        file: &mut std::fs::File,
+        start: u64,
+        end: u64,
+        depth: u8,
+        boxes: &mut u32,
+    ) -> Option<i64> {
         if depth > 4 {
             return None;
         }
         let mut pos = start;
         let mut header = [0u8; 8];
         while pos + 8 <= end {
+            *boxes = boxes.saturating_add(1);
+            if *boxes > 4096 {
+                return None;
+            }
             file.seek(SeekFrom::Start(pos)).ok()?;
             if file.read_exact(&mut header).is_err() {
                 break;
@@ -541,7 +556,7 @@ fn parse_mp4_duration_ms(path: &Path) -> Option<i64> {
             let body_start = pos + header_len;
             let body_end = pos + box_size;
             if typ == b"moov" {
-                if let Some(ms) = walk(file, body_start, body_end, depth + 1) {
+                if let Some(ms) = walk(file, body_start, body_end, depth + 1, boxes) {
                     return Some(ms);
                 }
             } else if typ == b"mvhd" && body_end - body_start >= 20 {
@@ -574,7 +589,7 @@ fn parse_mp4_duration_ms(path: &Path) -> Option<i64> {
         }
         None
     }
-    walk(&mut file, 0, file_len, 0)
+    walk(&mut file, 0, file_len, 0, &mut boxes)
 }
 
 fn display_name(rel: &str) -> String {

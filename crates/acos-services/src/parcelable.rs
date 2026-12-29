@@ -1283,6 +1283,17 @@ pub static SPECS: &[ParcelableSpec] = &[
         verification: Verification::Curated,
     },
     ParcelableSpec {
+        class: "android.content.PeriodicSync",
+        fields: &[
+            FieldOp::Named("android.accounts.Account"),
+            FieldOp::Str16,
+            FieldOp::Bundle,
+            FieldOp::Long,
+            FieldOp::Long,
+        ],
+        verification: Verification::Full,
+    },
+    ParcelableSpec {
         class: "android.content.SyncRequest",
         fields: &[
             FieldOp::Bundle,

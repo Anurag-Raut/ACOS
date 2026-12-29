@@ -8907,7 +8907,7 @@ fn guest_provider_holder_parcelable(entry: &GuestProvider) -> Parcelable {
         vec![
             Value::Parcelable(entry.info.clone()),
             Value::Binder(Some(acos_parcel::BinderId(entry.binder))),
-            Value::Binder(Some(acos_parcel::BinderId(entry.binder))),
+            Value::Binder(None),
             Value::Int(1),
             Value::Int(0),
         ],
@@ -10365,6 +10365,21 @@ impl AtmsService {
             (AtmsInterface::ActivityManager, "getContentProviderExternal") => {
                 // `getContentProviderExternal(String name, int userId,
                 // IBinder token, String callingPackage)`.
+                let calling_uid = acos_parcel::calling_uid();
+                let app_id = calling_uid % 100_000;
+                let allowed = matches!(app_id, 0 | 1000 | 2000)
+                    || state.check_permission_for_uid(
+                        "android.permission.ACCESS_CONTENT_PROVIDERS_EXTERNALLY",
+                        i32::try_from(calling_uid).unwrap_or(-1),
+                    ) == 0;
+                if !allowed {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_SECURITY,
+                        format!(
+                            "Permission Denial: getContentProviderExternal() from uid={calling_uid} requires android.permission.ACCESS_CONTENT_PROVIDERS_EXTERNALLY"
+                        ),
+                    ));
+                }
                 let authority = args.first().and_then(Value::as_str).unwrap_or_default();
                 let caller = args.get(3).and_then(Value::as_str).unwrap_or_default();
                 let user_id = args.get(1).and_then(Value::as_int).unwrap_or(0);
@@ -10374,7 +10389,7 @@ impl AtmsService {
                     caller,
                     0,
                     user_id,
-                    false,
+                    true,
                     state,
                 )?;
                 vec![match holder {
@@ -10518,7 +10533,7 @@ impl AtmsService {
                         crate::exception::EX_SECURITY,
                         format!(
                             "Permission Denial: appNotRespondingViaProvider() from pid={}, uid={calling_uid} requires android.permission.REMOVE_TASKS",
-                            std::process::id()
+                            acos_parcel::calling_pid()
                         ),
                     ));
                 }

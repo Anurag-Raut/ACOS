@@ -1190,11 +1190,23 @@ impl AccountState {
     }
 
     fn has_account_access_internal(&self, account: &AccountKey, uid: u32) -> bool {
+        if is_system_uid(uid) || is_root_uid(uid) {
+            return true;
+        }
         let Some(package) = self.caller_package(uid) else {
             return false;
         };
         self.permission_is_granted(account, None, uid)
             || is_visible(self.resolve_visibility_for_package(account, &package))
+    }
+
+    pub fn account_accessible(&self, uid: u32, name: &str, kind: &str) -> bool {
+        let key = AccountKey {
+            name: name.to_string(),
+            kind: kind.to_string(),
+            access_id: None,
+        };
+        self.account_index(&key).is_some() && self.has_account_access_internal(&key, uid)
     }
 
     fn handle_call(

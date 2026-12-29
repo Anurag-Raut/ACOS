@@ -47,13 +47,13 @@ steps:
 
   - assert_text:
       selector: {id: download_status}
-      text: {exact: "download status=4 reason=2 bytes=0 total=-1 broadcast=false content=none"}
+      text: {exact: "download status=4 reason=2 bytes=0 total=-1 broadcast=false content=fnf"}
 
   - assert_log:
       tag: AcosStorage
       since_previous_step: false
       ordered: true
       patterns:
-        - '^ACOSDOWNLOAD result id=[0-9]+ status=4 reason=2 bytes=0 total=-1 broadcast=false content=none$'
+        - '^ACOSDOWNLOAD result id=[0-9]+ status=4 reason=2 bytes=0 total=-1 broadcast=false content=fnf$'
 
   - assert_no_crash: {}

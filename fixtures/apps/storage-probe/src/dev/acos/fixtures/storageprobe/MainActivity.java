@@ -383,6 +383,35 @@ public class MainActivity extends Activity {
                 }
                 Thread.sleep(50);
             }
+            if (status == DownloadManager.STATUS_PAUSED) {
+                Thread.sleep(500);
+                try (Cursor cursor = dm.query(new DownloadManager.Query().setFilterById(id))) {
+                    if (cursor != null && cursor.moveToFirst()) {
+                        status = cursor.getInt(cursor.getColumnIndexOrThrow(
+                                DownloadManager.COLUMN_STATUS));
+                        reason = cursor.getInt(cursor.getColumnIndexOrThrow(
+                                DownloadManager.COLUMN_REASON));
+                        bytes = cursor.getLong(cursor.getColumnIndexOrThrow(
+                                DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR));
+                        total = cursor.getLong(cursor.getColumnIndexOrThrow(
+                                DownloadManager.COLUMN_TOTAL_SIZE_BYTES));
+                    }
+                }
+                broadcast = receiver.completedId == id;
+                try (ParcelFileDescriptor fd = dm.openDownloadedFile(id)) {
+                    if (fd == null) {
+                        content = "fd=null";
+                    } else {
+                        try (InputStream in = new ParcelFileDescriptor.AutoCloseInputStream(fd)) {
+                            content = new String(readAll(in), StandardCharsets.UTF_8).trim();
+                        }
+                    }
+                } catch (java.io.FileNotFoundException e) {
+                    content = "fnf";
+                } catch (Throwable t) {
+                    content = "error:" + t.getClass().getSimpleName();
+                }
+            }
             if (status == DownloadManager.STATUS_SUCCESSFUL) {
                 long broadcastDeadline = System.currentTimeMillis() + 5000;
                 while (receiver.completedId != id && System.currentTimeMillis() < broadcastDeadline) {
@@ -425,6 +454,11 @@ public class MainActivity extends Activity {
             Log.i(TAG, "ACOSDOWNLOAD error=" + t.getClass().getName() + ":" + t.getMessage());
             runOnUiThread(() -> downloadStatus.setText(
                     "download error=" + t.getClass().getSimpleName()));
+        } finally {
+            try {
+                unregisterReceiver(receiver);
+            } catch (Throwable ignored) {
+            }
         }
     }
 
