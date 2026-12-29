@@ -28,6 +28,10 @@ pub trait ShellIo {
     fn stderr(&mut self, bytes: &[u8]) -> io::Result<()>;
     fn read_stdin(&mut self) -> io::Result<Option<Vec<u8>>>;
     fn is_closed(&mut self) -> bool;
+    /// Whether `read_stdin` can return without blocking.
+    fn stdin_ready(&mut self) -> bool {
+        true
+    }
 }
 
 /// The facts of a live guest that a shell command prints.
@@ -176,5 +180,23 @@ impl ShellIo for PfdShellIo {
 
     fn is_closed(&mut self) -> bool {
         self.closed
+    }
+
+    fn stdin_ready(&mut self) -> bool {
+        let Some(input) = self.stdin.as_ref() else {
+            return true;
+        };
+        let mut fds = [rustix::event::PollFd::new(
+            input,
+            rustix::event::PollFlags::IN,
+        )];
+        let timeout = rustix::event::Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        matches!(
+            rustix::event::poll(&mut fds, Some(&timeout)),
+            Ok(ready) if ready > 0
+        )
     }
 }

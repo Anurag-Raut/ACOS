@@ -991,6 +991,22 @@ fn check_app_op_mode_value(mode: i32) -> Result<()> {
     }
 }
 
+/// The effective app-op mode for one `(uid, package, code)`, using the
+/// session's stored overrides and permission table exactly as
+/// `IAppOpsService` checks do.
+pub fn app_op_mode(
+    state: &AppOpsState,
+    code: i32,
+    uid: i32,
+    package: &str,
+    store: Option<&crate::permissions::PermissionStore>,
+) -> i32 {
+    if code < 0 || code as usize >= APP_OPS.len() {
+        return MODE_ERRORED;
+    }
+    mode_for_with_state(state, code, uid, package, store)
+}
+
 /// Whether a broadcast receiver is allowed `code` for `uid`/`package`.
 #[must_use]
 pub fn receiver_app_op_allowed(

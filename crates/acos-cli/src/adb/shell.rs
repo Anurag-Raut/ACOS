@@ -85,6 +85,7 @@ type Handler = fn(&mut Shell<'_>, &[&str]) -> Output;
 /// writes to `Shell::io` while it runs when `Shell::piped` is false.
 pub(super) const COMMANDS: &[(&str, Handler)] = &[
     ("am", am::am),
+    ("appops", appops),
     ("cat", files::cat),
     ("cmd", cmd),
     ("device_config", device_config),
@@ -497,6 +498,7 @@ fn cmd(shell: &mut Shell<'_>, args: &[&str]) -> Output {
         ["window", rest @ ..] => wm(shell, rest),
         ["settings", rest @ ..] => settings(shell, rest),
         ["appops", rest @ ..] => appops(shell, rest),
+        ["deviceidle", rest @ ..] => deviceidle(shell, rest),
         ["input", rest @ ..] => input(shell, rest),
         ["uimode", "night", rest @ ..] => night_mode(shell, rest),
         ["battery", rest @ ..] => battery(shell, rest),
@@ -601,6 +603,94 @@ fn device_config(shell: &mut Shell<'_>, args: &[&str]) -> Output {
         _ => return unsupported("cmd device_config", args),
     };
     service_command(shell, request)
+}
+
+fn deviceidle(shell: &mut Shell<'_>, args: &[&str]) -> Output {
+    match args.split_first() {
+        Some((&"whitelist", rest)) => {
+            let mut changes: Vec<(bool, Vec<&str>)> = Vec::new();
+            for word in rest {
+                let (remove, package) = match word.strip_prefix('+') {
+                    Some(package) => (false, package),
+                    None => match word.strip_prefix('-') {
+                        Some(package) => (true, package),
+                        None => return Output::fail(format!("Error: bad whitelist entry {word}")),
+                    },
+                };
+                if package.is_empty() {
+                    continue;
+                }
+                match changes.last_mut() {
+                    Some((existing_remove, packages)) if *existing_remove == remove => {
+                        packages.push(package);
+                    }
+                    _ => changes.push((remove, vec![package])),
+                }
+            }
+            for (remove, packages) in changes {
+                let output = service_command(
+                    shell,
+                    json!({
+                        "op": "shell_deviceidle", "action": "whitelist",
+                        "packages": packages, "remove": remove,
+                    }),
+                );
+                if output.code != 0 {
+                    return output;
+                }
+            }
+            Output::default()
+        }
+        Some((&"tempwhitelist", rest)) => {
+            let mut index = 0;
+            let mut remove = false;
+            let mut duration_ms: Option<u64> = None;
+            let mut packages: Vec<&str> = Vec::new();
+            while index < rest.len() {
+                match rest[index] {
+                    "-r" => {
+                        remove = true;
+                        index += 1;
+                    }
+                    "-u" | "--user" => {
+                        if index + 1 >= rest.len() {
+                            return Output::fail("Error: missing user id");
+                        }
+                        index += 2;
+                    }
+                    "-d" | "--duration" => {
+                        let Some(value) = rest.get(index + 1) else {
+                            return Output::fail("Error: missing duration");
+                        };
+                        match value.parse::<u64>() {
+                            Ok(parsed) => duration_ms = Some(parsed),
+                            Err(_) => return Output::fail(format!("Error: bad duration {value}")),
+                        }
+                        index += 2;
+                    }
+                    option if option.starts_with('-') => {
+                        return Output::fail(format!("Error: unknown option {option}"));
+                    }
+                    package => {
+                        packages.push(package);
+                        index += 1;
+                    }
+                }
+            }
+            if packages.is_empty() {
+                return Output::fail("Error: package name not specified");
+            }
+            let mut request = json!({
+                "op": "shell_deviceidle", "action": "tempwhitelist",
+                "packages": packages, "remove": remove,
+            });
+            if let Some(duration_ms) = duration_ms {
+                request["duration_ms"] = json!(duration_ms);
+            }
+            service_command(shell, request)
+        }
+        _ => unsupported("cmd deviceidle", args),
+    }
 }
 
 fn time_detector(shell: &mut Shell<'_>, args: &[&str]) -> Output {
@@ -1334,6 +1424,7 @@ fn escape(text: &str) -> String {
 /// The parts of `dumpsys` that common tools parse, from the live session.
 fn dumpsys(shell: &mut Shell<'_>, args: &[&str]) -> Output {
     match args {
+        ["deviceidle", rest @ ..] => deviceidle(shell, rest),
         ["user"] => Output::ok(dump_users()),
         ["package", name] => package::dump(shell, name),
         ["activity"] | ["activity", "activities" | "a" | "top" | "recents"] => {

@@ -2132,7 +2132,9 @@ impl SecondaryPool {
             class.to_string()
         };
         spec.kind = match request.reason.as_str() {
-            "bindService" | "startService" | "getContentProvider" => SpawnKind::Service,
+            "bindService" | "startService" | "getContentProvider" | "broadcast" => {
+                SpawnKind::Service
+            }
             _ => SpawnKind::Activity,
         };
         match spec.kind {
@@ -20371,6 +20373,7 @@ fn service_request(
                 .map(|value| serde_json::json!({"value": value}))
         }
         "shell_appops" => peer.host_mut().shell_appops(request),
+        "shell_deviceidle" => peer.host_mut().shell_deviceidle(request),
         "shell_thermal" => {
             let status = request
                 .get("status")
@@ -20577,6 +20580,113 @@ fn service_request(
             }
             Err(error) => Err(error),
         },
+        "shell_uid_snapshot" => {
+            let Some(atms) = peer.host_mut().atms() else {
+                return serde_json::json!({
+                    "ok": false, "cmd": "services", "op": op, "code": "BAD_REQUEST",
+                    "error": "this session has no activity manager state",
+                });
+            };
+            let state = atms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let uids: Vec<serde_json::Value> = state
+                .uid_snapshot_entries()
+                .into_iter()
+                .map(|(uid, state, capability)| {
+                    serde_json::json!({
+                        "uid": uid,
+                        "state": state,
+                        "capability": capability,
+                    })
+                })
+                .collect();
+            Ok(serde_json::json!({ "uids": uids }))
+        }
+        "shell_uid_events" => {
+            let Some(atms) = peer.host_mut().atms() else {
+                return serde_json::json!({
+                    "ok": false, "cmd": "services", "op": op, "code": "BAD_REQUEST",
+                    "error": "this session has no activity manager state",
+                });
+            };
+            let since = request.get("since").and_then(|v| v.as_u64());
+            let mut state = atms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.refresh_uid_observers();
+            let (cursor, events) = state.uid_events_since(since);
+            let events: Vec<serde_json::Value> = events
+                .into_iter()
+                .map(|event| {
+                    serde_json::json!({
+                        "id": event.id,
+                        "uid": event.uid,
+                        "change": event.change,
+                        "proc_state": event.proc_state,
+                        "capability": event.capability,
+                        "seq": event.seq,
+                    })
+                })
+                .collect();
+            Ok(serde_json::json!({ "cursor": cursor, "events": events }))
+        }
+        "shell_make_uid_idle" => {
+            let Some(package) = request
+                .get("package")
+                .and_then(|v| v.as_str())
+                .filter(|p| !p.is_empty())
+            else {
+                return serde_json::json!({
+                    "ok": false, "cmd": "services", "op": op, "code": "BAD_REQUEST",
+                    "error": "shell_make_uid_idle needs a non-empty string `package`",
+                });
+            };
+            let user = request
+                .get("user")
+                .and_then(|v| v.as_i64())
+                .and_then(|v| i32::try_from(v).ok())
+                .unwrap_or(-1);
+            let Some(atms) = peer.host_mut().atms() else {
+                return serde_json::json!({
+                    "ok": false, "cmd": "services", "op": op, "code": "BAD_REQUEST",
+                    "error": "this session has no activity manager state",
+                });
+            };
+            let mut state = atms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.make_package_idle(package, user).map(|()| {
+                serde_json::json!({ "package": package })
+            })
+        }
+        "shell_kill_all" => Ok(serde_json::json!({ "killed": 0 })),
+        "shell_memory_factor" | "shell_memory_factor_reset" => Ok(serde_json::json!({})),
+        "shell_memory_factor_show" => Ok(serde_json::json!({ "factor": "<UNKNOWN>" })),
+        "shell_foreground_state" => {
+            let Some(atms) = peer.host_mut().atms() else {
+                return serde_json::json!({
+                    "ok": false, "cmd": "services", "op": op, "code": "BAD_REQUEST",
+                    "error": "this session has no activity manager state",
+                });
+            };
+            let state = atms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let processes: Vec<serde_json::Value> = state
+                .foreground_process_snapshot()
+                .into_iter()
+                .map(|(pid, uid, proc_state, top)| {
+                    serde_json::json!({
+                        "pid": pid,
+                        "uid": uid,
+                        "state": proc_state,
+                        "top": top,
+                    })
+                })
+                .collect();
+            Ok(serde_json::json!({ "processes": processes }))
+        }
         "force_stop" => {
             let Some(package) = request.get("package").and_then(|v| v.as_str()) else {
                 return serde_json::json!({

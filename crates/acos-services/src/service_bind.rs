@@ -69,6 +69,11 @@ pub(crate) const PROCESS_STATE_TOP: i32 = 2;
 
 /// `Context.BIND_AUTO_CREATE` in the `bindService` flags.
 pub const BIND_AUTO_CREATE: i64 = 0x0001;
+/// `Context.BIND_INCLUDE_CAPABILITIES` in the `bindService` flags.
+pub const BIND_INCLUDE_CAPABILITIES: i64 = 0x0000_1000;
+/// `Context.BIND_WAIVE_PRIORITY` in the `bindService` flags: the binding does
+/// not raise the service's process state or pass client capabilities.
+pub const BIND_WAIVE_PRIORITY: i64 = 0x0020;
 
 /// `IApplicationThread.scheduleCreateService(IBinder, ServiceInfo,
 /// CompatibilityInfo, int)` (API 34 AIDL order, verified against the image).
@@ -95,6 +100,12 @@ pub struct ServiceConnection {
     /// Index of its [`IntentBinding`] in [`BoundService::bindings`]. One
     /// `IServiceConnection` has one entry per binding it uses.
     pub binding: usize,
+    /// The caller bound with `Context.BIND_INCLUDE_CAPABILITIES`: the service
+    /// inherits the client's process capability.
+    pub include_capabilities: bool,
+    /// The caller bound with `Context.BIND_WAIVE_PRIORITY`: the binding does
+    /// not change the service's process state or pass client capabilities.
+    pub waive_priority: bool,
 }
 
 /// The binding of a service to one Intent (AOSP `IntentBindRecord`).
@@ -163,7 +174,14 @@ impl BoundService {
     /// `connection` on the binding for `intent`, creating the binding for the
     /// first such Intent. Returns the binding and whether the connection is new
     /// to it.
-    fn connect(&mut self, connection: u64, auto_create: bool, intent: &IntentFacts) -> (usize, bool) {
+    fn connect(
+        &mut self,
+        connection: u64,
+        auto_create: bool,
+        include_capabilities: bool,
+        waive_priority: bool,
+        intent: &IntentFacts,
+    ) -> (usize, bool) {
         let binding = self.binding_of(intent).unwrap_or_else(|| {
             self.bindings.push(IntentBinding {
                 intent: intent.clone(),
@@ -181,12 +199,16 @@ impl BoundService {
             .find(|c| c.binder == connection && c.binding == binding)
         {
             existing.auto_create |= auto_create;
+            existing.include_capabilities |= include_capabilities;
+            existing.waive_priority |= waive_priority;
             return (binding, false);
         }
         self.connections.push(ServiceConnection {
             binder: connection,
             auto_create,
             binding,
+            include_capabilities,
+            waive_priority,
         });
         (binding, true)
     }
@@ -295,6 +317,35 @@ impl HostServices {
         app_thread: Option<(u32, u64)>,
         auto_create: bool,
     ) -> Result<Vec<PendingDelivery>> {
+        self.bind_with_flags(
+            resolved,
+            token_binder,
+            connection,
+            intent,
+            service_info,
+            app_info,
+            app_thread,
+            auto_create,
+            false,
+            false,
+        )
+    }
+
+    /// [`Self::bind`] with the connection's capability and priority flags.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_with_flags(
+        &mut self,
+        resolved: &DeclaredComponent,
+        token_binder: BinderId,
+        connection: u64,
+        intent: &IntentFacts,
+        service_info: &ServiceInfo,
+        app_info: &AppInfo,
+        app_thread: Option<(u32, u64)>,
+        auto_create: bool,
+        include_capabilities: bool,
+        waive_priority: bool,
+    ) -> Result<Vec<PendingDelivery>> {
         if !self.enabled {
             // The in-process runtime owns its binds (`AmsState::pending_binds`);
             // a second implementation here would double-deliver.
@@ -317,7 +368,13 @@ impl HostServices {
         );
         let key = format!("{}/{}", resolved.package, resolved.class);
         if let Some(record) = self.services.iter_mut().find(|s| s.key() == key) {
-            let (binding, is_new) = record.connect(connection, auto_create, intent);
+            let (binding, is_new) = record.connect(
+                connection,
+                auto_create,
+                include_capabilities,
+                waive_priority,
+                intent,
+            );
             let mut out = Vec::new();
             let existing_token = BinderId(record.token);
             if let Some((tag, thread)) = app_thread.filter(|_| auto_create || record.created) {
@@ -369,7 +426,13 @@ impl HostServices {
             app_thread: 0,
             host_owned: false,
         };
-        record.connect(connection, auto_create, intent);
+        record.connect(
+            connection,
+            auto_create,
+            include_capabilities,
+            waive_priority,
+            intent,
+        );
         let mut out = Vec::new();
         if let Some((tag, thread)) = app_thread.filter(|_| auto_create) {
             out.extend(ensure_running(
@@ -418,6 +481,8 @@ impl HostServices {
                     binder: connection,
                     auto_create,
                     binding: 0,
+                    include_capabilities: false,
+                    waive_priority: false,
                 });
             } else if let Some(existing) = record
                 .connections
@@ -442,6 +507,8 @@ impl HostServices {
                 binder: connection,
                 auto_create,
                 binding: 0,
+                include_capabilities: false,
+                waive_priority: false,
             }],
             created: true,
             bindings: vec![IntentBinding {

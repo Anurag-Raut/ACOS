@@ -2394,13 +2394,16 @@ impl ServiceHost {
             Box::new(crate::service_bind::ServiceToken),
         );
         let auto_create = request.flags & crate::service_bind::BIND_AUTO_CREATE != 0;
+        let include_capabilities =
+            request.flags & crate::service_bind::BIND_INCLUDE_CAPABILITIES != 0;
+        let waive_priority = request.flags & crate::service_bind::BIND_WAIVE_PRIORITY != 0;
         let (already_held, bound, now_held, token_used) = {
             let mut state = state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let already_held =
                 state.ams.host_services.holds_connection(connection);
-            let result = state.ams.host_services.bind(
+            let result = state.ams.host_services.bind_with_flags(
                 &resolved,
                 token,
                 connection,
@@ -2409,6 +2412,8 @@ impl ServiceHost {
                 &app_info,
                 target,
                 auto_create,
+                include_capabilities,
+                waive_priority,
             );
             if auto_create && target.is_none() && result.is_ok() {
                 state.ams.request_service_process(&resolved, "bindRemoteViewsService");
@@ -2461,12 +2466,14 @@ impl ServiceHost {
                     .and_then(crate::value::Value::as_binder)
                     .map(|b| b.0)
                     .unwrap_or(0);
-                let auto_create = args
+                let flags = args
                     .get(5)
                     .and_then(crate::value::Value::as_long)
-                    .unwrap_or(0)
-                    & crate::service_bind::BIND_AUTO_CREATE
-                    != 0;
+                    .unwrap_or(0);
+                let auto_create = flags & crate::service_bind::BIND_AUTO_CREATE != 0;
+                let include_capabilities =
+                    flags & crate::service_bind::BIND_INCLUDE_CAPABILITIES != 0;
+                let waive_priority = flags & crate::service_bind::BIND_WAIVE_PRIORITY != 0;
                 let Some(state) = self.ams_state() else {
                     return;
                 };
@@ -2519,7 +2526,7 @@ impl ServiceHost {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     let already_held =
                         connection != 0 && state.ams.host_services.holds_connection(connection);
-                    let result = state.ams.host_services.bind(
+                    let result = state.ams.host_services.bind_with_flags(
                         &resolved,
                         token,
                         connection,
@@ -2528,6 +2535,8 @@ impl ServiceHost {
                         &app_info,
                         target,
                         auto_create,
+                        include_capabilities,
+                        waive_priority,
                     );
                     if auto_create && target.is_none() && result.is_ok() {
                         state.ams.request_service_process(&resolved, "bindService");
@@ -5026,6 +5035,7 @@ impl ServiceHost {
                 .ok_or_else(|| bad(format!("No UID for {spec} in user 0")))?;
             Ok((uid, Some(spec.to_string())))
         };
+        let mut appops_set: Option<(i32, i32, Option<String>, i32)> = None;
         let (method_name, args): (&str, Vec<crate::value::Value>) = match action {
             "set" => {
                 let spec = request
@@ -5039,6 +5049,7 @@ impl ServiceHost {
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(false);
                 let (uid, package) = target(self, spec)?;
+                appops_set = Some((code, uid, package.clone(), mode));
                 if uid_mode || package.is_none() {
                     (
                         "setUidMode",
@@ -5122,7 +5133,84 @@ impl ServiceHost {
             other => return Err(bad(format!("unknown appops action {other:?}"))),
         };
         self.call_appops(method_name, &args)?;
+        if let Some((code, uid, Some(_package), mode)) = appops_set {
+            if code == 63 && mode != crate::declared::MODE_ALLOWED && mode != crate::declared::MODE_DEFAULT {
+                if let Some(atms) = self.atms() {
+                    let mut state = atms
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.run_in_background_disabled(uid);
+                }
+            }
+        }
         Ok(serde_json::json!({ "ok": true }))
+    }
+
+    /// Apply a `cmd deviceidle` allowlist change to the session's activity
+    /// manager state and refresh UID observers.
+    pub fn shell_deviceidle(
+        &mut self,
+        request: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let action = request
+            .get("action")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let packages: Vec<String> = request
+            .get("packages")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let remove = request
+            .get("remove")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let duration_ms = request
+            .get("duration_ms")
+            .and_then(serde_json::Value::as_i64)
+            .filter(|value| *value > 0)
+            .map(|value| std::time::Duration::from_millis(value as u64));
+        let state = if let Some(atms) = self.atms() {
+            atms
+        } else {
+            self.synthetic_atms_state().ok_or(ServiceError::Internal(
+                "deviceidle needs the activity task manager".into(),
+            ))?
+        };
+        let mut state = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match action {
+            "whitelist" => {
+                for package in &packages {
+                    state
+                        .ams
+                        .set_device_idle_whitelist(package, !remove);
+                }
+            }
+            "tempwhitelist" => {
+                for package in &packages {
+                    state
+                        .ams
+                        .set_device_idle_temp_whitelist(package, duration_ms, remove);
+                }
+            }
+            other => {
+                return Err(ServiceError::BadRequest {
+                    interface: "deviceidle".into(),
+                    method: action.to_string(),
+                    detail: format!("unknown deviceidle action {other:?}"),
+                });
+            }
+        }
+        state.refresh_uid_observers();
+        Ok(serde_json::json!({}))
     }
 
     fn call_appops(
@@ -6237,6 +6325,14 @@ impl ServiceHost {
             if !more {
                 break;
             }
+        }
+        if let Some(state) = self.atms.as_ref() {
+            let mut state = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            out.extend(std::mem::take(&mut state.ams.pending_intent_deliveries));
+            state.refresh_uid_observers();
+            out.extend(std::mem::take(&mut state.pending_uid_deliveries));
         }
         out.extend(self.take_accessibility_deliveries());
         out.extend(self.take_started_service_deliveries());

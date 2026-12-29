@@ -935,7 +935,10 @@ impl PermissionStore {
         let before = self.check(permission);
         self.entries.remove(permission);
         self.mutations.push(format!("revoke:{permission}"));
-        if before == PERMISSION_GRANTED && self.check(permission) != PERMISSION_GRANTED {
+        if Self::is_dangerous(permission)
+            && before == PERMISSION_GRANTED
+            && self.check(permission) != PERMISSION_GRANTED
+        {
             let package = self.package.clone();
             self.request_kill(&package, KILL_REASON_PERMISSIONS_REVOKED);
         }
@@ -953,7 +956,10 @@ impl PermissionStore {
             let before = self.check(permission);
             self.entries.remove(permission);
             self.mutations.push(format!("revoke:{permission}"));
-            if before == PERMISSION_GRANTED && self.check(permission) != PERMISSION_GRANTED {
+            if Self::is_dangerous(permission)
+                && before == PERMISSION_GRANTED
+                && self.check(permission) != PERMISSION_GRANTED
+            {
                 let package = self.package.clone();
                 self.request_kill(
                     &package,
@@ -967,7 +973,9 @@ impl PermissionStore {
             .insert((package.to_string(), permission.to_string()), false);
         self.mutations
             .push(format!("revoke:{package}:{permission}"));
-        self.request_kill(package, reason.unwrap_or(KILL_REASON_PERMISSIONS_REVOKED));
+        if Self::is_dangerous(permission) {
+            self.request_kill(package, reason.unwrap_or(KILL_REASON_PERMISSIONS_REVOKED));
+        }
     }
 
     /// `revokePostNotificationPermissionWithoutKillForTest`: drop the

@@ -478,6 +478,10 @@ static pid_t raw_self_pid(void) {
     return (pid_t)syscall(__NR_getpid);
 }
 
+static pid_t raw_self_tid(void) {
+    return (pid_t)syscall(__NR_gettid);
+}
+
 pid_t getpid(void) {
     uint32_t host = __atomic_load_n(&g.host_pid, __ATOMIC_ACQUIRE);
     return host != 0 ? (pid_t)host : raw_self_pid();
@@ -486,6 +490,12 @@ pid_t getpid(void) {
 int kill(pid_t pid, int sig) {
     if (pid > 0 && pid == (pid_t)__atomic_load_n(&g.host_pid, __ATOMIC_ACQUIRE))
         pid = raw_self_pid();
+    if (pid > 0 && pid == raw_self_pid()) {
+        // Seccomp denies kill(2). Route a self-signal through tgkill(2), which
+        // is bounded to this process's thread group, so Process.killProcess()
+        // ends the guest process as it does on a device.
+        return (int)syscall(__NR_tgkill, pid, raw_self_tid(), sig);
+    }
     return (int)syscall(__NR_kill, pid, sig);
 }
 

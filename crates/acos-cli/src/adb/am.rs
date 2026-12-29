@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use acos_protocol::{ExtraValue, LaunchIntent};
 use acos_services::ams::{
@@ -34,6 +34,11 @@ pub(super) fn am(shell: &mut Shell<'_>, args: &[&str]) -> Output {
         ["start" | "start-activity", rest @ ..] => start(shell, rest),
         ["force-stop", rest @ ..] => force_stop(shell, rest),
         ["broadcast", rest @ ..] => broadcast(shell, rest),
+        ["watch-uids", rest @ ..] => watch_uids(shell, rest),
+        ["observe-foreground-process"] => observe_foreground_process(shell),
+        ["make-uid-idle", rest @ ..] => make_uid_idle(shell, rest),
+        ["memory-factor", rest @ ..] => memory_factor(shell, rest),
+        ["kill-all"] => service_am_op(shell, json!({"op": "shell_kill_all"})).map(|_| Output::default()).into(),
         ["get-current-user"] => Output::ok("0\n"),
         _ => Output::code(
             255,
@@ -760,6 +765,355 @@ fn report_output(report: &Report, raw: bool) -> Output {
         RunOutcome::Finished | RunOutcome::Crashed => {}
     }
     out
+}
+
+/// Run one `services` operation for an `am` shell command, turning an error
+/// envelope into the command's error string.
+fn service_am_op(shell: &Shell<'_>, request: Value) -> Result<Value, String> {
+    let id = shell.session_id();
+    let reply = shell.engine.service_op(&id, request)?;
+    if reply.get("ok").and_then(Value::as_bool) == Some(false) {
+        return Err(reply
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("am command failed")
+            .to_string());
+    }
+    Ok(reply)
+}
+
+/// `ProcessStateEnum` name as `ActivityManager.procStateToString` prints it.
+fn proc_state_token(state: i32) -> &'static str {
+    match state {
+        0 => "PER ",
+        1 => "PERU",
+        2 => "TOP ",
+        3 => "BTOP",
+        4 => "FGS ",
+        5 => "BFGS",
+        6 => "IMPF",
+        7 => "IMPB",
+        8 => "TRNB",
+        9 => "BKUP",
+        10 => "SVC ",
+        11 => "RCVR",
+        12 => "TPSL",
+        13 => "HVY ",
+        14 => "HOME",
+        15 => "LAST",
+        16 => "CAC ",
+        17 => "CACC",
+        18 => "CRE ",
+        19 => "CEM ",
+        20 => "NONE",
+        _ => "??",
+    }
+}
+
+/// One uid change event rendered as the lines `am watch-uids` prints for it.
+fn uid_event_text(event: &Value, mask: i32) -> String {
+    let uid = event["uid"].as_i64().unwrap_or(0);
+    let change = event["change"].as_i64().unwrap_or(0) as i32;
+    let proc_state = event["proc_state"].as_i64().unwrap_or(20) as i32;
+    let capability = event["capability"].as_i64().unwrap_or(0) as i32;
+    let seq = event["seq"].as_i64().unwrap_or(0);
+    let mut out = String::new();
+    if change & (1 << 1) != 0 {
+        let _ = writeln!(out, "{uid} idle");
+    } else if change & (1 << 2) != 0 {
+        let _ = writeln!(out, "{uid} active");
+    }
+    if change & (1 << 3) != 0 {
+        let _ = writeln!(out, "{uid} cached");
+    } else if change & (1 << 4) != 0 {
+        let _ = writeln!(out, "{uid} uncached");
+    }
+    if change & 1 != 0 {
+        let _ = writeln!(out, "{uid} gone");
+    } else if change & i32::MIN != 0 {
+        let _ = writeln!(
+            out,
+            "{uid} procstate {} seq {seq} capability {}",
+            proc_state_token(proc_state),
+            capability & mask
+        );
+    }
+    out
+}
+
+const WATCH_HEADER: &str = "Watching uid states...  available commands:\n(q)uit: finish watching\n";
+
+/// `am watch-uids [--oom UID] [--mask MASK]`: stream uid observer changes from
+/// the session until `q`, `quit` or end of input.
+fn watch_uids(shell: &mut Shell<'_>, args: &[&str]) -> Output {
+    let mut mask = 15i32;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index] {
+            "--oom" => {
+                if index + 1 >= args.len() {
+                    return Output::code(255, "Error: Argument expected after \"--oom\"");
+                }
+                if args[index + 1].parse::<i32>().is_err() {
+                    return Output::code(255, format!("Error: Invalid int: {}", args[index + 1]));
+                }
+                index += 2;
+            }
+            "--mask" => {
+                if index + 1 >= args.len() {
+                    return Output::code(255, "Error: Argument expected after \"--mask\"");
+                }
+                match args[index + 1].parse::<i32>() {
+                    Ok(value) => mask = value,
+                    Err(_) => {
+                        return Output::code(
+                            255,
+                            format!("Error: Invalid int: {}", args[index + 1]),
+                        );
+                    }
+                }
+                index += 2;
+            }
+            other => return Output::code(255, format!("Error: Unknown option: {other}")),
+        }
+    }
+    if shell.piped {
+        return Output::fail("acos: `am watch-uids` cannot be piped");
+    }
+    if shell.io.stdout(WATCH_HEADER.as_bytes()).is_err() {
+        return Output::default();
+    }
+    let mut cursor = match service_am_op(shell, json!({"op": "shell_uid_events"})) {
+        Ok(reply) => reply["cursor"].as_u64(),
+        Err(error) => return Output::fail(format!("Error: {error}")),
+    };
+    let mut input: Vec<u8> = Vec::new();
+    loop {
+        if shell.io.is_closed() {
+            break;
+        }
+        if shell.io.stdin_ready() {
+            match shell.io.read_stdin() {
+                Ok(Some(chunk)) => {
+                    input.extend_from_slice(&chunk);
+                    let mut quit = false;
+                    while let Some(position) = input.iter().position(|byte| *byte == b'\n') {
+                        let bytes: Vec<u8> = input.drain(..=position).collect();
+                        let line = String::from_utf8_lossy(&bytes[..position])
+                            .trim_end_matches('\r')
+                            .to_string();
+                        if line == "q" || line == "quit" {
+                            quit = true;
+                            break;
+                        }
+                        let mut text = String::new();
+                        let mut add_newline = true;
+                        if line.is_empty() {
+                            add_newline = false;
+                        } else {
+                            let _ = writeln!(text, "Invalid command: {line}");
+                        }
+                        if add_newline {
+                            text.push('\n');
+                        }
+                        text.push_str(WATCH_HEADER);
+                        if shell.io.stdout(text.as_bytes()).is_err() {
+                            quit = true;
+                            break;
+                        }
+                    }
+                    if quit {
+                        break;
+                    }
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+        let request = match cursor {
+            Some(value) => json!({"op": "shell_uid_events", "since": value}),
+            None => json!({"op": "shell_uid_events"}),
+        };
+        let reply = match service_am_op(shell, request) {
+            Ok(reply) => reply,
+            Err(_) => break,
+        };
+        cursor = reply["cursor"].as_u64().or(cursor);
+        let mut text = String::new();
+        if let Some(events) = reply["events"].as_array() {
+            for event in events {
+                text.push_str(&uid_event_text(event, mask));
+            }
+        }
+        if !text.is_empty() && shell.io.stdout(text.as_bytes()).is_err() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Output::default()
+}
+
+/// `am observe-foreground-process`: print each new top process until `q`,
+/// `quit` or end of input.
+fn observe_foreground_process(shell: &mut Shell<'_>) -> Output {
+    if shell.piped {
+        return Output::fail("acos: `am observe-foreground-process` cannot be piped");
+    }
+    let mut initialized = false;
+    let mut last_top: Option<i32> = None;
+    let mut input: Vec<u8> = Vec::new();
+    loop {
+        if shell.io.is_closed() {
+            break;
+        }
+        if shell.io.stdin_ready() {
+            match shell.io.read_stdin() {
+                Ok(Some(chunk)) => {
+                    input.extend_from_slice(&chunk);
+                    let mut quit = false;
+                    while let Some(position) = input.iter().position(|byte| *byte == b'\n') {
+                        let bytes: Vec<u8> = input.drain(..=position).collect();
+                        let line = String::from_utf8_lossy(&bytes[..position])
+                            .trim_end_matches('\r')
+                            .to_string();
+                        if line == "q" || line == "quit" {
+                            quit = true;
+                            break;
+                        }
+                        if !line.is_empty() {
+                            let text = format!("Invalid command: {line}\n\n");
+                            if shell.io.stdout(text.as_bytes()).is_err() {
+                                quit = true;
+                                break;
+                            }
+                        }
+                    }
+                    if quit {
+                        break;
+                    }
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+        let reply = match service_am_op(shell, json!({"op": "shell_foreground_state"})) {
+            Ok(reply) => reply,
+            Err(_) => break,
+        };
+        let processes = reply["processes"].as_array().cloned().unwrap_or_default();
+        let top = processes
+            .iter()
+            .find(|process| process["top"].as_bool() == Some(true))
+            .and_then(|process| process["pid"].as_i64())
+            .and_then(|pid| i32::try_from(pid).ok());
+        if !initialized {
+            initialized = true;
+            last_top = top;
+        } else if top != last_top {
+            last_top = top;
+            if let Some(pid) = top {
+                let state = processes
+                    .iter()
+                    .find(|process| process["pid"].as_i64() == Some(i64::from(pid)))
+                    .and_then(|process| process["state"].as_i64())
+                    .unwrap_or(-1);
+                let line = if state == 2 {
+                    format!("New foreground process: {pid}\n")
+                } else {
+                    "No top app found\n".to_string()
+                };
+                if shell.io.stdout(line.as_bytes()).is_err() {
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Output::default()
+}
+
+/// Parse `UserHandle.parseUserArg`. Negative values mean all/current users.
+fn parse_user_arg(word: &str) -> Result<i32, String> {
+    match word {
+        "all" => Ok(-1),
+        "current" | "cur" => Ok(-2),
+        other => other
+            .parse::<i32>()
+            .map_err(|_| format!("Error: Invalid user: {other}")),
+    }
+}
+
+/// `am make-uid-idle [--user USER] PACKAGE`.
+fn make_uid_idle(shell: &mut Shell<'_>, args: &[&str]) -> Output {
+    let mut user = -1i32;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index] {
+            "--user" => {
+                let Some(value) = args.get(index + 1) else {
+                    return Output::code(255, "Error: Argument expected after \"--user\"");
+                };
+                match parse_user_arg(value) {
+                    Ok(parsed) => user = parsed,
+                    Err(error) => return Output::code(255, error),
+                }
+                index += 2;
+            }
+            option if option.starts_with('-') => {
+                return Output::code(255, format!("Error: Unknown option: {option}"));
+            }
+            package => {
+                if index + 1 != args.len() {
+                    return Output::code(255, "Error: make-uid-idle takes one package");
+                }
+                let reply = service_am_op(
+                    shell,
+                    json!({"op": "shell_make_uid_idle", "package": package, "user": user}),
+                );
+                return match reply {
+                    Ok(_) => Output::default(),
+                    Err(error) => Output::fail(format!("Error: {error}")),
+                };
+            }
+        }
+    }
+    Output::code(255, "Error: make-uid-idle needs a package")
+}
+
+/// `am memory-factor set LEVEL|show|reset`.
+fn memory_factor(shell: &mut Shell<'_>, args: &[&str]) -> Output {
+    match args {
+        ["set", level] => {
+            let known = matches!(*level, "NORMAL" | "MODERATE" | "LOW" | "CRITICAL")
+                || level
+                    .parse::<i32>()
+                    .is_ok_and(|value| (0..=3).contains(&value));
+            if !known {
+                return Output::code(255, format!("Error: Unknown level option: {level}"));
+            }
+            let _ = service_am_op(
+                shell,
+                json!({"op": "shell_memory_factor", "factor": level}),
+            );
+            Output::default()
+        }
+        ["show"] => {
+            let reply = service_am_op(shell, json!({"op": "shell_memory_factor_show"}));
+            match reply {
+                Ok(reply) => {
+                    let name = reply["factor"].as_str().unwrap_or("<UNKNOWN>");
+                    Output::ok(format!("{name}\n"))
+                }
+                Err(error) => Output::fail(format!("Error: {error}")),
+            }
+        }
+        ["reset"] => {
+            let _ = service_am_op(shell, json!({"op": "shell_memory_factor_reset"}));
+            Output::default()
+        }
+        _ => Output::code(
+            255,
+            format!("Error: unknown command '{}'", args.first().copied().unwrap_or("")),
+        ),
+    }
 }
 
 /// `am instrument`: use the one `acos test` seam, resolving the test and target

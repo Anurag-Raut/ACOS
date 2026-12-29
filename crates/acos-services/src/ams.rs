@@ -3325,6 +3325,8 @@ pub struct AmsState {
     /// pool of `IIntentSender` binders `registry::install` registers
     /// (MODNOTIF4).
     pub intent_senders: crate::pending_intent::SenderTable,
+    /// Pending `IResultReceiver.send` deliveries for cancelled senders.
+    pub pending_intent_deliveries: Vec<crate::host::PendingDelivery>,
     /// MPROC7: `onNewIntent` deliveries the host still owes a process
     /// (`FLAG_ACTIVITY_SINGLE_TOP` to an activity that is already the top).
     pub pending_new_intents: Vec<(u64, IntentFacts)>,
@@ -3366,6 +3368,10 @@ pub struct AmsState {
         Option<std::sync::Arc<std::sync::Mutex<crate::modules::notifications::NotificationStore>>>,
     /// Packages currently in the stopped state (`ApplicationInfo.FLAG_STOPPED`).
     pub stopped_packages: BTreeSet<String>,
+    /// Persistent device-idle (battery optimization) allowlist packages.
+    pub device_idle_whitelist: BTreeSet<String>,
+    /// Temporary device-idle allowlist entries, keyed by package with expiry.
+    pub device_idle_temp_whitelist: BTreeMap<String, std::time::Instant>,
     /// Active process state summaries (`AppExitInfoTracker.mActiveAppStateSummary`),
     /// keyed by calling uid and pid.
     pub process_state_summaries: BTreeMap<(u32, i32), Option<Vec<u8>>>,
@@ -3408,6 +3414,53 @@ impl AmsState {
             pms.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .set_package_stopped(package, false);
+        }
+    }
+
+    /// Whether `package` is on the persistent or a live temporary device-idle
+    /// allowlist right now.
+    #[must_use]
+    pub fn package_on_device_idle_allowlist(
+        &self,
+        package: &str,
+        now: std::time::Instant,
+    ) -> bool {
+        self.device_idle_whitelist.contains(package)
+            || self
+                .device_idle_temp_whitelist
+                .get(package)
+                .is_some_and(|expiry| *expiry > now)
+    }
+
+    /// Add or remove `package` from the persistent device-idle allowlist.
+    pub fn set_device_idle_whitelist(&mut self, package: &str, enabled: bool) {
+        if package.is_empty() {
+            return;
+        }
+        if enabled {
+            self.device_idle_whitelist.insert(package.to_string());
+        } else {
+            self.device_idle_whitelist.remove(package);
+        }
+    }
+
+    /// Add `package` to the temporary allowlist for `duration`, or remove it
+    /// when `remove` is true.
+    pub fn set_device_idle_temp_whitelist(
+        &mut self,
+        package: &str,
+        duration: Option<std::time::Duration>,
+        remove: bool,
+    ) {
+        if package.is_empty() {
+            return;
+        }
+        if remove {
+            self.device_idle_temp_whitelist.remove(package);
+        } else {
+            let duration = duration.unwrap_or_else(|| std::time::Duration::from_secs(600));
+            self.device_idle_temp_whitelist
+                .insert(package.to_string(), std::time::Instant::now() + duration);
         }
     }
 
@@ -6399,6 +6452,42 @@ impl AmsState {
         Ok(Some((component.package, component.class)))
     }
 
+    /// Stop every started service of `packages` (AOSP
+    /// `ActiveServices.stopInBackgroundLocked`), leaving bound connections
+    /// alone. Returns whether any started service was stopped.
+    pub fn stop_started_services_for_packages(&mut self, packages: &[String]) -> bool {
+        let mut stopped = false;
+        for package in packages {
+            let classes: Vec<String> = if self.host_services.enabled {
+                self.host_services
+                    .starts
+                    .records()
+                    .iter()
+                    .filter(|record| &record.package == package && record.start_requested)
+                    .map(|record| record.class.clone())
+                    .collect()
+            } else {
+                self.services
+                    .values()
+                    .filter(|service| &service.package == package && service.started)
+                    .map(|service| service.class.clone())
+                    .collect()
+            };
+            for class in classes {
+                let key = format!("{package}/{class}");
+                if let Some(service) = self.services.get_mut(&key) {
+                    service.started = false;
+                    if service.bind_count == 0 {
+                        self.services.remove(&key);
+                    }
+                }
+                self.host_services.record_stop(package, &class);
+                stopped = true;
+            }
+        }
+        stopped
+    }
+
     /// `stopService`: stop a started service. Returns whether anything stopped
     /// (`false`, AOSP's `0`, also when the service does not resolve).
     pub fn stop_service(&mut self, intent: &IntentFacts) -> Result<bool> {
@@ -6561,6 +6650,13 @@ impl AmsState {
     /// Queue a process for a provider authority resolution.
     pub fn request_provider_process(&mut self, package: &str, class: &str, process_name: &str) {
         self.request_process_for(package, class, "getContentProvider", process_name, false);
+    }
+
+    /// Ask the launcher for the process that runs a package-level component
+    /// (`broadcast` receivers), matching AOSP's cold-start of a stopped or
+    /// absent broadcast target.
+    pub fn request_process_for_package(&mut self, package: &str, class: &str, reason: &str) {
+        self.request_process_for(package, class, reason, package, false);
     }
 
     pub fn request_service_process(&mut self, component: &DeclaredComponent, reason: &str) {
@@ -6903,8 +6999,9 @@ impl AmsState {
         let ordered = result_to != 0;
         let result_extras = options.result_extras.cloned();
         let exclude_stopped = intent.flags & FLAG_INCLUDE_STOPPED_PACKAGES == 0;
+        let explicit_component = intent.component.is_some();
         let implicit = intent.package.as_deref().is_none_or(|p| p.is_empty())
-            && intent.component.is_none();
+            && !explicit_component;
         let auth_can_access_unexported = sender.uid % 100_000 == 0
             || sender.uid % 100_000 == crate::permissions::SYSTEM_UID;
         let implicit_export_required = implicit
@@ -6927,7 +7024,10 @@ impl AmsState {
                         continue;
                     }
                 }
-                if exclude_stopped && self.is_package_stopped(&component.package) {
+                if exclude_stopped
+                    && !explicit_component
+                    && self.is_package_stopped(&component.package)
+                {
                     let owner_uid = self
                         .manifests
                         .package(&component.package)
@@ -6998,7 +7098,7 @@ impl AmsState {
             } else {
                 receiver.package.clone()
             };
-            if exclude_stopped && self.is_package_stopped(&owner_package) {
+            if exclude_stopped && !explicit_component && self.is_package_stopped(&owner_package) {
                 self.broadcast_skips.push(BroadcastSkipDiagnostic {
                     reason: "package stopped".to_string(),
                     action: action.map(str::to_string),
@@ -7346,6 +7446,19 @@ impl AmsState {
         });
     }
 
+    /// Whether a manifest receiver is still the active receiver of an ordered
+    /// broadcast record, so a deferred delivery is not stale after a timeout.
+    pub(crate) fn manifest_receiver_still_active(
+        &self,
+        receiver: &PendingManifestReceiver,
+    ) -> bool {
+        self.ordered_broadcasts.iter().any(|record| {
+            record.current_receiver == 0
+                && record.current_uid == receiver.owner_uid
+                && record.intent == receiver.intent
+        })
+    }
+
     /// The manifest receivers of unordered broadcasts that wait for their process,
     /// from the `first` waiting broadcast on.
     pub(crate) fn waiting_manifest_receivers(&self, first: usize) -> Vec<PendingManifestReceiver> {
@@ -7460,6 +7573,8 @@ impl AmsState {
     }
 
     pub(crate) fn notify_cancelled_intent_senders(&mut self) {
+        self.pending_intent_deliveries
+            .extend(self.intent_senders.drain_cancel_listener_deliveries());
         let cancelled = self.intent_senders.drain_cancelled();
         if cancelled.is_empty() {
             return;
@@ -8769,6 +8884,62 @@ pub fn dispatch_with_caller(
             state.notify_cancelled_intent_senders();
             Vec::new()
         }
+        "registerIntentSenderCancelListenerEx" => {
+            let binder = value(0).and_then(Value::as_binder).map(|b| b.0).unwrap_or(0);
+            let receiver = value(1).and_then(Value::as_binder).map(|b| b.0).unwrap_or(0);
+            let registered = state
+                .intent_senders
+                .register_cancel_listener(binder, receiver);
+            vec![Value::Bool(registered)]
+        }
+        "unregisterIntentSenderCancelListener" => {
+            let binder = value(0).and_then(Value::as_binder).map(|b| b.0).unwrap_or(0);
+            let receiver = value(1).and_then(Value::as_binder).map(|b| b.0).unwrap_or(0);
+            state
+                .intent_senders
+                .unregister_cancel_listener(binder, receiver);
+            Vec::new()
+        }
+        "queryIntentComponentsForIntentSender" => {
+            let binder = value(0).and_then(Value::as_binder).map(|b| b.0).unwrap_or(0);
+            let match_flags = value(1).and_then(Value::as_long).unwrap_or(0);
+            let Some(record) = state.intent_senders.record(binder).cloned() else {
+                return Ok(Some(CallResult {
+                    reply: vec![Value::TypedObject(Parcelable::Null)],
+                    deliveries: Vec::new(),
+                }));
+            };
+            if record.kind == crate::pending_intent::TYPE_ACTIVITY_RESULT {
+                return Err(ServiceError::android(
+                    crate::exception::EX_ILLEGAL_STATE,
+                    format!("Unsupported intent sender type: {}", record.kind),
+                ));
+            }
+            let Some(intent) = record.intents.last() else {
+                return Ok(Some(CallResult {
+                    reply: vec![Value::TypedObject(Parcelable::Null)],
+                    deliveries: Vec::new(),
+                }));
+            };
+            let resolved_type = record.resolved_types.last().cloned().flatten();
+            let parcelable = state
+                .pms
+                .as_ref()
+                .map(|pms| {
+                    let mut pms = pms
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    crate::pms::query_intent_components_for_sender(
+                        &mut pms,
+                        record.kind,
+                        intent,
+                        resolved_type.as_deref(),
+                        match_flags,
+                    )
+                })
+                .unwrap_or(Parcelable::Null);
+            vec![Value::TypedObject(parcelable)]
+        }
         "getInfoForIntentSender" => {
             let binder = value(0)
                 .and_then(Value::as_binder)
@@ -8788,6 +8959,7 @@ pub fn dispatch_with_caller(
             let record = state.intent_senders.record(binder);
             vec![Value::TypedObject(Parcelable::ordered(
                 "android.app.ActivityManager$PendingIntentInfo",
+
                 vec![
                     Value::Str(Some(record.map(|r| r.package.clone()).unwrap_or_default())),
                     Value::Int(record.map(|r| r.uid).unwrap_or(0)),

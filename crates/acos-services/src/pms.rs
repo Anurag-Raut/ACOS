@@ -1166,6 +1166,121 @@ fn filter_parcelable(filter: &crate::ams::Filter) -> Parcelable {
     )
 }
 
+/// `IActivityManager.queryIntentComponentsForIntentSender`: resolve a pending
+/// sender's request intent against the installed packages.
+#[must_use]
+pub fn query_intent_components_for_sender(
+    state: &mut PmsState,
+    kind: i32,
+    intent: &crate::ams::IntentFacts,
+    resolved_type: Option<&str>,
+    flags: i64,
+) -> crate::value::Parcelable {
+    use crate::pending_intent::{
+        TYPE_ACTIVITY, TYPE_BROADCAST, TYPE_FOREGROUND_SERVICE, TYPE_SERVICE,
+    };
+    let mut intent = intent.clone();
+    if intent.component.is_none() && intent.mime_type.is_none() {
+        intent.mime_type = resolved_type
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+    }
+    let items = match kind {
+        TYPE_ACTIVITY => {
+            let matches = matching_activity_records(state, &intent, flags);
+            matches
+                .iter()
+                .map(|matched| {
+                    let enabled = state.is_component_enabled(
+                        &matched.declared.package,
+                        &matched.declared.class,
+                    );
+                    let component = matched.activity.to_parcelable_with_flags_and_enabled(
+                        &matched.app,
+                        flags,
+                        enabled,
+                    );
+                    Value::Parcelable(resolve_info_parcelable(
+                        component,
+                        i32::from((matched.app.flags & 1) != 0),
+                    ))
+                })
+                .collect()
+        }
+        TYPE_SERVICE | TYPE_FOREGROUND_SERVICE | TYPE_BROADCAST => {
+            let receivers = kind == TYPE_BROADCAST;
+            let db = crate::ams::ManifestDb {
+                packages: state.packages.iter().map(|r| r.manifest.clone()).collect(),
+                ..Default::default()
+            };
+            let declared = if receivers {
+                db.matching_receivers(&intent)
+            } else {
+                db.matching_services(&intent)
+            };
+            let mut infos = Vec::new();
+            for declared in declared {
+                if intent.is_excluding_stopped() && state.is_package_stopped(&declared.package) {
+                    continue;
+                }
+                let enabled = state.is_component_enabled(&declared.package, &declared.class);
+                if !enabled && flags & MATCH_DISABLED_COMPONENTS == 0 {
+                    continue;
+                }
+                let Some(record) = state.lookup(Some(&declared.package)) else {
+                    continue;
+                };
+                let system = i32::from((record.app.flags & 1) != 0);
+                let component = if receivers {
+                    let split = record.manifest.component_splits.get(&declared.class).cloned();
+                    ActivityInfo {
+                        name: declared.class.clone(),
+                        package_name: declared.package.clone(),
+                        launch_mode: 0,
+                        document_launch_mode: 0,
+                        declared: ActivityDeclaration {
+                            split_name: split,
+                            ..Default::default()
+                        },
+                        max_recents: 0,
+                        flags: 0,
+                        theme: 0,
+                        label_res: 0,
+                        non_localized_label: None,
+                        exported: declared.exported,
+                        parent_activity_name: String::new(),
+                        meta_data: Vec::new(),
+                    }
+                    .to_parcelable_with_flags_and_enabled(&record.app, flags, enabled)
+                } else {
+                    let Some(service) = record
+                        .services
+                        .iter()
+                        .find(|service| service.name == declared.class)
+                    else {
+                        continue;
+                    };
+                    let split = record
+                        .manifest
+                        .component_splits
+                        .get(&service.name)
+                        .map(String::as_str);
+                    service.to_parcelable_with_flags_enabled_and_split(
+                        &record.app,
+                        flags,
+                        enabled,
+                        split,
+                    )
+                };
+                infos.push(Value::Parcelable(resolve_info_parcelable(component, system)));
+            }
+            infos
+        }
+        _ => Vec::new(),
+    };
+    parcelable::parceled_list_of(items)
+}
+
 fn matching_activity_records(
     state: &PmsState,
     intent: &crate::ams::IntentFacts,
