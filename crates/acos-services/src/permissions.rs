@@ -938,12 +938,13 @@ impl PermissionStore {
         let before = self.check(permission);
         self.entries.remove(permission);
         self.mutations.push(format!("revoke:{permission}"));
-        if Self::is_dangerous(permission)
-            && before == PERMISSION_GRANTED
-            && self.check(permission) != PERMISSION_GRANTED
-        {
+        if before == PERMISSION_GRANTED && self.check(permission) != PERMISSION_GRANTED {
             let package = self.package.clone();
-            self.request_kill(&package, KILL_REASON_PERMISSIONS_REVOKED);
+            if permission == MANAGE_EXTERNAL_STORAGE {
+                self.request_kill(&package, KILL_REASON_MANAGE_EXTERNAL_STORAGE);
+            } else if Self::is_dangerous(permission) {
+                self.request_kill(&package, KILL_REASON_PERMISSIONS_REVOKED);
+            }
         }
         self.persist_state();
     }
@@ -2026,6 +2027,11 @@ mod tests {
         let kills = store.take_pending_kills();
         assert_eq!(kills.len(), 1, "revoking all files queues one stop");
         assert_eq!(kills[0].package, package);
+        assert_eq!(kills[0].reason, KILL_REASON_MANAGE_EXTERNAL_STORAGE);
+        store.set_all_files_access(package, true);
+        store.revoke(MANAGE_EXTERNAL_STORAGE);
+        let kills = store.take_pending_kills();
+        assert_eq!(kills.len(), 1, "the control op revokes the same app op");
         assert_eq!(kills[0].reason, KILL_REASON_MANAGE_EXTERNAL_STORAGE);
         // A secondary package's op-92 revoke names that package, too.
         store.set_all_files_access("com.acos.second", true);

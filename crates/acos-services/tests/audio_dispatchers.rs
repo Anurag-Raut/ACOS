@@ -264,3 +264,47 @@ fn unimplemented_audio_methods_stay_unsupported() {
     let error = transact(&mut host, 100, 62, &mut data).expect_err("setSpeakerphoneOn");
     assert_eq!(error.code(), "UNSUPPORTED_ANDROID_API");
 }
+
+#[test]
+fn playback_callbacks_hear_about_started_players_only() {
+    let mut host = ServiceHost::standard();
+    let callback = guest(0x500);
+    dispatcher(&mut host, 100, 116, Some(callback)).unwrap();
+    let piid = track_player(&mut host, 200, guest(0x501));
+    host.take_deliveries();
+
+    let mut player_call = |code: u32, args: &[i32]| -> Vec<(i32, Option<i32>, i32)> {
+        let mut data = Parcel::new();
+        data.write_interface_token(AUDIO_DESC).unwrap();
+        for arg in args {
+            data.write_int32(*arg);
+        }
+        transact(&mut host, 200, code, &mut data).unwrap();
+        host.take_deliveries()
+            .into_iter()
+            .map(|mut sent| {
+                assert_eq!(sent.target, callback);
+                assert_eq!(sent.interface, "android.media.IPlaybackConfigDispatcher");
+                assert_eq!(sent.code, 1);
+                sent.data.set_data_position(0);
+                sent.data
+                    .enforce_interface("android.media.IPlaybackConfigDispatcher")
+                    .unwrap();
+                let count = sent.data.read_int32().unwrap();
+                let first = (count > 0).then(|| {
+                    assert_eq!(sent.data.read_int32().unwrap(), 1);
+                    sent.data.read_int32().unwrap()
+                });
+                sent.data.set_data_position(sent.data.data_size() - 4);
+                (count, first, sent.data.read_int32().unwrap())
+            })
+            .collect()
+    };
+
+    let started = 2;
+    let paused = 3;
+    assert_eq!(player_call(3, &[piid, started, 1]), [(1, Some(piid), 0)]);
+    assert_eq!(player_call(3, &[piid, started, 1]), [], "nothing changed");
+    assert_eq!(player_call(3, &[piid, paused, 0]), [(0, None, 0)]);
+    assert_eq!(player_call(4, &[piid]), [(0, None, 0)], "a public callback never flushes");
+}

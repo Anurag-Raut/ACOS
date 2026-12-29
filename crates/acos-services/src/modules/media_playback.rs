@@ -2373,7 +2373,9 @@ impl ServiceObject for AudioServiceNode {
     }
 
     fn drain_raw_deliveries(&mut self) -> Vec<PendingDelivery> {
-        std::mem::take(&mut self.queued_deliveries)
+        let mut deliveries = std::mem::take(&mut self.queued_deliveries);
+        deliveries.append(&mut self.core.drain_raw_deliveries());
+        deliveries
     }
 
     fn drain_broadcasts(&mut self) -> Vec<IntentFacts> {

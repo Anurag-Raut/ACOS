@@ -288,6 +288,7 @@ void dec_strong_obj(void* obj, const void* id) {
 }
 
 typedef void (*client_notify_fn_t)(void*, int, int, int, const void*);
+typedef void (*set_position_fn_t)(const void*, size_t);
 
 client_notify_fn_t real_client_notify() {
     static client_notify_fn_t fn = reinterpret_cast<client_notify_fn_t>(
@@ -295,11 +296,42 @@ client_notify_fn_t real_client_notify() {
     return fn;
 }
 
+// Bigger than sizeof(android::Parcel) on API 34, whose header is not in the NDK.
+constexpr size_t kParcelStorage = 512;
+
+void* copy_parcel(const void* source, size_t size) {
+    typedef void (*construct_fn_t)(void*);
+    typedef int (*append_fn_t)(void*, const void*, size_t, size_t);
+    static construct_fn_t construct = reinterpret_cast<construct_fn_t>(
+        dlsym(RTLD_DEFAULT, "_ZN7android6ParcelC1Ev"));
+    static append_fn_t append = reinterpret_cast<append_fn_t>(
+        dlsym(RTLD_DEFAULT, "_ZN7android6Parcel10appendFromEPKS0_mm"));
+    static set_position_fn_t set_position = reinterpret_cast<set_position_fn_t>(
+        dlsym(RTLD_DEFAULT, "_ZNK7android6Parcel15setDataPositionEm"));
+    if (!construct || !append || !set_position) return nullptr;
+    void* copy = calloc(1, kParcelStorage);
+    if (!copy) return nullptr;
+    construct(copy);
+    append(copy, source, 0, size);
+    set_position(copy, 0);
+    return copy;
+}
+
+void free_parcel(void* parcel) {
+    typedef void (*destroy_fn_t)(void*);
+    static destroy_fn_t destroy = reinterpret_cast<destroy_fn_t>(
+        dlsym(RTLD_DEFAULT, "_ZN7android6ParcelD1Ev"));
+    if (!parcel) return;
+    if (destroy) destroy(parcel);
+    free(parcel);
+}
+
 struct PendingClientNotify {
     void* self;
     int msg;
     int ext1;
     int ext2;
+    void* parcel;
     PendingClientNotify* next;
 };
 
@@ -320,7 +352,8 @@ void* client_notify_worker(void*) {
         if (!g_notify_head) g_notify_tail = nullptr;
         pthread_mutex_unlock(&g_notify_lock);
         client_notify_fn_t fn = real_client_notify();
-        if (fn) fn(item->self, item->msg, item->ext1, item->ext2, nullptr);
+        if (fn) fn(item->self, item->msg, item->ext1, item->ext2, item->parcel);
+        free_parcel(item->parcel);
         dec_strong_obj(item->self, item);
         delete item;
     }
@@ -334,13 +367,14 @@ void start_client_notify_worker() {
     }
 }
 
-void queue_client_notify(void* self, int msg, int ext1, int ext2) {
+void queue_client_notify(void* self, int msg, int ext1, int ext2, void* parcel) {
     pthread_once(&g_notify_once, start_client_notify_worker);
     PendingClientNotify* item = new PendingClientNotify();
     item->self = self;
     item->msg = msg;
     item->ext1 = ext1;
     item->ext2 = ext2;
+    item->parcel = parcel;
     item->next = nullptr;
     inc_strong_obj(self, item);
     pthread_mutex_lock(&g_notify_lock);
@@ -732,13 +766,14 @@ extern "C" void acos_player_notify(void* self, int msg, int ext1, int ext2, cons
     static parcel_data_size_fn_t parcel_data_size = reinterpret_cast<parcel_data_size_fn_t>(
         dlsym(RTLD_DEFAULT, "_ZNK7android6Parcel8dataSizeEv"));
     size_t size = (obj && parcel_data_size) ? parcel_data_size(obj) : 0;
-    if (obj && size > 0) {
+    void* parcel = size > 0 ? copy_parcel(obj, size) : nullptr;
+    if (size > 0 && !parcel) {
         client_notify_fn_t fn = real_client_notify();
         if (fn) fn(self, msg, ext1, ext2, obj);
         return;
     }
     init_dl_helpers();
-    queue_client_notify(self, msg, ext1, ext2);
+    queue_client_notify(self, msg, ext1, ext2, parcel);
 }
 
 namespace android {

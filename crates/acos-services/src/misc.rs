@@ -3176,10 +3176,11 @@ impl PlayerTracker {
         owner_uid: u32,
         owner_pid: i32,
         attributes: Parcelable,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let entry = self.owned_mut(piid, owner_uid, owner_pid, "playerAttributes")?;
+        let changed = entry.attributes != attributes;
         entry.attributes = attributes;
-        Ok(())
+        Ok(changed)
     }
 
     fn update_event(
@@ -3189,8 +3190,9 @@ impl PlayerTracker {
         owner_pid: i32,
         event: i32,
         event_id: i32,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let entry = self.owned_mut(piid, owner_uid, owner_pid, "playerEvent")?;
+        let before = (entry.state, entry.device_id);
         match event {
             PLAYER_STATE_UNKNOWN
             | PLAYER_STATE_RELEASED
@@ -3210,7 +3212,6 @@ impl PlayerTracker {
                 if event == PLAYER_STATE_STARTED {
                     entry.device_id = event_id;
                 }
-                Ok(())
             }
             PLAYER_UPDATE_DEVICE_ID => {
                 if event_id < 0 {
@@ -3220,14 +3221,16 @@ impl PlayerTracker {
                     ));
                 }
                 entry.device_id = event_id;
-                Ok(())
             }
-            PLAYER_UPDATE_PORT_ID => Ok(()),
-            other => Err(audio_bad_request(
-                "playerEvent",
-                format!("invalid player event {other}"),
-            )),
+            PLAYER_UPDATE_PORT_ID => {}
+            other => {
+                return Err(audio_bad_request(
+                    "playerEvent",
+                    format!("invalid player event {other}"),
+                ))
+            }
         }
+        Ok(before != (entry.state, entry.device_id))
     }
 
     fn update_session_id(
@@ -3236,7 +3239,7 @@ impl PlayerTracker {
         owner_uid: u32,
         owner_pid: i32,
         session_id: i32,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if session_id < 0 {
             return Err(audio_bad_request(
                 "playerSessionId",
@@ -3244,8 +3247,9 @@ impl PlayerTracker {
             ));
         }
         let entry = self.owned_mut(piid, owner_uid, owner_pid, "playerSessionId")?;
+        let changed = entry.session_id != session_id;
         entry.session_id = session_id;
-        Ok(())
+        Ok(changed)
     }
 
     fn release(
@@ -3264,9 +3268,22 @@ impl PlayerTracker {
         Ok(())
     }
 
-    pub(crate) fn release_for_pid(&mut self, pid: i32, refs: &mut crate::refs::GuestRefs) {
+    fn configurations(&self, privileged: bool) -> Vec<Parcelable> {
+        self.players
+            .values()
+            .filter(|player| privileged || player.state == PLAYER_STATE_STARTED)
+            .map(|player| audio_playback_configuration(player, !privileged))
+            .collect()
+    }
+
+    /// Returns whether a player was removed.
+    pub(crate) fn release_for_pid(
+        &mut self,
+        pid: i32,
+        refs: &mut crate::refs::GuestRefs,
+    ) -> bool {
         if pid <= 0 {
-            return;
+            return false;
         }
         let mut released_binders = Vec::new();
         self.players.retain(|_, player| {
@@ -3277,11 +3294,13 @@ impl PlayerTracker {
                 true
             }
         });
+        let removed = !released_binders.is_empty();
         for binder in released_binders {
             if !self.binder_in_use(binder) {
                 refs.release(binder);
             }
         }
+        removed
     }
 }
 
@@ -3356,6 +3375,20 @@ fn audio_playback_configuration(player: &TrackedPlayer, anonymized: bool) -> Par
             Value::Int(0),
         ],
     )
+}
+
+const PLAYBACK_CONFIG_DISPATCHER: &str = "android.media.IPlaybackConfigDispatcher";
+
+fn playback_config_change(configs: &[Parcelable], flush: bool) -> Result<acos_parcel::Parcel> {
+    let mut data = acos_parcel::Parcel::new();
+    data.write_interface_token(PLAYBACK_CONFIG_DISPATCHER)?;
+    data.write_int32(configs.len() as i32);
+    for config in configs {
+        data.write_int32(1);
+        crate::parcelable::write_payload(&mut data, config)?;
+    }
+    data.write_int32(i32::from(flush));
+    Ok(data)
 }
 
 fn require_audio_attributes(args: &[Value]) -> Result<()> {
@@ -3457,24 +3490,30 @@ pub(crate) fn decode_player_id_card(data: &mut acos_parcel::Parcel) -> Result<Pl
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlayerCall {
+    NotHandled,
+    Unchanged,
+    Changed { released: bool },
+}
+
 /// Shared raw dispatcher for `IAudioService` player-tracking transactions.
-///
-/// Returns `Ok(true)` when `code` is handled, `Ok(false)` for other codes.
 pub(crate) fn handle_audio_player_raw(
     tracker: &mut PlayerTracker,
     refs: &mut crate::refs::GuestRefs,
     code: u32,
     data: &mut acos_parcel::Parcel,
     reply: &mut acos_parcel::Parcel,
-) -> Result<bool> {
+) -> Result<PlayerCall> {
     let owner_uid = acos_parcel::calling_uid();
     let owner_pid = acos_parcel::calling_pid();
-    match code {
+    let changed = match code {
         TX_TRACK_PLAYER => {
             let card = decode_player_id_card(data)?;
             let piid = tracker.register(card, owner_uid, owner_pid, refs)?;
             crate::exception::write_no_exception(reply);
             reply.write_int32(piid);
+            false
         }
         TX_PLAYER_ATTRIBUTES => {
             let piid = data.read_int32().map_err(|err| {
@@ -3498,8 +3537,9 @@ pub(crate) fn handle_audio_player_raw(
                         )
                     })?;
             ensure_audio_consumed(data, "playerAttributes")?;
-            tracker.update_attributes(piid, owner_uid, owner_pid, attributes)?;
+            let changed = tracker.update_attributes(piid, owner_uid, owner_pid, attributes)?;
             crate::exception::write_no_exception(reply);
+            changed
         }
         TX_PLAYER_EVENT => {
             let piid = data
@@ -3512,8 +3552,9 @@ pub(crate) fn handle_audio_player_raw(
                 .read_int32()
                 .map_err(|err| audio_bad_request("playerEvent", format!("eventId: {err}")))?;
             ensure_audio_consumed(data, "playerEvent")?;
-            tracker.update_event(piid, owner_uid, owner_pid, event, event_id)?;
+            let changed = tracker.update_event(piid, owner_uid, owner_pid, event, event_id)?;
             crate::exception::write_no_exception(reply);
+            changed
         }
         TX_RELEASE_PLAYER => {
             let piid = data
@@ -3522,6 +3563,7 @@ pub(crate) fn handle_audio_player_raw(
             ensure_audio_consumed(data, "releasePlayer")?;
             tracker.release(piid, owner_uid, owner_pid, refs)?;
             crate::exception::write_no_exception(reply);
+            true
         }
         TX_PLAYER_SESSION_ID => {
             let piid = data
@@ -3531,12 +3573,19 @@ pub(crate) fn handle_audio_player_raw(
                 .read_int32()
                 .map_err(|err| audio_bad_request("playerSessionId", format!("sessionId: {err}")))?;
             ensure_audio_consumed(data, "playerSessionId")?;
-            tracker.update_session_id(piid, owner_uid, owner_pid, session_id)?;
+            let changed = tracker.update_session_id(piid, owner_uid, owner_pid, session_id)?;
             crate::exception::write_no_exception(reply);
+            changed
         }
-        _ => return Ok(false),
-    }
-    Ok(true)
+        _ => return Ok(PlayerCall::NotHandled),
+    };
+    Ok(if changed {
+        PlayerCall::Changed {
+            released: code == TX_RELEASE_PLAYER,
+        }
+    } else {
+        PlayerCall::Unchanged
+    })
 }
 
 /// The `IAudioService` callback lists a guest can register a dispatcher in.
@@ -3563,6 +3612,8 @@ pub struct AudioDispatcher {
     pub binder: acos_parcel::BinderId,
     /// Process that registered it.
     pub owner_pid: i32,
+    /// Whether its owner may see every player with full detail.
+    pub privileged: bool,
 }
 
 /// `AudioSystem.getNumStreamTypes()`.
@@ -3696,6 +3747,7 @@ pub struct AudioState {
     music_active: bool,
     capture_policies: std::collections::BTreeMap<u32, i32>,
     pending_broadcasts: Vec<crate::ams::IntentFacts>,
+    pending_deliveries: Vec<PendingDelivery>,
 }
 
 impl Default for AudioState {
@@ -3720,6 +3772,7 @@ impl Default for AudioState {
             music_active: false,
             capture_policies: std::collections::BTreeMap::new(),
             pending_broadcasts: Vec::new(),
+            pending_deliveries: Vec::new(),
         }
     }
 }
@@ -3995,6 +4048,7 @@ impl AudioState {
         register: bool,
         method: &str,
         args: &[Value],
+        privileged: bool,
     ) -> Result<()> {
         let binder = match args.first() {
             Some(Value::Binder(binder)) => binder.filter(|id| !id.is_null()),
@@ -4025,10 +4079,32 @@ impl AudioState {
                 family,
                 binder,
                 owner_pid: acos_parcel::calling_pid(),
+                privileged,
             });
         }
         self.refs.hold(binder);
         Ok(())
+    }
+
+    /// `PlaybackActivityMonitor.dispatchPlaybackChange`: only a privileged
+    /// callback holds an `IPlayer`, so only it must flush after a release.
+    fn dispatch_playback_change(&mut self, released: bool) {
+        for dispatcher in &self.dispatchers {
+            if dispatcher.family != AudioDispatcherFamily::Playback {
+                continue;
+            }
+            let configs = self.players.configurations(dispatcher.privileged);
+            let flush = released && dispatcher.privileged;
+            if let Ok(data) = playback_config_change(&configs, flush) {
+                self.pending_deliveries.push(PendingDelivery {
+                    target: dispatcher.binder,
+                    interface: PLAYBACK_CONFIG_DISPATCHER.into(),
+                    code: 1,
+                    method: "dispatchPlaybackConfigChange".into(),
+                    data,
+                });
+            }
+        }
     }
 
     fn release_unused(&mut self, binder: acos_parcel::BinderId) {
@@ -4091,10 +4167,11 @@ fn update_audio_dispatcher(
     method_name: &str,
     args: &[Value],
     family: AudioDispatcherFamily,
+    privileged: bool,
 ) -> Result<Vec<Value>> {
     let register = method_name.starts_with("register");
     state
-        .update_dispatcher(family, register, method_name, args)
+        .update_dispatcher(family, register, method_name, args, privileged)
         .map(|()| Vec::new())
 }
 
@@ -4122,7 +4199,14 @@ impl ServiceObject for AudioService {
         let handled =
             handle_audio_player_raw(&mut state.players, &mut state.refs, code, data, reply)?;
         state.rehold_dispatchers();
-        Ok(handled)
+        if let PlayerCall::Changed { released } = handled {
+            state.dispatch_playback_change(released);
+        }
+        Ok(handled != PlayerCall::NotHandled)
+    }
+
+    fn drain_raw_deliveries(&mut self) -> Vec<PendingDelivery> {
+        std::mem::take(&mut self.state.lock().unwrap().pending_deliveries)
     }
 
     fn drain_retained(&mut self) -> Vec<acos_parcel::BinderId> {
@@ -4145,7 +4229,7 @@ impl ServiceObject for AudioService {
     fn process_died(&mut self, pid: i32) -> Vec<acos_parcel::BinderId> {
         let mut state = self.state.lock().unwrap();
         let state = &mut *state;
-        state.players.release_for_pid(pid, &mut state.refs);
+        let released = state.players.release_for_pid(pid, &mut state.refs);
         if pid > 0 {
             let (dead, live) = std::mem::take(&mut state.dispatchers)
                 .into_iter()
@@ -4154,6 +4238,9 @@ impl ServiceObject for AudioService {
             for dispatcher in dead {
                 state.release_unused(dispatcher.binder);
             }
+        }
+        if released {
+            state.dispatch_playback_change(true);
         }
         // The host applies only the returned releases here, so a reference that
         // was dropped and taken back must not be reported at all.
@@ -4181,6 +4268,7 @@ impl ServiceObject for AudioService {
                     &method.name,
                     args,
                     AudioDispatcherFamily::Recording,
+                    false,
                 )?
             }
             "registerPlaybackCallback" | "unregisterPlaybackCallback" => {
@@ -4189,6 +4277,10 @@ impl ServiceObject for AudioService {
                     &method.name,
                     args,
                     AudioDispatcherFamily::Playback,
+                    self.has_permission(
+                        acos_parcel::calling_uid(),
+                        "android.permission.MODIFY_AUDIO_ROUTING",
+                    ),
                 )?
             }
             "registerAudioServerStateDispatcher" | "unregisterAudioServerStateDispatcher" => {
@@ -4197,6 +4289,7 @@ impl ServiceObject for AudioService {
                     &method.name,
                     args,
                     AudioDispatcherFamily::AudioServerState,
+                    false,
                 )?
             }
             "registerCommunicationDeviceDispatcher" | "unregisterCommunicationDeviceDispatcher" => {
@@ -4205,6 +4298,7 @@ impl ServiceObject for AudioService {
                     &method.name,
                     args,
                     AudioDispatcherFamily::CommunicationDevice,
+                    false,
                 )?
             }
             "registerModeDispatcher" | "unregisterModeDispatcher" => {
@@ -4213,6 +4307,7 @@ impl ServiceObject for AudioService {
                     &method.name,
                     args,
                     AudioDispatcherFamily::Mode,
+                    false,
                 )?
             }
             "areNavigationRepeatSoundEffectsEnabled" => vec![Value::Bool(false)],
@@ -4314,12 +4409,9 @@ impl ServiceObject for AudioService {
                 );
                 let items = state
                     .players
-                    .players
-                    .values()
-                    .filter(|player| privileged || player.state == PLAYER_STATE_STARTED)
-                    .map(|player| {
-                        Value::Parcelable(audio_playback_configuration(player, !privileged))
-                    })
+                    .configurations(privileged)
+                    .into_iter()
+                    .map(Value::Parcelable)
                     .collect();
                 vec![Value::List(Some(items))]
             }
