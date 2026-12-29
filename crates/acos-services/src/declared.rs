@@ -4876,7 +4876,22 @@ impl ServiceObject for StatusBarService {
                 Vec::new()
             }
             "collapsePanels" | "togglePanel" => {
-                self.enforce_permission("android.permission.STATUS_BAR", &method.name)?;
+                // LOCK_DOWN_COLLAPSE_STATUS_BAR is enabled after Android 11.
+                let caller = acos_parcel::calling_uid();
+                let targets_12 = self.pms.as_ref().is_none_or(|pms| {
+                    pms.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .packages
+                        .iter()
+                        .find(|package| package.app.uid as u32 == caller)
+                        .is_none_or(|package| package.app.target_sdk > 30)
+                });
+                let permission = if targets_12 {
+                    "android.permission.STATUS_BAR"
+                } else {
+                    "android.permission.EXPAND_STATUS_BAR"
+                };
+                self.enforce_permission(permission, &method.name)?;
                 self.state
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
