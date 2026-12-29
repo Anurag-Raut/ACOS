@@ -5875,9 +5875,11 @@ impl ServiceObject for PmsService {
             "getPackagesForUid" => {
                 let uid = args.first().and_then(Value::as_int).unwrap_or(FIXTURE_UID);
                 let packages = state.packages_for_uid(uid);
-                vec![Value::StringArray(Some(
-                    packages.into_iter().map(Some).collect(),
-                ))]
+                vec![if packages.is_empty() {
+                    Value::StringArray(None)
+                } else {
+                    Value::StringArray(Some(packages.into_iter().map(Some).collect()))
+                }]
             }
             // `checkUidPermission(String permission, int uid) -> int`: the
             // permission answer **for a uid**, which is what the framework's

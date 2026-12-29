@@ -41,7 +41,8 @@ use acos_parcel::{BinderId, BinderKind, FlatObject, Parcel};
 use acos_services::{codes, exception, registry, ServiceError, ServiceHost};
 
 use crate::protocol::{
-    Frame, F_DEATH, F_HELLO, F_IDENTITY, F_REF, F_REP, F_REQ, F_RSP, F_TXN, F_UNREF,
+    Frame, F_DEATH, F_HELLO, F_IDENTITY, F_KILL, F_REF, F_REP, F_REQ, F_RSP, F_TXN,
+    F_UNREF,
     INTERFACE_TRANSACTION,
     PING_TRANSACTION, PROTOCOL_VERSION, REF_RELEASE, RSP_DEAD, SUI_BRIDGE_TRANSACTION, TF_ONE_WAY,
     TF_STATUS_CODE,
@@ -1134,6 +1135,17 @@ impl Peer {
         state.process(tag).map(|p| p.uid).filter(|uid| *uid != 0)
     }
 
+    fn effective_process_uid(&mut self, tag: u32) -> Option<u32> {
+        if let Some(uid) = self.process(tag).and_then(|conn| conn.verified_uid) {
+            if uid != 0 && uid != acos_parcel::UNAUTHENTICATED_UID {
+                return Some(uid);
+            }
+        }
+        self.process_uid(tag)
+            .and_then(|uid| u32::try_from(uid).ok())
+            .filter(|uid| *uid != 0)
+    }
+
     /// BINDERPID: the caller identity a transaction from process `tag` runs
     /// with, i.e. what `Binder.getCallingUid/Pid` must answer inside the host
     /// service that handles it.
@@ -1430,6 +1442,39 @@ impl Peer {
                 out.push((
                     tag,
                     Frame::plain(F_IDENTITY, frame.seq, pid, 0, 0, Vec::new()),
+                ));
+            }
+            F_KILL => {
+                let pid = frame.code as i32;
+                let sig = frame.flags as i32;
+                let caller_uid = self.effective_process_uid(tag);
+                let target_tag = self.conns.iter().enumerate().find_map(|(index, conn)| {
+                    conn.as_ref()
+                        .filter(|conn| conn.connected && conn.pid == pid)
+                        .map(|_| index as u32)
+                });
+                let code = if pid <= 0 || !(0..=64).contains(&sig) {
+                    libc::EINVAL as u32
+                } else if let Some(target_tag) = target_tag {
+                    let target_uid = self.effective_process_uid(target_tag);
+                    if caller_uid.is_none() || target_uid != caller_uid {
+                        libc::EPERM as u32
+                    } else {
+                        let rc = unsafe { libc::kill(pid, sig) };
+                        if rc == 0 {
+                            0
+                        } else {
+                            std::io::Error::last_os_error()
+                                .raw_os_error()
+                                .unwrap_or(libc::EINVAL) as u32
+                        }
+                    }
+                } else {
+                    libc::ESRCH as u32
+                };
+                out.push((
+                    tag,
+                    Frame::plain(F_KILL, frame.seq, code, 0, 0, Vec::new()),
                 ));
             }
             F_UNREF => {
@@ -3941,5 +3986,31 @@ mod strict_identity_tests {
             "strict caller identity must use only verified_uid, not the ATMS fallback"
         );
         assert_eq!(pid, 1234);
+    }
+    #[test]
+    fn f_kill_routes_to_known_same_uid_process_and_reports_errors() {
+        let mut peer = Peer::new();
+        let self_pid = std::process::id() as i32;
+        peer.register_process_with_pid(0, "com.example.a", 1111)
+            .expect("caller");
+        peer.register_process_with_pid(1, "com.example.a", self_pid)
+            .expect("target");
+        peer.conns[0].as_mut().expect("caller").verified_uid = Some(10192);
+        peer.conns[1].as_mut().expect("target").verified_uid = Some(10192);
+
+        let probe = peer.handle_tagged(0, Frame::plain(F_KILL, 7, self_pid as u32, 0, 0, Vec::new()));
+        assert_eq!(probe.len(), 1);
+        assert_eq!((probe[0].0, probe[0].1.ty, probe[0].1.seq), (0, F_KILL, 7));
+        assert_eq!(probe[0].1.code, 0, "signal 0 to a same-uid process succeeds");
+
+        let unknown = peer.handle_tagged(0, Frame::plain(F_KILL, 8, 999999, 0, 0, Vec::new()));
+        assert_eq!(unknown[0].1.code, libc::ESRCH as u32);
+
+        let bad_sig = peer.handle_tagged(0, Frame::plain(F_KILL, 9, self_pid as u32, 99, 0, Vec::new()));
+        assert_eq!(bad_sig[0].1.code, libc::EINVAL as u32);
+
+        peer.conns[1].as_mut().expect("target").verified_uid = Some(10193);
+        let cross_uid = peer.handle_tagged(0, Frame::plain(F_KILL, 10, self_pid as u32, 0, 0, Vec::new()));
+        assert_eq!(cross_uid[0].1.code, libc::EPERM as u32);
     }
 }
