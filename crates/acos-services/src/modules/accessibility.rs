@@ -563,6 +563,7 @@ mod tests {
                 flags: 0,
                 foreground_service_type: 0,
                 meta_data: Vec::new(),
+                attribution_tags: None,
             });
         }
         let method = acos_aidl::lookup("android.view.accessibility.IAccessibilityManager", 5)
@@ -609,6 +610,7 @@ mod tests {
                 flags: 0,
                 foreground_service_type: 0,
                 meta_data: Vec::new(),
+                attribution_tags: None,
             });
         }
         let installed_method =

@@ -1090,6 +1090,7 @@ mod tests {
                 flags: 0,
                 foreground_service_type: 8,
                 meta_data: Vec::new(),
+                attribution_tags: None,
             },
             AppInfo::hello_views_fallback(std::path::Path::new("/data/app/proc-b.apk")),
         )

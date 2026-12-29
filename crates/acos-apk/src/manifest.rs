@@ -413,6 +413,8 @@ pub struct Component {
     /// `android:splitName` or the declaring split APK's `split` attribute.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribution_tags: Option<Vec<String>>,
 }
 
 /// The typed `AndroidManifest.xml` model.
@@ -567,6 +569,7 @@ impl Manifest {
                         "process",
                         "permission",
                         "targetActivity",
+                        "attributionTags",
                     ]
                     .iter()
                     .any(|name| is_ref(child, name))
@@ -1259,6 +1262,9 @@ fn parse_component(
         split_name: attr_string_resolved(node, "splitName", res)
             .filter(|name| !name.is_empty())
             .or_else(|| manifest_split.map(str::to_string)),
+        attribution_tags: attr_string_resolved(node, "attributionTags", res)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.split('|').map(str::to_string).collect()),
     })
 }
 
