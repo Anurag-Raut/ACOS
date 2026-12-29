@@ -386,12 +386,12 @@ impl Classpaths {
 /// The framework overlay version a `framework.jar` carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameworkOverlay {
-    V6,
+    V7,
     Older(u32),
     Missing,
 }
 
-const FRAMEWORK_OVERLAY_V6: &[u8] = b"acos-framework-overlay/v6";
+const FRAMEWORK_OVERLAY_V7: &[u8] = b"acos-framework-overlay/v7";
 const FRAMEWORK_OVERLAY_PREFIX: &[u8] = b"acos-framework-overlay/v";
 const FRAMEWORK_OVERLAY_HELPERS: &[&[u8]] = &[
     b"Landroid/graphics/HardwareBitmapOverlay;",
@@ -416,8 +416,8 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 fn detect_framework_overlay(bytes: &[u8]) -> FrameworkOverlay {
-    if find_subslice(bytes, FRAMEWORK_OVERLAY_V6).is_some() {
-        return FrameworkOverlay::V6;
+    if find_subslice(bytes, FRAMEWORK_OVERLAY_V7).is_some() {
+        return FrameworkOverlay::V7;
     }
     if let Some(position) = find_subslice(bytes, FRAMEWORK_OVERLAY_PREFIX) {
         let rest = &bytes[position + FRAMEWORK_OVERLAY_PREFIX.len()..];
@@ -538,7 +538,7 @@ impl ArtRoot {
         let cached_val = lines.next().unwrap_or("");
         if cached_key == key {
             match cached_val {
-                "6" => return Ok(FrameworkOverlay::V6),
+                "6" => return Ok(FrameworkOverlay::V7),
                 "stock" => return Ok(FrameworkOverlay::Missing),
                 other => {
                     if let Some(version) = other.strip_prefix("old:") {
@@ -552,7 +552,7 @@ impl ArtRoot {
         let bytes = fs::read(&jar)?;
         let value = detect_framework_overlay(&bytes);
         let encoded = match value {
-            FrameworkOverlay::V6 => "6".to_string(),
+            FrameworkOverlay::V7 => "6".to_string(),
             FrameworkOverlay::Older(version) => format!("old:{version}"),
             FrameworkOverlay::Missing => "stock".to_string(),
         };
@@ -573,7 +573,7 @@ impl ArtRoot {
             )));
         }
         match self.framework_overlay()? {
-            FrameworkOverlay::V6 => Ok(()),
+            FrameworkOverlay::V7 => Ok(()),
             FrameworkOverlay::Older(version) => {
                 let label = if version == 0 {
                     "an older framework overlay".to_string()
@@ -581,16 +581,16 @@ impl ArtRoot {
                     format!("framework overlay v{version}")
                 };
                 Err(Error::Layout(format!(
-                    "{} in {} is too old: missing framework overlay v6 (software window surfaces: Bitmap, TextureView, lockHardwareCanvas, RenderNodes, background View.invalidate); \
-                    rebuild the sysroot with tools/fetch/art-sysroot.sh or reinstall ACOS from a v6 sysroot",
+                    "{} in {} is too old: missing framework overlay v7 (software window surfaces: Bitmap, TextureView, lockHardwareCanvas, RenderNodes, background View.invalidate); \
+                    rebuild the sysroot with tools/fetch/art-sysroot.sh or reinstall ACOS from a v7 sysroot",
                     label,
                     jar.display()
                 )))
             }
             FrameworkOverlay::Missing => Err(Error::Layout(format!(
-                "stock framework.jar at {} has no ACOS framework overlay: missing framework overlay v6 \
+                "stock framework.jar at {} has no ACOS framework overlay: missing framework overlay v7 \
                  (software window surfaces: Bitmap, TextureView, lockHardwareCanvas, RenderNodes, background View.invalidate); \
-                 rebuild the sysroot with tools/fetch/art-sysroot.sh or reinstall ACOS from a v6 sysroot",
+                 rebuild the sysroot with tools/fetch/art-sysroot.sh or reinstall ACOS from a v7 sysroot",
                 jar.display()
             ))),
         }
@@ -4782,12 +4782,12 @@ mod tests {
     }
 
     #[test]
-    fn framework_overlay_v6_is_accepted() {
+    fn framework_overlay_v7_is_accepted() {
         let root = overlay_root(
-            "v6",
-            b"dex\0acos-framework-overlay/v6\0Landroid/graphics/HardwareBitmapOverlay;\0",
+            "v7",
+            b"dex\0acos-framework-overlay/v7\0Landroid/graphics/HardwareBitmapOverlay;\0",
         );
-        assert_eq!(root.framework_overlay().unwrap(), FrameworkOverlay::V6);
+        assert_eq!(root.framework_overlay().unwrap(), FrameworkOverlay::V7);
         root.validate_framework_overlay().unwrap();
         fs::remove_file(root.sysroot.join("system/fonts/Roboto-Regular.ttf")).unwrap();
         let error = root
@@ -4812,7 +4812,7 @@ mod tests {
             .expect_err("overlay v5 must be refused");
         let text = error.to_string();
         assert!(text.contains("v5"), "got {text}");
-        assert!(text.contains("v6"), "got {text}");
+        assert!(text.contains("v7"), "got {text}");
         let _ = fs::remove_dir_all(&older.repo_root);
 
         let stock = overlay_root("stock", b"dex\0android/app/Activity;\0");
@@ -4825,7 +4825,7 @@ mod tests {
             .expect_err("stock framework.jar must be refused");
         let text = error.to_string();
         assert!(text.contains("stock framework.jar"), "got {text}");
-        assert!(text.contains("v6"), "got {text}");
+        assert!(text.contains("v7"), "got {text}");
         let _ = fs::remove_dir_all(&stock.repo_root);
     }
 

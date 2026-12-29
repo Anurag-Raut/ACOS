@@ -454,10 +454,8 @@ log "BOOTCLASSPATH: $(wc -l <"$OUT/BOOTCLASSPATH") jars (missing: $(grep -c . "$
 # ---------------------------------------------------------------------------
 build_boot_image() {
     local bin="${CARGO_TARGET_DIR:-$ROOT/target}/debug/acos-art"
-    if [ ! -x "$bin" ]; then
-        log "building the acos-art launcher"
-        ( cd "$ROOT" && cargo build -q -p acos-art ) || die "cargo build -p acos-art failed"
-    fi
+    log "building the acos-art launcher"
+    ( cd "$ROOT" && cargo build -q -p acos-art ) || die "cargo build -p acos-art failed"
     log "building the AOT boot image with dex2oat64 (this takes a few seconds)"
     ACOS_ART_SYSROOT="$OUT" ACOS_ART_DATA="$ROOT/.cache/art/data" \
         "$bin" build-image --out "$OUT/bootimg" --force 2>&1 | sed 's/^/    /'

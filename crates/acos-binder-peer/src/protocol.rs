@@ -64,20 +64,9 @@ pub const F_DEATH: u32 = 7;
 /// Driver -> peer: the guest dropped its last reference to a host node.
 /// `target` is the peer node id of the host binder.
 pub const F_UNREF: u32 = 8;
-/// Driver -> peer identity query, and the peer's reply (v6).
-///
-/// The driver asks once after `F_HELLO`; the peer answers on the same
-/// connection with `code` set to the host-visible pid it read from
-/// `SO_PEERCRED` (and `seq` echoed). Every guest process lives in its own PID
-/// namespace, so the namespace-local `getpid()` is the same small number in
-/// every process. The host pid is the one the system side records
-/// (`ProcessRecord.pid`) and that `Binder.getCallingPid()`/`Process.myPid()`
-/// must agree on for permission and `AttributionSource` checks. `0` means the
-/// peer has no socket identity for this connection (a test peer).
-pub const F_IDENTITY: u32 = 9;
 /// Driver -> peer process signal request, and the peer's reply (v7).
 ///
-/// `code` is the target's host-visible pid, `flags` the signal number. The
+/// `code` is the pid of the target in its own PID namespace, `flags` the signal number. The
 /// peer answers with the request's `seq` and `code` = `0` on success or the
 /// positive errno. Each guest process runs in its own PID namespace, so a
 /// cross-process `kill` cannot resolve the target namespace-local pid and must
@@ -87,8 +76,7 @@ pub const F_KILL: u32 = 10;
 /// The wire protocol this build speaks. Bump it for every change to the frame
 /// meanings (v2: `F_HELLO` + `F_REF`; v3: the hello also names the process tag,
 /// `F_DEATH` exists; v4: the header's last 8 bytes carry the sender's pid and
-/// euid instead of being reserved; v5: `F_UNREF` exists; v6: `F_IDENTITY`
-/// lets the driver learn its host-visible pid; v7: `F_KILL` lets a guest
+/// euid instead of being reserved; v5: `F_UNREF` exists; v7: `F_KILL` lets a guest
 /// signal another process in the session).
 ///
 /// v4 is the BINDERPID change. The 8 bytes were `reserved` (zero) through v3,

@@ -1727,7 +1727,7 @@ fn build_secondary_spec(
         target_sdk: facts.as_ref().map_or(34, |state| state.app().target_sdk),
         app_flags: facts
             .as_ref()
-            .map(|state| ((state.app().flags & !(1 << 29)) | (1 << 23)) as i64)
+            .map(|state| ((state.app().flags & !(1 << 29)) | (1 << 23)) as u32 as i64)
             .unwrap_or(-1),
         config_changes: launcher
             .as_ref()
@@ -3782,6 +3782,17 @@ pub(crate) fn launch_session(
                 PACKAGE_INSTALLER_PRIVILEGED_PERMISSIONS,
             );
         }
+        let settings_attached = module_specs.iter().any(|spec| {
+            spec.id == acos_services::modules::settings::MODULE_ID
+                && spec.profile == acos_services::module::Profile::Real
+        });
+        if settings_attached {
+            host.mark_privileged_system_package(
+                acos_services::modules::settings::SETTINGS_PACKAGE,
+                &["android.permission.WRITE_SECURE_SETTINGS"],
+            )
+            .map_err(|e| Error::Layout(format!("system Settings package: {e}")))?;
+        }
         host.configure_package_installer(
             acos_services::package_installer::PackageInstallerConfig {
                 stage_root: app_stage.clone(),
@@ -4312,7 +4323,7 @@ pub(crate) fn launch_session(
     const FLAG_HARDWARE_ACCELERATED: i32 = 1 << 29;
     let mut app_flags = installed
         .as_ref()
-        .map(|state| ((state.app().flags & !FLAG_HARDWARE_ACCELERATED) | FLAG_INSTALLED) as i64)
+        .map(|state| ((state.app().flags & !FLAG_HARDWARE_ACCELERATED) | FLAG_INSTALLED) as u32 as i64)
         .unwrap_or(-1);
     // Diagnostic seam (W31): `ACOSLAUNCH_APP_FLAGS=0x…` (or decimal) lets a run
     // prove a *future* manifest derivation end to end before the host PMS owns
@@ -15863,21 +15874,14 @@ fn dalvik_pid_under(root: i32) -> Option<u32> {
     }
     let mut queue = std::collections::VecDeque::from([root as u32]);
     while let Some(pid) = queue.pop_front() {
-        let is_sandbox = std::fs::read_link(format!("/proc/{pid}/exe"))
-            .is_ok_and(|exe| exe.file_name().is_some_and(|name| name == "bwrap"));
-        let command = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-        let first = command.split(|b| *b == 0).next().unwrap_or_default();
-        let first = String::from_utf8_lossy(first);
-        let exe_name = std::path::Path::new(first.as_ref())
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("");
-        if !is_sandbox
-            && matches!(
-                exe_name,
-                "dalvikvm64" | "dalvikvm" | "app_process64" | "app_process"
-            )
-        {
+        // Match the executable: the guest writes the app's process name over
+        // its command line.
+        let is_guest = std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| {
+            exe.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+                matches!(name, "dalvikvm64" | "dalvikvm" | "app_process64" | "app_process")
+            })
+        });
+        if is_guest {
             return Some(pid);
         }
         queue.extend(children.remove(&pid).unwrap_or_default());
@@ -21010,9 +21014,6 @@ fn service_request(
                 serde_json::json!({ "package": package })
             })
         }
-        "shell_kill_all" => Ok(serde_json::json!({ "killed": 0 })),
-        "shell_memory_factor" | "shell_memory_factor_reset" => Ok(serde_json::json!({})),
-        "shell_memory_factor_show" => Ok(serde_json::json!({ "factor": "<UNKNOWN>" })),
         "shell_foreground_state" => {
             let Some(atms) = peer.host_mut().atms() else {
                 return serde_json::json!({

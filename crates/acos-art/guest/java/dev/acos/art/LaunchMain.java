@@ -908,11 +908,10 @@ public final class LaunchMain {
         int runtime = initAndroidRuntime(sPkg);
         if (runtime < 0) throw new IllegalStateException("initAndroidRuntime -> " + runtime);
         System.out.println("ACOSLAUNCH MARK android-runtime ready rc=" + runtime);
-        try {
+        // The zygote keeps only the process of a debuggable app dumpable.
+        if ((sAppFlags & ApplicationInfo.FLAG_DEBUGGABLE) == 0) {
             android.system.Os.prctl(
                     android.system.OsConstants.PR_SET_DUMPABLE, 0, 0, 0, 0);
-        } catch (Throwable t) {
-            System.out.println("ACOSLAUNCH WARN set-dumpable failed " + unwrap(t));
         }
         if ("1".equals(System.getenv("ACOSLAUNCH_WAIT_FOR_DEBUGGER"))) {
             System.out.println("ACOSLAUNCH MARK wait-for-debugger");
@@ -8076,8 +8075,8 @@ public final class LaunchMain {
                 + sInstrumentation + ")"
                 // W31: the flags the framework was given for this app, and where
                 // they came from (manifest-derived vs the historical default).
-                + "\napp_flags=0x" + Integer.toHexString(sAppFlags >= 0 ? sAppFlags : (0x4 | 0x800000))
-                + "\napp_flags_source=" + (sAppFlags >= 0 ? sAppFlagsSource : "default")
+                + "\napp_flags=0x" + Integer.toHexString(sAppFlags != -1 ? sAppFlags : (0x4 | 0x800000))
+                + "\napp_flags_source=" + (sAppFlags != -1 ? sAppFlagsSource : "default")
                 + "\nsourceDir=" + sApk
                 + uidFacts((android.content.Context) get(app, "mBase")) + "\n";
         write(new File(sOut, "application-created.marker"), marker);
@@ -9205,7 +9204,7 @@ public final class LaunchMain {
         // for the software `ViewRootImpl` path is the only drawing route a
         // surface-less ACOS window can serve at all (P4b.md §4); the host clears
         // the bit the manifest asks for and the guest never re-adds it.
-        if (sAppFlags >= 0) {
+        if (sAppFlags != -1) {
             ai.flags = sAppFlags;
         } else {
             // FLAG_HAS_CODE(0x4) | FLAG_INSTALLED(0x800000)
@@ -9213,7 +9212,7 @@ public final class LaunchMain {
         }
         System.out.println("ACOSLAUNCH MARK app-flags flags=0x"
                 + Integer.toHexString(ai.flags)
-                + " source=" + (sAppFlags >= 0 ? sAppFlagsSource : "default"));
+                + " source=" + (sAppFlags != -1 ? sAppFlagsSource : "default"));
         System.out.flush();
         // No `FLAG_HARDWARE_ACCELERATED`: the platform default for an app that
         // does not ask for it is the software ViewRootImpl path, which is the

@@ -194,6 +194,7 @@ public class ProcAActivity extends Activity {
         Log.i(TAG, "ACOSPROBE a ready pkg=" + getPackageName()
                 + " pid=" + android.os.Process.myPid());
         probeIdentity();
+        Log.i(TAG, "ACOSPROBE a pid-view " + pidView(this));
         status.setText("A ready");
         if (u4Mode) {
             logOrientation("create");
@@ -415,5 +416,32 @@ public class ProcAActivity extends Activity {
         }
         super.onDestroy();
         Log.i(TAG, "onDestroy");
+    }
+
+    /** An app finds its own process name through /proc or the activity manager. */
+    private static String pidView(android.content.Context context) {
+        int pid = Process.myPid();
+        String cmdline;
+        try (java.io.BufferedReader r = new java.io.BufferedReader(
+                new java.io.FileReader("/proc/" + pid + "/cmdline"))) {
+            cmdline = r.readLine();
+            int end = cmdline.indexOf('\0');
+            if (end >= 0) cmdline = cmdline.substring(0, end);
+        } catch (Throwable t) {
+            cmdline = "EX:" + t.getClass().getSimpleName();
+        }
+        String listed = "none";
+        try {
+            android.app.ActivityManager am =
+                    context.getSystemService(android.app.ActivityManager.class);
+            for (android.app.ActivityManager.RunningAppProcessInfo info
+                    : am.getRunningAppProcesses()) {
+                if (info.pid == pid) listed = info.processName;
+            }
+        } catch (Throwable t) {
+            listed = "EX:" + t.getClass().getSimpleName();
+        }
+        return "main-tid=" + (Process.myTid() == pid) + " cmdline=" + cmdline
+                + " listed=" + listed;
     }
 }

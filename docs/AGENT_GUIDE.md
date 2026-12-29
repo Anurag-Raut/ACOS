@@ -2894,7 +2894,8 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   Known differences from a phone:
   * An app-owned `new Canvas(bitmap)` still throws on `drawRenderNode`, as on a phone.
   * In a window without a trigger, the shadow of a raised view and the overscroll
-    stretch are not drawn.
+    stretch are not drawn. The state of the stretch (`EdgeEffect.getDistance()`)
+    is the same as on a phone.
   * Force dark is not applied.
   * `Canvas.drawMesh`, and `Canvas.drawPicture` with a picture that holds a
     `RenderNode`, throw the stock exception of the software canvas in a window

@@ -610,8 +610,6 @@ pub fn install_with_handles_and_insets(
     host.set_thermal_state(Some(Arc::clone(&thermal)));
     let time_detector = Arc::new(Mutex::new(crate::time_detector::TimeDetectorState::new()));
     host.set_time_detector_state(Some(Arc::clone(&time_detector)));
-    let device_config = Arc::new(Mutex::new(crate::time_detector::DeviceConfigState::default()));
-    host.set_device_config_state(Some(Arc::clone(&device_config)));
     let alarm = Arc::new(Mutex::new(crate::alarm_manager::AlarmState::new()));
     let notification_for_atms = Arc::clone(&notification);
     {
@@ -902,11 +900,13 @@ pub fn install_with_handles_and_insets(
     let contentservice = Arc::clone(&settings);
     let content_shared = Arc::clone(&shared);
     let content_pms = Arc::clone(&pms_shared);
+    let content_permissions = Arc::clone(&permissions);
     host.register("content", "android.content.IContentService", move |_w| {
         Box::new(
             crate::provider::ContentServiceService::new(Arc::clone(&contentservice))
                 .with_shared_storage(Arc::clone(&content_shared))
-                .with_pms(Arc::clone(&content_pms)),
+                .with_pms(Arc::clone(&content_pms))
+                .with_permissions(Arc::clone(&content_permissions)),
         ) as Box<dyn ServiceObject>
     });
     let input_dispatch = Arc::clone(input_host.state());
@@ -1131,11 +1131,13 @@ pub fn install_with_handles_and_insets(
     // handle the dispatcher routes. Record the binder for the runtime AMS
     // bridge, which materialises the `ContentProviderHolder` reply.
     let settings_provider = Arc::clone(&settings);
+    let settings_atms = Arc::clone(&atms);
     let settings_binder =
         host.register("settings", "android.content.IContentProvider", move |_w| {
-            Box::new(crate::provider::ProviderService::new(Arc::clone(
-                &settings_provider,
-            ))) as Box<dyn ServiceObject>
+            Box::new(
+                crate::provider::ProviderService::new(Arc::clone(&settings_provider))
+                    .with_atms(Arc::clone(&settings_atms)),
+            ) as Box<dyn ServiceObject>
         });
     crate::provider::set_settings_provider_binder(settings_binder.0);
     // The `ContentProviderConnection` token a `getContentProvider` holder

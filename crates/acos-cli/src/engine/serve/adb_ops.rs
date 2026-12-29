@@ -263,18 +263,14 @@ fn dalvik_pid(root: u32) -> Option<u32> {
     }
     let mut queue = std::collections::VecDeque::from([root]);
     while let Some(pid) = queue.pop_front() {
-        let is_sandbox = std::fs::read_link(format!("/proc/{pid}/exe"))
-            .is_ok_and(|exe| exe.file_name().is_some_and(|name| name == "bwrap"));
-        // Match the executable, not the whole command line: a relay proxy's
-        // argv contains the bwrap command and `dalvikvm64`, but is not the guest.
-        let command = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-        let first = command.split(|b| *b == 0).next().unwrap_or_default();
-        let first = String::from_utf8_lossy(first);
-        let exe_name = std::path::Path::new(first.as_ref())
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("");
-        if !is_sandbox && matches!(exe_name, "dalvikvm64" | "dalvikvm" | "app_process64" | "app_process") {
+        // Match the executable: the guest writes the app's process name over
+        // its command line.
+        let is_guest = std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| {
+            exe.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+                matches!(name, "dalvikvm64" | "dalvikvm" | "app_process64" | "app_process")
+            })
+        });
+        if is_guest {
             return Some(pid);
         }
         queue.extend(children.remove(&pid).unwrap_or_default());

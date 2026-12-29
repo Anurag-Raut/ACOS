@@ -966,13 +966,68 @@ impl core::fmt::Debug for SettingsState {
 /// `IContentProvider` handler for `settings`.
 pub struct ProviderService {
     state: Arc<Mutex<SettingsState>>,
+    atms: Option<Arc<Mutex<crate::atms::AtmsState>>>,
 }
 
 impl ProviderService {
     /// Wrap shared settings state.
     #[must_use]
     pub fn new(state: Arc<Mutex<SettingsState>>) -> Self {
-        Self { state }
+        Self { state, atms: None }
+    }
+
+    /// Check the permissions of a caller that writes a setting.
+    #[must_use]
+    pub fn with_atms(mut self, atms: Arc<Mutex<crate::atms::AtmsState>>) -> Self {
+        self.atms = Some(atms);
+        self
+    }
+
+    /// The write checks of `SettingsProvider.call` and `DeviceConfig`.
+    fn enforce_write(&self, method: &str) -> Result<()> {
+        const OP_WRITE_SETTINGS: i32 = 23;
+        let Some((verb, table)) = method.rsplit_once('_') else {
+            return Ok(());
+        };
+        let uid = acos_parcel::calling_uid();
+        let Some(atms) = &self.atms else {
+            return Ok(());
+        };
+        if verb.starts_with("GET")
+            || verb.starts_with("LIST")
+            || matches!(uid % 100_000, 0 | crate::permissions::SYSTEM_UID)
+        {
+            return Ok(());
+        }
+        let state = atms.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let holds = |permission: &str| {
+            state.check_permission_for_uid(permission, i32::try_from(uid).unwrap_or(-1)) == 0
+        };
+        let denied = |message: String| {
+            Err(ServiceError::android(crate::exception::EX_SECURITY, message))
+        };
+        match table {
+            "config" if !holds("android.permission.WRITE_DEVICE_CONFIG") => denied(
+                "Permission denial to mutate flag, must have root, WRITE_DEVICE_CONFIG, or \
+                 WRITE_ALLOWLISTED_DEVICE_CONFIG"
+                    .into(),
+            ),
+            "secure" | "global" if !holds("android.permission.WRITE_SECURE_SETTINGS") => denied(
+                "Permission denial: writing to settings requires:\
+                 android.permission.WRITE_SECURE_SETTINGS"
+                    .into(),
+            ),
+            "system" if !holds("android.permission.WRITE_SECURE_SETTINGS") => {
+                let package = state.ams.package_for_uid(uid).unwrap_or_default();
+                if state.ams.receiver_allowed_app_op(OP_WRITE_SETTINGS, uid, &package) {
+                    return Ok(());
+                }
+                denied(format!(
+                    "{package} was not granted  this permission: android.permission.WRITE_SETTINGS."
+                ))
+            }
+            _ => Ok(()),
+        }
     }
 }
 impl ServiceObject for ProviderService {
@@ -990,6 +1045,7 @@ impl ServiceObject for ProviderService {
                 let provider_method = args.get(2).and_then(Value::as_str).unwrap_or_default();
                 let arg = args.get(3).and_then(Value::as_str).unwrap_or_default();
                 let extras = args.get(4).and_then(Value::as_bundle);
+                self.enforce_write(provider_method)?;
                 let mut state = self.state.lock().unwrap();
                 let bundle = state.call(provider_method, arg, extras)?;
                 vec![Value::Bundle(Some(bundle))]
@@ -1401,6 +1457,8 @@ pub struct ContentServiceService {
     syncable: BTreeMap<(String, String, String), i32>,
     sync_auto: BTreeMap<(String, String, String), bool>,
     pms: Option<Arc<Mutex<crate::pms::PmsState>>>,
+    permissions: Option<Arc<Mutex<crate::permissions::PermissionStore>>>,
+    cache: BTreeMap<(String, String), Bundle>,
 }
 
 impl ContentServiceService {
@@ -1416,6 +1474,8 @@ impl ContentServiceService {
             syncable: BTreeMap::new(),
             sync_auto: BTreeMap::new(),
             pms: None,
+            permissions: None,
+            cache: BTreeMap::new(),
         }
     }
 
@@ -1434,6 +1494,41 @@ impl ContentServiceService {
     pub fn with_pms(mut self, pms: Arc<Mutex<crate::pms::PmsState>>) -> Self {
         self.pms = Some(pms);
         self
+    }
+
+    /// Check `CACHE_CONTENT` of the callers that use the content cache.
+    #[must_use]
+    pub fn with_permissions(
+        mut self,
+        permissions: Arc<Mutex<crate::permissions::PermissionStore>>,
+    ) -> Self {
+        self.permissions = Some(permissions);
+        self
+    }
+
+    fn cache_key(&self, args: &[Value]) -> Result<(String, String)> {
+        const CACHE_CONTENT: &str = "android.permission.CACHE_CONTENT";
+        let uid = acos_parcel::calling_uid();
+        let allowed = self.permissions.as_ref().is_some_and(|permissions| {
+            permissions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .check_uid_permission(uid, CACHE_CONTENT)
+                == crate::permissions::PERMISSION_GRANTED
+        });
+        if !allowed {
+            return Err(ServiceError::android(
+                crate::exception::EX_SECURITY,
+                format!("ContentService: Neither user {uid} nor current process has {CACHE_CONTENT}."),
+            ));
+        }
+        let package = args.first().and_then(Value::as_str).unwrap_or_default();
+        let uri = args
+            .get(1)
+            .and_then(Value::as_parcelable)
+            .and_then(crate::cursor::uri_string)
+            .unwrap_or_default();
+        Ok((package.to_string(), uri))
     }
 }
 
@@ -1515,6 +1610,8 @@ impl ServiceObject for ContentServiceService {
                 let self_notify = args.get(2).and_then(Value::as_bool).unwrap_or(false);
                 let flags = args.get(3).and_then(Value::as_int).unwrap_or(0);
                 let user = args.get(4).and_then(Value::as_int).unwrap_or(0);
+                self.cache
+                    .retain(|(_, key), _| !uris.iter().any(|uri| key.starts_with(uri.as_str())));
                 if !uris.is_empty() {
                     let state = self
                         .state
@@ -1530,6 +1627,22 @@ impl ServiceObject for ContentServiceService {
                     ));
                 }
                 Vec::new()
+            }
+            "putCache" => {
+                let key = self.cache_key(args)?;
+                match args.get(2).and_then(Value::as_bundle) {
+                    Some(value) => {
+                        self.cache.insert(key, value.clone());
+                    }
+                    None => {
+                        self.cache.remove(&key);
+                    }
+                }
+                Vec::new()
+            }
+            "getCache" => {
+                let key = self.cache_key(args)?;
+                vec![Value::Bundle(self.cache.get(&key).cloned())]
             }
             "setMasterSyncAutomatically" | "setMasterSyncAutomaticallyAsUser" => {
                 self.master_sync = args.first().and_then(Value::as_bool).unwrap_or(false);

@@ -301,6 +301,7 @@ fn get_services_reports_caller_scoped_running_services() {
         state.processes.push(ProcessRecord {
             tag: 0,
             pid: 4101,
+            guest_pid: 4101,
             uid: 10_123,
             package_name: "com.example.own".into(),
             process_name: "com.example.own".into(),
@@ -313,6 +314,7 @@ fn get_services_reports_caller_scoped_running_services() {
         state.processes.push(ProcessRecord {
             tag: 7,
             pid: 4202,
+            guest_pid: 4202,
             uid: 10_456,
             package_name: "com.example.other".into(),
             process_name: "com.example.other".into(),

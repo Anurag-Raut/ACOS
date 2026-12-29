@@ -875,6 +875,9 @@ pub struct ProcessRecord {
     /// placeholder is indistinguishable from a real pid to every caller of
     /// `Binder.getCallingPid()`.
     pub pid: i32,
+    /// The pid in the PID namespace of the process: what `Process.myPid()`
+    /// answers there. The two pids are equal without a nested namespace.
+    pub guest_pid: i32,
     /// uid.
     pub uid: i32,
     /// Package name.
@@ -1755,6 +1758,7 @@ impl AtmsState {
         if let Some(existing) = self.process_mut(tag) {
             if pid != 0 {
                 existing.pid = pid;
+                existing.guest_pid = pid;
             }
             if uid != 0 && existing.uid == 0 {
                 existing.uid = uid;
@@ -1775,6 +1779,7 @@ impl AtmsState {
         self.processes.push(ProcessRecord {
             tag,
             pid,
+            guest_pid: pid,
             uid,
             package_name: package.to_string(),
             process_name,
@@ -2060,7 +2065,7 @@ impl AtmsState {
             class,
             vec![
                 Value::Str(Some(package.clone())),
-                Value::Int(process.pid),
+                Value::Int(process.guest_pid),
                 Value::Int(process.uid),
                 Value::StringArray(Some(vec![Some(package)])),
                 Value::StringArray(None),
@@ -2183,7 +2188,7 @@ impl AtmsState {
                         .iter()
                         .find(|process| process.package_name == item.package)
                 });
-            let pid = process.map_or(0, |process| process.pid);
+            let pid = process.map_or(0, |process| process.guest_pid);
             let now = crate::misc::A11yState::uptime_ms();
             let flags = i32::from(item.started) | (i32::from(item.foreground) << 1);
             let component = Parcelable::ordered(
@@ -2340,6 +2345,7 @@ impl AtmsState {
             // `process_started` fills it in when the guest's connection names
             // its credential.
             pid: 0,
+            guest_pid: 0,
             // UID: likewise unknown, never another app's uid. AOSP's
             // `ProcessRecord.uid` is the package's; the peer's handshake
             // (`Peer::record_process_started` -> `process_started`) is what
@@ -8774,6 +8780,14 @@ impl AtmsService {
         }
     }
 
+    pub fn note_guest_pid(&mut self, tag: u32, guest_pid: i32) {
+        if let Ok(mut state) = self.state.lock() {
+            if let Some(process) = state.process_mut(tag) {
+                process.guest_pid = guest_pid;
+            }
+        }
+    }
+
     pub fn note_process_started(&mut self, tag: u32, package: &str, uid: i32, pid: i32) {
         let Ok(mut state) = self.state.lock() else {
             return;
@@ -10225,6 +10239,10 @@ impl AtmsService {
                 );
                 Vec::new()
             }
+            // `process_died` removes the providers of a dead process, so a report
+            // from a client has nothing to add. Android ignores a report about a
+            // live provider too.
+            (AtmsInterface::ActivityManager, "unstableProviderDied") => Vec::new(),
             (AtmsInterface::ActivityManager, "refContentProvider") => {
                 // `refContentProvider(IBinder connection, int stable, int
                 // unstable)`: the framework asserts on a `false` reply.
@@ -11355,7 +11373,13 @@ impl AtmsService {
                         .get(1)
                         .and_then(crate::ams::intent_from_value)
                         .and_then(|intent| state.ams.manifests.find_service(&intent));
-                    component.and_then(|component| {
+                    // `getAppStartModeLOSP` allows the start for a caller that is
+                    // not in the background.
+                    const PROCESS_STATE_TRANSIENT_BACKGROUND: i32 = 8;
+                    let caller_in_background = caller_tag.and_then(|tag| state.process(tag)).is_none_or(|caller| {
+                        state.process_proc_state(caller).0 >= PROCESS_STATE_TRANSIENT_BACKGROUND
+                    });
+                    component.filter(|_| caller_in_background).and_then(|component| {
                         let key = format!("{}/{}", component.package, component.class);
                         let already_started = state
                             .ams

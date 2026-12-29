@@ -5,32 +5,22 @@
 # (`research/service-layer/services.tsv`, `svc.autofill`): **ACOS has no autofill
 # provider, and the service says so** — it never fabricates a session.
 #
-# The honest chain, measured against the image's framework dex
-# (`framework/classes3.dex`, `framework/classes4.dex`):
+# The honest chain:
 #
-#   1. `PackageManager.FEATURE_AUTOFILL` (`"android.software.autofill"`) is not
-#      reported by ACOS, and on a real platform that is precisely the "the
-#      platform has no autofill support" answer. `AutofillManager.hasAutofillFeature()`
-#      therefore short-circuits: `isEnabled()`, `notifyViewEntered()` and
-#      `requestAutofill()` return without a transaction, which is *why* the app's
-#      `enabled` answer costs ~0 ms (a 15000 ms `SyncResultReceiver` timeout would
-#      mean the client asked and nobody answered).
-#   2. `hasEnabledAutofillServices()` still asks the service
-#      (`IAutoFillManager.isServiceEnabled` → `SyncResultReceiver`) and reads
-#      `false`: no provider is enabled.
+#   1. `PackageManager.FEATURE_AUTOFILL` is reported, as the API 34 emulator does:
+#      the platform has autofill support.
+#   2. `isEnabled()` and `hasEnabledAutofillServices()` ask the service and read
+#      `false`: no provider is enabled. A 15000 ms `SyncResultReceiver` timeout
+#      would mean the client asked and nobody answered.
 #   3. `requestAutofill(field)` is the user's "Autofill" menu entry; with no
-#      provider nothing fills, so the field keeps the app's own text. That is the
-#      expected outcome, not a missing feature: a fill would need an autofill
-#      service, which is the `media.session`-class module work, not this service.
+#      provider nothing fills, so the field keeps the app's own text.
 #
-# The service-side wire shape (the `IResultReceiver.send(resultCode, Bundle)`
-# answer every `oneway` method here carries, with `SyncResultReceiver.bundleFor`'s
-# `EXTRA` key) is pinned by `crates/acos-services/tests/autofill_wire.rs`, because
-# the app cannot reach it while the platform feature is off.
+# The service-side wire shape is pinned by
+# `crates/acos-services/tests/autofill_wire.rs`.
 version: 1
 name: modfill-autofill
 description: >-
-  AutofillManager on ART with core's disabled IAutoFillManager: no
+  AutofillManager on ART with core's disabled IAutoFillManager: the
   android.software.autofill feature, isEnabled() false without a stall,
   hasEnabledAutofillServices() false, and requestAutofill() leaves the field as
   the app typed it (no provider, no fabricated fill).
@@ -60,13 +50,12 @@ steps:
   - tap:
       selector: {text: {exact: "Request"}}
   - wait_for:
-      selector: {text: {contains: "AUTOFILL feature=false"}}
+      selector: {text: {contains: "AUTOFILL feature=true"}}
       timeout_ms: 20000
   - wait_for:
       selector: {text: {contains: "AUTOFILL manager=present"}}
       timeout_ms: 20000
-  # `enabled=false` *and* `took_ms` small: the client answered itself (no
-  # autofill feature), it did not wait on a service that never replied.
+  # `took_ms` small: the service replied, the client did not run into its timeout.
   - wait_for:
       selector: {text: {regex: "AUTOFILL enabled=false took_ms=[0-9]{1,4}"}}
       timeout_ms: 20000
@@ -90,7 +79,7 @@ steps:
       since_previous_step: false
       ordered: true
       patterns:
-        - "AUTOFILL feature=false"
+        - "AUTOFILL feature=true"
         - "AUTOFILL enabled=false"
         - "AUTOFILL services=false"
         - "AUTOFILL request=ok"

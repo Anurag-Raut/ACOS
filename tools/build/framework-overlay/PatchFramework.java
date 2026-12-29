@@ -3,10 +3,14 @@ import com.android.tools.smali.dexlib2.Opcode;
 import com.android.tools.smali.dexlib2.Opcodes;
 import com.android.tools.smali.dexlib2.builder.MethodImplementationBuilder;
 import com.android.tools.smali.dexlib2.builder.MutableMethodImplementation;
+import com.android.tools.smali.dexlib2.builder.BuilderInstruction;
+import com.android.tools.smali.dexlib2.builder.Label;
+import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction10t;
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction10x;
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction11n;
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction11x;
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction22c;
+import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction22t;
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction35c;
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction3rc;
 import com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile;
@@ -22,6 +26,7 @@ import com.android.tools.smali.dexlib2.iface.instruction.NarrowLiteralInstructio
 import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction;
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction;
 import com.android.tools.smali.dexlib2.iface.instruction.RegisterRangeInstruction;
+import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction;
 import com.android.tools.smali.dexlib2.iface.reference.FieldReference;
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference;
 import com.android.tools.smali.dexlib2.iface.reference.Reference;
@@ -53,6 +58,11 @@ public final class PatchFramework {
     private static final String RENDER_EFFECT = "Landroid/graphics/RenderEffect;";
     private static final String SIZED_EFFECT = "Landroid/graphics/RenderEffectOverlay;";
     private static final String CANVAS = "Landroid/graphics/Canvas;";
+    private static final String ANIMATOR_UI =
+            "Landroid/graphics/drawable/AnimatedVectorDrawable$VectorDrawableAnimatorUI;";
+    private static final String ANIMATOR_HELPER =
+            "Landroid/graphics/drawable/AnimatorNextFrame;";
+    private static final String EDGE_EFFECT = "Landroid/widget/EdgeEffect;";
     private static final String RENDER_NODE = "Landroid/graphics/RenderNode;";
     private static final String VIEW = "Landroid/view/View;";
     private static final String OBJECT = "Ljava/lang/Object;";
@@ -189,6 +199,7 @@ public final class PatchFramework {
     private static final Map<String, Object[]> REPLAY_CLASSES = new HashMap<>();
     static {
         REPLAY_CLASSES.put(CANVAS, new Object[] {"canvas", 1});
+        REPLAY_CLASSES.put(EDGE_EFFECT, new Object[] {"edgeeffect", 1});
         REPLAY_CLASSES.put(RENDER_NODE, new Object[] {"rendernode", 3});
         REPLAY_CLASSES.put(RENDER_EFFECT, new Object[] {"rendereffect", 6});
         REPLAY_CLASSES.put(VIEW, new Object[] {"view", 3});
@@ -202,6 +213,7 @@ public final class PatchFramework {
         REPLAY_CLASSES.put(
                 "Landroid/graphics/drawable/AnimatedVectorDrawable$VectorDrawableAnimatorRT;",
                 new Object[] {"animatedvector-rt", 1});
+        REPLAY_CLASSES.put(ANIMATOR_UI, new Object[] {"animatedvector-ui", 1});
     }
 
     /** The patch of {@code m} for {@code RenderNodeOverlay}, on top of {@code body}, or null. */
@@ -214,6 +226,12 @@ public final class PatchFramework {
                     replayHelper("drawRenderNode", "V", CANVAS, RENDER_NODE)));
             b.addInstruction(new BuilderInstruction10x(Opcode.RETURN_VOID));
             return b.getMethodImplementation();
+        }
+        if (cls.equals(ANIMATOR_UI)) {
+            return matches(m, "onDraw", Arrays.asList(CANVAS), "V") ? animateOnNextFrame() : null;
+        }
+        if (cls.equals(EDGE_EFFECT)) {
+            return matches(m, "draw", Arrays.asList(CANVAS), "Z") ? keepStretch(body) : null;
         }
         if (cls.equals(RENDER_NODE)) {
             if (name.equals("setRenderEffect")) {
@@ -256,6 +274,76 @@ public final class PatchFramework {
         }
         if (cls.equals(TEXTURE_VIEW) && !name.equals("draw")) return null;
         return withoutRenderThread(body);
+    }
+
+    /**
+     * The stock {@code draw} ends a stretch on a canvas that cannot show it, so
+     * {@code getDistance()} is 0 in a software window and a scroll view does not
+     * react to the pull. Keep the state and run the release animation instead.
+     */
+    private static MethodImplementation keepStretch(MethodImplementation original) {
+        final int typeStretch = 1;
+        final int stateRecede = 3;
+        MutableMethodImplementation impl = new MutableMethodImplementation(original);
+        List<? extends Instruction> code = impl.getInstructions();
+        int behavior = -1;
+        for (int i = 0; i + 2 < code.size(); i++) {
+            MethodReference called = calledMethod(code.get(i));
+            if (called != null && called.getName().equals("getCurrentEdgeEffectBehavior")) {
+                behavior = ((OneRegisterInstruction) code.get(i + 1)).getRegisterA();
+            }
+            if (behavior < 0 || !writes(code.get(i), "mState")
+                    || !writes(code.get(i + 1), "mDistance")
+                        && !writes(code.get(i + 2), "mDistance")) {
+                continue;
+            }
+            int end = i;
+            while (!writes(code.get(end), "mVelocity")) end++;
+            int self = ((TwoRegisterInstruction) code.get(i)).getRegisterB();
+            Label reset = impl.newLabelForIndex(i);
+            Label done = impl.newLabelForIndex(end + 1);
+            int value = 8;
+            int expected = 9;
+            List<BuilderInstruction> added = Arrays.asList(
+                    new BuilderInstruction11n(Opcode.CONST_4, expected, typeStretch),
+                    new BuilderInstruction22t(Opcode.IF_NE, behavior, expected, reset),
+                    new BuilderInstruction22c(Opcode.IGET, value, self,
+                            new ImmutableFieldReference(EDGE_EFFECT, "mState", "I")),
+                    new BuilderInstruction11n(Opcode.CONST_4, expected, stateRecede),
+                    new BuilderInstruction22t(Opcode.IF_NE, value, expected, done),
+                    new BuilderInstruction35c(Opcode.INVOKE_DIRECT, 1, self, 0, 0, 0, 0,
+                            new ImmutableMethodReference(EDGE_EFFECT, "updateSpring",
+                                    Collections.<String>emptyList(), "V")),
+                    new BuilderInstruction10t(Opcode.GOTO, done));
+            for (int k = 0; k < added.size(); k++) impl.addInstruction(i + k, added.get(k));
+            return impl;
+        }
+        throw new IllegalStateException("EdgeEffect.draw reset not found");
+    }
+
+    /**
+     * The stock body invalidates the view while it draws. In a software window the
+     * main thread then never gets idle, and {@code waitForIdleSync()} hangs.
+     */
+    private static MethodImplementation animateOnNextFrame() {
+        String set = "Landroid/animation/AnimatorSet;";
+        String drawable = "Landroid/graphics/drawable/Drawable;";
+        MethodImplementationBuilder b = new MethodImplementationBuilder(4);
+        b.addInstruction(new BuilderInstruction22c(Opcode.IGET_OBJECT, 0, 2,
+                new ImmutableFieldReference(ANIMATOR_UI, "mSet", set)));
+        b.addInstruction(new BuilderInstruction22c(Opcode.IGET_OBJECT, 1, 2,
+                new ImmutableFieldReference(ANIMATOR_UI, "mDrawable", drawable)));
+        b.addInstruction(new BuilderInstruction35c(Opcode.INVOKE_STATIC, 2, 0, 1, 0, 0, 0,
+                new ImmutableMethodReference(ANIMATOR_HELPER, "onDraw",
+                        Arrays.asList(set, drawable), "V")));
+        b.addInstruction(new BuilderInstruction10x(Opcode.RETURN_VOID));
+        return b.getMethodImplementation();
+    }
+
+    private static boolean writes(Instruction ins, String field) {
+        return ins.getOpcode() == Opcode.IPUT
+                && ((FieldReference) ((ReferenceInstruction) ins).getReference())
+                        .getName().equals(field);
     }
 
     /** A body that gives the arguments of the static {@code m} to its namesake in {@code helper}. */
@@ -641,6 +729,7 @@ public final class PatchFramework {
         if (patched.contains("bitmap")) internHelper(pool, helperDex, HELPER);
         if (patched.contains("textureview")) internHelper(pool, helperDex, TEXTURE_HELPER);
         if (patched.contains("view")) internHelper(pool, helperDex, REPLAY_HELPER);
+        if (patched.contains("animatedvector-ui")) internHelper(pool, helperDex, ANIMATOR_HELPER);
         if (patched.contains("rendereffect")) internHelper(pool, helperDex, SIZED_EFFECT);
         if (patched.isEmpty()) {
             System.out.println("unchanged");

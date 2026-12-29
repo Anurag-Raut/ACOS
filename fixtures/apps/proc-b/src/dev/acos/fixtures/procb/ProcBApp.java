@@ -71,5 +71,33 @@ public class ProcBApp extends Application {
                 + " internet=" + perm + " self=" + self
                 + " data=" + dataPath + " data-exists=" + dataExists
                 + " data-owner=" + dataOwner);
+        Log.i(TAG, "ACOSPROBE b pid-view " + pidView(this));
+    }
+
+    /** An app finds its own process name through /proc or the activity manager. */
+    private static String pidView(android.content.Context context) {
+        int pid = Process.myPid();
+        String cmdline;
+        try (java.io.BufferedReader r = new java.io.BufferedReader(
+                new java.io.FileReader("/proc/" + pid + "/cmdline"))) {
+            cmdline = r.readLine();
+            int end = cmdline.indexOf('\0');
+            if (end >= 0) cmdline = cmdline.substring(0, end);
+        } catch (Throwable t) {
+            cmdline = "EX:" + t.getClass().getSimpleName();
+        }
+        String listed = "none";
+        try {
+            android.app.ActivityManager am =
+                    context.getSystemService(android.app.ActivityManager.class);
+            for (android.app.ActivityManager.RunningAppProcessInfo info
+                    : am.getRunningAppProcesses()) {
+                if (info.pid == pid) listed = info.processName;
+            }
+        } catch (Throwable t) {
+            listed = "EX:" + t.getClass().getSimpleName();
+        }
+        return "main-tid=" + (Process.myTid() == pid) + " cmdline=" + cmdline
+                + " listed=" + listed;
     }
 }

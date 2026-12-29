@@ -2224,18 +2224,9 @@ impl Conn {
                                 );
                                 match answer {
                                     Ok(a) if a["allow"].as_bool().unwrap_or(true) => {}
-                                    Ok(_) => {
-                                        let _ = view.cancel_overridden_navigation();
-                                        conn.send_event(
-                                            "navigation.failed",
-                                            json!({"view": view_id, "url": url,
-                                                   "code": crate::view::ERR_ABORTED,
-                                                   "message": "cancelled by shouldOverrideUrlLoading"}),
-                                        );
-                                    }
-                                    Err(_) => {
-                                        // No provider answer: fail closed (cancel) but do
-                                        // not claim a load that never happened.
+                                    // The guest reports the end of a load it
+                                    // overrides. No answer also cancels.
+                                    _ => {
                                         let _ = view.cancel_overridden_navigation();
                                     }
                                 }
@@ -2910,20 +2901,9 @@ impl Conn {
                     "isMainFrame": true, "gesture": has_gesture,
                 }),
             );
-            let (allow, answered) = match answer {
-                Ok(v) => (v["allow"].as_bool().unwrap_or(true), true),
-                Err(_) => (false, false),
-            };
+            let allow = answer.is_ok_and(|v| v["allow"].as_bool().unwrap_or(true));
             if !allow {
                 let _ = view.fail_request(&request_id, "ERR_ABORTED");
-                if answered {
-                    self.send_event(
-                        "navigation.failed",
-                        json!({"view": view.id, "url": url,
-                               "code": crate::view::ERR_ABORTED,
-                               "message": "cancelled by shouldOverrideUrlLoading"}),
-                    );
-                }
                 return;
             }
             let guest_intercept = guest_scheme

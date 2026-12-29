@@ -266,10 +266,6 @@ static void* peer_main(void* arg) {
         if ((size_t)n < sizeof(h)) return NULL;
         memcpy(&h, buf, sizeof(h));
         g_peer.requests++;
-        if (h.type == F_IDENTITY) {
-            peer_write_frame(F_IDENTITY, h.seq, (uint32_t)getpid(), 0, 0, NULL, 0, NULL, 0);
-            continue;
-        }
         if (h.type == F_REQ) {
             if (h.code == CODE_FD_REPLY) {
                 uint8_t body[32];
@@ -881,9 +877,6 @@ int main(void) {
     g_binder_fd = fd;
     for (int i = 0; i < 200 && g_peer.fd == 0; i++) msleep(10);
     check(g_peer.fd != 0, "the driver connected to the peer socket", "no accept");
-    check(g.host_pid == (uint32_t)getpid(),
-          "the driver learns its host-visible pid from the F_IDENTITY reply",
-          "missing host pid");
 
     // A node owner: the weakref pointer and the BBinder pointer libbinder would
     // pass. They only have to be stable, distinct addresses here; the driver

@@ -37,8 +37,6 @@ pub(super) fn am(shell: &mut Shell<'_>, args: &[&str]) -> Output {
         ["watch-uids", rest @ ..] => watch_uids(shell, rest),
         ["observe-foreground-process"] => observe_foreground_process(shell),
         ["make-uid-idle", rest @ ..] => make_uid_idle(shell, rest),
-        ["memory-factor", rest @ ..] => memory_factor(shell, rest),
-        ["kill-all"] => service_am_op(shell, json!({"op": "shell_kill_all"})).map(|_| Output::default()).into(),
         ["get-current-user"] => Output::ok("0\n"),
         _ => Output::code(
             255,
@@ -1076,44 +1074,6 @@ fn make_uid_idle(shell: &mut Shell<'_>, args: &[&str]) -> Output {
         }
     }
     Output::code(255, "Error: make-uid-idle needs a package")
-}
-
-/// `am memory-factor set LEVEL|show|reset`.
-fn memory_factor(shell: &mut Shell<'_>, args: &[&str]) -> Output {
-    match args {
-        ["set", level] => {
-            let known = matches!(*level, "NORMAL" | "MODERATE" | "LOW" | "CRITICAL")
-                || level
-                    .parse::<i32>()
-                    .is_ok_and(|value| (0..=3).contains(&value));
-            if !known {
-                return Output::code(255, format!("Error: Unknown level option: {level}"));
-            }
-            let _ = service_am_op(
-                shell,
-                json!({"op": "shell_memory_factor", "factor": level}),
-            );
-            Output::default()
-        }
-        ["show"] => {
-            let reply = service_am_op(shell, json!({"op": "shell_memory_factor_show"}));
-            match reply {
-                Ok(reply) => {
-                    let name = reply["factor"].as_str().unwrap_or("<UNKNOWN>");
-                    Output::ok(format!("{name}\n"))
-                }
-                Err(error) => Output::fail(format!("Error: {error}")),
-            }
-        }
-        ["reset"] => {
-            let _ = service_am_op(shell, json!({"op": "shell_memory_factor_reset"}));
-            Output::default()
-        }
-        _ => Output::code(
-            255,
-            format!("Error: unknown command '{}'", args.first().copied().unwrap_or("")),
-        ),
-    }
 }
 
 /// `am instrument`: use the one `acos test` seam, resolving the test and target

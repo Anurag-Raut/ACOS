@@ -5440,6 +5440,23 @@ public final class WebViewChromiumCore {
             }
         }
 
+        // Chromium finishes an overridden load before the callbacks of later page
+        // events. One of them can already be in the queue, so this does not post.
+        private void finishOverridden(WebViewClient client, String url) {
+            mPageStarted = false;
+            mPageStartedClient = null;
+            mProgress = 100;
+            for (int value : new int[] {10, 100}) {
+                WebChromeClient chrome = mChromeClient;
+                if (mCreated && chrome != null) {
+                    chrome.onProgressChanged(mWebView, value);
+                }
+            }
+            if (mCreated) {
+                client.onPageFinished(mWebView, callbackUrl(url));
+            }
+        }
+
         private void visited(String url, boolean reload) {
             final WebViewClient client = mClient;
             if (client != null) {
@@ -5791,6 +5808,9 @@ public final class WebViewChromiumCore {
                                         params.optBoolean("isMainFrame", true),
                                         params.optBoolean("gesture", false),
                                         params.optBoolean("isRedirect", false)));
+                        if (answer[0] && params.optBoolean("isMainFrame", true)) {
+                            finishOverridden(client, url);
+                        }
                         done.countDown();
                     });
                     try {

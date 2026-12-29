@@ -899,8 +899,6 @@ pub struct ServiceHost {
     /// Shared time detector state behind `ITimeDetectorService` and
     /// `cmd time_detector`.
     time_detector: Option<Arc<Mutex<crate::time_detector::TimeDetectorState>>>,
-    /// Shared `cmd device_config` shell state.
-    device_config: Option<Arc<Mutex<crate::time_detector::DeviceConfigState>>>,
     /// MULTIWIN3 (ADR-0029, 2026-11-18 amendment): the session's live window
     /// manager state (`WmsState`), published by `registry::install_*` just like
     /// `atms`, so modules such as `multiwindow` mutate the real WMS state.
@@ -1283,7 +1281,6 @@ impl ServiceHost {
             compositor: CompositorSlot::default(),
             guest_commands: Arc::new(Mutex::new(Vec::new())),
             time_detector: None,
-            device_config: None,
             prompts: None,
             jobs: None,
             job_bind: None,
@@ -3330,20 +3327,6 @@ impl ServiceHost {
         self.time_detector.clone()
     }
 
-    pub fn set_device_config_state(
-        &mut self,
-        state: Option<std::sync::Arc<std::sync::Mutex<crate::time_detector::DeviceConfigState>>>,
-    ) {
-        self.device_config = state;
-    }
-
-    #[must_use]
-    pub fn device_config_state(
-        &self,
-    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::time_detector::DeviceConfigState>>> {
-        self.device_config.clone()
-    }
-
     pub fn set_wifi_state(
         &mut self,
         state: Option<std::sync::Arc<std::sync::Mutex<crate::modules::wifi::WifiState>>>,
@@ -5157,31 +5140,56 @@ impl ServiceHost {
             method: verb.to_string(),
             detail,
         };
+        const SYNC_MODES: [&str; 3] = ["none", "persistent", "until_reboot"];
         let state = self
-            .device_config
-            .as_ref()
-            .ok_or_else(|| ServiceError::Internal("no device_config state".into()))?;
+            .settings()
+            .ok_or_else(|| ServiceError::Internal("no settings state".into()))?;
         let mut state = state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match verb {
-            "get_sync_disabled_for_tests" => Ok(Some(state.sync_disabled.clone())),
+            "get_sync_disabled_for_tests" => Ok(Some(
+                usize::try_from(state.sync_disabled_mode)
+                    .ok()
+                    .and_then(|mode| SYNC_MODES.get(mode))
+                    .unwrap_or(&"none")
+                    .to_string(),
+            )),
             "set_sync_disabled_for_tests" => {
                 let mode = value.unwrap_or(namespace);
-                if !matches!(mode, "none" | "until_reboot" | "persistent") {
-                    return Err(bad(format!("bad sync disabled mode {mode:?}")));
-                }
-                state.sync_disabled = mode.to_string();
+                state.sync_disabled_mode = SYNC_MODES
+                    .iter()
+                    .position(|known| *known == mode)
+                    .and_then(|index| i32::try_from(index).ok())
+                    .ok_or_else(|| bad(format!("bad sync disabled mode {mode:?}")))?;
                 Ok(None)
             }
-            "list" => Ok(Some(state.list(namespace))),
+            "get" => Ok(Some(
+                state
+                    .config
+                    .get(&format!("{namespace}/{key}"))
+                    .cloned()
+                    .unwrap_or_else(|| "null".into()),
+            )),
+            "list" => {
+                let prefix = format!("{namespace}/");
+                Ok(Some(
+                    state
+                        .config
+                        .iter()
+                        .filter_map(|(name, value)| {
+                            Some(format!("{}={value}\n", name.strip_prefix(&prefix)?))
+                        })
+                        .collect(),
+                ))
+            }
             "put" => {
                 let value = value.ok_or_else(|| bad("put needs a value".into()))?;
-                state.put(namespace, key, value);
+                state.config.insert(format!("{namespace}/{key}"), value.to_string());
                 Ok(None)
             }
             "delete" => {
-                state.delete(namespace, key);
+                state.config.remove(&format!("{namespace}/{key}"));
                 Ok(None)
             }
             other => Err(bad(format!("unknown device_config command {other:?}"))),

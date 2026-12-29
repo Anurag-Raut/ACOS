@@ -1,5 +1,4 @@
-//! `ITimeDetectorService` and the shell state behind `cmd time_detector` and
-//! `cmd device_config`.
+//! `ITimeDetectorService` and the shell state behind `cmd time_detector`.
 //!
 //! The CTS `SystemClockNetworkTimeTest` sets the network time the platform
 //! exposes through `SystemClock.currentNetworkTimeMillis()`. On Android 14 that
@@ -11,7 +10,6 @@
 //! `EX_PARCELABLE` exception, neither of which the generic `Value` codec can
 //! express.
 
-use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::error::{Result, ServiceError};
@@ -74,52 +72,6 @@ impl TimeDetectorState {
             "NetworkTimeSuggestion{{mUnixEpochTime=UnixEpochTime{{mElapsedRealtimeMillis={}, mUnixEpochTimeMillis={}}}, mUncertaintyMillis={}, mDebugInfo=[test]}}",
             time.elapsed_realtime_ms, time.unix_epoch_time_ms, time.uncertainty_ms
         )
-    }
-}
-
-/// `cmd device_config` state: namespace entries and the test sync mode.
-#[derive(Debug, Clone)]
-pub struct DeviceConfigState {
-    /// Test sync mode (`none`, `until_reboot`, `persistent`).
-    pub sync_disabled: String,
-    /// Namespace -> key -> value.
-    pub namespaces: BTreeMap<String, BTreeMap<String, String>>,
-}
-
-impl Default for DeviceConfigState {
-    fn default() -> Self {
-        Self {
-            sync_disabled: "none".to_string(),
-            namespaces: BTreeMap::new(),
-        }
-    }
-}
-
-impl DeviceConfigState {
-    #[must_use]
-    pub fn list(&self, namespace: &str) -> String {
-        self.namespaces
-            .get(namespace)
-            .map(|entries| {
-                entries
-                    .iter()
-                    .map(|(key, value)| format!("{key}={value}\n"))
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    pub fn put(&mut self, namespace: &str, key: &str, value: &str) {
-        self.namespaces
-            .entry(namespace.to_string())
-            .or_default()
-            .insert(key.to_string(), value.to_string());
-    }
-
-    pub fn delete(&mut self, namespace: &str, key: &str) {
-        if let Some(entries) = self.namespaces.get_mut(namespace) {
-            entries.remove(key);
-        }
     }
 }
 
@@ -245,15 +197,5 @@ mod tests {
             reply.read_string16().unwrap().as_deref(),
             Some("Missing network time fix")
         );
-    }
-
-    #[test]
-    fn device_config_list_put_delete_and_sync_mode() {
-        let mut state = DeviceConfigState::default();
-        assert_eq!(state.sync_disabled, "none");
-        state.put("system_time", "lower_bound", "42");
-        assert_eq!(state.list("system_time"), "lower_bound=42\n");
-        state.delete("system_time", "lower_bound");
-        assert_eq!(state.list("system_time"), "");
     }
 }

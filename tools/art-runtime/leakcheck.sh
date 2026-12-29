@@ -96,7 +96,11 @@ for d in glob.glob("/proc/[0-9]*"):
     # newlines and would otherwise split into fake "extra" state lines.
     cmdline = (raw.replace(b"\0", b" ").decode("utf-8", "replace")
                   .replace("\n", " ").replace("\t", " ").strip())
-    if not any(p in comm or p in cmdline for p in PATTERNS):
+    try:  # the guest writes the app's process name over its command line
+        exe = os.path.basename(os.readlink(d + "/exe"))
+    except OSError:
+        exe = ""
+    if not any(p in comm or p in cmdline or p == exe for p in PATTERNS):
         continue
     # Every bwrap on a desktop is not ours: flatpak/snap wrappers come and go
     # constantly and would make every check "leak". An ART bwrap always names a

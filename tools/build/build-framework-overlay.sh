@@ -29,7 +29,7 @@ fi
 [ -n "$OUT_JAR" ] || OUT_JAR="$IN_JAR"
 [ -f "$IN_JAR" ] || { echo "build-framework-overlay: missing jar: $IN_JAR" >&2; exit 1; }
 
-OVERLAY_VERSION="acos-framework-overlay/v6"
+OVERLAY_VERSION="acos-framework-overlay/v7"
 jar_dex_has() {
     local name
     for name in $(unzip -Z1 "$IN_JAR" | grep -E '^classes[0-9]*\.dex$'); do
@@ -88,6 +88,7 @@ mkdir -p "$HELPER_CLASSES" "$HELPER_DEX" "$PATCHER_CLASSES" "$EXTRACT"
 javac --release 11 -encoding UTF-8 -cp "$ANDROID_JAR" -d "$HELPER_CLASSES" \
     "$ROOT/tools/build/framework-overlay/src/android/graphics/HardwareBitmapOverlay.java" \
     "$ROOT/tools/build/framework-overlay/src/android/graphics/RenderEffectOverlay.java" \
+    "$ROOT/tools/build/framework-overlay/src/android/graphics/drawable/AnimatorNextFrame.java" \
     "$ROOT/tools/build/framework-overlay/src/android/view/TextureViewOverlay.java" \
     "$ROOT/tools/build/framework-overlay/src/android/view/RenderNodeOverlay.java"
 "$D8" --lib "$ANDROID_JAR" --min-api 26 --output "$HELPER_DEX" \
@@ -114,7 +115,7 @@ for dex_name in $(unzip -Z1 "$IN_JAR" | grep -E '^classes[0-9]*\.dex$'); do
         PatchFramework "$EXTRACT/$dex_name" "$HELPER_DEX/classes.dex" "$PATCHED_DIR/$dex_name" | tr '\n' ' ')"
 done
 for kind in bitmap viewroot textureview surface canvas rendernode rendereffect view surfaceview \
-    insets animatedvector animatedvector-rt; do
+    insets animatedvector animatedvector-rt animatedvector-ui edgeeffect; do
     case " $KINDS " in
         *" patched:$kind "*) ;;
         *) echo "build-framework-overlay: patched:$kind was not applied to any dex in $IN_JAR" >&2; exit 1 ;;

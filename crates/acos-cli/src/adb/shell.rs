@@ -593,6 +593,16 @@ fn device_config(shell: &mut Shell<'_>, args: &[&str]) -> Output {
             .map(|value| Output::ok(value.as_str().unwrap_or("").to_string()))
             .unwrap_or_else(Output::fail);
         }
+        ["get", namespace, key] => {
+            return service_value(
+                shell,
+                json!({
+                    "op": "shell_device_config", "verb": "get", "namespace": namespace, "key": key,
+                }),
+            )
+            .map(|value| Output::ok(format!("{}\n", value.as_str().unwrap_or("null"))))
+            .unwrap_or_else(Output::fail);
+        }
         ["put", namespace, key, value] | ["put", namespace, key, value, _] => json!({
             "op": "shell_device_config", "verb": "put", "namespace": namespace,
             "key": key, "value": value,

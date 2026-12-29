@@ -3631,7 +3631,7 @@ impl AmsState {
             .unwrap_or(0)
     }
 
-    fn package_for_uid(&self, uid: u32) -> Option<String> {
+    pub(crate) fn package_for_uid(&self, uid: u32) -> Option<String> {
         if let Some(store) = self.runtime_permissions.as_ref() {
             let store = store
                 .lock()
@@ -3674,7 +3674,7 @@ impl AmsState {
             .is_some_and(|sdk| sdk >= 34)
     }
 
-    fn receiver_allowed_app_op(&self, code: i32, uid: u32, package: &str) -> bool {
+    pub(crate) fn receiver_allowed_app_op(&self, code: i32, uid: u32, package: &str) -> bool {
         let Some(appops) = self.appops.as_ref() else {
             return true;
         };
@@ -7457,7 +7457,6 @@ impl AmsState {
         if record.finished_receiver == 0 {
             return;
         }
-        let ordered = record.ordered;
         self.pending_receivers.push(PendingReceiver {
             receiver: record.finished_receiver,
             owner_package: String::new(),
@@ -7467,7 +7466,7 @@ impl AmsState {
             result_code: record.result_code,
             result_data: record.result_data,
             result_extras: record.result_extras,
-            ordered,
+            ordered: false,
             initial_sticky: false,
         });
     }

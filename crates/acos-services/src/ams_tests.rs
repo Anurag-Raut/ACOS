@@ -626,7 +626,7 @@
             (finished[0].receiver, finished[0].result_code, finished[0].result_data.as_deref()),
             (0x99, 8, Some("updated"))
         );
-        assert!(finished[0].ordered, "the final ordered result keeps the ordered flag");
+        assert!(!finished[0].ordered);
     }
 
     #[test]
@@ -4565,7 +4565,7 @@
                 finished[0].result_code,
                 finished[0].result_data.as_deref()
             ),
-            (0x99, true, 8, Some("final"))
+            (0x99, false, 8, Some("final"))
         );
         assert_eq!(finished[0].result_extras.as_ref(), Some(&last));
         assert!(state.ordered_broadcasts.is_empty());

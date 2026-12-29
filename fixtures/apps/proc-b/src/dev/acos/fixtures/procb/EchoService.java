@@ -50,7 +50,9 @@ public class EchoService extends Service {
                         + " in=" + in + " -> out=" + out
                         + " pid=" + android.os.Process.myPid()
                         + " caller-uid=" + Binder.getCallingUid()
-                        + " caller-pid=" + Binder.getCallingPid());
+                        + " caller-pid=" + Binder.getCallingPid()
+                        + " caller-is-self="
+                        + (Binder.getCallingPid() == android.os.Process.myPid()));
                 return true;
             }
             try {
