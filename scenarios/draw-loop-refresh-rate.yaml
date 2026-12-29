@@ -1,0 +1,28 @@
+# An app that draws in an endless loop gets one buffer back per display refresh,
+# as SurfaceFlinger does. Without that limit a game loop runs many times too fast.
+version: 1
+name: draw-loop-refresh-rate
+description: >-
+  A lockCanvas loop and a continuous GLSurfaceView both run at the 60 Hz refresh
+  rate of the display.
+app: fixtures/build/apps/egl-probe.apk
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - ui.offscreen
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 60000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.eglprobe/.DrawLoopActivity
+      clear_state: true
+  - assert_log:
+      tag: EglProbe
+      ordered: true
+      timeout_ms: 20000
+      patterns:
+        - "^canvas fps=(4[5-9]|5[0-9]|6[0-4])$"
+        - "^gl fps=(4[5-9]|5[0-9]|6[0-4])$"

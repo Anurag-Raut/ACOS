@@ -532,6 +532,13 @@ impl ServiceObject for SurfaceComposerService {
         Some(self)
     }
 
+    fn next_delivery_deadline(&self) -> Option<std::time::Instant> {
+        self.surface
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .next_delivery_deadline()
+    }
+
     fn drain_raw_deliveries(&mut self) -> Vec<crate::host::PendingDelivery> {
         let mut out = self
             .surface

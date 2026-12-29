@@ -64,6 +64,7 @@
 use std::collections::{HashMap, HashSet};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd, RawFd};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use acos_aidl::MethodInfo;
 use acos_parcel::{BinderId, Parcel};
@@ -583,6 +584,8 @@ pub struct LayerRecord {
     pub latest_generation: u64,
     /// Monotonic time C1 stored `latest`.
     pub latest_stored_ns: i64,
+    /// The first display refresh that no buffer of this layer has taken yet.
+    next_refresh: Option<Instant>,
     /// The client's own position/z for this layer (`setPosition`/`setLayer`).
     pub geometry: LayerGeometry,
     /// Window alpha from `gui::WindowInfo` (1.0 when the transaction carried no
@@ -723,6 +726,10 @@ pub struct SurfaceState {
     stats: HashMap<u64, FrameStats>,
     /// Reverse calls queued for the runtime to deliver (`PENDING` deliveries).
     deliveries: Vec<PendingDelivery>,
+    /// Buffer releases that wait for their display refresh. A producer without
+    /// its own frame clock (`lockCanvas` or `eglSwapBuffers` in a loop) is
+    /// paced only by these, as `eEnableBackpressure` does in SurfaceFlinger.
+    paced: Vec<(Instant, PendingDelivery)>,
     next_layer_id: i32,
     /// `getMaxAcquiredBufferCount()` — the same value the compositor node
     /// reports (BLAST's buffer pool is sized from it; see W10).
@@ -786,6 +793,7 @@ impl SurfaceState {
             handle_pool,
             stats: HashMap::new(),
             deliveries: Vec::new(),
+            paced: Vec::new(),
             next_layer_id: 1,
             max_acquired_buffers: std::env::var("ACOS_MAX_ACQUIRED_BUFFERS")
                 .ok()
@@ -2081,7 +2089,30 @@ impl SurfaceState {
     /// Reverse calls produced so far. The host drains them; tests can read them
     /// directly to assert the release callback without a guest.
     pub fn take_deliveries(&mut self) -> Vec<PendingDelivery> {
-        std::mem::take(&mut self.deliveries)
+        let now = Instant::now();
+        let mut out = Vec::new();
+        for (due, delivery) in std::mem::take(&mut self.paced) {
+            if due <= now {
+                out.push(delivery);
+            } else {
+                self.paced.push((due, delivery));
+            }
+        }
+        out.append(&mut self.deliveries);
+        out
+    }
+
+    /// When the next paced buffer release is due.
+    #[must_use]
+    pub fn next_delivery_deadline(&self) -> Option<Instant> {
+        self.paced.iter().map(|(due, _)| *due).min()
+    }
+
+    fn deliver_at(&mut self, due: Option<Instant>, delivery: PendingDelivery) {
+        match due {
+            Some(due) => self.paced.push((due, delivery)),
+            None => self.deliveries.push(delivery),
+        }
     }
 
     fn take_handle(&mut self) -> Option<BinderId> {
@@ -2129,6 +2160,7 @@ impl SurfaceState {
             posted_frames: Vec::new(),
             latest_generation: 0,
             latest_stored_ns: 0,
+            next_refresh: None,
             geometry: LayerGeometry::default(),
             alpha: 1.0,
             placement: None,
@@ -2189,6 +2221,10 @@ impl ServiceObject for SurfaceClientService {
 
     fn drain_raw_deliveries(&mut self) -> Vec<PendingDelivery> {
         self.lock().take_deliveries()
+    }
+
+    fn next_delivery_deadline(&self) -> Option<Instant> {
+        self.lock().next_delivery_deadline()
     }
 
     fn raw_transact(
@@ -2448,11 +2484,13 @@ pub fn apply_transaction_state(
                 && group.callback_ids == completion.callback_ids
         }) {
             group.surfaces.push(completion.surface);
+            group.release_at = group.release_at.max(completion.release_at);
         } else {
             grouped.push(GroupedCompletion {
                 listener: completion.listener,
                 callback_ids: completion.callback_ids,
                 surfaces: vec![completion.surface],
+                release_at: completion.release_at,
             });
         }
     }
@@ -2474,13 +2512,14 @@ pub fn apply_transaction_state(
                     .collect::<Vec<_>>()
             );
         }
-        s.deliveries.push(on_transaction_completed_delivery(
+        let delivery = on_transaction_completed_delivery(
             group.listener,
             &group.callback_ids,
             &group.surfaces,
             latch_time,
             max_acquired,
-        ));
+        );
+        s.deliver_at(group.release_at, delivery);
     }
     for listener in &transaction.listener_callbacks {
         if listener.listener.is_null() {
@@ -2688,16 +2727,31 @@ struct SurfaceCompletion {
     previous: ReleaseCallbackId,
 }
 
+impl LayerRecord {
+    /// Give the new buffer its display refresh and say when its release is due.
+    /// A producer that is at most one refresh ahead is not held: that is the
+    /// jitter of an app that draws on vsync.
+    fn take_refresh(&mut self, now: Instant, period: Duration) -> Option<Instant> {
+        let refresh = self.next_refresh.map_or(now, |next| next.max(now));
+        self.next_refresh = Some(refresh + period);
+        refresh
+            .checked_sub(period)
+            .filter(|due| *due > now)
+    }
+}
+
 struct LayerCompletion {
     listener: BinderId,
     callback_ids: Vec<CallbackId>,
     surface: SurfaceCompletion,
+    release_at: Option<Instant>,
 }
 
 struct GroupedCompletion {
     listener: BinderId,
     callback_ids: Vec<CallbackId>,
     surfaces: Vec<SurfaceCompletion>,
+    release_at: Option<Instant>,
 }
 
 fn apply_layer_state(
@@ -2792,6 +2846,7 @@ fn apply_layer_state(
         posted_frames: Vec::new(),
         latest_generation: 0,
         latest_stored_ns: 0,
+        next_refresh: None,
         geometry: LayerGeometry::default(),
         alpha: 1.0,
         placement: None,
@@ -2915,9 +2970,11 @@ fn apply_layer_state(
             );
         }
     }
+    let refresh_period = Duration::from_nanos(state.display.period_ns().max(0) as u64);
     let mut release: Option<(BinderId, ReleaseCallbackId)> = None;
     let mut latched_frame_number = 0u64;
     let mut stored = false;
+    let mut release_at = None;
     if let Some(buffer) = &layer.buffer {
         // The client strips a `GraphicBuffer` it has already sent from later
         // parcels: `Transaction::cacheBuffers()` replaces it with a
@@ -2991,6 +3048,7 @@ fn apply_layer_state(
             });
             record.latest_generation = generation;
             record.latest_stored_ns = latch_time;
+            release_at = record.take_refresh(Instant::now(), refresh_period);
             if std::env::var_os("ACOS_W6_DUMP").is_some() {
                 if let (Some(dir), Some(stored)) =
                     (std::env::var_os("ACOS_W6_DUMP"), record.latest.as_ref())
@@ -3087,11 +3145,8 @@ fn apply_layer_state(
             );
         }
         if !stats_carry_the_release {
-            state.deliveries.push(on_release_buffer_delivery(
-                target,
-                id,
-                state.max_acquired_buffers,
-            ));
+            let delivery = on_release_buffer_delivery(target, id, state.max_acquired_buffers);
+            state.deliver_at(release_at, delivery);
         }
     }
     let mut completions = Vec::new();
@@ -3110,6 +3165,7 @@ fn apply_layer_state(
                 latched_frame_number,
                 previous: previous_id,
             },
+            release_at,
         });
     }
     if layer.reparent == Some(None) {
