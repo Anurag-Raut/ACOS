@@ -1237,6 +1237,7 @@ pub struct AtmsState {
     pub supports_picture_in_picture: bool,
     pub pip: PipState,
     pub gl_es_version: i32,
+    pub task_descriptions: std::collections::BTreeMap<i32, Parcelable>,
 }
 
 impl AtmsState {
@@ -1315,6 +1316,7 @@ impl AtmsState {
             supports_picture_in_picture: false,
             pip: PipState::default(),
             gl_es_version: 0x0003_0000,
+            task_descriptions: std::collections::BTreeMap::new(),
         }
     }
 
@@ -6564,7 +6566,12 @@ impl AtmsState {
             Value::Parcelable(base_component),
             Value::Int(num_activities),
             Value::Long(last_active),
-            Value::Parcelable(Parcelable::Null),
+            Value::Parcelable(
+                self.task_descriptions
+                    .get(&task_id)
+                    .cloned()
+                    .unwrap_or(Parcelable::Null),
+            ),
             Value::Bool(true),
             Value::Int(2),
             Value::Parcelable(configuration),
@@ -8611,6 +8618,7 @@ impl AtmsService {
                 grant_uri_permissions: entry.grant_uri_permissions,
                 init_order: entry.init_order,
                 meta_data: Vec::new(),
+                attribution_tags: None,
             }
             .to_parcelable(&app);
             // `ContentProviderHolder.writeToParcel` (API 34):
@@ -8655,6 +8663,7 @@ impl AtmsService {
                 grant_uri_permissions: true,
                 init_order: published.init_order,
                 meta_data: Vec::new(),
+                attribution_tags: None,
             }
             .to_parcelable(&app);
             return Some(Parcelable::ordered(
@@ -8731,6 +8740,7 @@ fn declared_provider_holder(
         grant_uri_permissions: declared.grant_uri_permissions,
         init_order: declared.init_order,
         meta_data: Vec::new(),
+        attribution_tags: None,
     }
     .to_parcelable(&app);
     Parcelable::ordered(
@@ -10443,6 +10453,43 @@ impl AtmsService {
                 if token != 0 && !state.activities.iter().any(|a| a.token == token) {
                     let _ = state.adopt_activity(token);
                 }
+                if let Some(td) = args
+                    .get(1)
+                    .and_then(Value::as_parcelable)
+                    .filter(|p| !matches!(p, Parcelable::Null))
+                {
+                    if let Some(task_id) = state
+                        .activities
+                        .iter()
+                        .find(|a| a.token == token)
+                        .map(|a| a.task_id)
+                    {
+                        let mut stored = td.clone();
+                        if let Parcelable::Ordered { values, .. } = &mut stored {
+                            let is_bitmap_icon = matches!(
+                                values.get(1),
+                                Some(Value::Cond { present: true, values: inner })
+                                    if matches!(
+                                        inner.first().and_then(Value::as_parcelable).and_then(|p| p.field(0)),
+                                        Some(Value::Int(1 | 5))
+                                    )
+                            );
+                            let missing_filename = matches!(
+                                values.get(11),
+                                Some(Value::Cond { present: false, .. })
+                            );
+                            if is_bitmap_icon && missing_filename {
+                                values[11] = Value::Cond {
+                                    present: true,
+                                    values: vec![Value::Str(Some(format!(
+                                        "task_icon_{task_id}.png"
+                                    )))],
+                                };
+                            }
+                        }
+                        state.task_descriptions.insert(task_id, stored);
+                    }
+                }
                 Vec::new()
             }
             (AtmsInterface::ClientController, "reportSizeConfigurations") => Vec::new(),
@@ -10498,14 +10545,18 @@ impl AtmsService {
                 // resultData, int finishTask)`: the `setResult` answer travels
                 // with the finish, exactly as stock AMS reads it.
                 let token = binder_u64(args.first());
-                let result_code = args.get(1).and_then(Value::as_int).unwrap_or(0);
-                let result_data = args
-                    .get(2)
-                    .and_then(Value::as_parcelable)
-                    .filter(|parcelable| !matches!(parcelable, Parcelable::Null))
-                    .map(crate::ams::IntentFacts::from_parcelable);
-                state.finish_activity(token, result_code, result_data)?;
-                vec![Value::Bool(true)]
+                if token == 0 {
+                    vec![Value::Bool(false)]
+                } else {
+                    let result_code = args.get(1).and_then(Value::as_int).unwrap_or(0);
+                    let result_data = args
+                        .get(2)
+                        .and_then(Value::as_parcelable)
+                        .filter(|parcelable| !matches!(parcelable, Parcelable::Null))
+                        .map(crate::ams::IntentFacts::from_parcelable);
+                    state.finish_activity(token, result_code, result_data)?;
+                    vec![Value::Bool(true)]
+                }
             }
             (AtmsInterface::ClientController, "finishActivityAffinity") => {
                 let token = binder_u64(args.first());
