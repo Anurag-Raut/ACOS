@@ -89,6 +89,7 @@ def run_acos(args):
         cmd += ["--extra-apk", apk]
     for service in args.service:
         cmd += ["--service", service]
+    cmd += ["--animations", args.animations]
     env = dict(os.environ)
     if args.sysroot:
         env["ACOS_ART_SYSROOT"] = args.sysroot
@@ -194,6 +195,7 @@ def main():
     parser.add_argument("--runner")
     parser.add_argument("--extra-apk", action="append", default=[])
     parser.add_argument("--service", action="append", default=[])
+    parser.add_argument("--animations", choices=["on", "off"], default="on")
     parser.add_argument("--timeout", type=int, default=570)
     parser.add_argument("--artifacts")
     parser.add_argument("--acos", default=str(REPO / "target/debug/acos"))
