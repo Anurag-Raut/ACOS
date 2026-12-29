@@ -3931,6 +3931,7 @@ pub struct View {
     /// JavaScript interfaces, message listeners, start scripts and ports.
     bridge: bridge::Bridge,
     main_requests: Mutex<page::MainRequests>,
+    mixed_http: Mutex<page::MixedHttp>,
     /// The load in progress takes the place of the whole history.
     replace_history: AtomicBool,
     resource_events: AtomicBool,
@@ -4097,6 +4098,7 @@ impl View {
             seq: AtomicU64::new(0),
             bridge: bridge::Bridge::default(),
             main_requests: Mutex::new(page::MainRequests::default()),
+            mixed_http: Mutex::new(page::MixedHttp::default()),
             replace_history: AtomicBool::new(false),
             resource_events: AtomicBool::new(false),
             initial_override: Mutex::new(None),
@@ -4339,6 +4341,7 @@ impl View {
             seq: AtomicU64::new(0),
             bridge: bridge::Bridge::default(),
             main_requests: Mutex::new(page::MainRequests::default()),
+            mixed_http: Mutex::new(page::MixedHttp::default()),
             replace_history: AtomicBool::new(false),
             resource_events: AtomicBool::new(false),
             initial_override: Mutex::new(None),
@@ -4497,6 +4500,7 @@ impl View {
                 patterns.push(json!({"urlPattern": "https://localhost*", "requestStage": "Request"}));
             }
             patterns.extend(self.main_request_patterns());
+            patterns.extend(self.mixed_http_patterns());
         }
         if universal {
             patterns.push(json!({"urlPattern": "http://*", "requestStage": "Response"}));
@@ -5651,15 +5655,6 @@ impl View {
             is_main_doc,
             headers,
         )
-    }
-
-    /// `setMixedContentMode` is `ALWAYS_ALLOW` or `COMPATIBILITY_MODE`.
-    pub(crate) fn allows_mixed_content(&self) -> bool {
-        self.engine_settings.lock().expect("engine settings").mixed_content_mode != 1
-    }
-
-    pub(crate) fn always_allows_mixed_content(&self) -> bool {
-        self.engine_settings.lock().expect("engine settings").mixed_content_mode == 0
     }
 
     pub fn mixed_content_blocked(&self, url: &str, resource_type: &str, frame_id: &str) -> bool {
@@ -7477,6 +7472,9 @@ impl View {
 
     pub fn continue_request(&self, request_id: &str, headers: &Value) -> Result<()> {
         let mut params = json!({"requestId": request_id});
+        if let Some(url) = self.take_original_address(request_id) {
+            params["url"] = json!(url);
+        }
         if self.cookies_blocked.load(Ordering::SeqCst) {
             params["headers"] = json!(headers_without_cookies(headers));
         }

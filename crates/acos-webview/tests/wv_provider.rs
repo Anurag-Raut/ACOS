@@ -630,7 +630,7 @@ fn popup_target_created_emits_new_window_and_adopts_or_closes() {
     let reply = guest
         .call(
             "view.settings",
-            json!({"view": 1, "settings": {"supportMultipleWindows": true, "javascriptEnabled": true}}),
+            json!({"view": 1, "settings": {"supportMultipleWindows": true, "javascriptEnabled": true, "javaScriptCanOpenWindowsAutomatically": true}}),
         )
         .expect("settings");
     assert_eq!(reply["rejected"], json!([]), "{reply}");
@@ -1053,7 +1053,9 @@ fn mixed_content_blocks_insecure_subresources_of_https_document() {
             json!({"view": 1, "settings": {"javascriptEnabled": true}}),
         )
         .expect("settings");
-    for (mode, expect_img, expect_js, tag) in [(1, false, false, "m1"), (2, true, false, "m2")] {
+    for (mode, expect_img, expect_js, tag) in
+        [(1, false, false, "m1"), (2, true, false, "m2"), (0, true, true, "m0")]
+    {
         let reply = guest
             .call(
                 "view.settings",
@@ -1105,7 +1107,7 @@ fn closed_popup_does_not_hit_one_shot_url_before_same_view_load() {
     guest
         .call(
             "view.settings",
-            json!({"view": 1, "settings": {"supportMultipleWindows": true, "javascriptEnabled": true}}),
+            json!({"view": 1, "settings": {"supportMultipleWindows": true, "javascriptEnabled": true, "javaScriptCanOpenWindowsAutomatically": true}}),
         )
         .expect("settings");
     guest

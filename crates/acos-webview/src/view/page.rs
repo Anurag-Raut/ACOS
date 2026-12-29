@@ -712,13 +712,99 @@ fn console_text(args: &Value) -> String {
     truncate(&texts.join(" "), 4000)
 }
 
-/// Whether a document names an `http` address other than an XML namespace.
-pub(crate) fn names_http_resource(document: &[u8]) -> bool {
-    String::from_utf8_lossy(document)
-        .to_ascii_lowercase()
-        .split("http://")
-        .skip(1)
-        .any(|rest| !rest.starts_with("www.w3.org/"))
+/// `http` resources of an `https` document that may show them. The engine blocks
+/// scripts, frames and style sheets, and images of a host without a name, before
+/// a request exists. It has no switch for that, so the document names them with
+/// `https` and the paused request goes to the original address.
+#[derive(Default)]
+pub(super) struct MixedHttp {
+    /// `https` address in the document -> original address.
+    addresses: HashMap<String, String>,
+    /// Paused request -> original address.
+    requests: HashMap<String, String>,
+}
+
+/// The document with `https` in place of `http` for each resource that the engine
+/// would block, and the original addresses. `active` includes scripts, frames,
+/// objects and style sheets.
+fn upgrade_http_resources(document: &[u8], active: bool) -> Option<(Vec<u8>, Vec<String>)> {
+    const ACTIVE: [&[u8]; 6] = [b"script", b"iframe", b"frame", b"embed", b"object", b"link"];
+    const PASSIVE: [&[u8]; 4] = [b"img", b"video", b"audio", b"source"];
+    const ATTRIBUTES: [&[u8]; 3] = [b"src", b"data", b"href"];
+    let lower = document.to_ascii_lowercase();
+    let mut out = Vec::with_capacity(document.len() + 16);
+    let mut addresses = Vec::new();
+    let mut copied = 0;
+    let mut at = 0;
+    while let Some(open) = lower[at..].iter().position(|byte| *byte == b'<') {
+        let start = at + open + 1;
+        let end = lower[start..]
+            .iter()
+            .position(|byte| *byte == b'>')
+            .map_or(lower.len(), |close| start + close);
+        at = start;
+        let tag = &lower[start..end];
+        let name_len = tag.iter().take_while(|byte| byte.is_ascii_alphanumeric()).count();
+        let name = &tag[..name_len];
+        let passive = PASSIVE.contains(&name);
+        if !(passive || active && ACTIVE.contains(&name))
+            || (name == b"link" && !tag.windows(10).any(|part| part == b"stylesheet"))
+        {
+            continue;
+        }
+        at = end;
+        for (offset, _) in tag.windows(7).enumerate().filter(|(_, part)| *part == b"http://") {
+            let mut before = tag[..offset].trim_ascii_end();
+            let quote = before.last().copied().filter(|byte| matches!(byte, b'"' | b'\''));
+            if quote.is_some() {
+                before = before[..before.len() - 1].trim_ascii_end();
+            }
+            let Some(before) = before.strip_suffix(b"=") else { continue };
+            let before = before.trim_ascii_end();
+            if !ATTRIBUTES.iter().any(|name| {
+                before
+                    .strip_suffix(*name)
+                    .is_some_and(|rest| rest.last().is_some_and(u8::is_ascii_whitespace))
+            }) {
+                continue;
+            }
+            let value = &document[start + offset..end];
+            let len = value
+                .iter()
+                .position(|byte| match quote {
+                    Some(quote) => *byte == quote,
+                    None => byte.is_ascii_whitespace(),
+                })
+                .unwrap_or(value.len());
+            let address = String::from_utf8_lossy(&value[..len]).replace("&amp;", "&");
+            if super::is_trustworthy_url(&address) || (passive && !has_ip_host(&address)) {
+                continue;
+            }
+            out.extend_from_slice(&document[copied..start + offset + 4]);
+            out.push(b's');
+            copied = start + offset + 4;
+            addresses.push(address);
+        }
+    }
+    if addresses.is_empty() {
+        return None;
+    }
+    out.extend_from_slice(&document[copied..]);
+    Some((out, addresses))
+}
+
+fn has_ip_host(address: &str) -> bool {
+    let host = address["http://".len()..].split(['/', '?', '#', ':']).next();
+    host.is_some_and(|host| host.starts_with('[') || host.parse::<std::net::Ipv4Addr>().is_ok())
+}
+
+/// `address` as the engine reports it once it has the `https` scheme.
+fn upgraded_address(address: &str) -> String {
+    let rest = &without_fragment(address)["http://".len()..];
+    let host_len = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (host, path) = rest.split_at(host_len);
+    let slash = if path.starts_with('/') { "" } else { "/" };
+    format!("https://{}{slash}{path}", host.to_ascii_lowercase())
 }
 
 impl View {
@@ -745,9 +831,7 @@ impl View {
 
     /// `WebView.loadDataWithBaseURL`: the document gets the base URL as its own
     /// URL, so relative links, the origin and page storage work as on Android.
-    /// Without a usable base URL it is a `data:` document. An `https` document that
-    /// may show `http` content is one too: the engine blocks that content in every
-    /// document with an `https` URL of its own, whatever `setMixedContentMode` says.
+    /// Without a usable base URL it is a `data:` document.
     pub fn load_document(
         &self,
         data: &str,
@@ -765,10 +849,6 @@ impl View {
         } else {
             data.as_bytes().to_vec()
         };
-        if base.starts_with("https://") && self.allows_mixed_content() && names_http_resource(&body)
-        {
-            return self.load_data(data, mime, encoding, base_url);
-        }
         let mime = if mime.to_ascii_lowercase().contains("charset=") {
             mime.to_string()
         } else {
@@ -791,6 +871,55 @@ impl View {
             loaded["url"] = json!(base);
         }
         Ok(loaded)
+    }
+
+    /// Prepare a main document for `setMixedContentMode` (see [`MixedHttp`]).
+    pub(crate) fn allow_mixed_http(&self, url: &str, mime: Option<&str>, body: Vec<u8>) -> Vec<u8> {
+        let html = mime.is_some_and(|mime| mime.to_ascii_lowercase().starts_with("text/html"));
+        let mode = self.engine_settings.lock().expect("engine settings").mixed_content_mode;
+        if !html || !url.starts_with("https://") || mode == 1 {
+            return body;
+        }
+        let Some((body, addresses)) = upgrade_http_resources(&body, mode == 0) else {
+            return body;
+        };
+        self.mixed_http.lock().expect("mixed http").addresses = addresses
+            .into_iter()
+            .map(|address| (upgraded_address(&address), address))
+            .collect();
+        let _ = self.apply_fetch_patterns();
+        body
+    }
+
+    /// The address a paused request must go to.
+    pub(crate) fn original_address(&self, request_id: &str, url: String) -> String {
+        let mut active = self.mixed_http.lock().expect("mixed http");
+        let Some(address) = active.addresses.get(without_fragment(&url)).cloned() else {
+            return url;
+        };
+        active.requests.insert(request_id.to_string(), address.clone());
+        address
+    }
+
+    pub(super) fn take_original_address(&self, request_id: &str) -> Option<String> {
+        self.mixed_http.lock().expect("mixed http").requests.remove(request_id)
+    }
+
+    pub(crate) fn forget_mixed_http(&self) {
+        let known = std::mem::take(&mut *self.mixed_http.lock().expect("mixed http"));
+        if !known.addresses.is_empty() {
+            let _ = self.apply_fetch_patterns();
+        }
+    }
+
+    pub(super) fn mixed_http_patterns(&self) -> Vec<Value> {
+        self.mixed_http
+            .lock()
+            .expect("mixed http")
+            .addresses
+            .keys()
+            .map(|url| json!({"urlPattern": escape_pattern(url), "requestStage": "Request"}))
+            .collect()
     }
 
     fn arm_main_request(&self, url: &str, request: MainRequest) -> Result<()> {
@@ -2116,5 +2245,28 @@ mod tests {
         assert_eq!(console_text(&args), "n 3 Array(2) undefined");
         assert_eq!(console_level("assert"), "error");
         assert_eq!(console_level("info"), "log");
+    }
+
+    #[test]
+    fn only_http_resources_that_the_engine_blocks_are_upgraded() {
+        let page = b"<a href=\"http://a.test/l\">http://a.test/t</a><img src='http://a.test/i.png'>\
+            <link rel=canonical href=\"http://a.test/c\"><LINK rel=stylesheet HREF=\"http://a.test/s.css\">\
+            <script src = 'http://A.test/j.js?x=1&amp;y=2'></script><iframe title=\"src=http://a.test/n\" src=http://a.test></iframe>\
+            <script src=\"http://localhost/l.js\"></script><script data-src=\"http://a.test/d.js\"></script>";
+        let (out, addresses) = upgrade_http_resources(page, true).expect("active content");
+        let expected = String::from_utf8_lossy(page)
+            .replace("http://a.test/s.css", "https://a.test/s.css")
+            .replace("http://A.test/j.js", "https://A.test/j.js")
+            .replace("src=http://a.test>", "src=https://a.test>");
+        assert_eq!(String::from_utf8_lossy(&out), expected);
+        assert_eq!(
+            addresses,
+            ["http://a.test/s.css", "http://A.test/j.js?x=1&y=2", "http://a.test"]
+        );
+        assert_eq!(upgraded_address(&addresses[1]), "https://a.test/j.js?x=1&y=2");
+        assert_eq!(upgraded_address(&addresses[2]), "https://a.test/");
+        assert!(upgrade_http_resources(page, false).is_none());
+        let (out, _) = upgrade_http_resources(b"<img src=http://10.0.0.2:80/i.png>", false).unwrap();
+        assert_eq!(out, b"<img src=https://10.0.0.2:80/i.png>");
     }
 }
