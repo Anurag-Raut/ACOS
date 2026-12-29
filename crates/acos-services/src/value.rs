@@ -440,6 +440,14 @@ impl Value {
     pub fn as_bundle(&self) -> Option<&Bundle> {
         match self {
             Self::Bundle(Some(b)) => Some(b),
+            Self::Parcelable(p) | Self::TypedObject(p) | Self::NamedParcelable(p)
+                if p.class() == Some("android.os.Bundle") =>
+            {
+                match p.field(0) {
+                    Some(Self::Bundle(Some(b))) => Some(b),
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }

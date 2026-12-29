@@ -830,6 +830,7 @@ pub struct ServiceHost {
     a11y: Option<std::sync::Weak<std::sync::Mutex<crate::misc::A11yState>>>,
     /// The Session's shared account state and authenticator binds.
     account: Option<std::sync::Weak<std::sync::Mutex<crate::account::AccountState>>>,
+    sync: Option<std::sync::Weak<std::sync::Mutex<crate::provider::SyncState>>>,
     /// The default-network state the session's `connectivity` service answers
     /// from (`core`'s, or the `network` module's while it is attached). A module
     /// whose own state changes the default network (`net.wifi`) moves it through
@@ -1262,6 +1263,7 @@ impl ServiceHost {
             statusbar: None,
             a11y: None,
             account: None,
+            sync: None,
             connectivity: None,
             a11y_connection: None,
             a11y_window_token: None,
@@ -3225,6 +3227,27 @@ impl ServiceHost {
         self.account = Some(std::sync::Arc::downgrade(&state));
     }
 
+    pub fn set_sync_state(
+        &mut self,
+        state: std::sync::Arc<std::sync::Mutex<crate::provider::SyncState>>,
+    ) {
+        self.sync = Some(std::sync::Arc::downgrade(&state));
+    }
+
+    #[must_use]
+    pub fn take_sync_spawn_requests(&mut self) -> Vec<crate::ams::ProcessSpawnRequest> {
+        self.sync
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .map(|state| {
+                state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take_spawn_requests()
+            })
+            .unwrap_or_default()
+    }
+
     /// Drain process spawns requested by pending authenticator binds.
     #[must_use]
     pub fn take_account_spawn_requests(&mut self) -> Vec<crate::ams::ProcessSpawnRequest> {
@@ -5021,7 +5044,7 @@ impl ServiceHost {
                 .unwrap_or_default();
             for thread in threads {
                 let mut data = Parcel::new();
-                data.write_interface_token("android.app.IApplicationThread");
+                let _ = data.write_interface_token("android.app.IApplicationThread");
                 data.write_int32(1);
                 let _ = crate::parcelable::write_bundle(&mut data, Some(&bundle));
                 deliveries.push(PendingDelivery {
@@ -5935,7 +5958,20 @@ impl ServiceHost {
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .owns_token(token)
                 });
-            let job_owns = if account_owns {
+            let sync_owns = if account_owns {
+                false
+            } else {
+                self.sync
+                    .as_ref()
+                    .and_then(std::sync::Weak::upgrade)
+                    .is_some_and(|state| {
+                        state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .owns_token(token)
+                    })
+            };
+            let job_owns = if account_owns || sync_owns {
                 false
             } else {
                 self.job_bind
@@ -5989,6 +6025,29 @@ impl ServiceHost {
                     let _ = self.broadcast_intent(&intent);
                 }
                 reply_note = "<account bind>";
+            } else if sync_owns {
+                let sync = self
+                    .sync
+                    .as_ref()
+                    .and_then(std::sync::Weak::upgrade)
+                    .expect("checked above");
+                let outcome = {
+                    let mut state = sync
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.on_publish_service(&args)?
+                };
+                for node in outcome.drop_nodes {
+                    self.drop_dynamic_node(node);
+                }
+                for binder in outcome.retained {
+                    self.retain_binder(binder);
+                }
+                for binder in outcome.released {
+                    self.release_binder(binder);
+                }
+                self.deliveries.extend(outcome.deliveries);
+                reply_note = "<sync bind>";
             } else if job_owns {
                 let (result, stale_tokens, stale_binders) = {
                     let bind = self
@@ -6282,12 +6341,24 @@ impl ServiceHost {
                     let mut state = account
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    match package {
-                        Some(package) => state.on_app_attached(&package, thread.0),
+                    match package.as_deref() {
+                        Some(package) => state.on_app_attached(package, thread.0),
                         None => state.on_primary_app_attached(thread.0),
                     }
                 };
                 self.deliveries.extend(deliveries);
+                if let Some(sync) = self.sync.as_ref().and_then(std::sync::Weak::upgrade) {
+                    let sync_deliveries = {
+                        let mut state = sync
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        match package.as_deref() {
+                            Some(package) => state.on_app_attached(package, thread.0),
+                            None => state.on_primary_app_attached(thread.0),
+                        }
+                    };
+                    self.deliveries.extend(sync_deliveries);
+                }
             }
         }
         // MPROC8: AOSP's `ActiveServices` for a guest-initiated bind. Every step
@@ -6532,15 +6603,47 @@ impl ServiceHost {
     /// Drain `system -> app` deliveries queued by service handlers.
     pub fn take_deliveries(&mut self) -> Vec<PendingDelivery> {
         let mut out = std::mem::take(&mut self.deliveries);
+        let mut added_accounts = Vec::new();
         if let Some(account) = self.account.as_ref().and_then(std::sync::Weak::upgrade) {
-            let (deliveries, stale_nodes) = {
+            let (deliveries, stale_nodes, added) = {
                 let mut state = account
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                (state.take_deliveries(), state.take_stale_nodes())
+                (
+                    state.take_deliveries(),
+                    state.take_stale_nodes(),
+                    state.take_added_accounts(),
+                )
             };
             for node in stale_nodes {
                 self.drop_dynamic_node(node);
+            }
+            out.extend(deliveries);
+            added_accounts = added;
+        }
+        if let Some(sync) = self.sync.as_ref().and_then(std::sync::Weak::upgrade) {
+            let (deliveries, stale_nodes, retained, released) = {
+                let mut state = sync
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for (name, kind) in &added_accounts {
+                    state.on_account_added(name, kind);
+                }
+                (
+                    state.take_deliveries(),
+                    state.take_stale_nodes(),
+                    state.take_retained(),
+                    state.take_released(),
+                )
+            };
+            for node in stale_nodes {
+                self.drop_dynamic_node(node);
+            }
+            for binder in retained {
+                self.retain_binder(binder);
+            }
+            for binder in released {
+                self.release_binder(binder);
             }
             out.extend(deliveries);
         }

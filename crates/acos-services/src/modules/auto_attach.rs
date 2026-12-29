@@ -4,7 +4,7 @@ use acos_apk::Apk;
 use crate::module::{ModuleConfig, ModuleSpec, Profile};
 use crate::capability_prompts::SETTINGS_ACTIONS;
 use crate::modules::{
-    accessibility, media_projection, permissions, settings, wallpaper, webview,
+    accessibility, launcher, media_projection, permissions, settings, wallpaper, webview,
 };
 use crate::permissions::{protection_bits, PermissionStore};
 
@@ -331,6 +331,18 @@ pub fn auto_attach_specs(apk: &Apk, specs: &mut Vec<ModuleSpec>) {
     auto_attach_specs_with(apk, specs, |spec| {
         crate::module::missing_system_apk(std::slice::from_ref(spec))
     })
+}
+
+pub fn auto_attach_instrumentation_launcher(specs: &mut Vec<ModuleSpec>) {
+    if specs.iter().any(|spec| spec.id == launcher::MODULE_ID) {
+        return;
+    }
+    let mut spec = ModuleSpec::new(launcher::MODULE_ID, Profile::Real);
+    spec.auto = Some("instrumentation session".to_string());
+    skip_if_system_apk_missing(&mut spec, |spec| {
+        crate::module::missing_system_apk(std::slice::from_ref(spec))
+    });
+    specs.push(spec);
 }
 
 #[cfg(test)]

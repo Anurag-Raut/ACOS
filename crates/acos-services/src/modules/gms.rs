@@ -527,6 +527,8 @@ pub fn synthetic_manifest() -> acos_apk::manifest::Manifest {
             process: None,
             isolated_process: None,
             permission: None,
+            read_permission: None,
+            write_permission: None,
             foreground_service_type: None,
             grant_uri_permissions: None,
             init_order: None,

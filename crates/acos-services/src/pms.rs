@@ -2468,7 +2468,16 @@ impl InstalledPackage {
         for c in &merged_manifest.providers {
             let name = acos_apk::manifest::fq_name(&provider_package, &c.name);
             let process = resolve_process_name(&provider_package, c.process.as_deref());
-            let permission = c.permission.clone().unwrap_or_default();
+            let read_permission = c
+                .read_permission
+                .clone()
+                .or_else(|| c.permission.clone())
+                .unwrap_or_default();
+            let write_permission = c
+                .write_permission
+                .clone()
+                .or_else(|| c.permission.clone())
+                .unwrap_or_default();
             let exported = c.exported.unwrap_or(false);
             for authority in &c.authorities {
                 providers.push(ProviderInfo {
@@ -2476,8 +2485,8 @@ impl InstalledPackage {
                     package_name: provider_package.clone(),
                     authority: authority.clone(),
                     process_name: process.clone(),
-                    read_permission: permission.clone(),
-                    write_permission: permission.clone(),
+                    read_permission: read_permission.clone(),
+                    write_permission: write_permission.clone(),
                     exported,
                     grant_uri_permissions: c.grant_uri_permissions.unwrap_or(false),
                     init_order: c.init_order.unwrap_or(0),

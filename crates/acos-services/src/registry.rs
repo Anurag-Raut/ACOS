@@ -901,12 +901,21 @@ pub fn install_with_handles_and_insets(
     let content_shared = Arc::clone(&shared);
     let content_pms = Arc::clone(&pms_shared);
     let content_permissions = Arc::clone(&permissions);
+    let sync_state = crate::provider::SyncState::new(
+        Arc::clone(&pms_shared),
+        Arc::clone(&atms),
+        Arc::clone(&account_state),
+        host.node_registrar(),
+    );
+    host.set_sync_state(Arc::clone(&sync_state));
+    let content_sync = Arc::clone(&sync_state);
     host.register("content", "android.content.IContentService", move |_w| {
         Box::new(
             crate::provider::ContentServiceService::new(Arc::clone(&contentservice))
                 .with_shared_storage(Arc::clone(&content_shared))
                 .with_pms(Arc::clone(&content_pms))
-                .with_permissions(Arc::clone(&content_permissions)),
+                .with_permissions(Arc::clone(&content_permissions))
+                .with_sync(Arc::clone(&content_sync)),
         ) as Box<dyn ServiceObject>
     });
     let input_dispatch = Arc::clone(input_host.state());

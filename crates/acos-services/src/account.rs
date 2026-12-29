@@ -246,6 +246,7 @@ pub struct AccountState {
     unsupported: Vec<UnsupportedNote>,
     spawn_requests: Vec<(String, String)>,
     stale_nodes: Vec<BinderId>,
+    added_accounts: Vec<(String, String)>,
     persist_path: Option<PathBuf>,
 }
 
@@ -272,6 +273,7 @@ impl AccountState {
             unsupported: Vec::new(),
             spawn_requests: Vec::new(),
             stale_nodes: Vec::new(),
+            added_accounts: Vec::new(),
             persist_path: None,
         }
     }
@@ -1135,8 +1137,22 @@ impl AccountState {
         }
         let notification_key = entry.key.clone();
         self.accounts.push(entry);
+        self.added_accounts
+            .push((notification_key.name.clone(), notification_key.kind.clone()));
         self.notify_change(&notification_key);
         true
+    }
+
+    pub fn accounts_of_type(&self, account_type: &str) -> Vec<(String, String)> {
+        self.accounts
+            .iter()
+            .filter(|entry| entry.key.kind == account_type)
+            .map(|entry| (entry.key.name.clone(), entry.key.kind.clone()))
+            .collect()
+    }
+
+    pub fn take_added_accounts(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.added_accounts)
     }
 
     fn next_access_id(&mut self) -> String {

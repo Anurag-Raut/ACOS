@@ -1004,7 +1004,16 @@ impl DeclaredProvider {
             Some(process) => process.to_string(),
             None => package.to_string(),
         };
-        let permission = c.permission.clone().unwrap_or_default();
+        let read_permission = c
+            .read_permission
+            .clone()
+            .or_else(|| c.permission.clone())
+            .unwrap_or_default();
+        let write_permission = c
+            .write_permission
+            .clone()
+            .or_else(|| c.permission.clone())
+            .unwrap_or_default();
         let authorities = if c.authorities.is_empty() {
             vec![c.name.clone()]
         } else {
@@ -1018,8 +1027,8 @@ impl DeclaredProvider {
                 authority,
                 exported: c.exported.unwrap_or(false),
                 process_name: process_name.clone(),
-                read_permission: permission.clone(),
-                write_permission: permission.clone(),
+                read_permission: read_permission.clone(),
+                write_permission: write_permission.clone(),
                 grant_uri_permissions: c.grant_uri_permissions.unwrap_or(false),
                 init_order: c.init_order.unwrap_or(0),
             })
@@ -7650,6 +7659,14 @@ impl AmsState {
                 self.providers.insert(auth.to_string(), cloned);
             }
         }
+    }
+
+    pub fn remove_content_providers_matching<F>(&mut self, mut predicate: F)
+    where
+        F: FnMut(&str, &ProviderRecord) -> bool,
+    {
+        self.providers
+            .retain(|authority, record| !predicate(authority, record));
     }
 
     /// Drain the queued launches (runtime materialises the transactions).

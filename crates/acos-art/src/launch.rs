@@ -2186,13 +2186,16 @@ impl SecondaryPool {
         &mut self,
         package: &str,
         uid: Option<u32>,
+        target_tag: Option<u32>,
         reason: &str,
     ) -> Vec<serde_json::Value> {
         let tags: Vec<u32> = self
             .guests
             .iter()
             .filter_map(|(tag, guest)| {
-                let matched = if package.is_empty() {
+                let matched = if let Some(expected_tag) = target_tag {
+                    *tag == expected_tag
+                } else if package.is_empty() {
                     uid.is_some() && guest.spec.uid == uid.map(|value| value as i32)
                 } else {
                     guest.spec.package == package
@@ -2890,6 +2893,9 @@ pub(crate) fn launch_session(
         }
     }
     acos_services::modules::auto_attach::auto_attach_specs(&source_apk, &mut module_specs);
+    if opts.instrumentation.is_some() {
+        acos_services::modules::auto_attach::auto_attach_instrumentation_launcher(&mut module_specs);
+    }
     if !acos_services::network::spike_override() {
         module_specs.extend(auto_network_spec(&source_manifest.uses_permissions, &module_specs, || {
             network_unavailable_reason(session_dir.is_some() || zygote_app.is_some())
@@ -10742,7 +10748,12 @@ fn drain_permission_kills(
     }
     let mut primary_killed = false;
     for kill in kills {
-        for record in secondary.kill_for_permission(&kill.package, kill.uid, &kill.reason) {
+        for record in secondary.kill_for_permission(
+            &kill.package,
+            kill.uid,
+            kill.target_tag,
+            &kill.reason,
+        ) {
             evidence.push(record);
         }
         if !kill.background_only

@@ -1251,11 +1251,16 @@ impl Peer {
         let Ok(object) = self.host.ensure("android.app.IActivityTaskManager") else {
             return;
         };
+        let mut atms_deliveries = Vec::new();
         if let Some(atms) = object
             .as_any_mut()
             .and_then(|any| any.downcast_mut::<acos_services::atms::AtmsService>())
         {
             atms.note_process_died(tag);
+            atms_deliveries = atms.take_pending_reverse_deliveries();
+        }
+        for delivery in atms_deliveries {
+            self.host.queue_delivery(delivery);
         }
         // MPROC8: a caller bound to one of this process's services gets
         // `onServiceDisconnected` (`IServiceConnection.connected(name, null,
@@ -1271,6 +1276,7 @@ impl Peer {
     pub fn take_spawn_requests(&mut self) -> Vec<acos_services::ams::ProcessSpawnRequest> {
         let mut requests = self.host.take_accessibility_spawn_requests();
         requests.extend(self.host.take_account_spawn_requests());
+        requests.extend(self.host.take_sync_spawn_requests());
         let Ok(object) = self.host.ensure("android.app.IActivityTaskManager") else {
             return requests;
         };

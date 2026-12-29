@@ -681,6 +681,13 @@ pub struct GuestProvider {
 
 /// A caller blocked in `ActivityThread.acquireProvider` waiting for a provider
 /// process to publish.
+#[derive(Debug, Clone)]
+pub struct PendingMimeTypeRequest {
+    pub authority: String,
+    pub uri: String,
+    pub callback: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderWaiter {
     /// Requested authority.
@@ -1177,6 +1184,10 @@ pub struct AtmsState {
     pub guest_providers: std::collections::BTreeMap<String, GuestProvider>,
     /// Callers waiting for a provider process to publish.
     pub provider_waiters: Vec<ProviderWaiter>,
+    /// Callers waiting for a provider process to publish for `getMimeTypeFilterAsync`.
+    pub pending_mime_type_requests: Vec<PendingMimeTypeRequest>,
+    /// Restart attempts for launching providers that crashed before publishing.
+    provider_launch_restarts: std::collections::BTreeMap<String, u32>,
     /// Registered `IUidObserver` callbacks.
     uid_observers: Vec<UidObserverRegistration>,
     /// Tracked uid records, mirroring AOSP's active `UidRecord`s.
@@ -1295,6 +1306,8 @@ impl AtmsState {
             provider_registry: crate::provider::ProviderRegistry::new(),
             guest_providers: std::collections::BTreeMap::new(),
             provider_waiters: Vec::new(),
+            pending_mime_type_requests: Vec::new(),
+            provider_launch_restarts: std::collections::BTreeMap::new(),
             uid_observers: Vec::new(),
             uid_records: std::collections::BTreeMap::new(),
             uid_event_log: Vec::new(),
@@ -1722,6 +1735,32 @@ impl AtmsState {
                 publisher_tag,
             };
             self.guest_providers.insert(authority.clone(), entry);
+            self.provider_launch_restarts.remove(&authority);
+            let mime_requests: Vec<PendingMimeTypeRequest> = self
+                .pending_mime_type_requests
+                .iter()
+                .filter(|req| req.authority == authority)
+                .cloned()
+                .collect();
+            self.pending_mime_type_requests
+                .retain(|req| req.authority != authority);
+            for req in mime_requests {
+                self.pending_reverse_calls.push((
+                    binder,
+                    "android.content.IContentProvider".to_string(),
+                    "getTypeAnonymousAsync".to_string(),
+                    vec![
+                        Value::Parcelable(Parcelable::ordered(
+                            "android.net.Uri",
+                            vec![Value::Int(1), Value::Str8(Some(req.uri))],
+                        )),
+                        Value::Parcelable(Parcelable::ordered(
+                            "android.os.RemoteCallback",
+                            vec![Value::Binder(Some(acos_parcel::BinderId(req.callback)))],
+                        )),
+                    ],
+                ));
+            }
             let waiters: Vec<ProviderWaiter> = self
                 .provider_waiters
                 .iter()
@@ -1834,9 +1873,125 @@ impl AtmsState {
                 .top_process
                 .as_ref()
                 .is_some_and(|top| top.load(std::sync::atomic::Ordering::Relaxed) == tag);
+        let dead_process = self
+            .processes
+            .iter()
+            .find(|p| p.tag == tag)
+            .map(|p| (p.package_name.clone(), p.process_name.clone()));
+        let dead_process_name = dead_process
+            .as_ref()
+            .map(|(_, name)| name.clone())
+            .filter(|name| !name.is_empty())
+            .or_else(|| self.process_names.get(&tag).cloned())
+            .unwrap_or_default();
         self.processes.retain(|p| p.tag != tag);
+        let dead_providers: Vec<(String, u64)> = self
+            .guest_providers
+            .iter()
+            .filter(|(_, provider)| provider.publisher_tag == tag)
+            .map(|(authority, provider)| (authority.clone(), provider.binder))
+            .collect();
         self.guest_providers
             .retain(|_, provider| provider.publisher_tag != tag);
+        self.ams.remove_content_providers_matching(|authority, record| {
+            dead_providers.iter().any(|(dead_auth, dead_binder)| {
+                dead_auth == authority || (*dead_binder != 0 && record.binder == *dead_binder)
+            }) || (record.binder != 0 && process_tag_of(record.binder) == tag)
+        });
+        let live_threads: Vec<u64> = self
+            .processes
+            .iter()
+            .filter(|p| p.tag != tag)
+            .filter_map(|p| p.app_thread.filter(|&t| t != 0))
+            .collect();
+        for (_, dead_binder) in &dead_providers {
+            if *dead_binder == 0 {
+                continue;
+            }
+            for thread in &live_threads {
+                self.pending_reverse_calls.push((
+                    *thread,
+                    "android.app.IApplicationThread".to_string(),
+                    "unstableProviderDied".to_string(),
+                    vec![Value::Binder(Some(acos_parcel::BinderId(*dead_binder)))],
+                ));
+            }
+        }
+        if !dead_process_name.is_empty() {
+            let mut waiting_authorities: Vec<String> = self
+                .provider_waiters
+                .iter()
+                .map(|w| w.authority.clone())
+                .chain(
+                    self.pending_mime_type_requests
+                        .iter()
+                        .map(|r| r.authority.clone()),
+                )
+                .collect();
+            waiting_authorities.sort();
+            waiting_authorities.dedup();
+            let mut restarted_processes = std::collections::BTreeSet::new();
+            for authority in waiting_authorities {
+                let Some(declared) = self.ams.manifests.resolve_provider(&authority) else {
+                    continue;
+                };
+                if declared.process_name != dead_process_name {
+                    continue;
+                }
+                let attempts = self
+                    .provider_launch_restarts
+                    .entry(authority.clone())
+                    .or_insert(0);
+                if *attempts < 1 {
+                    *attempts += 1;
+                    if restarted_processes.insert(declared.process_name.clone()) {
+                        self.ams.request_provider_process(
+                            &declared.package,
+                            &declared.class,
+                            &declared.process_name,
+                        );
+                    }
+                } else {
+                    self.provider_launch_restarts.remove(&authority);
+                    let failed_waiters: Vec<ProviderWaiter> = self
+                        .provider_waiters
+                        .iter()
+                        .filter(|w| w.authority == authority)
+                        .cloned()
+                        .collect();
+                    self.provider_waiters.retain(|w| w.authority != authority);
+                    for waiter in failed_waiters {
+                        self.pending_reverse_calls.push((
+                            waiter.caller_thread,
+                            "android.app.IApplicationThread".to_string(),
+                            "notifyContentProviderPublishStatus".to_string(),
+                            vec![
+                                Value::TypedObject(Parcelable::Null),
+                                Value::Str(Some(authority.clone())),
+                                Value::Int(waiter.user_id),
+                                Value::Bool(false),
+                            ],
+                        ));
+                    }
+                    let failed_mime: Vec<PendingMimeTypeRequest> = self
+                        .pending_mime_type_requests
+                        .iter()
+                        .filter(|r| r.authority == authority)
+                        .cloned()
+                        .collect();
+                    self.pending_mime_type_requests
+                        .retain(|r| r.authority != authority);
+                    for req in failed_mime {
+                        self.pending_reverse_calls.push((
+                            req.callback,
+                            crate::a11y_bind::REMOTE_CALLBACK.to_string(),
+                            "sendResult".to_string(),
+                            vec![Value::Bundle(Some(crate::value::Bundle::new()))],
+                        ));
+                    }
+                }
+            }
+        }
         self.tops.remove(&tag);
         self.activities.retain(|a| process_tag_of(a.token) != tag);
         let live_tokens: std::collections::BTreeSet<u64> =
@@ -8586,6 +8741,48 @@ impl AtmsService {
     /// The provider in the holder is the local `IContentProvider` binder
     /// `ServiceHost` dispatches to, and the connection is the real
     /// `ContentProviderConnection` token the framework writes back on release.
+    fn check_content_provider_permission(
+        &self,
+        declared: &crate::ams::DeclaredProvider,
+        state: &AtmsState,
+    ) -> Result<()> {
+        let calling_uid = acos_parcel::calling_uid();
+        if calling_uid == 0 || calling_uid % 100_000 == crate::permissions::SYSTEM_UID {
+            return Ok(());
+        }
+        let provider_uid = state
+            .ams
+            .manifests
+            .package(&declared.package)
+            .map_or(crate::pms::FIXTURE_UID, |package| package.uid);
+        if calling_uid as i32 == provider_uid {
+            return Ok(());
+        }
+        if !declared.exported {
+            return Err(ServiceError::android(
+                crate::exception::EX_SECURITY,
+                format!(
+                    "Permission Denial: opening provider {} from (uid={calling_uid}) that is not exported from UID {provider_uid}",
+                    declared.class
+                ),
+            ));
+        }
+        let read_ok = declared.read_permission.is_empty()
+            || state.check_permission_for_uid(&declared.read_permission, calling_uid as i32) == 0;
+        let write_ok = declared.write_permission.is_empty()
+            || state.check_permission_for_uid(&declared.write_permission, calling_uid as i32) == 0;
+        if !read_ok && !write_ok {
+            return Err(ServiceError::android(
+                crate::exception::EX_SECURITY,
+                format!(
+                    "Permission Denial: opening provider {} from (uid={calling_uid}) requires {} or {}",
+                    declared.class, declared.read_permission, declared.write_permission
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     fn content_provider_holder(
         &self,
         method: &str,
@@ -8593,8 +8790,9 @@ impl AtmsService {
         caller: &str,
         caller_thread: u64,
         user_id: i32,
+        enforce_permission: bool,
         state: &mut AtmsState,
-    ) -> Option<Parcelable> {
+    ) -> Result<Option<Parcelable>> {
         if let Some(entry) = state.provider_registry.acquire(method, authority, caller) {
             let app = crate::pms::AppInfo::hello_views_fallback(std::path::Path::new(&format!(
                 "{}.apk",
@@ -8616,7 +8814,7 @@ impl AtmsService {
             // `ContentProviderHolder.writeToParcel` (API 34):
             // `info.writeToParcel` (no marker), provider `writeStrongBinder`,
             // connection `writeStrongBinder`, `noReleaseNeeded`, `mLocal`.
-            return Some(Parcelable::ordered(
+            return Ok(Some(Parcelable::ordered(
                 "android.app.ContentProviderHolder",
                 vec![
                     Value::Parcelable(provider_info),
@@ -8630,10 +8828,15 @@ impl AtmsService {
                     // The provider is served in this process, so `mLocal` is true.
                     Value::Int(1),
                 ],
-            ));
+            )));
+        }
+        if enforce_permission {
+            if let Some(declared) = state.ams.manifests.resolve_provider(authority) {
+                self.check_content_provider_permission(&declared, state)?;
+            }
         }
         if let Some(entry) = state.guest_providers.get(authority) {
-            return Some(guest_provider_holder_parcelable(entry));
+            return Ok(Some(guest_provider_holder_parcelable(entry)));
         }
         if let Some(published) = state
             .ams
@@ -8657,7 +8860,7 @@ impl AtmsService {
                 meta_data: Vec::new(),
             }
             .to_parcelable(&app);
-            return Some(Parcelable::ordered(
+            return Ok(Some(Parcelable::ordered(
                 "android.app.ContentProviderHolder",
                 vec![
                     Value::Parcelable(provider_info),
@@ -8666,9 +8869,11 @@ impl AtmsService {
                     Value::Int(1),
                     Value::Int(i32::from(caller == published.package)),
                 ],
-            ));
+            )));
         }
-        let declared = state.ams.manifests.resolve_provider(authority)?;
+        let Some(declared) = state.ams.manifests.resolve_provider(authority) else {
+            return Ok(None);
+        };
         let caller_tag = process_tag_of(caller_thread);
         let caller_process = state
             .process(caller_tag)
@@ -8684,7 +8889,7 @@ impl AtmsService {
             })
             .unwrap_or_default();
         if !caller_process.is_empty() && declared.process_name == caller_process {
-            return Some(declared_provider_holder(&declared, state, true));
+            return Ok(Some(declared_provider_holder(&declared, state, true)));
         }
         state.add_provider_waiter(authority, caller_thread, user_id);
         state.ams.request_provider_process(
@@ -8692,7 +8897,7 @@ impl AtmsService {
             &declared.class,
             &declared.process_name,
         );
-        Some(declared_provider_holder(&declared, state, false))
+        Ok(Some(declared_provider_holder(&declared, state, false)))
     }
 }
 
@@ -8702,7 +8907,7 @@ fn guest_provider_holder_parcelable(entry: &GuestProvider) -> Parcelable {
         vec![
             Value::Parcelable(entry.info.clone()),
             Value::Binder(Some(acos_parcel::BinderId(entry.binder))),
-            Value::Binder(None),
+            Value::Binder(Some(acos_parcel::BinderId(entry.binder))),
             Value::Int(1),
             Value::Int(0),
         ],
@@ -8846,6 +9051,32 @@ impl AtmsService {
         if let Ok(mut state) = self.state.lock() {
             state.process_died(tag);
         }
+    }
+
+    pub fn take_pending_reverse_deliveries(&mut self) -> Vec<PendingDelivery> {
+        let reverse = {
+            let Ok(mut state) = self.state.lock() else {
+                return Vec::new();
+            };
+            std::mem::take(&mut state.pending_reverse_calls)
+        };
+        let mut deliveries = Vec::new();
+        for (target, interface, method, values) in reverse {
+            let Some(info) = acos_aidl::lookup_by_name(&interface, &method) else {
+                continue;
+            };
+            let Ok(data) = crate::codec::build_request(&interface, info, &values) else {
+                continue;
+            };
+            deliveries.push(PendingDelivery {
+                target: acos_parcel::BinderId(target),
+                interface,
+                code: info.code,
+                method,
+                data,
+            });
+        }
+        deliveries
     }
 
     /// MPROC5c: the processes the idle kill may take
@@ -10123,8 +10354,9 @@ impl AtmsService {
                     caller,
                     caller_thread,
                     user_id,
+                    true,
                     state,
-                );
+                )?;
                 vec![match holder {
                     Some(h) => Value::TypedObject(h),
                     None => Value::TypedObject(Parcelable::Null),
@@ -10142,8 +10374,9 @@ impl AtmsService {
                     caller,
                     0,
                     user_id,
+                    false,
                     state,
-                );
+                )?;
                 vec![match holder {
                     Some(h) => Value::TypedObject(h),
                     None => Value::TypedObject(Parcelable::Null),
@@ -10191,7 +10424,38 @@ impl AtmsService {
                     .strip_prefix("content://")
                     .and_then(|rest| rest.split('/').next())
                     .unwrap_or("");
-                if state.provider_registry.get(authority).is_some() {
+                if let Some(entry) = state.guest_providers.get(authority) {
+                    state.pending_reverse_calls.push((
+                        entry.binder,
+                        "android.content.IContentProvider".to_string(),
+                        "getTypeAnonymousAsync".to_string(),
+                        vec![
+                            Value::Parcelable(Parcelable::ordered(
+                                "android.net.Uri",
+                                vec![Value::Int(1), Value::Str8(Some(uri))],
+                            )),
+                            Value::Parcelable(Parcelable::ordered(
+                                "android.os.RemoteCallback",
+                                vec![Value::Binder(Some(callback))],
+                            )),
+                        ],
+                    ));
+                    Vec::new()
+                } else if let Some(declared) = state.ams.manifests.resolve_provider(authority) {
+                    state
+                        .pending_mime_type_requests
+                        .push(PendingMimeTypeRequest {
+                            authority: authority.to_string(),
+                            uri,
+                            callback: callback.0,
+                        });
+                    state.ams.request_provider_process(
+                        &declared.package,
+                        &declared.class,
+                        &declared.process_name,
+                    );
+                    Vec::new()
+                } else if state.provider_registry.get(authority).is_some() {
                     return Err(ServiceError::UnsupportedAndroidApi {
                         interface: interface.to_string(),
                         code: method.code,
@@ -10199,20 +10463,21 @@ impl AtmsService {
                             "getMimeTypeFilterAsync for content provider authority {authority}"
                         ),
                     });
+                } else {
+                    let mut data = acos_parcel::Parcel::new();
+                    data.write_interface_token(crate::a11y_bind::REMOTE_CALLBACK)
+                        .map_err(ServiceError::Parcel)?;
+                    data.write_int32(1);
+                    parcelable::write_bundle(&mut data, Some(&crate::value::Bundle::new()))?;
+                    deliveries.push(PendingDelivery {
+                        target: callback,
+                        interface: crate::a11y_bind::REMOTE_CALLBACK.to_string(),
+                        code: 1,
+                        method: "sendResult".to_string(),
+                        data,
+                    });
+                    Vec::new()
                 }
-                let mut data = acos_parcel::Parcel::new();
-                data.write_interface_token(crate::a11y_bind::REMOTE_CALLBACK)
-                    .map_err(ServiceError::Parcel)?;
-                data.write_int32(1);
-                parcelable::write_bundle(&mut data, Some(&crate::value::Bundle::new()))?;
-                deliveries.push(PendingDelivery {
-                    target: callback,
-                    interface: crate::a11y_bind::REMOTE_CALLBACK.to_string(),
-                    code: 1,
-                    method: "sendResult".to_string(),
-                    data,
-                });
-                Vec::new()
             }
             (AtmsInterface::ActivityManager, "removeContentProvider") => {
                 // One-way: `removeContentProvider(IBinder connection, boolean
@@ -10243,6 +10508,54 @@ impl AtmsService {
             // from a client has nothing to add. Android ignores a report about a
             // live provider too.
             (AtmsInterface::ActivityManager, "unstableProviderDied") => Vec::new(),
+            (AtmsInterface::ActivityManager, "appNotRespondingViaProvider") => {
+                let calling_uid = acos_parcel::calling_uid();
+                let uid = i32::try_from(calling_uid).unwrap_or(-1);
+                let allowed = matches!(calling_uid % 100_000, 0 | 1000 | 2000)
+                    || state.check_permission_for_uid("android.permission.REMOVE_TASKS", uid) == 0;
+                if !allowed {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_SECURITY,
+                        format!(
+                            "Permission Denial: appNotRespondingViaProvider() from pid={}, uid={calling_uid} requires android.permission.REMOVE_TASKS",
+                            std::process::id()
+                        ),
+                    ));
+                }
+                let connection = args
+                    .first()
+                    .and_then(Value::as_binder)
+                    .map(|b| b.0)
+                    .unwrap_or(0);
+                if connection != 0 {
+                    let target = state
+                        .guest_providers
+                        .values()
+                        .find(|gp| gp.binder == connection)
+                        .map(|gp| (gp.publisher_tag, gp.package.clone()))
+                        .or_else(|| {
+                            let tag = process_tag_of(connection);
+                            (tag != 0).then(|| {
+                                let pkg = state
+                                    .process(tag)
+                                    .map(|p| p.package_name.clone())
+                                    .unwrap_or_default();
+                                (tag, pkg)
+                            })
+                        });
+                    if let Some((tag, package)) = target {
+                        if tag != 0 {
+                            if let Some(store) = state.runtime_permissions.as_ref() {
+                                store
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .request_tag_kill(tag, &package, "appNotRespondingViaProvider");
+                            }
+                        }
+                    }
+                }
+                Vec::new()
+            }
             (AtmsInterface::ActivityManager, "refContentProvider") => {
                 // `refContentProvider(IBinder connection, int stable, int
                 // unstable)`: the framework asserts on a `false` reply.

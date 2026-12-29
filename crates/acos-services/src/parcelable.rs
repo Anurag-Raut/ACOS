@@ -1282,6 +1282,22 @@ pub static SPECS: &[ParcelableSpec] = &[
         fields: &[FieldOp::Bundle],
         verification: Verification::Curated,
     },
+    ParcelableSpec {
+        class: "android.content.SyncRequest",
+        fields: &[
+            FieldOp::Bundle,
+            FieldOp::Long,
+            FieldOp::Long,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Named("android.accounts.Account"),
+            FieldOp::Str16,
+        ],
+        verification: Verification::Curated,
+    },
     // `MemoryIntArray.writeToParcel` writes a single `ParcelFileDescriptor`;
     // the Settings provider hands the framework a generation counter in this
     // shape (REPORT §3.7). The Java reader is `MemoryIntArray.CREATOR`.
