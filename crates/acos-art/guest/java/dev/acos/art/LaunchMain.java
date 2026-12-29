@@ -126,6 +126,7 @@ public final class LaunchMain {
     /** W31: where `sAppFlags` came from (`manifest`, `env`, or `default`). */
     static String sAppFlagsSource = "default";
     static int sTargetSdk = 34;
+    static int sNetworkSecurityConfigRes = 0;
     /** P12: the agent's animation choice for this session (`ACOS_ANIMATIONS`). */
     static boolean sAnimationsRequested = true;
     static String sAnimationsRequestSource = "default";
@@ -406,6 +407,14 @@ public final class LaunchMain {
                 try {
                     sTargetSdk = Integer.parseInt(targetSdk.trim());
                 } catch (NumberFormatException ignored) {
+                }
+            }
+            String nsConfig = System.getenv("ACOSLAUNCH_NETWORK_SECURITY_CONFIG_RES");
+            if (nsConfig != null && nsConfig.trim().length() > 0) {
+                try {
+                    sNetworkSecurityConfigRes = Integer.parseInt(nsConfig.trim());
+                } catch (NumberFormatException ignored) {
+                    sNetworkSecurityConfigRes = 0;
                 }
             }
             String resume = System.getenv("ACOSLAUNCH_RESUME_MS");
@@ -9214,6 +9223,9 @@ public final class LaunchMain {
                 + Integer.toHexString(ai.flags)
                 + " source=" + (sAppFlags != -1 ? sAppFlagsSource : "default"));
         System.out.flush();
+        if (sNetworkSecurityConfigRes != 0) {
+            set(ai, "networkSecurityConfigRes", Integer.valueOf(sNetworkSecurityConfigRes));
+        }
         // No `FLAG_HARDWARE_ACCELERATED`: the platform default for an app that
         // does not ask for it is the software ViewRootImpl path, which is the
         // only drawing route a surface-less ACOS window can serve at all

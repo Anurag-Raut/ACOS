@@ -945,6 +945,8 @@ struct SecondarySpec {
     target_sdk: i32,
     /// Manifest-derived `ApplicationInfo.flags` (`-1` = none).
     app_flags: i64,
+    /// Manifest-declared `android:networkSecurityConfig` resource id (`0` = none).
+    network_security_config_res: i64,
     /// The `<activity android:configChanges>` bitmask.
     config_changes: u32,
     /// The softInputMode of the package's launcher activity.
@@ -1303,6 +1305,12 @@ impl SecondaryShared {
         sb.env("ACOS_ANIMATIONS", self.animations);
         sb.env("ACOSLAUNCH_THEME", self.theme);
         sb.env("ACOSLAUNCH_TARGET_SDK", &spec.target_sdk.to_string());
+        if spec.network_security_config_res > 0 {
+            sb.env(
+                "ACOSLAUNCH_NETWORK_SECURITY_CONFIG_RES",
+                &spec.network_security_config_res.to_string(),
+            );
+        }
         if !spec.shared_library_infos.is_empty() {
             sb.env("ACOSLAUNCH_SHARED_LIBRARY_INFOS", &spec.shared_library_infos);
         }
@@ -1729,6 +1737,9 @@ fn build_secondary_spec(
             .as_ref()
             .map(|state| ((state.app().flags & !(1 << 29)) | (1 << 23)) as u32 as i64)
             .unwrap_or(-1),
+        network_security_config_res: facts
+            .as_ref()
+            .map_or(0, |state| i64::from(state.app().network_security_config_res)),
         config_changes: launcher
             .as_ref()
             .map_or(0, |l| l.config_changes.max(0) as u32),
@@ -3373,6 +3384,9 @@ pub(crate) fn launch_session(
     let target_sdk = installed
         .as_ref()
         .map_or(34, |state| state.app().target_sdk);
+    let network_security_config_res = installed
+        .as_ref()
+        .map_or(0, |state| state.app().network_security_config_res);
 
     // W24: the image's **static RROs** for `framework-res`, applied through the
     // same stock path `render-app`/the session already use (P2c/W18 #2). The
@@ -5231,6 +5245,12 @@ pub(crate) fn launch_session(
     }
     sb.env("ACOSLAUNCH_THEME", theme);
     sb.env("ACOSLAUNCH_TARGET_SDK", &target_sdk.to_string());
+    if network_security_config_res > 0 {
+        sb.env(
+            "ACOSLAUNCH_NETWORK_SECURITY_CONFIG_RES",
+            &network_security_config_res.to_string(),
+        );
+    }
     // K5 / K4 / ADR-0029 `security.keystore`: `real` enables the software
     // AndroidKeyStore JCA provider eagerly (`ACOS_ART_KEYSTORE=on`); explicit
     // `off` forwards `off` (diagnostic-off provider) and suppresses inherited
