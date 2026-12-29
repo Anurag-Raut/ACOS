@@ -1266,6 +1266,13 @@ does not declare is `INVALID_SCENARIO` (status `error`, the app never ran) with
 `details.requested`, `details.resolved` and `details.declared_activities` — not
 `ASSERTION_FAILED`.
 
+If `launch.activity` names a declared activity other than the launcher activity,
+the session starts with that activity, as `adb shell am start -n` does. An
+activity that is not exported opens too, as it does from a root shell. All
+`launch` steps of one scenario must name the same activity. To open a second
+screen in the same session, tap to it or use `service_ctl: {module: intents, op:
+start_activity}`.
+
 **Selectors.** All given fields are ANDed; matching is case-sensitive.
 
 ```yaml

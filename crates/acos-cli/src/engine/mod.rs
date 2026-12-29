@@ -1222,7 +1222,7 @@ impl Backend for EngineBackend {
                 session,
                 package,
                 cause_id,
-                ..
+                manifest,
             } => {
                 // LAUNCHEXTRAS (WVFAIR finding): a scenario's `intent_action`,
                 // `data` and typed `extras` reach the guest through the
@@ -1237,15 +1237,18 @@ impl Backend for EngineBackend {
                 //   started with: the process already received its first Intent
                 //   and a launch step cannot replace it.
                 if session.engine() == Engine::Art {
-                    let declared = request_launch_intent(request);
+                    let mut declared = request_launch_intent(request);
+                    declared.component = manifest.as_ref().and_then(|manifest| {
+                        manifest.non_launcher_component(request.activity.as_deref()?)
+                    });
                     if let Some(detail) = declared.unsupported_detail() {
                         return Err(BackendError::Error {
                             code: acos_protocol::ErrorCode::UnsupportedAndroidApi,
                             detail,
                         });
                     }
-                    if !declared.is_empty() {
-                        if let Some(held) = session.launch_intent() {
+                    if let Some(held) = session.launch_intent() {
+                        if !declared.is_empty() || held.component.is_some() {
                             if held != &declared {
                                 return Err(BackendError::Error {
                                     code: acos_protocol::ErrorCode::InvalidArgument,
@@ -3832,7 +3835,7 @@ mod engine_tests {
     }
 
     /// The pure decision: the normal launch declares nothing; a declared
-    /// Activity is not an Intent field (the executor checks the manifest); and
+    /// Activity needs the manifest, so [`Backend::launch`] adds it; and
     /// a typed extra set is representable. Only a `Parcelable` names a refusal.
     #[test]
     fn the_launch_intent_a_session_can_carry_is_named() {

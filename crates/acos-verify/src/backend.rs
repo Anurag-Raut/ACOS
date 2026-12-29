@@ -185,6 +185,14 @@ impl ManifestInfo {
             None => false,
         }
     }
+
+    /// `activity` as `package/class` when it is a declared activity other than
+    /// the launcher activity, so the launch must name it (`am start -n`).
+    pub fn non_launcher_component(&self, activity: &str) -> Option<String> {
+        let class = resolve_component(&self.package, activity)?;
+        (self.declares_activity(activity) && self.launcher_activity.as_ref() != Some(&class))
+            .then(|| format!("{}/{class}", self.package))
+    }
 }
 
 /// Resolve a launch component (`pkg/.Activity`, `pkg/Activity`, `.Activity`,

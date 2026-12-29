@@ -838,7 +838,15 @@ pub fn run(args: VerifyArgs) -> ExitCode {
         Vec::new()
     };
     let launch_intent = if engine == Engine::Art {
-        match resolve_launch_intent(&scenario, &parsed_scenario) {
+        match resolve_launch_intent(&scenario, &parsed_scenario, |activity| {
+            acos_verify::manifest::load_manifest_with_splits_and_policy(
+                &resolved_apk,
+                &resolved_splits,
+                &crate::root::abi_policy(),
+            )
+            .ok()?
+            .non_launcher_component(activity)
+        }) {
             Ok(intent) => {
                 if intent.unsupported_extra().is_some() {
                     acos_protocol::LaunchIntent::default()
@@ -2044,20 +2052,27 @@ pub fn resolve_extra_apks(
 pub fn resolve_launch_intent(
     scenario: &Path,
     parsed: &acos_protocol::scenario::Scenario,
+    non_launcher_component: impl Fn(&str) -> Option<String>,
 ) -> Result<acos_protocol::LaunchIntent, ProtocolError> {
-    let mut value = acos_protocol::LaunchIntent::default();
-    for step in &parsed.steps {
-        let Some(launch) = &step.launch else { continue };
-        let declared = acos_protocol::LaunchIntent {
+    let launches: Vec<_> = parsed
+        .steps
+        .iter()
+        .filter_map(|step| step.launch.as_ref())
+        .map(|launch| acos_protocol::LaunchIntent {
             action: launch.intent_action.clone(),
             data: launch.data.clone(),
             extras: launch.extras.clone(),
+            component: launch.activity.as_deref().and_then(&non_launcher_component),
             ..Default::default()
-        };
-        if declared.is_empty() {
+        })
+        .collect();
+    let names_a_screen = launches.iter().any(|launch| launch.component.is_some());
+    let mut value = acos_protocol::LaunchIntent::default();
+    for (index, declared) in launches.into_iter().enumerate() {
+        if declared.is_empty() && !names_a_screen {
             continue;
         }
-        if value.is_empty() {
+        if value.is_empty() && (index == 0 || !names_a_screen) {
             value = declared;
         } else if value != declared {
             return Err(ProtocolError::new(
@@ -2391,6 +2406,24 @@ mod final_logd_merge_tests {
         assert_eq!(error.reason, "dump_invalid");
         assert!(!dir.join("logs/logcat.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_steps_must_name_one_screen() {
+        let intent = |body: &str| {
+            let base = "version: 1\nname: d\napp: a.apk\nisolation: process\ndisplay: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}\nsteps:\n";
+            let parsed = acos_protocol::scenario::Scenario::from_yaml_str_unvalidated(&format!("{base}{body}")).unwrap();
+            super::resolve_launch_intent(std::path::Path::new("d.yaml"), &parsed, |activity| {
+                (activity != "a/.Main").then(|| activity.to_string())
+            })
+        };
+        let main = "  - launch: {activity: a/.Main}\n";
+        let other = "  - launch: {activity: a/.Other}\n";
+        assert!(intent(main).unwrap().is_empty());
+        assert_eq!(intent(&format!("{other}{other}")).unwrap().component.as_deref(), Some("a/.Other"));
+        for mixed in [format!("{main}{other}"), format!("{other}{main}")] {
+            assert_eq!(intent(&mixed).unwrap_err().code, acos_protocol::ErrorCode::InvalidScenario);
+        }
     }
 
     #[test]
