@@ -3926,8 +3926,12 @@ fn rsa_and_ec_signing_and_rsa_cipher_operations_match_reference() {
     );
     let rsa_secret = vault_secret(&scratch, &rsa);
     assert!(!contains_subslice(&raw, &rsa_secret));
+    let rsa_key_path = scratch.root.join("rsa-ops.der");
+    fs::write(&rsa_key_path, &rsa_secret).expect("write temporary RSA key");
 
-    // RSA PKCS1 encryption roundtrip.
+    // RSA PKCS1 private-key encryption (Cipher.ENCRYPT_MODE with PrivateKey)
+    // verifies with the public key, and public-key PKCS1 encryption decrypts
+    // through the owner.
     let pkcs1_begin = expect_op_status(
         owner_begin(
             &mut session,
@@ -3946,7 +3950,7 @@ fn rsa_and_ec_signing_and_rsa_cipher_operations_match_reference() {
     );
     pkcs1_begin.assert_no_secret(&rsa_secret, "RSA PKCS1 begin");
     let pkcs1_msg = b"rsa-pkcs1-payload";
-    let pkcs1_ct = expect_op_status(
+    let pkcs1_priv_ct = expect_op_status(
         owner_finish(
             &mut session,
             binder,
@@ -3958,8 +3962,36 @@ fn rsa_and_ec_signing_and_rsa_cipher_operations_match_reference() {
         ),
         op_status::OK,
     );
-    assert_eq!(pkcs1_ct.data.len(), 256);
-    pkcs1_ct.assert_no_secret(&rsa_secret, "RSA PKCS1 encrypt");
+    assert_eq!(pkcs1_priv_ct.data.len(), 256);
+    pkcs1_priv_ct.assert_no_secret(&rsa_secret, "RSA PKCS1 private encrypt");
+    let pkcs1_recovered = run_openssl(
+        &[
+            "pkeyutl",
+            "-verifyrecover",
+            "-inkey",
+            rsa_key_path.to_str().unwrap(),
+            "-keyform",
+            "DER",
+            "-pkeyopt",
+            "rsa_padding_mode:pkcs1",
+        ],
+        Some(&pkcs1_priv_ct.data),
+    );
+    assert_eq!(pkcs1_recovered, pkcs1_msg);
+    let pkcs1_pub_ct = run_openssl(
+        &[
+            "pkeyutl",
+            "-encrypt",
+            "-inkey",
+            rsa_key_path.to_str().unwrap(),
+            "-keyform",
+            "DER",
+            "-pkeyopt",
+            "rsa_padding_mode:pkcs1",
+        ],
+        Some(pkcs1_msg),
+    );
+    assert_eq!(pkcs1_pub_ct.len(), 256);
     let pkcs1_dec_begin = expect_op_status(
         owner_begin(
             &mut session,
@@ -3984,7 +4016,7 @@ fn rsa_and_ec_signing_and_rsa_cipher_operations_match_reference() {
             2001,
             OWNER_PKG,
             pkcs1_dec_begin.op_id,
-            &pkcs1_ct.data,
+            &pkcs1_pub_ct,
         ),
         op_status::OK,
     );
@@ -4019,11 +4051,12 @@ fn rsa_and_ec_signing_and_rsa_cipher_operations_match_reference() {
         op_status::BAD_PADDING,
     );
 
-    // OAEP with SHA-256 and MGF1-SHA-256 (Conscrypt default) roundtrip.
-    for transform in [
-        "RSA/ECB/OAEPPadding",
-        "RSA/ECB/OAEPWithSHA-256AndMGF1Padding",
-        "RSA/ECB/OAEPWithSHA-512AndMGF1Padding",
+    // OAEP with SHA-1/SHA-256/SHA-512: public-key encrypt via OpenSSL, private-key
+    // decrypt via owner; private-key OAEP encrypt is refused.
+    for (transform, oaep_md, mgf1_md) in [
+        ("RSA/ECB/OAEPPadding", "sha1", "sha1"),
+        ("RSA/ECB/OAEPWithSHA-256AndMGF1Padding", "sha256", "sha256"),
+        ("RSA/ECB/OAEPWithSHA-512AndMGF1Padding", "sha512", "sha512"),
     ] {
         let oaep_begin = expect_op_status(
             owner_begin(
@@ -4042,7 +4075,7 @@ fn rsa_and_ec_signing_and_rsa_cipher_operations_match_reference() {
             op_status::OK,
         );
         let msg = b"rsa-oaep-secret-message";
-        let ct = expect_op_status(
+        expect_op_status(
             owner_finish(
                 &mut session,
                 binder,
@@ -4052,9 +4085,28 @@ fn rsa_and_ec_signing_and_rsa_cipher_operations_match_reference() {
                 oaep_begin.op_id,
                 msg,
             ),
-            op_status::OK,
+            op_status::INCOMPATIBLE_PADDING,
         );
-        assert_eq!(ct.data.len(), 256, "{transform} ciphertext length");
+        let oaep_opt = format!("rsa_oaep_md:{oaep_md}");
+        let mgf1_opt = format!("rsa_mgf1_md:{mgf1_md}");
+        let ct = run_openssl(
+            &[
+                "pkeyutl",
+                "-encrypt",
+                "-inkey",
+                rsa_key_path.to_str().unwrap(),
+                "-keyform",
+                "DER",
+                "-pkeyopt",
+                "rsa_padding_mode:oaep",
+                "-pkeyopt",
+                &oaep_opt,
+                "-pkeyopt",
+                &mgf1_opt,
+            ],
+            Some(msg),
+        );
+        assert_eq!(ct.len(), 256, "{transform} ciphertext length");
         let dec_begin = expect_op_status(
             owner_begin(
                 &mut session,
@@ -4079,7 +4131,7 @@ fn rsa_and_ec_signing_and_rsa_cipher_operations_match_reference() {
                 2001,
                 OWNER_PKG,
                 dec_begin.op_id,
-                &ct.data,
+                &ct,
             ),
             op_status::OK,
         );
@@ -6423,7 +6475,8 @@ fn explicit_oaep_parameters_are_forwarded_and_validated() {
     fs::write(&key_path, &secret).expect("write temporary test key");
 
     let msg = b"explicit-oaep-sha256-mgf1sha1";
-    let begin = expect_op_status(
+    // Private-key OAEP encryption is refused by the owner.
+    let enc_begin = expect_op_status(
         owner_begin_oaep(
             &mut session,
             binder,
@@ -6440,22 +6493,23 @@ fn explicit_oaep_parameters_are_forwarded_and_validated() {
         ),
         op_status::OK,
     );
-    let ct = expect_op_status(
+    expect_op_status(
         owner_finish(
             &mut session,
             binder,
             OWNER_UID,
             2001,
             OWNER_PKG,
-            begin.op_id,
+            enc_begin.op_id,
             msg,
         ),
-        op_status::OK,
+        op_status::INCOMPATIBLE_PADDING,
     );
-    let plaintext = run_openssl(
+
+    let ct_bytes = run_openssl(
         &[
             "pkeyutl",
-            "-decrypt",
+            "-encrypt",
             "-inkey",
             key_path.to_str().unwrap(),
             "-keyform",
@@ -6467,9 +6521,38 @@ fn explicit_oaep_parameters_are_forwarded_and_validated() {
             "-pkeyopt",
             "rsa_mgf1_md:sha1",
         ],
-        Some(&ct.data),
+        Some(msg),
     );
-    assert_eq!(plaintext, msg, "owner honored explicit OAEP digest and MGF1");
+    let dec_begin = expect_op_status(
+        owner_begin_oaep(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            rsa.handle_id,
+            rsa.generation,
+            2,
+            "RSA/ECB/OAEPPadding",
+            Some("SHA-256"),
+            Some("SHA-1"),
+            &[],
+        ),
+        op_status::OK,
+    );
+    let plaintext = expect_op_status(
+        owner_finish(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            dec_begin.op_id,
+            &ct_bytes,
+        ),
+        op_status::OK,
+    );
+    assert_eq!(plaintext.data, msg, "owner honored explicit OAEP digest and MGF1");
 
     // Mismatched explicit MGF1 must fail decryption rather than silently
     // falling back to the transformation digest.
@@ -6496,7 +6579,7 @@ fn explicit_oaep_parameters_are_forwarded_and_validated() {
                 2001,
                 OWNER_PKG,
                 wrong_mgf.op_id,
-                &ct.data,
+                &ct_bytes,
             ),
             op_status::BAD_PADDING,
         );

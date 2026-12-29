@@ -63,6 +63,7 @@
 
             let mut dialog = acos_wm::codec::LayoutParams::application("t", "dialog");
             dialog.type_ = TYPE_APPLICATION;
+            dialog.flags = acos_wm::layers::FLAG_NOT_TOUCH_MODAL;
             dialog.width = 600;
             dialog.height = 400;
             wms.wm
