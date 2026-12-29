@@ -4630,6 +4630,80 @@ impl ServiceObject for NetworkPolicyService {
     }
 }
 
+/// Counts the traffic of the Session's network namespace, which the calling
+/// process shares. The kernel gives no count per app, so a query for one uid
+/// answers `TrafficStats.UNSUPPORTED`.
+pub struct NetworkStatsService;
+
+const TRAFFIC_UNSUPPORTED: i64 = -1;
+
+/// `/proc/<pid>/net/dev` columns, in the order of `TrafficStats.TYPE_*`.
+const TRAFFIC_COLUMNS: [usize; 4] = [0, 1, 8, 9];
+
+fn interface_traffic(table: &str, kind: i32, wanted: impl Fn(&str) -> bool) -> i64 {
+    let Some(column) = usize::try_from(kind).ok().and_then(|kind| TRAFFIC_COLUMNS.get(kind)) else {
+        return TRAFFIC_UNSUPPORTED;
+    };
+    table
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(name, _)| wanted(name.trim()))
+        .filter_map(|(_, counts)| counts.split_whitespace().nth(*column)?.parse::<i64>().ok())
+        .sum()
+}
+
+impl ServiceObject for NetworkStatsService {
+    fn call(&mut self, interface: &str, method: &MethodInfo, args: &[Value]) -> Result<CallResult> {
+        let traffic = |kind: Option<&Value>, wanted: &dyn Fn(&str) -> bool| {
+            let kind = kind.and_then(Value::as_int).unwrap_or(-1);
+            let path = format!("/proc/{}/net/dev", acos_parcel::calling_pid());
+            std::fs::read_to_string(path)
+                .map_or(TRAFFIC_UNSUPPORTED, |table| interface_traffic(&table, kind, wanted))
+        };
+        let reply = match (interface, method.name.as_str()) {
+            ("android.net.INetworkStatsService", "getTotalStats") => {
+                vec![Value::Long(traffic(args.first(), &|name| name != "lo"))]
+            }
+            ("android.net.INetworkStatsService", "getIfaceStats") => {
+                let iface = args.first().and_then(Value::as_str).unwrap_or_default();
+                vec![Value::Long(traffic(args.get(1), &|name| name == iface))]
+            }
+            ("android.net.INetworkStatsService", "getUidStats") => {
+                vec![Value::Long(TRAFFIC_UNSUPPORTED)]
+            }
+            ("android.net.INetworkStatsService", "getMobileIfaces") => {
+                vec![Value::StringArray(Some(Vec::new()))]
+            }
+            (
+                "android.net.INetworkStatsService",
+                "incrementOperationCount" | "forceUpdate",
+            ) => Vec::new(),
+            _ => {
+                return Err(ServiceError::UnsupportedAndroidApi {
+                    interface: interface.to_string(),
+                    code: method.code,
+                    method: method.name.clone(),
+                })
+            }
+        };
+        Ok(CallResult {
+            reply,
+            deliveries: Vec::new(),
+        })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn interface_traffic_reads_the_kernel_table() {
+    let table = "Inter-|   Receive  |  Transmit\n \
+                 face |bytes packets errs|bytes packets\n    \
+                 lo: 10 1 0 0 0 0 0 0 10 1 0 0 0 0 0 0\n  \
+                 eth0: 500 5 0 0 0 0 0 0 300 3 0 0 0 0 0 0\n";
+    let read = |kind| interface_traffic(table, kind, |name| name != "lo");
+    assert_eq!([0, 1, 2, 3, 4].map(read), [500, 5, 300, 3, TRAFFIC_UNSUPPORTED]);
+}
+
 // ---------------------------------------------------------------------------
 // game / virtual device / content capture / voice
 // ---------------------------------------------------------------------------

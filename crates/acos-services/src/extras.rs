@@ -449,6 +449,21 @@ fn host_app_dir(
     Ok(current)
 }
 
+/// `StorageManager.getStorageLowBytes`.
+const STORAGE_LOW_PERCENT: u64 = 5;
+const STORAGE_LOW_MAX_BYTES: u64 = 500 * 1024 * 1024;
+
+fn allocatable_bytes(package: &str) -> Result<i64> {
+    let view = storage_view_for(package).ok_or_else(|| {
+        storage_error(format!("storage view for package {package} is not provisioned"))
+    })?;
+    let stat = rustix::fs::statvfs(&view)
+        .map_err(|error| ServiceError::Internal(format!("statvfs of the app storage: {error}")))?;
+    let low = (stat.f_blocks * stat.f_frsize * STORAGE_LOW_PERCENT / 100).min(STORAGE_LOW_MAX_BYTES);
+    let free = (stat.f_bavail * stat.f_frsize).saturating_sub(low);
+    Ok(i64::try_from(free).unwrap_or(i64::MAX))
+}
+
 /// `IStorageManager` handler.
 #[derive(Debug, Default)]
 pub struct StorageService {
@@ -470,6 +485,41 @@ impl StorageService {
 }
 
 impl ServiceObject for StorageService {
+    fn serves_raw(&self, interface: &str, method: &str) -> bool {
+        interface == "android.os.storage.IStorageManager" && method == "allocateBytes"
+    }
+
+    /// Only `allocateBytes` arrives here: its refusal is a `ParcelableException`
+    /// that carries an `IOException`.
+    fn raw_transact(
+        &mut self,
+        interface: &str,
+        code: u32,
+        data: &mut acos_parcel::Parcel,
+        reply: &mut acos_parcel::Parcel,
+    ) -> Result<bool> {
+        let is_allocate = interface == "android.os.storage.IStorageManager"
+            && acos_aidl::lookup(interface, code).is_some_and(|m| m.name == "allocateBytes");
+        if !is_allocate {
+            return Ok(false);
+        }
+        data.read_string16()?;
+        let bytes = data.read_int64()?;
+        data.read_int32()?;
+        let package = data.read_string16()?.unwrap_or_default();
+        let available = allocatable_bytes(&package)?;
+        if bytes <= available {
+            crate::exception::write_no_exception(reply);
+        } else {
+            crate::exception::write_parcelable_exception(
+                reply,
+                "java.io.IOException",
+                &format!("Failed to allocate {bytes} because only {available} allocatable"),
+            )?;
+        }
+        Ok(true)
+    }
+
     fn call(&mut self, interface: &str, method: &MethodInfo, args: &[Value]) -> Result<CallResult> {
         if interface != "android.os.storage.IStorageManager" {
             return Err(unsupported(interface, method));
@@ -495,6 +545,10 @@ impl ServiceObject for StorageService {
                 vec![empty_typed_array("android.os.storage.VolumeInfo")]
             }
             "lastMaintenance" => vec![Value::Long(0)],
+            "getAllocatableBytes" => {
+                let package = str_arg(args, 2).unwrap_or_default();
+                vec![Value::Long(allocatable_bytes(&package)?)]
+            }
             "isObbMounted" => vec![Value::Bool(false)],
             "getMountedObbPath" => vec![Value::Str(None)],
             "mkdirs" => {
@@ -540,7 +594,17 @@ impl ServiceObject for StorageService {
                     });
                 };
                 let (package, rel) = parse_app_storage_path(&path).map_err(storage_error)?;
-                if !caller_may_act_for_package(self.pms.as_ref(), &package) {
+                let writes_every_app_dir = self.pms.as_ref().is_some_and(|pms| {
+                    pms.lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .has_uid_permission(
+                            acos_parcel::calling_uid(),
+                            "android.permission.WRITE_MEDIA_STORAGE",
+                        )
+                });
+                if !writes_every_app_dir
+                    && !caller_may_act_for_package(self.pms.as_ref(), &package)
+                {
                     return Err(storage_error(
                         "fixupAppDir rejected: caller is not authorized for target package",
                     ));

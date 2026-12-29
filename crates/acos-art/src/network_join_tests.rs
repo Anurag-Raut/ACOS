@@ -193,6 +193,7 @@ fn secondary_command_joins_primary_network_only_when_network_is_real() {
         theme: 0,
         target_sdk: 34,
         app_flags: -1,
+        network_security_config_res: 0,
         config_changes: 0,
         soft_input_mode: 0,
         activity_soft_input_modes: String::new(),

@@ -356,6 +356,7 @@ pub struct ContentObserverEntry {
     pub uri: String,
     pub descendants: bool,
     pub binder: u64,
+    pub user_handle: i32,
 }
 
 fn is_core_setting(namespace: Namespace, key: &str) -> bool {
@@ -410,12 +411,16 @@ pub fn observer_deliveries(
         return deliveries;
     }
     for entry in &state.observers {
-        if !self_notify && caller_observer.is_some_and(|caller| caller == entry.binder) {
+        let self_change = caller_observer.is_some_and(|caller| caller == entry.binder);
+        if self_change && !self_notify {
+            continue;
+        }
+        if user != -1 && entry.user_handle != -1 && entry.user_handle != -2 && user != entry.user_handle {
             continue;
         }
         let matched: Vec<&String> = uris
             .iter()
-            .filter(|uri| content_uri_matches(&entry.uri, entry.descendants, uri))
+            .filter(|uri| content_uri_matches(&entry.uri, entry.descendants, uri, flags))
             .collect();
         if matched.is_empty() || entry.binder == 0 {
             continue;
@@ -427,7 +432,7 @@ pub fn observer_deliveries(
         {
             continue;
         }
-        let _ = data.write_int32(0);
+        let _ = data.write_int32(i32::from(self_change));
         let _ = data.write_int32(i32::try_from(matched.len()).unwrap_or(0));
         let mut encoded = true;
         for uri in matched {
@@ -457,40 +462,36 @@ pub fn observer_deliveries(
     deliveries
 }
 
-fn content_uri_matches(registered: &str, descendants: bool, changed: &str) -> bool {
-    if registered == changed {
-        return true;
-    }
-    if !descendants {
-        return false;
-    }
-    let Some((registered_scheme, registered_rest)) = registered.split_once("://") else {
+fn parse_content_uri_segments(uri: &str) -> Option<(&str, &str, Vec<&str>)> {
+    let base = uri.split(['?', '#']).next().unwrap_or(uri);
+    let (scheme, rest) = base.split_once("://")?;
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, path),
+        None => (rest, ""),
+    };
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    Some((scheme, authority, segments))
+}
+
+fn content_uri_matches(registered: &str, descendants: bool, changed: &str, flags: i32) -> bool {
+    const NOTIFY_SKIP_NOTIFY_FOR_DESCENDANTS: i32 = 1 << 1;
+    let Some((r_scheme, r_auth, r_segs)) = parse_content_uri_segments(registered) else {
+        return registered == changed;
+    };
+    let Some((c_scheme, c_auth, c_segs)) = parse_content_uri_segments(changed) else {
         return false;
     };
-    let Some((changed_scheme, changed_rest)) = changed.split_once("://") else {
-        return false;
-    };
-    if registered_scheme != changed_scheme {
+    if r_scheme != c_scheme || r_auth != c_auth {
         return false;
     }
-    let (registered_authority, registered_path) = match registered_rest.split_once('/') {
-        Some((authority, path)) => (authority, Some(path)),
-        None => (registered_rest, None),
-    };
-    let (changed_authority, changed_path) = match changed_rest.split_once('/') {
-        Some((authority, path)) => (authority, Some(path)),
-        None => (changed_rest, None),
-    };
-    if registered_authority != changed_authority {
-        return false;
+    if c_segs.len() == r_segs.len() {
+        return c_segs == r_segs;
     }
-    match (registered_path, changed_path) {
-        (None, _) => true,
-        (Some(path), Some(changed)) => {
-            changed == path || changed.strip_prefix(path).is_some_and(|rest| rest.starts_with('/'))
-        }
-        _ => false,
+    if c_segs.len() < r_segs.len() {
+        return r_segs.starts_with(&c_segs)
+            && (flags & NOTIFY_SKIP_NOTIFY_FOR_DESCENDANTS) == 0;
     }
+    descendants && c_segs.starts_with(&r_segs)
 }
 
 impl SettingsState {
@@ -1356,7 +1357,21 @@ impl ServiceObject for ProviderConnectionService {
     }
 }
 
-fn sync_adapter_types(pms: &crate::pms::PmsState) -> Vec<Value> {
+#[derive(Debug, Clone)]
+struct SyncAdapterInfo {
+    authority: String,
+    account_type: String,
+    package: String,
+    class: String,
+    process_name: String,
+    user_visible: bool,
+    supports_uploading: bool,
+    is_always_syncable: bool,
+    allow_parallel_syncs: bool,
+    settings_activity: Option<String>,
+}
+
+fn installed_sync_adapters(pms: &crate::pms::PmsState) -> Vec<SyncAdapterInfo> {
     let mut adapters = Vec::new();
     for package in &pms.packages {
         for service in &package.services {
@@ -1414,29 +1429,44 @@ fn sync_adapter_types(pms: &crate::pms::PmsState) -> Vec<Value> {
                 let Some(account_type) = text("accountType") else {
                     continue;
                 };
-                let settings_activity = text("settingsActivity");
-                adapters.push(Value::Parcelable(Parcelable::ordered(
-                    "android.content.SyncAdapterType",
-                    vec![
-                        Value::Str(Some(authority)),
-                        Value::Str(Some(account_type)),
-                        Value::Int(i32::from(
-                            node.attribute("userVisible").is_none_or(|_| flag("userVisible")),
-                        )),
-                        Value::Int(i32::from(
-                            node.attribute("supportsUploading").is_none()
-                                || flag("supportsUploading"),
-                        )),
-                        Value::Int(i32::from(flag("isAlwaysSyncable"))),
-                        Value::Int(i32::from(flag("allowParallelSyncs"))),
-                        Value::Str(settings_activity),
-                        Value::Str(Some(package.package.package_name.clone())),
-                    ],
-                )));
+                adapters.push(SyncAdapterInfo {
+                    authority,
+                    account_type,
+                    package: package.package.package_name.clone(),
+                    class: service.name.clone(),
+                    process_name: service.process_name.clone(),
+                    user_visible: node.attribute("userVisible").is_none_or(|_| flag("userVisible")),
+                    supports_uploading: node.attribute("supportsUploading").is_none()
+                        || flag("supportsUploading"),
+                    is_always_syncable: flag("isAlwaysSyncable"),
+                    allow_parallel_syncs: flag("allowParallelSyncs"),
+                    settings_activity: text("settingsActivity"),
+                });
             }
         }
     }
     adapters
+}
+
+fn sync_adapter_types(pms: &crate::pms::PmsState) -> Vec<Value> {
+    installed_sync_adapters(pms)
+        .into_iter()
+        .map(|adapter| {
+            Value::Parcelable(Parcelable::ordered(
+                "android.content.SyncAdapterType",
+                vec![
+                    Value::Str(Some(adapter.authority)),
+                    Value::Str(Some(adapter.account_type)),
+                    Value::Int(i32::from(adapter.user_visible)),
+                    Value::Int(i32::from(adapter.supports_uploading)),
+                    Value::Int(i32::from(adapter.is_always_syncable)),
+                    Value::Int(i32::from(adapter.allow_parallel_syncs)),
+                    Value::Str(adapter.settings_activity),
+                    Value::Str(Some(adapter.package)),
+                ],
+            ))
+        })
+        .collect()
 }
 
 fn content_sync_key(args: &[Value]) -> Option<(String, String, String)> {
@@ -1445,6 +1475,723 @@ fn content_sync_key(args: &[Value]) -> Option<(String, String, String)> {
     let kind = account.field(1)?.as_str()?.to_string();
     let authority = args.get(1)?.as_str()?.to_string();
     Some((name, kind, authority))
+}
+
+fn account_pair(value: Option<&Value>) -> Option<(String, String)> {
+    let account = value?.as_parcelable()?;
+    if matches!(account, Parcelable::Null) {
+        return None;
+    }
+    let name = account.field(0)?.as_str()?.to_string();
+    let kind = account.field(1)?.as_str()?.to_string();
+    Some((name, kind))
+}
+
+const SYNC_ADAPTER_ACTION: &str = "android.content.SyncAdapter";
+const SYNC_ADAPTER_DESCRIPTOR: &str = "android.content.ISyncAdapter";
+const SYNC_CONTEXT_DESCRIPTOR: &str = "android.content.ISyncContext";
+
+struct SyncTokenService;
+
+impl ServiceObject for SyncTokenService {
+    fn call(
+        &mut self,
+        interface: &str,
+        method: &MethodInfo,
+        _args: &[Value],
+    ) -> Result<CallResult> {
+        Err(ServiceError::UnsupportedAndroidApi {
+            interface: interface.to_string(),
+            code: method.code,
+            method: method.name.clone(),
+        })
+    }
+}
+
+struct SyncContextService {
+    sync: std::sync::Weak<Mutex<SyncState>>,
+    token: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl ServiceObject for SyncContextService {
+    fn serves_raw(&self, interface: &str, method: &str) -> bool {
+        interface == SYNC_CONTEXT_DESCRIPTOR && matches!(method, "sendHeartbeat" | "onFinished")
+    }
+
+    fn raw_transact(
+        &mut self,
+        interface: &str,
+        code: u32,
+        _data: &mut Parcel,
+        reply: &mut Parcel,
+    ) -> Result<bool> {
+        if interface != SYNC_CONTEXT_DESCRIPTOR {
+            return Ok(false);
+        }
+        if code == 2 {
+            let token = BinderId(self.token.load(std::sync::atomic::Ordering::Acquire));
+            if let Some(sync) = self.sync.upgrade() {
+                sync.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .on_sync_finished(token);
+            }
+        }
+        crate::exception::write_no_exception(reply);
+        Ok(true)
+    }
+
+    fn call(
+        &mut self,
+        interface: &str,
+        method: &MethodInfo,
+        _args: &[Value],
+    ) -> Result<CallResult> {
+        if interface == SYNC_CONTEXT_DESCRIPTOR
+            && matches!(method.name.as_str(), "sendHeartbeat" | "onFinished")
+        {
+            if method.name == "onFinished" {
+                let token = BinderId(self.token.load(std::sync::atomic::Ordering::Acquire));
+                if let Some(sync) = self.sync.upgrade() {
+                    sync.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .on_sync_finished(token);
+                }
+            }
+            return Ok(CallResult {
+                reply: Vec::new(),
+                deliveries: Vec::new(),
+            });
+        }
+        Err(ServiceError::UnsupportedAndroidApi {
+            interface: interface.to_string(),
+            code: method.code,
+            method: method.name.clone(),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingSyncStart {
+    account_name: String,
+    account_type: String,
+    authority: String,
+    extras: Bundle,
+}
+
+#[derive(Debug, Clone)]
+struct SyncBinding {
+    package: String,
+    class: String,
+    process_name: String,
+    token: BinderId,
+    service_binder: Option<BinderId>,
+    bind_sent: bool,
+    bind_seq: i64,
+    pending_starts: Vec<PendingSyncStart>,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveSync {
+    account_name: String,
+    account_type: String,
+    authority: String,
+    adapter_binder: BinderId,
+    sync_context: BinderId,
+}
+
+#[derive(Debug, Default)]
+pub struct SyncPublishOutcome {
+    pub deliveries: Vec<PendingDelivery>,
+    pub retained: Vec<BinderId>,
+    pub released: Vec<BinderId>,
+    pub drop_nodes: Vec<BinderId>,
+}
+
+pub struct SyncState {
+    pms: Arc<Mutex<crate::pms::PmsState>>,
+    atms: Arc<Mutex<crate::atms::AtmsState>>,
+    account: Arc<Mutex<crate::account::AccountState>>,
+    nodes: crate::host::NodeRegistrar,
+    self_ref: std::sync::Weak<Mutex<SyncState>>,
+    pub master_sync: bool,
+    pub syncable: BTreeMap<(String, String, String), i32>,
+    pub sync_auto: BTreeMap<(String, String, String), bool>,
+    bindings: BTreeMap<(String, String), SyncBinding>,
+    active_syncs: Vec<ActiveSync>,
+    app_threads: BTreeMap<(String, String), u64>,
+    next_bind_seq: i64,
+    deliveries: Vec<PendingDelivery>,
+    spawn_requests: Vec<crate::ams::ProcessSpawnRequest>,
+    retained: Vec<BinderId>,
+    released: Vec<BinderId>,
+    stale_nodes: Vec<BinderId>,
+}
+
+impl SyncState {
+    pub fn new(
+        pms: Arc<Mutex<crate::pms::PmsState>>,
+        atms: Arc<Mutex<crate::atms::AtmsState>>,
+        account: Arc<Mutex<crate::account::AccountState>>,
+        nodes: crate::host::NodeRegistrar,
+    ) -> Arc<Mutex<Self>> {
+        let state = Arc::new(Mutex::new(Self {
+            pms,
+            atms,
+            account,
+            nodes,
+            self_ref: std::sync::Weak::new(),
+            master_sync: false,
+            syncable: BTreeMap::new(),
+            sync_auto: BTreeMap::new(),
+            bindings: BTreeMap::new(),
+            active_syncs: Vec::new(),
+            app_threads: BTreeMap::new(),
+            next_bind_seq: 1,
+            deliveries: Vec::new(),
+            spawn_requests: Vec::new(),
+            retained: Vec::new(),
+            released: Vec::new(),
+            stale_nodes: Vec::new(),
+        }));
+        state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .self_ref = Arc::downgrade(&state);
+        state
+    }
+
+    #[must_use]
+    pub fn owns_token(&self, token: u64) -> bool {
+        token != 0 && self.bindings.values().any(|b| b.token.0 == token)
+    }
+
+    pub fn on_app_attached(
+        &mut self,
+        package: &str,
+        process_name: &str,
+        thread: u64,
+    ) -> Vec<PendingDelivery> {
+        if thread != 0 && !package.is_empty() {
+            self.app_threads
+                .insert((package.to_string(), process_name.to_string()), thread);
+        }
+        let keys: Vec<(String, String)> = self
+            .bindings
+            .iter()
+            .filter(|(_, b)| {
+                b.package == package
+                    && !b.bind_sent
+                    && (b.process_name == process_name || process_name.is_empty())
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut out = Vec::new();
+        for key in keys {
+            out.extend(self.send_bind_for(&key, thread));
+        }
+        out
+    }
+
+    pub fn on_primary_app_attached(&mut self, thread: u64) -> Vec<PendingDelivery> {
+        let atms = self
+            .atms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let primary = atms.primary_package.clone();
+        let process_name = primary.as_deref().and_then(|package| {
+            atms.processes
+                .iter()
+                .find(|p| p.app_thread == Some(thread) && p.package_name == package)
+                .or_else(|| atms.processes.iter().find(|p| p.package_name == package))
+                .map(|p| {
+                    if p.process_name.is_empty() {
+                        package.to_string()
+                    } else {
+                        p.process_name.clone()
+                    }
+                })
+        });
+        drop(atms);
+        match (primary, process_name) {
+            (Some(package), Some(process)) => self.on_app_attached(&package, &process, thread),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn on_account_added(&mut self, name: &str, kind: &str) {
+        let adapters = {
+            let pms = self
+                .pms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            installed_sync_adapters(&pms)
+        };
+        for adapter in adapters {
+            if adapter.account_type != kind {
+                continue;
+            }
+            let key = (name.to_string(), kind.to_string(), adapter.authority.clone());
+            if self.syncable.get(&key).copied() == Some(0) {
+                continue;
+            }
+            let mut extras = Bundle::new();
+            extras.put("initialize", Value::Bool(true));
+            self.schedule_adapter_sync(&adapter, name, kind, extras);
+        }
+    }
+
+    pub fn request_sync(
+        &mut self,
+        caller_uid: u32,
+        account: Option<(String, String)>,
+        authority: Option<String>,
+        extras: Bundle,
+    ) {
+        let adapters = {
+            let pms = self
+                .pms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            installed_sync_adapters(&pms)
+        };
+        for adapter in adapters {
+            if let Some(auth) = authority.as_deref() {
+                if adapter.authority != auth {
+                    continue;
+                }
+            }
+            if let Some((_, ref kind)) = account {
+                if adapter.account_type != *kind {
+                    continue;
+                }
+            }
+            let targets: Vec<(String, String)> = match &account {
+                Some(pair) => vec![pair.clone()],
+                None => self
+                    .account
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .accounts_of_type(&adapter.account_type),
+            };
+            let account_state = self
+                .account
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let targets: Vec<(String, String)> = targets
+                .into_iter()
+                .filter(|(name, kind)| {
+                    account_state.account_accessible(caller_uid, name, kind)
+                })
+                .collect();
+            drop(account_state);
+            for (acc_name, acc_type) in targets {
+                let key = (
+                    acc_name.clone(),
+                    acc_type.clone(),
+                    adapter.authority.clone(),
+                );
+                if self.syncable.get(&key).copied() == Some(0) {
+                    continue;
+                }
+                self.schedule_adapter_sync(&adapter, &acc_name, &acc_type, extras.clone());
+            }
+        }
+    }
+
+    fn schedule_adapter_sync(
+        &mut self,
+        adapter: &SyncAdapterInfo,
+        account_name: &str,
+        account_type: &str,
+        extras: Bundle,
+    ) {
+        let key = (adapter.package.clone(), adapter.class.clone());
+        let start = PendingSyncStart {
+            account_name: account_name.to_string(),
+            account_type: account_type.to_string(),
+            authority: adapter.authority.clone(),
+            extras,
+        };
+        if let Some(binder) = self.bindings.get(&key).and_then(|b| b.service_binder) {
+            if let Some(delivery) = self.dispatch_start_sync(binder, start) {
+                self.deliveries.push(delivery);
+            }
+            return;
+        }
+        let need_bind = if let Some(binding) = self.bindings.get_mut(&key) {
+            binding.pending_starts.push(start);
+            !binding.bind_sent
+        } else {
+            let token = self
+                .nodes
+                .register("android.os.Binder", Box::new(SyncTokenService));
+            let bind_seq = self.next_bind_seq;
+            self.next_bind_seq += 1;
+            self.bindings.insert(
+                key.clone(),
+                SyncBinding {
+                    package: adapter.package.clone(),
+                    class: adapter.class.clone(),
+                    process_name: adapter.process_name.clone(),
+                    token,
+                    service_binder: None,
+                    bind_sent: false,
+                    bind_seq,
+                    pending_starts: vec![start],
+                },
+            );
+            true
+        };
+        if !need_bind {
+            return;
+        }
+        if let Some(thread) = self.find_app_thread(&adapter.package, &adapter.process_name) {
+            let deliveries = self.send_bind_for(&key, thread);
+            self.deliveries.extend(deliveries);
+        } else {
+            self.spawn_requests.push(crate::ams::ProcessSpawnRequest {
+                package: adapter.package.clone(),
+                component: format!("{}/{}", adapter.package, adapter.class),
+                reason: "syncAdapter".into(),
+                process_name: adapter.process_name.clone(),
+                isolated: false,
+            });
+        }
+    }
+
+    fn find_app_thread(&self, package: &str, process_name: &str) -> Option<u64> {
+        if let Some(&thread) =
+            self.app_threads
+                .get(&(package.to_string(), process_name.to_string()))
+        {
+            if thread != 0 {
+                return Some(thread);
+            }
+        }
+        let atms = self
+            .atms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        atms.processes
+            .iter()
+            .find(|p| {
+                p.app_thread.is_some_and(|t| t != 0)
+                    && p.package_name == package
+                    && p.process_name == process_name
+            })
+            .and_then(|p| p.app_thread)
+    }
+
+    fn send_bind_for(&mut self, key: &(String, String), thread: u64) -> Vec<PendingDelivery> {
+        let Some(binding) = self.bindings.get_mut(key) else {
+            return Vec::new();
+        };
+        if binding.bind_sent || thread == 0 {
+            return Vec::new();
+        }
+        let token = binding.token;
+        let package = binding.package.clone();
+        let class = binding.class.clone();
+        let bind_seq = binding.bind_seq;
+        let (service_info, app_info) = {
+            let pms = self
+                .pms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(pkg) = pms
+                .packages
+                .iter()
+                .find(|p| p.package.package_name == package)
+            else {
+                return Vec::new();
+            };
+            let Some(svc) = pkg.services.iter().find(|s| s.name == class) else {
+                return Vec::new();
+            };
+            (svc.clone(), pkg.app.clone())
+        };
+        let Some(method_create) =
+            acos_aidl::lookup(crate::service_bind::APP_THREAD, crate::service_bind::SCHEDULE_CREATE_SERVICE)
+        else {
+            return Vec::new();
+        };
+        let Some(method_bind) =
+            acos_aidl::lookup(crate::service_bind::APP_THREAD, crate::service_bind::SCHEDULE_BIND_SERVICE)
+        else {
+            return Vec::new();
+        };
+        let create_args = vec![
+            Value::Binder(Some(token)),
+            Value::Parcelable(service_info.to_parcelable(&app_info)),
+            Value::Parcelable(crate::service_bind::default_compat_info()),
+            Value::Int(2),
+        ];
+        let Ok(create) =
+            crate::codec::build_request(crate::service_bind::APP_THREAD, method_create, &create_args)
+        else {
+            return Vec::new();
+        };
+        let intent = Parcelable::ordered(
+            crate::parcelable::INTENT_CLASS,
+            vec![
+                Value::Str(Some(SYNC_ADAPTER_ACTION.to_string())),
+                Value::Str(None),
+                Value::Str(None),
+                Value::Str(None),
+                Value::Int(0),
+                Value::Str(None),
+                Value::Parcelable(Parcelable::ordered(
+                    "android.content.ComponentName",
+                    vec![
+                        Value::Str(Some(package)),
+                        Value::Str(Some(class)),
+                    ],
+                )),
+                Value::Parcelable(Parcelable::Null),
+                Value::StringList(None),
+                Value::Parcelable(Parcelable::Null),
+                Value::Parcelable(Parcelable::Null),
+                Value::Int(0),
+                Value::Bundle(None),
+                Value::Parcelable(Parcelable::Null),
+            ],
+        );
+        let bind_args = vec![
+            Value::Binder(Some(token)),
+            Value::Parcelable(intent),
+            Value::Bool(false),
+            Value::Int(2),
+            Value::Long(bind_seq),
+        ];
+        let Ok(bind_req) =
+            crate::codec::build_request(crate::service_bind::APP_THREAD, method_bind, &bind_args)
+        else {
+            return Vec::new();
+        };
+        binding.bind_sent = true;
+        vec![
+            PendingDelivery {
+                target: BinderId(thread),
+                interface: crate::service_bind::APP_THREAD.to_string(),
+                code: crate::service_bind::SCHEDULE_CREATE_SERVICE,
+                method: "scheduleCreateService".into(),
+                data: create,
+            },
+            PendingDelivery {
+                target: BinderId(thread),
+                interface: crate::service_bind::APP_THREAD.to_string(),
+                code: crate::service_bind::SCHEDULE_BIND_SERVICE,
+                method: "scheduleBindService".into(),
+                data: bind_req,
+            },
+        ]
+    }
+
+    fn dispatch_start_sync(
+        &mut self,
+        adapter_binder: BinderId,
+        start: PendingSyncStart,
+    ) -> Option<PendingDelivery> {
+        let token_slot = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let sync_context = self.nodes.register(
+            SYNC_CONTEXT_DESCRIPTOR,
+            Box::new(SyncContextService {
+                sync: self.self_ref.clone(),
+                token: Arc::clone(&token_slot),
+            }),
+        );
+        token_slot.store(sync_context.0, std::sync::atomic::Ordering::Release);
+        let mut data = Parcel::new();
+        data.write_interface_token(SYNC_ADAPTER_DESCRIPTOR).ok()?;
+        data.write_strong_binder(sync_context);
+        data.write_string16_opt(Some(&start.authority)).ok()?;
+        data.write_int32(1);
+        let account_parcelable = Parcelable::ordered(
+            "android.accounts.Account",
+            vec![
+                Value::Str(Some(start.account_name.clone())),
+                Value::Str(Some(start.account_type.clone())),
+                Value::Str(None),
+            ],
+        );
+        crate::parcelable::write_payload(&mut data, &account_parcelable).ok()?;
+        data.write_int32(1);
+        crate::parcelable::write_bundle(&mut data, Some(&start.extras)).ok()?;
+        self.active_syncs.push(ActiveSync {
+            account_name: start.account_name,
+            account_type: start.account_type,
+            authority: start.authority,
+            adapter_binder,
+            sync_context,
+        });
+        Some(PendingDelivery {
+            target: adapter_binder,
+            interface: SYNC_ADAPTER_DESCRIPTOR.to_string(),
+            code: 2,
+            method: "startSync".into(),
+            data,
+        })
+    }
+
+    pub fn on_publish_service(&mut self, args: &[Value]) -> Result<SyncPublishOutcome> {
+        let token = args
+            .first()
+            .and_then(Value::as_binder)
+            .map(|b| b.0)
+            .unwrap_or(0);
+        let service_binder = args.get(2).and_then(Value::as_binder);
+        let Some(key) = self
+            .bindings
+            .iter()
+            .find(|(_, b)| b.token.0 == token)
+            .map(|(k, _)| k.clone())
+        else {
+            return Ok(SyncPublishOutcome::default());
+        };
+        let mut outcome = SyncPublishOutcome::default();
+        let pending = {
+            let Some(binding) = self.bindings.get_mut(&key) else {
+                return Ok(outcome);
+            };
+            binding.service_binder = service_binder;
+            std::mem::take(&mut binding.pending_starts)
+        };
+        if let Some(binder) = service_binder {
+            outcome.retained.push(binder);
+            for start in pending {
+                if let Some(delivery) = self.dispatch_start_sync(binder, start) {
+                    outcome.deliveries.push(delivery);
+                }
+            }
+        }
+        outcome.drop_nodes.extend(std::mem::take(&mut self.stale_nodes));
+        Ok(outcome)
+    }
+
+    pub fn cancel_sync(&mut self, account: Option<&(String, String)>, authority: Option<&str>) {
+        let matches = |acc_name: &str, acc_type: &str, auth: &str| -> bool {
+            let acc_ok = account.is_none_or(|(n, t)| n == acc_name && t == acc_type);
+            let auth_ok = authority.is_none_or(|a| a == auth);
+            acc_ok && auth_ok
+        };
+        for binding in self.bindings.values_mut() {
+            binding
+                .pending_starts
+                .retain(|s| !matches(&s.account_name, &s.account_type, &s.authority));
+        }
+        let mut remaining = Vec::with_capacity(self.active_syncs.len());
+        for active in std::mem::take(&mut self.active_syncs) {
+            if matches(&active.account_name, &active.account_type, &active.authority) {
+                let mut data = Parcel::new();
+                if data.write_interface_token(SYNC_ADAPTER_DESCRIPTOR).is_ok() {
+                    data.write_strong_binder(active.sync_context);
+                    self.deliveries.push(PendingDelivery {
+                        target: active.adapter_binder,
+                        interface: SYNC_ADAPTER_DESCRIPTOR.to_string(),
+                        code: 3,
+                        method: "cancelSync".into(),
+                        data,
+                    });
+                }
+                self.stale_nodes.push(active.sync_context);
+            } else {
+                remaining.push(active);
+            }
+        }
+        self.active_syncs = remaining;
+    }
+
+    pub fn on_sync_finished(&mut self, sync_context: BinderId) {
+        self.active_syncs.retain(|a| a.sync_context != sync_context);
+        self.stale_nodes.push(sync_context);
+    }
+
+    #[must_use]
+    pub fn is_sync_active(&self, account: Option<&(String, String)>, authority: Option<&str>) -> bool {
+        self.active_syncs.iter().any(|a| {
+            account.is_none_or(|(n, t)| n == &a.account_name && t == &a.account_type)
+                && authority.is_none_or(|auth| auth == a.authority)
+        })
+    }
+
+    #[must_use]
+    pub fn is_sync_pending(&self, account: Option<&(String, String)>, authority: Option<&str>) -> bool {
+        self.bindings.values().any(|b| {
+            b.pending_starts.iter().any(|s| {
+                account.is_none_or(|(n, t)| n == &s.account_name && t == &s.account_type)
+                    && authority.is_none_or(|auth| auth == s.authority)
+            })
+        })
+    }
+
+    pub fn process_died(&mut self, owned_binders: &[BinderId]) -> (Vec<BinderId>, Vec<BinderId>) {
+        let dead: std::collections::HashSet<u64> =
+            owned_binders.iter().map(|binder| binder.0).collect();
+        let dead_processes: Vec<(String, String)> = self
+            .app_threads
+            .iter()
+            .filter(|(_, thread)| dead.contains(thread))
+            .map(|(key, _)| key.clone())
+            .collect();
+        self.app_threads.retain(|_, thread| !dead.contains(thread));
+        let mut released = Vec::new();
+        for binding in self.bindings.values_mut() {
+            let process_dead = dead_processes.iter().any(|(package, process)| {
+                package == &binding.package && process == &binding.process_name
+            });
+            if process_dead
+                || binding
+                    .service_binder
+                    .is_some_and(|binder| dead.contains(&binder.0))
+            {
+                if let Some(binder) = binding.service_binder.take() {
+                    released.push(binder);
+                }
+                binding.bind_sent = false;
+            }
+        }
+        let mut stale_nodes = Vec::new();
+        let mut remaining = Vec::with_capacity(self.active_syncs.len());
+        for active in std::mem::take(&mut self.active_syncs) {
+            if dead.contains(&active.adapter_binder.0) {
+                released.push(active.adapter_binder);
+                stale_nodes.push(active.sync_context);
+            } else {
+                remaining.push(active);
+            }
+        }
+        self.active_syncs = remaining;
+        released.sort_unstable();
+        released.dedup();
+        (released, stale_nodes)
+    }
+
+    pub fn take_deliveries(&mut self) -> Vec<PendingDelivery> {
+        std::mem::take(&mut self.deliveries)
+    }
+
+    pub fn take_stale_nodes(&mut self) -> Vec<BinderId> {
+        std::mem::take(&mut self.stale_nodes)
+    }
+
+    pub fn take_spawn_requests(&mut self) -> Vec<crate::ams::ProcessSpawnRequest> {
+        std::mem::take(&mut self.spawn_requests)
+    }
+
+    pub fn take_retained(&mut self) -> Vec<BinderId> {
+        std::mem::take(&mut self.retained)
+    }
+
+    pub fn take_released(&mut self) -> Vec<BinderId> {
+        std::mem::take(&mut self.released)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PeriodicSyncEntry {
+    extras: Bundle,
+    period: i64,
+    flex_time: i64,
 }
 
 /// `IContentService` handler (`registerContentObserver` + `onChange`).
@@ -1456,8 +2203,10 @@ pub struct ContentServiceService {
     master_sync: bool,
     syncable: BTreeMap<(String, String, String), i32>,
     sync_auto: BTreeMap<(String, String, String), bool>,
+    periodic_syncs: BTreeMap<(String, String, String), Vec<PeriodicSyncEntry>>,
     pms: Option<Arc<Mutex<crate::pms::PmsState>>>,
     permissions: Option<Arc<Mutex<crate::permissions::PermissionStore>>>,
+    sync: Option<Arc<Mutex<SyncState>>>,
     cache: BTreeMap<(String, String), Bundle>,
 }
 
@@ -1473,8 +2222,10 @@ impl ContentServiceService {
             master_sync: false,
             syncable: BTreeMap::new(),
             sync_auto: BTreeMap::new(),
+            periodic_syncs: BTreeMap::new(),
             pms: None,
             permissions: None,
+            sync: None,
             cache: BTreeMap::new(),
         }
     }
@@ -1504,6 +2255,66 @@ impl ContentServiceService {
     ) -> Self {
         self.permissions = Some(permissions);
         self
+    }
+
+    #[must_use]
+    pub fn with_sync(mut self, sync: Arc<Mutex<SyncState>>) -> Self {
+        self.sync = Some(sync);
+        self
+    }
+
+    fn enforce_permission(&self, permission: &str) -> Result<()> {
+        let uid = acos_parcel::calling_uid();
+        if matches!(uid % 100_000, 0 | crate::permissions::SYSTEM_UID) {
+            return Ok(());
+        }
+        let allowed = self.permissions.as_ref().is_some_and(|permissions| {
+            permissions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .check_uid_permission(uid, permission)
+                == crate::permissions::PERMISSION_GRANTED
+        });
+        if !allowed {
+            return Err(ServiceError::android(
+                crate::exception::EX_SECURITY,
+                format!("ContentService: Neither user {uid} nor current process has {permission}."),
+            ));
+        }
+        Ok(())
+    }
+
+    fn enforce_cross_user(&self, user_handle: i32) -> Result<()> {
+        const INTERACT_ACROSS_USERS_FULL: &str = "android.permission.INTERACT_ACROSS_USERS_FULL";
+        const USER_CURRENT: i32 = -2;
+        let uid = acos_parcel::calling_uid();
+        let calling_user = (uid / 100_000) as i32;
+        if user_handle == calling_user || user_handle == USER_CURRENT {
+            return Ok(());
+        }
+        if matches!(uid % 100_000, 0 | crate::permissions::SYSTEM_UID) {
+            return Ok(());
+        }
+        let allowed = self.permissions.as_ref().is_some_and(|permissions| {
+            permissions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .check_uid_permission(uid, INTERACT_ACROSS_USERS_FULL)
+                == crate::permissions::PERMISSION_GRANTED
+        });
+        if !allowed {
+            return Err(ServiceError::android(
+                crate::exception::EX_SECURITY,
+                format!(
+                    "Permission Denial: uid={uid} requires {INTERACT_ACROSS_USERS_FULL} for user {user_handle}"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn enforce_cross_user_observer(&self, user_handle: i32) -> Result<()> {
+        self.enforce_cross_user(user_handle)
     }
 
     fn cache_key(&self, args: &[Value]) -> Result<(String, String)> {
@@ -1544,30 +2355,42 @@ impl ServiceObject for ContentServiceService {
         let mut deliveries = Vec::new();
         let reply = match method.name.as_str() {
             "registerContentObserver" => {
-                if let Some(observer) = args.get(2).and_then(Value::as_binder) {
-                    let uri = args
-                        .first()
-                        .and_then(Value::as_parcelable)
-                        .and_then(crate::cursor::uri_string)
-                        .unwrap_or_default();
-                    let descendants = args.get(1).and_then(Value::as_bool).unwrap_or(false);
-                    self.state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .observers
-                        .push(ContentObserverEntry {
-                            uri: uri.clone(),
-                            descendants,
-                            binder: observer.0,
-                        });
-                    self.retained.push(observer);
-                    if uri.starts_with("content://media") {
-                        if let Some(shared) = &self.shared {
-                            shared
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .observe(&uri, descendants, observer);
-                        }
+                let Some(uri) = args
+                    .first()
+                    .and_then(Value::as_parcelable)
+                    .and_then(crate::cursor::uri_string)
+                else {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        "You must pass a valid uri and observer",
+                    ));
+                };
+                let Some(observer) = args.get(2).and_then(Value::as_binder) else {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        "You must pass a valid uri and observer",
+                    ));
+                };
+                let user_handle = args.get(3).and_then(Value::as_int).unwrap_or(0);
+                self.enforce_cross_user_observer(user_handle)?;
+                let descendants = args.get(1).and_then(Value::as_bool).unwrap_or(false);
+                self.state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .observers
+                    .push(ContentObserverEntry {
+                        uri: uri.clone(),
+                        descendants,
+                        binder: observer.0,
+                        user_handle,
+                    });
+                self.retained.push(observer);
+                if uri.starts_with("content://media") {
+                    if let Some(shared) = &self.shared {
+                        shared
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .observe(&uri, descendants, observer);
                     }
                 }
                 Vec::new()
@@ -1610,8 +2433,12 @@ impl ServiceObject for ContentServiceService {
                 let self_notify = args.get(2).and_then(Value::as_bool).unwrap_or(false);
                 let flags = args.get(3).and_then(Value::as_int).unwrap_or(0);
                 let user = args.get(4).and_then(Value::as_int).unwrap_or(0);
-                self.cache
-                    .retain(|(_, key), _| !uris.iter().any(|uri| key.starts_with(uri.as_str())));
+                self.enforce_cross_user(user)?;
+                self.cache.retain(|(_, key), _| {
+                    !uris
+                        .iter()
+                        .any(|uri| content_uri_matches(key, true, uri, 0))
+                });
                 if !uris.is_empty() {
                     let state = self
                         .state
@@ -1629,6 +2456,8 @@ impl ServiceObject for ContentServiceService {
                 Vec::new()
             }
             "putCache" => {
+                let user = args.get(3).and_then(Value::as_int).unwrap_or(-2);
+                self.enforce_cross_user(user)?;
                 let key = self.cache_key(args)?;
                 match args.get(2).and_then(Value::as_bundle) {
                     Some(value) => {
@@ -1641,43 +2470,163 @@ impl ServiceObject for ContentServiceService {
                 Vec::new()
             }
             "getCache" => {
+                let user = args.get(2).and_then(Value::as_int).unwrap_or(-2);
+                self.enforce_cross_user(user)?;
                 let key = self.cache_key(args)?;
                 vec![Value::Bundle(self.cache.get(&key).cloned())]
             }
+            "requestSync" => {
+                let uid = acos_parcel::calling_uid();
+                let account = account_pair(args.first());
+                let authority = args.get(1).and_then(Value::as_str).map(str::to_string);
+                let extras = args.get(2).and_then(Value::as_bundle).cloned().unwrap_or_default();
+                if let Some(sync) = &self.sync {
+                    let mut sync = sync
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    sync.request_sync(uid, account, authority, extras);
+                    deliveries.extend(sync.take_deliveries());
+                }
+                Vec::new()
+            }
+            "sync" | "syncAsUser" => {
+                if method.name == "syncAsUser" {
+                    let user = args.get(1).and_then(Value::as_int).unwrap_or(-2);
+                    self.enforce_cross_user(user)?;
+                }
+                if let Some(req) = args.first().and_then(Value::as_parcelable) {
+                    if req.field(3).and_then(Value::as_int).unwrap_or(0) != 0 {
+                        self.enforce_permission("android.permission.WRITE_SYNC_SETTINGS")?;
+                    }
+                    let uid = acos_parcel::calling_uid();
+                    let extras = req
+                        .field(0)
+                        .and_then(Value::as_bundle)
+                        .cloned()
+                        .unwrap_or_default();
+                    let account = account_pair(req.field(8));
+                    let authority = req.field(9).and_then(Value::as_str).map(str::to_string);
+                    if let Some(sync) = &self.sync {
+                        let mut sync = sync
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        sync.request_sync(uid, account, authority, extras);
+                        deliveries.extend(sync.take_deliveries());
+                    }
+                }
+                Vec::new()
+            }
             "setMasterSyncAutomatically" | "setMasterSyncAutomaticallyAsUser" => {
-                self.master_sync = args.first().and_then(Value::as_bool).unwrap_or(false);
+                if method.name == "setMasterSyncAutomaticallyAsUser" {
+                    let user = args.get(1).and_then(Value::as_int).unwrap_or(-2);
+                    self.enforce_cross_user(user)?;
+                }
+                self.enforce_permission("android.permission.WRITE_SYNC_SETTINGS")?;
+                let value = args.first().and_then(Value::as_bool).unwrap_or(false);
+                self.master_sync = value;
+                if let Some(sync) = &self.sync {
+                    sync.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .master_sync = value;
+                }
                 Vec::new()
             }
             "getMasterSyncAutomatically" | "getMasterSyncAutomaticallyAsUser" => {
-                vec![Value::Bool(self.master_sync)]
+                if method.name == "getMasterSyncAutomaticallyAsUser" {
+                    let user = args.first().and_then(Value::as_int).unwrap_or(-2);
+                    self.enforce_cross_user(user)?;
+                }
+                self.enforce_permission("android.permission.READ_SYNC_SETTINGS")?;
+                let value = self.sync.as_ref().map_or(self.master_sync, |sync| {
+                    sync.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .master_sync
+                });
+                vec![Value::Bool(value)]
             }
             "setSyncAutomatically" | "setSyncAutomaticallyAsUser" => {
+                self.enforce_permission("android.permission.WRITE_SYNC_SETTINGS")?;
+                if method.name == "setSyncAutomaticallyAsUser" {
+                    let user = args.get(3).and_then(Value::as_int).unwrap_or(-2);
+                    self.enforce_cross_user(user)?;
+                }
                 if let Some(key) = content_sync_key(args) {
                     let value = args.get(2).and_then(Value::as_bool).unwrap_or(false);
-                    self.sync_auto.insert(key, value);
+                    self.sync_auto.insert(key.clone(), value);
+                    if let Some(sync) = &self.sync {
+                        sync.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .sync_auto
+                            .insert(key, value);
+                    }
                 }
                 Vec::new()
             }
             "getSyncAutomatically" | "getSyncAutomaticallyAsUser" => {
+                if method.name == "getSyncAutomaticallyAsUser" {
+                    let user = args.get(2).and_then(Value::as_int).unwrap_or(-2);
+                    self.enforce_cross_user(user)?;
+                }
+                self.enforce_permission("android.permission.READ_SYNC_SETTINGS")?;
                 let value = content_sync_key(args)
-                    .and_then(|key| self.sync_auto.get(&key).copied())
+                    .and_then(|key| {
+                        if let Some(sync) = &self.sync {
+                            sync.lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .sync_auto
+                                .get(&key)
+                                .copied()
+                        } else {
+                            self.sync_auto.get(&key).copied()
+                        }
+                    })
                     .unwrap_or(false);
                 vec![Value::Bool(value)]
             }
             "setIsSyncable" | "setIsSyncableAsUser" => {
+                self.enforce_permission("android.permission.WRITE_SYNC_SETTINGS")?;
+                if method.name == "setIsSyncableAsUser" {
+                    let user = args.get(3).and_then(Value::as_int).unwrap_or(-2);
+                    self.enforce_cross_user(user)?;
+                }
                 if let Some(key) = content_sync_key(args) {
                     let value = args.get(2).and_then(Value::as_int).unwrap_or(0);
-                    self.syncable.insert(key, value);
+                    self.syncable.insert(key.clone(), value);
+                    if let Some(sync) = &self.sync {
+                        sync.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .syncable
+                            .insert(key, value);
+                    }
                 }
                 Vec::new()
             }
             "getIsSyncable" | "getIsSyncableAsUser" => {
+                if method.name == "getIsSyncableAsUser" {
+                    let user = args.get(2).and_then(Value::as_int).unwrap_or(-2);
+                    self.enforce_cross_user(user)?;
+                }
+                self.enforce_permission("android.permission.READ_SYNC_SETTINGS")?;
                 let value = content_sync_key(args)
-                    .and_then(|key| self.syncable.get(&key).copied())
+                    .and_then(|key| {
+                        if let Some(sync) = &self.sync {
+                            sync.lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .syncable
+                                .get(&key)
+                                .copied()
+                        } else {
+                            self.syncable.get(&key).copied()
+                        }
+                    })
                     .unwrap_or(0);
                 vec![Value::Int(value)]
             }
             "getSyncAdapterTypes" | "getSyncAdapterTypesAsUser" => {
+                if method.name == "getSyncAdapterTypesAsUser" {
+                    let user = args.first().and_then(Value::as_int).unwrap_or(-2);
+                    self.enforce_cross_user(user)?;
+                }
                 let adapters = self
                     .pms
                     .as_ref()
@@ -1691,14 +2640,194 @@ impl ServiceObject for ContentServiceService {
                 vec![Value::List(Some(adapters))]
             }
             "getSyncAdapterPackagesForAuthorityAsUser" => {
-                vec![Value::StringArray(Some(Vec::new()))]
+                let user = args.get(1).and_then(Value::as_int).unwrap_or(-2);
+                self.enforce_cross_user(user)?;
+                let authority = args.first().and_then(Value::as_str).unwrap_or_default();
+                let pkgs: Vec<Option<String>> = self
+                    .pms
+                    .as_ref()
+                    .map(|pms| {
+                        let state = pms
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        installed_sync_adapters(&state)
+                            .into_iter()
+                            .filter(|a| a.authority == authority)
+                            .map(|a| Some(a.package))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                vec![Value::StringArray(Some(pkgs))]
             }
-            "cancelSync" | "cancelSyncAsUser" | "cancelRequest" => Vec::new(),
-            "isSyncActive" | "isSyncPending" | "isSyncPendingAsUser" => {
-                vec![Value::Bool(false)]
+            "cancelSync" | "cancelSyncAsUser" => {
+                self.enforce_permission("android.permission.WRITE_SYNC_SETTINGS")?;
+                if method.name == "cancelSyncAsUser" {
+                    let user = args.get(3).and_then(Value::as_int).unwrap_or(-2);
+                    self.enforce_cross_user(user)?;
+                }
+                let account = account_pair(args.first());
+                let authority = args.get(1).and_then(Value::as_str);
+                if let Some(sync) = &self.sync {
+                    let mut sync = sync
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    sync.cancel_sync(account.as_ref(), authority);
+                    deliveries.extend(sync.take_deliveries());
+                }
+                Vec::new()
             }
-            "getPeriodicSyncs" => vec![Value::List(Some(Vec::new()))],
-            "addPeriodicSync" | "removePeriodicSync" => Vec::new(),
+            "cancelRequest" => {
+                if let Some(req) = args.first().and_then(Value::as_parcelable) {
+                    if req.field(3).and_then(Value::as_int).unwrap_or(0) != 0 {
+                        self.enforce_permission("android.permission.WRITE_SYNC_SETTINGS")?;
+                    }
+                    let account = account_pair(req.field(8));
+                    let authority = req.field(9).and_then(Value::as_str);
+                    if let Some(sync) = &self.sync {
+                        let mut sync = sync
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        sync.cancel_sync(account.as_ref(), authority);
+                        deliveries.extend(sync.take_deliveries());
+                    }
+                }
+                Vec::new()
+            }
+            "isSyncActive" => {
+                self.enforce_permission("android.permission.READ_SYNC_STATS")?;
+                let account = account_pair(args.first());
+                let authority = args.get(1).and_then(Value::as_str);
+                let active = self.sync.as_ref().is_some_and(|sync| {
+                    sync.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .is_sync_active(account.as_ref(), authority)
+                });
+                vec![Value::Bool(active)]
+            }
+            "isSyncPending" | "isSyncPendingAsUser" => {
+                self.enforce_permission("android.permission.READ_SYNC_STATS")?;
+                if method.name == "isSyncPendingAsUser" {
+                    let user = args.get(3).and_then(Value::as_int).unwrap_or(-2);
+                    self.enforce_cross_user(user)?;
+                }
+                let account = account_pair(args.first());
+                let authority = args.get(1).and_then(Value::as_str);
+                let pending = self.sync.as_ref().is_some_and(|sync| {
+                    sync.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .is_sync_pending(account.as_ref(), authority)
+                });
+                vec![Value::Bool(pending)]
+            }
+            "getPeriodicSyncs" => {
+                self.enforce_permission("android.permission.READ_SYNC_SETTINGS")?;
+                let Some(account) = account_pair(args.first()) else {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        "Account must not be null",
+                    ));
+                };
+                let authority = args.get(1).and_then(Value::as_str).unwrap_or_default();
+                if authority.is_empty() {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        "Authority must not be empty.",
+                    ));
+                }
+                let key = (account.0.clone(), account.1.clone(), authority.to_string());
+                let items: Vec<Value> = self
+                    .periodic_syncs
+                    .get(&key)
+                    .into_iter()
+                    .flatten()
+                    .map(|entry| {
+                        Value::Parcelable(Parcelable::ordered(
+                            "android.content.PeriodicSync",
+                            vec![
+                                Value::Parcelable(Parcelable::ordered(
+                                    "android.accounts.Account",
+                                    vec![
+                                        Value::Str(Some(account.0.clone())),
+                                        Value::Str(Some(account.1.clone())),
+                                        Value::Str(None),
+                                    ],
+                                )),
+                                Value::Str(Some(authority.to_string())),
+                                Value::Bundle(Some(entry.extras.clone())),
+                                Value::Long(entry.period),
+                                Value::Long(entry.flex_time),
+                            ],
+                        ))
+                    })
+                    .collect();
+                vec![Value::List(Some(items))]
+            }
+            "addPeriodicSync" => {
+                self.enforce_permission("android.permission.WRITE_SYNC_SETTINGS")?;
+                let Some(account) = account_pair(args.first()) else {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        "Account must not be null",
+                    ));
+                };
+                let authority = args.get(1).and_then(Value::as_str).unwrap_or_default();
+                if authority.is_empty() {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        "Authority must not be empty.",
+                    ));
+                }
+                let extras = args
+                    .get(2)
+                    .and_then(Value::as_bundle)
+                    .cloned()
+                    .unwrap_or_default();
+                let requested = args.get(3).and_then(Value::as_long).unwrap_or(0);
+                let period = requested.max(900);
+                let flex_time = period / 10;
+                let key = (account.0, account.1, authority.to_string());
+                let entries = self.periodic_syncs.entry(key).or_default();
+                if let Some(existing) = entries.iter_mut().find(|entry| entry.extras == extras) {
+                    existing.period = period;
+                    existing.flex_time = flex_time;
+                } else {
+                    entries.push(PeriodicSyncEntry {
+                        extras,
+                        period,
+                        flex_time,
+                    });
+                }
+                Vec::new()
+            }
+            "removePeriodicSync" => {
+                self.enforce_permission("android.permission.WRITE_SYNC_SETTINGS")?;
+                let Some(account) = account_pair(args.first()) else {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        "Account must not be null",
+                    ));
+                };
+                let authority = args.get(1).and_then(Value::as_str).unwrap_or_default();
+                if authority.is_empty() {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        "Authority must not be empty.",
+                    ));
+                }
+                let extras = args
+                    .get(2)
+                    .and_then(Value::as_bundle)
+                    .cloned()
+                    .unwrap_or_default();
+                let key = (account.0, account.1, authority.to_string());
+                if let Some(entries) = self.periodic_syncs.get_mut(&key) {
+                    entries.retain(|entry| entry.extras != extras);
+                    if entries.is_empty() {
+                        self.periodic_syncs.remove(&key);
+                    }
+                }
+                Vec::new()
+            }
             _ => {
                 return Err(ServiceError::UnsupportedAndroidApi {
                     interface: interface.to_string(),
@@ -1944,6 +3073,7 @@ mod tests {
             uri: "content://settings/system/time_12_24".into(),
             descendants: true,
             binder: 42,
+            user_handle: 0,
         });
         let deliveries = observer_deliveries(
             &state,

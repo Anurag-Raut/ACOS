@@ -615,6 +615,15 @@ replace an existing file. `shared_ls` accepts `.` or an empty path for the root.
 `/storage/emulated/0`; an existing file without `overwrite: true` is
 `INVALID_ARGUMENT`, and a missing path is `ELEMENT_NOT_FOUND`.
 
+An app that uses `DownloadManager` gets the stock Android download provider: the
+`system.downloads` module attaches by itself. The download needs `network: real`
+(on by default for an app with the `INTERNET` permission). With the network off a
+download waits, as on a phone in airplane mode. The stock provider refuses an
+`http://` URL when the app does not allow cleartext traffic. `acos_service_ctl
+{"module": "system.downloads", "op": "status"}` lists the waiting and running
+downloads. If the provider APK is missing, the launch reply says so: run
+`tools/fetch/art-sysroot.sh` again.
+
 <!-- /topic:workflow -->
 
 <!-- topic:cli -->

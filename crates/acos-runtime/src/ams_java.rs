@@ -650,6 +650,7 @@ fn provider_application_info(vm: &mut Vm, package: &str, process_name: &str) -> 
         shared_library_files: Vec::new(),
         shared_library_infos: Vec::new(),
         target_sandbox_version: 2,
+        network_security_config_res: 0,
         // The provider's application info carries no `<meta-data>`: the
         // runtime path materialises no `Bundle` (see `pms_java.rs`).
         meta_data: Vec::new(),

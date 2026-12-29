@@ -905,8 +905,8 @@ fn popup_toggle_restores_window_open_and_visibility_reply_is_honest() {
     teardown(root, guest, g);
 }
 
-/// `setJavaScriptCanOpenWindowsAutomatically`: off closes a popup without a
-/// user gesture before the guest hears of it, on offers it.
+/// `setJavaScriptCanOpenWindowsAutomatically`: off answers `null`
+/// to a page that opens a window without a user gesture, on offers the popup.
 #[test]
 fn popup_without_gesture_follows_the_automatic_windows_setting() {
     if acos_test_support::require_prereq(
@@ -942,7 +942,7 @@ fn popup_without_gesture_follows_the_automatic_windows_setting() {
         1,
         "setTimeout(() => { window.__w = window.open('about:blank'); }, 0); 'ok'",
     );
-    wait_eval_contains(&guest, 1, "String(!!window.__w && window.__w.closed)", "true");
+    wait_eval_contains(&guest, 1, "String(window.__w)", "null");
     assert!(events_for(&guest, 1, "newWindow").is_empty());
 
     set(json!({"javaScriptCanOpenWindowsAutomatically": true}));

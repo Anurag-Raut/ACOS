@@ -247,6 +247,8 @@ pub struct AppInfo {
     pub shared_library_infos: Vec<SharedLibraryInfo>,
     /// `targetSandboxVersion`.
     pub target_sandbox_version: i32,
+    /// `networkSecurityConfigRes`.
+    pub network_security_config_res: i32,
     /// `<application>` `<meta-data>`, exactly as `PackageParser.parseMetaData`
     /// parsed it (`Package.mAppMetaData`). Sent in the `metaData` Bundle only
     /// when the caller passes [`GET_META_DATA`].
@@ -341,6 +343,7 @@ impl AppInfo {
             shared_library_files: Vec::new(),
             shared_library_infos: Vec::new(),
             target_sandbox_version: 2,
+            network_security_config_res: manifest.application.network_security_config_res.unwrap_or(0) as i32,
             meta_data: manifest.application.meta_data.clone(),
         }
     }
@@ -383,6 +386,7 @@ impl AppInfo {
             shared_library_files: Vec::new(),
             shared_library_infos: Vec::new(),
             target_sandbox_version: 2,
+            network_security_config_res: 0,
             meta_data: Vec::new(),
         }
     }
@@ -428,6 +432,7 @@ impl AppInfo {
             shared_library_files: Vec::new(),
             shared_library_infos: Vec::new(),
             target_sandbox_version: 2,
+            network_security_config_res: 0,
             meta_data: Vec::new(),
         }
     }
@@ -526,7 +531,7 @@ impl AppInfo {
                 Value::Int(0),      // fullBackupContent
                 Value::Int(0),      // dataExtractionRulesRes
                 Value::Bool(false), // crossProfile
-                Value::Int(0),      // networkSecurityConfigRes
+                Value::Int(self.network_security_config_res), // networkSecurityConfigRes
                 Value::Int(0),      // category
                 Value::Int(self.target_sandbox_version),
                 Value::Str8(None), // classLoaderName
@@ -603,6 +608,7 @@ impl AppInfo {
             min_sdk: f.get(46)?.as_int()?,
             target_sdk: f.get(47)?.as_int()?,
             target_sandbox_version: f.get(61)?.as_int()?,
+            network_security_config_res: f.get(59).and_then(Value::as_int).unwrap_or(0),
             split_class_loader_names: match f.get(63) {
                 Some(Value::StringArray(v)) => v.clone(),
                 _ => None,
@@ -2488,7 +2494,16 @@ impl InstalledPackage {
         for c in &merged_manifest.providers {
             let name = acos_apk::manifest::fq_name(&provider_package, &c.name);
             let process = resolve_process_name(&provider_package, c.process.as_deref());
-            let permission = c.permission.clone().unwrap_or_default();
+            let read_permission = c
+                .read_permission
+                .clone()
+                .or_else(|| c.permission.clone())
+                .unwrap_or_default();
+            let write_permission = c
+                .write_permission
+                .clone()
+                .or_else(|| c.permission.clone())
+                .unwrap_or_default();
             let exported = c.exported.unwrap_or(false);
             for authority in &c.authorities {
                 providers.push(ProviderInfo {
@@ -2496,8 +2511,8 @@ impl InstalledPackage {
                     package_name: provider_package.clone(),
                     authority: authority.clone(),
                     process_name: process.clone(),
-                    read_permission: permission.clone(),
-                    write_permission: permission.clone(),
+                    read_permission: read_permission.clone(),
+                    write_permission: write_permission.clone(),
                     exported,
                     grant_uri_permissions: c.grant_uri_permissions.unwrap_or(false),
                     init_order: c.init_order.unwrap_or(0),
@@ -2898,6 +2913,7 @@ pub const PLATFORM_PACKAGE: &str = "android";
 const PLATFORM_GUEST_APK: &str = "/system/framework/framework-res.apk";
 const PLATFORM_HOST_APK: &str = ".cache/boot/android-34/framework-res.apk";
 const FLAG_SYSTEM: i32 = 1;
+const FLAG_USES_CLEARTEXT_TRAFFIC: i32 = 1 << 27;
 const PRIVATE_FLAG_PRIVILEGED: i32 = 1 << 3;
 /// `ApplicationInfo.PRIVATE_FLAG_REQUEST_LEGACY_EXTERNAL_STORAGE`.
 const PRIVATE_FLAG_REQUEST_LEGACY_EXTERNAL_STORAGE: i32 = 1 << 29;
@@ -2908,6 +2924,7 @@ pub const EXT_SERVICES_PACKAGE: &str = "com.google.android.ext.services";
 pub const PACKAGE_INSTALLER_PACKAGE: &str = "com.android.packageinstaller";
 /// The shell package (`Shell.apk` on an Android image).
 pub const SHELL_PACKAGE: &str = "com.android.shell";
+/// The built-in DownloadProvider package.
 const PACKAGE_INSTALLER_CLASS: &str = "com.android.packageinstaller.InstallStart";
 const ACTION_INSTALL_PACKAGE: &str = "android.intent.action.INSTALL_PACKAGE";
 const CATEGORY_DEFAULT: &str = "android.intent.category.DEFAULT";
@@ -4792,13 +4809,15 @@ impl PmsState {
         &self,
         authority: &str,
     ) -> Option<(&InstalledPackage, &ProviderInfo)> {
-        self.packages.iter().find_map(|record| {
-            record
-                .providers
-                .iter()
-                .find(|p| p.authority == authority)
-                .map(|p| (record, p))
-        })
+        self.packages
+            .iter()
+            .find_map(|record| {
+                record
+                    .providers
+                    .iter()
+                    .find(|p| p.authority == authority)
+                    .map(|p| (record, p))
+            })
     }
 
     /// Publish `guest` as the installed APK's `sourceDir`/`publicSourceDir`.

@@ -246,6 +246,7 @@ pub struct AccountState {
     unsupported: Vec<UnsupportedNote>,
     spawn_requests: Vec<(String, String)>,
     stale_nodes: Vec<BinderId>,
+    added_accounts: Vec<(String, String)>,
     persist_path: Option<PathBuf>,
 }
 
@@ -272,6 +273,7 @@ impl AccountState {
             unsupported: Vec::new(),
             spawn_requests: Vec::new(),
             stale_nodes: Vec::new(),
+            added_accounts: Vec::new(),
             persist_path: None,
         }
     }
@@ -1135,8 +1137,22 @@ impl AccountState {
         }
         let notification_key = entry.key.clone();
         self.accounts.push(entry);
+        self.added_accounts
+            .push((notification_key.name.clone(), notification_key.kind.clone()));
         self.notify_change(&notification_key);
         true
+    }
+
+    pub fn accounts_of_type(&self, account_type: &str) -> Vec<(String, String)> {
+        self.accounts
+            .iter()
+            .filter(|entry| entry.key.kind == account_type)
+            .map(|entry| (entry.key.name.clone(), entry.key.kind.clone()))
+            .collect()
+    }
+
+    pub fn take_added_accounts(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.added_accounts)
     }
 
     fn next_access_id(&mut self) -> String {
@@ -1174,11 +1190,23 @@ impl AccountState {
     }
 
     fn has_account_access_internal(&self, account: &AccountKey, uid: u32) -> bool {
+        if is_system_uid(uid) || is_root_uid(uid) {
+            return true;
+        }
         let Some(package) = self.caller_package(uid) else {
             return false;
         };
         self.permission_is_granted(account, None, uid)
             || is_visible(self.resolve_visibility_for_package(account, &package))
+    }
+
+    pub fn account_accessible(&self, uid: u32, name: &str, kind: &str) -> bool {
+        let key = AccountKey {
+            name: name.to_string(),
+            kind: kind.to_string(),
+            access_id: None,
+        };
+        self.account_index(&key).is_some() && self.has_account_access_internal(&key, uid)
     }
 
     fn handle_call(

@@ -1,0 +1,64 @@
+# W-STORAGE: DownloadManager enqueue to a local HTTP server on the session network.
+#
+# The probe app serves one HTTP response from its own 127.0.0.1 listener,
+# enqueues a DownloadManager request, waits for ACTION_DOWNLOAD_COMPLETE,
+# queries STATUS_SUCCESSFUL and reads the bytes through openDownloadedFile.
+version: 1
+name: storage-download-manager
+description: >-
+  On network:real, an app enqueues a DownloadManager request for a local HTTP
+  server, receives the completion broadcast, queries STATUS_SUCCESSFUL and
+  reads the downloaded bytes.
+app: fixtures/build/apps/storage-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+services:
+  - id: network
+    profile: real
+expectation: pass
+needs_env: [pasta]
+expectation_reason: >-
+  Needs the pinned host `pasta` binary for a real session netns; without it the
+  arm cannot be honest, so it is skipped rather than failed.
+budgets:
+  memory_mib: 1024
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.storageprobe/.MainActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: manager_state, text: {exact: "manager=false"}}
+      timeout_ms: 20000
+
+  - tap:
+      selector: {id: btn_download}
+
+  - wait_for:
+      selector: {id: download_status, text: {contains: "download status=8"}}
+      timeout_ms: 30000
+
+  - assert_text:
+      selector: {id: download_status}
+      text: {exact: "download status=8 reason=0 bytes=17 total=17 broadcast=true content=acos-download-ok"}
+
+  - assert_log:
+      tag: AcosStorage
+      since_previous_step: false
+      ordered: true
+      patterns:
+        - '^ACOSDOWNLOAD result id=[0-9]+ status=8 reason=0 bytes=17 total=17 broadcast=true content=acos-download-ok$'
+
+  - assert_no_crash: {}

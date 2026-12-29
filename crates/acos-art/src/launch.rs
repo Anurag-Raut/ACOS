@@ -961,6 +961,8 @@ struct SecondarySpec {
     target_sdk: i32,
     /// Manifest-derived `ApplicationInfo.flags` (`-1` = none).
     app_flags: i64,
+    /// Manifest-declared `android:networkSecurityConfig` resource id (`0` = none).
+    network_security_config_res: i64,
     /// The `<activity android:configChanges>` bitmask.
     config_changes: u32,
     /// The softInputMode of the package's launcher activity.
@@ -1319,6 +1321,12 @@ impl SecondaryShared {
         sb.env("ACOS_ANIMATIONS", self.animations);
         sb.env("ACOSLAUNCH_THEME", self.theme);
         sb.env("ACOSLAUNCH_TARGET_SDK", &spec.target_sdk.to_string());
+        if spec.network_security_config_res > 0 {
+            sb.env(
+                "ACOSLAUNCH_NETWORK_SECURITY_CONFIG_RES",
+                &spec.network_security_config_res.to_string(),
+            );
+        }
         if !spec.shared_library_infos.is_empty() {
             sb.env("ACOSLAUNCH_SHARED_LIBRARY_INFOS", &spec.shared_library_infos);
         }
@@ -1745,6 +1753,9 @@ fn build_secondary_spec(
             .as_ref()
             .map(|state| ((state.app().flags & !(1 << 29)) | (1 << 23)) as u32 as i64)
             .unwrap_or(-1),
+        network_security_config_res: facts
+            .as_ref()
+            .map_or(0, |state| i64::from(state.app().network_security_config_res)),
         config_changes: launcher
             .as_ref()
             .map_or(0, |l| l.config_changes.max(0) as u32),
@@ -2205,13 +2216,16 @@ impl SecondaryPool {
         &mut self,
         package: &str,
         uid: Option<u32>,
+        target_tag: Option<u32>,
         reason: &str,
     ) -> Vec<serde_json::Value> {
         let tags: Vec<u32> = self
             .guests
             .iter()
             .filter_map(|(tag, guest)| {
-                let matched = if package.is_empty() {
+                let matched = if let Some(expected_tag) = target_tag {
+                    *tag == expected_tag
+                } else if package.is_empty() {
                     uid.is_some() && guest.spec.uid == uid.map(|value| value as i32)
                 } else {
                     guest.spec.package == package
@@ -2953,6 +2967,9 @@ pub(crate) fn launch_session(
         }
     }
     acos_services::modules::auto_attach::auto_attach_specs(&source_apk, &mut module_specs);
+    if opts.instrumentation.is_some() {
+        acos_services::modules::auto_attach::auto_attach_instrumentation_launcher(&mut module_specs);
+    }
     if !acos_services::network::spike_override() {
         module_specs.extend(auto_network_spec(&source_manifest.uses_permissions, &module_specs, || {
             network_unavailable_reason(session_dir.is_some() || zygote_app.is_some())
@@ -3430,6 +3447,9 @@ pub(crate) fn launch_session(
     let target_sdk = installed
         .as_ref()
         .map_or(34, |state| state.app().target_sdk);
+    let network_security_config_res = installed
+        .as_ref()
+        .map_or(0, |state| state.app().network_security_config_res);
 
     // W24: the image's **static RROs** for `framework-res`, applied through the
     // same stock path `render-app`/the session already use (P2c/W18 #2). The
@@ -5305,6 +5325,12 @@ pub(crate) fn launch_session(
     }
     sb.env("ACOSLAUNCH_THEME", theme);
     sb.env("ACOSLAUNCH_TARGET_SDK", &target_sdk.to_string());
+    if network_security_config_res > 0 {
+        sb.env(
+            "ACOSLAUNCH_NETWORK_SECURITY_CONFIG_RES",
+            &network_security_config_res.to_string(),
+        );
+    }
     // K5 / K4 / ADR-0029 `security.keystore`: `real` enables the software
     // AndroidKeyStore JCA provider eagerly (`ACOS_ART_KEYSTORE=on`); explicit
     // `off` forwards `off` (diagnostic-off provider) and suppresses inherited
@@ -10822,7 +10848,12 @@ fn drain_permission_kills(
     }
     let mut primary_killed = false;
     for kill in kills {
-        for record in secondary.kill_for_permission(&kill.package, kill.uid, &kill.reason) {
+        for record in secondary.kill_for_permission(
+            &kill.package,
+            kill.uid,
+            kill.target_tag,
+            &kill.reason,
+        ) {
             evidence.push(record);
         }
         if !kill.background_only
@@ -20800,6 +20831,34 @@ fn service_request(
                     text("key").unwrap_or(""),
                     text("value"),
                 )
+                .map(|value| serde_json::json!({"value": value}))
+        }
+        "shell_content" => {
+            let verb = request.get("verb").and_then(|v| v.as_str()).unwrap_or("");
+            let uri = request.get("uri").and_then(|v| v.as_str()).unwrap_or("");
+            let projection: Option<Vec<String>> = request
+                .get("projection")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                });
+            let selection = request.get("where").and_then(|v| v.as_str());
+            let binds: Vec<(String, String)> = request
+                .get("binds")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|pair| {
+                            let a = pair.as_array()?;
+                            Some((a.first()?.as_str()?.to_string(), a.get(1)?.as_str()?.to_string()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            peer.host_mut()
+                .shell_content(verb, uri, projection.as_deref(), selection, &binds)
                 .map(|value| serde_json::json!({"value": value}))
         }
         "shell_appops" => peer.host_mut().shell_appops(request),

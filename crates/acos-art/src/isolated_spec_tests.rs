@@ -31,6 +31,7 @@ fn base_spec(root: &Path) -> SecondarySpec {
         theme: 0,
         target_sdk: 34,
         app_flags: -1,
+        network_security_config_res: 0,
         config_changes: 0,
         soft_input_mode: 0,
         activity_soft_input_modes: String::new(),

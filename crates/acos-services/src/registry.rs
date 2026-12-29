@@ -137,8 +137,6 @@ pub const NAMES: &[(&str, &str)] = &[
     ("account", "android.accounts.IAccountManager"),
     ("thermalservice", "android.os.IThermalService"),
     ("alarm", "android.app.IAlarmManager"),
-    // `TrafficStats.init` asks for this binder on every process start; it only
-    // has to resolve, not answer a network query (there is no network).
     ("netstats", "android.net.INetworkStatsService"),
     // K5: services a real device always publishes and that framework
     // constructors resolve without a null check. `Geocoder.isPresent()` asks
@@ -171,17 +169,6 @@ pub const NAMES: &[(&str, &str)] = &[
         "android.app.timedetector.ITimeDetectorService",
     ),
 ];
-
-/// Names in [`NAMES`] that are backed by an **aux** binder rather than a service
-/// object.
-///
-/// `netstats` is registered because `TrafficStats.init` asks for the binder on
-/// every process start; it has to *resolve*, it is never transacted on. The
-/// binder is created with [`ServiceHost::register_aux`], which deliberately has
-/// no `ServiceManager` name, so `checkService("netstats")` answers `null`
-/// (exactly as it did before the module framework) and the `core` module does
-/// not claim the name in its manifest.
-pub const AUX_BACKED_NAMES: &[&str] = &["netstats"];
 
 /// Descriptor for a `ServiceManager` name.
 #[must_use]
@@ -905,12 +892,21 @@ pub fn install_with_handles_and_insets(
     let content_shared = Arc::clone(&shared);
     let content_pms = Arc::clone(&pms_shared);
     let content_permissions = Arc::clone(&permissions);
+    let sync_state = crate::provider::SyncState::new(
+        Arc::clone(&pms_shared),
+        Arc::clone(&atms),
+        Arc::clone(&account_state),
+        host.node_registrar(),
+    );
+    host.set_sync_state(Arc::clone(&sync_state));
+    let content_sync = Arc::clone(&sync_state);
     host.register("content", "android.content.IContentService", move |_w| {
         Box::new(
             crate::provider::ContentServiceService::new(Arc::clone(&contentservice))
                 .with_shared_storage(Arc::clone(&content_shared))
                 .with_pms(Arc::clone(&content_pms))
-                .with_permissions(Arc::clone(&content_permissions)),
+                .with_permissions(Arc::clone(&content_permissions))
+                .with_sync(Arc::clone(&content_sync)),
         ) as Box<dyn ServiceObject>
     });
     let input_dispatch = Arc::clone(input_host.state());
@@ -1127,9 +1123,9 @@ pub fn install_with_handles_and_insets(
             .with_time_control(w.guest_commands, w.guest_clock_offset_ms),
         ) as Box<dyn ServiceObject>
     });
-    // TrafficStats only needs the binder to resolve; a real network manager is
-    // out of scope on a device with no network.
-    host.register_aux("android.net.INetworkStatsService");
+    host.register("netstats", "android.net.INetworkStatsService", |_w| {
+        Box::new(crate::misc::NetworkStatsService) as Box<dyn ServiceObject>
+    });
     host.alias_service_name("permissionmgr", "android.permission.IPermissionManager");
 
     // IActivityClientController and IContentProvider are addressed through the

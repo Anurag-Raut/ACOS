@@ -83,6 +83,9 @@ pub struct StorageCaller {
     pub audio: bool,
     /// All-files access (`MANAGE_EXTERNAL_STORAGE`), or the shell.
     pub all_files: bool,
+    /// `WRITE_MEDIA_STORAGE` is granted, which gives the `external_data_rw`
+    /// group: the `Android/data` directory of every package.
+    pub external_data: bool,
 }
 
 impl StorageCaller {
@@ -110,6 +113,7 @@ impl StorageCaller {
             images: granted("android.permission.READ_MEDIA_IMAGES"),
             video: granted("android.permission.READ_MEDIA_VIDEO"),
             audio: granted("android.permission.READ_MEDIA_AUDIO"),
+            external_data: granted("android.permission.WRITE_MEDIA_STORAGE"),
             package,
         }
     }

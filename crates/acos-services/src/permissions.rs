@@ -464,6 +464,8 @@ pub struct PendingProcessKill {
     pub reason: String,
     /// Stop only secondary processes; the primary process keeps running.
     pub background_only: bool,
+    /// When set, stop only the secondary process with this tag.
+    pub target_tag: Option<u32>,
 }
 
 /// The runtime-permission table.
@@ -1030,6 +1032,23 @@ impl PermissionStore {
             uid,
             reason: "kill background".to_string(),
             background_only: true,
+            target_tag: None,
+        });
+    }
+
+    pub fn request_tag_kill(&mut self, tag: u32, package: &str, reason: &str) {
+        let package = if package.is_empty() {
+            self.package.clone()
+        } else {
+            package.to_string()
+        };
+        let uid = self.uid_for_package(&package);
+        self.pending_kills.push(PendingProcessKill {
+            package,
+            uid,
+            reason: reason.to_string(),
+            background_only: true,
+            target_tag: Some(tag),
         });
     }
 
@@ -1050,6 +1069,7 @@ impl PermissionStore {
             uid,
             reason: reason.to_string(),
             background_only: false,
+            target_tag: None,
         });
     }
 

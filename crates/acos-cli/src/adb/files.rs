@@ -693,6 +693,42 @@ pub(super) fn rm(shell: &mut Shell<'_>, args: &[&str]) -> Output {
     rm_run(shell, args, None)
 }
 
+pub(super) fn file(shell: &mut Shell<'_>, args: &[&str]) -> Output {
+    let operands: Vec<&str> = args
+        .iter()
+        .copied()
+        .filter(|arg| !arg.starts_with('-'))
+        .collect();
+    if operands.is_empty() {
+        return Output::fail("file: missing operand");
+    }
+    let id = shell.session_id();
+    let mut out = Output::default();
+    for raw in operands {
+        match resolve(shell.device, &shell.engine, &id, raw, None)
+            .and_then(|location| location.lstat())
+        {
+            Ok(Some(stat)) => {
+                let desc = if stat.is_dir() {
+                    "directory"
+                } else if stat.is_file() {
+                    "regular file"
+                } else {
+                    "data"
+                };
+                out.stdout
+                    .extend_from_slice(format!("{raw}: {desc}\n").as_bytes());
+            }
+            Ok(None) | Err(_) => {
+                out.stdout.extend_from_slice(
+                    format!("{raw}: cannot open ({raw}): No such file or directory\n").as_bytes(),
+                );
+            }
+        }
+    }
+    out
+}
+
 pub(super) fn run_as(shell: &mut Shell<'_>, args: &[&str]) -> Output {
     let mut rest = args;
     if rest.first() == Some(&"--user") {
@@ -942,9 +978,22 @@ fn mkdir_run(shell: &mut Shell<'_>, args: &[&str], private: Option<&str>) -> Out
     let mut parents = false;
     let mut operands = Vec::new();
     let mut parse_options = true;
-    for &arg in args {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        i += 1;
         if parse_options && arg == "--" {
             parse_options = false;
+            continue;
+        }
+        if parse_options && arg == "-m" {
+            if i < args.len() {
+                i += 1;
+                continue;
+            }
+            return Output::fail("mkdir: option '-m' requires an argument");
+        }
+        if parse_options && arg.starts_with("-m") && arg.len() > 2 {
             continue;
         }
         if parse_options && arg.starts_with('-') && arg.len() > 1 {
@@ -955,7 +1004,6 @@ fn mkdir_run(shell: &mut Shell<'_>, args: &[&str], private: Option<&str>) -> Out
                 }
             }
         } else {
-            parse_options = false;
             operands.push(arg);
         }
     }

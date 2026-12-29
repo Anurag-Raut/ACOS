@@ -108,6 +108,12 @@ impl Module for DownloadsModule {
                 detail: format!("profile {profile} is not supported; use `real` or `off`"),
             });
         }
+        if let Some(store) = host.permission_store() {
+            store
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .set_all_files_access(PACKAGE, true);
+        }
         let jobs = Arc::new(Mutex::new(JobBindState::new()));
         host.set_download_jobs(Some(Arc::clone(&jobs)));
         self.jobs = Some(jobs);

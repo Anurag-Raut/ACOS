@@ -523,10 +523,7 @@ fn the_standard_install_attaches_core_and_tombstones_the_gaps() {
     let registry = module::install_standard(&mut host);
     assert_eq!(registry.profile("core"), Some(Profile::Real));
     // Core registrations are exactly today's: the NAMES table resolves.
-    for (name, _) in acos_services::registry::NAMES
-        .iter()
-        .filter(|(name, _)| !acos_services::registry::AUX_BACKED_NAMES.contains(name))
-    {
+    for (name, _) in acos_services::registry::NAMES {
         assert!(
             host.check_service(name)
                 .expect("lookup is infallible")
@@ -557,8 +554,8 @@ fn every_registered_module_passes_the_conformance_kit() {
     let ids = registry.ids();
     assert_eq!(
         ids.len(),
-        38,
-        "the standard registry must keep all 38 modules: {ids:?}"
+        39,
+        "the standard registry must keep all 39 modules: {ids:?}"
     );
     for id in ids {
         run_in_quiet_process(id);

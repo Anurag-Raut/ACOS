@@ -462,6 +462,8 @@ fn file_response_denied_by_policy(
 
 const POPUP_BLOCK_SOURCE: &str = "(function(){if(window.__acos_popup_orig_open)return;var o=window.open;window.__acos_popup_orig_open=o;window.open=function(){try{var w=o.apply(window,arguments);if(w){w.close();}}catch(e){}return null;};})();";
 const POPUP_RESTORE_SOURCE: &str = "(()=>{if(window.__acos_popup_orig_open){try{window.open=window.__acos_popup_orig_open;}catch(e){}try{delete window.__acos_popup_orig_open;}catch(e){}}})();";
+const AUTO_POPUP_BLOCK_SOURCE: &str = "(function(){if(window.__acos_auto_popup_orig)return;var o=window.open;window.__acos_auto_popup_orig=o;window.open=function(){try{if(!navigator.userActivation||!navigator.userActivation.isActive)return null;}catch(e){}return o.apply(window,arguments);};})();";
+const AUTO_POPUP_RESTORE_SOURCE: &str = "(()=>{if(window.__acos_auto_popup_orig){try{window.open=window.__acos_auto_popup_orig;}catch(e){}try{delete window.__acos_auto_popup_orig;}catch(e){}}})();";
 
 const IMAGE_CONTROL_TEMPLATE: &str = r#"
 (() => {
@@ -6206,7 +6208,9 @@ impl View {
             *self.viewport_options.lock().expect("viewport options") = viewport;
         }
         let reset_zoom = support_zoom_changed && !next.support_zoom;
-        if popup_changed {
+        let auto_popup_changed = prev.java_script_can_open_windows_automatically
+            != next.java_script_can_open_windows_automatically;
+        if popup_changed || auto_popup_changed {
             if let Some(id) = prev.popup_block_script.as_deref() {
                 let _ = self.call(
                     "Page.removeScriptToEvaluateOnNewDocument",
@@ -6215,19 +6219,27 @@ impl View {
                 );
                 next.popup_block_script = None;
             }
-            if !next.support_multiple_windows {
+            for restore in [POPUP_RESTORE_SOURCE, AUTO_POPUP_RESTORE_SOURCE] {
+                let _ = self.call(
+                    "Runtime.evaluate",
+                    json!({"expression": restore}),
+                    self.browser.call_timeout,
+                );
+            }
+            let block_source = if !next.support_multiple_windows {
+                Some(POPUP_BLOCK_SOURCE)
+            } else if !next.java_script_can_open_windows_automatically {
+                Some(AUTO_POPUP_BLOCK_SOURCE)
+            } else {
+                None
+            };
+            if let Some(source) = block_source {
                 let res = self.call(
                     "Page.addScriptToEvaluateOnNewDocument",
-                    json!({"runImmediately": true, "source": POPUP_BLOCK_SOURCE}),
+                    json!({"runImmediately": true, "source": source}),
                     self.browser.call_timeout,
                 )?;
                 next.popup_block_script = res["identifier"].as_str().map(str::to_string);
-            } else {
-                let _ = self.call(
-                    "Runtime.evaluate",
-                    json!({"expression": POPUP_RESTORE_SOURCE}),
-                    self.browser.call_timeout,
-                );
             }
         }
         if image_changed {

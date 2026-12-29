@@ -831,6 +831,7 @@ pub struct ServiceHost {
     a11y: Option<std::sync::Weak<std::sync::Mutex<crate::misc::A11yState>>>,
     /// The Session's shared account state and authenticator binds.
     account: Option<std::sync::Weak<std::sync::Mutex<crate::account::AccountState>>>,
+    sync: Option<std::sync::Weak<std::sync::Mutex<crate::provider::SyncState>>>,
     /// The default-network state the session's `connectivity` service answers
     /// from (`core`'s, or the `network` module's while it is attached). A module
     /// whose own state changes the default network (`net.wifi`) moves it through
@@ -1265,6 +1266,7 @@ impl ServiceHost {
             uimode: None,
             a11y: None,
             account: None,
+            sync: None,
             connectivity: None,
             a11y_connection: None,
             a11y_window_token: None,
@@ -2775,6 +2777,20 @@ impl ServiceHost {
 
     pub fn service_process_died_with_binders(&mut self, tag: u32, owned_binders: &[BinderId]) {
         self.notify_process_tag_died(tag);
+        if let Some(sync) = self.sync.as_ref().and_then(std::sync::Weak::upgrade) {
+            let (released, stale_nodes) = {
+                let mut state = sync
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.process_died(owned_binders)
+            };
+            for node in stale_nodes {
+                self.drop_dynamic_node(node);
+            }
+            for binder in released {
+                self.release_binder(binder);
+            }
+        }
         if let Some(notif) = &self.notification {
             let front_dead = notif
                 .lock()
@@ -3349,6 +3365,27 @@ impl ServiceHost {
         state: std::sync::Arc<std::sync::Mutex<crate::account::AccountState>>,
     ) {
         self.account = Some(std::sync::Arc::downgrade(&state));
+    }
+
+    pub fn set_sync_state(
+        &mut self,
+        state: std::sync::Arc<std::sync::Mutex<crate::provider::SyncState>>,
+    ) {
+        self.sync = Some(std::sync::Arc::downgrade(&state));
+    }
+
+    #[must_use]
+    pub fn take_sync_spawn_requests(&mut self) -> Vec<crate::ams::ProcessSpawnRequest> {
+        self.sync
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .map(|state| {
+                state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take_spawn_requests()
+            })
+            .unwrap_or_default()
     }
 
     /// Drain process spawns requested by pending authenticator binds.
@@ -4932,6 +4969,76 @@ impl ServiceHost {
         self.shared_storage.clone()
     }
 
+    pub fn shell_content(
+        &mut self,
+        verb: &str,
+        uri: &str,
+        projection: Option<&[String]>,
+        selection: Option<&str>,
+        binds: &[(String, String)],
+    ) -> Result<String> {
+        let format_cursor = |cursor: crate::cursor::CursorResult| -> String {
+            if cursor.rows.is_empty() {
+                return "No result found.\n".to_string();
+            }
+            let mut out = String::new();
+            for (idx, row) in cursor.rows.iter().enumerate() {
+                out.push_str(&format!("Row: {idx} "));
+                for (c_idx, col) in cursor.columns.iter().enumerate() {
+                    if c_idx > 0 {
+                        out.push_str(", ");
+                    }
+                    let val = match row.get(c_idx) {
+                        Some(crate::cursor::Field::Null) | None => "NULL".to_string(),
+                        Some(crate::cursor::Field::Long(n)) => n.to_string(),
+                        Some(crate::cursor::Field::Double(f)) => f.to_string(),
+                        Some(crate::cursor::Field::Text(s)) => {
+                            s.trim_end_matches('\0').to_string()
+                        }
+                        Some(crate::cursor::Field::Blob(b)) => format!("<blob {} bytes>", b.len()),
+                    };
+                    out.push_str(&format!("{col}={val}"));
+                }
+                out.push('\n');
+            }
+            out
+        };
+        let mut values = crate::shared_storage::Values::new();
+        for (k, v) in binds {
+            values.insert(k.clone(), v.clone());
+        }
+        if uri.starts_with("content://media") {
+            let Some(shared) = self.shared_storage.as_ref() else {
+                return Err(ServiceError::BadRequest {
+                    interface: "content".into(),
+                    method: verb.into(),
+                    detail: "shared storage is not wired".into(),
+                });
+            };
+            return match verb {
+                "query" => Ok(format_cursor(crate::media_provider::shell_query_media(
+                    shared, uri, projection, selection,
+                )?)),
+                "update" => {
+                    let _ = crate::media_provider::shell_update_media(
+                        shared, uri, &values, selection,
+                    )?;
+                    Ok(String::new())
+                }
+                _ => Err(ServiceError::BadRequest {
+                    interface: "content".into(),
+                    method: verb.into(),
+                    detail: format!("unsupported content verb {verb}"),
+                }),
+            };
+        }
+        Err(ServiceError::BadRequest {
+            interface: "content".into(),
+            method: verb.into(),
+            detail: format!("unsupported content URI {uri}"),
+        })
+    }
+
     /// Deliver a host-initiated deep link (`ACTION_VIEW`) through ATMS to a
     /// matching installed activity, failing honestly with `START_NOT_FOUND`
     /// when no activity matches.
@@ -6271,7 +6378,20 @@ impl ServiceHost {
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .owns_token(token)
                 });
-            let job_owner = if account_owns {
+            let sync_owns = if account_owns {
+                false
+            } else {
+                self.sync
+                    .as_ref()
+                    .and_then(std::sync::Weak::upgrade)
+                    .is_some_and(|state| {
+                        state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .owns_token(token)
+                    })
+            };
+            let job_owner = if account_owns || sync_owns {
                 None
             } else {
                 self.job_binds().into_iter().find(|bind| {
@@ -6322,6 +6442,29 @@ impl ServiceHost {
                     let _ = self.broadcast_intent(&intent);
                 }
                 reply_note = "<account bind>";
+            } else if sync_owns {
+                let sync = self
+                    .sync
+                    .as_ref()
+                    .and_then(std::sync::Weak::upgrade)
+                    .expect("checked above");
+                let outcome = {
+                    let mut state = sync
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.on_publish_service(&args)?
+                };
+                for node in outcome.drop_nodes {
+                    self.drop_dynamic_node(node);
+                }
+                for binder in outcome.retained {
+                    self.retain_binder(binder);
+                }
+                for binder in outcome.released {
+                    self.release_binder(binder);
+                }
+                self.deliveries.extend(outcome.deliveries);
+                reply_note = "<sync bind>";
             } else if let Some(bind) = job_owner {
                 let (result, stale_tokens, stale_binders) = {
                     let mut guard = bind
@@ -6591,11 +6734,8 @@ impl ServiceHost {
             }
         }
         if descriptor == "android.app.IActivityManager" && method.name == "attachApplication" {
-            if let (Some(thread), Some(account)) = (
-                args.first().and_then(crate::value::Value::as_binder),
-                self.account.as_ref().and_then(std::sync::Weak::upgrade),
-            ) {
-                let package = self.ams_state().and_then(|state| {
+            if let Some(thread) = args.first().and_then(crate::value::Value::as_binder) {
+                let attached = self.ams_state().and_then(|state| {
                     let state = state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -6603,19 +6743,43 @@ impl ServiceHost {
                         .processes
                         .iter()
                         .find(|p| p.app_thread == Some(thread.0))
-                        .map(|p| p.package_name.clone())
-                        .filter(|pkg| !pkg.is_empty())
+                        .map(|p| {
+                            let package = p.package_name.clone();
+                            let process = if p.process_name.is_empty() {
+                                package.clone()
+                            } else {
+                                p.process_name.clone()
+                            };
+                            (package, process)
+                        })
+                        .filter(|(package, _)| !package.is_empty())
                 });
-                let deliveries = {
-                    let mut state = account
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    match package {
-                        Some(package) => state.on_app_attached(&package, thread.0),
-                        None => state.on_primary_app_attached(thread.0),
-                    }
-                };
-                self.deliveries.extend(deliveries);
+                if let Some(account) = self.account.as_ref().and_then(std::sync::Weak::upgrade) {
+                    let deliveries = {
+                        let mut state = account
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        match attached.as_ref() {
+                            Some((package, _)) => state.on_app_attached(package, thread.0),
+                            None => state.on_primary_app_attached(thread.0),
+                        }
+                    };
+                    self.deliveries.extend(deliveries);
+                }
+                if let Some(sync) = self.sync.as_ref().and_then(std::sync::Weak::upgrade) {
+                    let sync_deliveries = {
+                        let mut state = sync
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        match attached.as_ref() {
+                            Some((package, process)) => {
+                                state.on_app_attached(package, process, thread.0)
+                            }
+                            None => state.on_primary_app_attached(thread.0),
+                        }
+                    };
+                    self.deliveries.extend(sync_deliveries);
+                }
             }
         }
         // MPROC8: AOSP's `ActiveServices` for a guest-initiated bind. Every step
@@ -6861,15 +7025,47 @@ impl ServiceHost {
     pub fn take_deliveries(&mut self) -> Vec<PendingDelivery> {
         self.start_ready_download_jobs();
         let mut out = std::mem::take(&mut self.deliveries);
+        let mut added_accounts = Vec::new();
         if let Some(account) = self.account.as_ref().and_then(std::sync::Weak::upgrade) {
-            let (deliveries, stale_nodes) = {
+            let (deliveries, stale_nodes, added) = {
                 let mut state = account
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                (state.take_deliveries(), state.take_stale_nodes())
+                (
+                    state.take_deliveries(),
+                    state.take_stale_nodes(),
+                    state.take_added_accounts(),
+                )
             };
             for node in stale_nodes {
                 self.drop_dynamic_node(node);
+            }
+            out.extend(deliveries);
+            added_accounts = added;
+        }
+        if let Some(sync) = self.sync.as_ref().and_then(std::sync::Weak::upgrade) {
+            let (deliveries, stale_nodes, retained, released) = {
+                let mut state = sync
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for (name, kind) in &added_accounts {
+                    state.on_account_added(name, kind);
+                }
+                (
+                    state.take_deliveries(),
+                    state.take_stale_nodes(),
+                    state.take_retained(),
+                    state.take_released(),
+                )
+            };
+            for node in stale_nodes {
+                self.drop_dynamic_node(node);
+            }
+            for binder in retained {
+                self.retain_binder(binder);
+            }
+            for binder in released {
+                self.release_binder(binder);
             }
             out.extend(deliveries);
         }

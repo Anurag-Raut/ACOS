@@ -273,6 +273,7 @@ pub struct ApplicationInfo {
     /// `ApplicationInfo`'s `Default` the single "all attributes absent" value.
     pub supports_screens: SupportsScreens,
     pub theme: Option<u32>,
+    pub network_security_config_res: Option<u32>,
     pub process: Option<String>,
     /// `android:permission` on `<application>` (effective for components).
     pub permission: Option<String>,
@@ -355,6 +356,10 @@ pub struct Component {
     #[serde(default)]
     pub isolated_process: Option<bool>,
     pub permission: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_permission: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_permission: Option<String>,
     pub foreground_service_type: Option<i32>,
     /// `android:grantUriPermissions` (`<provider>` only); `None` when absent,
     /// which is the platform default `false`.
@@ -568,6 +573,8 @@ impl Manifest {
                         "launchMode",
                         "process",
                         "permission",
+                        "readPermission",
+                        "writePermission",
                         "targetActivity",
                         "attributionTags",
                     ]
@@ -1047,6 +1054,7 @@ fn parse_application(app: &XmlNode, package: &str, res: Option<&ResourceTable>) 
         multi_arch: bool_attr_resolved(app, "multiArch", res),
         supports_screens: SupportsScreens::default(),
         theme: attr_ref(app, "theme"),
+        network_security_config_res: attr_ref(app, "networkSecurityConfig"),
         process: attr_string_resolved(app, "process", res),
         permission: attr_string_resolved(app, "permission", res).filter(|name| !name.is_empty()),
         class_loader_name: attr_string_resolved(app, "classLoaderName", res)
@@ -1220,6 +1228,10 @@ fn parse_component(
         Some(value) if value.is_empty() => None,
         Some(value) => Some(value),
     };
+    let read_permission = attr_string_resolved(node, "readPermission", res)
+        .filter(|value| !value.is_empty());
+    let write_permission = attr_string_resolved(node, "writePermission", res)
+        .filter(|value| !value.is_empty());
     Some(Component {
         kind,
         name: fq_name(package, &raw_name),
@@ -1229,6 +1241,8 @@ fn parse_component(
         process: attr_string_resolved(node, "process", res),
         isolated_process: bool_attr_resolved(node, "isolatedProcess", res),
         permission,
+        read_permission,
+        write_permission,
         foreground_service_type: (kind == ComponentKind::Service)
             .then(|| attr_i32(node, "foregroundServiceType"))
             .flatten(),

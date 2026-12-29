@@ -106,7 +106,7 @@ pub fn relative(guest_path: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
-fn parts(rel: &str) -> Vec<&str> {
+pub(super) fn parts(rel: &str) -> Vec<&str> {
     rel.split('/').filter(|part| !part.is_empty()).collect()
 }
 
@@ -117,7 +117,7 @@ fn is_default_directory(name: &str) -> bool {
 }
 
 /// `isDataOrObbPath` and everything below it.
-fn is_package_private(parts: &[&str]) -> bool {
+pub(super) fn is_package_private(parts: &[&str]) -> bool {
     parts.len() >= 2
         && parts[0].eq_ignore_ascii_case("Android")
         && (parts[1].eq_ignore_ascii_case("data") || parts[1].eq_ignore_ascii_case("obb"))
@@ -128,6 +128,7 @@ fn is_package_private(parts: &[&str]) -> bool {
 fn is_foreign_private(parts: &[&str], caller: &StorageCaller) -> bool {
     is_package_private(parts)
         && parts.len() >= 3
+        && !caller.external_data
         && !(parts[1].eq_ignore_ascii_case("obb") && parts[2] == caller.package)
 }
 
@@ -225,12 +226,30 @@ impl SharedStorage {
         Ok(volume)
     }
 
+    /// The directory that holds `rel`. Each package keeps its own `Android/data`
+    /// directory outside the volume, in the view that its process mounts.
+    fn base(&mut self, rel: &str) -> Result<PathBuf, i32> {
+        let volume = self.volume()?;
+        let parts = parts(rel);
+        if parts.len() < 3 || parts[0] != "Android" || parts[1] != "data" || parts[2] == ".." {
+            return Ok(volume);
+        }
+        let view = self
+            .dir
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .map(|root| root.join(parts[2]));
+        Ok(view
+            .filter(|view| view.join("Android/data").join(parts[2]).is_dir())
+            .unwrap_or(volume))
+    }
+
     /// Open the parent directory of `rel` inside the volume. No component may be
     /// a symbolic link, so no path can leave the volume.
     fn parent_of(&mut self, rel: &str) -> Result<(OwnedFd, String), i32> {
-        let volume = self.volume()?;
+        let base = self.base(rel)?;
         let root = rustix::fs::open(
-            &volume,
+            &base,
             OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )
@@ -283,10 +302,10 @@ impl SharedStorage {
     /// Shared storage compares names without case. Return the stored spelling of
     /// every component that exists.
     pub fn stored_name(&mut self, rel: &str) -> Result<String, i32> {
-        let volume = self.volume()?;
+        let base = self.base(rel)?;
         let mut out = String::new();
         for part in parts(rel) {
-            let here = volume.join(&out);
+            let here = base.join(&out);
             let stored = if here.join(part).symlink_metadata().is_ok() {
                 None
             } else {
@@ -715,7 +734,7 @@ impl SharedStorage {
         if !self.is_dir(rel)? {
             return Err(ENOTDIR);
         }
-        let directory = self.volume()?.join(rel);
+        let directory = self.base(rel)?.join(rel);
         let visible_all = caller.bypass(false) || is_package_private(&parts(rel));
         let visible: Option<HashSet<String>> = if visible_all {
             None
