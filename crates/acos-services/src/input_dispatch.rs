@@ -2516,7 +2516,9 @@ mod touch_target_tests {
     use crate::input_channel::{InputMessage, LoopbackConsumer};
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     use acos_wm::display::DEFAULT_INSETS_MODE;
-    use acos_wm::layers::{FLAG_NOT_FOCUSABLE, FLAG_NOT_TOUCHABLE, TYPE_APPLICATION};
+    use acos_wm::layers::{
+        FLAG_NOT_FOCUSABLE, FLAG_NOT_TOUCHABLE, FLAG_NOT_TOUCH_MODAL, TYPE_APPLICATION,
+    };
 
     const ACTIVITY: u64 = 0x5a01;
     const DIALOG: u64 = 0x5a02;
@@ -2544,6 +2546,7 @@ mod touch_target_tests {
             dialog.type_ = TYPE_APPLICATION;
             dialog.width = 600;
             dialog.height = 400;
+            dialog.flags = FLAG_NOT_TOUCH_MODAL;
             wms.wm
                 .add_to_display_as_user(session, BinderId(DIALOG), dialog, 0)
                 .expect("add dialog");
