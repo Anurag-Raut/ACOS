@@ -375,3 +375,27 @@ fn a_synthetic_node_passed_back_to_the_peer_resolves_to_the_owners_binder() {
         "a node handed back to the host names the owner's canonical binder"
     );
 }
+
+#[test]
+fn guest_unref_releases_a_foreign_node_without_an_unsupported_record() {
+    let (mut peer, _, node) = peer_with_a_service();
+    let unref = Frame::plain(acos_binder_peer::F_UNREF, 0, 0, 0, node, Vec::new());
+    let out = peer.handle_tagged(TAG_PRIMARY, unref);
+    assert!(out.is_empty());
+    assert_eq!(peer.foreign_node_count(), 0);
+    assert_eq!(peer.foreign_released, 1);
+    assert!(peer.unsupported.is_empty());
+}
+
+#[test]
+fn guest_unref_keeps_a_foreign_node_held_by_another_process() {
+    let (mut peer, _, node) = peer_with_a_service();
+    peer.register_process(2, "dev.acos.fixtures.proc-c")
+        .unwrap();
+    assert_eq!(peer.foreign_node(1, 7, 2), Some(node));
+    let unref = Frame::plain(acos_binder_peer::F_UNREF, 0, 0, 0, node, Vec::new());
+    peer.handle_tagged(TAG_PRIMARY, unref);
+    assert_eq!(peer.foreign_node_count(), 1);
+    assert_eq!(peer.foreign_nodes()[0].3, vec![2]);
+    assert!(peer.unsupported.is_empty());
+}

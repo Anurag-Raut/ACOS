@@ -1,0 +1,77 @@
+# Evidence for MediaRecorder.VideoSource.CAMERA (legacy API-1 camera path).
+#
+# StagefrightRecorder prepare() succeeds, then start() calls CameraSource,
+# which connects through ICameraService.connect (API-1). ACOS serves only the
+# Camera2 ICameraDeviceUser path; connect answers structured
+# UNSUPPORTED_OPERATION naming "hw.camera: connect (API-1 camera)" and start()
+# fails with RuntimeException("start failed.") without writing a file.
+version: 1
+name: media-projection-recorder-camera-legacy
+description: >-
+  MediaRecorder with VideoSource.CAMERA reaches the missing API-1
+  ICameraService.connect path and fails honestly with UNSUPPORTED_OPERATION.
+app: fixtures/build/apps/media-projection-probe.apk
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: system.permissions
+    profile: real
+  - id: hw.camera
+    profile: stub
+expectation: pass
+budgets:
+  memory_mib: 640
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.mediaprojectionprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: status, text: {contains: "READY mediaprojectionprobe"}}
+      timeout_ms: 20000
+  - service_ctl:
+      module: system.permissions
+      op: grant
+      args: {permission: "android.permission.CAMERA"}
+      expect:
+        ok: true
+  - tap:
+      selector: {id: rec_camera}
+  - wait_for:
+      selector: {id: status, text: {contains: "RECCAM err=RuntimeException"}}
+      timeout_ms: 30000
+  - assert_log:
+      tag: AcosMpProbe
+      patterns:
+        - '^RECCAM start$'
+        - '^RECCAM configured$'
+        - '^RECCAM prepare=ok$'
+        - '^RECCAM err=java\.lang\.RuntimeException: start failed\.$'
+        - '^RECCAM done$'
+      timeout_ms: 10000
+  - assert_log:
+      tag: CameraBase
+      patterns:
+        - '^Connect camera \(legacy API\) - overrideToPortrait 0, forceSlowJpegMode 0$'
+        - '^An error occurred while connecting to camera 0: Status\(-7, EX_UNSUPPORTED_OPERATION\): .*hw\.camera: connect \(API-1 camera\).*$'
+      timeout_ms: 10000
+  - assert_log:
+      tag: CameraSource
+      patterns:
+        - '^Camera connection could not be established\.$'
+      timeout_ms: 10000
+  - assert_log:
+      tag: MediaRecorder
+      patterns:
+        - '^start failed: -19$'
+      timeout_ms: 10000
+  - assert_no_crash: {}

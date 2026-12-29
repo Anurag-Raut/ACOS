@@ -553,6 +553,172 @@ build_drag_recyclerview() {
 
 # K5b: `ACOS_APP_ONLY="a b"` builds just the named fixtures, so one app can be
 # iterated without rebuilding the whole corpus.
+build_pkg_installer_fixtures() {
+    if [ -n "${ACOS_BUILD_ONLY:-}" ] && [ "pkg-installer-probe" != "$ACOS_BUILD_ONLY" ] && [ "pkg-installer-noperm" != "$ACOS_BUILD_ONLY" ] && [ "pkg-store" != "$ACOS_BUILD_ONLY" ]; then return 0; fi
+    local target_dir="$APPS_DIR/pkg-target"
+    local work="$BUILD_DIR/pkg-installer-work"
+    local assets_dir="$work/assets"
+    local other_ks="$BUILD_DIR/debug-other.p12"
+
+    rm -rf "$work"
+    mkdir -p "$work/v1/gen" "$work/v1/classes" "$work/v1/dex" \
+        "$work/v2/gen" "$work/v2/classes" "$work/v2/dex" \
+        "$work/v3/gen" "$work/v3/classes" "$work/v3/dex" \
+        "$work/split/gen" "$assets_dir"
+
+    if [ ! -f "$other_ks" ]; then
+        keytool -genkeypair -keystore "$other_ks" -storetype PKCS12 \
+            -storepass "$KEY_PASS" -keypass "$KEY_PASS" -alias "$KEY_ALIAS" \
+            -keyalg RSA -keysize 2048 -validity 3650 -dname "CN=Other Debug" \
+            >/dev/null 2>&1 || die "failed to create $other_ks"
+    fi
+
+    _build_target_variant() {
+        local vdir="$1"
+        local vcode="$2"
+        local vname="$3"
+        local ks="$4"
+        local out_apk="$5"
+        local extra_link=("${@:6}")
+        "$AAPT2" compile --dir "$target_dir/res" -o "$vdir/res.zip"
+        "$AAPT2" link \
+            -o "$vdir/unsigned.apk" \
+            -I "$ANDROID_JAR" \
+            --manifest "$target_dir/AndroidManifest.xml" \
+            -R "$vdir/res.zip" \
+            --version-code "$vcode" \
+            --version-name "$vname" \
+            --replace-version \
+            --java "$vdir/gen" \
+            --min-sdk-version 26 \
+            --target-sdk-version 34 \
+            --auto-add-overlay \
+            "${extra_link[@]}"
+        javac --release 11 -encoding UTF-8 -cp "$ANDROID_JAR" \
+            -d "$vdir/classes" \
+            $(find "$target_dir/src" "$vdir/gen" -name '*.java')
+        "$D8" --min-api 26 --lib "$ANDROID_JAR" --output "$vdir/dex" \
+            $(find "$vdir/classes" -name '*.class')
+        cp "$vdir/unsigned.apk" "$vdir/with-dex.apk"
+        python3 "$APPEND_PY" "$vdir/with-dex.apk" \
+            "$vdir/dex/classes.dex:classes.dex"
+        "$ZIPALIGN" -f 4 "$vdir/with-dex.apk" "$vdir/aligned.apk"
+        "$APKSIGNER" sign --ks "$ks" --ks-pass "pass:$KEY_PASS" \
+            --ks-key-alias "$KEY_ALIAS" --v1-signing-enabled true \
+            --v2-signing-enabled true --v3-signing-enabled true \
+            --out "$out_apk" "$vdir/aligned.apk"
+    }
+
+    _build_target_variant "$work/v1" 1 "1.0" "$KEYSTORE" "$assets_dir/pkg-target-v1.apk"
+    _build_target_variant "$work/v2" 2 "2.0" "$KEYSTORE" "$assets_dir/pkg-target-v2.apk"
+    _build_target_variant "$work/v2" 2 "2.0-badkey" "$other_ks" "$assets_dir/pkg-target-badkey.apk"
+    _build_target_variant "$work/v3" 3 "3.0-split" "$KEYSTORE" "$assets_dir/pkg-target-split-base.apk" \
+        --emit-ids "$work/v3/ids.txt"
+
+    "$AAPT2" compile --dir "$target_dir/split/res" -o "$work/split/res.zip"
+    "$AAPT2" link \
+        -o "$work/split/unsigned.apk" \
+        -I "$ANDROID_JAR" \
+        -I "$work/v3/unsigned.apk" \
+        --manifest "$target_dir/split/AndroidManifest.xml" \
+        -R "$work/split/res.zip" \
+        --stable-ids "$work/v3/ids.txt" \
+        --no-resource-removal \
+        --version-code 3 \
+        --version-name "3.0-split" \
+        --min-sdk-version 26 \
+        --target-sdk-version 34 \
+        --auto-add-overlay
+    "$ZIPALIGN" -f 4 "$work/split/unsigned.apk" "$work/split/aligned.apk"
+    "$APKSIGNER" sign --ks "$KEYSTORE" --ks-pass "pass:$KEY_PASS" \
+        --ks-key-alias "$KEY_ALIAS" --v1-signing-enabled true \
+        --v2-signing-enabled true --v3-signing-enabled true \
+        --out "$assets_dir/pkg-target-split-feat.apk" "$work/split/aligned.apk"
+
+    python3 - "$assets_dir/pkg-target-v1.apk" "$assets_dir/pkg-target-tampered.apk" <<'PY'
+import struct, sys
+
+def u32(buf, off):
+    return struct.unpack_from("<I", buf, off)[0]
+
+def u64(buf, off):
+    return struct.unpack_from("<Q", buf, off)[0]
+
+def lp(buf, off):
+    n = u32(buf, off)
+    return off + 4, off + 4 + n
+
+src, dst = sys.argv[1], sys.argv[2]
+data = bytearray(open(src, "rb").read())
+eocd = data.rfind(b"PK\x05\x06")
+cd_offset = u32(data, eocd + 16)
+magic_at = cd_offset - 16
+assert bytes(data[magic_at:magic_at + 16]) == b"APK Sig Block 42"
+size2 = u64(data, magic_at - 8)
+block_start = magic_at + 8 - size2
+pos = block_start + 8
+pairs_end = magic_at - 8
+sig_off = None
+while pos < pairs_end:
+    pair_len = u64(data, pos)
+    pid = u32(data, pos + 8)
+    value = pos + 12
+    if pid in (0x7109871a, 0xf05368c0):
+        signers_at, signers_end = lp(data, value)
+        if pid == 0xf05368c0:
+            signer_at, signer_end = lp(data, signers_at)
+            signed_at, signed_end = lp(data, signer_at)
+            _min = u32(data, signed_end)
+            _max = u32(data, signed_end + 4)
+            sigs_at, sigs_end = lp(data, signed_end + 8)
+            rec_at, rec_end = lp(data, sigs_at)
+            sig_at, sig_end = lp(data, rec_at + 4)
+            sig_off = sig_end - 1
+            break
+    pos += 8 + pair_len
+assert sig_off is not None, "no signing signature to tamper"
+data[sig_off] ^= 0xff
+open(dst, "wb").write(data)
+PY
+
+    python3 - "$work/v1/with-dex.apk" "$work/bad-package.apk" "$work/split/unsigned.apk" "$work/bad-split.apk" <<'PY'
+import sys, zipfile
+
+def patch(src, dst, old, new):
+    assert len(old) == len(new)
+    old_bytes = old.encode("utf-16-le")
+    new_bytes = new.encode("utf-16-le")
+    with zipfile.ZipFile(src) as zin, zipfile.ZipFile(dst, "w") as zout:
+        for info in zin.infolist():
+            data = zin.read(info.filename)
+            if info.filename == "AndroidManifest.xml":
+                assert data.count(old_bytes) == 1
+                data = data.replace(old_bytes, new_bytes)
+            entry = zipfile.ZipInfo(info.filename, date_time=info.date_time)
+            entry.compress_type = info.compress_type
+            entry.external_attr = info.external_attr
+            zout.writestr(entry, data)
+
+patch(sys.argv[1], sys.argv[2], "dev.acos.fixtures.pkgtarget", "../pkg-escape-root-abcdefgh")
+patch(sys.argv[3], sys.argv[4], "feat", "../x")
+PY
+    "$ZIPALIGN" -f 4 "$work/bad-package.apk" "$work/bad-package-aligned.apk"
+    "$APKSIGNER" sign --ks "$KEYSTORE" --ks-pass "pass:$KEY_PASS" \
+        --ks-key-alias "$KEY_ALIAS" --v1-signing-enabled true \
+        --v2-signing-enabled true --v3-signing-enabled true \
+        --out "$assets_dir/pkg-target-bad-package.apk" "$work/bad-package-aligned.apk"
+    "$ZIPALIGN" -f 4 "$work/bad-split.apk" "$work/bad-split-aligned.apk"
+    "$APKSIGNER" sign --ks "$KEYSTORE" --ks-pass "pass:$KEY_PASS" \
+        --ks-key-alias "$KEY_ALIAS" --v1-signing-enabled true \
+        --v2-signing-enabled true --v3-signing-enabled true \
+        --out "$assets_dir/pkg-target-bad-split.apk" "$work/bad-split-aligned.apk"
+
+    cp "$assets_dir/pkg-target-v1.apk" "$BUILD_DIR/pkg-target-v1.apk"
+    build_apk pkg-installer-probe "$assets_dir:assets"
+    build_apk pkg-installer-noperm "$assets_dir/pkg-target-v1.apk:assets/pkg-target-v1.apk"
+    build_apk pkg-store "$assets_dir/pkg-target-v1.apk:assets/pkg-target-v1.apk"
+}
+
 if [ -n "${ACOS_APP_ONLY:-}" ]; then
     for app in $ACOS_APP_ONLY; do
         if [ "$app" = "webview-provider" ]; then
@@ -577,6 +743,8 @@ if [ -n "${ACOS_APP_ONLY:-}" ]; then
             build_time_probe
         elif [ "$app" = "split-lab" ]; then
             build_split_lab
+        elif [ "$app" = "pkg-installer-probe" ] || [ "$app" = "pkg-installer-noperm" ] || [ "$app" = "pkg-store" ]; then
+            build_pkg_installer_fixtures
         elif [[ "$app" == hot-reload* ]]; then
             build_hot_reload
         elif [ "$app" = "hello-jni" ] || [ "$app" = "hello-jni-arm64" ] || [ "$app" = "hello-jni-arm32" ]; then
@@ -878,6 +1046,8 @@ build_apk widget-probe
 APP_TARGET_SDK=35 build_apk insets-probe
 
 build_split_lab
+
+build_pkg_installer_fixtures
 
 build_hot_reload
 

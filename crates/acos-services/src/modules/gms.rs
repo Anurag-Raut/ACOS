@@ -8,7 +8,6 @@
 //! opt-in `microg` profile selects and stages the stock microG Services and
 //! Companion APK pair and verifies their identities before activation.
 
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -224,528 +223,6 @@ fn microg_error(detail: impl Into<String>) -> ServiceError {
     rejected(detail.into())
 }
 
-/// Minimal DER reader: returns `(tag, value, full_tlv)` and advances `pos`.
-fn der_read_tlv<'a>(data: &'a [u8], pos: &mut usize) -> std::result::Result<(u8, &'a [u8], &'a [u8]), String> {
-    let start = *pos;
-    let tag = *data.get(start).ok_or_else(|| "truncated DER tag".to_string())?;
-    let mut cursor = start + 1;
-    let first = *data
-        .get(cursor)
-        .ok_or_else(|| "truncated DER length".to_string())?;
-    cursor += 1;
-    let len = if first & 0x80 == 0 {
-        first as usize
-    } else {
-        let count = (first & 0x7f) as usize;
-        if count == 0 || count > 4 {
-            return Err("unsupported DER length".to_string());
-        }
-        let mut len = 0usize;
-        for _ in 0..count {
-            let byte = *data
-                .get(cursor)
-                .ok_or_else(|| "truncated DER long length".to_string())?;
-            len = (len << 8) | byte as usize;
-            cursor += 1;
-        }
-        len
-    };
-    let end = cursor
-        .checked_add(len)
-        .ok_or_else(|| "DER length overflow".to_string())?;
-    let value = data
-        .get(cursor..end)
-        .ok_or_else(|| "truncated DER value".to_string())?;
-    *pos = end;
-    Ok((tag, value, &data[start..end]))
-}
-
-fn der_children<'a>(data: &'a [u8]) -> std::result::Result<Vec<(u8, &'a [u8], &'a [u8])>, String> {
-    let mut pos = 0;
-    let mut out = Vec::new();
-    while pos < data.len() {
-        out.push(der_read_tlv(data, &mut pos)?);
-    }
-    Ok(out)
-}
-
-fn der_integer_limbs(value: &[u8]) -> std::result::Result<Vec<u32>, String> {
-    if value.is_empty() {
-        return Err("empty DER integer".to_string());
-    }
-    if value[0] & 0x80 != 0 {
-        return Err("negative DER integer".to_string());
-    }
-    let mut bytes = value;
-    while bytes.len() > 1 && bytes[0] == 0 {
-        bytes = &bytes[1..];
-    }
-    Ok(limbs_from_be(bytes))
-}
-
-/// Parse an RSA SubjectPublicKeyInfo DER into `(modulus, exponent)` limbs.
-fn parse_rsa_spki(spki: &[u8]) -> std::result::Result<(Vec<u32>, Vec<u32>), String> {
-    let mut pos = 0;
-    let (tag, value, _) = der_read_tlv(spki, &mut pos)?;
-    if tag != 0x30 || pos != spki.len() {
-        return Err("RSA public key is not a DER SEQUENCE".to_string());
-    }
-    let children = der_children(value)?;
-    if children.len() < 2 || children[0].0 != 0x30 || children[1].0 != 0x03 {
-        return Err("RSA public key has malformed SubjectPublicKeyInfo".to_string());
-    }
-    let bit_string = children[1].1;
-    if bit_string.first() != Some(&0) || bit_string.len() < 2 {
-        return Err("RSA public key BIT STRING is malformed".to_string());
-    }
-    let mut inner_pos = 0;
-    let (tag, inner, _) = der_read_tlv(&bit_string[1..], &mut inner_pos)?;
-    if tag != 0x30 || inner_pos != bit_string.len() - 1 {
-        return Err("RSA public key is not a DER SEQUENCE".to_string());
-    }
-    let parts = der_children(inner)?;
-    if parts.len() != 2 || parts[0].0 != 0x02 || parts[1].0 != 0x02 {
-        return Err("RSA public key lacks modulus or exponent".to_string());
-    }
-    let modulus = der_integer_limbs(parts[0].1)?;
-    let exponent = der_integer_limbs(parts[1].1)?;
-    if modulus.is_empty() || exponent.is_empty() {
-        return Err("RSA public key has an empty component".to_string());
-    }
-    Ok((modulus, exponent))
-}
-
-/// Extract the SubjectPublicKeyInfo TLV from an X.509 certificate DER.
-fn certificate_spki(cert_der: &[u8]) -> std::result::Result<&[u8], String> {
-    let mut pos = 0;
-    let (tag, cert, _) = der_read_tlv(cert_der, &mut pos)?;
-    if tag != 0x30 || pos != cert_der.len() {
-        return Err("certificate is not a DER SEQUENCE".to_string());
-    }
-    let cert_children = der_children(cert)?;
-    if cert_children.len() < 3 || cert_children[0].0 != 0x30 {
-        return Err("certificate lacks a TBSCertificate".to_string());
-    }
-    let tbs = der_children(cert_children[0].1)?;
-    let mut index = 0;
-    if tbs.get(index).is_some_and(|(tag, _, _)| *tag == 0xa0) {
-        index += 1;
-    }
-    // serialNumber, signature, issuer, validity, subject, subjectPublicKeyInfo
-    let spki = tbs
-        .get(index + 5)
-        .filter(|(tag, _, _)| *tag == 0x30)
-        .map(|(_, _, raw)| *raw)
-        .ok_or_else(|| "certificate lacks SubjectPublicKeyInfo".to_string())?;
-    Ok(spki)
-}
-
-fn limbs_from_be(bytes: &[u8]) -> Vec<u32> {
-    let mut limbs = Vec::new();
-    for chunk in bytes.rchunks(4) {
-        let mut value = 0u32;
-        for &byte in chunk {
-            value = (value << 8) | u32::from(byte);
-        }
-        limbs.push(value);
-    }
-    while limbs.last() == Some(&0) {
-        limbs.pop();
-    }
-    limbs
-}
-
-fn limbs_byte_len(limbs: &[u32]) -> usize {
-    match limbs.last() {
-        Some(top) if *top != 0 => (limbs.len() - 1) * 4 + (4 - (top.leading_zeros() / 8) as usize),
-        _ => 0,
-    }
-}
-
-fn limbs_to_be(limbs: &[u32], len: usize) -> Vec<u8> {
-    let mut out = vec![0u8; len];
-    for byte_index in 0..len {
-        let limb_index = byte_index / 4;
-        let shift = (byte_index % 4) * 8;
-        let byte = limbs
-            .get(limb_index)
-            .map_or(0u8, |limb| ((limb >> shift) & 0xff) as u8);
-        out[len - 1 - byte_index] = byte;
-    }
-    out
-}
-
-fn limbs_trim(limbs: &mut Vec<u32>) {
-    while limbs.last() == Some(&0) {
-        limbs.pop();
-    }
-}
-
-fn limbs_cmp(a: &[u32], b: &[u32]) -> Ordering {
-    let a_len = a.len();
-    let b_len = b.len();
-    if a_len != b_len {
-        return a_len.cmp(&b_len);
-    }
-    for index in (0..a_len).rev() {
-        match a[index].cmp(&b[index]) {
-            Ordering::Equal => {}
-            other => return other,
-        }
-    }
-    Ordering::Equal
-}
-
-fn limbs_sub_assign(a: &mut Vec<u32>, b: &[u32]) {
-    let mut borrow = 0i64;
-    for index in 0..a.len() {
-        let subtrahend = b.get(index).copied().unwrap_or(0) as i64;
-        let mut value = a[index] as i64 - subtrahend - borrow;
-        if value < 0 {
-            value += 1i64 << 32;
-            borrow = 1;
-        } else {
-            borrow = 0;
-        }
-        a[index] = value as u32;
-    }
-    limbs_trim(a);
-}
-
-fn limbs_add_mod(a: &[u32], b: &[u32], modulus: &[u32]) -> Vec<u32> {
-    let len = a.len().max(b.len()).max(modulus.len());
-    let mut out = vec![0u32; len];
-    let mut carry = 0u64;
-    for index in 0..len {
-        let sum = carry
-            + a.get(index).copied().unwrap_or(0) as u64
-            + b.get(index).copied().unwrap_or(0) as u64;
-        out[index] = sum as u32;
-        carry = sum >> 32;
-    }
-    if carry != 0 {
-        out.push(carry as u32);
-    }
-    if limbs_cmp(&out, modulus) != Ordering::Less {
-        limbs_sub_assign(&mut out, modulus);
-    }
-    limbs_trim(&mut out);
-    out
-}
-
-fn limbs_mul_mod(a: &[u32], b: &[u32], modulus: &[u32]) -> Vec<u32> {
-    let mut result = Vec::new();
-    let mut current = a.to_vec();
-    limbs_trim(&mut current);
-    for &word in b {
-        for bit in 0..32 {
-            if (word >> bit) & 1 == 1 {
-                result = limbs_add_mod(&result, &current, modulus);
-            }
-            current = limbs_add_mod(&current, &current, modulus);
-        }
-    }
-    result
-}
-
-fn limbs_pow_mod(base: &[u32], exponent: &[u32], modulus: &[u32]) -> Vec<u32> {
-    let mut result = vec![1u32];
-    if limbs_cmp(&result, modulus) != Ordering::Less {
-        limbs_sub_assign(&mut result, modulus);
-    }
-    for &word in exponent.iter().rev() {
-        for bit in (0..32).rev() {
-            result = limbs_mul_mod(&result, &result, modulus);
-            if (word >> bit) & 1 == 1 {
-                result = limbs_mul_mod(&result, base, modulus);
-            }
-        }
-    }
-    result
-}
-
-fn rsa_pkcs1_sha256_verify(
-    spki: &[u8],
-    message: &[u8],
-    signature: &[u8],
-) -> std::result::Result<(), String> {
-    const DIGEST_INFO_PREFIX: &[u8] = &[
-        0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01,
-        0x05, 0x00, 0x04, 0x20,
-    ];
-    let (modulus, exponent) = parse_rsa_spki(spki)?;
-    let key_len = limbs_byte_len(&modulus);
-    if key_len < 64 || signature.len() != key_len {
-        return Err("RSA signature length does not match the public key".to_string());
-    }
-    let signature_limbs = limbs_from_be(signature);
-    if signature_limbs.len() > modulus.len()
-        || limbs_cmp(&signature_limbs, &modulus) != Ordering::Less
-    {
-        return Err("RSA signature is not a valid residue".to_string());
-    }
-    let recovered = limbs_pow_mod(&signature_limbs, &exponent, &modulus);
-    let recovered_bytes = limbs_to_be(&recovered, key_len);
-    let digest = Sha256::digest(message);
-    let mut expected = Vec::with_capacity(key_len);
-    expected.push(0x00);
-    expected.push(0x01);
-    let padding_len = key_len
-        .checked_sub(3 + DIGEST_INFO_PREFIX.len() + digest.len())
-        .ok_or_else(|| "RSA key is too short for SHA-256 PKCS#1 v1.5".to_string())?;
-    expected.extend(std::iter::repeat_n(0xff, padding_len));
-    expected.push(0x00);
-    expected.extend_from_slice(DIGEST_INFO_PREFIX);
-    expected.extend_from_slice(&digest);
-    if recovered_bytes != expected {
-        return Err("RSA signature did not verify".to_string());
-    }
-    Ok(())
-}
-
-fn read_u32_le(bytes: &[u8], pos: usize) -> std::result::Result<u32, String> {
-    let slice = bytes
-        .get(pos..pos + 4)
-        .ok_or_else(|| "truncated u32".to_string())?;
-    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-
-fn read_u64_le(bytes: &[u8], pos: usize) -> std::result::Result<u64, String> {
-    let slice = bytes
-        .get(pos..pos + 8)
-        .ok_or_else(|| "truncated u64".to_string())?;
-    Ok(u64::from_le_bytes([
-        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
-    ]))
-}
-
-fn read_lp<'a>(bytes: &'a [u8], pos: &mut usize) -> std::result::Result<&'a [u8], String> {
-    let len = read_u32_le(bytes, *pos)? as usize;
-    let start = pos
-        .checked_add(4)
-        .ok_or_else(|| "length prefix overflow".to_string())?;
-    let end = start
-        .checked_add(len)
-        .ok_or_else(|| "length prefix overflow".to_string())?;
-    let slice = bytes
-        .get(start..end)
-        .ok_or_else(|| "truncated length-prefixed field".to_string())?;
-    *pos = end;
-    Ok(slice)
-}
-
-fn find_eocd(bytes: &[u8]) -> std::result::Result<usize, String> {
-    if bytes.len() < 22 {
-        return Err("APK is too short to contain a ZIP EOCD".to_string());
-    }
-    let min = bytes.len().saturating_sub(22 + 0xffff);
-    for pos in (min..=bytes.len() - 22).rev() {
-        if &bytes[pos..pos + 4] == b"PK\x05\x06" {
-            let comment_len = u16::from_le_bytes([bytes[pos + 20], bytes[pos + 21]]) as usize;
-            if pos + 22 + comment_len == bytes.len() {
-                return Ok(pos);
-            }
-        }
-    }
-    Err("APK has no valid ZIP EOCD".to_string())
-}
-
-fn chunk_digest(sections: &[&[u8]]) -> [u8; 32] {
-    const CHUNK_SIZE: usize = 1024 * 1024;
-    let mut chunk_digests = Vec::new();
-    for section in sections {
-        for chunk in section.chunks(CHUNK_SIZE) {
-            let mut hasher = Sha256::new();
-            hasher.update([0xa5]);
-            hasher.update((chunk.len() as u32).to_le_bytes());
-            hasher.update(chunk);
-            chunk_digests.push(hasher.finalize());
-        }
-    }
-    let mut top = Sha256::new();
-    top.update([0x5a]);
-    top.update((chunk_digests.len() as u32).to_le_bytes());
-    for digest in chunk_digests {
-        top.update(digest);
-    }
-    top.finalize().into()
-}
-
-/// Verify the APK's v2 signature over its exact bytes and return the leaf
-/// signer certificate DER.
-fn verify_apk_v2_signature(bytes: &[u8]) -> std::result::Result<Vec<u8>, String> {
-    const BLOCK_MAGIC: &[u8; 16] = b"APK Sig Block 42";
-    const ID_V2: u32 = 0x7109_871a;
-    const ID_V3: u32 = 0xf053_68c0;
-    const ID_V3_1: u32 = 0x1b93_ad61;
-    const SIG_RSA_PKCS1_SHA256: u32 = 0x0103;
-
-    let eocd = find_eocd(bytes)?;
-    let cd_size = read_u32_le(bytes, eocd + 12)? as usize;
-    let cd_offset = read_u32_le(bytes, eocd + 16)? as usize;
-    if cd_offset
-        .checked_add(cd_size)
-        .is_none_or(|end| end != eocd)
-    {
-        return Err("ZIP central directory does not end at EOCD".to_string());
-    }
-    let magic_at = cd_offset
-        .checked_sub(BLOCK_MAGIC.len())
-        .ok_or_else(|| "APK has no signing block before the central directory".to_string())?;
-    if bytes.get(magic_at..magic_at + BLOCK_MAGIC.len()) != Some(BLOCK_MAGIC.as_slice()) {
-        return Err("APK signing block magic is missing".to_string());
-    }
-    let size2 = read_u64_le(bytes, magic_at - 8)? as usize;
-    let block_start = (magic_at + 8)
-        .checked_sub(size2)
-        .ok_or_else(|| "APK signing block size is invalid".to_string())?;
-    if read_u64_le(bytes, block_start)? as usize != size2 {
-        return Err("APK signing block sizes disagree".to_string());
-    }
-    if block_start + 8 + size2 != cd_offset {
-        return Err("APK signing block does not precede the central directory".to_string());
-    }
-    let mut pos = block_start + 8;
-    let pairs_end = magic_at - 8;
-    let mut v2_value: Option<&[u8]> = None;
-    while pos < pairs_end {
-        let pair_len = read_u64_le(bytes, pos)? as usize;
-        if pair_len < 4 {
-            return Err("APK signing block pair is malformed".to_string());
-        }
-        let id = read_u32_le(bytes, pos + 8)?;
-        let value_start = pos + 12;
-        let value_end = pos
-            .checked_add(8)
-            .and_then(|p| p.checked_add(pair_len))
-            .ok_or_else(|| "APK signing block pair overflow".to_string())?;
-        if value_end > pairs_end {
-            return Err("APK signing block pair exceeds block".to_string());
-        }
-        let value = &bytes[value_start..value_end];
-        match id {
-            ID_V2 => {
-                if v2_value.replace(value).is_some() {
-                    return Err("APK has multiple v2 signature blocks".to_string());
-                }
-            }
-            ID_V3 | ID_V3_1 => {
-                return Err("APK has a higher signature scheme than v2".to_string());
-            }
-            _ => {}
-        }
-        pos = value_end;
-    }
-    if pos != pairs_end {
-        return Err("APK signing block pairs are truncated".to_string());
-    }
-    let v2_value = v2_value.ok_or_else(|| "APK has no v2 signature block".to_string())?;
-
-    let mut pos = 0;
-    let signers = read_lp(v2_value, &mut pos)?;
-    if pos != v2_value.len() {
-        return Err("trailing bytes in v2 signature block".to_string());
-    }
-    let mut signer_pos = 0;
-    let signer = read_lp(signers, &mut signer_pos)?;
-    if signer_pos != signers.len() {
-        return Err("microG APK must have exactly one v2 signer".to_string());
-    }
-    let mut pos = 0;
-    let signed_data = read_lp(signer, &mut pos)?;
-    let signatures = read_lp(signer, &mut pos)?;
-    let public_key = read_lp(signer, &mut pos)?;
-    if pos != signer.len() {
-        return Err("trailing bytes in v2 signer".to_string());
-    }
-
-    let mut pos = 0;
-    let mut signature: Option<&[u8]> = None;
-    while pos < signatures.len() {
-        let record = read_lp(signatures, &mut pos)?;
-        let mut record_pos = 0;
-        let algorithm = read_u32_le(record, record_pos)?;
-        record_pos += 4;
-        let value = read_lp(record, &mut record_pos)?;
-        if record_pos != record.len() {
-            return Err("trailing bytes in v2 signature record".to_string());
-        }
-        if algorithm == SIG_RSA_PKCS1_SHA256 {
-            if signature.replace(value).is_some() {
-                return Err("duplicate v2 RSA PKCS#1 SHA-256 signature".to_string());
-            }
-        }
-    }
-    let signature =
-        signature.ok_or_else(|| "APK has no RSA PKCS#1 SHA-256 v2 signature".to_string())?;
-
-    let mut pos = 0;
-    let digests = read_lp(signed_data, &mut pos)?;
-    let certificates = read_lp(signed_data, &mut pos)?;
-    let _additional_attributes = read_lp(signed_data, &mut pos)?;
-    if pos < signed_data.len() {
-        let reserved = read_lp(signed_data, &mut pos)?;
-        if !reserved.is_empty() || pos != signed_data.len() {
-            return Err("unexpected trailing bytes in v2 signed data".to_string());
-        }
-    }
-
-    let mut digest_pos = 0;
-    let mut content_digest: Option<&[u8]> = None;
-    while digest_pos < digests.len() {
-        let record = read_lp(digests, &mut digest_pos)?;
-        let mut record_pos = 0;
-        let algorithm = read_u32_le(record, record_pos)?;
-        record_pos += 4;
-        let value = read_lp(record, &mut record_pos)?;
-        if record_pos != record.len() {
-            return Err("trailing bytes in v2 digest record".to_string());
-        }
-        if algorithm == SIG_RSA_PKCS1_SHA256 {
-            if content_digest.replace(value).is_some() {
-                return Err("duplicate v2 content digest".to_string());
-            }
-        }
-    }
-    let content_digest =
-        content_digest.ok_or_else(|| "APK has no v2 SHA-256 content digest".to_string())?;
-
-    let mut cert_pos = 0;
-    let mut certificates_iter = Vec::new();
-    while cert_pos < certificates.len() {
-        certificates_iter.push(read_lp(certificates, &mut cert_pos)?);
-    }
-    let leaf_cert = certificates_iter
-        .first()
-        .ok_or_else(|| "v2 signer has no certificate".to_string())?;
-    let cert_spki = certificate_spki(leaf_cert)?;
-    let cert_key = parse_rsa_spki(cert_spki)?;
-    let signer_key = parse_rsa_spki(public_key)?;
-    if cert_key != signer_key {
-        return Err("v2 signer public key does not match the certificate".to_string());
-    }
-
-    rsa_pkcs1_sha256_verify(public_key, signed_data, signature)
-        .map_err(|error| format!("v2 signature did not verify: {error}"))?;
-
-    let mut patched_eocd = bytes[eocd..].to_vec();
-    let offset = block_start as u32;
-    patched_eocd[16..20].copy_from_slice(&offset.to_le_bytes());
-    let computed = chunk_digest(&[
-        &bytes[..block_start],
-        &bytes[cd_offset..eocd],
-        &patched_eocd,
-    ]);
-    if computed.as_slice() != content_digest {
-        return Err(format!(
-            "v2 content digest {} does not match signed digest {}",
-            hex_encode(&computed),
-            hex_encode(content_digest)
-        ));
-    }
-    Ok(leaf_cert.to_vec())
-}
-
 fn fake_signature_metadata(apk: &Apk) -> std::result::Result<Vec<u8>, String> {
     let document = apk
         .manifest_dom()
@@ -826,8 +303,19 @@ pub fn verify_microg_opened_apk(
         ));
     }
     fake_signature_metadata(apk)?;
-    let leaf_cert = verify_apk_v2_signature(apk.raw_bytes())?;
-    let signer_digest: [u8; 32] = Sha256::digest(&leaf_cert).into();
+    let target_sdk = manifest.target_sdk.or(manifest.min_sdk).unwrap_or(0);
+    let verified = crate::apk_verify::verify_apk(apk, target_sdk)?;
+    if verified.scheme == crate::apk_verify::SignatureScheme::V1 {
+        return Err("microG APK must use APK Signature Scheme v2 or newer".to_string());
+    }
+    if verified.signers.len() != 1 {
+        return Err(format!(
+            "microG APK must have exactly one signer, found {}",
+            verified.signers.len()
+        ));
+    }
+    let leaf_cert = &verified.signers[0];
+    let signer_digest: [u8; 32] = Sha256::digest(leaf_cert).into();
     let signer_hex = hex_encode(&signer_digest);
     if signer_hex != MICROG_RELEASE_SIGNER_SHA256 {
         return Err(format!(
@@ -2350,5 +1838,55 @@ mod tests {
         assert!(parse_push_args(&json!({"data": {"k": "v"}, "message_id": multibyte_id})).is_ok());
         let over_multibyte_id = "é".repeat(MAX_PUSH_ID_BYTES / 2 + 1);
         assert!(parse_push_args(&json!({"data": {"k": "v"}, "message_id": over_multibyte_id})).is_err());
+    }
+
+    #[test]
+    fn generic_verifier_refuses_v1_only_apk_with_target_sdk_34() {
+        let Some(path) =
+            crate::workspace_path("fixtures/build/apps/pkg-target-v1.apk")
+        else {
+            return;
+        };
+        let Ok(bytes) = std::fs::read(&path) else {
+            return;
+        };
+        let eocd = bytes
+            .windows(4)
+            .rposition(|w| w == b"PK\x05\x06")
+            .expect("eocd");
+        let read_u32 = |pos: usize| {
+            u32::from_le_bytes(bytes[pos..pos + 4].try_into().expect("u32")) as usize
+        };
+        let read_u64 = |pos: usize| {
+            u64::from_le_bytes(bytes[pos..pos + 8].try_into().expect("u64")) as usize
+        };
+        let cd_offset = read_u32(eocd + 16);
+        let size2 = read_u64(cd_offset - 24);
+        let block_start = cd_offset - 8 - size2;
+        let eocd_rel = eocd - cd_offset;
+        let mut stripped = Vec::new();
+        stripped.extend_from_slice(&bytes[..block_start]);
+        stripped.extend_from_slice(&bytes[cd_offset..]);
+        let new_eocd = block_start + eocd_rel;
+        stripped[new_eocd + 16..new_eocd + 20]
+            .copy_from_slice(&(block_start as u32).to_le_bytes());
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = std::env::temp_dir().join(format!(
+            "acos-v1-only-{}-{stamp}.apk",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, &stripped).expect("open stripped apk");
+        let apk = Apk::open(&tmp).expect("open stripped apk");
+        let _ = std::fs::remove_file(&tmp);
+        assert!(apk.signing.v1);
+        assert!(!apk.signing.v2 && !apk.signing.v3 && !apk.signing.v3_1);
+        let manifest = apk.manifest().expect("manifest");
+        let target_sdk = manifest.target_sdk.unwrap_or(34);
+        let err = crate::apk_verify::verify_apk(&apk, target_sdk)
+            .expect_err("v1-only signature must be refused for target SDK >= 30");
+        assert!(err.contains("v2"), "{err}");
     }
 }

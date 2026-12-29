@@ -807,6 +807,57 @@ fn write_arm64_auxv(sysroot: &Path, dir: &Path) -> Result<PathBuf> {
 /// Built by [`launch_session`] before any guest exists: the staged copy is this
 /// run's own (H17), the guest paths are the ones the sandbox binds, and the uid
 /// is filled in when the host's package manager installs the package.
+const PACKAGE_INSTALLER_PRIVILEGED_PERMISSIONS: &[&str] = &[
+    "android.permission.INSTALL_PACKAGES",
+    "android.permission.DELETE_PACKAGES",
+    "android.permission.READ_INSTALL_SESSIONS",
+    "android.permission.READ_INSTALLED_SESSION_PATHS",
+    "android.permission.QUERY_ALL_PACKAGES",
+    "android.permission.MANAGE_APP_OPS_MODES",
+    "android.permission.UPDATE_APP_OPS_STATS",
+    "android.permission.GET_APP_OPS_STATS",
+    "android.permission.INTERACT_ACROSS_USERS_FULL",
+    "android.permission.MANAGE_USERS",
+    "android.permission.HIDE_NON_SYSTEM_OVERLAY_WINDOWS",
+    "android.permission.SUBSTITUTE_NOTIFICATION_APP_NAME",
+    "android.permission.PACKAGE_USAGE_STATS",
+    "android.permission.POST_NOTIFICATIONS",
+    "android.permission.FOREGROUND_SERVICE",
+    "android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED",
+    "android.permission.USE_RESERVED_DISK",
+];
+
+fn find_stock_package_installer_apk(root: &ArtRoot) -> Option<PathBuf> {
+    if let Some(raw) = std::env::var_os("ACOS_PACKAGE_INSTALLER_APK") {
+        if raw.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(raw);
+        return path.is_file().then_some(path);
+    }
+    let mut candidates = vec![
+        root.sysroot
+            .join("system/priv-app/GooglePackageInstaller/GooglePackageInstaller.apk"),
+        root.sysroot
+            .join("system/priv-app/PackageInstaller/PackageInstaller.apk"),
+        root.data
+            .join("system-apps/GooglePackageInstaller.apk"),
+        root.data
+            .join("system-apps/PackageInstaller.apk"),
+    ];
+    if let Some(rt) = std::env::var_os("ACOS_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        let rt = PathBuf::from(rt);
+        candidates.push(rt.join("system-apps/GooglePackageInstaller.apk"));
+        candidates.push(rt.join("system-apps/PackageInstaller.apk"));
+    }
+    if let Some(p) =
+        acos_services::workspace_path(".cache/boot/android-34/system-apps/GooglePackageInstaller.apk")
+    {
+        candidates.push(p);
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
 #[derive(Debug, Clone)]
 struct ExtraApk {
     /// This run's private copy of the APK.
@@ -917,6 +968,8 @@ struct SecondarySpec {
     shared_library_infos: String,
     /// `ApplicationInfo.sharedLibraryFiles` joined by `:`.
     shared_library_files: String,
+    split_names: Vec<String>,
+    split_source_dirs: Vec<String>,
 }
 
 /// A running secondary process.
@@ -992,6 +1045,8 @@ struct SecondaryShared {
     media_bridge: Option<PathBuf>,
     session_props: Option<PathBuf>,
     app_data: PathBuf,
+    app_stage: PathBuf,
+    app_installed: PathBuf,
     net_session: Option<String>,
     net_join_token_file: Option<PathBuf>,
     net_join_token_cache: Arc<Mutex<Option<String>>>,
@@ -1139,13 +1194,19 @@ impl SecondaryShared {
             sb.ro_bind(&auxv, "/proc/self/auxv");
             sb.ro_bind(&auxv, "/data/arm64.auxv");
         }
-        sb.ro_bind(&spec.staged, &spec.guest_apk);
+        sb.ro_bind(&self.app_stage, "/data/app-stage");
+        sb.ro_bind(&self.app_installed, "/data/app-installed");
+        if !spec.guest_apk.starts_with("/data/app-installed/") {
+            sb.ro_bind(&spec.staged, &spec.guest_apk);
+        }
         for (host_apk, guest_apk) in &self.session_apks {
-            if guest_apk != &spec.guest_apk {
+            if guest_apk != &spec.guest_apk && !guest_apk.starts_with("/data/app-installed/") {
                 sb.ro_bind(host_apk, guest_apk);
             }
         }
-        sb.ro_bind(&spec.lib_root, &spec.layout.root_dir);
+        if !spec.layout.root_dir.starts_with("/data/app-installed/") {
+            sb.ro_bind(&spec.lib_root, &spec.layout.root_dir);
+        }
         sb.ro_bind(&self.gralloc, "/data/libacoshw.so");
         sb.ro_bind(&self.driver, "/data/lib/libacos_binder_driver.so");
         sb.ro_bind(&self.root.data.join("seccomp"), "/data/seccomp");
@@ -1247,6 +1308,10 @@ impl SecondaryShared {
         }
         if !spec.shared_library_files.is_empty() {
             sb.env("ACOSLAUNCH_SHARED_LIBRARY_FILES", &spec.shared_library_files);
+        }
+        if !spec.split_names.is_empty() {
+            sb.env("ACOSLAUNCH_SPLIT_NAMES", &spec.split_names.join(","));
+            sb.env("ACOSLAUNCH_SPLIT_DIRS", &spec.split_source_dirs.join(":"));
         }
         if !app_meta.is_empty() {
             sb.env("ACOSLAUNCH_APP_META", app_meta);
@@ -1591,6 +1656,10 @@ struct SecondaryPool {
     /// Next secondary process tag to allocate on hot-attach.
     next_tag: u32,
     next_instance: u64,
+    package_installer: Option<
+        Arc<std::sync::Mutex<acos_services::package_installer::PackageInstallerState>>,
+    >,
+    pending_package_cleanup: Vec<(String, PathBuf)>,
 }
 
 fn build_secondary_spec(
@@ -1613,6 +1682,18 @@ fn build_secondary_spec(
     let shared_library_files = facts.as_ref().map_or_else(String::new, |state| {
         state.app().shared_library_files.join(":")
     });
+    let mut split_names = Vec::new();
+    let mut split_source_dirs = Vec::new();
+    for (host_split, guest_split) in &extra.splits {
+        if let Ok(apk) = acos_apk::Apk::open(host_split) {
+            if let Ok(manifest) = apk.manifest() {
+                if let Some(name) = manifest.split {
+                    split_names.push(name);
+                    split_source_dirs.push(guest_split.clone());
+                }
+            }
+        }
+    }
     let run_root = run_root_base.join("secondary").join(format!("tag-{tag}"));
     let out_dir = out_base.join(format!("process-{tag}"));
     let _ = fs::create_dir_all(&out_dir);
@@ -1688,6 +1769,8 @@ fn build_secondary_spec(
         run_root,
         shared_library_infos,
         shared_library_files,
+        split_names,
+        split_source_dirs,
     }
 }
 
@@ -1798,6 +1881,9 @@ impl SecondaryPool {
         primary_uid: Option<u32>,
         run_root: PathBuf,
         out_dir: PathBuf,
+        package_installer: Option<
+            Arc<std::sync::Mutex<acos_services::package_installer::PackageInstallerState>>,
+        >,
     ) -> Self {
         let next_tag = specs.iter().map(|s| s.tag).max().unwrap_or(0) + 1;
         Self {
@@ -1817,7 +1903,114 @@ impl SecondaryPool {
             out_dir,
             next_tag,
             next_instance: 0,
+            package_installer,
+            pending_package_cleanup: Vec::new(),
         }
+    }
+
+    fn cleanup_pending_package_dirs(&mut self) {
+        let pending = std::mem::take(&mut self.pending_package_cleanup);
+        for (package, dir) in pending {
+            if self.guests.values().any(|guest| guest.spec.package == package) {
+                self.pending_package_cleanup.push((package, dir));
+            } else {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    fn drain_package_lifecycle_events(&mut self) {
+        let events = {
+            let Some(pi) = self.package_installer.as_ref() else {
+                return;
+            };
+            pi.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain_lifecycle_events()
+        };
+        for event in events {
+            match event {
+                acos_services::package_installer::PackageLifecycleEvent::Installed {
+                    package,
+                    uid,
+                    base_apk,
+                    guest_base_apk,
+                    splits,
+                    lib_root,
+                    layout,
+                    replacing,
+                    dont_kill_app,
+                    old_install_dir,
+                } => {
+                    if replacing && !dont_kill_app {
+                        let tags: Vec<u32> = self
+                            .guests
+                            .iter()
+                            .filter(|(_, guest)| guest.spec.package == package)
+                            .map(|(tag, _)| *tag)
+                            .collect();
+                        for tag in tags {
+                            if let Some(mut guest) = self.guests.remove(&tag) {
+                                guest.cgroup.kill();
+                                let _ = guest.child.kill();
+                                let _ = guest.child.wait();
+                                drop(guest.control.take());
+                                self.atms
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .process_died(tag);
+                            }
+                        }
+                    }
+                    let extra = ExtraApk {
+                        staged: base_apk.clone(),
+                        guest_path: guest_base_apk,
+                        package: package.clone(),
+                        lib_root,
+                        layout,
+                        uid: Some(uid),
+                        splits: splits.clone(),
+                    };
+                    let mut paths = vec![base_apk];
+                    paths.extend(splits.iter().map(|(p, _)| p.clone()));
+                    self.shared
+                        .wms
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .set_app_supported_locales(&package, apk_resource_locales(&paths));
+                    let tag = self
+                        .specs
+                        .iter()
+                        .find(|s| s.package == package && !s.isolated)
+                        .map(|s| s.tag)
+                        .unwrap_or_else(|| {
+                            let allocated = self.next_tag;
+                            self.next_tag += 1;
+                            allocated
+                        });
+                    if let Some(old_dir) = old_install_dir {
+                        if self
+                            .guests
+                            .values()
+                            .any(|guest| guest.spec.package == package)
+                        {
+                            self.pending_package_cleanup.push((package.clone(), old_dir));
+                        } else {
+                            let _ = std::fs::remove_dir_all(&old_dir);
+                        }
+                    }
+                    self.specs.retain(|s| s.package != package);
+                    let spec = build_secondary_spec(tag, &extra, &self.run_root, &self.out_dir);
+                    self.specs.push(spec);
+                }
+                acos_services::package_installer::PackageLifecycleEvent::Removed {
+                    package, ..
+                } => {
+                    self.remove_package(&package);
+                }
+            }
+        }
+        self.cleanup_pending_package_dirs();
     }
 
     /// Whether a package already has a registered secondary spec.
@@ -1841,6 +2034,18 @@ impl SecondaryPool {
             })?;
         hot_apk_name_collision(&self.shared.session_apks, apk, &name)?;
         let extra_package = crate::app::apk_package(apk)?;
+        acos_apk::validate_package_name(&extra_package).map_err(|e| {
+            Error::Layout(format!(
+                "hot system APK {}: Invalid manifest package: {e}",
+                apk.display()
+            ))
+        })?;
+        let hot_apk = acos_apk::Apk::open(apk)
+            .map_err(|e| Error::Layout(format!("hot system APK {}: open: {e}", apk.display())))?;
+        let hot_manifest = hot_apk.manifest().map_err(|e| {
+            Error::Layout(format!("hot system APK {}: manifest: {e}", apk.display()))
+        })?;
+        validate_manifest_names(&hot_manifest)?;
         let app_dir = self.run_root.join("app");
         fs::create_dir_all(&app_dir)?;
         let staged = app_dir.join(&name);
@@ -2043,6 +2248,7 @@ impl SecondaryPool {
         for record in self.reap(probe_state) {
             self.records.push(record);
         }
+        self.drain_package_lifecycle_events();
         // SYSUI2: the session's own app **is** a running process (`tag 0`). A
         // start of one of its Activities (the notification's content sender, an
         // app's own second Activity) records the launch and the peer delivers it
@@ -2440,6 +2646,7 @@ impl SecondaryPool {
                 .unwrap_or_else(|e| e.into_inner())
                 .process_died(*tag);
         }
+        self.cleanup_pending_package_dirs();
         exited
     }
 
@@ -2629,6 +2836,7 @@ pub(crate) fn launch_session(
     let source_manifest = source_apk
         .manifest()
         .map_err(|e| Error::Layout(format!("app APK: manifest {}: {e}", opts.apk.display())))?;
+    validate_manifest_names(&source_manifest)?;
     let abi_policy = acos_apk::AbiPolicy::detect(&root.sysroot);
     let mut opened_splits: Vec<(PathBuf, Arc<acos_apk::Apk>, acos_apk::Manifest)> =
         Vec::with_capacity(opts.split_apks.len());
@@ -2641,6 +2849,7 @@ pub(crate) fn launch_session(
                 split_path.display()
             ))
         })?;
+        validate_manifest_names(&split_manifest)?;
         opened_splits.push((split_path.clone(), split_apk, split_manifest));
     }
     let needs_split_validation = !opened_splits.is_empty()
@@ -2851,12 +3060,49 @@ pub(crate) fn launch_session(
             })?,
             _ => std::collections::BTreeMap::new(),
         };
-    let extra_apk_paths: Vec<PathBuf> = opts
+    let app_stage = run.dir("app-stage");
+    let app_installed = run.dir("app-installed");
+    fs::create_dir_all(&app_stage)?;
+    fs::create_dir_all(&app_installed)?;
+    let _ = fs::create_dir_all(root.data.join("app-stage"));
+    let _ = fs::create_dir_all(root.data.join("app-installed"));
+    let installer_requested = source_manifest.uses_permissions.iter().any(|permission| {
+        matches!(
+            permission.name.as_str(),
+            "android.permission.INSTALL_PACKAGES"
+                | "android.permission.REQUEST_INSTALL_PACKAGES"
+                | "android.permission.DELETE_PACKAGES"
+                | "android.permission.REQUEST_DELETE_PACKAGES"
+        )
+    });
+    let mut extra_apk_paths: Vec<PathBuf> = opts
         .extra_apks
         .iter()
         .cloned()
         .chain(acos_services::module::system_apks(&module_specs))
         .collect();
+    let fetch_installer =
+        installer_requested || std::env::var_os("ACOS_PACKAGE_INSTALLER_APK").is_some();
+    let stock_installer_apk = fetch_installer
+        .then(|| find_stock_package_installer_apk(root))
+        .flatten();
+    let mut stock_installer_package: Option<String> = None;
+    if let Some(ref installer_apk) = stock_installer_apk {
+        if let Ok(installer_pkg) = crate::app::apk_package(installer_apk) {
+            if installer_pkg == package {
+                stock_installer_package = Some(installer_pkg);
+            } else if extra_apk_paths.iter().any(|p| {
+                crate::app::apk_package(p)
+                    .ok()
+                    .is_some_and(|existing| existing == installer_pkg)
+            }) {
+                stock_installer_package = Some(installer_pkg);
+            } else if installer_requested {
+                extra_apk_paths.push(installer_apk.clone());
+                stock_installer_package = Some(installer_pkg);
+            }
+        }
+    }
     for extra in &extra_apk_paths {
         let name = extra
             .file_name()
@@ -2875,6 +3121,12 @@ pub(crate) fn launch_session(
             )));
         }
         let extra_package = crate::app::apk_package(extra)?;
+        acos_apk::validate_package_name(&extra_package).map_err(|e| {
+            Error::Layout(format!(
+                "extra APK {}: Invalid manifest package: {e}",
+                extra.display()
+            ))
+        })?;
         if extra_package == package {
             return Err(Error::Layout(format!(
                 "extra APK {}: package {extra_package} is the launched package",
@@ -2894,6 +3146,13 @@ pub(crate) fn launch_session(
         let mut extra_staged_splits = Vec::new();
         if let Some(split_list) = extra_splits_map.get(&extra.display().to_string()) {
             for (idx, sp) in split_list.iter().enumerate() {
+                let split_apk = acos_apk::Apk::open(sp).map_err(|e| {
+                    Error::Layout(format!("extra split APK {}: open: {e}", sp.display()))
+                })?;
+                let split_manifest = split_apk.manifest().map_err(|e| {
+                    Error::Layout(format!("extra split APK {}: manifest: {e}", sp.display()))
+                })?;
+                validate_manifest_names(&split_manifest)?;
                 let sname = unique_guest_apk_name(sp, None, idx, &mut used_guest_apk_names);
                 let staged_sp = run.dir("app").join(&sname);
                 crate::app::stage_apk(sp, &staged_sp)?;
@@ -3517,6 +3776,23 @@ pub(crate) fn launch_session(
                 extra.package, extra.guest_path, extra.layout.native_dir
             );
         }
+        if let Some(ref installer_pkg) = stock_installer_package {
+            let _ = host.mark_privileged_system_package(
+                installer_pkg,
+                PACKAGE_INSTALLER_PRIVILEGED_PERMISSIONS,
+            );
+        }
+        host.configure_package_installer(
+            acos_services::package_installer::PackageInstallerConfig {
+                stage_root: app_stage.clone(),
+                installed_root: app_installed.clone(),
+                abi_policy: abi_policy.clone(),
+                installer_app_package: stock_installer_package.clone(),
+                app_data_root: Some(app_data.clone()),
+                storage_root: Some(crate::session_data::storage_root_for(&app_data)),
+                ..acos_services::package_installer::PackageInstallerConfig::default()
+            },
+        );
         let gles = crate::gles::selected(root).ok().flatten();
         let gles_active = gles.is_some();
         let vulkan_active = gles
@@ -3572,6 +3848,7 @@ pub(crate) fn launch_session(
             wms.set_app_supported_locales(&extra.package, apk_resource_locales(&paths));
         }
     }
+    let package_installer_state = peer_host.package_installer_state();
     let permission_store = peer_host.permission_store();
     if let Some(permissions) = permission_store.as_ref() {
         if app_data_from_env.is_some() {
@@ -4360,6 +4637,8 @@ pub(crate) fn launch_session(
         media_bridge: media_bridge.clone(),
         session_props: session_props.clone(),
         app_data: app_data.clone(),
+        app_stage: app_stage.clone(),
+        app_installed: app_installed.clone(),
         net_session: net_session_id.clone(),
         net_join_token_file: net_join_token_file.clone(),
         net_join_token_cache: Arc::new(Mutex::new(None)),
@@ -4378,6 +4657,7 @@ pub(crate) fn launch_session(
         primary_uid,
         run.path().to_path_buf(),
         out.clone(),
+        package_installer_state,
     );
     if !interactive && opts.instrumentation.is_none() && !secondary_pool.specs.is_empty() {
         eprintln!(
@@ -4465,6 +4745,8 @@ pub(crate) fn launch_session(
     }
     sb.ro_bind(&shims.substrate, "/data/app/libacosart.so");
     sb.ro_bind(&shims.guest_dex, "/data/app/launch-guest/classes.dex");
+    sb.ro_bind(&app_stage, "/data/app-stage");
+    sb.ro_bind(&app_installed, "/data/app-installed");
     // H17: this session's own APK shadows the shared `/data/app` entry.
     sb.ro_bind(&apk, &format!("/data/app/{apk_name}"));
     for (staged_split, guest_split) in &staged_splits {
@@ -11070,6 +11352,7 @@ fn drain_pending_spawns(
     let Some((queue, secondary)) = spawner else {
         return;
     };
+    secondary.drain_package_lifecycle_events();
     loop {
         let next = queue
             .lock()
@@ -13534,6 +13817,7 @@ impl SettleContext<'_> {
         probe_state: &Arc<std::sync::Mutex<ProbeState>>,
         compositor: &Arc<std::sync::Mutex<acos_services::surface_client::SurfaceState>>,
     ) {
+        self.secondary.drain_package_lifecycle_events();
         let Some(queue) = self.pending_spawns else {
             return;
         };
@@ -21254,6 +21538,16 @@ fn apk_launcher_activity_with_splits(
             e.code()
         ))
     })
+}
+
+fn validate_manifest_names(manifest: &acos_apk::Manifest) -> Result<()> {
+    acos_apk::validate_package_name(&manifest.package)
+        .map_err(|e| Error::Layout(format!("Invalid manifest package: {e}")))?;
+    if let Some(split) = manifest.split.as_deref() {
+        acos_apk::validate_split_name(split)
+            .map_err(|e| Error::Layout(format!("Invalid manifest split: {e}")))?;
+    }
+    Ok(())
 }
 
 fn unique_guest_apk_name(

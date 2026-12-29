@@ -22,6 +22,7 @@ use crate::permissions::{PermissionStore, PERMISSION_GRANTED, SYSTEM_UID};
 use crate::refs::GuestRefs;
 use crate::value::{Parcelable, Value};
 
+mod capture;
 mod effects;
 mod record;
 mod sink;
@@ -340,6 +341,11 @@ struct AudioTrackRecord {
     /// Its client called `acquireAudioSessionId`.
     holds_session: bool,
     owner_pid: i32,
+    owner_uid: u32,
+    usage: i32,
+    source: i32,
+    attr_flags: i32,
+    tags: String,
     stream_type: i32,
     sample_rate: i32,
     channels: usize,
@@ -362,10 +368,13 @@ struct AudioTrackRecord {
     pcm_hasher: Sha256,
     captured_pcm: VecDeque<u8>,
     captured_pcm_dropped: u64,
+    emitted_pcm: VecDeque<u8>,
+    emitted_pcm_dropped: u64,
     clock: sink::SinkClock,
 }
 
 const MAX_TRACK_CAPTURED_PCM_BYTES: usize = 512 * 1024;
+const MAX_PCM_CAPTURED_BYTES: usize = MAX_TRACK_CAPTURED_PCM_BYTES;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PcmFormat {
@@ -491,6 +500,8 @@ impl AudioTrackRecord {
         self.pcm_hasher = Sha256::new();
         self.captured_pcm.clear();
         self.captured_pcm_dropped = 0;
+        self.emitted_pcm.clear();
+        self.emitted_pcm_dropped = 0;
     }
 
     fn release_resources(&mut self) {
@@ -501,6 +512,7 @@ impl AudioTrackRecord {
         self.cblk_file = None;
         self.static_file = None;
         self.captured_pcm.clear();
+        self.emitted_pcm.clear();
         self.state = TrackState::Released;
         self.clock.active = false;
     }
@@ -535,6 +547,13 @@ impl AudioTrackRecord {
                 self.frame_size,
             );
         }
+        push_ring_bounded(
+            &mut self.emitted_pcm,
+            &mut self.emitted_pcm_dropped,
+            valid_bytes,
+            MAX_TRACK_CAPTURED_PCM_BYTES,
+            self.frame_size,
+        );
         for frame in valid_bytes.chunks_exact(self.frame_size) {
             let mut frame_non_silent = false;
             let bps = self.bits_per_sample / 8;
@@ -784,6 +803,9 @@ struct MediaPlaybackState {
     bluetooth_a2dp_on: bool,
     tracks: Vec<AudioTrackRecord>,
     records: Vec<record::AudioRecordRecord>,
+    policies: Vec<capture::Policy>,
+    projection: Option<Arc<crate::projection::ProjectionState>>,
+    next_policy_id: u32,
     microphone: record::MicrophoneSource,
     next_track_id: u32,
     next_record_id: u32,
@@ -793,6 +815,7 @@ struct MediaPlaybackState {
     session_refs: BTreeMap<(i32, i32), u32>,
     next_port_id: i32,
     focus_stack: Vec<FocusClient>,
+    submix_full_volume: Vec<(BinderId, i32)>,
     effects: effects::EffectTable,
     refs: GuestRefs,
     events: VecDeque<JsonValue>,
@@ -831,6 +854,9 @@ impl MediaPlaybackState {
             bluetooth_a2dp_on: false,
             tracks: Vec::new(),
             records: Vec::new(),
+            policies: Vec::new(),
+            projection: None,
+            next_policy_id: 1,
             microphone: record::MicrophoneSource::default(),
             next_track_id: 1,
             next_record_id: 1,
@@ -839,6 +865,7 @@ impl MediaPlaybackState {
             session_refs: BTreeMap::new(),
             next_port_id: 10,
             focus_stack: Vec::new(),
+            submix_full_volume: Vec::new(),
             effects: effects::EffectTable::default(),
             refs: GuestRefs::new(),
             events: VecDeque::new(),
@@ -932,6 +959,14 @@ impl MediaPlaybackState {
     }
 
     fn pump_records(&mut self) {
+        let audio = lock_audio(&self.shared);
+        capture::route_playback_capture(
+            &mut self.tracks,
+            &mut self.records,
+            &self.policies,
+            &audio,
+        );
+        drop(audio);
         let Self {
             records,
             microphone,
@@ -1127,15 +1162,14 @@ impl MediaPlaybackState {
             .find(|t| t.id == track_id && t.state != TrackState::Released)
     }
 
-    fn focus_binder_in_use(&self, id: BinderId) -> bool {
-        self.focus_stack
-            .iter()
-            .any(|f| f.dispatcher == Some(id) || f.token == Some(id))
-    }
-
     fn release_focus_refs(&mut self, old: &FocusClient) {
         for id in [old.dispatcher, old.token].into_iter().flatten() {
-            if !self.focus_binder_in_use(id) {
+            if !capture::refs_in_use(
+                &self.policies,
+                &self.focus_stack,
+                &self.submix_full_volume,
+                id,
+            ) {
                 self.refs.release(id);
             }
         }
@@ -1166,7 +1200,6 @@ impl MediaPlaybackState {
     }
 
     fn pump_playing(&mut self) {
-        self.pump_records();
         let Self {
             tracks,
             capture,
@@ -1180,6 +1213,7 @@ impl MediaPlaybackState {
         if was_active && !self.any_playing() {
             self.publish_music_active();
         }
+        self.pump_records();
     }
 
     pub(super) fn has_permission(&self, uid: u32, permission: &str) -> bool {
@@ -1307,6 +1341,7 @@ impl MediaPlaybackState {
             "stream_volumes": lock_audio(&self.shared).stream_volumes(),
             "focus_owner": focus_owner,
             "focus_stack_len": self.focus_stack.len(),
+            "audio_policies": capture::policies_json(&self.policies),
             "events_count": self.events.len(),
             "injected_errors": self.injected_errors,
             "audio_tracks": audio["active_tracks"],
@@ -1936,6 +1971,12 @@ const FIRST_USE_AUDIO_METHODS: &[&str] = &[
     "unregisterAudioFocusClient",
     "getCurrentAudioFocus",
     "getActiveRecordingConfigurations",
+    "registerAudioPolicy",
+    "unregisterAudioPolicyAsync",
+    "unregisterAudioPolicy",
+    "addMixForPolicy",
+    "removeMixForPolicy",
+    "hasRegisteredDynamicPolicy",
 ];
 
 /// Whether transaction `code` on the service `descriptor` needs
@@ -2186,6 +2227,95 @@ impl ServiceObject for AudioServiceNode {
                 let gain = st.focus_stack.last().map_or(0, |f| f.focus_gain);
                 vec![Value::Int(gain)]
             }
+            "registerAudioPolicy" => {
+                let uid = acos_parcel::calling_uid();
+                let pid = acos_parcel::calling_pid();
+                let config = args.first().and_then(Value::as_parcelable);
+                let callback = args.get(1).and_then(Value::as_binder);
+                let has_focus_listener = args.get(2).and_then(Value::as_bool).unwrap_or(false);
+                let is_focus_policy = args.get(3).and_then(Value::as_bool).unwrap_or(false);
+                let is_test_focus_policy = args.get(4).and_then(Value::as_bool).unwrap_or(false);
+                let is_volume_controller = args.get(5).and_then(Value::as_bool).unwrap_or(false);
+                let projection = args.get(6).and_then(Value::as_binder);
+                let registration = capture::register_audio_policy(
+                    &mut st,
+                    uid,
+                    pid,
+                    config,
+                    callback,
+                    has_focus_listener,
+                    is_focus_policy,
+                    is_test_focus_policy,
+                    is_volume_controller,
+                    projection,
+                );
+                vec![Value::Str(registration)]
+            }
+            "unregisterAudioPolicyAsync" | "unregisterAudioPolicy" => {
+                let callback = args.first().and_then(Value::as_binder);
+                capture::unregister_audio_policy(&mut st, callback);
+                Vec::new()
+            }
+            "forceRemoteSubmixFullVolume" => {
+                let start = args.first().and_then(Value::as_bool).unwrap_or(false);
+                if let Some(callback) = args
+                    .get(1)
+                    .and_then(Value::as_binder)
+                    .filter(|id| !id.is_null())
+                {
+                    let uid = acos_parcel::calling_uid();
+                    if !st.has_permission(uid, "android.permission.CAPTURE_AUDIO_OUTPUT") {
+                        st.push_event("submix_full_volume_denied", json!({ "uid": uid }));
+                    } else if start {
+                        if !st.submix_full_volume.iter().any(|(id, _)| *id == callback) {
+                            st.refs.hold(callback);
+                            st.submix_full_volume
+                                .push((callback, acos_parcel::calling_pid()));
+                        }
+                        let count = st.submix_full_volume.len();
+                        st.push_event(
+                            "submix_full_volume",
+                            json!({ "start": true, "refcount": count }),
+                        );
+                    } else {
+                        let before = st.submix_full_volume.len();
+                        st.submix_full_volume.retain(|(id, _)| *id != callback);
+                        let changed = st.submix_full_volume.len() != before;
+                        let still_used = capture::refs_in_use(
+                            &st.policies,
+                            &st.focus_stack,
+                            &st.submix_full_volume,
+                            callback,
+                        );
+                        if changed && !still_used {
+                            st.refs.release(callback);
+                        }
+                        let count = st.submix_full_volume.len();
+                        st.push_event(
+                            "submix_full_volume",
+                            json!({ "start": false, "refcount": count }),
+                        );
+                    }
+                }
+                Vec::new()
+            }
+            "addMixForPolicy" => {
+                let uid = acos_parcel::calling_uid();
+                let config = args.first().and_then(Value::as_parcelable);
+                let callback = args.get(1).and_then(Value::as_binder);
+                vec![Value::Int(capture::add_mix_for_policy(
+                    &mut st, uid, config, callback,
+                ))]
+            }
+            "removeMixForPolicy" => {
+                let uid = acos_parcel::calling_uid();
+                let config = args.first().and_then(Value::as_parcelable);
+                let callback = args.get(1).and_then(Value::as_binder);
+                vec![Value::Int(capture::remove_mix_for_policy(
+                    &mut st, uid, config, callback,
+                ))]
+            }
+            "hasRegisteredDynamicPolicy" => vec![Value::Bool(!st.policies.is_empty())],
             "getActiveRecordingConfigurations" => {
                 st.pump_records();
                 let uid = acos_parcel::calling_uid();
@@ -2271,7 +2401,9 @@ impl ServiceObject for AudioServiceNode {
     /// Detach gives back only the focus references: player and dispatcher
     /// registrations stay with the core service that takes over again.
     fn release_scope_refs(&mut self) -> Vec<BinderId> {
-        lock(&self.state).refs.release_all()
+        let mut st = lock(&self.state);
+        st.submix_full_volume.clear();
+        st.refs.release_all()
     }
 
     fn process_died(&mut self, pid: i32) -> Vec<BinderId> {
@@ -2281,6 +2413,24 @@ impl ServiceObject for AudioServiceNode {
         let mut released = self.core.process_died(pid);
         let mut st = lock(&self.state);
         let st = &mut *st;
+        capture::prune_policies_for_pid(st, pid);
+        let died: Vec<BinderId> = st
+            .submix_full_volume
+            .iter()
+            .filter(|(_, owner)| *owner == pid)
+            .map(|(id, _)| *id)
+            .collect();
+        st.submix_full_volume.retain(|(_, owner)| *owner != pid);
+        for id in died {
+            if !capture::refs_in_use(
+                &st.policies,
+                &st.focus_stack,
+                &st.submix_full_volume,
+                id,
+            ) {
+                st.refs.release(id);
+            }
+        }
         let old_top = st.focus_stack.last().map(|f| f.client_id.clone());
         let mut removed = Vec::new();
         st.focus_stack.retain(|f| {
@@ -2407,6 +2557,11 @@ impl AudioFlingerService {
             );
         }
         let reported_source = if source == 0 { 1 } else { source };
+        let capture_address = if reported_source == 8 {
+            capture::extract_capture_address(&attr.tags)
+        } else {
+            None
+        };
         if attr.format_type != 1 || !matches!(attr.pcm_type, 0..=5) {
             return self.reject_record(
                 reply,
@@ -2573,6 +2728,22 @@ impl AudioFlingerService {
                 "createRecord: Permission denial: ACCESS_ULTRASOUND is required",
             );
         }
+        if let Some(address) = capture_address.as_deref() {
+            if let Err(detail) = capture::validate_recording_mix(
+                &st.policies,
+                address,
+                sample_rate,
+                attr.pcm_type,
+                channels,
+            ) {
+                write_service_specific(reply, &detail, STATUS_BAD_VALUE)?;
+                st.push_event(
+                    "record_rejected",
+                    json!({ "code": STATUS_BAD_VALUE, "detail": detail }),
+                );
+                return Ok(true);
+            }
+        }
 
         let flinger_cblk = ParcelFd::memfd_sealed_sized(
             "acos-audiorecord-cblk",
@@ -2623,6 +2794,10 @@ impl AudioFlingerService {
             frames_read: 0,
             overruns: 0,
             timestamp_seq: 0,
+            capture_address: capture_address.clone(),
+            capture_pcm: VecDeque::new(),
+            capture_dropped_bytes: 0,
+            capture_phases: BTreeMap::new(),
         };
         rec.init_cblk();
         st.records.push(rec);
@@ -2637,6 +2812,7 @@ impl AudioFlingerService {
                 "bits_per_sample": bits_per_sample,
                 "frame_count": frame_count,
                 "notification_frame_count": notification_frame_count,
+                "capture_address": capture_address,
             }),
         );
         drop(st);
@@ -2849,6 +3025,7 @@ impl AudioFlingerService {
             st.next_unique_id = st.next_unique_id.saturating_add(1);
         }
         let stream_type = stream_type_from_usage(attr.usage);
+        let owner_uid = acos_parcel::calling_uid();
 
         let track_record = AudioTrackRecord {
             id: track_id,
@@ -2856,6 +3033,11 @@ impl AudioFlingerService {
             session_id,
             holds_session: false,
             owner_pid: acos_parcel::calling_pid(),
+            owner_uid,
+            usage: attr.usage,
+            source: attr.source,
+            attr_flags: attr.flags,
+            tags: attr.tags.clone(),
             stream_type,
             sample_rate,
             channels,
@@ -2878,6 +3060,8 @@ impl AudioFlingerService {
             pcm_hasher: Sha256::new(),
             captured_pcm: VecDeque::new(),
             captured_pcm_dropped: 0,
+            emitted_pcm: VecDeque::new(),
+            emitted_pcm_dropped: 0,
             clock: sink::SinkClock::default(),
         };
         track_record.init_cblk();
@@ -3217,6 +3401,7 @@ impl ServiceObject for AudioTrackNode {
                         track.pause(capture, now);
                     }
                 }
+                st.pump_records();
                 st.publish_music_active();
                 let kind = if code == TX_TRACK_STOP { "track_stop" } else { "track_pause" };
                 st.push_event(kind, json!({ "track_id": self.track_id }));
@@ -3905,11 +4090,13 @@ impl Module for MediaPlaybackModule {
         }
         let shared = host.audio_state().unwrap_or_default();
         let permissions = host.permission_store();
-        let state = Arc::new(Mutex::new(MediaPlaybackState::with_permissions(
+        let mut initial = MediaPlaybackState::with_permissions(
             profile,
             Arc::clone(&shared),
             permissions.clone(),
-        )));
+        );
+        initial.projection = host.projection_state();
+        let state = Arc::new(Mutex::new(initial));
         let audio_state = Arc::clone(&state);
         host.register(AUDIO_SERVICE_NAME, AUDIO_SERVICE_DESCRIPTOR, move |_| {
             let core = crate::misc::AudioService::with_permissions(
@@ -3986,6 +4173,9 @@ impl Module for MediaPlaybackModule {
             st.retired_records = record::RetiredRecordTotals::default();
             st.publish_music_active();
             st.focus_stack.clear();
+            st.policies.clear();
+            st.projection = None;
+            st.next_policy_id = 1;
             st.session_refs.clear();
             st.effects.clear();
             st.capture.clear();
@@ -5501,6 +5691,16 @@ mod tests {
         channels: i32,
         frame_count: i64,
     ) -> Parcel {
+        create_record_request_with_tags(source, sample_rate, channels, frame_count, "")
+    }
+
+    fn create_record_request_with_tags(
+        source: i32,
+        sample_rate: i32,
+        channels: i32,
+        frame_count: i64,
+        tags: &str,
+    ) -> Parcel {
         let channel_mask = if channels == 1 { 1 } else { 3 };
         let mut req = Parcel::new();
         let _ = req.write_interface_token(AUDIO_FLINGER_DESCRIPTOR);
@@ -5511,7 +5711,7 @@ mod tests {
                 content_type: 0,
                 usage: 0,
                 flags: 0,
-                tags: String::new(),
+                tags: tags.to_string(),
                 ..OutputAttrSummary::default()
             };
             write_audio_attributes_internal(p, &attr)?;
@@ -5558,8 +5758,25 @@ mod tests {
         channels: i32,
         frame_count: i64,
     ) -> Parcel {
+        create_record_raw_with_tags(host, source, sample_rate, channels, frame_count, "")
+    }
+
+    fn create_record_raw_with_tags(
+        host: &mut ServiceHost,
+        source: i32,
+        sample_rate: i32,
+        channels: i32,
+        frame_count: i64,
+        tags: &str,
+    ) -> Parcel {
         let af = host.check_service(AUDIO_FLINGER_NAME).unwrap().unwrap();
-        let mut req = create_record_request(source, sample_rate, channels, frame_count);
+        let mut req = create_record_request_with_tags(
+            source,
+            sample_rate,
+            channels,
+            frame_count,
+            tags,
+        );
         let mut rep = Parcel::new();
         host.transact(af, TX_AF_CREATE_RECORD, &mut req, &mut rep, 0)
             .unwrap();
@@ -5574,7 +5791,25 @@ mod tests {
         channels: i32,
         frame_count: i64,
     ) -> CreatedRecord {
-        let mut rep = create_record_raw(host, source, sample_rate, channels, frame_count);
+        create_record_with_tags(host, source, sample_rate, channels, frame_count, "")
+    }
+
+    fn create_record_with_tags(
+        host: &mut ServiceHost,
+        source: i32,
+        sample_rate: i32,
+        channels: i32,
+        frame_count: i64,
+        tags: &str,
+    ) -> CreatedRecord {
+        let mut rep = create_record_raw_with_tags(
+            host,
+            source,
+            sample_rate,
+            channels,
+            frame_count,
+            tags,
+        );
         assert_eq!(rep.read_int32().unwrap(), 0);
         assert!(rep.read_parcelable_marker().unwrap());
         let start = rep.data_position();
@@ -5872,5 +6107,576 @@ mod tests {
         assert_eq!(status["microphone"]["records"][1]["state"], "stopped");
         assert_eq!(status["microphone"]["records"][0]["port_id"], doomed.port_id);
         assert_eq!(status["microphone"]["records"][1]["port_id"], survivor.port_id);
+    }
+
+    fn capture_test_attr(usage: i32) -> Parcelable {
+        Parcelable::ordered(
+            crate::parcelable::AUDIO_ATTRIBUTES_CLASS,
+            vec![
+                Value::Int(usage),
+                Value::Int(0),
+                Value::Int(-1),
+                Value::Int(0),
+                Value::Int(1),
+                Value::Str(Some(String::new())),
+                Value::Cond {
+                    present: false,
+                    values: Vec::new(),
+                },
+            ],
+        )
+    }
+
+    fn capture_test_criterion(rule: i32, usage: i32) -> Parcelable {
+        Parcelable::ordered(
+            crate::parcelable::AUDIO_MIX_MATCH_CRITERION_CLASS,
+            vec![Value::Int(rule), Value::Parcelable(capture_test_attr(usage))],
+        )
+    }
+
+    fn capture_test_format(sample_rate: i32, channel_mask: i32, encoding: i32) -> Parcelable {
+        Parcelable::ordered(
+            crate::parcelable::AUDIO_FORMAT_CLASS,
+            vec![
+                Value::Int(7),
+                Value::Int(encoding),
+                Value::Int(sample_rate),
+                Value::Int(channel_mask),
+                Value::Int(0),
+            ],
+        )
+    }
+
+    fn capture_test_mix(
+        route_flags: i32,
+        sample_rate: i32,
+        channel_mask: i32,
+        encoding: i32,
+        allow_privileged: bool,
+        voice_allowed: bool,
+        criteria: Vec<Parcelable>,
+        token: Option<BinderId>,
+    ) -> Parcelable {
+        let count = criteria.len() as i32;
+        let mut rule_values = vec![
+            Value::Bool(allow_privileged),
+            Value::Bool(voice_allowed),
+            Value::Int(0),
+            Value::Int(count),
+        ];
+        for criterion in criteria {
+            rule_values.push(Value::Parcelable(criterion));
+        }
+        let rule = Parcelable::ordered(crate::parcelable::AUDIO_MIXING_RULE_CLASS, rule_values);
+        Parcelable::ordered(
+            crate::parcelable::AUDIO_MIX_CLASS,
+            vec![
+                Value::Int(route_flags),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Str8(Some(String::new())),
+                Value::Parcelable(capture_test_format(sample_rate, channel_mask, encoding)),
+                Value::Parcelable(rule),
+                Value::Binder(token),
+            ],
+        )
+    }
+
+    fn capture_test_policy_config(mixes: Vec<Parcelable>) -> Parcelable {
+        let count = mixes.len() as i32;
+        let mut values = vec![Value::Int(count)];
+        for mix in mixes {
+            values.push(Value::Parcelable(mix));
+        }
+        Parcelable::ordered(crate::parcelable::AUDIO_POLICY_CONFIG_CLASS, values)
+    }
+
+    fn invoke_register_policy(
+        host: &mut ServiceHost,
+        config: Parcelable,
+        callback: BinderId,
+        has_focus: bool,
+        projection: Option<BinderId>,
+    ) -> Option<String> {
+        let audio = host.check_service(AUDIO_SERVICE_NAME).unwrap().unwrap();
+        let reply = host
+            .invoke(
+                audio,
+                AUDIO_SERVICE_DESCRIPTOR,
+                "registerAudioPolicy",
+                &[
+                    Value::Parcelable(config),
+                    Value::Binder(Some(callback)),
+                    Value::Bool(has_focus),
+                    Value::Bool(false),
+                    Value::Bool(false),
+                    Value::Bool(false),
+                    Value::Binder(projection),
+                ],
+            )
+            .unwrap();
+        match reply.first() {
+            Some(Value::Str(registration)) => registration.clone(),
+            other => panic!("unexpected registerAudioPolicy reply {other:?}"),
+        }
+    }
+
+    fn invoke_policy_mix_op(
+        host: &mut ServiceHost,
+        method: &str,
+        config: Parcelable,
+        callback: BinderId,
+    ) -> i32 {
+        let audio = host.check_service(AUDIO_SERVICE_NAME).unwrap().unwrap();
+        let reply = host
+            .invoke(
+                audio,
+                AUDIO_SERVICE_DESCRIPTOR,
+                method,
+                &[Value::Parcelable(config), Value::Binder(Some(callback))],
+            )
+            .unwrap();
+        match reply.first() {
+            Some(Value::Int(value)) => *value,
+            other => panic!("unexpected {method} reply {other:?}"),
+        }
+    }
+
+    fn capture_test_media_mix(usage: i32) -> Parcelable {
+        capture_test_mix(
+            3,
+            48_000,
+            3,
+            2,
+            false,
+            false,
+            vec![capture_test_criterion(1, usage)],
+            None,
+        )
+    }
+
+    #[test]
+    fn capture_helpers_map_policy_flags_and_extract_tags() {
+        assert_eq!(
+            capture::capture_policy_flags(crate::misc::ALLOW_CAPTURE_BY_ALL),
+            0
+        );
+        assert_eq!(
+            capture::capture_policy_flags(crate::misc::ALLOW_CAPTURE_BY_SYSTEM),
+            0x400
+        );
+        assert_eq!(
+            capture::capture_policy_flags(crate::misc::ALLOW_CAPTURE_BY_NONE),
+            0x1400
+        );
+        assert_eq!(
+            capture::extract_capture_address("addr=12:ap:1mixp:0").as_deref(),
+            Some("12:ap:1mixp:0")
+        );
+        assert_eq!(
+            capture::extract_capture_address("fixedVolume;addr=regmixp:2;other").as_deref(),
+            Some("regmixp:2")
+        );
+        assert_eq!(capture::extract_capture_address("fixedVolume"), None);
+        assert_eq!(capture::extract_capture_address("addr=;next"), None);
+    }
+
+    #[test]
+    fn capture_policy_lifecycle_register_add_remove_unregister() {
+        let (mut reg, mut host) = attached(Profile::Real);
+        let callback = BinderId(900);
+        let first = capture_test_policy_config(vec![capture_test_media_mix(1)]);
+        acos_parcel::push_calling_identity(SYSTEM_UID, 4321);
+        let registration = invoke_register_policy(&mut host, first, callback, false, None)
+            .expect("system policy registration succeeds");
+        assert!(registration.ends_with(":ap:1"), "{registration}");
+        let status = reg.control(&mut host, MODULE_ID, "status", &json!({})).unwrap();
+        let policies = status["audio_policies"].as_array().unwrap();
+        assert_eq!(policies.len(), 1);
+        assert_eq!(policies[0]["registration_id"], registration);
+        assert_eq!(policies[0]["callback"], 900);
+        let mixes = policies[0]["mixes"].as_array().unwrap();
+        assert_eq!(mixes.len(), 1);
+        let first_registration = format!("{registration}mixp:0");
+        assert_eq!(mixes[0]["registration"], first_registration);
+        assert_eq!(mixes[0]["device_address"], first_registration);
+        assert_eq!(mixes[0]["device_type"], 0x8000);
+        assert_eq!(mixes[0]["route_flags"], 3);
+        assert_eq!(mixes[0]["sample_rate"], 48000);
+        assert_eq!(mixes[0]["channel_count"], 2);
+        assert_eq!(mixes[0]["encoding"], 2);
+        assert_eq!(mixes[0]["criteria_count"], 1);
+        assert_eq!(mixes[0]["voice_allowed"], false);
+
+        let duplicate = capture_test_policy_config(vec![capture_test_media_mix(1)]);
+        assert_eq!(
+            invoke_register_policy(&mut host, duplicate, callback, false, None),
+            None,
+            "the same callback cannot register twice"
+        );
+
+        let second = capture_test_policy_config(vec![capture_test_mix(
+            3,
+            48_000,
+            3,
+            2,
+            false,
+            false,
+            vec![capture_test_criterion(1, 14)],
+            None,
+        )]);
+        assert_eq!(invoke_policy_mix_op(&mut host, "addMixForPolicy", second.clone(), callback), 0);
+        let status = reg.control(&mut host, MODULE_ID, "status", &json!({})).unwrap();
+        let mixes = status["audio_policies"][0]["mixes"].as_array().unwrap();
+        assert_eq!(mixes.len(), 2);
+        assert_eq!(mixes[1]["registration"], format!("{registration}mixp:1"));
+        assert_eq!(invoke_policy_mix_op(&mut host, "removeMixForPolicy", second.clone(), callback), 0);
+        let status = reg.control(&mut host, MODULE_ID, "status", &json!({})).unwrap();
+        assert_eq!(status["audio_policies"][0]["mixes"].as_array().unwrap().len(), 1);
+        assert_eq!(invoke_policy_mix_op(&mut host, "removeMixForPolicy", second, callback), -1);
+
+        let audio = host.check_service(AUDIO_SERVICE_NAME).unwrap().unwrap();
+        let reply = host
+            .invoke(
+                audio,
+                AUDIO_SERVICE_DESCRIPTOR,
+                "hasRegisteredDynamicPolicy",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(reply, vec![Value::Bool(true)]);
+        host.invoke(
+            audio,
+            AUDIO_SERVICE_DESCRIPTOR,
+            "unregisterAudioPolicyAsync",
+            &[Value::Binder(Some(callback))],
+        )
+        .unwrap();
+        let status = reg.control(&mut host, MODULE_ID, "status", &json!({})).unwrap();
+        assert_eq!(status["audio_policies"], json!([]));
+        let reply = host
+            .invoke(
+                audio,
+                AUDIO_SERVICE_DESCRIPTOR,
+                "hasRegisteredDynamicPolicy",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(reply, vec![Value::Bool(false)]);
+        let events = reg.control(&mut host, MODULE_ID, "events", &json!({})).unwrap();
+        let kinds: Vec<&str> = events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| event["kind"].as_str().unwrap_or(""))
+            .collect();
+        assert!(kinds.contains(&"policy_rejected"), "{kinds:?}");
+        assert!(kinds.contains(&"policy_register"), "{kinds:?}");
+        assert!(kinds.contains(&"policy_add_mix"), "{kinds:?}");
+        assert!(kinds.contains(&"policy_remove_mix"), "{kinds:?}");
+        assert!(kinds.contains(&"policy_unregister"), "{kinds:?}");
+        acos_parcel::registry::pop_calling_identity();
+    }
+
+    #[test]
+    fn capture_policy_permissions_projection_and_privileged_format() {
+        let mut reg = ModuleRegistry::new();
+        reg.add(Box::new(CoreModule::new())).unwrap();
+        reg.add(Box::new(MediaPlaybackModule::new())).unwrap();
+        let mut host = ServiceHost::new();
+        reg.attach(&mut host, "core", Profile::Real, &ModuleConfig::default())
+            .unwrap();
+        let store = Arc::new(Mutex::new(crate::permissions::PermissionStore::for_package(
+            "dev.acos.fixtures.mediaprojectionprobe",
+            &[],
+        )));
+        host.set_permission_store(Arc::clone(&store));
+        reg.attach(&mut host, MODULE_ID, Profile::Real, &ModuleConfig::default())
+            .unwrap();
+        acos_parcel::push_calling_identity(10_200, 4300);
+
+        let media = capture_test_policy_config(vec![capture_test_media_mix(1)]);
+        assert_eq!(
+            invoke_register_policy(&mut host, media.clone(), BinderId(901), true, None),
+            None,
+            "focus policy needs MODIFY_AUDIO_ROUTING"
+        );
+        let empty = capture_test_policy_config(vec![]);
+        assert_eq!(
+            invoke_register_policy(&mut host, empty, BinderId(902), false, None),
+            None,
+            "empty policy needs MODIFY_AUDIO_ROUTING"
+        );
+        assert_eq!(
+            invoke_register_policy(
+                &mut host,
+                media.clone(),
+                BinderId(903),
+                false,
+                Some(BinderId(555))
+            ),
+            None,
+            "a loopback mix with a projection needs a projection that can project audio"
+        );
+        store
+            .lock()
+            .unwrap()
+            .grant("android.permission.MODIFY_AUDIO_ROUTING");
+        let registration = invoke_register_policy(&mut host, media, BinderId(904), false, None)
+            .expect("MODIFY_AUDIO_ROUTING allows the policy");
+        assert!(registration.ends_with(":ap:1"), "{registration}");
+
+        let voice = capture_test_policy_config(vec![capture_test_mix(
+            3,
+            48_000,
+            3,
+            2,
+            false,
+            false,
+            vec![capture_test_criterion(1, 2)],
+            None,
+        )]);
+        assert_eq!(
+            invoke_register_policy(&mut host, voice.clone(), BinderId(905), false, None),
+            None,
+            "voice capture needs CAPTURE_VOICE_COMMUNICATION_OUTPUT"
+        );
+        store
+            .lock()
+            .unwrap()
+            .grant("android.permission.CAPTURE_VOICE_COMMUNICATION_OUTPUT");
+        let voice_registration =
+            invoke_register_policy(&mut host, voice, BinderId(906), false, None)
+                .expect("voice capture permission allows the mix");
+        let status = reg.control(&mut host, MODULE_ID, "status", &json!({})).unwrap();
+        let voice_policy = status["audio_policies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|policy| policy["registration_id"] == voice_registration)
+            .unwrap();
+        assert_eq!(voice_policy["mixes"][0]["voice_allowed"], true);
+
+        let privileged = capture_test_policy_config(vec![capture_test_mix(
+            3,
+            16_000,
+            1,
+            2,
+            true,
+            false,
+            vec![capture_test_criterion(1, 1)],
+            None,
+        )]);
+        assert_eq!(
+            invoke_register_policy(&mut host, privileged.clone(), BinderId(908), false, None),
+            None,
+            "privileged capture needs CAPTURE_MEDIA_OUTPUT or CAPTURE_AUDIO_OUTPUT"
+        );
+        store
+            .lock()
+            .unwrap()
+            .grant("android.permission.CAPTURE_MEDIA_OUTPUT");
+        assert!(
+            invoke_register_policy(&mut host, privileged, BinderId(909), false, None).is_some()
+        );
+        acos_parcel::registry::pop_calling_identity();
+    }
+
+    #[test]
+    fn capture_policy_rejects_bad_configs_and_inconsistent_criteria() {
+        let inconsistent = capture_test_policy_config(vec![capture_test_mix(
+            3,
+            48_000,
+            3,
+            2,
+            false,
+            false,
+            vec![capture_test_criterion(1, 1), capture_test_criterion(0x8001, 1)],
+            None,
+        )]);
+        let mut mixes = capture::parse_policy_config(Some(&inconsistent)).unwrap();
+        assert_eq!(
+            capture::parse_policy_config(Some(&inconsistent))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            capture::prepare_register_mixes(&[], "reg:ap:1", &mut 0, &mut mixes),
+            Err("mix contains inconsistent criteria".to_string())
+        );
+        let mismatched = Parcelable::ordered(
+            crate::parcelable::AUDIO_POLICY_CONFIG_CLASS,
+            vec![Value::Int(2), Value::Parcelable(capture_test_media_mix(1))],
+        );
+        assert!(capture::parse_policy_config(Some(&mismatched)).is_err());
+        let malformed = Parcelable::ordered(
+            crate::parcelable::AUDIO_MIX_CLASS,
+            vec![Value::Int(3)],
+        );
+        assert!(capture::parse_policy_config(Some(&malformed)).is_err());
+        assert!(capture::parse_policy_config(None).is_err());
+
+        let (mut reg, mut host) = attached(Profile::Real);
+        acos_parcel::push_calling_identity(SYSTEM_UID, 4400);
+        let config = capture_test_policy_config(vec![capture_test_media_mix(1)]);
+        let second = capture_test_policy_config(vec![capture_test_media_mix(1)]);
+        assert!(
+            invoke_register_policy(&mut host, config.clone(), BinderId(912), false, None)
+                .is_some()
+        );
+        assert_eq!(
+            invoke_register_policy(&mut host, config, BinderId(912), false, None),
+            None,
+            "a callback cannot be registered twice"
+        );
+        assert_eq!(
+            invoke_policy_mix_op(&mut host, "addMixForPolicy", second, BinderId(999)),
+            -1
+        );
+        let audio = host.check_service(AUDIO_SERVICE_NAME).unwrap().unwrap();
+        host.invoke(
+            audio,
+            AUDIO_SERVICE_DESCRIPTOR,
+            "unregisterAudioPolicy",
+            &[Value::Binder(Some(BinderId(999)))],
+        )
+        .unwrap();
+        let status = reg.control(&mut host, MODULE_ID, "status", &json!({})).unwrap();
+        assert_eq!(status["audio_policies"].as_array().unwrap().len(), 1);
+        let events = reg.control(&mut host, MODULE_ID, "events", &json!({})).unwrap();
+        let reasons: Vec<&str> = events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["kind"] == "policy_rejected")
+            .map(|event| event["data"]["reason"].as_str().unwrap_or(""))
+            .collect();
+        assert!(reasons.contains(&"duplicate_callback"), "{reasons:?}");
+        acos_parcel::registry::pop_calling_identity();
+    }
+
+    #[test]
+    fn playback_capture_recording_accepts_only_registered_matching_mixes() {
+        let (mut reg, mut host) = attached(Profile::Real);
+        acos_parcel::push_calling_identity(SYSTEM_UID, 4410);
+        let registration =
+            invoke_register_policy(&mut host, capture_test_policy_config(vec![capture_test_media_mix(1)]), BinderId(920), false, None)
+                .expect("policy registration");
+        acos_parcel::registry::pop_calling_identity();
+        let address = format!("{registration}mixp:0");
+
+        acos_parcel::push_calling_identity(10_300, 4411);
+        let mut rep = create_record_raw_with_tags(&mut host, 8, 48_000, 2, 48_000, "addr=missingmixp:0");
+        assert_eq!(rep.read_int32().unwrap(), EX_SERVICE_SPECIFIC);
+        let message = rep.read_string16().unwrap().unwrap_or_default();
+        assert!(message.contains("no registered audio policy mix"), "{message}");
+        assert_eq!(rep.read_int32().unwrap(), 0);
+        assert_eq!(rep.read_int32().unwrap(), STATUS_BAD_VALUE);
+
+        let mut rep = create_record_raw_with_tags(&mut host, 8, 44_100, 2, 44_100, &format!("addr={address}"));
+        assert_eq!(rep.read_int32().unwrap(), EX_SERVICE_SPECIFIC);
+        let message = rep.read_string16().unwrap().unwrap_or_default();
+        assert!(message.contains("sample rate 44100 does not match mix rate 48000"), "{message}");
+        assert_eq!(rep.read_int32().unwrap(), 0);
+        assert_eq!(rep.read_int32().unwrap(), STATUS_BAD_VALUE);
+
+        let record = create_record_with_tags(&mut host, 8, 48_000, 2, 48_000, &format!("addr={address}"));
+        let status = reg.control(&mut host, MODULE_ID, "status", &json!({})).unwrap();
+        let rec_json = &status["microphone"]["records"][0];
+        assert_eq!(rec_json["playback_capture"], true);
+        assert_eq!(rec_json["capture_address"], address);
+        assert_eq!(rec_json["source"], 8);
+        assert_eq!(record.sample_rate, 48_000);
+        acos_parcel::registry::pop_calling_identity();
+    }
+
+    fn capture_ring_pcm(policy: i32, mix_allow_privileged: bool) -> Vec<u8> {
+        let (mut reg, mut host) = attached(Profile::Real);
+        let (sample_rate, channels, channel_mask) = if mix_allow_privileged {
+            (16_000, 1, 1)
+        } else {
+            (48_000, 2, 3)
+        };
+        acos_parcel::push_calling_identity(SYSTEM_UID, 4500);
+        let mix = capture_test_mix(
+            3,
+            sample_rate,
+            channel_mask,
+            2,
+            mix_allow_privileged,
+            false,
+            vec![capture_test_criterion(1, 1)],
+            None,
+        );
+        let registration =
+            invoke_register_policy(&mut host, capture_test_policy_config(vec![mix]), BinderId(930), false, None)
+                .expect("policy registration");
+        acos_parcel::registry::pop_calling_identity();
+        let status = reg.control(&mut host, MODULE_ID, "status", &json!({})).unwrap();
+        assert_eq!(status["audio_policies"][0]["mixes"][0]["allow_privileged"], mix_allow_privileged);
+        let address = format!("{registration}mixp:0");
+
+        acos_parcel::push_calling_identity(10_300, 4501);
+        let audio = host.check_service(AUDIO_SERVICE_NAME).unwrap().unwrap();
+        let set = host
+            .invoke(audio, AUDIO_SERVICE_DESCRIPTOR, "setAllowedCapturePolicy", &[Value::Int(policy)])
+            .unwrap();
+        assert_eq!(set, vec![Value::Int(0)]);
+        let track = create_track(&mut host, 4800);
+        let cblk = track_cblk(&mut host, track.binder);
+        let mut pcm = Vec::with_capacity(4800 * 4);
+        for i in 0..4800usize {
+            let s = (((i * 7919) % 20000) as i32 - 10000) as i16;
+            pcm.extend_from_slice(&s.to_le_bytes());
+            pcm.extend_from_slice(&s.to_le_bytes());
+        }
+        write_fifo(&cblk, &pcm, 4800);
+        track_tx(&mut host, track.binder, TX_TRACK_START);
+        let frame_count = i64::from(sample_rate);
+        let record = create_record_with_tags(
+            &mut host,
+            8,
+            sample_rate,
+            channels as i32,
+            frame_count,
+            &format!("addr={address}"),
+        );
+        acquire_session(&mut host, record.session_id);
+        record_tx(&mut host, record.binder, TX_RECORD_START);
+        acos_parcel::registry::pop_calling_identity();
+        play_for(&mut host, 60);
+        let mut pcm = vec![0u8; sample_rate as usize / 1000 * 50 * channels * 2];
+        record.cblk.read_exact_at(&mut pcm, CBLK_HEADER_BYTES as u64).unwrap();
+        let status = reg.control(&mut host, MODULE_ID, "status", &json!({})).unwrap();
+        let expected_frames = sample_rate / 1000 * 10 * 6;
+        assert_eq!(status["microphone"]["records"][0]["frames_produced"], expected_frames);
+        pcm
+    }
+
+    #[test]
+    fn playback_capture_routes_playback_pcm_and_honours_allow_capture_policy() {
+        let all = capture_ring_pcm(crate::misc::ALLOW_CAPTURE_BY_ALL, false);
+        assert!(all.iter().any(|byte| *byte != 0), "ALL capture must route PCM");
+        let system = capture_ring_pcm(crate::misc::ALLOW_CAPTURE_BY_SYSTEM, false);
+        assert!(
+            system.iter().all(|byte| *byte == 0),
+            "SYSTEM policy must silence public projection capture"
+        );
+        let none = capture_ring_pcm(crate::misc::ALLOW_CAPTURE_BY_NONE, false);
+        assert!(
+            none.iter().all(|byte| *byte == 0),
+            "NONE policy must silence all capture"
+        );
+        let privileged_system = capture_ring_pcm(crate::misc::ALLOW_CAPTURE_BY_SYSTEM, true);
+        assert!(
+            privileged_system.iter().any(|byte| *byte != 0),
+            "privileged mixes ignore ALLOW_CAPTURE_BY_SYSTEM"
+        );
+        let privileged_none = capture_ring_pcm(crate::misc::ALLOW_CAPTURE_BY_NONE, true);
+        assert!(
+            privileged_none.iter().all(|byte| *byte == 0),
+            "ALLOW_CAPTURE_BY_NONE silences even privileged mixes"
+        );
     }
 }

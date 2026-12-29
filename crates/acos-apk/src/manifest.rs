@@ -30,6 +30,61 @@ pub const FLAG_EXTRACT_NATIVE_LIBS: i32 = 1 << 28;
 pub const FLAG_HARDWARE_ACCELERATED: i32 = 1 << 29;
 pub const PRIVATE_FLAG_ISOLATED_SPLIT_LOADING: i32 = 1 << 15;
 
+/// validateName package rule from `FrameworkParsingPackageUtils`.
+pub fn validate_package_name(name: &str) -> std::result::Result<(), String> {
+    if name == "android" {
+        return Ok(());
+    }
+    validate_manifest_name(name, true, true)
+}
+
+/// validateName split rule from `FrameworkParsingPackageUtils`.
+pub fn validate_split_name(name: &str) -> std::result::Result<(), String> {
+    validate_manifest_name(name, false, false)
+}
+
+fn validate_manifest_name(
+    name: &str,
+    require_separator: bool,
+    require_filename: bool,
+) -> std::result::Result<(), String> {
+    let mut has_separator = false;
+    let mut front = true;
+    for c in name.chars() {
+        if c.is_ascii_alphabetic() {
+            front = false;
+            continue;
+        }
+        if !front && (c.is_ascii_digit() || c == '_') {
+            continue;
+        }
+        if c == '.' {
+            has_separator = true;
+            front = true;
+            continue;
+        }
+        return Err(format!("bad character '{c}'"));
+    }
+    if require_filename {
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('\0')
+            || name.contains('/')
+        {
+            return Err("Invalid filename".to_string());
+        }
+        if name.encode_utf16().count() > 223 {
+            return Err("the length of the name is greater than 223".to_string());
+        }
+    }
+    if has_separator || !require_separator {
+        Ok(())
+    } else {
+        Err("must have at least one '.' separator".to_string())
+    }
+}
+
 /// `<uses-permission>`.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct UsesPermission {
@@ -407,6 +462,18 @@ pub struct Manifest {
     /// Every `<instrumentation>` of the package, in manifest order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub instrumentations: Vec<Instrumentation>,
+    /// `<queries><package android:name="..."/>` declarations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queries_packages: Vec<String>,
+    /// `<queries><intent>...</intent>` declarations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queries_intents: Vec<IntentFilter>,
+    /// `<queries><provider android:authorities="..."/>` declarations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queries_providers: Vec<String>,
+    /// `android:forceQueryable` on `<application>`.
+    #[serde(default)]
+    pub force_queryable: bool,
 }
 
 /// One `<instrumentation>` declaration (`ParsedInstrumentationUtils`).
@@ -572,6 +639,10 @@ impl Manifest {
         let mut permissions = Vec::new();
         let mut protected_broadcasts = Vec::new();
         let mut instrumentations = Vec::new();
+        let mut queries_packages = Vec::new();
+        let mut queries_intents = Vec::new();
+        let mut queries_providers = Vec::new();
+        let mut force_queryable = false;
         let mut application = ApplicationInfo::default();
         let mut supports_screens = SupportsScreens::default();
 
@@ -640,9 +711,34 @@ impl Manifest {
                         });
                     }
                 }
+                "queries" => {
+                    for q in &child.children {
+                        match q.name.as_str() {
+                            "package" => {
+                                if let Some(name) = attr_string(q, "name").filter(|n| !n.is_empty())
+                                {
+                                    queries_packages.push(name);
+                                }
+                            }
+                            "intent" => {
+                                queries_intents.push(parse_intent_filter(q, res));
+                            }
+                            "provider" => {
+                                if let Some(auths) = attr_string(q, "authorities") {
+                                    for a in auths.split(';').filter(|s| !s.is_empty()) {
+                                        queries_providers.push(a.to_string());
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 "supports-screens" => parse_supports_screens(child, &mut supports_screens),
                 "application" => {
                     application = parse_application(child, &package, res);
+                    force_queryable =
+                        bool_attr_resolved(child, "forceQueryable", res).unwrap_or(false);
                     for lib in child.children_named("uses-library") {
                         if let Some(name) = attr_string(lib, "name") {
                             let required = bool_attr_resolved(lib, "required", res)
@@ -707,6 +803,10 @@ impl Manifest {
             receivers,
             providers,
             instrumentations,
+            queries_packages,
+            queries_intents,
+            queries_providers,
+            force_queryable,
         })
     }
 
@@ -3065,5 +3165,34 @@ mod launcher_tests {
         let manifest = Manifest::parse(&dom).expect("manifest");
         assert_eq!(manifest.application.multi_arch, Some(true));
         assert_ne!(manifest.application_flags() & FLAG_MULTIARCH, 0);
+    }
+
+    #[test]
+    fn manifest_names_follow_android_validate_name_rules() {
+        for good in ["com.example.app", "com.example.app_2", "android"] {
+            assert!(validate_package_name(good).is_ok(), "{good}");
+        }
+        let long = "a".repeat(224);
+        for bad in [
+            "",
+            ".",
+            "..",
+            "nodot",
+            "1com.example",
+            "com.example-app",
+            "/home/x",
+            "../../../x",
+            "com.example/a",
+            "com.example\0x",
+            long.as_str(),
+        ] {
+            assert!(validate_package_name(bad).is_err(), "{bad:?}");
+        }
+        for good in ["", "feat", "config.arm64_v8a", "config.x86_64"] {
+            assert!(validate_split_name(good).is_ok(), "{good}");
+        }
+        for bad in ["../x", "a/b", "1feat", "feat-name", "feat x", "feat:1"] {
+            assert!(validate_split_name(bad).is_err(), "{bad:?}");
+        }
     }
 }

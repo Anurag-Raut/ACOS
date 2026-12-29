@@ -8552,6 +8552,11 @@ public final class LaunchMain {
                 + " finish_during_create=true");
         System.out.flush();
         releaseHostLaunchObservation();
+        if (System.getenv("ACOSLAUNCH_LIVE_PROBE") != null) {
+            startLiveProbe(null);
+            System.out.println("ACOSLAUNCH MARK live-probe-started");
+            System.out.flush();
+        }
     }
 
     /**
@@ -8695,6 +8700,7 @@ public final class LaunchMain {
                 // LoadedApk.createOrUpdateClassLoaderLocked -> libnativeloader
                 // (the APK's class loader namespace).
                 "register_com_android_internal_os_ClassLoaderFactory",
+                "register_com_android_internal_content_NativeLibraryHelper",
                 "register_android_util_Log",
                 "register_android_util_EventLog",
                 "register_android_util_jar_StrictJarFile",
@@ -8934,6 +8940,7 @@ public final class LaunchMain {
             for (String n : new String[] {
                     "register_android_opengl_jni_EGL14",
                     "register_android_opengl_jni_EGL15",
+                    "register_android_opengl_jni_EGLExt",
                     "register_android_opengl_jni_GLES20",
                     "register_com_google_android_gles_jni_EGLImpl",
                     "register_com_google_android_gles_jni_GLImpl"}) {

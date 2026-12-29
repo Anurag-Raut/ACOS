@@ -236,6 +236,7 @@ pub struct ProcessConn {
     served: bool,
     /// The verified app uid bound by the launcher authority, when present.
     verified_uid: Option<u32>,
+    guest_pid: u32,
     launch: LaunchState,
 }
 
@@ -249,8 +250,14 @@ impl ProcessConn {
             pid: 0,
             served: false,
             verified_uid: None,
+            guest_pid: 0,
             launch: LaunchState::default(),
         }
+    }
+
+    fn set_pid(&mut self, pid: i32) {
+        self.pid = pid;
+        self.guest_pid = guest_namespace_pid(pid).unwrap_or(0);
     }
 
     /// Driver wire handle -> service name registered with `addService`.
@@ -1032,7 +1039,7 @@ impl Peer {
                         conn.name = resolved_name.clone();
                     }
                     if pid != 0 {
-                        conn.pid = pid;
+                        conn.set_pid(pid);
                     }
                     if let Some(auth) = &auth {
                         conn.verified_uid = Some(auth.uid);
@@ -1048,7 +1055,7 @@ impl Peer {
                     "acos-binder-peer: process tag {tag} connected ({resolved_name}, host pid {pid})"
                 );
                 let mut conn = ProcessConn::new(tag, resolved_name.clone());
-                conn.pid = pid;
+                conn.set_pid(pid);
                 if let Some(auth) = &auth {
                     conn.verified_uid = Some(auth.uid);
                 }
@@ -1074,7 +1081,7 @@ impl Peer {
             return;
         }
         if let Some(conn) = self.conns.get_mut(tag as usize).and_then(Option::as_mut) {
-            conn.pid = pid;
+            conn.set_pid(pid);
             let package = conn.name.clone();
             self.record_process_started(tag, &package, pid);
         }
@@ -1429,6 +1436,8 @@ impl Peer {
                 if frame.target & NODE_TAG != 0 {
                     self.host
                         .guest_released_node(BinderId(frame.target & !NODE_TAG));
+                } else if frame.target & FOREIGN_FLAG != 0 {
+                    self.release_foreign_holder(frame.target, tag);
                 } else {
                     let record = UnsupportedRecord {
                         descriptor: "<unref>".into(),
@@ -1783,7 +1792,11 @@ impl Peer {
         let delivered_pid = if frame.sender_pid != 0 {
             frame.sender_pid
         } else {
-            caller_pid.max(0) as u32
+            match self.process(tag) {
+                Some(conn) if conn.guest_pid != 0 => conn.guest_pid,
+                Some(conn) if conn.pid > 0 => caller_pid.max(0) as u32,
+                _ => guest_namespace_pid(caller_pid).unwrap_or_else(|| caller_pid.max(0) as u32),
+            }
         };
         let base = Frame {
             ty: F_TXN,
@@ -3756,6 +3769,22 @@ pub fn host_binder_kind(id: BinderId) -> BinderKind {
     } else {
         BinderKind::Local
     }
+}
+
+fn guest_namespace_pid(host_pid: i32) -> Option<u32> {
+    if host_pid <= 0 {
+        return None;
+    }
+    let status = std::fs::read_to_string(format!("/proc/{host_pid}/status")).ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("NSpid:") {
+            let mut cols = rest.split_whitespace();
+            let first = cols.next()?;
+            let last = cols.last().unwrap_or(first);
+            return last.parse::<u32>().ok().filter(|&p| p > 0);
+        }
+    }
+    None
 }
 
 /// What an idle wait produced.

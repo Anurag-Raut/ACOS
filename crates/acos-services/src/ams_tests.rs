@@ -4491,6 +4491,7 @@
                     excluded_permissions: &[],
                     app_op: None,
                     result_extras: Some(&initial),
+                    allowed_uids: None,
                 },
             )
             .expect("ordered broadcast");
@@ -5456,6 +5457,7 @@
                         excluded_permissions: &[],
                         app_op: None,
                         result_extras: Some(&initial),
+                        allowed_uids: None,
                     },
                 )
                 .expect("chain ordered"),

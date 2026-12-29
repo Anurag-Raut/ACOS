@@ -1,0 +1,70 @@
+version: 1
+name: package-installer-split
+app: fixtures/build/apps/pkg-installer-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+animations: off
+services:
+  - id: system.permissions
+    profile: real
+  - id: system.settings
+    profile: real
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets: {memory_mib: 1536, wall_ms: 240000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.pkginstallerprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {exact: "Install Split"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Install Split"}}
+  - wait_for:
+      selector: {text: {contains: "allowed to install unknown apps"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Settings"}}
+  - wait_for:
+      selector: {id: settings_unknown_sources_switch}
+      timeout_ms: 20000
+  - tap:
+      selector: {id: settings_unknown_sources_switch}
+  - wait_for:
+      selector: {text: {exact: "Install"}}
+      timeout_ms: 15000
+  - tap:
+      selector: {text: {exact: "Install"}}
+  - wait_for:
+      selector: {text: {contains: "INSTALL_STATUS=0"}}
+      timeout_ms: 30000
+  - assert_log:
+      tag: PkgProbe
+      ordered: false
+      patterns:
+        - "CALLBACK finished:1:true"
+        - "RESULT action=dev.acos.fixtures.pkginstallerprobe.INSTALL_RESULT status=0 legacy=1 sid=1 pkg=dev.acos.fixtures.pkgtarget msg=INSTALL_SUCCEEDED"
+      timeout_ms: 5000
+  - tap:
+      selector: {text: {exact: "Check State"}}
+  - wait_for:
+      selector: {text: {contains: "STATE canInstall=true target=INSTALLED code=3"}}
+      timeout_ms: 10000
+  - assert_text:
+      selector: {text: {contains: "STATE canInstall=true target=INSTALLED code=3"}}
+      text: {contains: "STATE canInstall=true target=INSTALLED code=3 ver=3.0-split installer=dev.acos.fixtures.pkginstallerprobe"}
+  - tap:
+      selector: {text: {exact: "Start Target"}}
+  - wait_for:
+      selector: {text: {contains: "PKGTARGET pkg=dev.acos.fixtures.pkgtarget"}}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {text: {contains: "PKGTARGET pkg=dev.acos.fixtures.pkgtarget"}}
+      text: {exact: "PKGTARGET pkg=dev.acos.fixtures.pkgtarget code=3 ver=3.0-split installer=dev.acos.fixtures.pkginstallerprobe splits=feat marker=SPLIT_FEAT_LOADED"}

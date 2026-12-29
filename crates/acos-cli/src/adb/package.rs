@@ -111,10 +111,22 @@ impl Device {
         }
         let opened = acos_services::apk_facts::open_shared(apk)?;
         let mut manifest = opened.manifest().map_err(|e| e.to_string())?;
+        acos_apk::validate_package_name(&manifest.package)
+            .map_err(|e| format!("Invalid manifest package: {e}"))?;
+        if let Some(split) = manifest.split.as_deref() {
+            acos_apk::validate_split_name(split)
+                .map_err(|e| format!("Invalid manifest split: {e}"))?;
+        }
         let mut splits = Vec::with_capacity(split_paths.len());
         for split_path in split_paths {
             let split_opened = acos_services::apk_facts::open_shared(split_path)?;
             let split_manifest = split_opened.manifest().map_err(|e| e.to_string())?;
+            acos_apk::validate_package_name(&split_manifest.package)
+                .map_err(|e| format!("Invalid manifest package: {e}"))?;
+            if let Some(split) = split_manifest.split.as_deref() {
+                acos_apk::validate_split_name(split)
+                    .map_err(|e| format!("Invalid manifest split: {e}"))?;
+            }
             let split_name = split_manifest
                 .split
                 .clone()
@@ -759,6 +771,14 @@ fn commit_install_set(
         let manifest = apk
             .manifest()
             .map_err(|e| format!("INSTALL_PARSE_FAILED_MANIFEST_MALFORMED: {e}"))?;
+        acos_apk::validate_package_name(&manifest.package).map_err(|e| {
+            format!("INSTALL_PARSE_FAILED_BAD_PACKAGE_NAME: Invalid manifest package: {e}")
+        })?;
+        if let Some(split) = manifest.split.as_deref() {
+            acos_apk::validate_split_name(split).map_err(|e| {
+                format!("INSTALL_PARSE_FAILED_BAD_PACKAGE_NAME: Invalid manifest split: {e}")
+            })?;
+        }
         opened.push((path.clone(), apk, manifest));
     }
     let refs: Vec<(PathBuf, &acos_apk::Apk, Manifest)> = opened
@@ -776,8 +796,6 @@ fn commit_install_set(
     let base_apk = &opened[base_idx].1;
     let mut manifest = opened[base_idx].2.clone();
     let name = manifest.package.clone();
-    acos_art::session_data::validate_package_name(&name)
-        .map_err(|e| format!("INSTALL_PARSE_FAILED_MANIFEST_MALFORMED: {e}"))?;
     let dom = base_apk
         .manifest_dom()
         .map_err(|e| format!("INSTALL_PARSE_FAILED_MANIFEST_MALFORMED: {e}"))?;

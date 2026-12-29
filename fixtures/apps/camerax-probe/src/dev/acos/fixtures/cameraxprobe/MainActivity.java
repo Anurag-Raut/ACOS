@@ -28,11 +28,21 @@ import androidx.camera.core.Preview;
 import androidx.camera.core.resolutionselector.ResolutionSelector;
 import androidx.camera.core.resolutionselector.ResolutionStrategy;
 import androidx.camera.lifecycle.ProcessCameraProvider;
+import androidx.camera.video.FallbackStrategy;
+import androidx.camera.video.FileOutputOptions;
+import androidx.camera.video.PendingRecording;
+import androidx.camera.video.Quality;
+import androidx.camera.video.QualitySelector;
+import androidx.camera.video.Recorder;
+import androidx.camera.video.Recording;
+import androidx.camera.video.VideoCapture;
+import androidx.camera.video.VideoRecordEvent;
 import androidx.camera.view.PreviewView;
 import androidx.core.content.ContextCompat;
 
 import com.google.common.util.concurrent.ListenableFuture;
 
+import java.io.File;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
@@ -58,6 +68,7 @@ public class MainActivity extends AppCompatActivity {
     private ImageAnalysis imageAnalysis;
     private ImageCapture imageCapture;
     private Preview previewUseCase;
+    private Recording videoRecording;
 
     private final AtomicInteger analysisCount = new AtomicInteger(0);
     private final List<Long> analysisTimestamps = new ArrayList<>();
@@ -89,6 +100,9 @@ public class MainActivity extends AppCompatActivity {
         root.addView(buttonRow(
                 button("Capture", v -> runImageCapture()),
                 button("Unbind", v -> unbindAll())));
+        root.addView(buttonRow(
+                button("Record", v -> runVideoRecord()),
+                button("Unbind Video", v -> unbindAll())));
 
         status = new TextView(this);
         status.setId(R.id.status);
@@ -368,6 +382,85 @@ public class MainActivity extends AppCompatActivity {
         } catch (Throwable t) {
             Log.e(TAG, "CAPTURE throw", t);
             log("CAPTURE error=" + rootCauseString(t));
+        }
+    }
+
+    private void runVideoRecord() {
+        try {
+            ListenableFuture<ProcessCameraProvider> future =
+                    ProcessCameraProvider.getInstance(this);
+            future.addListener(() -> {
+                try {
+                    cameraProvider = future.get();
+                    cameraProvider.unbindAll();
+                    File out = new File(getFilesDir(), "camerax-video.mp4");
+                    if (out.exists()) out.delete();
+                    Recorder recorder = new Recorder.Builder()
+                            .setQualitySelector(QualitySelector.from(
+                                    Quality.SD,
+                                    FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)))
+                            .build();
+                    VideoCapture<Recorder> videoCapture = VideoCapture.withOutput(recorder);
+                    cameraProvider.bindToLifecycle(
+                            this, CameraSelector.DEFAULT_BACK_CAMERA, videoCapture);
+                    log("RECORD bound");
+                    FileOutputOptions options = new FileOutputOptions.Builder(out).build();
+                    PendingRecording pending =
+                            videoCapture.getOutput().prepareRecording(this, options);
+                    videoRecording = pending.start(cameraExecutor, event -> {
+                        if (event instanceof VideoRecordEvent.Start) {
+                            log("RECORD start");
+                        } else if (event instanceof VideoRecordEvent.Finalize) {
+                            VideoRecordEvent.Finalize fin = (VideoRecordEvent.Finalize) event;
+                            String cause = fin.getCause() != null
+                                    ? rootCauseString(fin.getCause()) : "none";
+                            log("RECORD finalize err=" + fin.getError()
+                                    + " bytes=" + out.length() + " cause=" + cause);
+                            if (fin.getError() == VideoRecordEvent.Finalize.ERROR_NONE) {
+                                log("RECORD ok bytes=" + out.length());
+                                int[] expectedFirst = {
+                                        MpCheck.rgb(255, 0, 255),
+                                        MpCheck.rgb(0, 255, 0),
+                                        MpCheck.rgb(255, 0, 255),
+                                        MpCheck.rgb(0, 255, 0),
+                                        MpCheck.rgb(255, 0, 255),
+                                };
+                                int[] expectedLast = {
+                                        MpCheck.rgb(255, 255, 255),
+                                        MpCheck.rgb(255, 0, 0),
+                                        MpCheck.rgb(0, 255, 0),
+                                        MpCheck.rgb(0, 0, 255),
+                                        MpCheck.rgb(255, 255, 0),
+                                };
+                                MpCheck.probeVideo(TAG, out, "record",
+                                        new int[][] {
+                                                {512, 1024},
+                                                {160, 256},
+                                                {864, 256},
+                                                {160, 1792},
+                                                {864, 1792},
+                                        },
+                                        expectedFirst, expectedLast, 60);
+                                log("RECORD done bytes=" + out.length());
+                            } else {
+                                log("RECORD error=Finalize(" + fin.getError() + ")");
+                            }
+                        }
+                    });
+                    new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                        try {
+                            if (videoRecording != null) videoRecording.stop();
+                        } catch (Throwable ignored) {
+                        }
+                    }, 2500);
+                } catch (Throwable t) {
+                    Log.e(TAG, "RECORD failed", t);
+                    log("RECORD error=" + rootCauseString(t));
+                }
+            }, ContextCompat.getMainExecutor(this));
+        } catch (Throwable t) {
+            Log.e(TAG, "RECORD failed", t);
+            log("RECORD error=" + rootCauseString(t));
         }
     }
 

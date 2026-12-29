@@ -3177,13 +3177,33 @@ impl AtmsState {
             return INVALID_UID;
         };
         let record = &self.activities[index];
-        let internal = crate::permissions::app_id(caller_uid) == crate::permissions::SYSTEM_UID;
+        let internal = crate::permissions::app_id(caller_uid) == crate::permissions::SYSTEM_UID
+            || self.ams.pms.as_ref().is_some_and(|pms| {
+                pms.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .has_uid_permission(caller_uid, "android.permission.INSTALL_PACKAGES")
+            });
         let own = u32::try_from(record.launched_from_uid).ok() == Some(caller_uid);
         if internal || record.share_identity || own {
             record.launched_from_uid
         } else {
             INVALID_UID
         }
+    }
+
+    /// Resolve `IActivityClientController.getLaunchedFromPackage(IBinder token)`.
+    pub fn get_launched_from_package(&mut self, token: u64, caller_uid: u32) -> Option<String> {
+        let uid = self.get_launched_from_uid(token, caller_uid);
+        if uid == INVALID_UID {
+            return None;
+        }
+        self.ams.pms.as_ref().and_then(|pms| {
+            pms.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .packages_for_uid(uid)
+                .into_iter()
+                .next()
+        })
     }
 
     /// Report `activityResumed`.
@@ -6060,6 +6080,35 @@ impl AtmsState {
             .filter(|package| !package.is_empty())
     }
 
+    /// The calling activity `(package, class)` for `IActivityClientController.getCallingActivity`.
+    #[must_use]
+    pub fn calling_activity(
+        &self,
+        token: u64,
+        caller_uid: u32,
+        caller_pid: i32,
+    ) -> Option<(String, String)> {
+        if token == 0 || !self.token_accessible(token, caller_uid, caller_pid) {
+            return None;
+        }
+        let record = self.activities.iter().find(|a| a.token == token)?;
+        if record.finished || record.lifecycle == ActivityLifecycle::Destroyed {
+            return None;
+        }
+        let result_to = record.result_to;
+        if result_to == 0 || result_to == token {
+            return None;
+        }
+        let caller = self.activities.iter().find(|a| a.token == result_to)?;
+        if caller.finished || caller.lifecycle == ActivityLifecycle::Destroyed {
+            return None;
+        }
+        let package = self
+            .activity_package(result_to)
+            .filter(|package| !package.is_empty())?;
+        Some((package, caller.activity.clone()))
+    }
+
     fn token_accessible(&self, token: u64, caller_uid: u32, caller_pid: i32) -> bool {
         if caller_uid == 0
             || caller_uid == acos_parcel::UNAUTHENTICATED_UID
@@ -8472,6 +8521,39 @@ impl AtmsService {
         if let Some(entry) = state.guest_providers.get(authority) {
             return Some(guest_provider_holder_parcelable(entry));
         }
+        if let Some(published) = state
+            .ams
+            .get_content_provider(authority)
+            .filter(|record| record.binder != 0)
+        {
+            let app = crate::pms::AppInfo::hello_views_fallback(std::path::Path::new(&format!(
+                "{}.apk",
+                published.package
+            )));
+            let provider_info = crate::pms::ProviderInfo {
+                name: published.class.clone(),
+                package_name: published.package.clone(),
+                authority: published.authority.clone(),
+                process_name: published.package.clone(),
+                read_permission: String::new(),
+                write_permission: String::new(),
+                exported: true,
+                grant_uri_permissions: true,
+                init_order: published.init_order,
+                meta_data: Vec::new(),
+            }
+            .to_parcelable(&app);
+            return Some(Parcelable::ordered(
+                "android.app.ContentProviderHolder",
+                vec![
+                    Value::Parcelable(provider_info),
+                    Value::Binder(Some(acos_parcel::BinderId(published.binder))),
+                    Value::Binder(None),
+                    Value::Int(1),
+                    Value::Int(i32::from(caller == published.package)),
+                ],
+            ));
+        }
         let declared = state.ams.manifests.resolve_provider(authority)?;
         let caller_tag = process_tag_of(caller_thread);
         let caller_process = state
@@ -10584,6 +10666,22 @@ impl AtmsService {
                 );
                 vec![Value::Str(package)]
             }
+            (AtmsInterface::ClientController, "getCallingActivity") => {
+                let token = binder_u64(args.first());
+                let component = state.calling_activity(
+                    token,
+                    acos_parcel::calling_uid(),
+                    acos_parcel::calling_pid(),
+                );
+                let parcelable = match component {
+                    Some((package, class)) => Parcelable::ordered(
+                        "android.content.ComponentName",
+                        vec![Value::Str(Some(package)), Value::Str(Some(class))],
+                    ),
+                    None => Parcelable::Null,
+                };
+                vec![Value::TypedObject(parcelable)]
+            }
             (AtmsInterface::ClientController, "setRequestedOrientation") => {
                 let token = binder_u64(args.first());
                 let requested = args
@@ -10602,6 +10700,12 @@ impl AtmsService {
                 let token = binder_u64(args.first());
                 vec![Value::Int(
                     state.get_launched_from_uid(token, acos_parcel::calling_uid()),
+                )]
+            }
+            (AtmsInterface::ClientController, "getLaunchedFromPackage") => {
+                let token = binder_u64(args.first());
+                vec![Value::Str(
+                    state.get_launched_from_package(token, acos_parcel::calling_uid()),
                 )]
             }
             (AtmsInterface::ClientController, "setShowWhenLocked") => {
@@ -11193,6 +11297,12 @@ impl AtmsService {
                 } else {
                     None
                 };
+                let before_launch_tokens: Vec<u64> = state
+                    .ams
+                    .pending_launches
+                    .iter()
+                    .map(|l| l.token)
+                    .collect();
                 let result = if invalid_result_sender {
                     Some(CallResult {
                         reply: vec![Value::Binder(None)],
@@ -11225,6 +11335,33 @@ impl AtmsService {
                         method: method.name.clone(),
                     });
                 };
+                let new_grant_launches: Vec<(String, String, i32)> = state
+                    .ams
+                    .pending_launches
+                    .iter()
+                    .filter(|l| !before_launch_tokens.contains(&l.token))
+                    .filter_map(|l| {
+                        let mode = l.intent.flags & 0x3;
+                        let uri = l.intent.data.as_deref()?;
+                        (mode != 0 && uri.starts_with("content://"))
+                            .then(|| (l.package.clone(), uri.to_string(), mode))
+                    })
+                    .collect();
+                for (pkg, uri, mode) in new_grant_launches {
+                    let target_known = state
+                        .runtime_permissions
+                        .as_ref()
+                        .and_then(|store| store.lock().ok()?.uid_for_package(&pkg))
+                        .is_some();
+                    if target_known {
+                        if let Some(store) = state.uri_grants.as_ref() {
+                            store
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .grant(uri, pkg, String::new(), 0, mode);
+                        }
+                    }
+                }
                 if let Some((Some(old_token), before)) = auto_pip_start {
                     if result.reply.first().and_then(Value::as_int)
                         == Some(crate::ams::START_SUCCESS)

@@ -31,8 +31,11 @@
 //!   reject unsupported chains and untrusted skip requests, and resolve both
 //!   proxy and proxied grant modes. Allowed starts track both actors and are
 //!   removed by a matching finish; a rejected start tracks neither actor.
-//!   `set*`/watching/history calls stay rejected with
-//!   [`ServiceError::UnsupportedAndroidApi`]; no callback is delivered.
+//! * `IAppOpsService.startWatchingMode` / `startWatchingModeWithFlags` /
+//!   `stopWatchingMode` keep strong references to the callback binders, and
+//!   `setMode`/`setUidMode` deliver `IAppOpsCallback.opChanged` to matching
+//!   watchers. History and active-watching calls stay rejected with
+//!   [`ServiceError::UnsupportedAndroidApi`].
 //! * `IPermissionManager.getPermissionFlags` → 0, `shouldShowRequestPermission-
 //!   Rationale` → false, and the runtime-permission mutators are **recorded**
 //!   no-ops (they would change system state on Android, so they are reported as
@@ -53,9 +56,10 @@ use std::sync::{Arc, Mutex};
 
 use acos_aidl::MethodInfo;
 use acos_parcel::binder::BinderId;
+use acos_parcel::Parcel;
 
 use crate::error::{Result, ServiceError};
-use crate::host::{CallResult, ServiceObject};
+use crate::host::{CallResult, PendingDelivery, ServiceObject};
 use crate::value::Value;
 
 const OP_LEGACY_STORAGE: i32 = 87;
@@ -912,6 +916,18 @@ impl AppOpsState {
     fn legacy_granted(&self, permission: &str) -> bool {
         self.granted_permissions.iter().any(|p| p == permission)
     }
+
+    /// Resolve the effective `AppOpsManager.MODE_*` for `(code, uid, package)`.
+    #[must_use]
+    pub fn op_mode(
+        &self,
+        code: i32,
+        uid: i32,
+        package: &str,
+        store: Option<&crate::permissions::PermissionStore>,
+    ) -> i32 {
+        mode_for_with_state(self, code, uid, package, store)
+    }
 }
 
 fn mode_for_with_state(
@@ -1077,17 +1093,33 @@ fn ops_filter_permits(ops: Option<&[i32]>, code: i32) -> bool {
     ops.map_or(true, |ops| ops.contains(&code))
 }
 
+struct AppOpsWatcher {
+    binder: BinderId,
+    op: i32,
+    package: Option<String>,
+    pid: i32,
+}
+
 /// `IAppOpsService` handler.
 pub struct AppOpsService {
     state: Arc<Mutex<AppOpsState>>,
     store: Option<Arc<Mutex<crate::permissions::PermissionStore>>>,
+    watchers: Vec<AppOpsWatcher>,
+    retained: Vec<BinderId>,
+    released: Vec<BinderId>,
 }
 
 impl AppOpsService {
     /// Wrap shared state without a session permission table.
     #[must_use]
     pub fn new(state: Arc<Mutex<AppOpsState>>) -> Self {
-        Self { state, store: None }
+        Self {
+            state,
+            store: None,
+            watchers: Vec::new(),
+            retained: Vec::new(),
+            released: Vec::new(),
+        }
     }
 
     /// Wrap shared state with the session's live permission table.
@@ -1099,6 +1131,9 @@ impl AppOpsService {
         Self {
             state,
             store: Some(store),
+            watchers: Vec::new(),
+            retained: Vec::new(),
+            released: Vec::new(),
         }
     }
 
@@ -1258,11 +1293,54 @@ fn package_valid_for_uid(
     store.package_belongs_to_uid(uid, package)
 }
 
+impl AppOpsService {
+    fn app_op_changed(
+        &self,
+        code: i32,
+        affected_uid: i32,
+        package: &str,
+    ) -> Vec<PendingDelivery> {
+        let switch = Self::effective_switch(code);
+        let mut out = Vec::new();
+        for watcher in &self.watchers {
+            if watcher.op != -1 && watcher.op != code && watcher.op != switch {
+                continue;
+            }
+            if watcher
+                .package
+                .as_deref()
+                .is_some_and(|watched| watched != package)
+            {
+                continue;
+            }
+            let mut data = Parcel::new();
+            if data
+                .write_interface_token("com.android.internal.app.IAppOpsCallback")
+                .is_err()
+            {
+                continue;
+            }
+            data.write_int32(watcher.op.max(code));
+            let _ = data.write_int32(affected_uid);
+            let _ = data.write_string16(package);
+            out.push(PendingDelivery {
+                target: watcher.binder,
+                interface: "com.android.internal.app.IAppOpsCallback".to_string(),
+                code: 1,
+                method: "opChanged".to_string(),
+                data,
+            });
+        }
+        out
+    }
+}
+
 impl ServiceObject for AppOpsService {
     fn call(&mut self, interface: &str, method: &MethodInfo, args: &[Value]) -> Result<CallResult> {
         if interface != "com.android.internal.app.IAppOpsService" {
             return Err(unsupported(interface, method));
         }
+        let mut deliveries = Vec::new();
         let reply = match method.name.as_str() {
             "checkOperation" | "checkOperationRaw" => {
                 let code = int_arg(args, 0);
@@ -1866,6 +1944,63 @@ impl ServiceObject for AppOpsService {
                     vec![Value::List(Some(groups))]
                 }
             }
+            "startWatchingMode" | "startWatchingModeWithFlags" => {
+                let op = int_arg(args, 0);
+                if op != -1 {
+                    check_operation_range(op)?;
+                }
+                let package = args.get(1).and_then(Value::as_str).map(str::to_string);
+                let flags = if method.name == "startWatchingModeWithFlags" {
+                    int_arg(args, 2)
+                } else {
+                    0
+                };
+                let callback_index = if method.name == "startWatchingModeWithFlags" {
+                    3
+                } else {
+                    2
+                };
+                let callback = args.get(callback_index).and_then(Value::as_binder);
+                if let Some(binder) = callback {
+                    let watch_op = if op == -1 {
+                        -1
+                    } else if (flags & 2) != 0 {
+                        Self::effective_switch(op)
+                    } else {
+                        op
+                    };
+                    let pid = acos_parcel::calling_pid();
+                    let existing = self
+                        .watchers
+                        .iter()
+                        .position(|watcher| watcher.binder == binder);
+                    if let Some(index) = existing {
+                        self.watchers.remove(index);
+                    } else {
+                        self.retained.push(binder);
+                    }
+                    self.watchers.push(AppOpsWatcher {
+                        binder,
+                        op: watch_op,
+                        package,
+                        pid,
+                    });
+                }
+                Vec::new()
+            }
+            "stopWatchingMode" => {
+                if let Some(binder) = args.first().and_then(Value::as_binder) {
+                    if let Some(index) = self
+                        .watchers
+                        .iter()
+                        .position(|watcher| watcher.binder == binder)
+                    {
+                        self.watchers.remove(index);
+                        self.released.push(binder);
+                    }
+                }
+                Vec::new()
+            }
             "setMode" | "setUidMode" => {
                 let code = int_arg(args, 0);
                 let uid = int_arg(args, 1);
@@ -1953,7 +2088,10 @@ impl ServiceObject for AppOpsService {
                     }
                     state
                         .mode_changes
-                        .push((code, uid, mode, package_for_record));
+                        .push((code, uid, mode, package_for_record.clone()));
+                }
+                if !package_for_record.is_empty() {
+                    deliveries = self.app_op_changed(code, uid, &package_for_record);
                 }
                 Vec::new()
             }
@@ -2025,10 +2163,31 @@ impl ServiceObject for AppOpsService {
             }
             _ => return Err(unsupported(interface, method)),
         };
-        Ok(CallResult {
-            reply,
-            deliveries: Vec::new(),
-        })
+        Ok(CallResult { reply, deliveries })
+    }
+
+    fn drain_retained(&mut self) -> Vec<BinderId> {
+        std::mem::take(&mut self.retained)
+    }
+
+    fn drain_released(&mut self) -> Vec<BinderId> {
+        std::mem::take(&mut self.released)
+    }
+
+    fn release_all_refs(&mut self) -> Vec<BinderId> {
+        self.retained.clear();
+        std::mem::take(&mut self.watchers)
+            .into_iter()
+            .map(|watcher| watcher.binder)
+            .collect()
+    }
+
+    fn process_died(&mut self, pid: i32) -> Vec<BinderId> {
+        let (dead, live): (Vec<_>, Vec<_>) = std::mem::take(&mut self.watchers)
+            .into_iter()
+            .partition(|watcher| watcher.pid == pid);
+        self.watchers = live;
+        dead.into_iter().map(|watcher| watcher.binder).collect()
     }
 }
 
@@ -2198,7 +2357,9 @@ impl ServiceObject for PermissionService {
                 }
                 Vec::new()
             }
-            "getAllowlistedRestrictedPermissions" => vec![Value::List(Some(Vec::new()))],
+            "getAllowlistedRestrictedPermissions" | "getSplitPermissions" => {
+                vec![Value::List(Some(Vec::new()))]
+            }
             "getAutoRevokeExemptionRequestedPackages"
             | "getAutoRevokeExemptionGrantedPackages"
             | "getEnabledNotificationListenerPackages" => vec![Value::List(Some(Vec::new()))],
@@ -2371,7 +2532,18 @@ impl ServiceObject for UserService {
             "getUserRestrictions" | "getApplicationRestrictions" => {
                 vec![Value::Bundle(None)]
             }
-            "hasUserRestriction" | "hasBaseUserRestriction" => vec![Value::Bool(false)],
+            "hasUserRestriction" | "hasBaseUserRestriction" | "hasUserRestrictionForUser" => {
+                vec![Value::Bool(false)]
+            }
+            "getUserRestrictionSource" => vec![Value::Int(0)],
+            "getUserRestrictionSources" => vec![Value::List(Some(Vec::new()))],
+            "isUserOfType" => {
+                let user = int_arg(args, 0);
+                let user_type = str_arg(args, 1);
+                vec![Value::Bool(
+                    user == state.user_id && user_type == "android.os.usertype.full.SYSTEM",
+                )]
+            }
             "getUserSerialNumber" | "getUserHandle" | "getCredentialOwnerProfile" => {
                 vec![Value::Int(state.user_id)]
             }

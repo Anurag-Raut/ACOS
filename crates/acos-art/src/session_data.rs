@@ -66,21 +66,12 @@ pub fn keystore_vault_root_for(app_data: &Path) -> PathBuf {
 }
 
 pub fn validate_package_name(package: &str) -> io::Result<()> {
-    if package.is_empty()
-        || package.len() > 255
-        || package.starts_with('.')
-        || package == "."
-        || package == ".."
-        || !package
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        return Err(io::Error::new(
+    acos_apk::validate_package_name(package).map_err(|message| {
+        io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("invalid package name {package:?}"),
-        ));
-    }
-    Ok(())
+            format!("invalid package name {package:?}: {message}"),
+        )
+    })
 }
 
 pub fn remove_session_path(path: &Path) -> io::Result<()> {

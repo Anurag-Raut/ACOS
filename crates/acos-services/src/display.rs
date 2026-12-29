@@ -219,10 +219,10 @@ pub fn display_override() -> Option<DisplayOverride> {
 }
 
 use acos_aidl::MethodInfo;
-use acos_parcel::BinderId;
+use acos_parcel::{BinderId, Parcel};
 
 use crate::error::{Result, ServiceError};
-use crate::host::{CallResult, ServiceObject};
+use crate::host::{CallResult, PendingDelivery, ServiceObject, UnsupportedNote};
 use crate::parcelable;
 use crate::value::{Parcelable, Value};
 
@@ -863,6 +863,7 @@ pub struct DisplayState {
     pub virtual_display_callbacks: BTreeMap<u64, i32>,
     /// Next virtual display id.
     pub next_virtual_display_id: i32,
+    pending_deliveries: Vec<PendingDelivery>,
     /// `IDisplayManager.setRefreshRateSwitchingType` value.
     pub refresh_rate_switching_type: i32,
     /// User preferred display mode of the default display.
@@ -883,11 +884,31 @@ impl DisplayState {
             virtual_displays: BTreeMap::new(),
             virtual_display_callbacks: BTreeMap::new(),
             next_virtual_display_id: 2,
+            pending_deliveries: Vec::new(),
             refresh_rate_switching_type: 1,
             user_preferred_mode: None,
             system_preferred_mode: None,
             always_respect_app_requested_mode: false,
         }
+    }
+
+    fn queue_virtual_display_callback(&mut self, callback: u64, code: u32, method: &str) {
+        if callback == 0 {
+            return;
+        }
+        let mut data = Parcel::new();
+        let _ = data.write_interface_token("android.hardware.display.IVirtualDisplayCallback");
+        self.pending_deliveries.push(PendingDelivery {
+            target: BinderId(callback),
+            interface: "android.hardware.display.IVirtualDisplayCallback".to_string(),
+            code,
+            method: method.to_string(),
+            data,
+        });
+    }
+
+    fn take_pending_deliveries(&mut self) -> Vec<PendingDelivery> {
+        std::mem::take(&mut self.pending_deliveries)
     }
 
     fn display_info(&self, id: i32) -> Option<&DisplayInfo> {
@@ -925,6 +946,7 @@ fn parse_surface(value: Option<&Value>) -> Option<(String, Option<u64>)> {
 pub struct DisplayService {
     state: Arc<Mutex<DisplayState>>,
     projection: Option<Arc<crate::projection::ProjectionState>>,
+    unsupported_notes: Vec<UnsupportedNote>,
     permissions: Option<Arc<Mutex<crate::permissions::PermissionStore>>>,
 }
 
@@ -935,6 +957,7 @@ impl DisplayService {
         Self {
             state,
             projection: None,
+            unsupported_notes: Vec::new(),
             permissions: None,
         }
     }
@@ -958,6 +981,7 @@ impl DisplayService {
         Self {
             state,
             projection: Some(projection),
+            unsupported_notes: Vec::new(),
             permissions: None,
         }
     }
@@ -1180,7 +1204,7 @@ impl ServiceObject for DisplayService {
                         match projection.start_capture(
                             token, callback, id, width, height, surface,
                         ) {
-                            Ok(()) => {
+                            Ok(has_sink) => {
                                 state.next_virtual_display_id += 1;
                                 let info = DisplayInfo::virtual_display(
                                     id,
@@ -1193,6 +1217,14 @@ impl ServiceObject for DisplayService {
                                 );
                                 state.virtual_displays.insert(id, info);
                                 state.virtual_display_callbacks.insert(callback.0, id);
+                                if !has_sink {
+                                    self.unsupported_notes.push(UnsupportedNote {
+                                        interface: interface.to_string(),
+                                        code: method.code,
+                                        method: method.name.clone(),
+                                        message: "virtual display capture has no frame sink; frames are not delivered to the app Surface".to_string(),
+                                    });
+                                }
                                 vec![Value::Int(id)]
                             }
                             Err(crate::projection::CaptureStartError::Denied) => {
@@ -1287,6 +1319,7 @@ impl ServiceObject for DisplayService {
                         if let Some(projection) = self.projection.as_ref() {
                             projection.release_capture(id);
                         }
+                        state.queue_virtual_display_callback(cb.0, 3, "onStopped");
                     }
                 }
                 Vec::new()
@@ -1295,9 +1328,22 @@ impl ServiceObject for DisplayService {
                 if let Some(cb) = args.first().and_then(Value::as_binder) {
                     if let Some(id) = state.virtual_display_callbacks.get(&cb.0).copied() {
                         let on = args.get(1).is_some_and(|v| matches!(v, Value::Bool(true)));
+                        let new_state = if on { 2 } else { 1 };
+                        let old_state = state
+                            .virtual_displays
+                            .get(&id)
+                            .map(|info| info.state)
+                            .unwrap_or(0);
                         if let Some(info) = state.virtual_displays.get_mut(&id) {
-                            info.state = if on { 2 } else { 1 };
+                            info.state = new_state;
                             info.committed_state = info.state;
+                        }
+                        if old_state != new_state {
+                            if new_state == 1 {
+                                state.queue_virtual_display_callback(cb.0, 1, "onPaused");
+                            } else {
+                                state.queue_virtual_display_callback(cb.0, 2, "onResumed");
+                            }
                         }
                         if let Some(projection) = self.projection.as_ref() {
                             projection.set_capture_active(id, on);
@@ -1311,7 +1357,14 @@ impl ServiceObject for DisplayService {
                 if let Some(projection) = self.projection.as_ref() {
                     if let Some(cb) = args.first().and_then(Value::as_binder) {
                         if let Some(id) = state.virtual_display_callbacks.get(&cb.0).copied() {
-                            projection.update_capture_surface(id, surface);
+                            if projection.update_capture_surface(id, surface) {
+                                self.unsupported_notes.push(UnsupportedNote {
+                                    interface: interface.to_string(),
+                                    code: method.code,
+                                    method: method.name.clone(),
+                                    message: "virtual display capture has no frame sink; frames are not delivered to the app Surface".to_string(),
+                                });
+                            }
                             Vec::new()
                         } else {
                             return Err(ServiceError::UnsupportedAndroidApi {
@@ -1367,16 +1420,19 @@ impl ServiceObject for DisplayService {
             }
         };
         let _ = parcelable::has_codec("android.view.DisplayInfo");
-        let deliveries = self
-            .projection
-            .as_ref()
-            .map(|projection| projection.take_pending_deliveries())
-            .unwrap_or_default();
+        let mut deliveries = state.take_pending_deliveries();
+        if let Some(projection) = self.projection.as_ref() {
+            deliveries.extend(projection.take_pending_deliveries());
+        }
         Ok(CallResult { reply, deliveries })
     }
 
     fn drain_events(&mut self) -> Vec<acos_protocol::Event> {
         Vec::new()
+    }
+
+    fn drain_unsupported(&mut self) -> Vec<UnsupportedNote> {
+        std::mem::take(&mut self.unsupported_notes)
     }
 
     fn drain_retained(&mut self) -> Vec<BinderId> {

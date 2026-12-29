@@ -42,7 +42,7 @@ fn manifest_ref() -> &'static ModuleManifest {
     static MANIFEST: ModuleManifest = ModuleManifest {
         id: MODULE_ID,
         version: "1.1.0",
-        summary: "guest Settings system app (`com.android.settings`) answering SETTINGS, APPLICATION_DETAILS_SETTINGS, WIFI_SETTINGS, ACCESSIBILITY_SETTINGS, MANAGE_OVERLAY_PERMISSION, APP_NOTIFICATION_SETTINGS, the all-files access actions, MANAGE_DEFAULT_APPS_SETTINGS, and INPUT_METHOD_SETTINGS",
+        summary: "guest Settings system app (`com.android.settings`) answering SETTINGS, APPLICATION_DETAILS_SETTINGS, WIFI_SETTINGS, ACCESSIBILITY_SETTINGS, MANAGE_OVERLAY_PERMISSION, APP_NOTIFICATION_SETTINGS, the all-files access actions, MANAGE_UNKNOWN_APP_SOURCES, MANAGE_DEFAULT_APPS_SETTINGS, and INPUT_METHOD_SETTINGS",
         services: &[],
         replaces: &[],
         process_initializers: &[],
@@ -173,7 +173,7 @@ impl Module for SettingsModule {
         let mut report = ModuleReport::of(manifest_ref(), self.profile);
         if self.profile.is_attached() {
             report.reason = Some(format!(
-                "real guest Settings app `{SETTINGS_PACKAGE}` staged for SETTINGS / APPLICATION_DETAILS_SETTINGS / WIFI_SETTINGS / ACCESSIBILITY_SETTINGS / MANAGE_OVERLAY_PERMISSION / APP_NOTIFICATION_SETTINGS / all-files access / MANAGE_DEFAULT_APPS_SETTINGS"
+                "real guest Settings app `{SETTINGS_PACKAGE}` staged for SETTINGS / APPLICATION_DETAILS_SETTINGS / WIFI_SETTINGS / ACCESSIBILITY_SETTINGS / MANAGE_OVERLAY_PERMISSION / APP_NOTIFICATION_SETTINGS / all-files access / MANAGE_UNKNOWN_APP_SOURCES / MANAGE_DEFAULT_APPS_SETTINGS"
             ));
         }
         report

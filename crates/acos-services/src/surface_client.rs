@@ -1471,7 +1471,22 @@ impl SurfaceState {
     /// [`MAX_COMPOSITE_INPUT_BYTES`], the S7 [`MAX_BUFFER_DIMENSION`]/
     /// [`MAX_BUFFER_BYTES`] ceilings); a refusal is a structured
     /// [`CompositeError`], never a blank or partial frame.
+    ///
+    /// Agent captures (`acos observe`, scenarios, MCP) read the real pixels.
+    /// App-facing captures mask `FLAG_SECURE` windows through
+    /// [`Self::capture_composite_secure_masked`].
     pub fn capture_composite(&self) -> Result<FrameCapture, CompositeError> {
+        self.capture_composite_inner(false)
+    }
+
+    /// Composite for an app-facing consumer (`MediaProjection`, virtual
+    /// display, `UiAutomation.takeScreenshot`): visible `FLAG_SECURE` layers
+    /// are painted opaque black.
+    pub fn capture_composite_secure_masked(&self) -> Result<FrameCapture, CompositeError> {
+        self.capture_composite_inner(true)
+    }
+
+    fn capture_composite_inner(&self, mask_secure: bool) -> Result<FrameCapture, CompositeError> {
         // B1b: where pixels go is decided by the vendored Android 14 SurfaceFlinger
         // geometry (`acos_sfgeom`), not by `placement_of`/`drawn_region`/a local
         // canvas sort. C1 still decodes the wire, owns the buffers, and supplies
@@ -1615,6 +1630,7 @@ impl SurfaceState {
                 && full_buffer
                 && p.row.dim_amount <= 0.0
                 && p.snapshot.alpha >= 1.0
+                && !(mask_secure && self.is_layer_secure(p.row.record))
             {
                 let mut frame = Self::capture_layer(p.row.record, buffer, self.composite_revision)?;
                 if let (Some(strip), Some(chrome)) = (
@@ -1706,11 +1722,24 @@ impl SurfaceState {
         };
         let mut drawn = 0u32;
         for p in placed {
-            let buffer = p.row.buffer.expect("placed has a buffer");
-            let (pixels, src_stride) = layer_rgba(p.row.record.layer_id, buffer)?;
             if p.row.dim_amount > 0.0 && drawn > 0 {
                 dim_canvas(&mut canvas, p.row.dim_amount.clamp(0.0, 1.0));
             }
+            let spec = DrawSpec {
+                crop: p.source,
+                dst_x: p.dest.0 - min_x,
+                dst_y: p.dest.1 - min_y,
+                dst_w: (p.dest.2 - p.dest.0).max(0) as u32,
+                dst_h: (p.dest.3 - p.dest.1).max(0) as u32,
+                alpha: (p.snapshot.alpha.clamp(0.0, 1.0) * 255.0).round() as u32,
+            };
+            if mask_secure && self.is_layer_secure(p.row.record) {
+                fill_black_layer(&mut canvas, row, width, height, &spec);
+                drawn += 1;
+                continue;
+            }
+            let buffer = p.row.buffer.expect("placed has a buffer");
+            let (pixels, src_stride) = layer_rgba(p.row.record.layer_id, buffer)?;
             if p.row.record.buffer_transform & 4 != 0 && std::env::var_os("ACOSC1_TRACE").is_some()
             {
                 // Known B1b gap: a 90-degree buffer rotation is carried by the
@@ -1722,14 +1751,6 @@ impl SurfaceState {
                     p.row.record.layer_id, p.row.record.buffer_transform
                 );
             }
-            let spec = DrawSpec {
-                crop: p.source,
-                dst_x: p.dest.0 - min_x,
-                dst_y: p.dest.1 - min_y,
-                dst_w: (p.dest.2 - p.dest.0).max(0) as u32,
-                dst_h: (p.dest.3 - p.dest.1).max(0) as u32,
-                alpha: (p.snapshot.alpha.clamp(0.0, 1.0) * 255.0).round() as u32,
-            };
             blend_layer(&mut canvas, row, width, height, &pixels, src_stride, &spec);
             drawn += 1;
         }
@@ -1961,6 +1982,27 @@ impl SurfaceState {
         self.layers
             .values()
             .any(|layer| layer.placement.is_some_and(|placement| placement.secure) && !layer.hidden)
+    }
+
+    fn is_layer_secure(&self, layer: &LayerRecord) -> bool {
+        const MAX_DEPTH: usize = 8;
+        let mut current = layer;
+        for _ in 0..MAX_DEPTH {
+            if current.placement.is_some_and(|placement| placement.secure) {
+                return true;
+            }
+            let Some(parent) = current.parent else {
+                break;
+            };
+            let Some(next) = self.layers.get(&parent.0) else {
+                break;
+            };
+            if next.handle == current.handle {
+                break;
+            }
+            current = next;
+        }
+        false
     }
 
     /// `true` when `root`, an ancestor, or a descendant layer is a visible
@@ -3433,6 +3475,41 @@ fn dim_canvas(canvas: &mut [u8], amount: f32) {
     for px in canvas.chunks_exact_mut(4) {
         for channel in &mut px[..3] {
             *channel = (f32::from(*channel) * keep).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+/// Fill a secure layer's destination with opaque black, source-over.
+fn fill_black_layer(
+    canvas: &mut [u8],
+    row: usize,
+    canvas_width: u32,
+    canvas_height: u32,
+    spec: &DrawSpec,
+) {
+    let a = spec.alpha.min(255);
+    let inv = 255 - a;
+    for dy in 0..spec.dst_h as usize {
+        let y = spec.dst_y + dy as i64;
+        if y < 0 || y >= i64::from(canvas_height) {
+            continue;
+        }
+        let dst_row = y as usize * row;
+        for dx in 0..spec.dst_w as usize {
+            let x = spec.dst_x + dx as i64;
+            if x < 0 || x >= i64::from(canvas_width) {
+                continue;
+            }
+            let dst = dst_row + x as usize * 4;
+            let dst_px = &mut canvas[dst..dst + 4];
+            if a >= 255 {
+                dst_px.copy_from_slice(&[0, 0, 0, 255]);
+                continue;
+            }
+            for channel in &mut dst_px[..3] {
+                *channel = (u32::from(*channel) * inv / 255) as u8;
+            }
+            dst_px[3] = (a + u32::from(dst_px[3]) * inv / 255) as u8;
         }
     }
 }

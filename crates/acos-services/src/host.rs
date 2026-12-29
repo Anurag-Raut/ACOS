@@ -866,6 +866,8 @@ pub struct ServiceHost {
     /// The session's MediaProjection state shared by the manager node, each
     /// projection token and the display service.
     projection: Option<std::sync::Arc<crate::projection::ProjectionState>>,
+    package_installer:
+        Option<std::sync::Arc<std::sync::Mutex<crate::package_installer::PackageInstallerState>>>,
     /// The host paths of this session's WebView endpoints, published by the
     /// launcher (WV8 `webview` module). The module answers `status` from them
     /// instead of recomputing a path the launcher already decided, so the two
@@ -1268,6 +1270,7 @@ impl ServiceHost {
             pending_intent_fire: None,
             atms: None,
             projection: None,
+            package_installer: None,
             webview_gate: None,
             overwrites: Vec::new(),
             dynamic_overwrites: Vec::new(),
@@ -1373,6 +1376,12 @@ impl ServiceHost {
     /// handle through the registry, so the queue and the wake can never
     /// disagree about which session they belong to.
     pub fn set_delivery_wake(&mut self, wake: Arc<DeliveryWake>) {
+        if let Some(state) = self.package_installer.as_ref() {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .set_delivery_wake(Some(Arc::clone(&wake)));
+        }
         self.delivery_wake = Some(wake);
     }
 
@@ -3631,6 +3640,52 @@ impl ServiceHost {
         self.projection.as_ref().map(std::sync::Arc::clone)
     }
 
+    /// Publish the session's `PackageInstaller` state.
+    pub fn set_package_installer_state(
+        &mut self,
+        state: std::sync::Arc<std::sync::Mutex<crate::package_installer::PackageInstallerState>>,
+    ) {
+        state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_delivery_wake(self.delivery_wake.clone());
+        self.package_installer = Some(state);
+    }
+
+    /// The session's `PackageInstaller` state, when installed.
+    #[must_use]
+    pub fn package_installer_state(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::package_installer::PackageInstallerState>>> {
+        self.package_installer.as_ref().map(std::sync::Arc::clone)
+    }
+
+    /// Configure the session's `PackageInstaller` staging and install paths.
+    pub fn configure_package_installer(
+        &self,
+        config: crate::package_installer::PackageInstallerConfig,
+    ) {
+        if let Some(state) = self.package_installer.as_ref() {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .configure(config);
+        }
+    }
+
+    /// Drain runtime package lifecycle events produced by `PackageInstaller`.
+    pub fn drain_package_lifecycle_events(
+        &self,
+    ) -> Vec<crate::package_installer::PackageLifecycleEvent> {
+        let Some(state) = self.package_installer.as_ref() else {
+            return Vec::new();
+        };
+        state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain_lifecycle_events()
+    }
+
     /// Publish the session's live window manager state (called by
     /// [`crate::registry::install_with_handles_and_insets`]).
     pub fn set_wms(&mut self, wms: std::sync::Arc<std::sync::Mutex<crate::wms::WmsState>>) {
@@ -4513,6 +4568,20 @@ impl ServiceHost {
             policy,
             layout,
         )
+    }
+
+    /// Mark an installed package as a privileged system app and grant its permissions.
+    pub fn mark_privileged_system_package(
+        &mut self,
+        package: &str,
+        perms: &[&str],
+    ) -> Result<bool> {
+        let service = self.pms_mut()?;
+        let state = service.shared_state();
+        let mut guard = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(guard.mark_privileged_system_package(package, perms))
     }
 
     fn synthetic_atms_state(

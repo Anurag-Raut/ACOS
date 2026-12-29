@@ -158,6 +158,8 @@ fn secondary_command_joins_primary_network_only_when_network_is_real() {
         media_bridge: None,
         session_props: None,
         app_data: data.join("app-data"),
+        app_stage: data.join("app-stage"),
+        app_installed: data.join("app-installed"),
         net_session: Some("shared-net".to_string()),
         net_join_token_file: Some(crate::spike_net::join_token_file(&relay_root)),
         net_join_token_cache: Arc::new(Mutex::new(None)),
@@ -200,6 +202,8 @@ fn secondary_command_joins_primary_network_only_when_network_is_real() {
         activity_target: String::new(),
         shared_library_infos: String::new(),
         shared_library_files: String::new(),
+        split_names: Vec::new(),
+        split_source_dirs: Vec::new(),
         out_dir: run_root.join("out"),
         run_root: run_root.clone(),
     };

@@ -48,6 +48,7 @@ pub mod a11y_native; // MODA11YNATIVE: gesture steps + HardwareBuffer payloads
 pub mod ams;
 pub mod animation;
 pub mod apk_facts; // PERF-REL3b: one APK open per launch facts set (manifest, budget)
+pub mod apk_verify;
 pub mod atms;
 pub mod capability_prompts; // v0.6.1: on-demand capability prompts for humans and agents
 pub mod client_transaction; // MPROC6: host-built launch transactions (ADR-0029)
@@ -85,6 +86,7 @@ pub mod modules; // ADR-0029: the shipped non-core modules
 pub mod native_libs; // W17: APK x86_64 libs -> per-run nativeLibraryDir
 pub mod netd; // the relay's control surface: protocol, client, `acos_net`'s schema
 pub mod network; // ADR-0029/NET5: which network profile this session attached
+pub mod package_installer;
 pub mod parcel_dump; // WV2: ACOS_PARCEL_DUMP=<path> reply byte dump
 pub mod parcelable;
 // SYSUI3B: the platform permission catalog (AOSP labels/groups/descriptions).

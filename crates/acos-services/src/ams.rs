@@ -3366,6 +3366,8 @@ pub struct AmsState {
     /// Attached notifications-module store, for force-stop cleanup.
     pub notification_store:
         Option<std::sync::Arc<std::sync::Mutex<crate::modules::notifications::NotificationStore>>>,
+    /// Shortcut service state, for force-stop cleanup.
+    pub shortcuts: Option<std::sync::Arc<std::sync::Mutex<crate::extras::ShortcutState>>>,
     /// Packages currently in the stopped state (`ApplicationInfo.FLAG_STOPPED`).
     pub stopped_packages: BTreeSet<String>,
     /// Persistent device-idle (battery optimization) allowlist packages.
@@ -3586,6 +3588,12 @@ impl AmsState {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .cancel_all(package);
+        }
+        if let Some(shortcuts) = self.shortcuts.as_ref() {
+            shortcuts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove_package(package);
         }
         removed_receivers.into_iter().collect()
     }
@@ -6321,6 +6329,7 @@ impl AmsState {
                             excluded_permissions: &[],
                             app_op: None,
                             result_extras: None,
+                            allowed_uids: None,
                         },
                     )
                 }
@@ -7061,6 +7070,11 @@ impl AmsState {
                     .package(&component.package)
                     .and_then(|record| u32::try_from(record.uid).ok())
                     .unwrap_or(0);
+                if let Some(allowed) = options.allowed_uids {
+                    if !allowed.contains(&owner_uid) {
+                        continue;
+                    }
+                }
                 targets.push((
                     priority,
                     OrderedReceiverTarget::Manifest(PendingManifestReceiver {
@@ -7109,6 +7123,11 @@ impl AmsState {
                     permission: None,
                 });
                 continue;
+            }
+            if let Some(allowed) = options.allowed_uids {
+                if !allowed.contains(&receiver.uid) {
+                    continue;
+                }
             }
             if self.skip_dynamic_receiver(
                 &receiver,
@@ -7619,7 +7638,11 @@ impl AmsState {
     /// `publishContentProviders`: record the app's provider binders.
     pub fn publish_content_providers(&mut self, entries: Vec<ProviderRecord>) {
         for entry in entries {
-            self.providers.insert(entry.authority.clone(), entry);
+            for auth in entry.authority.split(';').filter(|s| !s.is_empty()) {
+                let mut cloned = entry.clone();
+                cloned.authority = auth.to_string();
+                self.providers.insert(auth.to_string(), cloned);
+            }
         }
     }
 
@@ -8130,6 +8153,8 @@ pub struct BroadcastOptions<'a> {
     pub app_op: Option<i32>,
     /// `resultExtras` (`broadcastIntent`'s initial result extras).
     pub result_extras: Option<&'a Bundle>,
+    /// Optional package-visibility allowlist of receiver UIDs.
+    pub allowed_uids: Option<&'a std::collections::BTreeSet<u32>>,
 }
 
 /// Protected actions ACOS itself sends, refused for a guest sender even when
@@ -8686,6 +8711,7 @@ pub fn dispatch_with_caller(
                     excluded_permissions: &excluded_permissions,
                     app_op,
                     result_extras: result_extras.as_ref(),
+                    allowed_uids: None,
                 },
             )?;
             vec![Value::Int(count)]

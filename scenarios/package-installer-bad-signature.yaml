@@ -1,0 +1,47 @@
+version: 1
+name: package-installer-bad-signature
+app: fixtures/build/apps/pkg-installer-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+animations: off
+services:
+  - id: system.permissions
+    profile: real
+  - id: system.settings
+    profile: real
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets: {memory_mib: 1536, wall_ms: 240000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.pkginstallerprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {exact: "Install Bad Sig"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Install Bad Sig"}}
+  - wait_for:
+      selector: {text: {contains: "INSTALL_STATUS=4"}}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {text: {contains: "INSTALL_STATUS=4"}}
+      text: {contains: "INSTALL_STATUS=4 legacy=-103 pkg=null"}
+  - assert_log:
+      tag: PkgProbe
+      ordered: false
+      patterns:
+        - "CALLBACK finished:1:false"
+        - "RESULT action=dev.acos.fixtures.pkginstallerprobe.INSTALL_RESULT status=4 legacy=-103 sid=1 pkg=null msg=INSTALL_PARSE_FAILED_NO_CERTIFICATES.*"
+      timeout_ms: 5000
+  - tap:
+      selector: {text: {exact: "Check State"}}
+  - wait_for:
+      selector: {text: {contains: "STATE canInstall=false target=ABSENT"}}
+      timeout_ms: 10000

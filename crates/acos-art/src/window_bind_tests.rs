@@ -93,6 +93,8 @@ fn empty_pool(live: &acos_services::registry::LiveHandles) -> SecondaryPool {
         media_bridge: None,
         session_props: None,
         app_data: none.clone(),
+        app_stage: none.clone(),
+        app_installed: none.clone(),
         net_session: None,
         net_join_token_file: None,
         net_join_token_cache: Arc::new(Mutex::new(None)),
@@ -110,6 +112,7 @@ fn empty_pool(live: &acos_services::registry::LiveHandles) -> SecondaryPool {
         None,
         none.clone(),
         none,
+        None,
     )
 }
 

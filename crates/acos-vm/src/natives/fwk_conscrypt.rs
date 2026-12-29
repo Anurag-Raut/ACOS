@@ -232,12 +232,12 @@ impl HmacState {
     fn update(&mut self, data: &[u8]) {
         use hmac::Mac;
         match self {
-            HmacState::Md5(h) => h.update(data),
-            HmacState::Sha1(h) => h.update(data),
-            HmacState::Sha224(h) => h.update(data),
-            HmacState::Sha256(h) => h.update(data),
-            HmacState::Sha384(h) => h.update(data),
-            HmacState::Sha512(h) => h.update(data),
+            HmacState::Md5(h) => Mac::update(h, data),
+            HmacState::Sha1(h) => Mac::update(h, data),
+            HmacState::Sha224(h) => Mac::update(h, data),
+            HmacState::Sha256(h) => Mac::update(h, data),
+            HmacState::Sha384(h) => Mac::update(h, data),
+            HmacState::Sha512(h) => Mac::update(h, data),
         }
     }
 

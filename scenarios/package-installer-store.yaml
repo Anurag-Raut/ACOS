@@ -1,0 +1,66 @@
+version: 1
+name: package-installer-store
+app: fixtures/build/apps/pkg-store.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+animations: off
+services:
+  - id: system.permissions
+    profile: real
+  - id: system.settings
+    profile: real
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets: {memory_mib: 1536, wall_ms: 240000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.pkgstore/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {exact: "Pkg Store"}}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {text: {exact: "PkgTarget\nVersion 1.0"}}
+      text: {exact: "PkgTarget\nVersion 1.0"}
+  - wait_for:
+      selector: {text: {exact: "Install"}}
+      timeout_ms: 10000
+  - tap:
+      selector: {text: {exact: "Install"}}
+  - wait_for:
+      selector: {text: {contains: "allowed to install unknown apps"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Settings"}}
+  - wait_for:
+      selector: {id: settings_unknown_sources_switch}
+      timeout_ms: 20000
+  - assert_state:
+      selector: {id: settings_unknown_sources_switch}
+      checked: false
+  - tap:
+      selector: {id: settings_unknown_sources_switch}
+  - wait_for:
+      selector: {text: {exact: "Install"}}
+      timeout_ms: 15000
+  - tap:
+      selector: {text: {exact: "Install"}}
+  - wait_for:
+      selector: {text: {contains: "STATUS: INSTALLED pkg=dev.acos.fixtures.pkgtarget"}}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {text: {contains: "STATUS: INSTALLED pkg=dev.acos.fixtures.pkgtarget"}}
+      text: {exact: "STATUS: INSTALLED pkg=dev.acos.fixtures.pkgtarget"}
+  - assert_log:
+      tag: PkgStore
+      patterns:
+        - "PREAPPROVAL status=-1 legacy=-999 preapproval=true"
+        - "PREAPPROVAL status=0 legacy=1 preapproval=true"
+        - "COMMIT status=0 legacy=1 pkg=dev.acos.fixtures.pkgtarget preapproval=false"
+      timeout_ms: 5000

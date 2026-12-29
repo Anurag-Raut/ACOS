@@ -371,6 +371,10 @@ mod tests {
             required_split_types: Vec::new(),
             split_types: Vec::new(),
             isolated_splits: false,
+            queries_packages: Vec::new(),
+            queries_intents: Vec::new(),
+            queries_providers: Vec::new(),
+            force_queryable: false,
         }
     }
 

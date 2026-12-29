@@ -763,6 +763,13 @@ impl ShortcutState {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Drop all shortcuts owned by an uninstalled package.
+    pub fn remove_package(&mut self, package: &str) {
+        self.shortcuts.retain(|(entry_package, _)| entry_package != package);
+        self.immutable_shortcuts
+            .retain(|(entry_package, _)| entry_package != package);
+    }
 }
 
 /// `IShortcutService` handler.
