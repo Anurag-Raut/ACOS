@@ -4,7 +4,7 @@ use acos_apk::Apk;
 use crate::module::{ModuleConfig, ModuleSpec, Profile};
 use crate::capability_prompts::SETTINGS_ACTIONS;
 use crate::modules::{
-    accessibility, media_projection, permissions, settings, wallpaper, webview,
+    downloads, accessibility, media_projection, permissions, settings, wallpaper, webview,
 };
 use crate::permissions::{protection_bits, PermissionStore};
 
@@ -256,6 +256,8 @@ fn choose_flutter_introspection_spec(
     Some(spec)
 }
 
+const DOWNLOAD_MANAGER: &str = "Landroid/app/DownloadManager;";
+
 fn skip_if_system_apk_missing(
     spec: &mut ModuleSpec,
     missing: impl Fn(&ModuleSpec) -> Option<crate::module::MissingSystemApk>,
@@ -322,6 +324,17 @@ fn auto_attach_specs_with(
     if let Some(mut spec) =
         choose_media_projection_spec(media_projection_reason(&manifest, projection_dex), specs)
     {
+        skip_if_system_apk_missing(&mut spec, &missing);
+        specs.push(spec);
+    }
+    let uses_downloads = !specs.iter().any(|spec| spec.id == downloads::MODULE_ID)
+        && apk
+            .dex_files
+            .iter()
+            .any(|dex| memchr::memmem::find(&dex.bytes, DOWNLOAD_MANAGER.as_bytes()).is_some());
+    if uses_downloads {
+        let mut spec = ModuleSpec::new(downloads::MODULE_ID, Profile::Real);
+        spec.auto = Some(format!("dex references {DOWNLOAD_MANAGER}"));
         skip_if_system_apk_missing(&mut spec, &missing);
         specs.push(spec);
     }

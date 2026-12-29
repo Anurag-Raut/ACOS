@@ -66,6 +66,7 @@ fn setup() -> (ServiceHost, Arc<Mutex<AtmsState>>, BinderId) {
         };
         let mut db = ManifestDb::new();
         db.packages.push(PackageRecord {
+            component_attribution_tags: Default::default(),
             package: PACKAGE_A.into(),
             uid: UID_A as i32,
             activities: vec![declared(PACKAGE_A, "dev.acos.fixtures.launchera.Caller")],
@@ -77,6 +78,7 @@ fn setup() -> (ServiceHost, Arc<Mutex<AtmsState>>, BinderId) {
             component_splits: Default::default(),
         });
         db.packages.push(PackageRecord {
+            component_attribution_tags: Default::default(),
             package: PACKAGE_B.into(),
             uid: UID_B as i32,
             activities: vec![declared(PACKAGE_B, ACTIVITY_B)],

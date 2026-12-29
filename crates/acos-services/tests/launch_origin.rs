@@ -37,6 +37,7 @@ fn state_with_manifests() -> AmsState {
     let mut db = acos_services::ams::ManifestDb::new();
     for package in [PACKAGE, SECONDARY] {
         db.packages.push(acos_services::ams::PackageRecord {
+            component_attribution_tags: Default::default(),
             package: package.into(),
             uid: acos_services::pms::FIXTURE_UID,
             activities: vec![acos_services::ams::DeclaredComponent {

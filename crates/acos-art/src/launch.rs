@@ -827,6 +827,22 @@ const PACKAGE_INSTALLER_PRIVILEGED_PERMISSIONS: &[&str] = &[
     "android.permission.USE_RESERVED_DISK",
 ];
 
+const DOWNLOAD_PROVIDER_PERMISSIONS: &[&str] = &[
+    "android.permission.ACCESS_ALL_DOWNLOADS",
+    "android.permission.ACCESS_CACHE_FILESYSTEM",
+    "android.permission.ACCESS_DOWNLOAD_MANAGER",
+    "android.permission.CONNECTIVITY_INTERNAL",
+    "android.permission.CONNECTIVITY_USE_RESTRICTED_NETWORKS",
+    "android.permission.MANAGE_EXTERNAL_STORAGE",
+    "android.permission.POST_NOTIFICATIONS",
+    "android.permission.QUERY_ALL_PACKAGES",
+    "android.permission.SEND_DOWNLOAD_COMPLETED_INTENTS",
+    "android.permission.UPDATE_APP_OPS_STATS",
+    "android.permission.UPDATE_DEVICE_STATS",
+    "android.permission.WRITE_EXTERNAL_STORAGE",
+    "android.permission.WRITE_MEDIA_STORAGE",
+];
+
 fn find_stock_package_installer_apk(root: &ArtRoot) -> Option<PathBuf> {
     if let Some(raw) = std::env::var_os("ACOS_PACKAGE_INSTALLER_APK") {
         if raw.is_empty() {
@@ -1774,6 +1790,9 @@ fn build_secondary_spec(
     }
 }
 
+/// `PROC_MASK` of the peer's binder ids has six bits.
+const MAX_PROCESS_TAG: u32 = 63;
+
 fn isolated_service_specs(
     base: &SecondarySpec,
     services: &[acos_services::pms::ServiceInfo],
@@ -2232,6 +2251,49 @@ impl SecondaryPool {
         killed
     }
 
+    fn isolated_instance_spec(
+        &mut self,
+        request: &acos_services::ams::ProcessSpawnRequest,
+    ) -> Option<SecondarySpec> {
+        let (declared, _) = request.process_name.rsplit_once(':')?;
+        let prefix = format!("{declared}:");
+        let free = self.specs.iter_mut().find(|s| {
+            s.isolated
+                && s.package == request.package
+                && s.process_name.starts_with(&prefix)
+                && !self.guests.contains_key(&s.tag)
+        });
+        if let Some(spec) = free {
+            spec.process_name = request.process_name.clone();
+            return Some(spec.clone());
+        }
+        let mut spec = self
+            .specs
+            .iter()
+            .find(|s| s.isolated && s.package == request.package && s.process_name == declared)?
+            .clone();
+        if self.next_tag > MAX_PROCESS_TAG {
+            eprintln!(
+                "acos-art: launch: no process slot is left for {}",
+                request.process_name
+            );
+            return None;
+        }
+        spec.tag = self.next_tag;
+        self.next_tag += 1;
+        spec.instance = 0;
+        spec.process_name = request.process_name.clone();
+        spec.uid = Some(99000 + spec.tag as i32);
+        spec.run_root = self
+            .run_root
+            .join("secondary")
+            .join(format!("tag-{}", spec.tag));
+        spec.out_dir = self.out_dir.join(format!("process-{}", spec.tag));
+        let _ = fs::create_dir_all(&spec.out_dir);
+        self.specs.push(spec.clone());
+        Some(spec)
+    }
+
     /// Handle one spawn request. Idempotent: a package that is already running
     /// gets no second process (the request is the *need*, not the spawn). A
     /// guest that closed its peer socket is in shutdown; wait for its child to
@@ -2301,7 +2363,8 @@ impl SecondaryPool {
             .specs
             .iter()
             .find(|s| s.package == request.package && s.process_name == request.process_name)
-            .cloned();
+            .cloned()
+            .or_else(|| self.isolated_instance_spec(request));
         let Some(mut spec) = spec else {
             // A component of a package this session never installed cannot be
             // run: say so (the resolution path recorded the need; the launcher
@@ -2328,7 +2391,7 @@ impl SecondaryPool {
         let class = request
             .component
             .split_once('/')
-            .map(|(_, class)| class)
+            .map(|(_, class)| acos_services::ams::declared_service_class(class))
             .unwrap_or_default();
         let fqcn = if class.is_empty() {
             String::new()
@@ -3696,6 +3759,12 @@ pub(crate) fn launch_session(
                 "acos-art: launch: the activity service did not take the primary package {package}"
             );
         }
+        if let Some(atms) = host.atms().filter(|_| opts.instrumentation.is_some()) {
+            atms.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .ams
+                .instrumented = true;
+        }
         // An instrumented process starts with no activity: the test launches it.
         if opts.instrumentation.is_none() {
             if let Ok(l) = acos_services::manifest_resolve::launch_activity_from_apks(
@@ -3792,6 +3861,17 @@ pub(crate) fn launch_session(
                 &["android.permission.WRITE_SECURE_SETTINGS"],
             )
             .map_err(|e| Error::Layout(format!("system Settings package: {e}")))?;
+        }
+        let downloads_attached = module_specs.iter().any(|spec| {
+            spec.id == acos_services::modules::downloads::MODULE_ID
+                && spec.profile == acos_services::module::Profile::Real
+        });
+        if downloads_attached {
+            host.mark_privileged_system_package(
+                acos_services::modules::downloads::PACKAGE,
+                DOWNLOAD_PROVIDER_PERMISSIONS,
+            )
+            .map_err(|e| Error::Layout(format!("download provider package: {e}")))?;
         }
         host.configure_package_installer(
             acos_services::package_installer::PackageInstallerConfig {

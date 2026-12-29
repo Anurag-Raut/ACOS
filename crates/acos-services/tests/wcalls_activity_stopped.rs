@@ -51,6 +51,7 @@ fn seeded() -> AtmsState {
         disabled: Default::default(),
         target_sdk: None,
         component_splits: Default::default(),
+        component_attribution_tags: Default::default(),
     });
     db.packages.push(PackageRecord {
         package: PACKAGE_B.into(),
@@ -62,6 +63,7 @@ fn seeded() -> AtmsState {
         disabled: Default::default(),
         target_sdk: None,
         component_splits: Default::default(),
+        component_attribution_tags: Default::default(),
     });
     let mut atms = AtmsState::new();
     atms.ams.manifests = db;

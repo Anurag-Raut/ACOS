@@ -217,6 +217,13 @@ if [ ! -f "$OUT/system/priv-app/GooglePackageInstaller/GooglePackageInstaller.ap
         [ -s "$OUT/system/priv-app/PackageInstaller/PackageInstaller.apk" ] || rm -f "$OUT/system/priv-app/PackageInstaller/PackageInstaller.apk"
     fi
 fi
+DOWNLOAD_APK=system/priv-app/DownloadProvider/DownloadProvider.apk
+if [ ! -s "$OUT/$DOWNLOAD_APK" ]; then
+    mkdir -p "$OUT/${DOWNLOAD_APK%/*}"
+    debugfs -R "dump /$DOWNLOAD_APK $OUT/$DOWNLOAD_APK" "$SYSIMG" >/dev/null 2>&1 || true
+    [ -s "$OUT/$DOWNLOAD_APK" ] || rm -f "$OUT/$DOWNLOAD_APK"
+fi
+[ -f "$OUT/$DOWNLOAD_APK" ] || log "warning: the image has no DownloadProvider.apk (DownloadManager will stay unavailable)"
 log "applying the software-window framework overlay (HARDWARE bitmaps, TextureView)"
 overlay_rc=0
 "$ROOT/tools/build/build-framework-overlay.sh" --sysroot "$OUT" --work "$WORK/framework-overlay" \

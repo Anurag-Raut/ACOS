@@ -122,6 +122,9 @@ pub const SERVICES: &[ServiceProvide] = &[ServiceProvide {
     descriptor: DESCRIPTOR,
 }];
 
+const STATUS_BAR_NOTIFICATION: &str = "android.service.notification.StatusBarNotification";
+const NOTIFICATION_FLAGS_FIELD: usize = 13;
+
 /// `Notification.FLAG_ONGOING_EVENT`.
 pub const FLAG_ONGOING_EVENT: i32 = 0x2;
 /// `Notification.FLAG_FOREGROUND_SERVICE`.
@@ -207,6 +210,9 @@ pub struct PostedNotification {
     pub package: String,
     /// The posting user (`enqueueNotificationWithTag`'s `userId`).
     pub user_id: i32,
+    pub uid: i32,
+    pub initial_pid: i32,
+    pub post_time: i64,
     /// `NotificationManager.notify(id, …)`.
     pub id: i32,
     /// `notify(tag, id, …)`.
@@ -242,6 +248,45 @@ pub struct PostedNotification {
 }
 
 impl PostedNotification {
+    fn set_flag(&mut self, flag: i32, on: bool) {
+        let apply = |flags: i32| if on { flags | flag } else { flags & !flag };
+        self.flags = apply(self.flags);
+        if let Parcelable::Ordered { values, .. } = &mut self.payload {
+            if let Some(WireValue::Int(flags)) = values.get_mut(NOTIFICATION_FLAGS_FIELD) {
+                *flags = apply(*flags);
+            }
+        }
+    }
+
+    fn status_bar_notification(&self) -> WireValue {
+        let absent = || WireValue::Cond {
+            present: false,
+            values: Vec::new(),
+        };
+        WireValue::Parcelable(Parcelable::ordered(
+            STATUS_BAR_NOTIFICATION,
+            vec![
+                WireValue::Str(Some(self.package.clone())),
+                WireValue::Str(Some(self.package.clone())),
+                WireValue::Int(self.id),
+                self.tag.as_ref().map_or_else(absent, |tag| WireValue::Cond {
+                    present: true,
+                    values: vec![WireValue::Str(Some(tag.clone()))],
+                }),
+                WireValue::Int(self.uid),
+                WireValue::Int(self.initial_pid),
+                WireValue::Parcelable(self.payload.clone()),
+                WireValue::Parcelable(Parcelable::ordered(
+                    "android.os.UserHandle",
+                    vec![WireValue::Int(self.user_id)],
+                )),
+                WireValue::Long(self.post_time),
+                absent(),
+                absent(),
+            ],
+        ))
+    }
+
     /// `true` when the notification is ongoing (`FLAG_ONGOING_EVENT`).
     #[must_use]
     pub fn is_ongoing(&self) -> bool {
@@ -404,9 +449,6 @@ pub struct NotificationStore {
     pub package: String,
     /// The target SDK the gate uses (default: the image's API level, 34).
     pub target_sdk: i32,
-    /// `setNotificationDelegate(callingPkg, delegate)` per calling package; a
-    /// null/empty delegate clears it (`NotificationManagerService`).
-    pub delegates: std::collections::BTreeMap<String, String>,
     /// The optional status bar strip state to keep the notification count in.
     pub strip: Option<Arc<Mutex<crate::status_strip::StatusStripState>>>,
 }
@@ -466,6 +508,14 @@ impl NotificationStore {
         self.posted.push(notification);
         self.sync_strip();
         true
+    }
+
+    fn status_bar_notifications(&self, package: &str) -> Vec<WireValue> {
+        self.posted
+            .iter()
+            .filter(|posted| posted.package == package)
+            .map(PostedNotification::status_bar_notification)
+            .collect()
     }
 
     /// Copy the posted count into the optional status bar strip state.
@@ -768,6 +818,7 @@ impl Default for NotificationsModule {
 /// The `INotificationManager` face, over the shared store.
 pub struct NotificationsService {
     store: Arc<Mutex<NotificationStore>>,
+    core: Option<crate::declared::NotificationService>,
     a11y: Option<Arc<Mutex<crate::misc::A11yState>>>,
     atms: Option<Arc<Mutex<crate::atms::AtmsState>>>,
 }
@@ -777,6 +828,22 @@ impl NotificationsService {
         self.store
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn core_call(
+        &mut self,
+        interface: &str,
+        method: &acos_aidl::MethodInfo,
+        args: &[WireValue],
+    ) -> Result<CallResult> {
+        match &mut self.core {
+            Some(core) => core.call(interface, method, args),
+            None => Err(ServiceError::UnsupportedAndroidApi {
+                interface: interface.to_string(),
+                code: method.code,
+                method: method.name.clone(),
+            }),
+        }
     }
 
     pub fn stop_foreground(&mut self, package: &str, id: i32, remove: bool, clear_ongoing: bool) {
@@ -794,9 +861,9 @@ impl NotificationsService {
             .filter(|p| p.package == package && p.id == id && p.tag.is_none())
         {
             posted.foreground_service = false;
-            posted.flags &= !FLAG_FOREGROUND_SERVICE;
+            posted.set_flag(FLAG_FOREGROUND_SERVICE, false);
             if clear_ongoing {
-                posted.flags &= !FLAG_ONGOING_EVENT;
+                posted.set_flag(FLAG_ONGOING_EVENT, false);
             }
         }
     }
@@ -880,9 +947,18 @@ impl ServiceObject for NotificationsService {
                     && facts.call_type == Some(1))
                     || (facts.flags & FLAG_ONGOING_EVENT != 0
                         && facts.category.as_deref() == Some("call"));
-                let posted = store.post(PostedNotification {
+                let running_foreground = store.posted.iter().any(|posted| {
+                    posted.foreground_service
+                        && posted.package == package
+                        && posted.id == id
+                        && posted.tag == tag
+                });
+                let mut notification = PostedNotification {
                     package: package.clone(),
                     user_id,
+                    uid: i32::try_from(acos_parcel::calling_uid()).unwrap_or(0),
+                    initial_pid: acos_parcel::calling_pid(),
+                    post_time: crate::clipboard::now_millis(),
                     id,
                     tag,
                     channel: facts.channel,
@@ -898,7 +974,12 @@ impl ServiceObject for NotificationsService {
                     template: facts.template,
                     call_type: facts.call_type,
                     payload: payload.clone(),
-                });
+                };
+                if running_foreground {
+                    notification.foreground_service = true;
+                    notification.set_flag(FLAG_FOREGROUND_SERVICE, true);
+                }
+                let posted = store.post(notification);
                 let heads_up_sticky = if posted {
                     store.show_heads_up(&key, importance, full_screen_intent, critical_call)
                 } else {
@@ -985,50 +1066,34 @@ impl ServiceObject for NotificationsService {
                 vec![WireValue::Bool(self.store().notifications_enabled())]
             }
             "getActiveNotifications" | "getActiveNotificationsWithAttribution" => {
-                // `getActiveNotifications` returns a `StatusBarNotification[]`
-                // (`tables.rs:6915`). ACOS has no status-bar service to build
-                // one, so the reply is the empty array the framework can read;
-                // the control op `list` is the API an agent uses.
-                vec![WireValue::List(Some(Vec::new()))]
+                vec![WireValue::List(Some(self.store().status_bar_notifications(&string(0))))]
             }
-            "getNotificationChannels" | "getNotificationChannelsForPackage" => {
-                let package = string(0);
-                let store = self.store();
-                let items: Vec<WireValue> = store
+            "getAppActiveNotifications" => vec![WireValue::TypedObject(parceled_list_of(
+                self.store().status_bar_notifications(&string(0)),
+            ))],
+            "deleteNotificationChannel" => {
+                let (package, channel) = (string(0), string(1));
+                let mut store = self.store();
+                let in_channel = |posted: &PostedNotification| {
+                    posted.package == package && posted.channel.as_deref() == Some(channel.as_str())
+                };
+                if store.posted.iter().any(|posted| posted.foreground_service && in_channel(posted)) {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_SECURITY,
+                        format!("Not allowed to delete channel {channel} with a foreground service"),
+                    ));
+                }
+                store.posted.retain(|posted| !in_channel(posted));
+                store
                     .channels
-                    .iter()
-                    .filter(|channel| channel.package == package)
-                    .map(|channel| {
-                        // `NotificationChannel(Parcel)` reads `writeByte(0|1)` +
-                        // `writeString` for the id and the name first; a channel
-                        // ACOS synthesized carries those two and nothing else.
-                        let values = vec![
-                            WireValue::Cond {
-                                present: true,
-                                values: vec![WireValue::Str(Some(channel.id.clone()))],
-                            },
-                            match &channel.name {
-                                Some(name) => WireValue::Cond {
-                                    present: true,
-                                    values: vec![WireValue::Str(Some(name.clone()))],
-                                },
-                                None => WireValue::Cond {
-                                    present: false,
-                                    values: Vec::new(),
-                                },
-                            },
-                        ];
-                        WireValue::Parcelable(Parcelable::ordered(
-                            "android.app.NotificationChannel",
-                            values,
-                        ))
-                    })
-                    .collect();
-                vec![WireValue::TypedObject(parceled_list_of(items))]
+                    .retain(|record| record.package != package || record.id != channel);
+                store.prune_heads_up();
+                store.sync_strip();
+                drop(store);
+                return self.core_call(interface, method, args);
             }
             "createNotificationChannels"
-            | "createNotificationChannelsForPackage"
-            | "createNotificationChannelGroups" => {
+            | "createNotificationChannelsForPackage" => {
                 let package = string(0);
                 let slice_index = if method.name == "createNotificationChannels" {
                     1
@@ -1057,7 +1122,8 @@ impl ServiceObject for NotificationsService {
                         .retain(|channel| channel.package != package || channel.id != record.id);
                     store.channels.push(record);
                 }
-                Vec::new()
+                drop(store);
+                return self.core_call(interface, method, args);
             }
             "getPackageImportance" => {
                 let enabled = self.store().notifications_enabled();
@@ -1072,40 +1138,7 @@ impl ServiceObject for NotificationsService {
                 vec![WireValue::Bool(false)]
             }
             "getEnabledNotificationListeners" => vec![WireValue::List(Some(Vec::new()))],
-            // Android 14 `INotificationManager`:
-            // `String getNotificationDelegate(String callingPkg)` (arg 0) and
-            // `void setNotificationDelegate(String callingPkg, String delegate)`
-            // (args 0, 1). None is configured on a fresh device.
-            "getNotificationDelegate" => {
-                vec![WireValue::Str(
-                    self.store().delegates.get(&string(0)).cloned(),
-                )]
-            }
-            "setNotificationDelegate" => {
-                let package = string(0);
-                let delegate = args
-                    .get(1)
-                    .and_then(WireValue::as_str)
-                    .filter(|d| !d.is_empty())
-                    .map(str::to_string);
-                let mut store = self.store();
-                match delegate {
-                    Some(delegate) => {
-                        store.delegates.insert(package, delegate);
-                    }
-                    None => {
-                        store.delegates.remove(&package);
-                    }
-                }
-                Vec::new()
-            }
-            _ => {
-                return Err(ServiceError::UnsupportedAndroidApi {
-                    interface: interface.to_string(),
-                    code: method.code,
-                    method: method.name.clone(),
-                })
-            }
+            _ => return self.core_call(interface, method, args),
         };
         Ok(CallResult {
             reply,
@@ -1207,9 +1240,11 @@ impl Module for NotificationsModule {
         let service_store = Arc::clone(&store);
         let service_a11y = host.accessibility_state();
         let service_atms = host.atms();
+        let core_state = host.notification_state();
         host.register(SERVICE_NAME, DESCRIPTOR, move |_wiring| {
             Box::new(NotificationsService {
                 store: Arc::clone(&service_store),
+                core: core_state.clone().map(crate::declared::NotificationService::new),
                 a11y: service_a11y.clone(),
                 atms: service_atms.clone(),
             }) as Box<dyn ServiceObject>
@@ -1867,6 +1902,9 @@ mod tests {
         PostedNotification {
             package: package.into(),
             user_id,
+            uid: 10_000,
+            initial_pid: 1,
+            post_time: 0,
             id,
             tag: tag.map(str::to_string),
             channel: None,
@@ -2263,6 +2301,7 @@ mod tests {
     fn get_notification_delegate_returns_null_string() {
         let mut svc = NotificationsService {
             store: Arc::new(Mutex::new(NotificationStore::new("com.example.app"))),
+            core: Some(crate::declared::NotificationService::new(Arc::default())),
             a11y: None,
             atms: None,
         };
@@ -2287,9 +2326,49 @@ mod tests {
     }
 
     #[test]
+    fn channels_are_shared_with_core_and_a_foreground_channel_stays() {
+        let package = || WireValue::Str(Some(TEST_PACKAGE.into()));
+        let core = Arc::new(Mutex::new(crate::declared::NotificationState::new()));
+        let mut svc = NotificationsService {
+            store: Arc::new(Mutex::new(NotificationStore::new(TEST_PACKAGE))),
+            core: Some(crate::declared::NotificationService::new(Arc::clone(&core))),
+            a11y: None,
+            atms: None,
+        };
+        let channel = Parcelable::ordered(
+            "android.app.NotificationChannel",
+            vec![
+                WireValue::Cond { present: true, values: vec![WireValue::Str(Some("work".into()))] },
+                WireValue::Cond { present: false, values: Vec::new() },
+                WireValue::Str(None),
+                WireValue::Int(4),
+            ],
+        );
+        let method = |name: &str| acos_aidl::lookup_by_name(DESCRIPTOR, name).expect("AIDL");
+        svc.call(
+            DESCRIPTOR,
+            method("createNotificationChannels"),
+            &[package(), WireValue::TypedObject(parceled_list_of(vec![WireValue::Parcelable(channel)]))],
+        )
+        .expect("create");
+        assert_eq!(core.lock().unwrap().channels.len(), 1);
+        let mut foreground = posted(7, None, FLAG_FOREGROUND_SERVICE, None, Vec::new());
+        foreground.channel = Some("work".into());
+        foreground.foreground_service = true;
+        svc.store().posted.push(foreground);
+        let delete = [package(), WireValue::Str(Some("work".into()))];
+        assert!(svc.call(DESCRIPTOR, method("deleteNotificationChannel"), &delete).is_err());
+        svc.stop_foreground(TEST_PACKAGE, 7, false, false);
+        svc.call(DESCRIPTOR, method("deleteNotificationChannel"), &delete).expect("delete");
+        assert!(core.lock().unwrap().channels.is_empty());
+        assert!(svc.store().posted.is_empty());
+    }
+
+    #[test]
     fn set_notification_delegate_round_trips_through_get() {
         let mut svc = NotificationsService {
             store: Arc::new(Mutex::new(NotificationStore::new("com.example.app"))),
+            core: Some(crate::declared::NotificationService::new(Arc::default())),
             a11y: None,
             atms: None,
         };

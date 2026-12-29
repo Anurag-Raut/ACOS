@@ -49,6 +49,7 @@ fn base_spec(root: &Path) -> SecondarySpec {
 
 fn service(name: &str, flags: i32) -> acos_services::pms::ServiceInfo {
     acos_services::pms::ServiceInfo {
+        attribution_tags: Default::default(),
         name: name.to_string(),
         package_name: "dev.acos.fixtures.arm64probe".to_string(),
         process_name: "dev.acos.fixtures.arm64probe".to_string(),
@@ -145,6 +146,7 @@ fn non_isolated_service_process_gets_one_shared_secondary_spec() {
     );
     isolated.process_name = "dev.acos.fixtures.arm64probe:isolated".to_string();
     let provider = acos_services::pms::ProviderInfo {
+        attribution_tags: Default::default(),
         name: "dev.acos.fixtures.arm64probe.RemoteProvider".into(),
         package_name: "dev.acos.fixtures.arm64probe".into(),
         authority: "dev.acos.fixtures.arm64probe.remote".into(),

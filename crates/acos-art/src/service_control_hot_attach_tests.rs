@@ -588,6 +588,7 @@
         let pkg = state.app().package_name.clone();
         let proc_name = state.app().process_name.clone();
         let mk = |name: &str, authority: &str, init_order: i32| acos_services::pms::ProviderInfo {
+            attribution_tags: Default::default(),
             name: name.to_string(),
             package_name: pkg.clone(),
             process_name: proc_name.clone(),
@@ -659,6 +660,7 @@
         let spec_proc = proc_name.clone();
         let raw_val = "a|b;c=d\\e\nf";
         state.packages[state.primary].providers = vec![acos_services::pms::ProviderInfo {
+            attribution_tags: Default::default(),
             name: "com.example.MetaProvider".to_string(),
             package_name: pkg,
             process_name: proc_name,

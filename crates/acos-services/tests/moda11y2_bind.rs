@@ -48,6 +48,7 @@ fn install_probe(host: &mut ServiceHost) {
     primary.app.package_name = PACKAGE.to_string();
     primary.package.package_name = PACKAGE.to_string();
     primary.services.push(ServiceInfo {
+        attribution_tags: Default::default(),
         name: SERVICE.to_string(),
         package_name: PACKAGE.to_string(),
         process_name: PACKAGE.to_string(),

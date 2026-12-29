@@ -320,6 +320,7 @@ pub const DECLARED_INTERFACES: &[&str] = &[
     "android.app.IWallpaperManager",
     "android.app.role.IRoleManager",
     "android.app.admin.IDevicePolicyManager",
+    "android.net.INetworkPolicyManager",
 ];
 
 /// `(interface -> AIDL method names)` referenced by the measured work-lists.

@@ -408,7 +408,7 @@ impl HostServices {
             return Ok(out);
         }
         let process_name = if service_info.flags & crate::pms::FLAG_ISOLATED_PROCESS != 0 {
-            format!("{}:{}", service_info.process_name, service_info.name)
+            format!("{}:{}", service_info.process_name, resolved.class)
         } else if service_info.process_name.is_empty() {
             resolved.package.clone()
         } else {
@@ -1073,7 +1073,10 @@ fn connected_delivery_for(
     data.write_interface_token(SERVICE_CONNECTION)
         .map_err(|e| ServiceError::Internal(format!("connected: token: {e}")))?;
     data.write_int32(1);
-    crate::parcelable::write_payload(&mut data, &component_name(&record.package, &record.class))
+    crate::parcelable::write_payload(&mut data, &component_name(
+        &record.package,
+        crate::ams::declared_service_class(&record.class),
+    ))
         .map_err(|e| ServiceError::Internal(format!("connected: component: {e}")))?;
     data.write_strong_binder(BinderId(binder));
     data.write_int32(i32::from(dead));

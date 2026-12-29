@@ -65,6 +65,7 @@ pub const DESTROY_ACTIVITY_ITEM: &str = "android.app.servertransaction.DestroyAc
 pub const ACTIVITY_RESULT_ITEM: &str = "android.app.servertransaction.ActivityResultItem";
 /// `android.app.servertransaction.NewIntentItem`.
 pub const NEW_INTENT_ITEM: &str = "android.app.servertransaction.NewIntentItem";
+pub const TOP_RESUMED_ITEM: &str = "android.app.servertransaction.TopResumedActivityChangeItem";
 /// `android.app.ResultInfo` (the element of `ActivityResultItem`).
 pub const RESULT_INFO: &str = "android.app.ResultInfo";
 /// `com.android.internal.content.ReferrerIntent` (the element of
@@ -443,6 +444,11 @@ pub fn activity_result_item(results: Vec<Parcelable>) -> Parcelable {
             results.into_iter().map(Value::Parcelable).collect(),
         ))],
     )
+}
+
+#[must_use]
+pub fn top_resumed_item(on_top: bool) -> Parcelable {
+    Parcelable::ordered(TOP_RESUMED_ITEM, vec![Value::Bool(on_top)])
 }
 
 /// `NewIntentItem.obtain(intents, resume)` — `intents` are

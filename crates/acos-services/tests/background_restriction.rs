@@ -13,6 +13,7 @@ const UID: u32 = 10_001;
 fn service() -> AtmsService {
     let mut state = AtmsState::new();
     state.ams.manifests.packages.push(PackageRecord {
+        component_attribution_tags: Default::default(),
         package: PACKAGE.into(),
         component_splits: Default::default(),
         uid: UID as i32,

@@ -919,6 +919,7 @@ pub struct ServiceHost {
         Option<std::sync::Arc<std::sync::Mutex<crate::capability_prompts::CapabilityPromptState>>>,
     jobs: Option<std::sync::Arc<std::sync::Mutex<crate::job_scheduler::JobState>>>,
     job_bind: Option<std::sync::Weak<std::sync::Mutex<crate::job_bind::JobBindState>>>,
+    download_jobs: Option<std::sync::Arc<std::sync::Mutex<crate::job_bind::JobBindState>>>,
     job_history: Option<std::sync::Weak<std::sync::Mutex<crate::modules::jobs::JobHistory>>>,
     alarm: Option<std::sync::Arc<std::sync::Mutex<crate::alarm_manager::AlarmState>>>,
     audio: Option<std::sync::Arc<std::sync::Mutex<crate::misc::AudioState>>>,
@@ -1286,6 +1287,7 @@ impl ServiceHost {
             prompts: None,
             jobs: None,
             job_bind: None,
+            download_jobs: None,
             job_history: None,
             alarm: None,
             audio: None,
@@ -1874,7 +1876,7 @@ impl ServiceHost {
                 }
             }
         }
-        if let Some(job_bind) = self.job_bind.as_ref().and_then(std::sync::Weak::upgrade) {
+        for job_bind in self.job_binds() {
             let state = job_bind
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2491,7 +2493,10 @@ impl ServiceHost {
                     let state = state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let Some(resolved) = state.ams.manifests.find_service(&intent) else {
+                    let Ok(Some(resolved)) = state.ams.manifests.find_service_instance(
+                        &intent,
+                        crate::ams::service_instance_arg(method, args.get(6)),
+                    ) else {
                         return;
                     };
                     if std::env::var_os("ACOS_SERVICE_BIND_TRACE").is_some() {
@@ -2804,7 +2809,7 @@ impl ServiceHost {
         for node in dead_alarm_nodes {
             self.drop_dynamic_node(node);
         }
-        if let Some(job_bind) = self.job_bind.as_ref().and_then(std::sync::Weak::upgrade) {
+        for job_bind in self.job_binds() {
             let (drop_nodes, release_binders) =
                 crate::job_bind::cleanup_process(&job_bind, tag);
             for node in drop_nodes {
@@ -2942,6 +2947,124 @@ impl ServiceHost {
         &self,
     ) -> Option<std::sync::Arc<std::sync::Mutex<crate::job_bind::JobBindState>>> {
         self.job_bind.as_ref().and_then(std::sync::Weak::upgrade)
+    }
+
+    pub fn set_download_jobs(
+        &mut self,
+        state: Option<std::sync::Arc<std::sync::Mutex<crate::job_bind::JobBindState>>>,
+    ) {
+        self.download_jobs = state;
+    }
+
+    #[must_use]
+    pub fn job_binds(
+        &self,
+    ) -> Vec<std::sync::Arc<std::sync::Mutex<crate::job_bind::JobBindState>>> {
+        self.job_bind_state()
+            .into_iter()
+            .chain(self.download_jobs.clone())
+            .collect()
+    }
+
+    /// The other jobs of a Session wait for a `system.jobs` `run`. A download
+    /// is something the user sees at once, so its job starts on its own.
+    fn start_ready_download_jobs(&mut self) {
+        for (record, constraints) in self.waiting_download_jobs() {
+            let ready = constraints.min_latency_satisfied
+                && constraints.unforced_unsatisfied.is_empty()
+                && constraints.unforced_unknown.is_empty();
+            if !ready {
+                continue;
+            }
+            let Some(bind) = self.download_jobs.clone() else {
+                return;
+            };
+            if let Err(error) =
+                crate::job_bind::start_unattended(self, &bind, &record, constraints.context)
+            {
+                self.unsupported_notes.push(UnsupportedNote {
+                    interface: crate::job_bind::JOB_SERVICE_DESCRIPTOR.into(),
+                    code: 0,
+                    method: "startJob".into(),
+                    message: format!("download job {} did not start: {error}", record.id()),
+                });
+                if let Some(jobs) = &self.jobs {
+                    jobs.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .cancel_if_seq(
+                            record.uid,
+                            record.namespace.as_deref(),
+                            record.id(),
+                            record.seq,
+                        );
+                }
+            }
+        }
+    }
+
+    fn waiting_download_jobs(
+        &self,
+    ) -> Vec<(
+        crate::job_scheduler::JobRecord,
+        crate::modules::jobs::EvaluatedJobConstraints,
+    )> {
+        let (Some(bind), Some(jobs)) = (&self.download_jobs, &self.jobs) else {
+            return Vec::new();
+        };
+        let mut waiting: Vec<crate::job_scheduler::JobRecord> = jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .jobs
+            .iter()
+            .filter(|job| crate::modules::downloads::is_download_job(job))
+            .cloned()
+            .collect();
+        if waiting.is_empty() {
+            return Vec::new();
+        }
+        let attached = self.atms.as_ref().is_some_and(|atms| {
+            atms.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .attached_thread_for_package(crate::modules::downloads::PACKAGE)
+                .is_some_and(|thread| thread != 0)
+        });
+        if !attached {
+            return Vec::new();
+        }
+        {
+            let running = bind
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            waiting.retain(|job| {
+                !running.is_job_running(job.uid, job.namespace.as_deref(), job.id())
+            });
+        }
+        let network = self.connectivity_snapshot();
+        let battery = crate::modules::jobs::read_battery_snapshot(self);
+        let now = crate::intents::now_ms();
+        waiting
+            .into_iter()
+            .map(|job| {
+                let constraints = crate::modules::jobs::evaluate_job_constraints(
+                    network,
+                    battery.as_ref(),
+                    &job,
+                    now,
+                    &crate::modules::jobs::ForceSelection::None,
+                );
+                (job, constraints)
+            })
+            .collect()
+    }
+
+    fn next_download_job_deadline(&self) -> Option<std::time::Instant> {
+        let now = crate::intents::now_ms();
+        self.waiting_download_jobs()
+            .iter()
+            .filter_map(|(_, constraints)| constraints.earliest_at_ms)
+            .filter(|at| *at > now)
+            .min()
+            .map(|at| std::time::Instant::now() + std::time::Duration::from_millis(at - now))
     }
 
     #[must_use]
@@ -3192,6 +3315,7 @@ impl ServiceHost {
         package: &str,
         class: &str,
     ) -> Option<(crate::pms::ServiceInfo, crate::pms::AppInfo)> {
+        let class = crate::ams::declared_service_class(class);
         let object = self.ensure("android.content.pm.IPackageManager").ok()?;
         let state = object
             .as_any_mut()
@@ -6044,7 +6168,7 @@ impl ServiceHost {
             if finished {
                 self.drop_dynamic_node(binder);
             }
-            if let Some(job_bind) = self.job_bind.as_ref().and_then(std::sync::Weak::upgrade) {
+            for job_bind in self.job_binds() {
                 let stale = {
                     let mut guard = job_bind
                         .lock()
@@ -6147,19 +6271,16 @@ impl ServiceHost {
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .owns_token(token)
                 });
-            let job_owns = if account_owns {
-                false
+            let job_owner = if account_owns {
+                None
             } else {
-                self.job_bind
-                    .as_ref()
-                    .and_then(std::sync::Weak::upgrade)
-                    .is_some_and(|bind| {
-                        bind.lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .owns_token(token)
-                    })
+                self.job_binds().into_iter().find(|bind| {
+                    bind.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .owns_token(token)
+                })
             };
-            let a11y_pending = if job_owns {
+            let a11y_pending = if job_owner.is_some() {
                 None
             } else {
                 self.a11y
@@ -6201,13 +6322,8 @@ impl ServiceHost {
                     let _ = self.broadcast_intent(&intent);
                 }
                 reply_note = "<account bind>";
-            } else if job_owns {
+            } else if let Some(bind) = job_owner {
                 let (result, stale_tokens, stale_binders) = {
-                    let bind = self
-                        .job_bind
-                        .as_ref()
-                        .and_then(std::sync::Weak::upgrade)
-                        .expect("checked above");
                     let mut guard = bind
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -6743,6 +6859,7 @@ impl ServiceHost {
 
     /// Drain `system -> app` deliveries queued by service handlers.
     pub fn take_deliveries(&mut self) -> Vec<PendingDelivery> {
+        self.start_ready_download_jobs();
         let mut out = std::mem::take(&mut self.deliveries);
         if let Some(account) = self.account.as_ref().and_then(std::sync::Weak::upgrade) {
             let (deliveries, stale_nodes) = {
@@ -7241,6 +7358,7 @@ impl ServiceHost {
                 &broadcast.required_permissions,
             );
         }
+        self.start_ready_download_jobs();
         let mut out = std::mem::take(&mut self.deliveries);
         for entry in self.entries.values_mut() {
             if let Some(object) = entry.object.as_mut() {
@@ -7299,7 +7417,7 @@ impl ServiceHost {
             .notification
             .as_ref()
             .and_then(|n| n.lock().ok()?.next_toast_deadline());
-        [modules, entries, ordered, toast]
+        [modules, entries, ordered, toast, self.next_download_job_deadline()]
             .into_iter()
             .flatten()
             .min()

@@ -271,6 +271,7 @@ fn resolve_component(value: &WireValue) -> &Parcelable {
 
 fn expected_service_info() -> ServiceInfo {
     ServiceInfo {
+        attribution_tags: Default::default(),
         name: FCM_SERVICE.to_string(),
         package_name: SYNTHETIC_PACKAGE.to_string(),
         process_name: SYNTHETIC_PACKAGE.to_string(),

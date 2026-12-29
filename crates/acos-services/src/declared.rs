@@ -970,7 +970,11 @@ fn mode_for_with_state(
                     && state.legacy_granted(crate::permissions::MANAGE_EXTERNAL_STORAGE)
             }
         };
-        return if granted { MODE_ALLOWED } else { MODE_ERRORED };
+        return match (granted, switch) {
+            (true, _) => MODE_ALLOWED,
+            (false, OP_LEGACY_STORAGE) => MODE_IGNORED,
+            (false, _) => MODE_ERRORED,
+        };
     }
     if let Some(mode) = stored {
         return match mode {
@@ -2780,6 +2784,9 @@ impl UiModeState {
         &mut self,
         settings: &crate::provider::SettingsState,
     ) -> Vec<crate::host::PendingDelivery> {
+        if self.contrast_callbacks.is_empty() {
+            return Vec::new();
+        }
         let contrast = settings
             .get(crate::provider::Namespace::Secure, "contrast_level")
             .and_then(|s| s.parse::<f32>().ok())
@@ -3248,7 +3255,7 @@ impl ServiceObject for UiModeService {
                     if !state.contrast_callbacks.contains(&cb) {
                         state.contrast_callbacks.push(cb);
                     }
-                    if state.last_contrast.is_none() {
+                    if state.contrast_callbacks.len() == 1 {
                         let initial = self
                             .settings
                             .as_ref()
@@ -3572,10 +3579,6 @@ impl ServiceObject for UiModeService {
                     })
                     .and_then(|v| v.parse::<f32>().ok())
                     .unwrap_or(0.0);
-                self.state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .last_contrast = Some(contrast);
                 vec![Value::Float(contrast)]
             }
             "isNightModeLocked" | "isUiModeLocked" | "isUiModeLockedForUser" => {

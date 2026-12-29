@@ -80,6 +80,7 @@ fn an_empty_bundle_is_one_zero_int_not_a_magic_error() {
 fn publish_content_providers_decodes_the_typed_list() {
     let state = PmsState::hello_views();
     let provider = ProviderInfo {
+        attribution_tags: Default::default(),
         name: "androidx.startup.InitializationProvider".into(),
         package_name: state.package().package_name.clone(),
         authority: "dev.acos.fixtures.hello_views.androidx-startup".into(),

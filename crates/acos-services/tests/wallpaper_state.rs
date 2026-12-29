@@ -52,6 +52,7 @@ fn setup() -> (ServiceHost, String, String) {
     {
         let mut state = pms.lock().expect("pms");
         state.primary_mut().services.push(ServiceInfo {
+            attribution_tags: Default::default(),
             name: class.clone(),
             package_name: package.clone(),
             process_name: process,

@@ -4593,6 +4593,43 @@ impl ServiceObject for NetService {
     }
 }
 
+/// A Session has no metered-data or background policy, so a listener never has
+/// a change to hear about.
+pub struct NetworkPolicyService;
+
+const RESTRICT_BACKGROUND_STATUS_DISABLED: i32 = 1;
+
+impl ServiceObject for NetworkPolicyService {
+    fn call(&mut self, interface: &str, method: &MethodInfo, _args: &[Value]) -> Result<CallResult> {
+        let reply = match (interface, method.name.as_str()) {
+            ("android.net.INetworkPolicyManager", "registerListener" | "unregisterListener") => {
+                Vec::new()
+            }
+            (
+                "android.net.INetworkPolicyManager",
+                "getRestrictBackground"
+                | "isUidNetworkingBlocked"
+                | "isUidRestrictedOnMeteredNetworks",
+            ) => vec![Value::Bool(false)],
+            (
+                "android.net.INetworkPolicyManager",
+                "getRestrictBackgroundByCaller" | "getRestrictBackgroundStatus",
+            ) => vec![Value::Int(RESTRICT_BACKGROUND_STATUS_DISABLED)],
+            _ => {
+                return Err(ServiceError::UnsupportedAndroidApi {
+                    interface: interface.to_string(),
+                    code: method.code,
+                    method: method.name.clone(),
+                })
+            }
+        };
+        Ok(CallResult {
+            reply,
+            deliveries: Vec::new(),
+        })
+    }
+}
+
 // ---------------------------------------------------------------------------
 // game / virtual device / content capture / voice
 // ---------------------------------------------------------------------------

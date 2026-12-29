@@ -66,6 +66,7 @@ fn install_probe(host: &mut ServiceHost) {
     let mut pms = pms.lock().unwrap();
     let primary = pms.primary_mut();
     primary.services.push(ServiceInfo {
+        attribution_tags: Default::default(),
         name: SERVICE.to_string(),
         package_name: PACKAGE.to_string(),
         process_name: PACKAGE.to_string(),
@@ -253,6 +254,7 @@ fn only_a_real_change_rebinds() {
     let state = a11y_state(&mut host);
     let pms = state.lock().unwrap().pms.clone().expect("pms");
     pms.lock().unwrap().primary_mut().services.push(ServiceInfo {
+        attribution_tags: Default::default(),
         name: format!("{PACKAGE}.OtherService"),
         package_name: PACKAGE.to_string(),
         process_name: PACKAGE.to_string(),

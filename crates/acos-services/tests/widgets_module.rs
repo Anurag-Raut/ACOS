@@ -134,6 +134,7 @@ fn install_provider_info(
 fn install_service(host: &mut ServiceHost, package: &str, class: &str, permission: &str) {
     let pms = host.pms_state().expect("pms state");
     pms.lock().unwrap().packages[0].services.push(ServiceInfo {
+        attribution_tags: Default::default(),
         name: class.to_string(),
         package_name: package.to_string(),
         process_name: package.to_string(),

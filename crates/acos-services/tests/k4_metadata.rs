@@ -99,6 +99,7 @@ fn state_with_meta_data() -> PmsState {
         grant_uri_permissions: false,
         init_order: 0,
         meta_data: manifest_meta_data(),
+        attribution_tags: Default::default(),
     });
     state
 }

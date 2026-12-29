@@ -40,6 +40,7 @@ fn state_with_two_packages() -> (ServiceHost, Arc<Mutex<A11yState>>) {
         second.app.package_name = SERVICE_PACKAGE.to_string();
         second.package.package_name = SERVICE_PACKAGE.to_string();
         second.services = vec![ServiceInfo {
+            attribution_tags: Default::default(),
             name: SERVICE_CLASS.to_string(),
             package_name: SERVICE_PACKAGE.to_string(),
             process_name: SERVICE_PACKAGE.to_string(),

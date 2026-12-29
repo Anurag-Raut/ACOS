@@ -586,6 +586,7 @@ fn provider_holder_parcelable(
 ) -> Parcelable {
     let app = AppInfo::for_package(package, 10200, process_name);
     let info = ProviderInfo {
+        attribution_tags: Default::default(),
         name: class.into(),
         package_name: package.into(),
         authority: authority.into(),

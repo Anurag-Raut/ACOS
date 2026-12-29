@@ -454,7 +454,7 @@ const VALID_CONSTRAINT_NAMES: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum ForceSelection {
+pub(crate) enum ForceSelection {
     None,
     All,
     Named(Vec<String>),
@@ -506,17 +506,17 @@ enum ConstraintStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct EvaluatedJobConstraints {
-    context: RunConstraintContext,
+pub(crate) struct EvaluatedJobConstraints {
+    pub(crate) context: RunConstraintContext,
     blocked_by: Vec<String>,
-    unforced_unsatisfied: Vec<String>,
-    unforced_unknown: Vec<String>,
-    earliest_at_ms: Option<u64>,
+    pub(crate) unforced_unsatisfied: Vec<String>,
+    pub(crate) unforced_unknown: Vec<String>,
+    pub(crate) earliest_at_ms: Option<u64>,
     deadline_at_ms: Option<u64>,
-    min_latency_satisfied: bool,
+    pub(crate) min_latency_satisfied: bool,
 }
 
-fn read_battery_snapshot(host: &ServiceHost) -> Option<BatteryState> {
+pub(crate) fn read_battery_snapshot(host: &ServiceHost) -> Option<BatteryState> {
     host.battery_state()
         .map(|s| s.lock().unwrap_or_else(PoisonError::into_inner).clone())
 }
@@ -627,7 +627,7 @@ fn evaluate_host_constraints(host: &ServiceHost) -> (&'static str, &'static str,
     )
 }
 
-fn evaluate_job_constraints(
+pub(crate) fn evaluate_job_constraints(
     conn: ConnectivitySnapshot,
     battery: Option<&BatteryState>,
     job: &JobRecord,

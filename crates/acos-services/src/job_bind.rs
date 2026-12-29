@@ -670,6 +670,23 @@ fn unbind_deliveries(binding: &ServiceBinding) -> Vec<PendingDelivery> {
     out
 }
 
+/// Runs a job nobody waits for: its result is applied when the app reports it.
+pub fn start_unattended(
+    host: &mut ServiceHost,
+    bind: &Arc<Mutex<JobBindState>>,
+    record: &JobRecord,
+    constraints: RunConstraintContext,
+) -> Result<()> {
+    let (exec_id, _) = plan_run_with_constraints(host, bind, record, constraints)?;
+    let mut guard = bind
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(exec) = guard.execs.get_mut(&exec_id) {
+        exec.async_running = true;
+    }
+    Ok(())
+}
+
 pub fn plan_run(
     host: &mut ServiceHost,
     bind: &Arc<Mutex<JobBindState>>,
@@ -691,8 +708,8 @@ pub fn plan_run_with_constraints(
     let app_thread = app_thread_for_package(host, &package)?;
     let owner_tag = crate::atms::process_tag_of(app_thread);
 
-    {
-        let guard = bind
+    for state in host.job_binds().iter().chain([bind]) {
+        let guard = state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.is_job_running(record.uid, record.namespace.as_deref(), record.id()) {
@@ -1580,8 +1597,8 @@ impl JobCallbackNode {
     }
 
     fn handle_ack_start(&mut self, job_id: i32, ongoing: bool) -> Result<()> {
-        let mut guard = self
-            .bind
+        let bind = Arc::clone(&self.bind);
+        let mut guard = bind
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let exec = guard
@@ -1619,6 +1636,17 @@ impl JobCallbackNode {
             exec.phase = ExecPhase::Running;
             exec.waiter.mark_settled();
         }
+        let ExecPhase::Finished { wants_reschedule } = exec.phase else {
+            return Ok(());
+        };
+        if !exec.async_running {
+            return Ok(());
+        }
+        let Some(exec) = self.detach_exec(&mut guard) else {
+            return Ok(());
+        };
+        drop(guard);
+        self.record_async_completion(exec, wants_reschedule, false);
         Ok(())
     }
 
@@ -1699,7 +1727,7 @@ impl JobCallbackNode {
                 });
             }
             exec.job_finished_reschedule = Some(reschedule);
-            let async_running = exec.async_running;
+            let async_running = exec.async_running && exec.phase != ExecPhase::Starting;
             if matches!(
                 exec.phase,
                 ExecPhase::Running | ExecPhase::Stopping { .. } | ExecPhase::Finished { .. }

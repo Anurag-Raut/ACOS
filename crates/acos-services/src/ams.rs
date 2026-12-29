@@ -1265,6 +1265,18 @@ pub struct ManifestDb {
     pub service_processes: std::collections::BTreeMap<(String, String), (String, bool)>,
 }
 
+/// A named isolated instance is kept as `Class:instance`, like AOSP's
+/// `ServiceRecord.instanceName`.
+#[must_use]
+pub fn declared_service_class(class: &str) -> &str {
+    class.split_once(':').map_or(class, |(class, _)| class)
+}
+
+pub(crate) fn service_instance_arg<'a>(method: &str, arg: Option<&'a Value>) -> Option<&'a str> {
+    arg.filter(|_| method == "bindServiceInstance")
+        .and_then(Value::as_str)
+}
+
 impl ManifestDb {
     /// An empty database.
     #[must_use]
@@ -1472,7 +1484,7 @@ impl ManifestDb {
     pub fn service_process_name(&self, package: &str, class: &str) -> String {
         match self
             .service_processes
-            .get(&(package.to_string(), class.to_string()))
+            .get(&(package.to_string(), declared_service_class(class).to_string()))
         {
             Some((base, true)) => format!("{base}:{class}"),
             Some((base, false)) => base.clone(),
@@ -1483,7 +1495,7 @@ impl ManifestDb {
     #[must_use]
     pub fn service_isolated(&self, package: &str, class: &str) -> bool {
         self.service_processes
-            .get(&(package.to_string(), class.to_string()))
+            .get(&(package.to_string(), declared_service_class(class).to_string()))
             .is_some_and(|(_, isolated)| *isolated)
     }
 
@@ -2017,6 +2029,45 @@ impl ManifestDb {
     #[must_use]
     pub fn find_service(&self, intent: &IntentFacts) -> Option<DeclaredComponent> {
         self.matching_services(intent).into_iter().next()
+    }
+
+    pub fn find_service_instance(
+        &self,
+        intent: &IntentFacts,
+        instance: Option<&str>,
+    ) -> Result<Option<DeclaredComponent>> {
+        let Some(instance) = instance else {
+            return Ok(self.find_service(intent));
+        };
+        let illegal = |message: String| {
+            Err(ServiceError::android(
+                crate::exception::EX_ILLEGAL_ARGUMENT,
+                message,
+            ))
+        };
+        if instance.is_empty()
+            || !instance
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+        {
+            return illegal("Illegal instanceName".into());
+        }
+        if intent.component.is_none() {
+            return illegal(format!(
+                "Can't use custom instance name '{instance}' without expicit component in Intent"
+            ));
+        }
+        let Some(mut component) = self.find_service(intent) else {
+            return Ok(None);
+        };
+        if !self.service_isolated(&component.package, &component.class) {
+            return illegal(format!(
+                "Can't use instance name '{instance}' with non-isolated non-sdk sandbox service '{}'",
+                component.class
+            ));
+        }
+        component.class = format!("{}:{instance}", component.class);
+        Ok(Some(component))
     }
 
     /// Every declared service matching `intent`, across every installed
@@ -2977,6 +3028,8 @@ impl BroadcastSender {
     }
 }
 
+const ACTION_CLOSE_SYSTEM_DIALOGS: &str = "android.intent.action.CLOSE_SYSTEM_DIALOGS";
+
 /// The uid of `com.android.shell`.
 pub const SHELL_UID: u32 = 2000;
 
@@ -3306,6 +3359,8 @@ pub struct AmsState {
     /// bare unit-test state, where a request resolves as unsupported.
     pub runtime_permissions:
         Option<std::sync::Arc<std::sync::Mutex<crate::permissions::PermissionStore>>>,
+    /// `am instrument` runs from the shell, whose permissions cover its process.
+    pub instrumented: bool,
     /// The session's package-manager state, for component enabled settings.
     pub pms: Option<std::sync::Arc<std::sync::Mutex<crate::pms::PmsState>>>,
     /// The session's shared AppOps state, for broadcast `appOp` checks.
@@ -3404,6 +3459,7 @@ impl AmsState {
             next_task_id: 1,
             next_token: 0x1000_0000,
             runtime_permissions: None,
+            instrumented: false,
             pms: None,
             ..Self::default()
         }
@@ -3815,6 +3871,41 @@ impl AmsState {
                 sender.uid
             ),
         })
+    }
+
+    /// `ActivityTaskManagerService.checkCanCloseSystemDialogs`: `Ok(false)` is a
+    /// silently dropped request, which is what an app below target SDK 31 gets.
+    fn check_can_close_system_dialogs(&self, sender: &BroadcastSender) -> Result<bool> {
+        const PERMISSION: &str = "android.permission.BROADCAST_CLOSE_SYSTEM_DIALOGS";
+        if caller_is_system(sender.uid)
+            || self.instrumented
+            || self.runtime_permissions.as_ref().is_some_and(|store| {
+                store
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .check_uid_permission(sender.uid, PERMISSION)
+                    == crate::permissions::PERMISSION_GRANTED
+            })
+        {
+            return Ok(true);
+        }
+        let target_sdk = self
+            .manifests
+            .package(&sender.package)
+            .and_then(|record| record.target_sdk)
+            .unwrap_or(0);
+        if target_sdk < 31 {
+            return Ok(false);
+        }
+        Err(ServiceError::android(
+            crate::exception::EX_SECURITY,
+            format!(
+                "Permission Denial: {ACTION_CLOSE_SYSTEM_DIALOGS} broadcast from {} (pid={}, uid={}) requires {PERMISSION}.",
+                sender.package,
+                acos_parcel::calling_pid(),
+                sender.uid
+            ),
+        ))
     }
 
     fn validate_dynamic_registration(
@@ -5227,7 +5318,7 @@ impl AmsState {
             result_to: 0,
             request_code: -1,
             result_who: None,
-            origin: LaunchOrigin::Guest,
+            origin: LaunchOrigin::Host,
             caller_tag,
             launched_from_uid: i32::try_from(acos_parcel::calling_uid())
                 .unwrap_or(crate::atms::INVALID_UID),
@@ -6608,8 +6699,9 @@ impl AmsState {
         connection: u64,
         intent: &IntentFacts,
         flags: i64,
+        instance: Option<&str>,
     ) -> Result<Option<u64>> {
-        let Some(component) = self.manifests.find_service(intent) else {
+        let Some(component) = self.manifests.find_service_instance(intent, instance)? else {
             self.note_gms_probe_intent(intent);
             return Ok(None);
         };
@@ -8534,7 +8626,12 @@ pub fn dispatch_with_caller(
             let flags = value(5).and_then(Value::as_long).unwrap_or(0);
             let result = i32::from(
                 state
-                    .bind_service(connection, &intent, flags)?
+                    .bind_service(
+                        connection,
+                        &intent,
+                        flags,
+                        service_instance_arg(&method.name, value(6)),
+                    )?
                     .is_some(),
             );
             vec![Value::Int(result)]
@@ -8710,6 +8807,14 @@ pub fn dispatch_with_caller(
                 }
             }
             state.enforce_protected_broadcast(&intent, &sender)?;
+            if intent.action.as_deref() == Some(ACTION_CLOSE_SYSTEM_DIALOGS)
+                && !state.check_can_close_system_dialogs(&sender)?
+            {
+                return Ok(Some(CallResult {
+                    reply: vec![Value::Int(0)],
+                    deliveries: Vec::new(),
+                }));
+            }
             if sticky {
                 if result_to != 0 {
                     return Err(ordered_broadcast_unsupported());
@@ -8739,6 +8844,20 @@ pub fn dispatch_with_caller(
                 },
             )?;
             vec![Value::Int(count)]
+        }
+        "closeSystemDialogs" => {
+            let sender = state.sender_for_uid(acos_parcel::calling_uid());
+            if state.check_can_close_system_dialogs(&sender)? {
+                let mut intent = IntentFacts::action(ACTION_CLOSE_SYSTEM_DIALOGS);
+                intent.flags = FLAG_RECEIVER_REGISTERED_ONLY | FLAG_RECEIVER_FOREGROUND;
+                if let Some(reason) = value(0).and_then(Value::as_str) {
+                    intent
+                        .extras
+                        .insert("reason".into(), Extra::String(reason.to_string()));
+                }
+                state.broadcast_to_receivers(&intent)?;
+            }
+            Vec::new()
         }
         "unbroadcastIntent" => {
             let intent = intent(1)?;

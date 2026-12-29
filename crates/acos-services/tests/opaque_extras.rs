@@ -260,6 +260,7 @@ fn assert_delivers_the_extras(path: &str, bytes: &[u8]) {
 fn manifests() -> ManifestDb {
     let mut db = ManifestDb::new();
     db.packages.push(PackageRecord {
+        component_attribution_tags: Default::default(),
         package: PACKAGE.into(),
         uid: 10_200,
         activities: vec![DeclaredComponent {
@@ -612,6 +613,7 @@ fn services() -> HostServices {
 fn service_infos() -> (ServiceInfo, AppInfo) {
     (
         ServiceInfo {
+            attribution_tags: Default::default(),
             name: TARGET.into(),
             package_name: PACKAGE.into(),
             process_name: PACKAGE.into(),

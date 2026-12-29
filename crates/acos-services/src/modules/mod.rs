@@ -7,6 +7,7 @@ pub mod biometric;
 pub mod camera;
 pub mod camera_metadata;
 pub mod bluetooth;
+pub mod downloads;
 pub mod gms;
 pub mod jobs;
 pub mod keystore;
@@ -65,7 +66,8 @@ pub fn system_app_apk_for_profile(
             .or_else(|| widgets::system_app_apk(module, app, config))
             .or_else(|| settings::system_app_apk(module, app, config))
             .or_else(|| wallpaper::system_app_apk(module, app, config))
-            .or_else(|| media_projection::system_app_apk(module, app, config)),
+            .or_else(|| media_projection::system_app_apk(module, app, config))
+            .or_else(|| downloads::system_app_apk(module, app, config)),
         crate::module::Profile::Microg => gms::system_app_apk(module, app, config),
         _ => None,
     }

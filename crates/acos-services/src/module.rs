@@ -871,6 +871,15 @@ fn staging_hint(module: &str, app: &str, path: &std::path::Path) -> String {
             app
         );
     }
+    if module == crate::modules::downloads::MODULE_ID {
+        return format!(
+            "extract the stock download provider to {}: run `tools/fetch/art-sysroot.sh`, or \
+             point ACOS_DOWNLOAD_PROVIDER_APK at a DownloadProvider.apk of an API 34 image; \
+             DownloadManager needs the {} package",
+            path.display(),
+            app
+        );
+    }
     if module == crate::modules::media_projection::MODULE_ID {
         return format!(
             "stage the System UI APK at {}: run `ACOS_BUILD_ONLY=systemui tools/build/build-apps.sh` \
@@ -3193,7 +3202,8 @@ impl RegistryState {
              the manifest declares `android.software.live_wallpaper` or its DEX \
              references live wallpaper APIs, `system.media-projection` (`real`) when \
              the manifest declares `android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION` \
-             or its DEX references MediaProjection, and `network` (`real`) when the \
+             or its DEX references MediaProjection, `system.downloads` (`real`) when \
+             the DEX references `android.app.DownloadManager`, and `network` (`real`) when the \
              manifest declares `android.permission.INTERNET` and the Host can give a \
              network; an explicit `services` spec for that module \
              (including `off`) always wins, and an auto-attached module whose \
@@ -3503,6 +3513,7 @@ impl ModuleRegistry {
             Box::new(crate::modules::settings::SettingsModule::new()),
             Box::new(crate::modules::wallpaper::WallpaperModule::new()),
             Box::new(crate::modules::media_projection::MediaProjectionModule::new()),
+            Box::new(crate::modules::downloads::DownloadsModule::new()),
             Box::new(crate::modules::keystore::KeystoreModule::new()),
             Box::new(crate::modules::jobs::JobsModule::new()),
             Box::new(crate::modules::battery::BatteryModule::new()),

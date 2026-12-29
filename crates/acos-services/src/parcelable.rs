@@ -1963,6 +1963,11 @@ pub static SPECS: &[ParcelableSpec] = &[
         ],
         verification: Verification::Full,
     },
+    ParcelableSpec {
+        class: "android.app.servertransaction.TopResumedActivityChangeItem",
+        fields: &[FieldOp::Bool],
+        verification: Verification::Curated,
+    },
     // `com.android.internal.content.ReferrerIntent.writeToParcel`: the
     // `Splice`/`Intent` payload (no presence marker), then the referrer
     // string. Curated rather than Full: the scanner's linear walk of a
@@ -2698,6 +2703,24 @@ pub static SPECS: &[ParcelableSpec] = &[
         class: "android.net.IpPrefix",
         fields: &[FieldOp::ByteArray, FieldOp::Int],
         verification: Verification::Full,
+    },
+    // `StatusBarNotification.writeToParcel` (`StatusBarNotification.java:230-257`).
+    ParcelableSpec {
+        class: "android.service.notification.StatusBarNotification",
+        fields: &[
+            FieldOp::Str16,
+            FieldOp::Str16,
+            FieldOp::Int,
+            FieldOp::Cond(&[FieldOp::Str16]),
+            FieldOp::Int,
+            FieldOp::Int,
+            FieldOp::Nested("android.app.Notification"),
+            FieldOp::Nested("android.os.UserHandle"),
+            FieldOp::Long,
+            FieldOp::Cond(&[FieldOp::Str16]),
+            FieldOp::Cond(&[FieldOp::Int]),
+        ],
+        verification: Verification::Curated,
     },
     // ---- MODNOTIF3: the posted notification and its action -----------------
     //

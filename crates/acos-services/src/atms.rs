@@ -1073,6 +1073,8 @@ pub struct AtmsState {
     pub pending_lifecycle_calls: Vec<PendingLifecycleCall>,
     /// Resumed activities that still need `IApplicationThread.scheduleEnterAnimationComplete`.
     pub pending_enter_animation_complete: Vec<(u32, u64)>,
+    top_resumed: Option<u64>,
+    pending_top_resumed: Vec<(u64, bool)>,
     /// Activities whose current resume has already armed the enter-animation delivery.
     enter_animation_reported: std::collections::BTreeSet<u64>,
     /// Resumed activities waiting for their first window draw.
@@ -1260,6 +1262,8 @@ impl AtmsState {
             home_leave_paused: None,
             pending_lifecycle_calls: Vec::new(),
             pending_enter_animation_complete: Vec::new(),
+            top_resumed: None,
+            pending_top_resumed: Vec::new(),
             enter_animation_reported: std::collections::BTreeSet::new(),
             awaiting_enter_animation_draw: std::collections::BTreeSet::new(),
             display_rotation: 0,
@@ -2197,7 +2201,9 @@ impl AtmsState {
                 "android.content.ComponentName",
                 vec![
                     Value::Str(Some(item.package.clone())),
-                    Value::Str(Some(item.class.clone())),
+                    Value::Str(Some(
+                        crate::ams::declared_service_class(&item.class).to_string(),
+                    )),
                 ],
             );
             out.push(Value::Parcelable(Parcelable::ordered(
@@ -3532,10 +3538,26 @@ impl AtmsState {
         self.tops.insert(tag, token);
         self.publish_top(tag);
         self.publish_top_activity_to_wms(token);
+        self.update_top_resumed(token, shade_overlay);
         // MPROC5c: the foreground transition is what starts (and restarts) every
         // process's idle clock: the winner is active now, and the losers became
         // background now.
         self.mark_process_active(tag);
+    }
+
+    /// The `multiwindow` module reports the focus between split and freeform
+    /// panes itself.
+    fn update_top_resumed(&mut self, token: u64, shade_overlay: bool) {
+        let fullscreen = self
+            .token_task_id(token)
+            .is_none_or(|task| self.pip_task_is_fullscreen(task));
+        if shade_overlay || !fullscreen || self.top_resumed == Some(token) {
+            return;
+        }
+        if let Some(previous) = self.top_resumed.replace(token) {
+            self.pending_top_resumed.push((previous, false));
+        }
+        self.pending_top_resumed.push((token, true));
     }
 
     /// The process tag an activity token belongs to (peer binder id bits).
@@ -9412,6 +9434,23 @@ fn drain_lifecycle_deliveries(state: &mut AtmsState) -> Vec<crate::host::Pending
         .into_iter()
         .map(|call| (call.tag, call.method, call.args))
         .collect();
+    for (token, on_top) in std::mem::take(&mut state.pending_top_resumed) {
+        let live = state.activities.iter().any(|a| {
+            a.token == token && !a.finished && a.lifecycle != ActivityLifecycle::Destroyed
+        });
+        if live {
+            let transaction = crate::client_transaction::client_transaction(
+                Some(acos_parcel::BinderId(token)),
+                None,
+                vec![crate::client_transaction::top_resumed_item(on_top)],
+            );
+            calls.push((
+                state.activity_tag(token),
+                "scheduleTransaction".into(),
+                vec![Value::TypedObject(transaction)],
+            ));
+        }
+    }
     for (tag, token) in enters {
         calls.push((
             tag,

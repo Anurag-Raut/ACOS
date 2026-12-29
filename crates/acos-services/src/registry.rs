@@ -65,6 +65,7 @@ pub const NAMES: &[(&str, &str)] = &[
     ("media_router", "android.media.IMediaRouterService"),
     ("graphicsstats", "android.view.IGraphicsStats"),
     ("network_management", "android.os.INetworkManagementService"),
+    ("netpolicy", "android.net.INetworkPolicyManager"),
     ("game", "android.app.IGameManagerService"),
     (
         "virtualdevice",
@@ -791,6 +792,9 @@ pub fn install_with_handles_and_insets(
             Box::new(crate::misc::NetService::new(Arc::clone(&net))) as Box<dyn ServiceObject>
         },
     );
+    host.register("netpolicy", "android.net.INetworkPolicyManager", |_w| {
+        Box::new(crate::misc::NetworkPolicyService) as Box<dyn ServiceObject>
+    });
     host.register("game", "android.app.IGameManagerService", move |_w| {
         Box::new(crate::misc::GameService::new(Arc::clone(&game))) as Box<dyn ServiceObject>
     });

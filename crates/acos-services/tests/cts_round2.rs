@@ -454,13 +454,17 @@ fn resume_primary(service: &mut AtmsService, token: u64) {
 }
 
 fn resume_result(service: &mut AtmsService, token: u64) -> CallResult {
-    atms_call(
+    let mut result = atms_call(
         service,
         CLIENT_CONTROLLER,
         "activityResumed",
         &[binder(token), Value::Bool(true)],
     )
-    .expect("activityResumed")
+    .expect("activityResumed");
+    result
+        .deliveries
+        .retain(|delivery| delivery.method != "scheduleTransaction");
+    result
 }
 
 fn enter_animation_state() -> (

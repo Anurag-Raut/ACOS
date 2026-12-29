@@ -107,6 +107,7 @@ fn persistable_bundle_value() -> Parcelable {
 /// `ComponentInfo.applicationInfo` payload from the hello-views `AppInfo`.
 fn service_info_value(app: &acos_services::pms::AppInfo) -> Parcelable {
     acos_services::pms::ServiceInfo {
+        attribution_tags: Default::default(),
         name: "dev.acos.fixtures.svcprovider.EchoService".into(),
         package_name: "dev.acos.fixtures.svcprovider".into(),
         process_name: "dev.acos.fixtures.svcprovider".into(),

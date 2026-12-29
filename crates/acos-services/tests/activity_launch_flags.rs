@@ -585,7 +585,8 @@ fn a_launch_overtaken_by_a_clear_is_destroyed_once_the_guest_reports_it() {
     assert_eq!(sent.len(), 2, "Pause + Destroy for STANDARD: {sent:?}");
     assert_eq!(
         session.resumed(FRESH),
-        vec!["scheduleEnterAnimationComplete"]
+        vec!["scheduleTransaction", "scheduleEnterAnimationComplete"],
+        "top-resumed change, then the enter animation"
     );
     let state = session.state.lock().unwrap();
     assert!(state.ams.pending_finishes.is_empty());

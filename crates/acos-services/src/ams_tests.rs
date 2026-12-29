@@ -334,7 +334,7 @@
         assert!(state.services[&key].started);
 
         let binder = state
-            .bind_service(0xabc, &intent, 0)
+            .bind_service(0xabc, &intent, 0, None)
             .expect("bind")
             .expect("the declared service resolves");
         assert_eq!(state.pending_binds.len(), 1);
@@ -389,7 +389,7 @@
         );
         let key = "dev.acos.fixtures.svcprovider/dev.acos.fixtures.svcprovider.EchoService";
         state.start_service(&intent).unwrap();
-        state.bind_service(0xabc, &intent, 1).unwrap();
+        state.bind_service(0xabc, &intent, 1, None).unwrap();
         assert!(state.stop_service(&intent).unwrap());
         assert!(state.services.contains_key(key), "still bound");
         assert!(state.unbind_service(0xabc));
@@ -409,11 +409,11 @@
         );
         let key = "dev.acos.fixtures.svcprovider/dev.acos.fixtures.svcprovider.EchoService";
 
-        state.bind_service(0x1, &intent, 0).unwrap().expect("plain");
+        state.bind_service(0x1, &intent, 0, None).unwrap().expect("plain");
         assert!(!state.services.contains_key(key), "a plain bind is no live work");
         assert!(state.take_spawn_requests().is_empty());
 
-        state.bind_service(0x2, &intent, 1).unwrap().expect("auto");
+        state.bind_service(0x2, &intent, 1, None).unwrap().expect("auto");
         assert_eq!(state.services[key].bind_count, 1);
         assert!(state.unbind_service(0x1));
         assert_eq!(state.services[key].bind_count, 1, "a plain unbind leaves the count");
@@ -436,7 +436,7 @@
         };
         assert_eq!(state.start_service(&gms_action).expect("no error"), None);
         assert_eq!(
-            state.bind_service(0x1, &gms_action, 1).expect("no error"),
+            state.bind_service(0x1, &gms_action, 1, None).expect("no error"),
             None
         );
         assert!(!state.stop_service(&gms_action).expect("no error"));
@@ -446,7 +446,7 @@
             "com.google.android.gms.chimera.GmsIntentOperationService",
         );
         assert_eq!(state.start_service(&missing).expect("no error"), None);
-        assert_eq!(state.bind_service(0x2, &missing, 1).expect("no error"), None);
+        assert_eq!(state.bind_service(0x2, &missing, 1, None).expect("no error"), None);
         // Nothing was recorded as running or bound, and no process was requested.
         assert!(state.services.is_empty());
         assert!(state.pending_binds.is_empty());
@@ -477,7 +477,7 @@
         assert_eq!(package, "dev.acos.fixtures.svcprovider");
         assert_eq!(class, "dev.acos.fixtures.svcprovider.EchoService");
         assert!(state
-            .bind_service(0x3, &implicit, 1)
+            .bind_service(0x3, &implicit, 1, None)
             .expect("bind")
             .is_some());
         // A different action under the same package does not match.
@@ -525,7 +525,7 @@
             package: Some("com.example".into()),
             ..IntentFacts::default()
         };
-        assert_eq!(state.bind_service(1, &unrelated, 0).unwrap(), None);
+        assert_eq!(state.bind_service(1, &unrelated, 0, None).unwrap(), None);
         assert_eq!(prompts.lock().unwrap().gms_probes().total, 0);
 
         let gms = IntentFacts {
@@ -533,7 +533,7 @@
             package: Some("com.google.android.gms".into()),
             ..IntentFacts::default()
         };
-        assert_eq!(state.bind_service(2, &gms, 1).unwrap(), None);
+        assert_eq!(state.bind_service(2, &gms, 1, None).unwrap(), None);
         assert_eq!(state.start_service(&gms).unwrap(), None);
         let register = IntentFacts {
             action: Some("com.google.android.c2dm.intent.REGISTER".into()),
@@ -6278,4 +6278,77 @@ fn service_process_name_keeps_the_declared_secondary_process() {
         ];
         let reply = dispatch_ok(&mut state, "updateServiceGroup", &args);
         assert!(reply.is_empty());
+    }
+
+    #[test]
+    fn named_isolated_service_instances_are_separate_processes() {
+        const PKG: &str = "dev.acos.browser";
+        let mut state = AmsState::default();
+        state.manifests.packages.push(PackageRecord {
+            package: PKG.into(),
+            uid: 10_100,
+            services: ["Tab", "Plain"]
+                .map(|class| DeclaredComponent {
+                    package: PKG.into(),
+                    class: format!("{PKG}.{class}"),
+                    exported: false,
+                    launch_mode: 0,
+                    filters: vec![],
+                    permission: None,
+                })
+                .to_vec(),
+            ..PackageRecord::default()
+        });
+        state
+            .manifests
+            .service_processes
+            .insert((PKG.into(), format!("{PKG}.Tab")), (format!("{PKG}:tab"), true));
+        let tab = IntentFacts::explicit(PKG, format!("{PKG}.Tab"));
+        for (connection, instance) in [(1, None), (2, Some("one")), (3, Some("two"))] {
+            assert!(state.bind_service(connection, &tab, 1, instance).unwrap().is_some());
+        }
+        let processes: Vec<String> = state
+            .take_spawn_requests()
+            .into_iter()
+            .inspect(|request| assert!(request.isolated))
+            .map(|request| request.process_name)
+            .collect();
+        assert_eq!(
+            processes,
+            [
+                "dev.acos.browser:tab:dev.acos.browser.Tab",
+                "dev.acos.browser:tab:dev.acos.browser.Tab:one",
+                "dev.acos.browser:tab:dev.acos.browser.Tab:two",
+            ]
+        );
+        let plain = IntentFacts::explicit(PKG, format!("{PKG}.Plain"));
+        for (intent, instance) in [(&tab, "bad-name"), (&plain, "one")] {
+            assert!(matches!(
+                state.bind_service(4, intent, 1, Some(instance)),
+                Err(ServiceError::Android { code: crate::exception::EX_ILLEGAL_ARGUMENT, .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn close_system_dialogs_is_refused_from_target_31_and_dropped_below() {
+        let mut state = AmsState::default();
+        let sender = |package: &str| BroadcastSender { uid: 10_100, package: package.into() };
+        for (package, target_sdk) in [("dev.acos.old", 30), ("dev.acos.new", 31)] {
+            state.manifests.packages.push(PackageRecord {
+                package: package.into(),
+                uid: 10_100,
+                activities: vec![],
+                services: vec![],
+                receivers: vec![],
+                providers: vec![],
+                target_sdk: Some(target_sdk),
+                disabled: Default::default(),
+                component_splits: Default::default(),
+                component_attribution_tags: Default::default(),
+            });
+        }
+        assert!(!state.check_can_close_system_dialogs(&sender("dev.acos.old")).unwrap());
+        assert!(state.check_can_close_system_dialogs(&sender("dev.acos.new")).is_err());
+        assert!(state.check_can_close_system_dialogs(&BroadcastSender::system()).unwrap());
     }

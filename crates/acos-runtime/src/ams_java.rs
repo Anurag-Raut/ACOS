@@ -1113,7 +1113,7 @@ pub fn transact(
             }
             let flags = args.get(5).map(Arg::long).unwrap_or(0);
             let bound = state
-                .bind_service(connection, &intent, flags)
+                .bind_service(connection, &intent, flags, None)
                 .map_err(err)?;
             reply.write_int32(i32::from(bound.is_some()));
             Ok(Vec::new())

@@ -83,6 +83,29 @@ fn two_activity_task() -> (Arc<Mutex<AtmsState>>, AtmsService, u64, u64) {
         .expect("second activity starts in the same task");
     assert_eq!(code, START_SUCCESS);
     let second = GUEST_TAG | 0x22;
+    let mut app = acos_services::pms::AppInfo::hello_views_fallback("/data/app/base.apk".as_ref());
+    app.package_name = PKG.into();
+    let activity = acos_services::pms::ActivityInfo {
+        name: SECOND.into(),
+        package_name: PKG.into(),
+        launch_mode: 0,
+        document_launch_mode: 0,
+        declared: Default::default(),
+        max_recents: 0,
+        flags: 0x200,
+        theme: 0,
+        label_res: 0,
+        non_localized_label: None,
+        exported: true,
+        parent_activity_name: String::new(),
+        meta_data: Vec::new(),
+    };
+    state
+        .lock()
+        .unwrap()
+        .take_launch_for_process(0, PKG, &app, &activity, BinderId(second))
+        .expect("encode launch")
+        .expect("the session sends the launch");
     call(&mut service, "activityResumed", &[binder(second), Value::Bool(true)])
         .expect("second activity adopts");
     (state, service, main, second)

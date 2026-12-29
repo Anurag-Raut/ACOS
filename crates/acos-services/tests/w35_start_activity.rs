@@ -53,6 +53,7 @@ fn manifest_db() -> ManifestDb {
         disabled: Default::default(),
         target_sdk: None,
         component_splits: Default::default(),
+        component_attribution_tags: Default::default(),
     });
     db
 }
