@@ -20,19 +20,19 @@ steps:
   - wait_for:
       selector:
         id: label
-        text: {contains: "ori=port cache=10368000 bounds=0,0,1080,2400 app=0,0,1080,2400 max=0,0,1080,2400 cb=0"}
+        text: {contains: "ori=port cache=10368000 bounds=0,0,1080,2400 app=0,128,1080,2337 max=0,0,1080,2400 cb=0"}
       timeout_ms: 10000
   - rotate:
       orientation: landscape
   - wait_for:
       selector:
         id: label
-        text: {contains: "ori=land cache=10368000 bounds=0,0,2400,1080 app=0,0,2400,1080 max=0,0,2400,1080 cb=1"}
+        text: {contains: "ori=land cache=10368000 bounds=0,0,2400,1080 app=0,128,2400,1017 max=0,0,2400,1080 cb=1"}
       timeout_ms: 10000
   - assert_log:
       tag: AcosEmuConfig
       since_previous_step: false
       patterns:
-        - '^create ori=port cache=10368000 bounds=0,0,1080,2400 app=0,0,1080,2400 max=0,0,1080,2400 cb=0$'
-        - '^config ori=land cache=10368000 bounds=0,0,2400,1080 app=0,0,2400,1080 max=0,0,2400,1080 cb=1$'
+        - '^create ori=port cache=10368000 bounds=0,0,1080,2400 app=0,128,1080,2337 max=0,0,1080,2400 cb=0$'
+        - '^config ori=land cache=10368000 bounds=0,0,2400,1080 app=0,128,2400,1017 max=0,0,2400,1080 cb=1$'
   - assert_no_crash: {}

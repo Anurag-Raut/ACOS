@@ -99,9 +99,9 @@ steps:
       timeout_ms: 20000
       ordered: true
       patterns:
+        - '^ACOSPROBE a paused$'
         - '^ACOSPROBE b created pkg=dev\.acos\.fixtures\.procb\b'
         - '^ACOSPROBE b resumed pkg=dev\.acos\.fixtures\.procb$'
-        - '^ACOSPROBE a paused$'
         - '^ACOSPROBE a stopped$'
 
   # Back from B returns to A, and B's result reached A's onActivityResult

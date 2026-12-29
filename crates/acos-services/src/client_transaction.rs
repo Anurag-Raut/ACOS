@@ -680,7 +680,7 @@ pub fn process_configuration() -> Parcelable {
 pub fn process_configuration_with_ui_mode(ui_mode: i32) -> Parcelable {
     let (density_dpi, width_dp, height_dp) = match crate::display::display_override() {
         Some(o) => (o.density_dpi, o.screen_width_dp(), o.screen_height_dp()),
-        None => (420, 411, 842),
+        None => (420, 411, 914),
     };
     // `new Configuration()` + `setLocales` — the framework's empty
     // `WindowConfiguration` (all-zero bounds, no app bounds, undefined modes).

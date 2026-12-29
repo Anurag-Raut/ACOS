@@ -121,7 +121,7 @@ const server = http.createServer((req, res) => {
   if (path === '/probe-icon.png') {
     count(path);
     const redPng = Buffer.from(
-      'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAH0lEQVR4nGP8z8DwnwEIwDiqgeG/EQ0Mo2EwDAAAG80C/6mN5g8AAAAASUVORK5CYII=',
+      'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAGUlEQVR4nGP4z8DwnxLMMGrAqAGjBgwXAwAwxP4QHCfkAAAAAABJRU5ErkJggg==',
       'base64'
     );
     send(res, 200, 'image/png', { 'Cache-Control': 'no-store' }, redPng);

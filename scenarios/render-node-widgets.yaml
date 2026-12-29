@@ -57,7 +57,7 @@ steps:
   - tap: {selector: {text: {exact: "Popup"}}}
   - wait_for: {selector: {text: {contains: "Close popup"}}, timeout_ms: 10000}
   - capture: {name: popup, format: png, fresh: true}
-  - assert_region: {x: 0, y: 700, w: 1080, h: 1000, hash: "1e7c106a6503fc428c64501f4630f2def551fcddffa349e3a469dcbcb83142c4"}
+  - assert_region: {x: 0, y: 700, w: 1080, h: 1000, hash: "a969253ee546b3bb77bef91af5e0ca7964faece3a37aee1779ad166f978329f0"}
   - tap: {selector: {text: {exact: "Close popup"}}}
   - tap: {selector: {text: {exact: "Spinner"}}, settle: fast}
   - tap: {selector: {text: {exact: "Clear"}}, settle: strict}
