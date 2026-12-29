@@ -269,6 +269,19 @@ impl SharedStorage {
         self.db.is_some()
     }
 
+    #[must_use]
+    pub fn root_dir(&self) -> Option<PathBuf> {
+        self.dir.clone()
+    }
+
+    #[must_use]
+    pub fn storage_root(&self) -> Option<PathBuf> {
+        self.dir
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+    }
+
     /// Register one observer. A second registration of the same binder replaces
     /// the first one, as `ContentService` does per observer binder and URI.
     pub fn observe(&mut self, uri: &str, descendants: bool, binder: BinderId) -> bool {

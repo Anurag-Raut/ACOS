@@ -273,6 +273,7 @@ pub struct ApplicationInfo {
     /// `ApplicationInfo`'s `Default` the single "all attributes absent" value.
     pub supports_screens: SupportsScreens,
     pub theme: Option<u32>,
+    pub network_security_config_res: Option<u32>,
     pub process: Option<String>,
     /// `android:permission` on `<application>` (effective for components).
     pub permission: Option<String>,
@@ -1050,6 +1051,7 @@ fn parse_application(app: &XmlNode, package: &str, res: Option<&ResourceTable>) 
         multi_arch: bool_attr_resolved(app, "multiArch", res),
         supports_screens: SupportsScreens::default(),
         theme: attr_ref(app, "theme"),
+        network_security_config_res: attr_ref(app, "networkSecurityConfig"),
         process: attr_string_resolved(app, "process", res),
         permission: attr_string_resolved(app, "permission", res).filter(|name| !name.is_empty()),
         class_loader_name: attr_string_resolved(app, "classLoaderName", res)

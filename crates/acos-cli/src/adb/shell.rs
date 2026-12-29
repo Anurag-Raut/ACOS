@@ -88,12 +88,14 @@ pub(super) const COMMANDS: &[(&str, Handler)] = &[
     ("appops", appops),
     ("cat", files::cat),
     ("cmd", cmd),
+    ("content", content),
     ("device_config", device_config),
     ("cp", files::cp),
     ("date", date),
     ("dumpsys", dumpsys),
     ("echo", echo),
     ("export", export),
+    ("file", files::file),
     ("getprop", getprop),
     ("id", |_, _| Output::ok("uid=2000(shell) gid=2000(shell) groups=2000(shell)\n")),
     ("input", input),
@@ -208,6 +210,7 @@ fn run_one(words: &[String], shell: &mut Shell<'_>) -> Output {
             | "true"
             | "false"
             | "cat"
+            | "file"
             | "ls"
             | "cp"
             | "mkdir"
@@ -1204,6 +1207,87 @@ fn keycode(name: &str) -> Option<i32> {
 
 
 /// `svc power stayon`: write `Settings.Global.STAY_ON_WHILE_PLUGGED_IN`.
+fn content(shell: &mut Shell<'_>, args: &[&str]) -> Output {
+    let Some((&verb, rest)) = args.split_first() else {
+        return Output::fail("content: missing subcommand (query|update)");
+    };
+    if !matches!(verb, "query" | "update") {
+        return unsupported("content", args);
+    }
+    let mut uri: Option<&str> = None;
+    let mut projection: Option<Vec<String>> = None;
+    let mut selection: Option<&str> = None;
+    let mut binds: Vec<[String; 2]> = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i] {
+            "--uri" if i + 1 < rest.len() => {
+                uri = Some(rest[i + 1]);
+                i += 2;
+            }
+            "--projection" if i + 1 < rest.len() => {
+                projection = Some(
+                    rest[i + 1]
+                        .split(':')
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect(),
+                );
+                i += 2;
+            }
+            "--where" if i + 1 < rest.len() => {
+                selection = Some(rest[i + 1]);
+                i += 2;
+            }
+            "--bind" if i + 1 < rest.len() => {
+                let raw = rest[i + 1];
+                let mut parts = raw.splitn(3, ':');
+                if let (Some(col), Some(_ty), Some(val)) = (parts.next(), parts.next(), parts.next())
+                {
+                    binds.push([col.to_string(), val.to_string()]);
+                }
+                i += 2;
+            }
+            "--user" | "--sort" if i + 1 < rest.len() => {
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    let Some(uri) = uri else {
+        return Output::fail("content: --uri is required");
+    };
+    let id = shell.session_id();
+    let mut req = json!({
+        "op": "shell_content",
+        "verb": verb,
+        "uri": uri,
+        "binds": binds,
+    });
+    if let Some(proj) = projection {
+        req["projection"] = json!(proj);
+    }
+    if let Some(sel) = selection {
+        req["where"] = json!(sel);
+    }
+    match shell.engine.service_op(&id, req) {
+        Ok(reply) if reply.get("ok").and_then(serde_json::Value::as_bool) != Some(false) => {
+            let text = reply
+                .get("value")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            Output::ok(text)
+        }
+        Ok(reply) => Output::fail(
+            reply
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("content command failed"),
+        ),
+        Err(error) => Output::fail(error),
+    }
+}
+
 fn svc(shell: &mut Shell<'_>, args: &[&str]) -> Output {
     let value = match args {
         ["power", "stayon", "true"] => "7",

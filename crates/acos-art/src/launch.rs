@@ -5370,6 +5370,17 @@ pub(crate) fn launch_session(
         pid
     };
     crate::stage("guest-spawned");
+    if acos_services::network::session_has_network() {
+        if let Some(sid) = net_session_id.as_deref() {
+            acos_services::network::set_session_egress(Some(
+                acos_services::network::SessionEgress {
+                    netd_socket: acos_netd::client::socket_path(),
+                    relay_session: crate::spike_net::net_session_name(sid),
+                    dns_socket: sockets.0.join("dnsproxyd"),
+                },
+            ));
+        }
+    }
     if let (Some(gate), Some(policy)) = (&webview_gate, &webview_network) {
         let mut policy = policy.clone();
         policy.netd_socket = Some(acos_netd::client::socket_path());
@@ -20731,6 +20742,34 @@ fn service_request(
                     text("key").unwrap_or(""),
                     text("value"),
                 )
+                .map(|value| serde_json::json!({"value": value}))
+        }
+        "shell_content" => {
+            let verb = request.get("verb").and_then(|v| v.as_str()).unwrap_or("");
+            let uri = request.get("uri").and_then(|v| v.as_str()).unwrap_or("");
+            let projection: Option<Vec<String>> = request
+                .get("projection")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                });
+            let selection = request.get("where").and_then(|v| v.as_str());
+            let binds: Vec<(String, String)> = request
+                .get("binds")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|pair| {
+                            let a = pair.as_array()?;
+                            Some((a.first()?.as_str()?.to_string(), a.get(1)?.as_str()?.to_string()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            peer.host_mut()
+                .shell_content(verb, uri, projection.as_deref(), selection, &binds)
                 .map(|value| serde_json::json!({"value": value}))
         }
         "shell_appops" => peer.host_mut().shell_appops(request),

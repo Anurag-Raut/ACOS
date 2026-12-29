@@ -27,6 +27,7 @@
 //! session in one process would have to move this into the host, and that is
 //! noted in `docs/handoff/NET5` rather than pretended away.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{OnceLock, RwLock};
 
@@ -73,6 +74,30 @@ static BLOCKED_LOOKUPS: AtomicU64 = AtomicU64::new(0);
 
 static BLOCKED: OnceLock<RwLock<Vec<String>>> = OnceLock::new();
 
+#[derive(Debug, Clone)]
+pub struct SessionEgress {
+    pub netd_socket: PathBuf,
+    pub relay_session: String,
+    pub dns_socket: PathBuf,
+}
+
+static SESSION_EGRESS: OnceLock<RwLock<Option<SessionEgress>>> = OnceLock::new();
+
+fn egress_slot() -> &'static RwLock<Option<SessionEgress>> {
+    SESSION_EGRESS.get_or_init(|| RwLock::new(None))
+}
+
+pub fn set_session_egress(egress: Option<SessionEgress>) {
+    if let Ok(mut slot) = egress_slot().write() {
+        *slot = egress;
+    }
+}
+
+#[must_use]
+pub fn session_egress() -> Option<SessionEgress> {
+    egress_slot().read().ok().and_then(|slot| slot.clone())
+}
+
 fn blocked_slot() -> &'static RwLock<Vec<String>> {
     BLOCKED.get_or_init(|| RwLock::new(Vec::new()))
 }
@@ -108,6 +133,9 @@ pub fn clear() {
     BLOCKED_LOOKUPS.store(0, Ordering::Relaxed);
     if let Ok(mut rules) = blocked_slot().write() {
         rules.clear();
+    }
+    if let Ok(mut egress) = egress_slot().write() {
+        *egress = None;
     }
 }
 

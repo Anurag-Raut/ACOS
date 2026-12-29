@@ -1192,6 +1192,20 @@ pub fn install_with_handles_and_insets(
         "com.android.server.am.ContentProviderConnection",
         Box::new(crate::provider::ProviderConnectionService),
     );
+    let downloads_state = Arc::new(Mutex::new(crate::download_provider::DownloadState::default()));
+    host.set_downloads(Arc::clone(&downloads_state));
+    let downloads_binder = host.register_dynamic(
+        crate::picker_provider::CONTENT_PROVIDER_DESCRIPTOR,
+        Box::new(crate::download_provider::DownloadProviderService::new(
+            Arc::clone(&downloads_state),
+            Arc::clone(&shared),
+            Arc::clone(&permissions),
+        )),
+    );
+    let downloads_connection = host.register_dynamic(
+        "com.android.server.am.ContentProviderConnection",
+        Box::new(crate::provider::ProviderConnectionService),
+    );
     // Serve `settings` and `com.acos.picker` from the provider registry:
     // `IActivityManager.getContentProvider` answers with these binders.
     if let Ok(mut state) = atms.lock() {
@@ -1260,6 +1274,22 @@ pub fn install_with_handles_and_insets(
                 init_order: 0,
                 binder: external_storage_binder.0,
                 connection: external_storage_connection.0,
+                no_release_needed: false,
+            });
+        state
+            .provider_registry
+            .register(crate::provider::ProviderEntry {
+                authority: crate::download_provider::DOWNLOAD_AUTHORITY.into(),
+                package: crate::download_provider::DOWNLOAD_PACKAGE.into(),
+                class: crate::download_provider::DOWNLOAD_CLASS.into(),
+                process_name: crate::download_provider::DOWNLOAD_PROCESS.into(),
+                read_permission: String::new(),
+                write_permission: String::new(),
+                exported: true,
+                grant_uri_permissions: true,
+                init_order: 0,
+                binder: downloads_binder.0,
+                connection: downloads_connection.0,
                 no_release_needed: false,
             });
     }

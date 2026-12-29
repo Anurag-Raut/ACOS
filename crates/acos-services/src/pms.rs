@@ -247,6 +247,8 @@ pub struct AppInfo {
     pub shared_library_infos: Vec<SharedLibraryInfo>,
     /// `targetSandboxVersion`.
     pub target_sandbox_version: i32,
+    /// `networkSecurityConfigRes`.
+    pub network_security_config_res: i32,
     /// `<application>` `<meta-data>`, exactly as `PackageParser.parseMetaData`
     /// parsed it (`Package.mAppMetaData`). Sent in the `metaData` Bundle only
     /// when the caller passes [`GET_META_DATA`].
@@ -341,6 +343,7 @@ impl AppInfo {
             shared_library_files: Vec::new(),
             shared_library_infos: Vec::new(),
             target_sandbox_version: 2,
+            network_security_config_res: manifest.application.network_security_config_res.unwrap_or(0) as i32,
             meta_data: manifest.application.meta_data.clone(),
         }
     }
@@ -383,6 +386,7 @@ impl AppInfo {
             shared_library_files: Vec::new(),
             shared_library_infos: Vec::new(),
             target_sandbox_version: 2,
+            network_security_config_res: 0,
             meta_data: Vec::new(),
         }
     }
@@ -428,6 +432,7 @@ impl AppInfo {
             shared_library_files: Vec::new(),
             shared_library_infos: Vec::new(),
             target_sandbox_version: 2,
+            network_security_config_res: 0,
             meta_data: Vec::new(),
         }
     }
@@ -526,7 +531,7 @@ impl AppInfo {
                 Value::Int(0),      // fullBackupContent
                 Value::Int(0),      // dataExtractionRulesRes
                 Value::Bool(false), // crossProfile
-                Value::Int(0),      // networkSecurityConfigRes
+                Value::Int(self.network_security_config_res), // networkSecurityConfigRes
                 Value::Int(0),      // category
                 Value::Int(self.target_sandbox_version),
                 Value::Str8(None), // classLoaderName
@@ -603,6 +608,7 @@ impl AppInfo {
             min_sdk: f.get(46)?.as_int()?,
             target_sdk: f.get(47)?.as_int()?,
             target_sandbox_version: f.get(61)?.as_int()?,
+            network_security_config_res: f.get(59).and_then(Value::as_int).unwrap_or(0),
             split_class_loader_names: match f.get(63) {
                 Some(Value::StringArray(v)) => v.clone(),
                 _ => None,
@@ -2884,6 +2890,7 @@ pub const PLATFORM_PACKAGE: &str = "android";
 const PLATFORM_GUEST_APK: &str = "/system/framework/framework-res.apk";
 const PLATFORM_HOST_APK: &str = ".cache/boot/android-34/framework-res.apk";
 const FLAG_SYSTEM: i32 = 1;
+const FLAG_USES_CLEARTEXT_TRAFFIC: i32 = 1 << 27;
 const PRIVATE_FLAG_PRIVILEGED: i32 = 1 << 3;
 /// `ApplicationInfo.PRIVATE_FLAG_REQUEST_LEGACY_EXTERNAL_STORAGE`.
 const PRIVATE_FLAG_REQUEST_LEGACY_EXTERNAL_STORAGE: i32 = 1 << 29;
@@ -2894,6 +2901,8 @@ pub const EXT_SERVICES_PACKAGE: &str = "com.google.android.ext.services";
 pub const PACKAGE_INSTALLER_PACKAGE: &str = "com.android.packageinstaller";
 /// The shell package (`Shell.apk` on an Android image).
 pub const SHELL_PACKAGE: &str = "com.android.shell";
+/// The built-in DownloadProvider package.
+pub const DOWNLOADS_PACKAGE: &str = "com.android.providers.downloads";
 const PACKAGE_INSTALLER_CLASS: &str = "com.android.packageinstaller.InstallStart";
 const ACTION_INSTALL_PACKAGE: &str = "android.intent.action.INSTALL_PACKAGE";
 const CATEGORY_DEFAULT: &str = "android.intent.category.DEFAULT";
@@ -3011,6 +3020,29 @@ fn synthetic_installer_record() -> InstalledPackage {
     record
 }
 
+fn synthetic_downloads_record() -> InstalledPackage {
+    let mut record = synthetic_system_record(DOWNLOADS_PACKAGE, 1000, true);
+    for app in [&mut record.app, &mut record.package.application] {
+        app.flags |= FLAG_USES_CLEARTEXT_TRAFFIC;
+        app.process_name = crate::download_provider::DOWNLOAD_PROCESS.to_string();
+    }
+    let provider = ProviderInfo {
+        name: crate::download_provider::DOWNLOAD_CLASS.to_string(),
+        package_name: DOWNLOADS_PACKAGE.to_string(),
+        authority: crate::download_provider::DOWNLOAD_AUTHORITY.to_string(),
+        process_name: crate::download_provider::DOWNLOAD_PROCESS.to_string(),
+        read_permission: String::new(),
+        write_permission: String::new(),
+        exported: true,
+        grant_uri_permissions: true,
+        init_order: 0,
+        meta_data: Vec::new(),
+    };
+    record.providers.push(provider.clone());
+    record.package.providers.push(provider);
+    record
+}
+
 /// Synthetic system packages that the framework expects to be installed on
 /// every device: the shared-library host and the package installer.
 fn synthetic_system_package(package: &str) -> Option<&'static InstalledPackage> {
@@ -3026,6 +3058,10 @@ fn synthetic_system_package(package: &str) -> Option<&'static InstalledPackage> 
         SHELL_PACKAGE => {
             static RECORD: std::sync::OnceLock<InstalledPackage> = std::sync::OnceLock::new();
             Some(RECORD.get_or_init(synthetic_shell_record))
+        }
+        DOWNLOADS_PACKAGE => {
+            static RECORD: std::sync::OnceLock<InstalledPackage> = std::sync::OnceLock::new();
+            Some(RECORD.get_or_init(synthetic_downloads_record))
         }
         _ => None,
     }
@@ -4778,13 +4814,24 @@ impl PmsState {
         &self,
         authority: &str,
     ) -> Option<(&InstalledPackage, &ProviderInfo)> {
-        self.packages.iter().find_map(|record| {
-            record
-                .providers
-                .iter()
-                .find(|p| p.authority == authority)
-                .map(|p| (record, p))
-        })
+        self.packages
+            .iter()
+            .find_map(|record| {
+                record
+                    .providers
+                    .iter()
+                    .find(|p| p.authority == authority)
+                    .map(|p| (record, p))
+            })
+            .or_else(|| {
+                if authority == crate::download_provider::DOWNLOAD_AUTHORITY {
+                    let record = synthetic_system_package(DOWNLOADS_PACKAGE)?;
+                    let provider = record.providers.first()?;
+                    Some((record, provider))
+                } else {
+                    None
+                }
+            })
     }
 
     /// Publish `guest` as the installed APK's `sourceDir`/`publicSourceDir`.

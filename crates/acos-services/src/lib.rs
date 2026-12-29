@@ -61,6 +61,7 @@ pub mod cursor;
 pub mod declared;
 pub mod display;
 pub mod display_events;
+pub mod download_provider;
 pub mod error;
 pub mod exception;
 pub mod external_storage;

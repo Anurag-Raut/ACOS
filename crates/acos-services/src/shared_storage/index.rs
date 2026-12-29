@@ -297,6 +297,8 @@ pub struct Row {
     pub size: i64,
     /// `is_pending`.
     pub pending: bool,
+    /// `duration` in milliseconds for media files when parsed.
+    pub duration_ms: Option<i64>,
 }
 
 /// `String.hashCode`, which `MediaProvider` uses for a bucket id.
@@ -375,6 +377,7 @@ impl Row {
                 expiring(&self.rel).map_or(SqlValue::Null, |file| SqlValue::Integer(file.expires))
             }
             "is_favorite" | "is_drm" | "_user_id" => SqlValue::Integer(0),
+            "duration" => self.duration_ms.map_or(SqlValue::Null, SqlValue::Integer),
             _ => SqlValue::Null,
         }
     }
@@ -427,7 +430,7 @@ fn is_download(rel: &str) -> bool {
 }
 
 const ROW_COLUMNS: &str = "_id, rel, owner_package_name, media_type, mime_type, \
-    _display_name, relative_path, date_added, date_modified, _size, is_pending";
+    _display_name, relative_path, date_added, date_modified, _size, is_pending, duration";
 
 const SCHEMA: [&str; 2] = [
     "CREATE TABLE IF NOT EXISTS files (\
@@ -442,7 +445,8 @@ const SCHEMA: [&str; 2] = [
         date_added INTEGER NOT NULL DEFAULT 0, \
         date_modified INTEGER NOT NULL DEFAULT 0, \
         _size INTEGER NOT NULL DEFAULT 0, \
-        is_pending INTEGER NOT NULL DEFAULT 0)",
+        is_pending INTEGER NOT NULL DEFAULT 0, \
+        duration INTEGER)",
     "CREATE INDEX IF NOT EXISTS files_media_type ON files(media_type)",
 ];
 
@@ -479,6 +483,13 @@ fn optional_text(value: &SqlValue) -> Option<String> {
     }
 }
 
+fn optional_integer(value: &SqlValue) -> Option<i64> {
+    match value {
+        SqlValue::Integer(value) => Some(*value),
+        _ => None,
+    }
+}
+
 fn row_from(values: &[SqlValue]) -> Row {
     Row {
         id: values.first().map_or(0, integer),
@@ -492,7 +503,78 @@ fn row_from(values: &[SqlValue]) -> Row {
         date_modified: values.get(8).map_or(0, integer),
         size: values.get(9).map_or(0, integer),
         pending: values.get(10).map_or(0, integer) != 0,
+        duration_ms: values.get(11).and_then(optional_integer),
     }
+}
+
+fn parse_mp4_duration_ms(path: &Path) -> Option<i64> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    fn walk(file: &mut std::fs::File, start: u64, end: u64, depth: u8) -> Option<i64> {
+        if depth > 4 {
+            return None;
+        }
+        let mut pos = start;
+        let mut header = [0u8; 8];
+        while pos + 8 <= end {
+            file.seek(SeekFrom::Start(pos)).ok()?;
+            if file.read_exact(&mut header).is_err() {
+                break;
+            }
+            let size32 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+            let typ = &header[4..8];
+            let (box_size, header_len) = match size32 {
+                0 => (end - pos, 8u64),
+                1 => {
+                    let mut ext = [0u8; 8];
+                    if pos + 16 > end || file.read_exact(&mut ext).is_err() {
+                        break;
+                    }
+                    (u64::from_be_bytes(ext), 16u64)
+                }
+                n => (u64::from(n), 8u64),
+            };
+            if box_size < header_len || pos.saturating_add(box_size) > end {
+                break;
+            }
+            let body_start = pos + header_len;
+            let body_end = pos + box_size;
+            if typ == b"moov" {
+                if let Some(ms) = walk(file, body_start, body_end, depth + 1) {
+                    return Some(ms);
+                }
+            } else if typ == b"mvhd" && body_end - body_start >= 20 {
+                let mut version = [0u8; 1];
+                file.seek(SeekFrom::Start(body_start)).ok()?;
+                file.read_exact(&mut version).ok()?;
+                if version[0] == 0 && body_end - body_start >= 20 {
+                    let mut buf = [0u8; 8];
+                    file.seek(SeekFrom::Start(body_start + 12)).ok()?;
+                    file.read_exact(&mut buf).ok()?;
+                    let timescale = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as u64;
+                    let duration = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]) as u64;
+                    if timescale > 0 {
+                        return i64::try_from(duration.saturating_mul(1000) / timescale).ok();
+                    }
+                } else if version[0] == 1 && body_end - body_start >= 32 {
+                    let mut buf = [0u8; 12];
+                    file.seek(SeekFrom::Start(body_start + 20)).ok()?;
+                    file.read_exact(&mut buf).ok()?;
+                    let timescale = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as u64;
+                    let duration = u64::from_be_bytes([
+                        buf[4], buf[5], buf[6], buf[7], buf[8], buf[9], buf[10], buf[11],
+                    ]);
+                    if timescale > 0 {
+                        return i64::try_from(duration.saturating_mul(1000) / timescale).ok();
+                    }
+                }
+            }
+            pos = body_end;
+        }
+        None
+    }
+    walk(&mut file, 0, file_len, 0)
 }
 
 fn display_name(rel: &str) -> String {
@@ -795,6 +877,7 @@ impl SharedStorage {
                 .execute(statement, &[], false)
                 .map_err(|error| StorageError::new(error.code, error.message))?;
         }
+        let _ = database.execute("ALTER TABLE files ADD COLUMN duration INTEGER", &[], false);
         self.db = Some(database);
         Ok(())
     }
@@ -857,9 +940,17 @@ impl SharedStorage {
             .file_facts(rel)
             .map_or((0, now), |(size, modified)| (size, modified));
         let mime = if mime.is_empty() { MIME_UNKNOWN } else { mime };
+        let media_type = media_type_of(mime);
+        let duration_ms = if matches!(media_type, TYPE_VIDEO | TYPE_AUDIO) {
+            self.volume_dir()
+                .ok()
+                .and_then(|vol| parse_mp4_duration_ms(&vol.join(rel)))
+        } else {
+            None
+        };
         let sql = "INSERT INTO files (rel, owner_package_name, media_type, mime_type, \
-            _display_name, relative_path, _data, date_added, date_modified, _size, is_pending) \
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)";
+            _display_name, relative_path, _data, date_added, date_modified, _size, is_pending, duration) \
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)";
         let id = self
             .database()?
             .execute_for_last_inserted_row_id(
@@ -867,7 +958,7 @@ impl SharedStorage {
                 &[
                     SqlValue::Text(rel.to_string()),
                     owner.map_or(SqlValue::Null, |owner| SqlValue::Text(owner.to_string())),
-                    SqlValue::Integer(media_type_of(mime)),
+                    SqlValue::Integer(media_type),
                     SqlValue::Text(mime.to_string()),
                     SqlValue::Text(display_name(rel)),
                     SqlValue::Text(relative_path(rel)),
@@ -876,6 +967,7 @@ impl SharedStorage {
                     SqlValue::Integer(modified),
                     SqlValue::Integer(size.max(0)),
                     SqlValue::Integer(i64::from(expiring(rel).is_some_and(|file| !file.trashed))),
+                    duration_ms.map_or(SqlValue::Null, SqlValue::Integer),
                 ],
             )
             .map_err(|_| EIO)?;
@@ -985,12 +1077,14 @@ impl SharedStorage {
             .map(|duration| i64::try_from(duration.as_secs()).unwrap_or(0))
             .unwrap_or_else(now_seconds);
         let size = i64::try_from(metadata.len()).unwrap_or(i64::MAX);
+        let duration_ms = parse_mp4_duration_ms(&volume.join(rel));
         let _ = self.database().and_then(|db| {
             db.execute(
-                "UPDATE files SET _size = ?1, date_modified = ?2 WHERE rel = ?3",
+                "UPDATE files SET _size = ?1, date_modified = ?2, duration = COALESCE(?3, duration) WHERE rel = ?4",
                 &[
                     SqlValue::Integer(size),
                     SqlValue::Integer(modified),
+                    duration_ms.map_or(SqlValue::Null, SqlValue::Integer),
                     SqlValue::Text(rel.to_string()),
                 ],
                 false,
@@ -1307,6 +1401,31 @@ impl SharedStorage {
             self.drop_row_at(&row.rel).map_err(fail)?;
         }
         self.drop_row_at(rel).map_err(fail)
+    }
+
+    pub fn scan_downloaded_file(
+        &mut self,
+        rel: &str,
+        owner: Option<&str>,
+        mime_hint: Option<&str>,
+    ) -> StorageResult<Option<Row>> {
+        let fail = |code| StorageError::new(code, "cannot scan downloaded file");
+        self.volume().map_err(fail)?;
+        let rel = &self.stored_name(rel).map_err(fail)?;
+        let volume = self.volume_dir().map_err(fail)?;
+        if !volume.join(rel).is_file() {
+            return Ok(None);
+        }
+        if self.row_at(rel).map_err(fail)?.is_none() {
+            let mime = mime_of_name(rel)
+                .or(mime_hint.filter(|m| !m.is_empty()))
+                .unwrap_or(MIME_UNKNOWN);
+            self.add_file_row(rel, mime, owner).map_err(fail)?;
+            self.notify_row(rel, NOTIFY_INSERT);
+        } else {
+            self.refresh_row(rel);
+        }
+        self.row_at(rel).map_err(fail)
     }
 
     fn set_pending(&mut self, id: i64, pending: bool) -> Result<(), i32> {

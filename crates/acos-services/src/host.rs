@@ -924,6 +924,7 @@ pub struct ServiceHost {
     audio: Option<std::sync::Arc<std::sync::Mutex<crate::misc::AudioState>>>,
     picker: Option<std::sync::Arc<std::sync::Mutex<crate::picker_provider::PickerRegistry>>>,
     shared_storage: Option<std::sync::Arc<std::sync::Mutex<crate::shared_storage::SharedStorage>>>,
+    downloads: Option<std::sync::Arc<std::sync::Mutex<crate::download_provider::DownloadState>>>,
     battery: Option<std::sync::Arc<std::sync::Mutex<crate::modules::battery::BatteryState>>>,
     power: Option<std::sync::Arc<std::sync::Mutex<crate::extras::PowerState>>>,
     thermal: Option<std::sync::Arc<std::sync::Mutex<crate::extras::ThermalState>>>,
@@ -1291,6 +1292,7 @@ impl ServiceHost {
             audio: None,
             picker: None,
             shared_storage: None,
+            downloads: None,
             battery: None,
             power: None,
             thermal: None,
@@ -1378,6 +1380,12 @@ impl ServiceHost {
     /// disagree about which session they belong to.
     pub fn set_delivery_wake(&mut self, wake: Arc<DeliveryWake>) {
         if let Some(state) = self.package_installer.as_ref() {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .set_delivery_wake(Some(Arc::clone(&wake)));
+        }
+        if let Some(state) = self.downloads.as_ref() {
             state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -4820,6 +4828,122 @@ impl ServiceHost {
         &self,
     ) -> Option<std::sync::Arc<std::sync::Mutex<crate::shared_storage::SharedStorage>>> {
         self.shared_storage.clone()
+    }
+
+    pub fn set_downloads(
+        &mut self,
+        downloads: std::sync::Arc<std::sync::Mutex<crate::download_provider::DownloadState>>,
+    ) {
+        if let Some(wake) = &self.delivery_wake {
+            downloads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .set_delivery_wake(Some(Arc::clone(wake)));
+        }
+        self.downloads = Some(downloads);
+    }
+
+    pub fn shell_content(
+        &mut self,
+        verb: &str,
+        uri: &str,
+        projection: Option<&[String]>,
+        selection: Option<&str>,
+        binds: &[(String, String)],
+    ) -> Result<String> {
+        let format_cursor = |cursor: crate::cursor::CursorResult| -> String {
+            if cursor.rows.is_empty() {
+                return "No result found.\n".to_string();
+            }
+            let mut out = String::new();
+            for (idx, row) in cursor.rows.iter().enumerate() {
+                out.push_str(&format!("Row: {idx} "));
+                for (c_idx, col) in cursor.columns.iter().enumerate() {
+                    if c_idx > 0 {
+                        out.push_str(", ");
+                    }
+                    let val = match row.get(c_idx) {
+                        Some(crate::cursor::Field::Null) | None => "NULL".to_string(),
+                        Some(crate::cursor::Field::Long(n)) => n.to_string(),
+                        Some(crate::cursor::Field::Double(f)) => f.to_string(),
+                        Some(crate::cursor::Field::Text(s)) => {
+                            s.trim_end_matches('\0').to_string()
+                        }
+                        Some(crate::cursor::Field::Blob(b)) => format!("<blob {} bytes>", b.len()),
+                    };
+                    out.push_str(&format!("{col}={val}"));
+                }
+                out.push('\n');
+            }
+            out
+        };
+        let mut values = crate::shared_storage::Values::new();
+        for (k, v) in binds {
+            values.insert(k.clone(), v.clone());
+        }
+        if uri.starts_with("content://media") {
+            let Some(shared) = self.shared_storage.as_ref() else {
+                return Err(ServiceError::BadRequest {
+                    interface: "content".into(),
+                    method: verb.into(),
+                    detail: "shared storage is not wired".into(),
+                });
+            };
+            return match verb {
+                "query" => Ok(format_cursor(crate::media_provider::shell_query_media(
+                    shared, uri, projection, selection,
+                )?)),
+                "update" => {
+                    let _ = crate::media_provider::shell_update_media(
+                        shared, uri, &values, selection,
+                    )?;
+                    Ok(String::new())
+                }
+                _ => Err(ServiceError::BadRequest {
+                    interface: "content".into(),
+                    method: verb.into(),
+                    detail: format!("unsupported content verb {verb}"),
+                }),
+            };
+        }
+        if uri.starts_with("content://downloads") {
+            let (Some(downloads), Some(shared)) =
+                (self.downloads.as_ref(), self.shared_storage.as_ref())
+            else {
+                return Err(ServiceError::BadRequest {
+                    interface: "content".into(),
+                    method: verb.into(),
+                    detail: "downloads provider is not wired".into(),
+                });
+            };
+            let perms = self
+                .permission_store
+                .clone()
+                .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(crate::permissions::PermissionStore::default())));
+            return match verb {
+                "query" => Ok(format_cursor(
+                    crate::download_provider::DownloadProviderService::shell_query(
+                        downloads, shared, &perms, uri, projection, selection,
+                    )?,
+                )),
+                "update" => {
+                    let _ = crate::download_provider::DownloadProviderService::shell_update(
+                        downloads, shared, &perms, uri, &values, selection,
+                    )?;
+                    Ok(String::new())
+                }
+                _ => Err(ServiceError::BadRequest {
+                    interface: "content".into(),
+                    method: verb.into(),
+                    detail: format!("unsupported content verb {verb}"),
+                }),
+            };
+        }
+        Err(ServiceError::BadRequest {
+            interface: "content".into(),
+            method: verb.into(),
+            detail: format!("unsupported content URI {uri}"),
+        })
     }
 
     /// Deliver a host-initiated deep link (`ACTION_VIEW`) through ATMS to a

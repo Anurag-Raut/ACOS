@@ -694,6 +694,55 @@ fn flags_for_mode(mode: &str) -> Result<OFlags> {
     }
 }
 
+pub fn shell_query_media(
+    shared: &Arc<Mutex<SharedStorage>>,
+    uri: &str,
+    projection: Option<&[String]>,
+    selection: Option<&str>,
+) -> Result<CursorResult> {
+    let (collection, id) = parse_uri(uri)?;
+    let columns = projection_columns(projection)?;
+    let options = QueryOptions {
+        selection: selection.map(str::to_string),
+        ..QueryOptions::default()
+    };
+    let caller = StorageCaller::shell();
+    let rows = shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .query_rows(&caller, collection, id, &options)
+        .map_err(storage_error)?;
+    let width = columns.len();
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let mut cells = Vec::with_capacity(width);
+        for column in &columns {
+            cells.push(row_field(row, column));
+        }
+        out.push(cells);
+    }
+    Ok(CursorResult::new(columns, out))
+}
+
+pub fn shell_update_media(
+    shared: &Arc<Mutex<SharedStorage>>,
+    uri: &str,
+    values: &Values,
+    selection: Option<&str>,
+) -> Result<usize> {
+    let (collection, id) = parse_uri(uri)?;
+    let options = QueryOptions {
+        selection: selection.map(str::to_string),
+        ..QueryOptions::default()
+    };
+    let caller = StorageCaller::shell();
+    shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .update_rows(&caller, collection, id, &options, values)
+        .map_err(storage_error)
+}
+
 fn parse_uri(uri: &str) -> Result<(Collection, Option<i64>)> {
     let path = uri.split(['?', '#']).next().unwrap_or(uri);
     let rest = path
