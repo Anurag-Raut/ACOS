@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use acos_aidl::MethodInfo;
 use acos_parcel::{Parcel, ParcelFd};
@@ -57,12 +57,15 @@ const STATUS_UNHANDLED_HTTP_CODE: i64 = 494;
 const STATUS_HTTP_DATA_ERROR: i64 = 495;
 const STATUS_TOO_MANY_REDIRECTS: i64 = 497;
 
-const SCANNABLE_VALUE_YES: i64 = 0;
+const MEDIA_NOT_SCANNED: i64 = 0;
+const MEDIA_SCANNED: i64 = 1;
+const MEDIA_NOT_SCANNABLE: i64 = 2;
 
 const DB_EX_FILE_NOT_FOUND: i32 = 1;
 const ASSET_UNKNOWN_LENGTH: i64 = -1;
 const MAX_REDIRECTS: usize = 5;
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+const CACHE_GUEST_PREFIX: &str = "/data/user/0/com.android.providers.downloads/cache/";
 
 mod tx {
     pub const GET_TYPE: u32 = 2;
@@ -140,6 +143,7 @@ pub struct DownloadState {
     cancels: HashMap<i64, Arc<AtomicBool>>,
     pending_broadcasts: Vec<IntentFacts>,
     delivery_wake: Option<Arc<DeliveryWake>>,
+    shutdown: bool,
 }
 
 impl std::fmt::Debug for DownloadState {
@@ -212,6 +216,13 @@ impl DownloadState {
         std::mem::take(&mut self.pending_broadcasts)
     }
 
+    fn shutdown(&mut self) {
+        self.shutdown = true;
+        for flag in self.cancels.values() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+
     fn resolve_egress_socket(&mut self) -> std::result::Result<PathBuf, String> {
         if let Some(path) = self.egress_socket.as_ref() {
             if path.exists() {
@@ -230,6 +241,7 @@ pub struct DownloadProviderService {
     state: Arc<Mutex<DownloadState>>,
     shared: Arc<Mutex<SharedStorage>>,
     permissions: Arc<Mutex<PermissionStore>>,
+    owned: bool,
 }
 
 impl DownloadProviderService {
@@ -243,6 +255,20 @@ impl DownloadProviderService {
             state,
             shared,
             permissions,
+            owned: true,
+        }
+    }
+
+    fn borrowed(
+        state: Arc<Mutex<DownloadState>>,
+        shared: Arc<Mutex<SharedStorage>>,
+        permissions: Arc<Mutex<PermissionStore>>,
+    ) -> Self {
+        Self {
+            state,
+            shared,
+            permissions,
+            owned: false,
         }
     }
 
@@ -261,7 +287,7 @@ impl DownloadProviderService {
         projection: Option<&[String]>,
         selection: Option<&str>,
     ) -> Result<CursorResult> {
-        let mut svc = Self::new(
+        let mut svc = Self::borrowed(
             Arc::clone(state),
             Arc::clone(shared),
             Arc::clone(permissions),
@@ -285,7 +311,7 @@ impl DownloadProviderService {
         values: &Values,
         selection: Option<&str>,
     ) -> Result<usize> {
-        let mut svc = Self::new(
+        let mut svc = Self::borrowed(
             Arc::clone(state),
             Arc::clone(shared),
             Arc::clone(permissions),
@@ -444,11 +470,6 @@ impl DownloadProviderService {
             .unwrap_or(-1);
         let allow_roaming = parse_int_bool(values.get("allow_roaming"), 1);
         let allow_metered = parse_int_bool(values.get("allow_metered"), 1);
-        let visible_ui = parse_int_bool(values.get("is_visible_in_downloads_ui"), 1);
-        let scanned = values
-            .get("scanned")
-            .and_then(|v| v.parse::<i64>().ok())
-            .unwrap_or(SCANNABLE_VALUE_YES);
         let allow_write = parse_int_bool(values.get("allow_write"), 0);
         let flags = values
             .get("flags")
@@ -487,10 +508,18 @@ impl DownloadProviderService {
                         .map(|m| i64::try_from(m.len()).unwrap_or(0))
                         .unwrap_or(0)
                 });
-            let mediaprovider_uri = if scanned == SCANNABLE_VALUE_YES {
+            let (scanned, visible_ui) =
+                default_scan_columns(destination, Some(&validated.guest_path));
+            let should_scan = visible_ui != 0 || scanned != MEDIA_NOT_SCANNABLE;
+            let mediaprovider_uri = if should_scan {
                 self.scan_if_shared(&validated, &caller_pkg, Some(&mimetype))
             } else {
                 None
+            };
+            let stored_scanned = if mediaprovider_uri.is_some() {
+                MEDIA_SCANNED
+            } else {
+                scanned
             };
 
             let mut state = self
@@ -505,8 +534,8 @@ impl DownloadProviderService {
                      title, description, is_public_api, allowed_network_types, allow_roaming, \
                      allow_metered, is_visible_in_downloads_ui, deleted, mediaprovider_uri, \
                      scanned, allow_write, flags) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 1, \
-                     ?15, ?16, ?17, ?18, 0, ?19, ?20, ?21, ?22)",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12, ?13, 1, \
+                     ?14, ?15, ?16, ?17, 0, ?18, ?19, ?20, ?21)",
                     &[
                         SqlValue::Text(uri_str),
                         SqlValue::Null,
@@ -518,7 +547,6 @@ impl DownloadProviderService {
                         SqlValue::Integer(now_ms),
                         SqlValue::Text(notification_package),
                         SqlValue::Integer(total_bytes),
-                        SqlValue::Integer(total_bytes),
                         SqlValue::Integer(i64::from(uid)),
                         SqlValue::Text(title),
                         SqlValue::Text(description),
@@ -528,7 +556,7 @@ impl DownloadProviderService {
                         SqlValue::Integer(visible_ui),
                         mediaprovider_uri
                             .map_or(SqlValue::Null, SqlValue::Text),
-                        SqlValue::Integer(scanned),
+                        SqlValue::Integer(stored_scanned),
                         SqlValue::Integer(allow_write),
                         SqlValue::Integer(flags),
                     ],
@@ -577,6 +605,11 @@ impl DownloadProviderService {
         let data_col = validated_dest
             .as_ref()
             .map(|d| d.guest_path.clone());
+        let (scanned, visible_ui) = default_scan_columns(
+            destination,
+            validated_dest.as_ref().map(|d| d.guest_path.as_str()),
+        );
+        let scannable = visible_ui != 0 || scanned != MEDIA_NOT_SCANNABLE;
 
         let (id, cancel) = {
             let mut state = self
@@ -632,12 +665,8 @@ impl DownloadProviderService {
         let target = match validated_dest {
             Some(dest) => dest,
             None => {
-                let cache_dir = root
-                    .as_ref()
-                    .map(|r| r.join("@downloads"))
-                    .unwrap_or_else(|| std::env::temp_dir().join("acos-downloads"));
-                let host_path = cache_dir.join(format!("download-{id}.bin"));
-                let guest_path = host_path.to_string_lossy().into_owned();
+                let host_path = download_cache_host_path(root.as_deref(), id);
+                let guest_path = format!("{CACHE_GUEST_PREFIX}download-{id}.bin");
                 ValidatedDest {
                     guest_path,
                     host_path,
@@ -668,7 +697,7 @@ impl DownloadProviderService {
             caller_pkg,
             notification_package,
             mime_hint: mimetype,
-            scannable: scanned == SCANNABLE_VALUE_YES,
+            scannable,
             cancel,
             state: Arc::clone(&self.state),
             shared: Arc::clone(&self.shared),
@@ -1056,6 +1085,17 @@ impl DownloadProviderService {
     }
 }
 
+impl Drop for DownloadProviderService {
+    fn drop(&mut self) {
+        if self.owned {
+            self.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .shutdown();
+        }
+    }
+}
+
 impl ServiceObject for DownloadProviderService {
     fn call(
         &mut self,
@@ -1303,6 +1343,9 @@ fn run_download_job(job: DownloadJob) {
                 Some(&final_mime),
                 mediaprovider_uri.as_deref(),
             );
+            if mediaprovider_uri.is_some() {
+                mark_download_scanned(&job.state, job.storage_root.as_deref(), job.id);
+            }
             let mut state = job
                 .state
                 .lock()
@@ -1361,6 +1404,11 @@ enum DownloadFailure {
 }
 
 fn execute_download(job: &DownloadJob) -> std::result::Result<DownloadDone, DownloadFailure> {
+    if let Some(root) = job.storage_root.as_deref() {
+        if path_has_symlink(root, &job.target.host_path) {
+            return Err(DownloadFailure::Status(STATUS_FILE_ERROR));
+        }
+    }
     if let Some(parent) = job.target.host_path.parent() {
         fs::create_dir_all(parent).map_err(|_| DownloadFailure::Status(STATUS_FILE_ERROR))?;
     }
@@ -1385,24 +1433,25 @@ fn execute_download(job: &DownloadJob) -> std::result::Result<DownloadDone, Down
             .resolve_egress_socket()
             .map_err(|_| DownloadFailure::PausedNoNetwork)?;
 
-        let step = if parsed.https {
-            download_https_hop(&parsed, ip, &egress_sock, &job.headers, &part_path, &job.cancel)?
-        } else {
-            download_http_hop(
-                &parsed,
-                ip,
-                &egress_sock,
-                &job.headers,
-                &part_path,
-                &job.cancel,
-                &job.state,
-                job.storage_root.as_deref(),
-                job.id,
-            )?
-        };
+        let step = download_hop(
+            &parsed,
+            ip,
+            &egress_sock,
+            &job.headers,
+            &part_path,
+            &job.cancel,
+            &job.state,
+            job.storage_root.as_deref(),
+            job.id,
+        )?;
 
         match step {
             HopOutcome::Complete(done) => {
+                if let Some(root) = job.storage_root.as_deref() {
+                    if path_has_symlink(root, &job.target.host_path) {
+                        return Err(DownloadFailure::Status(STATUS_FILE_ERROR));
+                    }
+                }
                 fs::rename(&part_path, &job.target.host_path)
                     .map_err(|_| DownloadFailure::Status(STATUS_FILE_ERROR))?;
                 return Ok(done);
@@ -1423,7 +1472,7 @@ enum HopOutcome {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn download_http_hop(
+fn download_hop(
     url: &ParsedUrl,
     ip: IpAddr,
     egress_sock: &Path,
@@ -1434,204 +1483,6 @@ fn download_http_hop(
     storage_root: Option<&Path>,
     id: i64,
 ) -> std::result::Result<HopOutcome, DownloadFailure> {
-    let mut stream = connect_via_egress(egress_sock, ip, url.port)
-        .map_err(|_| DownloadFailure::Status(STATUS_HTTP_DATA_ERROR))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-
-    let host_header = if url.port == 80 {
-        url.host.clone()
-    } else {
-        format!("{}:{}", url.host, url.port)
-    };
-    let mut req = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: AndroidDownloadManager\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
-        url.path_and_query, host_header
-    );
-    for (k, v) in headers {
-        if !k.contains('\r') && !k.contains('\n') && !v.contains('\r') && !v.contains('\n') {
-            req.push_str(&format!("{k}: {v}\r\n"));
-        }
-    }
-    req.push_str("\r\n");
-    stream
-        .write_all(req.as_bytes())
-        .and_then(|()| stream.flush())
-        .map_err(|_| DownloadFailure::Status(STATUS_HTTP_DATA_ERROR))?;
-
-    let mut reader = BufReader::with_capacity(STREAM_CHUNK_BYTES, stream);
-    let mut status_line = String::new();
-    let n = reader
-        .read_line(&mut status_line)
-        .map_err(|_| DownloadFailure::Status(STATUS_HTTP_DATA_ERROR))?;
-    if n == 0 {
-        return Err(DownloadFailure::Status(STATUS_HTTP_DATA_ERROR));
-    }
-    let status_code = parse_http_status(&status_line)
-        .ok_or(DownloadFailure::Status(STATUS_HTTP_DATA_ERROR))?;
-
-    let mut resp_headers: BTreeMap<String, String> = BTreeMap::new();
-    loop {
-        let mut line = String::new();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|_| DownloadFailure::Status(STATUS_HTTP_DATA_ERROR))?;
-        if read == 0 {
-            break;
-        }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            resp_headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-        }
-    }
-
-    if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
-        if let Some(location) = resp_headers.get("location") {
-            return Ok(HopOutcome::Redirect(location.clone()));
-        }
-        return Err(DownloadFailure::Status(STATUS_UNHANDLED_HTTP_CODE));
-    }
-    if !(200..300).contains(&status_code) {
-        let code = if (400..600).contains(&status_code) {
-            status_code
-        } else {
-            STATUS_UNHANDLED_HTTP_CODE
-        };
-        return Err(DownloadFailure::Status(code));
-    }
-
-    let content_length = resp_headers
-        .get("content-length")
-        .and_then(|v| v.parse::<i64>().ok());
-    let chunked = resp_headers
-        .get("transfer-encoding")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
-    let content_type = resp_headers
-        .get("content-type")
-        .map(|v| v.split(';').next().unwrap_or("").trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    if let Some(total) = content_length {
-        update_download_row(
-            state,
-            storage_root,
-            id,
-            STATUS_RUNNING,
-            total,
-            0,
-            content_type.as_deref(),
-            None,
-        );
-    }
-
-    let mut out = File::create(part_path).map_err(|_| DownloadFailure::Status(STATUS_FILE_ERROR))?;
-    let mut written: i64 = 0;
-    let mut last_reported: i64 = 0;
-    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
-
-    if chunked {
-        loop {
-            if cancel.load(Ordering::SeqCst) {
-                return Err(DownloadFailure::Status(STATUS_HTTP_DATA_ERROR));
-            }
-            let mut size_line = String::new();
-            let read = reader
-                .read_line(&mut size_line)
-                .map_err(|_| DownloadFailure::Status(STATUS_HTTP_DATA_ERROR))?;
-            if read == 0 {
-                break;
-            }
-            let hex = size_line.trim().split(';').next().unwrap_or("").trim();
-            let mut remaining = usize::from_str_radix(hex, 16)
-                .map_err(|_| DownloadFailure::Status(STATUS_HTTP_DATA_ERROR))?;
-            if remaining == 0 {
-                break;
-            }
-            while remaining > 0 {
-                if cancel.load(Ordering::SeqCst) {
-                    return Err(DownloadFailure::Status(STATUS_HTTP_DATA_ERROR));
-                }
-                let want = remaining.min(buf.len());
-                let got = reader
-                    .read(&mut buf[..want])
-                    .map_err(|_| DownloadFailure::Status(STATUS_HTTP_DATA_ERROR))?;
-                if got == 0 {
-                    return Err(DownloadFailure::Status(STATUS_HTTP_DATA_ERROR));
-                }
-                out.write_all(&buf[..got])
-                    .map_err(|_| DownloadFailure::Status(STATUS_FILE_ERROR))?;
-                remaining -= got;
-                written += got as i64;
-                if written - last_reported >= 1024 * 1024 {
-                    last_reported = written;
-                    update_download_progress(state, storage_root, id, written);
-                }
-            }
-            let mut crlf = [0u8; 2];
-            let _ = reader.read_exact(&mut crlf);
-        }
-    } else if let Some(expected) = content_length {
-        let mut remaining = expected.max(0);
-        while remaining > 0 {
-            if cancel.load(Ordering::SeqCst) {
-                return Err(DownloadFailure::Status(STATUS_HTTP_DATA_ERROR));
-            }
-            let want = usize::try_from(remaining.min(buf.len() as i64)).unwrap_or(buf.len());
-            let got = reader
-                .read(&mut buf[..want])
-                .map_err(|_| DownloadFailure::Status(STATUS_HTTP_DATA_ERROR))?;
-            if got == 0 {
-                return Err(DownloadFailure::Status(STATUS_HTTP_DATA_ERROR));
-            }
-            out.write_all(&buf[..got])
-                .map_err(|_| DownloadFailure::Status(STATUS_FILE_ERROR))?;
-            remaining -= got as i64;
-            written += got as i64;
-            if written - last_reported >= 1024 * 1024 {
-                last_reported = written;
-                update_download_progress(state, storage_root, id, written);
-            }
-        }
-    } else {
-        loop {
-            if cancel.load(Ordering::SeqCst) {
-                return Err(DownloadFailure::Status(STATUS_HTTP_DATA_ERROR));
-            }
-            let got = reader
-                .read(&mut buf)
-                .map_err(|_| DownloadFailure::Status(STATUS_HTTP_DATA_ERROR))?;
-            if got == 0 {
-                break;
-            }
-            out.write_all(&buf[..got])
-                .map_err(|_| DownloadFailure::Status(STATUS_FILE_ERROR))?;
-            written += got as i64;
-            if written - last_reported >= 1024 * 1024 {
-                last_reported = written;
-                update_download_progress(state, storage_root, id, written);
-            }
-        }
-    }
-
-    out.flush()
-        .map_err(|_| DownloadFailure::Status(STATUS_FILE_ERROR))?;
-    Ok(HopOutcome::Complete(DownloadDone {
-        bytes_written: written,
-        content_type,
-    }))
-}
-
-fn download_https_hop(
-    url: &ParsedUrl,
-    ip: IpAddr,
-    egress_sock: &Path,
-    headers: &[(String, String)],
-    part_path: &Path,
-    cancel: &AtomicBool,
-) -> std::result::Result<HopOutcome, DownloadFailure> {
     let upstream = connect_via_egress(egress_sock, ip, url.port)
         .map_err(|_| DownloadFailure::Status(STATUS_HTTP_DATA_ERROR))?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -1640,103 +1491,155 @@ fn download_https_hop(
         .local_addr()
         .map_err(|_| DownloadFailure::Status(STATUS_HTTP_DATA_ERROR))?
         .port();
-
+    let done = Arc::new(AtomicBool::new(false));
+    let done_bridge = Arc::clone(&done);
     let bridge = std::thread::spawn(move || {
-        if let Ok((tcp, _)) = listener.accept() {
-            let _ = tcp.set_nodelay(true);
-            let Ok(mut tcp_read) = tcp.try_clone() else {
+        let _ = listener.set_nonblocking(true);
+        loop {
+            if done_bridge.load(Ordering::SeqCst) {
                 return;
-            };
-            let mut tcp_write = tcp;
-            let Ok(mut unix_read) = upstream.try_clone() else {
-                return;
-            };
-            let mut unix_write = upstream;
-            let up = std::thread::spawn(move || {
-                let _ = io::copy(&mut tcp_read, &mut unix_write);
-                let _ = unix_write.shutdown(Shutdown::Write);
-            });
-            let _ = io::copy(&mut unix_read, &mut tcp_write);
-            let _ = tcp_write.shutdown(Shutdown::Write);
-            let _ = up.join();
+            }
+            match listener.accept() {
+                Ok((tcp, _)) => {
+                    bridge_connection(tcp, upstream, &done_bridge);
+                    return;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return,
+            }
         }
     });
 
-    let hdr_path = part_path.with_extension("hdr");
     let connect_to = format!("{}:{}:127.0.0.1:{}", url.host, url.port, bridge_port);
     let mut cmd = Command::new("curl");
-    cmd.arg("--silent")
+    cmd.arg("--disable")
+        .arg("--silent")
         .arg("--show-error")
-        .arg("--max-redirs")
-        .arg("0")
+        .arg("--proto")
+        .arg("=http,https")
+        .arg("--proto-redir")
+        .arg("=http,https")
+        .arg("--noproxy")
+        .arg("*")
         .arg("--connect-timeout")
         .arg("15")
         .arg("--max-time")
         .arg("180")
-        .arg("--dump-header")
-        .arg(&hdr_path)
         .arg("--output")
         .arg(part_path)
+        .arg("--write-out")
+        .arg("%{http_code}\n%{content_type}\n%{redirect_url}\n%{size_download}\n")
         .arg("--connect-to")
         .arg(&connect_to);
-    for (k, v) in headers {
-        if !k.contains('\r') && !k.contains('\n') && !v.contains('\r') && !v.contains('\n') {
-            cmd.arg("-H").arg(format!("{k}: {v}"));
+    if !headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+    {
+        cmd.arg("--user-agent").arg("AndroidDownloadManager");
+    }
+    for (name, value) in headers {
+        if !name.contains('\r')
+            && !name.contains('\n')
+            && !value.contains('\r')
+            && !value.contains('\n')
+        {
+            cmd.arg("-H").arg(format!("{name}: {value}"));
         }
     }
     cmd.arg("--")
         .arg(&url.raw)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null());
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|_| DownloadFailure::Status(STATUS_HTTP_DATA_ERROR))?;
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(_) => {
+            done.store(true, Ordering::SeqCst);
+            let _ = bridge.join();
+            return Err(DownloadFailure::Status(STATUS_HTTP_DATA_ERROR));
+        }
+    };
+    let mut stdout = child.stdout.take();
+    let mut last_bytes: i64 = 0;
+    let mut last_report = Instant::now();
     let status = loop {
         if cancel.load(Ordering::SeqCst) {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = fs::remove_file(&hdr_path);
+            done.store(true, Ordering::SeqCst);
             let _ = bridge.join();
+            let _ = fs::remove_file(part_path);
             return Err(DownloadFailure::Status(STATUS_HTTP_DATA_ERROR));
         }
+        if !crate::network::session_has_network() || crate::network::offline() {
+            let _ = child.kill();
+            let _ = child.wait();
+            done.store(true, Ordering::SeqCst);
+            let _ = bridge.join();
+            let _ = fs::remove_file(part_path);
+            return Err(DownloadFailure::PausedNoNetwork);
+        }
+        if let Ok(metadata) = fs::metadata(part_path) {
+            let len = i64::try_from(metadata.len()).unwrap_or(0);
+            if len != last_bytes
+                && (last_report.elapsed() >= Duration::from_millis(500)
+                    || (len - last_bytes).abs() >= 1024 * 1024)
+            {
+                update_download_progress(state, storage_root, id, len);
+                last_bytes = len;
+                last_report = Instant::now();
+            }
+        }
         match child.try_wait() {
-            Ok(Some(st)) => break st,
+            Ok(Some(status)) => break status,
             Ok(None) => std::thread::sleep(Duration::from_millis(25)),
             Err(_) => {
-                let _ = fs::remove_file(&hdr_path);
+                let _ = child.kill();
+                let _ = child.wait();
+                done.store(true, Ordering::SeqCst);
                 let _ = bridge.join();
+                let _ = fs::remove_file(part_path);
                 return Err(DownloadFailure::Status(STATUS_HTTP_DATA_ERROR));
             }
         }
     };
+    done.store(true, Ordering::SeqCst);
     let _ = bridge.join();
 
-    let hdr_text = fs::read_to_string(&hdr_path).unwrap_or_default();
-    let _ = fs::remove_file(&hdr_path);
+    let mut out = String::new();
+    if let Some(mut pipe) = stdout.take() {
+        let _ = pipe.read_to_string(&mut out);
+    }
     if !status.success() {
+        let _ = fs::remove_file(part_path);
         return Err(DownloadFailure::Status(STATUS_HTTP_DATA_ERROR));
     }
-
-    let mut lines = hdr_text.lines();
-    let status_line = lines.next().unwrap_or("");
-    let http_status =
-        parse_http_status(status_line).ok_or(DownloadFailure::Status(STATUS_HTTP_DATA_ERROR))?;
-    let mut resp_headers = BTreeMap::new();
-    for line in lines {
-        let trimmed = line.trim_end_matches('\r');
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            resp_headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-        }
-    }
+    let mut lines = out.lines();
+    let http_status = lines
+        .next()
+        .map(str::trim)
+        .and_then(|line| line.parse::<i64>().ok())
+        .ok_or(DownloadFailure::Status(STATUS_HTTP_DATA_ERROR))?;
+    let content_type = lines
+        .next()
+        .map(|value| value.split(';').next().unwrap_or("").trim().to_string())
+        .filter(|value| !value.is_empty());
+    let redirect = lines.next().unwrap_or("").trim().to_string();
+    let size_download = lines
+        .next()
+        .and_then(|line| line.trim().parse::<i64>().ok())
+        .unwrap_or_else(|| {
+            fs::metadata(part_path)
+                .map(|metadata| i64::try_from(metadata.len()).unwrap_or(0))
+                .unwrap_or(0)
+        });
 
     if matches!(http_status, 301 | 302 | 303 | 307 | 308) {
-        if let Some(location) = resp_headers.get("location") {
-            return Ok(HopOutcome::Redirect(location.clone()));
+        if !redirect.is_empty() {
+            return Ok(HopOutcome::Redirect(redirect));
         }
         return Err(DownloadFailure::Status(STATUS_UNHANDLED_HTTP_CODE));
     }
@@ -1746,21 +1649,88 @@ fn download_https_hop(
         } else {
             STATUS_UNHANDLED_HTTP_CODE
         };
+        let _ = fs::remove_file(part_path);
         return Err(DownloadFailure::Status(code));
     }
 
-    let bytes_written = fs::metadata(part_path)
-        .map(|m| i64::try_from(m.len()).unwrap_or(0))
-        .map_err(|_| DownloadFailure::Status(STATUS_FILE_ERROR))?;
-    let content_type = resp_headers
-        .get("content-type")
-        .map(|v| v.split(';').next().unwrap_or("").trim().to_string())
-        .filter(|s| !s.is_empty());
-
     Ok(HopOutcome::Complete(DownloadDone {
-        bytes_written,
+        bytes_written: size_download.max(0),
         content_type,
     }))
+}
+
+fn bridge_connection(mut tcp: std::net::TcpStream, mut unix: UnixStream, done: &AtomicBool) {
+    let _ = tcp.set_nodelay(true);
+    let timeout = Some(Duration::from_millis(100));
+    let _ = tcp.set_read_timeout(timeout);
+    let _ = tcp.set_write_timeout(timeout);
+    let _ = unix.set_read_timeout(timeout);
+    let _ = unix.set_write_timeout(timeout);
+    let (Ok(mut tcp_read), Ok(mut unix_read)) = (tcp.try_clone(), unix.try_clone()) else {
+        return;
+    };
+    std::thread::scope(|scope| {
+        let up = scope.spawn(|| {
+            pump_stream(&mut tcp_read, &mut unix, done, |stream: &mut UnixStream| {
+                let _ = stream.shutdown(Shutdown::Write);
+            });
+        });
+        pump_stream(
+            &mut unix_read,
+            &mut tcp,
+            done,
+            |stream: &mut std::net::TcpStream| {
+                let _ = stream.shutdown(Shutdown::Write);
+            },
+        );
+        let _ = up.join();
+    });
+}
+
+fn pump_stream<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    done: &AtomicBool,
+    mut shutdown: impl FnMut(&mut W),
+) {
+    let mut buf = [0u8; STREAM_CHUNK_BYTES];
+    while !done.load(Ordering::SeqCst) {
+        match reader.read(&mut buf) {
+            Ok(0) => {
+                shutdown(writer);
+                return;
+            }
+            Ok(n) => {
+                let mut offset = 0;
+                while offset < n {
+                    if done.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    match writer.write(&buf[offset..n]) {
+                        Ok(0) => {
+                            shutdown(writer);
+                            return;
+                        }
+                        Ok(written) => offset += written,
+                        Err(error)
+                            if error.kind() == io::ErrorKind::WouldBlock
+                                || error.kind() == io::ErrorKind::TimedOut => {}
+                        Err(_) => {
+                            shutdown(writer);
+                            return;
+                        }
+                    }
+                }
+            }
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    || error.kind() == io::ErrorKind::TimedOut => {}
+            Err(_) => {
+                shutdown(writer);
+                return;
+            }
+        }
+    }
 }
 
 fn request_session_proxy(netd_socket: &Path, relay_session: &str) -> std::result::Result<PathBuf, String> {
@@ -1955,6 +1925,26 @@ fn update_download_progress(
     }
 }
 
+fn mark_download_scanned(
+    state: &Arc<Mutex<DownloadState>>,
+    storage_root: Option<&Path>,
+    id: i64,
+) {
+    let mut guard = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Ok(db) = guard.ensure_db(storage_root) {
+        let _ = db.execute(
+            "UPDATE downloads SET scanned = ?1 WHERE _id = ?2",
+            &[
+                SqlValue::Integer(MEDIA_SCANNED),
+                SqlValue::Integer(id),
+            ],
+            false,
+        );
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ParsedUrl {
     raw: String,
@@ -2040,10 +2030,6 @@ fn resolve_redirect_url(base: &ParsedUrl, location: &str) -> Option<String> {
         .map(|(dir, _)| dir)
         .unwrap_or("");
     Some(format!("{scheme}://{host_port}{base_dir}/{loc}"))
-}
-
-fn parse_http_status(status_line: &str) -> Option<i64> {
-    status_line.split_whitespace().nth(1)?.parse::<i64>().ok()
 }
 
 struct ParsedDownloadUri {
@@ -2151,7 +2137,7 @@ fn validate_destination_path(
     storage_root: Option<&Path>,
     allow_downloads_dir_only: bool,
 ) -> Result<ValidatedDest> {
-    if raw_path.is_empty() || format!("/{raw_path}/").contains("/../") {
+    if raw_path.is_empty() || raw_path.split('/').any(|part| part == "..") {
         return Err(ServiceError::android(
             crate::exception::EX_ILLEGAL_ARGUMENT,
             format!("Invalid file path: {raw_path}"),
@@ -2172,12 +2158,7 @@ fn validate_destination_path(
     }
     let guest_path = format!("{GUEST_ROOT}/{rel}");
 
-    if parts[0].eq_ignore_ascii_case("Android")
-        && parts.len() >= 2
-        && (parts[1].eq_ignore_ascii_case("data")
-            || parts[1].eq_ignore_ascii_case("obb")
-            || parts[1].eq_ignore_ascii_case("media"))
-    {
+    if is_android_private_rel(&rel) {
         let owner_pkg = parts.get(2).copied().unwrap_or("");
         if parts.len() < 4 || owner_pkg.is_empty() || owner_pkg != caller_pkg {
             return Err(ServiceError::android(
@@ -2197,6 +2178,14 @@ fn validate_destination_path(
             }
             None => PathBuf::from(&guest_path),
         };
+        if let Some(root) = storage_root {
+            if path_has_symlink(root, &host_path) {
+                return Err(ServiceError::android(
+                    crate::exception::EX_SECURITY,
+                    format!("Destination path contains a symbolic link: {guest_path}"),
+                ));
+            }
+        }
         return Ok(ValidatedDest {
             guest_path,
             host_path,
@@ -2226,11 +2215,83 @@ fn validate_destination_path(
             .join(&rel),
         None => PathBuf::from(&guest_path),
     };
+    if let Some(root) = storage_root {
+        if path_has_symlink(root, &host_path) {
+            return Err(ServiceError::android(
+                crate::exception::EX_SECURITY,
+                format!("Destination path contains a symbolic link: {guest_path}"),
+            ));
+        }
+    }
     Ok(ValidatedDest {
         guest_path,
         host_path,
         shared_rel: Some(rel),
     })
+}
+
+fn is_android_private_rel(rel: &str) -> bool {
+    let parts: Vec<&str> = rel.split('/').filter(|part| !part.is_empty()).collect();
+    parts.len() >= 2
+        && parts[0].eq_ignore_ascii_case("Android")
+        && (parts[1].eq_ignore_ascii_case("data")
+            || parts[1].eq_ignore_ascii_case("obb")
+            || parts[1].eq_ignore_ascii_case("media"))
+}
+
+fn default_scan_columns(destination: i64, path: Option<&str>) -> (i64, i64) {
+    match destination {
+        DESTINATION_EXTERNAL => (MEDIA_NOT_SCANNED, 1),
+        DESTINATION_FILE_URI | DESTINATION_NON_DOWNLOADMANAGER_DOWNLOAD => {
+            let Some(rel) = path.and_then(shared_storage::relative) else {
+                return (MEDIA_NOT_SCANNED, 0);
+            };
+            if is_android_private_rel(&rel) {
+                (MEDIA_NOT_SCANNABLE, 0)
+            } else {
+                let top = rel.split('/').next().unwrap_or("");
+                if top.eq_ignore_ascii_case("Download") {
+                    (MEDIA_NOT_SCANNED, 1)
+                } else {
+                    (MEDIA_NOT_SCANNED, 0)
+                }
+            }
+        }
+        _ => (MEDIA_NOT_SCANNABLE, 0),
+    }
+}
+
+fn download_cache_dir(storage_root: Option<&Path>) -> PathBuf {
+    storage_root
+        .map(|root| root.join("@downloads"))
+        .unwrap_or_else(|| std::env::temp_dir().join("acos-downloads"))
+}
+
+fn download_cache_host_path(storage_root: Option<&Path>, id: i64) -> PathBuf {
+    download_cache_dir(storage_root).join(format!("download-{id}.bin"))
+}
+
+fn path_has_symlink(base: &Path, target: &Path) -> bool {
+    let Ok(rel) = target.strip_prefix(base) else {
+        return true;
+    };
+    let mut current = base.to_path_buf();
+    if fs::symlink_metadata(&current)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    for component in rel.components() {
+        current.push(component);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => return true,
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return false,
+            Err(_) => return true,
+        }
+    }
+    false
 }
 
 fn is_android_data_rel(rel: &str) -> bool {
@@ -2248,9 +2309,25 @@ fn resolve_existing_host_path(
     pkg_hint: Option<&str>,
     storage_root: Option<&Path>,
 ) -> Option<PathBuf> {
-    let direct = PathBuf::from(guest_path);
-    if direct.is_file() {
-        return Some(direct);
+    if let Some(name) = guest_path.strip_prefix(CACHE_GUEST_PREFIX) {
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\\')
+        {
+            return None;
+        }
+        let candidate = download_cache_dir(storage_root).join(name);
+        if let Some(root) = storage_root {
+            if path_has_symlink(root, &candidate) {
+                return None;
+            }
+        }
+        return candidate.is_file().then_some(candidate);
+    }
+    if guest_path.split('/').any(|part| part == "..") {
+        return None;
     }
     let root = storage_root?;
     let rel = shared_storage::relative(guest_path)?;
@@ -2261,12 +2338,12 @@ fn resolve_existing_host_path(
     {
         let owner = parts[2];
         let candidate = root.join(owner).join(&rel);
-        if candidate.is_file() {
+        if !path_has_symlink(root, &candidate) && candidate.is_file() {
             return Some(candidate);
         }
         if let Some(pkg) = pkg_hint {
             let candidate = root.join(pkg).join(&rel);
-            if candidate.is_file() {
+            if !path_has_symlink(root, &candidate) && candidate.is_file() {
                 return Some(candidate);
             }
         }
@@ -2275,6 +2352,9 @@ fn resolve_existing_host_path(
         .join(shared_storage::SHARED_DIR)
         .join("volume")
         .join(&rel);
+    if path_has_symlink(root, &shared) {
+        return None;
+    }
     shared.is_file().then_some(shared)
 }
 
@@ -2583,6 +2663,39 @@ mod tests {
         assert_eq!(
             resolve_redirect_url(&s, "/next").as_deref(),
             Some("https://www.example.com/next")
+        );
+    }
+
+    #[test]
+    fn default_scan_columns_follow_aosp_download_provider() {
+        assert_eq!(
+            default_scan_columns(DESTINATION_EXTERNAL, None),
+            (MEDIA_NOT_SCANNED, 1)
+        );
+        assert_eq!(
+            default_scan_columns(
+                DESTINATION_FILE_URI,
+                Some("/storage/emulated/0/Download/sub/test.mp3")
+            ),
+            (MEDIA_NOT_SCANNED, 1)
+        );
+        assert_eq!(
+            default_scan_columns(
+                DESTINATION_FILE_URI,
+                Some("/sdcard/Android/data/com.example.app/files/test.mp3")
+            ),
+            (MEDIA_NOT_SCANNABLE, 0)
+        );
+        assert_eq!(
+            default_scan_columns(
+                DESTINATION_FILE_URI,
+                Some("/storage/emulated/0/Music/test.mp3")
+            ),
+            (MEDIA_NOT_SCANNED, 0)
+        );
+        assert_eq!(
+            default_scan_columns(DESTINATION_CACHE_PARTITION_PURGEABLE, None),
+            (MEDIA_NOT_SCANNABLE, 0)
         );
     }
 
