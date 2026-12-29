@@ -15,9 +15,9 @@ use acos_services::modules::camera::{
     callback_code, code, device_code, sink_code, test_pattern_yuv420_crc32, CAMERA_API_LEVEL_1,
     CAMERA_API_LEVEL_2, CAMERA_TYPE_ALL, CAMERA_TYPE_BACKWARD_COMPATIBLE, DESCRIPTOR,
     DEVICE_CALLBACKS_DESCRIPTOR, DEVICE_USER_DESCRIPTOR, ERROR_DISCONNECTED,
-    ERROR_ILLEGAL_ARGUMENT, ERROR_PERMISSION_DENIED, FACING_BACK, FACING_FRONT, FRAME_DURATION_NS,
+    ERROR_ILLEGAL_ARGUMENT, ERROR_PERMISSION_DENIED, FACING_BACK, FACING_FRONT,
     FRAME_SINK_DESCRIPTOR,
-    FRAME_SINK_SERVICE, INITIAL_TIMESTAMP_NS, MODULE_ID, NO_IN_FLIGHT_REPEATING_FRAMES,
+    FRAME_SINK_SERVICE, MODULE_ID, NO_IN_FLIGHT_REPEATING_FRAMES,
     SERVICE_NAME, STATUS_NOT_PRESENT, STATUS_PRESENT, SURFACE_PARCEL_MAGIC_BQUE,
 };
 use acos_services::modules::camera_metadata::{self, tags, HARDWARE_LEVEL_LIMITED};
@@ -39,6 +39,11 @@ fn attach_with(profile: Profile, config: serde_json::Value) -> (ServiceHost, Mod
 
 fn attach() -> (ServiceHost, ModuleRegistry) {
     attach_with(Profile::Stub, serde_json::json!(null))
+}
+
+fn boottime_ns() -> i64 {
+    let ts = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+    ts.tv_sec as i64 * 1_000_000_000 + ts.tv_nsec as i64
 }
 
 /// A request parcel with the interface token the client's `enforceInterface` writes.
@@ -1214,7 +1219,9 @@ fn slice2_full_capture_and_repeating_lifecycle_delivers_sink_frames_and_validate
     sub.write_int32(1); // 1 request
     write_fake_capture_request(&mut sub, stream_id, 2);
     sub.write_int32(0); // streaming = false
+    let before_ts = boottime_ns();
     let mut sub_reply = dev_transact(&mut host, dev, device_code::SUBMIT_REQUEST_LIST, sub);
+    let after_ts = boottime_ns();
     assert_eq!(sub_reply.read_int32().expect("SubmitInfo present"), 1);
     let req_id = sub_reply.read_int32().expect("requestId");
     let last_frame = sub_reply.read_int64().expect("lastFrameNumber");
@@ -1233,7 +1240,11 @@ fn slice2_full_capture_and_repeating_lifecycle_delivers_sink_frames_and_validate
     assert_eq!(dp.read_int32().unwrap(), 640);
     assert_eq!(dp.read_int32().unwrap(), 480);
     assert_eq!(dp.read_int64().unwrap(), 0); // frame 0
-    assert_eq!(dp.read_int64().unwrap(), INITIAL_TIMESTAMP_NS);
+    let first_ts = dp.read_int64().unwrap();
+    assert!(
+        first_ts >= before_ts && first_ts <= after_ts,
+        "sensor timestamp must use the boottime clock: {first_ts} not in [{before_ts}, {after_ts}]"
+    );
     assert_eq!(dp.read_int32().unwrap(), 1); // ACOS_PATTERN_COLORBARS_V1
     let raw_fd = dp.read_file_descriptor().unwrap().expect("memfd for frame 0");
     {
@@ -1277,7 +1288,7 @@ fn slice2_full_capture_and_repeating_lifecycle_delivers_sink_frames_and_validate
     assert_eq!(sp.read_int64().unwrap(), NO_IN_FLIGHT_REPEATING_FRAMES);
     assert_eq!(sp.read_int64().unwrap(), NO_IN_FLIGHT_REPEATING_FRAMES);
     assert_eq!(sp.read_int32().unwrap(), 0); // hasReadoutTimestamp
-    assert_eq!(sp.read_int64().unwrap(), INITIAL_TIMESTAMP_NS);
+    assert_eq!(sp.read_int64().unwrap(), first_ts);
     assert_eq!(sp.data_size(), sp.data_position(), "enforceNoDataAvail");
 
     // onResultReceived -> validated TotalCaptureResult metadata
@@ -1293,7 +1304,7 @@ fn slice2_full_capture_and_repeating_lifecycle_delivers_sink_frames_and_validate
     let res_parsed = camera_metadata::validate(&res_blob).expect("TotalCaptureResult validates");
     assert_eq!(
         find_entry(&res_parsed, tags::SENSOR_TIMESTAMP.id).map(|e| e.as_i64()),
-        Some(vec![INITIAL_TIMESTAMP_NS])
+        Some(vec![first_ts])
     );
     assert_eq!(
         find_entry(&res_parsed, tags::CONTROL_CAPTURE_INTENT.id).map(|e| e.as_i32()),
@@ -1332,6 +1343,13 @@ fn slice2_full_capture_and_repeating_lifecycle_delivers_sink_frames_and_validate
 
     let d1 = host.take_deliveries();
     assert_eq!(d1.len(), 3, "frame 1: sink + started + result");
+    let mut dp1 = d1[0].data.clone();
+    dp1.set_data_position(0);
+    dp1.enforce_interface(FRAME_SINK_DESCRIPTOR).unwrap();
+    let _ = (dp1.read_int32(), dp1.read_int32(), dp1.read_int32());
+    assert_eq!(dp1.read_int64().unwrap(), 1);
+    let second_ts = dp1.read_int64().unwrap();
+    assert!(second_ts > first_ts);
     assert!(
         host.next_timed_deadline().is_some(),
         "repeating request must schedule next_timed_deadline"
@@ -1346,10 +1364,8 @@ fn slice2_full_capture_and_repeating_lifecycle_delivers_sink_frames_and_validate
     dp2.enforce_interface(FRAME_SINK_DESCRIPTOR).unwrap();
     let _ = (dp2.read_int32(), dp2.read_int32(), dp2.read_int32());
     assert_eq!(dp2.read_int64().unwrap(), 2);
-    assert_eq!(
-        dp2.read_int64().unwrap(),
-        INITIAL_TIMESTAMP_NS + 2 * FRAME_DURATION_NS
-    );
+    let third_ts = dp2.read_int64().unwrap();
+    assert!(third_ts > second_ts);
 
     std::thread::sleep(std::time::Duration::from_millis(40));
     let d3 = host.take_timed_deliveries();
@@ -1489,7 +1505,9 @@ fn scripted_profile_set_frame_delivers_memfd_yuv_and_jpeg() {
     sub.write_int32(1);
     write_fake_capture_request(&mut sub, stream_id, 2);
     sub.write_int32(0);
+    let before_ts = boottime_ns();
     dev_transact(&mut host, dev, device_code::SUBMIT_REQUEST_LIST, sub);
+    let after_ts = boottime_ns();
 
     let d = host.take_deliveries();
     assert_eq!(d[0].target, sink_binder);
@@ -1501,7 +1519,8 @@ fn scripted_profile_set_frame_delivers_memfd_yuv_and_jpeg() {
     assert_eq!(dp.read_int32().unwrap(), 640);
     assert_eq!(dp.read_int32().unwrap(), 480);
     assert_eq!(dp.read_int64().unwrap(), 0);
-    assert_eq!(dp.read_int64().unwrap(), INITIAL_TIMESTAMP_NS);
+    let frame_ts = dp.read_int64().unwrap();
+    assert!(frame_ts >= before_ts && frame_ts <= after_ts);
     assert_eq!(dp.read_int32().unwrap(), 2); // scripted image patternId
     let raw_fd = dp.read_file_descriptor().unwrap().expect("blob fd");
     let mut file = unsafe { std::fs::File::from_raw_fd(raw_fd) };

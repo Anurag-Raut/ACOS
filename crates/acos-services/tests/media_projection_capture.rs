@@ -16,6 +16,8 @@ use acos_services::service_bind::BoundService;
 use acos_services::{Parcelable, ServiceHost};
 
 const IDISPLAY_MANAGER: &str = "android.hardware.display.IDisplayManager";
+const IVIRTUAL_DISPLAY_CALLBACK: &str =
+    "android.hardware.display.IVirtualDisplayCallback";
 const CREATE_VIRTUAL_DISPLAY: u32 = 21;
 const RESIZE_VIRTUAL_DISPLAY: u32 = 22;
 const SET_VIRTUAL_DISPLAY_SURFACE: u32 = 23;
@@ -507,6 +509,184 @@ fn create_virtual_display_delivers_session_frames_to_the_guest_surface_sink() {
     assert!(deliveries
         .iter()
         .any(|delivery| delivery.target == sink && delivery.code == sink_code::RELEASE_STREAM));
+    let stopped = deliveries
+        .iter()
+        .find(|delivery| {
+            delivery.target == display_callback
+                && delivery.interface == IVIRTUAL_DISPLAY_CALLBACK
+                && delivery.code == 3
+        })
+        .expect("onStopped callback");
+    assert_eq!(stopped.method, "onStopped");
+}
+
+#[test]
+fn virtual_display_callbacks_follow_state_transitions_and_release() {
+    let mut rig = setup();
+    let _fgs = rig.start_media_projection_fgs();
+    let token = rig.create_token(10_003);
+    let (_sink, display_callback, igbp) = rig.ensure_sink();
+    let start_callback = BinderId((1u64 << 32) | 9003);
+    rig.start_token(token, start_callback);
+    let _ = rig.rig.host.take_deliveries();
+
+    let mut reply = rig.create_virtual_display(
+        token,
+        display_callback,
+        Some(("ImageReader", igbp)),
+        2,
+        2,
+    );
+    assert_eq!(reply.read_int32().expect("exception"), 0);
+    let _ = rig.rig.host.take_deliveries();
+
+    rig.set_virtual_display_state(display_callback, false);
+    let deliveries = rig.rig.host.take_deliveries();
+    let paused: Vec<_> = deliveries
+        .iter()
+        .filter(|delivery| {
+            delivery.target == display_callback
+                && delivery.interface == IVIRTUAL_DISPLAY_CALLBACK
+        })
+        .collect();
+    assert_eq!(paused.len(), 1);
+    assert_eq!(paused[0].code, 1);
+    assert_eq!(paused[0].method, "onPaused");
+
+    rig.set_virtual_display_state(display_callback, false);
+    let deliveries = rig.rig.host.take_deliveries();
+    assert!(!deliveries.iter().any(|delivery| {
+        delivery.target == display_callback && delivery.interface == IVIRTUAL_DISPLAY_CALLBACK
+    }));
+
+    rig.set_virtual_display_state(display_callback, true);
+    let deliveries = rig.rig.host.take_deliveries();
+    let resumed: Vec<_> = deliveries
+        .iter()
+        .filter(|delivery| {
+            delivery.target == display_callback
+                && delivery.interface == IVIRTUAL_DISPLAY_CALLBACK
+        })
+        .collect();
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(resumed[0].code, 2);
+    assert_eq!(resumed[0].method, "onResumed");
+
+    rig.release_virtual_display(display_callback);
+    let deliveries = rig.rig.host.take_deliveries();
+    let stopped: Vec<_> = deliveries
+        .iter()
+        .filter(|delivery| {
+            delivery.target == display_callback
+                && delivery.interface == IVIRTUAL_DISPLAY_CALLBACK
+        })
+        .collect();
+    assert_eq!(stopped.len(), 1);
+    assert_eq!(stopped[0].code, 3);
+    assert_eq!(stopped[0].method, "onStopped");
+}
+
+#[test]
+fn a_capture_without_a_frame_sink_records_one_unsupported_note() {
+    let mut rig = setup();
+    let _fgs = rig.start_media_projection_fgs();
+    let token = rig.create_token(10_004);
+    let (_sink, display_callback, igbp) = rig.ensure_sink();
+    let start_callback = BinderId((1u64 << 32) | 9003);
+    rig.start_token(token, start_callback);
+    let _ = rig.rig.host.take_deliveries();
+    let _ = rig.rig.host.take_unsupported_notes();
+
+    let mut reply = rig.create_virtual_display(
+        token,
+        display_callback,
+        Some(("ImageReader", igbp)),
+        2,
+        2,
+    );
+    assert_eq!(reply.read_int32().expect("exception"), 0);
+    assert!(rig.rig.host.take_unsupported_notes().is_empty());
+
+    rig.set_virtual_display_surface(display_callback, None);
+    let notes = rig.rig.host.take_unsupported_notes();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].interface, IDISPLAY_MANAGER);
+    assert_eq!(notes[0].code, SET_VIRTUAL_DISPLAY_SURFACE);
+    assert_eq!(notes[0].method, "setVirtualDisplaySurface");
+    assert_eq!(
+        notes[0].message,
+        "virtual display capture has no frame sink; frames are not delivered to the app Surface"
+    );
+
+    rig.set_virtual_display_surface(display_callback, None);
+    assert!(rig.rig.host.take_unsupported_notes().is_empty());
+
+    rig.release_virtual_display(display_callback);
+    let _ = rig.rig.host.take_deliveries();
+
+    let token = rig.create_token(10_005);
+    rig.start_token(token, start_callback);
+    let _ = rig.rig.host.take_deliveries();
+    let _ = rig.rig.host.take_unsupported_notes();
+
+    let mut reply = rig.create_virtual_display(token, display_callback, None, 2, 2);
+    assert_eq!(reply.read_int32().expect("exception"), 0);
+    let _ = reply.read_int32().expect("display id");
+    let notes = rig.rig.host.take_unsupported_notes();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].interface, IDISPLAY_MANAGER);
+    assert_eq!(notes[0].code, CREATE_VIRTUAL_DISPLAY);
+    assert_eq!(notes[0].method, "createVirtualDisplay");
+
+    rig.set_virtual_display_surface(display_callback, None);
+    assert!(rig.rig.host.take_unsupported_notes().is_empty());
+}
+
+#[test]
+fn projection_authorization_errors_match_aosp_permission_enforcer() {
+    let mut rig = setup();
+    let _fgs = rig.start_media_projection_fgs();
+    let package = rig.package.clone();
+    acos_parcel::push_calling_identity(10_500, 0);
+
+    let mut reply = call(
+        &mut rig.rig.host,
+        rig.manager,
+        MANAGER_DESCRIPTOR,
+        3,
+        |data| {
+            data.write_int32(10_500);
+            data.write_string16(&package).expect("package");
+        },
+    );
+    assert_eq!(
+        reply.read_int32().expect("exception"),
+        acos_services::exception::EX_SECURITY
+    );
+    assert_eq!(
+        reply.read_string16().expect("message").as_deref(),
+        Some("Access denied, requires: android.permission.MANAGE_MEDIA_PROJECTION")
+    );
+
+    let mut reply = call(
+        &mut rig.rig.host,
+        rig.manager,
+        MANAGER_DESCRIPTOR,
+        13,
+        |data| {
+            data.write_int32(0);
+            data.write_strong_binder_opt(Some(BinderId(123)));
+        },
+    );
+    assert_eq!(
+        reply.read_int32().expect("exception"),
+        acos_services::exception::EX_SECURITY
+    );
+    assert_eq!(
+        reply.read_string16().expect("message").as_deref(),
+        Some("Access denied, requires: android.permission.MANAGE_MEDIA_PROJECTION")
+    );
+    acos_parcel::registry::pop_calling_identity();
 }
 
 #[test]

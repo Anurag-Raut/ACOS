@@ -1420,6 +1420,8 @@ impl Peer {
                 if frame.target & NODE_TAG != 0 {
                     self.host
                         .guest_released_node(BinderId(frame.target & !NODE_TAG));
+                } else if frame.target & FOREIGN_FLAG != 0 {
+                    self.release_foreign_holder(frame.target, tag);
                 } else {
                     let record = UnsupportedRecord {
                         descriptor: "<unref>".into(),

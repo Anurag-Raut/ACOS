@@ -76,12 +76,24 @@ fn rig() -> Rig {
 impl Rig {
     /// `ISurfaceComposerClient.createSurface` for a named layer.
     fn create_surface(&mut self, name: &str) -> (BinderId, i32) {
+        self.create_surface_with_parent(name, None)
+    }
+
+    fn create_child_surface(&mut self, name: &str, parent: BinderId) -> (BinderId, i32) {
+        self.create_surface_with_parent(name, Some(parent))
+    }
+
+    fn create_surface_with_parent(
+        &mut self,
+        name: &str,
+        parent: Option<BinderId>,
+    ) -> (BinderId, i32) {
         let mut data = Parcel::new();
         data.write_interface_token(ISURFACE_COMPOSER_CLIENT)
             .expect("token");
         data.write_string16(name).expect("name");
         data.write_int32(0);
-        data.write_strong_binder_opt(None);
+        data.write_strong_binder_opt(parent);
         data.write_int32(1); // non-null LayerMetadata
         data.write_int32(0); // empty
         data.set_data_position(0);
@@ -110,6 +122,13 @@ impl Rig {
 
     fn capture(&self) -> Result<FrameCapture, CompositeError> {
         self.state.lock().expect("state").capture_composite()
+    }
+
+    fn capture_masked(&self) -> Result<FrameCapture, CompositeError> {
+        self.state
+            .lock()
+            .expect("state")
+            .capture_composite_secure_masked()
     }
 }
 
@@ -485,6 +504,107 @@ fn a_visible_flag_secure_window_is_reported_so_the_live_view_can_blank_frames() 
     assert!(state.has_secure_window());
     assert!(state.set_layer_placement(handle, placement(false)));
     assert!(!state.has_secure_window(), "FLAG_SECURE cleared again");
+}
+
+#[test]
+fn a_secure_layer_composites_opaque_black_even_on_the_single_layer_path() {
+    let mut r = rig();
+    let (handle, id) = r.create_surface("login");
+    let buffer = Buf::solid(4, 4, 4, 0x2_0000_0014, [200, 100, 50, 255]);
+    let mut parcel = transaction(&[Layer {
+        handle,
+        layer_id: id,
+        x: 0.0,
+        y: 0.0,
+        z: 0,
+        buffer: &buffer,
+    }]);
+    r.transact(&mut parcel).expect("transaction decodes");
+    {
+        let mut state = r.state.lock().expect("state");
+        assert!(state.set_layer_placement(
+            handle,
+            LayerPlacement {
+                x: 0,
+                y: 0,
+                z: 0,
+                alpha: 1.0,
+                dim_amount: 0.0,
+                secure: true,
+            },
+        ));
+    }
+    let agent = r.capture().expect("agent composite");
+    assert_eq!((agent.width, agent.height), (4, 4));
+    for y in 0..4 {
+        for x in 0..4 {
+            assert_eq!(pixel(&agent, x, y), [200, 100, 50, 255], "agent row {y} col {x}");
+        }
+    }
+    let frame = r.capture_masked().expect("masked composite");
+    assert_eq!((frame.width, frame.height), (4, 4));
+    for y in 0..4 {
+        for x in 0..4 {
+            assert_eq!(pixel(&frame, x, y), [0, 0, 0, 255], "masked row {y} col {x}");
+        }
+    }
+}
+
+#[test]
+fn a_child_layer_inherits_a_secure_parent_window() {
+    let mut r = rig();
+    let (parent, parent_id) = r.create_surface("secure-window");
+    let (child, child_id) = r.create_child_surface("blast-child", parent);
+    let parent_buffer = Buf::solid(4, 4, 4, 0x2_0000_0015, [200, 100, 50, 255]);
+    let child_buffer = Buf::solid(2, 2, 2, 0x2_0000_0016, [10, 20, 30, 255]);
+    let mut parcel = transaction(&[
+        Layer {
+            handle: parent,
+            layer_id: parent_id,
+            x: 0.0,
+            y: 0.0,
+            z: 0,
+            buffer: &parent_buffer,
+        },
+        Layer {
+            handle: child,
+            layer_id: child_id,
+            x: 0.0,
+            y: 0.0,
+            z: 1,
+            buffer: &child_buffer,
+        },
+    ]);
+    r.transact(&mut parcel).expect("transaction decodes");
+    {
+        let mut state = r.state.lock().expect("state");
+        assert!(state.set_layer_placement(
+            parent,
+            LayerPlacement {
+                x: 0,
+                y: 0,
+                z: 0,
+                alpha: 1.0,
+                dim_amount: 0.0,
+                secure: true,
+            },
+        ));
+    }
+    let agent = r.capture().expect("agent composite");
+    assert_eq!((agent.width, agent.height), (4, 4));
+    for y in 0..2 {
+        for x in 0..2 {
+            assert_eq!(pixel(&agent, x, y), [10, 20, 30, 255], "agent child {y} {x}");
+        }
+    }
+    assert_eq!(pixel(&agent, 3, 3), [200, 100, 50, 255], "agent parent");
+    let frame = r.capture_masked().expect("masked composite");
+    assert_eq!((frame.width, frame.height), (4, 4));
+    for y in 0..4 {
+        for x in 0..4 {
+            assert_eq!(pixel(&frame, x, y), [0, 0, 0, 255], "masked row {y} col {x}");
+        }
+    }
 }
 
 #[test]

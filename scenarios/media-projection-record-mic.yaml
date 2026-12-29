@@ -1,0 +1,92 @@
+version: 1
+name: media-projection-record-mic
+description: >-
+  MediaProjection screen capture recorded with microphone audio from the 440 Hz
+  WAV source into an MP4 through MediaRecorder and the AAC encoder.
+app: fixtures/build/apps/media-projection-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities: [ui.offscreen, ui.text, input]
+services:
+  - id: core
+    profile: real
+  - id: system.media-projection
+    profile: real
+  - id: system.permissions
+    profile: real
+  - id: media.playback
+    profile: real
+expectation: pass
+budgets: {memory_mib: 1536, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.mediaprojectionprobe/.MainActivity
+      extras:
+        fgs: true
+      clear_state: true
+  - assert_log:
+      tag: AcosMpFgs
+      patterns: ['^started type=32$']
+      timeout_ms: 20000
+  - service_ctl:
+      module: media.playback
+      op: set_microphone
+      args:
+        source: wav
+        path: fixtures/build/media/media-playback-probe/sample.wav
+        loop: true
+      expect:
+        ok: true
+        value:
+          source: wav
+          loop: true
+  - service_ctl:
+      module: system.permissions
+      op: grant
+      args: {permission: "android.permission.RECORD_AUDIO"}
+      expect: {ok: true}
+  - tap:
+      selector: {id: record_mic}
+      settle: content
+      settle_timeout_ms: 10000
+  - wait_for:
+      selector: {id: media_projection_start}
+      timeout_ms: 20000
+      settle: content
+  - tap:
+      selector: {id: media_projection_start}
+      settle: content
+      settle_timeout_ms: 15000
+  - wait_for:
+      selector: {id: status, text: {regex: "RECORDMIC ok bytes=[1-9][0-9]+"}}
+      timeout_ms: 12000
+      settle: content
+  - assert_log:
+      tag: AcosMpProbe
+      patterns:
+        - '^RECORD start audio=true$'
+        - '^RECORDMIC prepare=ok$'
+        - '^RECORDMIC start=ok$'
+        - '^RECORDMIC surface=true$'
+        - '^RECORDMIC display=true$'
+        - '^RECORDMIC phase=1 color=#cc6600$'
+        - '^RECORDMIC phase=2 color=#0066cc$'
+        - '^RECORDMIC stop=ok bytes=[1-9][0-9]+$'
+        - '^VIDEO label=mic w=160 h=284 dur_ms=[23][0-9]{3} frames=[23][0-9] rot=0 color=19 first=#[0-9a-f]{6},#[0-9a-f]{6},#[0-9a-f]{6} last=#[0-9a-f]{6},#[0-9a-f]{6},#[0-9a-f]{6} diff_max=[0-9]+ diff_mean=[0-9.]+ changed=true match=true mm=160x284'
+        - '^AUDIO label=mic sr=44100 ch=1 dur_ms=2[0-9]{3} mm_dur_ms=[23][0-9]{3} frames=[1-9][0-9]{4,} rms=[1-9][0-9]{3,}\.?[0-9]* amp440=[1-9][0-9]{3,}\.?[0-9]* ratio=[0-2]\.[0-9]+ tone=true match=true$'
+      timeout_ms: 10000
+  - service_ctl:
+      module: media.playback
+      op: status
+      args: {}
+      expect:
+        ok: true
+        value:
+          microphone:
+            source: wav
+            recording: false
+            active_records: 0
+  - assert_no_crash: {}

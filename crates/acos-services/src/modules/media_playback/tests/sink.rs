@@ -163,14 +163,16 @@ fn static_track(loops: Option<(u32, u32, i32)>) -> (AudioTrackRecord, PcmCapture
     file.write_all_at(&pcm, 0).unwrap();
     put(&cblk, CBLK_OFF_FLAGS, 0);
     let record = AudioTrackRecord {
-        id: 1, port_id: 1, session_id: 1, holds_session: false, owner_pid: 1, stream_type: 3, sample_rate: 48_000,
+        id: 1, port_id: 1, session_id: 1, holds_session: false, owner_pid: 1, owner_uid: 10_000,
+        usage: 1, source: -1, attr_flags: 0, tags: String::new(), stream_type: 3, sample_rate: 48_000,
         channels: 2, bits_per_sample: 16, is_float_pcm: false, frame_size: 4, frame_count: 960,
         mode: TrackMode::Static, state: TrackState::Stopped,
         cblk_file: Some(cblk.try_clone().unwrap()),
         static_file: Some((file, 0, pcm.len())),
         frames_written: 0, non_silent_frames: 0, head_advanced: false, underruns: 0, read_errors: 0,
         peak_pcm: 0.0, sum_sq: 0.0, sample_count: 0, pcm_hasher: Sha256::new(),
-        captured_pcm: VecDeque::new(), captured_pcm_dropped: 0, clock: super::super::sink::SinkClock::default(),
+        captured_pcm: VecDeque::new(), captured_pcm_dropped: 0,
+        emitted_pcm: VecDeque::new(), emitted_pcm_dropped: 0, clock: super::super::sink::SinkClock::default(),
     };
     record.init_cblk();
     for n in 0..12 {

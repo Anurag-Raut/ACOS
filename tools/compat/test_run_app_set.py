@@ -435,6 +435,21 @@ class EndlessAnimationProofTest(unittest.TestCase):
         )
         self.assertIsNone(self._proof([surface], frames))
 
+    def test_custom_leaf_view_subclass_is_accepted(self):
+        custom = {"class": "app.matrixrain.MatrixRainView",
+                  "bounds": "[50,100][130,180]", "visible": True}
+        result = self._proof([custom], self._moving_marks())
+        self.assertEqual(result, {
+            "node": "app.matrixrain.MatrixRainView",
+            "bounds": "[50,100][130,180]",
+            "frames": 3,
+        })
+
+    def test_layout_view_is_not_an_animation_node(self):
+        scroll = {"class": "android.widget.ScrollView",
+                  "bounds": "[50,100][130,180]", "visible": True}
+        self.assertIsNone(self._proof([scroll], self._moving_marks()))
+
     def test_react_surface_view_is_not_an_animation_node(self):
         surface = {"class": "com.facebook.react.runtime.ReactSurfaceView",
                    "bounds": "[50,100][130,180]", "visible": True}

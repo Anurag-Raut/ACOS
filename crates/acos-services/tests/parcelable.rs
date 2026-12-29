@@ -2305,3 +2305,106 @@ fn package_info_activities_follow_get_activities_flag() {
         Some("dev.acos.fixtures.pmsprobe.MainActivity")
     );
 }
+
+#[test]
+fn audio_policy_config_decodes_and_round_trips_a_playback_capture_mix() {
+    let mut wire = acos_parcel::Parcel::new();
+    wire.write_int32(1);
+    wire.write_int32(3);
+    wire.write_int32(0);
+    wire.write_int32(0x8000);
+    wire.write_string16("").unwrap();
+    wire.write_int32(48_000);
+    wire.write_int32(2);
+    wire.write_int32(3);
+    wire.write_bool(false);
+    wire.write_bool(false);
+    wire.write_int32(0);
+    wire.write_int32(1);
+    wire.write_int32(1);
+    wire.write_int32(1);
+    wire.write_int32(0);
+    wire.write_int32(-1);
+    wire.write_int32(0);
+    wire.write_int32(1);
+    wire.write_string16("").unwrap();
+    wire.write_int32(-1977);
+    let original = wire.marshall();
+    let wire_len = wire.data_size();
+    wire.set_data_position(0);
+
+    let payload = acos_services::parcelable::read_payload(
+        "android.media.audiopolicy.AudioPolicyConfig",
+        &mut wire,
+    )
+    .expect("AudioPolicyConfig decodes");
+    assert_eq!(wire.data_position(), wire_len);
+    let fields = payload.fields().expect("ordered AudioPolicyConfig");
+    assert_eq!(fields[0], Value::Int(1));
+    let Value::Parcelable(mix) = &fields[1] else {
+        panic!("expected a mix parcelable");
+    };
+    let mix_fields = mix.fields().expect("ordered AudioMix");
+    assert_eq!(mix_fields[0], Value::Int(3));
+    assert_eq!(mix_fields[1], Value::Int(0));
+    assert_eq!(mix_fields[2], Value::Int(0x8000));
+    assert_eq!(mix_fields[3], Value::Str(Some(String::new())));
+    let Value::Parcelable(format) = &mix_fields[4] else {
+        panic!("expected a format parcelable");
+    };
+    assert_eq!(
+        format.fields().expect("ordered AudioFormat"),
+        [
+            Value::Int(7),
+            Value::Int(2),
+            Value::Int(48_000),
+            Value::Int(3),
+            Value::Int(0),
+        ]
+    );
+    let Value::Parcelable(rule) = &mix_fields[5] else {
+        panic!("expected a rule parcelable");
+    };
+    let rule_fields = rule.fields().expect("ordered AudioMixingRule");
+    assert_eq!(
+        &rule_fields[..4],
+        [
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Int(0),
+            Value::Int(1),
+        ]
+    );
+    let Value::Parcelable(criterion) = &rule_fields[4] else {
+        panic!("expected a criterion parcelable");
+    };
+    let criterion_fields = criterion.fields().expect("ordered criterion");
+    assert_eq!(criterion_fields[0], Value::Int(1));
+    let Value::Parcelable(attr) = &criterion_fields[1] else {
+        panic!("expected AudioAttributes in the criterion");
+    };
+    let attr_fields = attr.fields().expect("ordered AudioAttributes");
+    assert_eq!(
+        &attr_fields[..6],
+        [
+            Value::Int(1),
+            Value::Int(0),
+            Value::Int(-1),
+            Value::Int(0),
+            Value::Int(1),
+            Value::Str(Some(String::new())),
+        ]
+    );
+    assert_eq!(
+        attr_fields[6],
+        Value::Cond {
+            present: false,
+            values: Vec::new(),
+        }
+    );
+    assert_eq!(mix_fields[6], Value::Binder(None));
+
+    let mut again = acos_parcel::Parcel::new();
+    acos_services::parcelable::write_payload(&mut again, &payload).expect("re-encode");
+    assert_eq!(again.marshall(), original);
+}

@@ -958,6 +958,27 @@ impl ServiceInfo {
     }
 }
 
+/// `ResolveInfo` for one declared service component, or `None` when the
+/// package or service is not installed.
+#[must_use]
+pub fn service_resolve_info(state: &PmsState, package: &str, class: &str) -> Option<Parcelable> {
+    let (record, service) = state.service_declaration(package, class)?;
+    let enabled = state.is_component_enabled(package, class);
+    let split = record
+        .manifest
+        .component_splits
+        .get(&service.name)
+        .map(String::as_str);
+    let system = i32::from((record.app.flags & 1) != 0);
+    let component = service.to_parcelable_with_flags_enabled_and_split(
+        &record.app,
+        0,
+        enabled,
+        split,
+    );
+    Some(resolve_info_parcelable(component, system))
+}
+
 /// A `ResolveInfo` wrapping one component (`ActivityInfo` or `ServiceInfo`) in
 /// the `ResolveInfo.writeToParcel` order, with no intent filter and the
 /// default match metadata a query result has.

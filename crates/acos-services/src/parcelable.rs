@@ -798,6 +798,26 @@ pub static SPECS: &[ParcelableSpec] = &[
         ],
         verification: Verification::Full,
     },
+    // `WallpaperInfo.writeToParcel` (API 34, `WallpaperInfo.java`): the
+    // scalar metadata fields, then the `ResolveInfo` of the service.
+    ParcelableSpec {
+        class: "android.app.WallpaperInfo",
+        fields: &[
+            FieldOp::Str16,                                    // mSettingsActivityName
+            FieldOp::Int,                                      // mThumbnailResource
+            FieldOp::Int,                                      // mAuthorResource
+            FieldOp::Int,                                      // mDescriptionResource
+            FieldOp::Int,                                      // mContextUriResource
+            FieldOp::Int,                                      // mContextDescriptionResource
+            FieldOp::Int,                                      // mShowMetadataInPreview ? 1 : 0
+            FieldOp::Int,                                      // mSupportsAmbientMode ? 1 : 0
+            FieldOp::Str16,                                    // mSettingsSliceUri
+            FieldOp::Int,                                      // mSupportMultipleDisplays ? 1 : 0
+            FieldOp::Int,                                      // mShouldUseDefaultUnfoldTransition ? 1 : 0
+            FieldOp::Nested("android.content.pm.ResolveInfo"), // mService
+        ],
+        verification: Verification::Full,
+    },
     // `FeatureInfo.writeToParcel` (API 34, `FeatureInfo.java`):
     // `writeString8(name); writeInt(version); writeInt(reqGlEsVersion);
     // writeInt(flags)`.
@@ -3637,6 +3657,504 @@ fn write_audio_playback_configuration(parcel: &mut Parcel, values: &[Value]) -> 
     Ok(())
 }
 
+
+pub const AUDIO_FORMAT_CLASS: &str = "android.media.AudioFormat";
+pub const AUDIO_MIX_MATCH_CRITERION_CLASS: &str =
+    "android.media.audiopolicy.AudioMixingRule$AudioMixMatchCriterion";
+pub const AUDIO_MIXING_RULE_CLASS: &str = "android.media.audiopolicy.AudioMixingRule";
+pub const AUDIO_MIX_CLASS: &str = "android.media.audiopolicy.AudioMix";
+pub const AUDIO_POLICY_CONFIG_CLASS: &str = "android.media.audiopolicy.AudioPolicyConfig";
+
+const AUDIO_FORMAT_PROPERTY_ENCODING: i32 = 1 << 0;
+const AUDIO_FORMAT_PROPERTY_SAMPLE_RATE: i32 = 1 << 1;
+const AUDIO_FORMAT_PROPERTY_CHANNEL_MASK: i32 = 1 << 2;
+const AUDIO_FORMAT_PROPERTY_CHANNEL_INDEX_MASK: i32 = 1 << 3;
+const AUDIO_FORMAT_CHANNEL_IN_MONO: i32 = 0x10;
+const AUDIO_FORMAT_CHANNEL_OUT_MONO: i32 = 0x4;
+const AUDIO_FORMAT_ENCODING_DEFAULT: i32 = 1;
+const AUDIO_FORMAT_ENCODING_PCM_16BIT: i32 = 2;
+const AUDIO_FORMAT_ENCODING_PCM_8BIT: i32 = 3;
+const AUDIO_FORMAT_ENCODING_PCM_FLOAT: i32 = 4;
+const AUDIO_FORMAT_ENCODING_PCM_24BIT_PACKED: i32 = 21;
+const AUDIO_FORMAT_ENCODING_PCM_32BIT: i32 = 22;
+const AUDIO_FORMAT_PCM_FLOAT_BYTES: i32 = 4;
+const AUDIO_FORMAT_PCM_24_BYTES: i32 = 3;
+
+const AUDIO_MIX_RULE_EXCLUSION_MASK: i32 = 0x8000;
+const AUDIO_MIX_RULE_MATCH_ATTRIBUTE_USAGE: i32 = 1;
+const AUDIO_MIX_RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET: i32 = 2;
+const AUDIO_MIX_RULE_MATCH_UID: i32 = 4;
+const AUDIO_MIX_RULE_MATCH_USERID: i32 = 8;
+const AUDIO_MIX_RULE_MATCH_AUDIO_SESSION_ID: i32 = 16;
+const AUDIO_MIX_RULE_MAX_CRITERIA: i32 = 1024;
+
+const AUDIO_MIX_ROUTE_FLAG_RENDER: i32 = 1;
+const AUDIO_MIX_ROUTE_FLAG_LOOP_BACK: i32 = 2;
+const AUDIO_MIX_ROUTE_FLAG_SUPPORTED: i32 =
+    AUDIO_MIX_ROUTE_FLAG_RENDER | AUDIO_MIX_ROUTE_FLAG_LOOP_BACK;
+const AUDIO_MIX_CALLBACK_FLAG_NOTIFY_ACTIVITY: i32 = 1;
+const AUDIO_MIX_TYPE_PLAYERS: i32 = 0;
+const AUDIO_MIX_TYPE_RECORDERS: i32 = 1;
+const AUDIO_DEVICE_NONE: i32 = 0;
+const AUDIO_DEVICE_OUT_REMOTE_SUBMIX: i32 = 0x8000;
+const AUDIO_DEVICE_IN_REMOTE_SUBMIX: i32 = 0x8000_0100u32 as i32;
+const AUDIO_DEVICE_BIT_IN: u32 = 0x8000_0000;
+
+const AUDIO_POLICY_CONFIG_MAX_MIXES: i32 = 1024;
+
+fn read_audio_format(parcel: &mut Parcel) -> Result<Parcelable> {
+    let property_mask = parcel.read_int32()?;
+    let mut encoding = parcel.read_int32()?;
+    let mut sample_rate = parcel.read_int32()?;
+    let mut channel_mask = parcel.read_int32()?;
+    let mut channel_index_mask = parcel.read_int32()?;
+    if property_mask & AUDIO_FORMAT_PROPERTY_ENCODING == 0 {
+        encoding = 0;
+    }
+    if property_mask & AUDIO_FORMAT_PROPERTY_SAMPLE_RATE == 0 {
+        sample_rate = 0;
+    }
+    if property_mask & AUDIO_FORMAT_PROPERTY_CHANNEL_MASK == 0 {
+        channel_mask = 0;
+    }
+    if property_mask & AUDIO_FORMAT_PROPERTY_CHANNEL_INDEX_MASK == 0 {
+        channel_index_mask = 0;
+    }
+    Ok(Parcelable::ordered(
+        AUDIO_FORMAT_CLASS,
+        vec![
+            Value::Int(property_mask),
+            Value::Int(encoding),
+            Value::Int(sample_rate),
+            Value::Int(channel_mask),
+            Value::Int(channel_index_mask),
+        ],
+    ))
+}
+
+fn write_audio_format(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
+    let Parcelable::Ordered { class, values } = value else {
+        return Err(bad("AudioFormat payload is not an ordered parcelable"));
+    };
+    if class != AUDIO_FORMAT_CLASS || values.len() != 5 {
+        return Err(bad(format!(
+            "expected {AUDIO_FORMAT_CLASS} with 5 fields, got {class} with {}",
+            values.len()
+        )));
+    }
+    for value in values {
+        parcel.write_int32(expect_int(value)?);
+    }
+    Ok(())
+}
+
+fn audio_format_field(format: &Parcelable, index: usize) -> Result<i32> {
+    let Parcelable::Ordered { class, values } = format else {
+        return Err(bad("AudioFormat payload is not an ordered parcelable"));
+    };
+    if class != AUDIO_FORMAT_CLASS || values.len() != 5 {
+        return Err(bad(format!(
+            "expected {AUDIO_FORMAT_CLASS} with 5 fields, got {class} with {}",
+            values.len()
+        )));
+    }
+    expect_int(&values[index])
+}
+
+fn audio_format_channel_count(format: &Parcelable) -> Result<i32> {
+    let channel_mask = audio_format_field(format, 3)? as u32;
+    let index_mask = audio_format_field(format, 4)? as u32;
+    let index_count = index_mask.count_ones() as i32;
+    let mask_count = channel_mask.count_ones() as i32;
+    if mask_count == 0 {
+        Ok(index_count)
+    } else if mask_count != index_count && index_count != 0 {
+        Ok(0)
+    } else {
+        Ok(mask_count)
+    }
+}
+
+fn audio_format_bytes_per_sample(encoding: i32) -> Result<i32> {
+    match encoding {
+        AUDIO_FORMAT_ENCODING_PCM_8BIT => Ok(1),
+        AUDIO_FORMAT_ENCODING_PCM_16BIT
+        | AUDIO_FORMAT_ENCODING_DEFAULT => Ok(2),
+        AUDIO_FORMAT_ENCODING_PCM_24BIT_PACKED => Ok(AUDIO_FORMAT_PCM_24_BYTES),
+        AUDIO_FORMAT_ENCODING_PCM_FLOAT | AUDIO_FORMAT_ENCODING_PCM_32BIT => {
+            Ok(AUDIO_FORMAT_PCM_FLOAT_BYTES)
+        }
+        _ => Err(bad(format!("Bad audio format {encoding}"))),
+    }
+}
+
+fn normalize_audio_mix_format(format: &Parcelable) -> Result<Parcelable> {
+    let Parcelable::Ordered { class, values } = format else {
+        return Err(bad("AudioFormat payload is not an ordered parcelable"));
+    };
+    if class != AUDIO_FORMAT_CLASS || values.len() != 5 {
+        return Err(bad(format!(
+            "expected {AUDIO_FORMAT_CLASS} with 5 fields, got {class} with {}",
+            values.len()
+        )));
+    }
+    let property_mask = expect_int(&values[0])?;
+    let channel_mask = expect_int(&values[3])?;
+    let mut out = values.clone();
+    if property_mask & AUDIO_FORMAT_PROPERTY_CHANNEL_MASK != 0 {
+        let channel_count = audio_format_channel_count(format)?;
+        if channel_count == 1 && channel_mask == AUDIO_FORMAT_CHANNEL_IN_MONO {
+            out[3] = Value::Int(AUDIO_FORMAT_CHANNEL_OUT_MONO);
+        }
+    }
+    Ok(Parcelable::ordered(AUDIO_FORMAT_CLASS, out))
+}
+
+fn validate_privileged_capture_format(format: &Parcelable) -> Result<()> {
+    let sample_rate = audio_format_field(format, 2)?;
+    if !(1..=16_000).contains(&sample_rate) {
+        return Err(bad(format!(
+            "Privileged audio capture sample rate {sample_rate} can not be over 16kHz"
+        )));
+    }
+    let channel_count = audio_format_channel_count(format)?;
+    if !(1..=1).contains(&channel_count) {
+        return Err(bad(format!(
+            "Privileged audio capture channel count {channel_count} can not be over 1"
+        )));
+    }
+    let encoding = audio_format_field(format, 1)?;
+    let linear = matches!(
+        encoding,
+        AUDIO_FORMAT_ENCODING_PCM_16BIT
+            | AUDIO_FORMAT_ENCODING_PCM_8BIT
+            | AUDIO_FORMAT_ENCODING_PCM_FLOAT
+            | AUDIO_FORMAT_ENCODING_PCM_24BIT_PACKED
+            | AUDIO_FORMAT_ENCODING_PCM_32BIT
+    );
+    if !linear {
+        return Err(bad(format!(
+            "Privileged audio capture encoding {encoding} is not linear"
+        )));
+    }
+    if audio_format_bytes_per_sample(encoding)? > 2 {
+        return Err(bad(format!(
+            "Privileged audio capture encoding {encoding} can not be over 2 bytes per sample"
+        )));
+    }
+    Ok(())
+}
+
+fn read_audio_mix_match_criterion(parcel: &mut Parcel) -> Result<Parcelable> {
+    let rule = parcel.read_int32()?;
+    let base = rule & !AUDIO_MIX_RULE_EXCLUSION_MASK;
+    let payload = match base {
+        AUDIO_MIX_RULE_MATCH_ATTRIBUTE_USAGE | AUDIO_MIX_RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET => {
+            Value::Parcelable(read_audio_attributes(parcel)?)
+        }
+        AUDIO_MIX_RULE_MATCH_UID
+        | AUDIO_MIX_RULE_MATCH_USERID
+        | AUDIO_MIX_RULE_MATCH_AUDIO_SESSION_ID => Value::Int(parcel.read_int32()?),
+        _ => {
+            let _ = parcel.read_int32()?;
+            return Err(bad(format!("Illegal rule value {rule} in parcel")));
+        }
+    };
+    Ok(Parcelable::ordered(
+        AUDIO_MIX_MATCH_CRITERION_CLASS,
+        vec![Value::Int(rule), payload],
+    ))
+}
+
+fn write_audio_mix_match_criterion(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
+    let Parcelable::Ordered { class, values } = value else {
+        return Err(bad(
+            "AudioMixMatchCriterion payload is not an ordered parcelable",
+        ));
+    };
+    if class != AUDIO_MIX_MATCH_CRITERION_CLASS || values.len() != 2 {
+        return Err(bad(format!(
+            "expected {AUDIO_MIX_MATCH_CRITERION_CLASS} with 2 fields, got {class} with {}",
+            values.len()
+        )));
+    }
+    let rule = expect_int(&values[0])?;
+    parcel.write_int32(rule);
+    match rule & !AUDIO_MIX_RULE_EXCLUSION_MASK {
+        AUDIO_MIX_RULE_MATCH_ATTRIBUTE_USAGE | AUDIO_MIX_RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET => {
+            write_audio_attributes(parcel, expect_parcelable(&values[1])?)
+        }
+        AUDIO_MIX_RULE_MATCH_UID
+        | AUDIO_MIX_RULE_MATCH_USERID
+        | AUDIO_MIX_RULE_MATCH_AUDIO_SESSION_ID => {
+            parcel.write_int32(expect_int(&values[1])?);
+            Ok(())
+        }
+        _ => Err(bad(format!("Unknown match rule {rule} when writing to Parcel"))),
+    }
+}
+
+fn criterion_rule(criterion: &Parcelable) -> Result<i32> {
+    let Parcelable::Ordered { class, values } = criterion else {
+        return Err(bad(
+            "AudioMixMatchCriterion payload is not an ordered parcelable",
+        ));
+    };
+    if class != AUDIO_MIX_MATCH_CRITERION_CLASS || values.len() != 2 {
+        return Err(bad(format!(
+            "expected {AUDIO_MIX_MATCH_CRITERION_CLASS} with 2 fields, got {class} with {}",
+            values.len()
+        )));
+    }
+    expect_int(&values[0])
+}
+
+fn is_player_mix_rule(base: i32) -> bool {
+    matches!(
+        base,
+        AUDIO_MIX_RULE_MATCH_ATTRIBUTE_USAGE | AUDIO_MIX_RULE_MATCH_USERID
+    )
+}
+
+fn is_recorder_mix_rule(base: i32) -> bool {
+    base == AUDIO_MIX_RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET
+}
+
+fn read_audio_mixing_rule(parcel: &mut Parcel) -> Result<Parcelable> {
+    let allow_privileged = parcel.read_bool()?;
+    let voice_allowed = parcel.read_bool()?;
+    let target = parcel.read_int32()?;
+    if target != AUDIO_MIX_TYPE_PLAYERS && target != AUDIO_MIX_TYPE_RECORDERS {
+        return Err(bad("Illegal argument for mix role"));
+    }
+    let count = parcel.read_int32()?;
+    if !(0..=AUDIO_MIX_RULE_MAX_CRITERIA).contains(&count) {
+        return Err(bad(format!(
+            "AudioMixingRule has invalid criteria count {count}"
+        )));
+    }
+    let mut values = vec![
+        Value::Bool(allow_privileged),
+        Value::Bool(voice_allowed),
+        Value::Int(target),
+        Value::Int(count),
+    ];
+    let mut rules = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let criterion = read_audio_mix_match_criterion(parcel)?;
+        let rule = criterion_rule(&criterion)?;
+        let base = rule & !AUDIO_MIX_RULE_EXCLUSION_MASK;
+        if (is_player_mix_rule(base) && target != AUDIO_MIX_TYPE_PLAYERS)
+            || (is_recorder_mix_rule(base) && target != AUDIO_MIX_TYPE_RECORDERS)
+        {
+            return Err(bad("Incompatible rule for mix"));
+        }
+        let opposite = rule ^ AUDIO_MIX_RULE_EXCLUSION_MASK;
+        if rules.contains(&opposite) {
+            return Err(bad(
+                "AudioMixingRule cannot contain RULE_MATCH_* and RULE_EXCLUDE_* for the same dimension.",
+            ));
+        }
+        rules.push(rule);
+        values.push(Value::Parcelable(criterion));
+    }
+    if count == 0 {
+        return Err(bad("Cannot build AudioMixingRule with no rules."));
+    }
+    Ok(Parcelable::ordered(AUDIO_MIXING_RULE_CLASS, values))
+}
+
+fn write_audio_mixing_rule(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
+    let Parcelable::Ordered { class, values } = value else {
+        return Err(bad("AudioMixingRule payload is not an ordered parcelable"));
+    };
+    if class != AUDIO_MIXING_RULE_CLASS || values.len() < 4 {
+        return Err(bad(format!(
+            "expected {AUDIO_MIXING_RULE_CLASS} with at least 4 fields, got {class} with {}",
+            values.len()
+        )));
+    }
+    let allow_privileged = expect_bool(&values[0])?;
+    let voice_allowed = expect_bool(&values[1])?;
+    let target = expect_int(&values[2])?;
+    let count = expect_int(&values[3])?;
+    if count < 0 || values.len() != 4 + count as usize {
+        return Err(bad(format!(
+            "AudioMixingRule count {count} does not match {} criteria",
+            values.len().saturating_sub(4)
+        )));
+    }
+    parcel.write_bool(allow_privileged);
+    parcel.write_bool(voice_allowed);
+    parcel.write_int32(target);
+    parcel.write_int32(count);
+    for criterion in &values[4..] {
+        write_audio_mix_match_criterion(parcel, expect_parcelable(criterion)?)?;
+    }
+    Ok(())
+}
+
+fn audio_mix_rule_field(rule: &Parcelable, index: usize) -> Result<&Value> {
+    let Parcelable::Ordered { class, values } = rule else {
+        return Err(bad("AudioMixingRule payload is not an ordered parcelable"));
+    };
+    if class != AUDIO_MIXING_RULE_CLASS || values.len() < 4 {
+        return Err(bad(format!(
+            "expected {AUDIO_MIXING_RULE_CLASS} with at least 4 fields, got {class} with {}",
+            values.len()
+        )));
+    }
+    Ok(&values[index])
+}
+
+fn read_audio_mix(parcel: &mut Parcel) -> Result<Parcelable> {
+    let route_flags = parcel.read_int32()?;
+    if route_flags == 0 {
+        return Err(bad("Illegal empty route flags"));
+    }
+    if route_flags & AUDIO_MIX_ROUTE_FLAG_SUPPORTED == 0 {
+        return Err(bad(format!(
+            "Invalid route flags 0x{route_flags:x} when configuring an AudioMix"
+        )));
+    }
+    if route_flags & !AUDIO_MIX_ROUTE_FLAG_SUPPORTED != 0 {
+        return Err(bad(format!(
+            "Unknown route flags 0x{route_flags:x} when configuring an AudioMix"
+        )));
+    }
+    let callback_flags = parcel.read_int32()?;
+    if callback_flags != 0 && callback_flags & AUDIO_MIX_CALLBACK_FLAG_NOTIFY_ACTIVITY == 0 {
+        return Err(bad(format!(
+            "Illegal callback flags 0x{callback_flags:X}"
+        )));
+    }
+    let mut device_type = parcel.read_int32()?;
+    let device_address = parcel.read_string16()?;
+    let sample_rate = parcel.read_int32()?;
+    let encoding = parcel.read_int32()?;
+    let channel_mask = parcel.read_int32()?;
+    let raw_format = Parcelable::ordered(
+        AUDIO_FORMAT_CLASS,
+        vec![
+            Value::Int(
+                AUDIO_FORMAT_PROPERTY_ENCODING
+                    | AUDIO_FORMAT_PROPERTY_SAMPLE_RATE
+                    | AUDIO_FORMAT_PROPERTY_CHANNEL_MASK,
+            ),
+            Value::Int(encoding),
+            Value::Int(sample_rate),
+            Value::Int(channel_mask),
+            Value::Int(0),
+        ],
+    );
+    let format = normalize_audio_mix_format(&raw_format)?;
+    let rule = read_audio_mixing_rule(parcel)?;
+    let allow_privileged = audio_mix_rule_field(&rule, 0)?.as_bool().unwrap_or(false);
+    let target = audio_mix_rule_field(&rule, 2)?.as_int().unwrap_or(AUDIO_MIX_TYPE_PLAYERS);
+    if route_flags & AUDIO_MIX_ROUTE_FLAG_LOOP_BACK != 0 {
+        if device_type == AUDIO_DEVICE_NONE {
+            device_type = if target == AUDIO_MIX_TYPE_RECORDERS {
+                AUDIO_DEVICE_IN_REMOTE_SUBMIX
+            } else {
+                AUDIO_DEVICE_OUT_REMOTE_SUBMIX
+            };
+        } else if device_type != AUDIO_DEVICE_OUT_REMOTE_SUBMIX
+            && device_type != AUDIO_DEVICE_IN_REMOTE_SUBMIX
+        {
+            return Err(bad(format!(
+                "Device {device_type} is not supported for loopback mix."
+            )));
+        }
+    }
+    if route_flags & AUDIO_MIX_ROUTE_FLAG_RENDER != 0 {
+        if device_type == AUDIO_DEVICE_NONE {
+            return Err(bad(
+                "Can't have flag ROUTE_FLAG_RENDER without an audio device",
+            ));
+        }
+        if device_type as u32 & AUDIO_DEVICE_BIT_IN != 0 {
+            return Err(bad(
+                "Input device is not supported with ROUTE_FLAG_RENDER",
+            ));
+        }
+        if target == AUDIO_MIX_TYPE_RECORDERS {
+            return Err(bad(
+                "ROUTE_FLAG_RENDER/ROUTE_FLAG_LOOP_BACK_RENDER is not supported for non-playback mix rule",
+            ));
+        }
+    }
+    if allow_privileged {
+        validate_privileged_capture_format(&format)?;
+    }
+    Ok(Parcelable::ordered(
+        AUDIO_MIX_CLASS,
+        vec![
+            Value::Int(route_flags),
+            Value::Int(callback_flags),
+            Value::Int(device_type),
+            Value::Str(device_address),
+            Value::Parcelable(format),
+            Value::Parcelable(rule),
+            Value::Binder(None),
+        ],
+    ))
+}
+
+fn write_audio_mix(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
+    let Parcelable::Ordered { class, values } = value else {
+        return Err(bad("AudioMix payload is not an ordered parcelable"));
+    };
+    if class != AUDIO_MIX_CLASS || values.len() != 7 {
+        return Err(bad(format!(
+            "expected {AUDIO_MIX_CLASS} with 7 fields, got {class} with {}",
+            values.len()
+        )));
+    }
+    parcel.write_int32(expect_int(&values[0])?);
+    parcel.write_int32(expect_int(&values[1])?);
+    parcel.write_int32(expect_int(&values[2])?);
+    parcel.write_string16_opt(expect_str(&values[3])?)?;
+    let format = expect_parcelable(&values[4])?;
+    parcel.write_int32(audio_format_field(format, 2)?);
+    parcel.write_int32(audio_format_field(format, 1)?);
+    parcel.write_int32(audio_format_field(format, 3)?);
+    write_audio_mixing_rule(parcel, expect_parcelable(&values[5])?)?;
+    Ok(())
+}
+
+fn read_audio_policy_config(parcel: &mut Parcel) -> Result<Parcelable> {
+    let count = parcel.read_int32()?;
+    if !(0..=AUDIO_POLICY_CONFIG_MAX_MIXES).contains(&count) {
+        return Err(bad(format!(
+            "AudioPolicyConfig has invalid mix count {count}"
+        )));
+    }
+    let mut values = Vec::with_capacity(count as usize + 1);
+    values.push(Value::Int(count));
+    for _ in 0..count {
+        values.push(Value::Parcelable(read_audio_mix(parcel)?));
+    }
+    Ok(Parcelable::ordered(AUDIO_POLICY_CONFIG_CLASS, values))
+}
+
+fn write_audio_policy_config(parcel: &mut Parcel, values: &[Value]) -> Result<()> {
+    if values.is_empty() {
+        return Err(bad("AudioPolicyConfig has no mix count field"));
+    }
+    let count = expect_int(&values[0])?;
+    if count < 0 || values.len() != 1 + count as usize {
+        return Err(bad(format!(
+            "AudioPolicyConfig count {count} does not match {} mixes",
+            values.len().saturating_sub(1)
+        )));
+    }
+    parcel.write_int32(count);
+    for mix in &values[1..] {
+        write_audio_mix(parcel, expect_parcelable(mix)?)?;
+    }
+    Ok(())
+}
+
 fn unsupported(class: &str) -> ServiceError {
     let _ = ErrorCode::UnsupportedAndroidApi;
     ServiceError::UnsupportedParcelable {
@@ -3752,6 +4270,21 @@ fn read_known_payload(class: &str, parcel: &mut Parcel) -> Result<Option<Parcela
     }
     if class == AUDIO_RECORDING_CONFIGURATION_CLASS {
         return read_audio_recording_configuration(parcel).map(Some);
+    }
+    if class == AUDIO_FORMAT_CLASS {
+        return read_audio_format(parcel).map(Some);
+    }
+    if class == AUDIO_MIX_MATCH_CRITERION_CLASS {
+        return read_audio_mix_match_criterion(parcel).map(Some);
+    }
+    if class == AUDIO_MIXING_RULE_CLASS {
+        return read_audio_mixing_rule(parcel).map(Some);
+    }
+    if class == AUDIO_MIX_CLASS {
+        return read_audio_mix(parcel).map(Some);
+    }
+    if class == AUDIO_POLICY_CONFIG_CLASS {
+        return read_audio_policy_config(parcel).map(Some);
     }
     if class == SYNC_NOTED_APP_OP_CLASS {
         return read_sync_noted_app_op(parcel).map(Some);
@@ -3979,6 +4512,21 @@ pub fn write_payload(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
     }
     if class == AUDIO_RECORDING_CONFIGURATION_CLASS {
         return write_audio_recording_configuration(parcel, values);
+    }
+    if class == AUDIO_FORMAT_CLASS {
+        return write_audio_format(parcel, value);
+    }
+    if class == AUDIO_MIX_MATCH_CRITERION_CLASS {
+        return write_audio_mix_match_criterion(parcel, value);
+    }
+    if class == AUDIO_MIXING_RULE_CLASS {
+        return write_audio_mixing_rule(parcel, value);
+    }
+    if class == AUDIO_MIX_CLASS {
+        return write_audio_mix(parcel, value);
+    }
+    if class == AUDIO_POLICY_CONFIG_CLASS {
+        return write_audio_policy_config(parcel, values);
     }
     if class == SYNC_NOTED_APP_OP_CLASS {
         return write_sync_noted_app_op(parcel, value);

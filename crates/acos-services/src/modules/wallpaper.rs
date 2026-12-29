@@ -1,10 +1,13 @@
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
 use crate::error::{Result, ServiceError};
-use crate::exception::write_no_exception;
+use crate::exception::{write_exception, write_no_exception, EX_ILLEGAL_ARGUMENT};
 use crate::host::{CallResult, ServiceHost, ServiceObject};
+use crate::pms::PmsState;
+use crate::value::Parcelable;
 use crate::module::{
     AttachMode, Budget, ControlOp, Module, ModuleConfig, ModuleManifest, ModuleReport, OffNode,
     Profile, SecurityClass, ServiceProvide,
@@ -29,7 +32,7 @@ fn manifest_ref() -> &'static ModuleManifest {
     static MANIFEST: ModuleManifest = ModuleManifest {
         id: MODULE_ID,
         version: "1.0.0",
-        summary: "live wallpaper chooser system app (`com.android.wallpaper.livepicker`) answering ACTION_LIVE_WALLPAPER_CHOOSER, ACTION_CHANGE_LIVE_WALLPAPER and ACTION_SET_WALLPAPER with the real WallpaperService.Engine preview; no wallpaper is persisted and setWallpaperComponent stays unsupported",
+        summary: "live wallpaper chooser system app (`com.android.wallpaper.livepicker`) answering ACTION_LIVE_WALLPAPER_CHOOSER, ACTION_CHANGE_LIVE_WALLPAPER and ACTION_SET_WALLPAPER with the real WallpaperService.Engine preview; setWallpaperComponent stores the selected component and getWallpaperInfo reports it truthfully (no home-screen wallpaper is drawn)",
         services: &[ServiceProvide {
             name: SERVICE_NAME,
             descriptor: DESCRIPTOR,
@@ -76,7 +79,117 @@ pub fn system_app_apk(module: &str, app: &str, config: &ModuleConfig) -> Option<
     (module == MODULE_ID && app == LIVEPICKER_PACKAGE).then(|| livepicker_apk(config))
 }
 
-struct WallpaperServiceObject;
+#[derive(Debug, Default)]
+struct WallpaperState {
+    component: Option<(String, String)>,
+}
+
+#[derive(Clone)]
+struct WallpaperServiceObject {
+    state: Arc<Mutex<WallpaperState>>,
+    pms: Option<Arc<Mutex<PmsState>>>,
+    enabled: bool,
+}
+
+impl WallpaperServiceObject {
+    fn new(
+        state: Arc<Mutex<WallpaperState>>,
+        pms: Option<Arc<Mutex<PmsState>>>,
+        enabled: bool,
+    ) -> Self {
+        Self {
+            state,
+            pms,
+            enabled,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, WallpaperState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn info_parcelable(&self, component: &(String, String)) -> Parcelable {
+        let resolve_info = self.pms.as_ref().and_then(|pms| {
+            crate::pms::service_resolve_info(
+                &pms.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                &component.0,
+                &component.1,
+            )
+        });
+        let values = vec![
+            crate::value::Value::Str(None),
+            crate::value::Value::Int(-1),
+            crate::value::Value::Int(-1),
+            crate::value::Value::Int(-1),
+            crate::value::Value::Int(0),
+            crate::value::Value::Int(0),
+            crate::value::Value::Int(0),
+            crate::value::Value::Int(0),
+            crate::value::Value::Str(None),
+            crate::value::Value::Int(0),
+            crate::value::Value::Int(0),
+            match resolve_info {
+                Some(info) => crate::value::Value::Parcelable(info),
+                None => crate::value::Value::Parcelable(Parcelable::Null),
+            },
+        ];
+        Parcelable::ordered("android.app.WallpaperInfo", values)
+    }
+
+    fn write_wallpaper_info(
+        &self,
+        reply: &mut acos_parcel::Parcel,
+        component: &Option<(String, String)>,
+    ) -> Result<()> {
+        write_no_exception(reply);
+        match component {
+            Some(component) => {
+                reply.write_int32(1);
+                crate::parcelable::write_payload(reply, &self.info_parcelable(component))?;
+            }
+            None => {
+                reply.write_int32(0);
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_component(
+        value: Option<&crate::value::Value>,
+    ) -> Option<(String, String)> {
+        let value = value?.as_parcelable()?;
+        let fields = value.fields()?;
+        let package = fields.first()?.as_str()?.to_string();
+        let class = fields.get(1)?.as_str()?.to_string();
+        if package.is_empty() || class.is_empty() {
+            return None;
+        }
+        Some((package, class))
+    }
+
+    fn validate_component(
+        &self,
+        component: &(String, String),
+    ) -> std::result::Result<(), String> {
+        let Some(pms) = self.pms.as_ref() else {
+            return Ok(());
+        };
+        let pms = pms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pms.service_declaration(&component.0, &component.1).is_some() {
+            Ok(())
+        } else {
+            Err(format!(
+                "Unable to find service: {}/{}",
+                component.0, component.1
+            ))
+        }
+    }
+}
 
 impl ServiceObject for WallpaperServiceObject {
     fn call(
@@ -105,26 +218,92 @@ impl ServiceObject for WallpaperServiceObject {
         let Some(method) = acos_aidl::lookup(interface, code) else {
             return Ok(false);
         };
-        let answer = match method.name.as_str() {
+        let name = method.name.as_str();
+        let supported = matches!(
+            name,
             "getWallpaperColors"
-            | "getWallpaperInfo"
-            | "getWallpaperInfoWithFlags"
+                | "isWallpaperSupported"
+                | "isSetWallpaperAllowed"
+                | "getWallpaperIdForUser"
+                | "registerWallpaperColorsCallback"
+                | "unregisterWallpaperColorsCallback"
+                | "getWallpaperInfo"
+                | "getWallpaperInfoWithFlags"
+        ) || (self.enabled
+            && matches!(name, "setWallpaperComponentChecked" | "setWallpaperComponent"));
+        if !supported {
+            return Err(ServiceError::UnsupportedAndroidApi {
+                interface: interface.to_string(),
+                code,
+                method: name.to_string(),
+            });
+        }
+        let args = crate::codec::read_args(data, &method.args, interface, &method.name)?;
+        match name {
+            "getWallpaperColors"
             | "isWallpaperSupported"
-            | "isSetWallpaperAllowed" => Some(0),
-            "getWallpaperIdForUser" => Some(-1),
-            "registerWallpaperColorsCallback" | "unregisterWallpaperColorsCallback" => None,
-            name => {
-                return Err(ServiceError::UnsupportedAndroidApi {
-                    interface: interface.to_string(),
-                    code,
-                    method: name.to_string(),
-                })
+            | "isSetWallpaperAllowed" => {
+                write_no_exception(reply);
+                reply.write_int32(0);
             }
-        };
-        crate::codec::read_args(data, &method.args, interface, &method.name)?;
-        write_no_exception(reply);
-        if let Some(value) = answer {
-            reply.write_int32(value);
+            "getWallpaperIdForUser" => {
+                write_no_exception(reply);
+                reply.write_int32(-1);
+            }
+            "registerWallpaperColorsCallback" | "unregisterWallpaperColorsCallback" => {
+                write_no_exception(reply);
+            }
+            "getWallpaperInfo" => {
+                let component = self.lock().component.clone();
+                self.write_wallpaper_info(reply, &component)?;
+            }
+            "getWallpaperInfoWithFlags" => {
+                let which = args.first().and_then(crate::value::Value::as_int).unwrap_or(0);
+                let component = if which & 1 != 0 {
+                    self.lock().component.clone()
+                } else {
+                    None
+                };
+                self.write_wallpaper_info(reply, &component)?;
+            }
+            "setWallpaperComponentChecked" => {
+                let component = Self::parse_component(args.first());
+                let Some(component) = component else {
+                    write_exception(
+                        reply,
+                        EX_ILLEGAL_ARGUMENT,
+                        "ComponentName must not be null",
+                    )?;
+                    return Ok(true);
+                };
+                if let Err(message) = self.validate_component(&component) {
+                    write_exception(reply, EX_ILLEGAL_ARGUMENT, &message)?;
+                    return Ok(true);
+                }
+                let which = args.get(2).and_then(crate::value::Value::as_int).unwrap_or(3);
+                if which & 1 != 0 {
+                    self.lock().component = Some(component);
+                }
+                write_no_exception(reply);
+            }
+            "setWallpaperComponent" => {
+                let component = Self::parse_component(args.first());
+                let Some(component) = component else {
+                    write_exception(
+                        reply,
+                        EX_ILLEGAL_ARGUMENT,
+                        "ComponentName must not be null",
+                    )?;
+                    return Ok(true);
+                };
+                if let Err(message) = self.validate_component(&component) {
+                    write_exception(reply, EX_ILLEGAL_ARGUMENT, &message)?;
+                    return Ok(true);
+                }
+                self.lock().component = Some(component);
+                write_no_exception(reply);
+            }
+            _ => unreachable!("unsupported method rejected above"),
         }
         Ok(true)
     }
@@ -173,10 +352,15 @@ impl Module for WallpaperModule {
                 detail: format!("profile {profile} is not supported; use `real` or `off`"),
             });
         }
+        let pms = host.pms_state();
         host.register_dynamic_named(
             SERVICE_NAME,
             DESCRIPTOR,
-            Box::new(WallpaperServiceObject),
+            Box::new(WallpaperServiceObject::new(
+                Arc::new(Mutex::new(WallpaperState::default())),
+                pms,
+                true,
+            )),
         );
         self.apk = Some(livepicker_apk(config));
         self.profile = profile;
@@ -213,7 +397,7 @@ impl Module for WallpaperModule {
         let mut report = ModuleReport::of(manifest_ref(), self.profile);
         if self.profile.is_attached() {
             report.reason = Some(format!(
-                "real live wallpaper chooser app `{LIVEPICKER_PACKAGE}` staged for ACTION_LIVE_WALLPAPER_CHOOSER / ACTION_CHANGE_LIVE_WALLPAPER / ACTION_SET_WALLPAPER; preview binds the real WallpaperService.Engine; setWallpaperComponent stays UNSUPPORTED_ANDROID_API"
+                "real live wallpaper chooser app `{LIVEPICKER_PACKAGE}` staged for ACTION_LIVE_WALLPAPER_CHOOSER / ACTION_CHANGE_LIVE_WALLPAPER / ACTION_SET_WALLPAPER; preview binds the real WallpaperService.Engine; setWallpaperComponent stores the component and getWallpaperInfo reports it (no home-screen wallpaper is drawn)"
             ));
         }
         report
@@ -223,7 +407,11 @@ impl Module for WallpaperModule {
         vec![OffNode {
             service: SERVICE_NAME,
             descriptor: DESCRIPTOR,
-            node: Box::new(WallpaperServiceObject),
+            node: Box::new(WallpaperServiceObject::new(
+                Arc::new(Mutex::new(WallpaperState::default())),
+                None,
+                false,
+            )),
         }]
     }
 }
