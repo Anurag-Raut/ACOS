@@ -558,7 +558,7 @@ build_pkg_installer_fixtures() {
     local target_dir="$APPS_DIR/pkg-target"
     local work="$BUILD_DIR/pkg-installer-work"
     local assets_dir="$work/assets"
-    local other_ks="$BUILD_DIR/debug-other.p12"
+    local other_ks="$BUILD_DIR/pkg-installer-other.p12"
 
     rm -rf "$work"
     mkdir -p "$work/v1/gen" "$work/v1/classes" "$work/v1/dex" \
