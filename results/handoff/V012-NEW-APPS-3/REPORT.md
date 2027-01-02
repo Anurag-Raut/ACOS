@@ -11,8 +11,10 @@
 | Retry changed a verdict | 0 apps |
 | Frameworks in manifest | Jetpack Compose 40, WebView 25, Views 21, Flutter 13, React Native 1, game engine 0 |
 | Frameworks after false positives | Jetpack Compose 32, WebView 12, Views 11, Flutter 7, React Native 1 |
-| ACOS runs of this set | 0 |
-| ACOS code changes | 0 |
+| ACOS runs of this set | 1 full run + 19 retries (at `9a8f9c439`) |
+| ACOS `works` (total) | 81 / 100 (81.0%) |
+| ACOS `works` on 63 real emulator-working apps | **55 / 63 (87.3%)** (0 blank/low-color screenshots) |
+| ACOS code changes | 0 (strictly unseen final exam) |
 | Emulator stopped and AVD deleted | yes (PID 2170199, `.cache/set3-avd`) |
 
 ## Picker and manifest
@@ -115,9 +117,30 @@ After these 24 false positives, 63 apps have a real app screen and app UI. Borde
 | Game engine | 0 | 0 | 0 | 0 | 0 |
 | Total | 100 | 87 | 24 | 63 | 13 |
 
+## ACOS v0.12.0 run (unseen final exam)
+
+Ran all 100 apps of `tools/compat/apps-new-100-set3.tsv` on ACOS release binaries at `9a8f9c439` (`release/0.12.0`), with 0 ACOS code changes for Set 3:
+
+- **Total ACOS `works`:** 81 / 100 (81.0%)
+- **ACOS `works` on 63 real emulator-working apps:** **55 / 63 (87.3%)**
+- **Retries:** 19 failing apps retried alone; 0 recovered (all 19 reproduced identically).
+- **Screenshot check:** all 55 ACOS `works` among the 63 emulator-working apps checked; 0 missing, 0 blank/low-color.
+
+### ACOS failures among the 63 emulator-working apps (8)
+
+| App | Framework | Result / Code | Failure class | Exact error message |
+|---|---|---|---|---|
+| SilentSuite - Secure Data Sync 0.5.27-beta | WebView | `crash` / `APP_CRASHED` | `java.lang.UnsupportedOperationException` | `unsupported Android API: android.os.storage.IStorageManager code 66 (isUserKeyUnlocked)` |
+| µLauncher 0.2.13 | Views | `crash` / `APP_CRASHED` | `java.lang.UnsupportedOperationException` | `unsupported Android API: android.os.IUserManager code 61 (isQuietModeEnabled)` |
+| Super Productivity 20.4.0 | WebView | `degraded` / `INTERNAL` | `None` | `acos-art: INTERNAL: no guest probe sample newer than the floor 25 and the frame store that was current at request entry arrived within 750 ms` |
+| Skysparkle DNS 1.4.1 | Jetpack Compose | `degraded` / `BLANK_WEBVIEW` | `None` | `text 'Get your access key' rect [63,297][744,389] is uniform (1 colours, 0.00% non-dominant, 0 ink px, 0 edge px)` |
+| TrackerControl 2026.11.01-fdroid | Jetpack Compose | `crash` / `APP_CRASHED` | `java.lang.NullPointerException` | `Attempt to invoke interface method 'boolean android.net.IVpnManager.prepareVpn(java.lang.String, java.lang.String, int)' on a null object reference` |
+| Supertonic TTS 3.3.8 | Jetpack Compose | `degraded` / `OBSERVATION_UNSETTLED` | `None` | `the last observation is not settled (newer-store)` |
+| Ring-R 2.1 | Jetpack Compose | `degraded` / `OBSERVATION_UNSETTLED` | `None` | `the last observation is not settled (queue)` |
+| XrayFA 1.7.4 | Jetpack Compose | `crash` / `APP_CRASHED` | `java.lang.InstantiationException` | `java.lang.Class<com.android.xrayfa.MainActivity> has no zero argument constructor` |
+
 ## Limits and notes
 
-- No app of this set ran on ACOS. No ACOS product code or documentation changed. This branch adds the set 3 manifest and this report only.
 - The emulator is not isolated: system dialogs, GMS, Chrome, DocumentsUI, Settings and permission controller handled some taps. Those cases are counted as false positives above.
 - Four apps failed with `FLAG_SECURE`: Notes Tech, SMS Tech, Valv, and Advanced PassGen. Their UI trees show real app screens, but no screenshot exists.
 - Retried failures (13) gave the same verdict twice: 7 `launched`, 4 `degraded/SCREENSHOT_FAILED`, 1 `degraded/INSTALL_FAILED_DEPRECATED_SDK_VERSION`, 1 `degraded/BLANK_WEBVIEW`.
