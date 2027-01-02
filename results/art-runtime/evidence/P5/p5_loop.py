@@ -14,7 +14,7 @@ engine phase traces are the existing env-gated hooks (P3_TRACE, DM5_TRACE,
 DM6_RESET_TRACE) and are inert unless set. No production code is changed.
 
 Usage:
-  python3 -I p5_loop.py --acos .cache/p5-target/release/acos \
+  python3 -I p5_loop.py --raydo .cache/p5-target/release/raydo \
       --out results/art-runtime/evidence/P5/loop-n1.json --n 1 --loops 22 --warmup 1
 
 Scratch: .cache/p5-<tag>/ (never /tmp).
@@ -172,16 +172,16 @@ class TaskRunner:
         rows = {}
         pngs = png_inventory(self.scratch)
         steps = [
-            ("launch", "acos_launch", {"base": self.base, "apk": str(APK)}),
-            ("inspect", "acos_observe_tree", {"base": self.base, "max_nodes": 2000}),
-            ("tap", "acos_tap", {"base": self.base, "id": TAP_ID}),
-            ("observe_tree", "acos_observe",
+            ("launch", "raydo_launch", {"base": self.base, "apk": str(APK)}),
+            ("inspect", "raydo_observe_tree", {"base": self.base, "max_nodes": 2000}),
+            ("tap", "raydo_tap", {"base": self.base, "id": TAP_ID}),
+            ("observe_tree", "raydo_observe",
              {"base": self.base, "tree": True, "text": True}),
-            ("observe_png", "acos_observe",
+            ("observe_png", "raydo_observe",
              {"base": self.base, "tree": False, "text": False, "png": True,
               "screenshot": str(self.screens / ("%s-%03d.png" % (self.tag, self.index)))}),
-            ("assert", "acos_observe_tree", {"base": self.base, "max_nodes": 2000}),
-            ("reset", "acos_reset", {"base": self.base}),
+            ("assert", "raydo_observe_tree", {"base": self.base, "max_nodes": 2000}),
+            ("reset", "raydo_reset", {"base": self.base}),
         ]
         self.pids = descendants(self.serve_pid)
         t_loop = time.time()
@@ -254,7 +254,7 @@ def run_agent(args, daemon, serve_pid, scratch, agent_index, results, barrier=No
     runner = TaskRunner(daemon, serve_pid, scratch, session_id, tag, 0)
     runner.keep_screens = max(0, int(getattr(args, "keep_screens", 20)))
     base = {"request_id": "p5-launch-%s" % tag, "session_id": session_id}
-    launch, value = runner.call("launch0", "acos_launch",
+    launch, value = runner.call("launch0", "raydo_launch",
                                {"base": base, "apk": str(APK)},
                                png_inventory(scratch))
     if not launch.get("ok"):
@@ -340,7 +340,7 @@ def stats_rows(tasks, key="steps"):
 
 def main(argv=None):
     p = argparse.ArgumentParser()
-    p.add_argument("--acos", required=True)
+    p.add_argument("--raydo", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--scratch", required=True)
     p.add_argument("--n", type=int, default=1)
@@ -358,7 +358,7 @@ def main(argv=None):
     os.environ["DM5_TRACE"] = str(scratch / "dm5.trace")
     os.environ["DM6_RESET_TRACE"] = str(scratch / "dm6.trace")
 
-    provenance = benchlib.binary_provenance(args.acos)
+    provenance = benchlib.binary_provenance(args.raydo)
     host = benchlib.read_meminfo()
     host.update(benchlib.read_loadavg())
     serve = None
@@ -371,7 +371,7 @@ def main(argv=None):
         "warmup": args.warmup,
         "apk": str(APK),
         "apk_sha256": benchlib.sha256_file(APK),
-        "binary": args.acos,
+        "binary": args.raydo,
         "binary_sha256": provenance.get("sha256"),
         "profile": provenance.get("profile"),
         "verdict_eligible_binary": provenance.get("verdict_eligible"),
@@ -381,7 +381,7 @@ def main(argv=None):
     }
     t_start = None
     try:
-        serve = Serve(args.acos, scratch, max_sessions=max(8, args.n))
+        serve = Serve(args.raydo, scratch, max_sessions=max(8, args.n))
         job = benchlib.cgroup_path(serve.proc.pid)
         doc["job_cgroup"] = str(job)
         if job is not None:
