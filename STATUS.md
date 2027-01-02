@@ -1,6 +1,12 @@
 # Raydo — Status
 
-**As of 2026-12-26, HEAD `15dfe843c` (v0.12.0 development, branch `release/0.12.0`)**
+**As of 2027-01-02, HEAD `5518ad4b2` (Raydo v0.12.0 release candidate, branch `release/0.12.0`)**
+
+## Raydo v0.12.0 release candidate (2027-01-02)
+
+- **Product rename:** ACOS is now **Raydo** across all 30 crates (`raydo-*`), CLI (`raydo`), MCP tools (`raydo_*`), env vars (`RAYDO_*`), tools, and docs.
+- **Compatibility:** Unseen New 100 Set 3 final exam: **55 / 63 (87.3 %)** of real emulator-working apps (**81 / 100** total, 0 code changes for Set 3; [`V012-NEW-APPS-3`](results/handoff/V012-NEW-APPS-3/REPORT.md)).
+- **Speed and memory:** Container-isolated metrics at `5518ad4b2`: warm launch 217.81 ms (fast) / 349.79 ms (strict), counter tap 33.37 ms, UI tree 0.54 ms, screenshot 9.62 ms, per-session anon+shmem 64.41 MiB at N=10 (`11.47 MiB` PSS), `loop_n10` 523.13 tasks/GiB-min. See [`results/metrics/v0.12.0.md`](results/metrics/v0.12.0.md) and [`results/release/v0.12.0-NOTES.md`](results/release/v0.12.0-NOTES.md).
 
 ## v0.12.0 hot reload and ARM round 2 (2026-12-26)
 
