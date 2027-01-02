@@ -7,6 +7,9 @@ committed"); the cited `.md` reports are the record.
 
 Per-release snapshots: [`v0.3.0`](v0.3.0.md) · [`v0.4.0`](v0.4.0.md) · [`v0.4.1`](v0.4.1.md) · [`v0.6.3`](v0.6.3.md) · [`v0.6.4`](v0.6.4.md) · [`v0.7.0`](v0.7.0.md) · [`v0.8.0`](v0.8.0.md) · [`v0.8.1`](v0.8.1.md) · [`v0.9.0`](v0.9.0.md) · [`v0.9.1`](v0.9.1.md) · [`v0.10.0`](v0.10.0.md) · [`v0.11.0`](v0.11.0.md) · [`v0.11.1`](v0.11.1.md) · [`v0.12.0`](v0.12.0.md)
 
+The [v0.12.0 Android simulator comparison](../handoff/V012-SIMULATOR-BENCH/REPORT.md) records
+same-Host launch, memory, and instrumentation results for Raydo, APKSim, and Google's droidsim.
+
 ## Latest comparison: stock emulator vs ACOS
 
 - **Stock Android Emulator (Measured):** [`results/handoff/METRICS-REFRESH/REPORT.md`](../handoff/METRICS-REFRESH/REPORT.md) §5
