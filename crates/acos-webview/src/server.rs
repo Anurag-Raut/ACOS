@@ -1078,6 +1078,18 @@ impl Conn {
                 } else {
                     (self.broker.create_view(session, view_id, vp)?, false)
                 };
+                let weak_conn = Arc::downgrade(self);
+                let hang_view_id = view.id;
+                view.set_hang_callback(Arc::new(move |unresponsive| {
+                    if let Some(conn) = weak_conn.upgrade() {
+                        let event = if unresponsive {
+                            "render.unresponsive"
+                        } else {
+                            "render.responsive"
+                        };
+                        conn.send_event(event, json!({"view": hang_view_id}));
+                    }
+                }));
                 let apply_create_settings = |view: &Arc<crate::view::View>| -> Result<()> {
                     if let Some(ua) = req["userAgent"].as_str() {
                         view.set_user_agent(ua)?;
@@ -1271,6 +1283,11 @@ impl Conn {
             "view.destroy" => {
                 self.broker.destroy_view(session, view_id)?;
                 Ok(Outcome::Value(json!({"view": view_id, "destroyed": true})))
+            }
+            "view.terminate" => {
+                let view = self.view(session, view_id)?;
+                view.close();
+                Ok(Outcome::Value(json!({"view": view_id, "terminated": true})))
             }
             _ => {
                 let view = self.view(session, view_id)?;
@@ -2049,6 +2066,7 @@ impl Conn {
                 } => {
                     let conn = Arc::clone(self);
                     let view = Arc::clone(&view);
+                    view.begin_js_call(&call_id);
                     std::thread::Builder::new()
                         .name("wv-jsi".into())
                         .spawn(move || {
@@ -2085,12 +2103,18 @@ impl Conn {
                             if let Some(reply) = view.take_js_answer(call_id) {
                                 break reply;
                             }
-                            if Instant::now() >= deadline || self.closed() {
+                            if Instant::now() >= deadline
+                                || self.closed()
+                                || view.closed.load(Ordering::SeqCst)
+                            {
                                 break json!({"error": "js.call TIMEOUT"}).to_string();
                             }
                             std::thread::sleep(Duration::from_millis(5));
                         };
-                        let _ = view.close_dialog(true, &reply);
+                        if !view.closed.load(Ordering::SeqCst) {
+                            let _ = view.close_dialog(true, &reply);
+                        }
+                        view.end_js_call(call_id);
                     } else {
                         view.dialog_opened();
                         self.send_event(
@@ -2234,6 +2258,7 @@ impl Conn {
                             .ok();
                     }
                     crate::view::ViewEvent::NavigationCommitted { url } => {
+                        view.clear_js_calls();
                         let _ = view.settle_replaced_history();
                         self.send_event(
                             "navigation.committed",

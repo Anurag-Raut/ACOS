@@ -180,14 +180,6 @@ public final class WebViewChromiumCore {
     private final RenderProcess mRenderProcess = new RenderProcess();
     private volatile boolean mRendererStarted;
     private volatile boolean mRendererTerminated;
-    private final AtomicInteger mBridgeInFlight = new AtomicInteger();
-    private final AtomicBoolean mUnresponsiveReported = new AtomicBoolean();
-    private final Runnable mUnresponsiveCheck = () -> {
-        if (mBridgeInFlight.get() > 0
-                && mUnresponsiveReported.compareAndSet(false, true)) {
-            notifyRenderProcessClient(true);
-        }
-    };
     private final class RenderProcess extends WebViewRenderProcess {
         @Override
         public boolean terminate() {
@@ -196,6 +188,11 @@ public final class WebViewChromiumCore {
             }
             mRendererTerminated = true;
             mRendererStarted = false;
+            inBackground("view.terminate", () -> {
+                if (mCreated) {
+                    request("view.terminate", params());
+                }
+            });
             mUi.post(() -> {
                 WebViewClient client = mClient;
                 if (client != null && mWebView != null) {
@@ -4728,11 +4725,14 @@ public final class WebViewChromiumCore {
 
     // -- keys and wheel -------------------------------------------------------
 
-    /** Route a key through the View chain (OnKeyListener, then onKeyDown/onKeyUp). */
     boolean dispatchKeyEvent(android.view.KeyEvent event) {
+        WebViewClient client = mClient;
         WebView.PrivateAccess access = mWebViewPrivate;
-        if (access != null) {
-            return access.super_dispatchKeyEvent(event);
+        if (client != null && client.shouldOverrideKeyEvent(mWebView, event)) {
+            return access != null && access.super_dispatchKeyEvent(event);
+        }
+        if (access != null && access.super_dispatchKeyEvent(event)) {
+            return true;
         }
         int action = event.getAction();
         if (action == android.view.KeyEvent.ACTION_DOWN) {
@@ -4763,10 +4763,6 @@ public final class WebViewChromiumCore {
                 return false;
             }
             sendInput("input.key", key);
-            if (mBridgeInFlight.get() > 0) {
-                mUi.removeCallbacks(mUnresponsiveCheck);
-                mUi.postDelayed(mUnresponsiveCheck, 150);
-            }
             final android.view.KeyEvent unhandled = new android.view.KeyEvent(event);
             final WebViewClient notifyClient = mClient;
             mUi.post(() -> {
@@ -5572,6 +5568,14 @@ public final class WebViewChromiumCore {
                     }
                     break;
                 }
+                case "render.unresponsive": {
+                    notifyRenderProcessClient(true);
+                    break;
+                }
+                case "render.responsive": {
+                    notifyRenderProcessClient(false);
+                    break;
+                }
                 case "js.dialog": {
                     mUi.post(() -> AcosJsDialogs.show(WebViewChromiumCore.this, event));
                     break;
@@ -5846,7 +5850,6 @@ public final class WebViewChromiumCore {
                     bridge = mRemovedInterfaces.get(name);
                 }
                 JSONObject result = new JSONObject();
-                mBridgeInFlight.incrementAndGet();
                 try {
                     if (bridge == null) {
                         result.put("resultJson", JSONObject.NULL);
@@ -5863,13 +5866,6 @@ public final class WebViewChromiumCore {
                     } catch (org.json.JSONException ignored) {
                     }
                     return result;
-                } finally {
-                    if (mBridgeInFlight.decrementAndGet() == 0) {
-                        mUi.removeCallbacks(mUnresponsiveCheck);
-                        if (mUnresponsiveReported.compareAndSet(true, false)) {
-                            notifyRenderProcessClient(false);
-                        }
-                    }
                 }
             }
             throw new AcosWebViewTransport.TransportException(
