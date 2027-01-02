@@ -229,6 +229,36 @@ impl IntentFacts {
         self
     }
 
+    /// The `content://` URIs that an `Intent` with a grant flag passes on: its
+    /// data, and the URIs and nested intents of its `ClipData`
+    /// (`checkGrantUriPermissionFromIntentUnlocked`).
+    #[must_use]
+    pub fn grantable_uris(&self) -> Vec<String> {
+        let mut uris: Vec<String> = self.data.iter().cloned().collect();
+        let items = self
+            .clip_data
+            .as_ref()
+            .and_then(|clip| clip.field(crate::parcelable::CLIP_ITEMS));
+        if let Some(Value::List(Some(items))) = items {
+            for item in items.iter().filter_map(Value::as_parcelable) {
+                let part = |index| item.field(index).and_then(Value::as_parcelable);
+                match part(crate::parcelable::CLIP_ITEM_URI)
+                    .and_then(|uri| uri.field(1))
+                    .and_then(Value::as_str)
+                {
+                    Some(uri) => uris.push(uri.to_string()),
+                    None => {
+                        if let Some(intent) = part(crate::parcelable::CLIP_ITEM_INTENT) {
+                            uris.extend(Self::from_parcelable(intent).grantable_uris());
+                        }
+                    }
+                }
+            }
+        }
+        uris.retain(|uri| uri.starts_with("content://"));
+        uris
+    }
+
     /// Reduce the typed `android.content.Intent` parcelable produced by
     /// `ams_java`.
     #[must_use]

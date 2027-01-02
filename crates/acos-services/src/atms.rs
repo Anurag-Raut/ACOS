@@ -4139,8 +4139,42 @@ impl AtmsState {
             .any(|process| process.tag == tag && process.attached && process.app_thread.is_some())
     }
 
+    fn package_of_token(&self, token: u64) -> Option<String> {
+        self.activities
+            .iter()
+            .find(|activity| activity.token == token)
+            .map(|activity| self.package_for_activity(activity))
+    }
+
+    /// Record the URI grants that `intent` carries for the app that receives it.
+    fn grant_intent_uris(&self, intent: &crate::ams::IntentFacts, package: &str) {
+        const GRANT_ACCESS: i32 = 0x3;
+        const GRANT_FLAGS: i32 = GRANT_ACCESS | 0x40 | 0x80;
+        if intent.flags & GRANT_ACCESS == 0 || package.is_empty() {
+            return;
+        }
+        let Some(store) = self.uri_grants.as_ref() else {
+            return;
+        };
+        let mut store = store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for uri in intent.grantable_uris() {
+            store.grant(
+                uri,
+                package.to_string(),
+                String::new(),
+                0,
+                intent.flags & GRANT_FLAGS,
+            );
+        }
+    }
+
     /// Deliver one `createPendingResult` result to its target activity.
     fn emit_activity_result(&mut self, item: crate::ams::PendingActivityResult) {
+        if let (Some(data), Some(package)) = (&item.data, self.package_of_token(item.target)) {
+            self.grant_intent_uris(data, &package);
+        }
         let data_intent = match item.data.as_ref() {
             Some(facts) => match crate::client_transaction::intent(facts) {
                 Ok(intent) => Some(intent),
@@ -5237,6 +5271,9 @@ impl AtmsState {
         let result_who = record.result_who.clone();
         let result_code = record.result_code;
         let data = record.result_data.clone();
+        if let (Some(data), Some(package)) = (&data, self.package_of_token(caller)) {
+            self.grant_intent_uris(data, &package);
+        }
         let tag = self.activity_tag(caller);
         if trace {
             eprintln!(
@@ -8787,29 +8824,44 @@ impl AtmsService {
         if calling_uid as i32 == provider_uid {
             return Ok(());
         }
-        if !declared.exported {
-            return Err(ServiceError::android(
-                crate::exception::EX_SECURITY,
-                format!(
-                    "Permission Denial: opening provider {} from (uid={calling_uid}) that is not exported from UID {provider_uid}",
-                    declared.class
-                ),
-            ));
+        let holds = |permission: &str| {
+            permission.is_empty()
+                || state.check_permission_for_uid(permission, calling_uid as i32) == 0
+        };
+        if declared.exported
+            && (holds(&declared.read_permission) || holds(&declared.write_permission))
+        {
+            return Ok(());
         }
-        let read_ok = declared.read_permission.is_empty()
-            || state.check_permission_for_uid(&declared.read_permission, calling_uid as i32) == 0;
-        let write_ok = declared.write_permission.is_empty()
-            || state.check_permission_for_uid(&declared.write_permission, calling_uid as i32) == 0;
-        if !read_ok && !write_ok {
-            return Err(ServiceError::android(
-                crate::exception::EX_SECURITY,
-                format!(
-                    "Permission Denial: opening provider {} from (uid={calling_uid}) requires {} or {}",
-                    declared.class, declared.read_permission, declared.write_permission
-                ),
-            ));
+        let package = state.ams.pms.as_ref().and_then(|pms| {
+            pms.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .name_for_uid(calling_uid as i32)
+        });
+        let granted = package.zip(state.uri_grants.as_ref()).is_some_and(|(package, store)| {
+            store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .holds_authority(&package, &declared.authority)
+        });
+        if granted {
+            return Ok(());
         }
-        Ok(())
+        let reason = if declared.exported {
+            format!(
+                "requires {} or {}",
+                declared.read_permission, declared.write_permission
+            )
+        } else {
+            format!("that is not exported from UID {provider_uid}")
+        };
+        Err(ServiceError::android(
+            crate::exception::EX_SECURITY,
+            format!(
+                "Permission Denial: opening provider {} from (uid={calling_uid}) {reason}",
+                declared.class
+            ),
+        ))
     }
 
     fn content_provider_holder(
@@ -9601,6 +9653,7 @@ impl AtmsService {
                 continue;
             }
             if state.attached_thread_for_package(&receiver.package).is_some() {
+                state.grant_intent_uris(&receiver.intent, &receiver.package);
                 matches.push(receiver);
                 continue;
             }
@@ -9748,6 +9801,7 @@ fn encode_receiver_deliveries(
 ) -> Vec<crate::host::PendingDelivery> {
     let mut deliveries = Vec::new();
     for receiver in queued {
+        state.grant_intent_uris(&receiver.intent, &receiver.owner_package);
         match receiver.receiver_delivery() {
             Ok(delivery) => deliveries.push(delivery),
             Err(error) => {
@@ -11857,6 +11911,7 @@ impl AtmsService {
                 } else {
                     None
                 };
+                let new_intents_before = state.ams.new_intents.len();
                 let before_launch_tokens: Vec<u64> = state
                     .ams
                     .pending_launches
@@ -11895,32 +11950,36 @@ impl AtmsService {
                         method: method.name.clone(),
                     });
                 };
-                let new_grant_launches: Vec<(String, String, i32)> = state
+                let mut handed_over: Vec<(String, crate::ams::IntentFacts)> = state
                     .ams
                     .pending_launches
                     .iter()
-                    .filter(|l| !before_launch_tokens.contains(&l.token))
-                    .filter_map(|l| {
-                        let mode = l.intent.flags & 0x3;
-                        let uri = l.intent.data.as_deref()?;
-                        (mode != 0 && uri.starts_with("content://"))
-                            .then(|| (l.package.clone(), uri.to_string(), mode))
-                    })
+                    .filter(|launch| !before_launch_tokens.contains(&launch.token))
+                    .map(|launch| (launch.package.clone(), launch.intent.clone()))
                     .collect();
-                for (pkg, uri, mode) in new_grant_launches {
-                    let target_known = state
-                        .runtime_permissions
-                        .as_ref()
-                        .and_then(|store| store.lock().ok()?.uid_for_package(&pkg))
-                        .is_some();
-                    if target_known {
-                        if let Some(store) = state.uri_grants.as_ref() {
-                            store
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .grant(uri, pkg, String::new(), 0, mode);
-                        }
+                handed_over.extend(
+                    state.ams.new_intents[new_intents_before.min(state.ams.new_intents.len())..]
+                        .iter()
+                        .filter_map(|(token, intent)| {
+                            Some((state.package_of_token(*token)?, intent.clone()))
+                        }),
+                );
+                let service_intent = match method.name.as_str() {
+                    "startService" if background_start_denied.is_none() => args.get(1),
+                    "bindService" | "bindServiceInstance"
+                        if result.reply.first().and_then(Value::as_int).unwrap_or(0) != 0 =>
+                    {
+                        args.get(2)
                     }
+                    _ => None,
+                };
+                if let Some(intent) = service_intent.and_then(crate::ams::intent_from_value) {
+                    if let Some(component) = state.ams.manifests.find_service(&intent) {
+                        handed_over.push((component.package, intent));
+                    }
+                }
+                for (package, intent) in handed_over {
+                    state.grant_intent_uris(&intent, &package);
                 }
                 if let Some((Some(old_token), before)) = auto_pip_start {
                     if result.reply.first().and_then(Value::as_int)

@@ -24,6 +24,7 @@ const TX_GET_URI_PERMISSIONS: u32 = 6;
 const MODE_READ: i32 = 0x1;
 const MODE_WRITE: i32 = 0x2;
 const MODE_PERSISTABLE: i32 = 0x40;
+const MODE_PREFIX: i32 = 0x80;
 const INVALID_TIME: i64 = i64::MIN;
 
 #[derive(Debug, Clone)]
@@ -34,7 +35,23 @@ struct UriGrant {
     target_user_id: i32,
     mode_flags: i32,
     persistable: bool,
+    prefix: bool,
     persisted_time: Option<i64>,
+}
+
+impl UriGrant {
+    fn covers(&self, uri: &str) -> bool {
+        self.uri == uri
+            || (self.prefix
+                && uri
+                    .strip_prefix(self.uri.trim_end_matches('/'))
+                    .is_some_and(|rest| rest.starts_with('/')))
+    }
+}
+
+fn content_authority(uri: &str) -> Option<&str> {
+    let authority = uri.strip_prefix("content://")?.split(['/', '?', '#']).next()?;
+    Some(authority.rsplit_once('@').map_or(authority, |(_, name)| name))
 }
 
 /// Session URI permission grant table shared by `IUriGrantsManager` and the
@@ -96,6 +113,10 @@ impl UriGrantStore {
                                 .get("persistable")
                                 .and_then(serde_json::Value::as_bool)
                                 .unwrap_or(false),
+                            prefix: item
+                                .get("prefix")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(false),
                             persisted_time: item
                                 .get("persisted_time")
                                 .and_then(serde_json::Value::as_i64),
@@ -126,6 +147,7 @@ impl UriGrantStore {
                     "target_user_id": grant.target_user_id,
                     "mode_flags": grant.mode_flags,
                     "persistable": grant.persistable,
+                    "prefix": grant.prefix,
                     "persisted_time": grant.persisted_time,
                 })
             })
@@ -151,6 +173,7 @@ impl UriGrantStore {
     ) {
         let mode_flags = mode & (MODE_READ | MODE_WRITE);
         let persistable = mode & MODE_PERSISTABLE != 0;
+        let prefix = mode & MODE_PREFIX != 0;
         if let Some(existing) = self.grants.iter_mut().find(|grant| {
             grant.uri == uri
                 && grant.target_package == target_package
@@ -158,6 +181,7 @@ impl UriGrantStore {
         }) {
             existing.mode_flags |= mode_flags;
             existing.persistable |= persistable;
+            existing.prefix |= prefix;
             existing.from_package = from_package;
         } else if mode_flags != 0 || persistable {
             self.grants.push(UriGrant {
@@ -167,6 +191,7 @@ impl UriGrantStore {
                 target_user_id,
                 mode_flags,
                 persistable,
+                prefix,
                 persisted_time: None,
             });
         }
@@ -195,7 +220,7 @@ impl UriGrantStore {
             return crate::permissions::PERMISSION_DENIED;
         }
         let granted = self.grants.iter().any(|grant| {
-            grant.uri == uri
+            grant.covers(uri)
                 && grant.target_user_id == user_id
                 && Some(grant.target_package.as_str()) == package
                 && (grant.mode_flags & requested) == requested
@@ -205,6 +230,17 @@ impl UriGrantStore {
         } else {
             crate::permissions::PERMISSION_DENIED
         }
+    }
+
+    /// `UriGrantsManagerService.checkAuthorityGrants`: any live grant for a URI
+    /// of `authority` lets `package` open a provider that is not exported.
+    #[must_use]
+    pub fn holds_authority(&self, package: &str, authority: &str) -> bool {
+        self.grants.iter().any(|grant| {
+            grant.target_package == package
+                && grant.mode_flags != 0
+                && content_authority(&grant.uri) == Some(authority)
+        })
     }
 
     /// Remove `mode_flags` from grants for `uri`. A `None` target package
@@ -600,5 +636,23 @@ mod tests {
         assert_eq!(reloaded.grants[0].mode_flags, MODE_READ | MODE_WRITE);
         assert!(reloaded.grants[0].persistable);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_grant_opens_its_authority_and_a_prefix_grant_its_children() {
+        let mut store = UriGrantStore::new();
+        let mut grant = |uri: &str, mode| {
+            store.grant(uri.into(), "org.example.app".into(), String::new(), 0, mode);
+        };
+        grant("content://one.example.com/a", MODE_READ);
+        grant("content://0@two.example.com/tree", MODE_READ | MODE_PREFIX);
+        assert!(store.holds_authority("org.example.app", "one.example.com"));
+        assert!(store.holds_authority("org.example.app", "two.example.com"));
+        assert!(!store.holds_authority("org.example.app", "one"));
+        assert!(!store.holds_authority("org.example.other", "one.example.com"));
+        let check = |uri| store.check(10_100, Some("org.example.app"), uri, MODE_READ, 0) == 0;
+        assert!(check("content://0@two.example.com/tree/child"));
+        assert!(!check("content://0@two.example.com/treehouse"));
+        assert!(!check("content://one.example.com/a/child"));
     }
 }

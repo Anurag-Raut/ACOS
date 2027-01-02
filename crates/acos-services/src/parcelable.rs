@@ -7658,6 +7658,9 @@ pub const REMOTE_VIEWS_CLASS: &str = "android.widget.RemoteViews";
 const REMOTE_VIEWS_ACTION_CLASS: &str = "android.widget.RemoteViews$Action";
 const CLIP_DATA_PARCEL_CLASS: &str = "android.content.ClipData";
 const CLIP_ITEM_CLASS: &str = "android.content.ClipData$Item";
+pub(crate) const CLIP_ITEMS: usize = 8;
+pub(crate) const CLIP_ITEM_INTENT: usize = 2;
+pub(crate) const CLIP_ITEM_URI: usize = 3;
 const URI_CLASS: &str = "android.net.Uri";
 /// The codec key for `android.appwidget.PendingHostUpdate`.
 pub const PENDING_HOST_UPDATE_CLASS: &str = "android.appwidget.PendingHostUpdate";
