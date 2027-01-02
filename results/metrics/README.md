@@ -7,6 +7,9 @@ committed"); the cited `.md` reports are the record.
 
 Per-release snapshots: [`v0.3.0`](v0.3.0.md) · [`v0.4.0`](v0.4.0.md) · [`v0.4.1`](v0.4.1.md) · [`v0.6.3`](v0.6.3.md) · [`v0.6.4`](v0.6.4.md) · [`v0.7.0`](v0.7.0.md) · [`v0.8.0`](v0.8.0.md) · [`v0.8.1`](v0.8.1.md) · [`v0.9.0`](v0.9.0.md) · [`v0.9.1`](v0.9.1.md) · [`v0.10.0`](v0.10.0.md) · [`v0.11.0`](v0.11.0.md) · [`v0.11.1`](v0.11.1.md) · [`v0.12.0`](v0.12.0.md)
 
+The [v0.12.0 Android simulator comparison](../handoff/V012-SIMULATOR-BENCH/REPORT.md) records
+same-Host launch, memory, and instrumentation results for Raydo, APKSim, and Google's droidsim.
+
 ## Latest comparison: stock emulator vs ACOS
 
 - **Stock Android Emulator (Measured):** [`results/handoff/METRICS-REFRESH/REPORT.md`](../handoff/METRICS-REFRESH/REPORT.md) §5
@@ -117,3 +120,7 @@ Every new release `vX.Y.Z` must, in its release PR:
    `inherited from <last gated release> (not re-run; …)` — never copy old numbers as new ones.
 4. If the emulator baseline is re-measured (host, kernel, emulator or image changed), update the
    emulator column and its source.
+5. Run the [Android simulator release benchmarks](../../docs/DEV_WORKFLOW.md#4b-release-benchmarks-for-android-simulators).
+   Record the candidate, previous Raydo release, APKSim, and Google droidsim in one linked report.
+   Include Raydo's release-over-release changes in launch time, memory, and test outcomes.
+   Identify any blocked arm and its cause. Keep raw evidence outside Git.
