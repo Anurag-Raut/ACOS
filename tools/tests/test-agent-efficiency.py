@@ -67,7 +67,8 @@ def test_evaluate_valid():
           set(metrics) == {
               "mcp_counter_launch_bytes", "mcp_counter_launch_tokens",
               "mcp_counter_observe_bytes", "mcp_counter_tree_bytes",
-              "mcp_counter_tap_bytes", "mcp_help_skeleton_bytes",
+              "mcp_counter_tap_bytes", "mcp_sequence_total_bytes",
+              "mcp_sequence_total_tokens", "mcp_help_skeleton_bytes",
               "mcp_help_max_topic_bytes", "covered_occlusion_ratio",
               "tree_cap_compliance", "mcp_overhead_ms",
           }, str(sorted(metrics)))

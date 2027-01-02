@@ -323,7 +323,6 @@ def evaluate_observations(obs):
         ("mcp_counter_observe_bytes", 4096),
         ("mcp_counter_tree_bytes", 8192),
         ("mcp_counter_tap_bytes", 6144),
-        ("mcp_sequence_total_bytes", 12288),
     ):
         value = counter.get(key)
         hard_ok = value is not None and value < ceiling
@@ -334,10 +333,33 @@ def evaluate_observations(obs):
         )
         if not hard_ok:
             failures.append("%s=%r violates < %d" % (key, value, ceiling))
-    seq_bytes = counter.get("mcp_sequence_total_bytes") or 0
+    seq_bytes = counter.get("mcp_sequence_total_bytes")
+    if seq_bytes is None and all(
+        counter.get(k) is not None
+        for k in (
+            "mcp_counter_launch_bytes",
+            "mcp_counter_observe_bytes",
+            "mcp_counter_tree_bytes",
+            "mcp_counter_tap_bytes",
+        )
+    ):
+        seq_bytes = (
+            counter["mcp_counter_launch_bytes"]
+            + counter["mcp_counter_observe_bytes"]
+            + counter["mcp_counter_tree_bytes"]
+            + counter["mcp_counter_tap_bytes"]
+        )
+    seq_bytes_ok = seq_bytes is not None and seq_bytes < 12288
+    metrics["mcp_sequence_total_bytes"] = _metric(
+        seq_bytes, "bytes", hard_ceiling=12288, hard_mode="<",
+        hard_ok=seq_bytes_ok,
+        method="launch + observe + tree + tap UTF-8 bytes",
+    )
+    if not seq_bytes_ok:
+        failures.append("mcp_sequence_total_bytes=%r violates < 12288" % (seq_bytes,))
     seq_tokens = counter.get("mcp_sequence_total_tokens")
     if seq_tokens is None:
-        seq_tokens = int(math.ceil(seq_bytes / 4.0)) if seq_bytes else None
+        seq_tokens = int(math.ceil(seq_bytes / 4.0)) if seq_bytes is not None else None
     seq_tok_ok = seq_tokens is not None and seq_tokens < 3072
     metrics["mcp_sequence_total_tokens"] = _metric(
         seq_tokens, "tokens", hard_ceiling=3072, hard_mode="<",
