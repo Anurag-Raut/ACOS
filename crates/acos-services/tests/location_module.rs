@@ -1338,3 +1338,367 @@ fn off_node_answers_provider_properties_and_rejects_unknown_provider() {
     .expect_err("an unknown provider is an IllegalArgumentException");
     assert_eq!(error.exception_code(), -3);
 }
+
+fn write_test_provider_properties(data: &mut Parcel) {
+    data.write_int32(1);
+    for flag in [true, false, false, false, true, true, true] {
+        data.write_int32(i32::from(flag));
+    }
+    data.write_int32(2);
+    data.write_int32(1);
+}
+
+fn write_mock_location(
+    data: &mut Parcel,
+    provider: &str,
+    time: i64,
+    elapsed: i64,
+    accuracy: Option<f32>,
+) {
+    data.write_string8(provider).expect("provider");
+    let mask = if accuracy.is_some() { 8 } else { 0 };
+    data.write_int32(mask);
+    data.write_int64(time);
+    data.write_int64(elapsed);
+    data.write_double(12.5);
+    data.write_double(34.5);
+    if let Some(accuracy) = accuracy {
+        data.write_float(accuracy);
+    }
+    data.write_int32(-1);
+}
+
+fn set_mock_location_mode(host: &ServiceHost, uid: i32, package: &str, mode: i32) {
+    let state = host.appops_state().expect("location attach publishes appops");
+    let mut state = state.lock().expect("appops");
+    state
+        .package_modes
+        .insert((uid, package.to_string(), 58), mode);
+}
+
+fn add_test_provider(
+    host: &mut ServiceHost,
+    binder: BinderId,
+    provider: &str,
+    package: &str,
+) -> Result<Parcel, ServiceError> {
+    transact(host, binder, 54, |data| {
+        data.write_string16(provider).expect("provider");
+        write_test_provider_properties(data);
+        data.write_int32(0);
+        data.write_string16(package).expect("package");
+        data.write_string16_opt(None).expect("tag");
+    })
+}
+
+fn set_test_provider_enabled(
+    host: &mut ServiceHost,
+    binder: BinderId,
+    provider: &str,
+    enabled: bool,
+    package: &str,
+) -> Result<Parcel, ServiceError> {
+    transact(host, binder, 57, |data| {
+        data.write_string16(provider).expect("provider");
+        data.write_int32(i32::from(enabled));
+        data.write_string16(package).expect("package");
+        data.write_string16_opt(None).expect("tag");
+    })
+}
+
+fn set_test_provider_location(
+    host: &mut ServiceHost,
+    binder: BinderId,
+    provider: &str,
+    location: Option<(&str, i64, i64, Option<f32>)>,
+    package: &str,
+) -> Result<Parcel, ServiceError> {
+    transact(host, binder, 56, |data| {
+        data.write_string16(provider).expect("provider");
+        match location {
+            Some((provider, time, elapsed, accuracy)) => {
+                data.write_int32(1);
+                write_mock_location(data, provider, time, elapsed, accuracy);
+            }
+            None => data.write_int32(0),
+        }
+        data.write_string16(package).expect("package");
+        data.write_string16_opt(None).expect("tag");
+    })
+}
+
+fn remove_test_provider(
+    host: &mut ServiceHost,
+    binder: BinderId,
+    provider: &str,
+    package: &str,
+) -> Result<Parcel, ServiceError> {
+    transact(host, binder, 55, |data| {
+        data.write_string16(provider).expect("provider");
+        data.write_string16(package).expect("package");
+        data.write_string16_opt(None).expect("tag");
+    })
+}
+
+#[test]
+fn test_provider_requires_mock_location_app_op_and_refuses_passive() {
+    use acos_services::declared::{MODE_ALLOWED, MODE_IGNORED};
+    const UID: u32 = 10_234;
+    const PACKAGE: &str = "dev.acos.fixtures.locationprobe";
+    acos_parcel::registry::set_process_identity(UID, 100);
+    let (mut host, binder) = host_with(json!({"initial": "none"}));
+
+    let error = add_test_provider(&mut host, binder, "test", PACKAGE)
+        .expect_err("default app-op mode denies mock location");
+    match &error {
+        ServiceError::Android { code, message } => {
+            assert_eq!(*code, -1);
+            assert_eq!(
+                message,
+                &format!("{PACKAGE} from uid {UID} not allowed to perform MOCK_LOCATION")
+            );
+        }
+        other => panic!("expected SecurityException, got {other:?}"),
+    }
+
+    set_mock_location_mode(&host, UID as i32, PACKAGE, MODE_IGNORED);
+    let mut reply = add_test_provider(&mut host, binder, "test", PACKAGE)
+        .expect("ignored app-op returns silently");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    let mut reply = transact(&mut host, binder, 36, |data| {
+        data.write_string16("test").expect("provider");
+    })
+    .expect("hasProvider");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    assert_eq!(reply.read_int32().expect("has test"), 0);
+
+    set_mock_location_mode(&host, UID as i32, PACKAGE, MODE_ALLOWED);
+    let error = add_test_provider(&mut host, binder, "passive", PACKAGE)
+        .expect_err("passive cannot be mocked");
+    match &error {
+        ServiceError::Android { code, message } => {
+            assert_eq!(*code, -3);
+            assert_eq!(message, "Cannot mock the passive provider");
+        }
+        other => panic!("expected IllegalArgumentException, got {other:?}"),
+    }
+
+    let mut reply =
+        add_test_provider(&mut host, binder, "test", PACKAGE).expect("test provider added");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    let mut reply = transact(&mut host, binder, 36, |data| {
+        data.write_string16("test").expect("provider");
+    })
+    .expect("hasProvider");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    assert_eq!(reply.read_int32().expect("has test"), 1);
+
+    let mut reply = transact(&mut host, binder, 40, |data| {
+        data.write_string16("test").expect("provider");
+    })
+    .expect("getProviderProperties");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    assert_eq!(reply.read_int32().expect("presence"), 1);
+    for flag in [true, false, false, false, true, true, true] {
+        assert_eq!(reply.read_int32().expect("flag") != 0, flag);
+    }
+    assert_eq!(reply.read_int32().expect("power"), 2);
+    assert_eq!(reply.read_int32().expect("accuracy"), 1);
+    acos_parcel::registry::set_process_identity(0, 0);
+}
+
+#[test]
+fn test_provider_location_is_delivered_as_mock_and_removed_cleanly() {
+    use acos_services::declared::MODE_ALLOWED;
+    const UID: u32 = 10_235;
+    const PACKAGE: &str = "dev.acos.fixtures.locationprobe";
+    acos_parcel::registry::set_process_identity(UID, 100);
+    let (mut host, binder) = host_with(json!({"initial": "none"}));
+    set_mock_location_mode(&host, UID as i32, PACKAGE, MODE_ALLOWED);
+    add_test_provider(&mut host, binder, "test", PACKAGE).expect("add test provider");
+
+    let listener = BinderId(0x1000_0040);
+    transact(&mut host, binder, 3, |data| {
+        data.write_string16("test").expect("provider");
+        write_location_request(data, "test");
+        data.write_strong_binder(listener);
+        data.write_string16(PACKAGE).expect("package");
+        data.write_string16_opt(None).expect("tag");
+        data.write_string16("id").expect("listener id");
+    })
+    .expect("register listener");
+    host.take_deliveries();
+
+    set_test_provider_enabled(&mut host, binder, "test", true, PACKAGE)
+        .expect("enable test provider");
+    let deliveries = host.take_deliveries();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].code, 2);
+
+    let mut reply = set_test_provider_location(
+        &mut host,
+        binder,
+        "test",
+        Some(("test", 1234, 5678, Some(6.0))),
+        PACKAGE,
+    )
+    .expect("set test provider location");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    let deliveries = host.take_deliveries();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].target, listener);
+    assert_eq!(deliveries[0].code, 1);
+    let mut body = deliveries[0].data.clone();
+    body.set_data_position(0);
+    body.enforce_interface(LISTENER).expect("token");
+    assert_eq!(body.read_int32().expect("list size"), 1);
+    assert_eq!(body.read_int32().expect("present"), 1);
+    let (provider, mask, latitude, longitude, accuracy) = read_location(&mut body);
+    assert_eq!(provider, "test");
+    assert_eq!(mask & 8, 8);
+    assert_eq!(mask & 16, 16, "delivered location is marked mock");
+    assert_eq!(latitude, 12.5);
+    assert_eq!(longitude, 34.5);
+    assert_eq!(accuracy, 6.0);
+
+    let mut reply = transact(&mut host, binder, 1, |data| {
+        data.write_string16("test").expect("provider");
+        data.write_int32(1);
+        data.write_int32(0);
+        data.write_int32(0);
+        data.write_int32(0);
+        data.write_string16(PACKAGE).expect("package");
+        data.write_string16_opt(None).expect("tag");
+    })
+    .expect("getLastLocation");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    assert_eq!(reply.read_int32().expect("present"), 1);
+    let provider = reply.read_string8().expect("provider").expect("provider");
+    let mask = reply.read_int32().expect("mask");
+    let time = reply.read_int64().expect("time");
+    let elapsed = reply.read_int64().expect("elapsed");
+    assert_eq!(provider, "test");
+    assert_eq!(mask & 16, 16);
+    assert_eq!(time, 1234);
+    assert_eq!(elapsed, 5678);
+
+    let error = set_test_provider_location(
+        &mut host,
+        binder,
+        "test",
+        Some(("test", 1234, 5678, None)),
+        PACKAGE,
+    )
+    .expect_err("incomplete location");
+    assert_eq!(error.exception_code(), -3);
+    let error = set_test_provider_location(
+        &mut host,
+        binder,
+        "test",
+        Some(("test", 0, 5678, Some(5.0))),
+        PACKAGE,
+    )
+    .expect_err("missing timestamp");
+    assert_eq!(error.exception_code(), -3);
+    let error = set_test_provider_location(
+        &mut host,
+        binder,
+        "test",
+        None,
+        PACKAGE,
+    )
+    .expect_err("null location");
+    assert_eq!(error.exception_code(), -3);
+    let error = set_test_provider_location(
+        &mut host,
+        binder,
+        "nope",
+        Some(("nope", 1234, 5678, Some(5.0))),
+        PACKAGE,
+    )
+    .expect_err("missing provider");
+    assert_eq!(error.exception_code(), -3);
+    let error = set_test_provider_enabled(&mut host, binder, "gps", true, PACKAGE)
+        .expect_err("real provider is not a test provider");
+    assert_eq!(error.exception_code(), -3);
+    let error = set_test_provider_location(
+        &mut host,
+        binder,
+        "gps",
+        Some(("gps", 1234, 5678, Some(5.0))),
+        PACKAGE,
+    )
+    .expect_err("real provider is not a test provider");
+    assert_eq!(error.exception_code(), -3);
+
+    set_test_provider_enabled(&mut host, binder, "test", false, PACKAGE)
+        .expect("disable test provider");
+    let deliveries = host.take_deliveries();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].code, 2);
+    let mut body = deliveries[0].data.clone();
+    body.set_data_position(0);
+    body.enforce_interface(LISTENER).expect("token");
+    assert_eq!(body.read_string16().expect("provider").expect("p"), "test");
+    assert_eq!(body.read_int32().expect("enabled"), 0);
+    let mut reply = transact(&mut host, binder, 1, |data| {
+        data.write_string16("test").expect("provider");
+        data.write_int32(1);
+        data.write_int32(0);
+        data.write_int32(0);
+        data.write_int32(0);
+        data.write_string16(PACKAGE).expect("package");
+        data.write_string16_opt(None).expect("tag");
+    })
+    .expect("getLastLocation after disable");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    assert_eq!(reply.read_int32().expect("null after disable"), 0);
+
+    remove_test_provider(&mut host, binder, "test", PACKAGE).expect("remove test provider");
+    let mut reply = transact(&mut host, binder, 36, |data| {
+        data.write_string16("test").expect("provider");
+    })
+    .expect("hasProvider after removal");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    assert_eq!(reply.read_int32().expect("removed"), 0);
+
+    add_test_provider(&mut host, binder, "gps", PACKAGE).expect("mock gps");
+    set_test_provider_enabled(&mut host, binder, "gps", true, PACKAGE).expect("enable gps mock");
+    set_test_provider_location(
+        &mut host,
+        binder,
+        "gps",
+        Some(("gps", 99, 100, Some(4.0))),
+        PACKAGE,
+    )
+    .expect("mock gps location");
+    remove_test_provider(&mut host, binder, "gps", PACKAGE).expect("remove gps mock");
+    let mut reply = transact(&mut host, binder, 1, |data| {
+        data.write_string16("gps").expect("provider");
+        data.write_int32(1);
+        data.write_int32(0);
+        data.write_int32(0);
+        data.write_int32(0);
+        data.write_string16(PACKAGE).expect("package");
+        data.write_string16_opt(None).expect("tag");
+    })
+    .expect("getLastLocation after removing mock gps");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    assert_eq!(reply.read_int32().expect("mock last cleared"), 0);
+    let mut reply = transact(&mut host, binder, 40, |data| {
+        data.write_string16("gps").expect("provider");
+    })
+    .expect("getProviderProperties after removing mock gps");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    assert_eq!(reply.read_int32().expect("presence"), 1);
+    assert_eq!(reply.read_int32().expect("network"), 0);
+    assert_eq!(reply.read_int32().expect("satellite"), 1);
+    assert_eq!(reply.read_int32().expect("cell"), 0);
+    assert_eq!(reply.read_int32().expect("monetary"), 0);
+    assert_eq!(reply.read_int32().expect("altitude"), 1);
+    assert_eq!(reply.read_int32().expect("speed"), 1);
+    assert_eq!(reply.read_int32().expect("bearing"), 1);
+    assert_eq!(reply.read_int32().expect("power"), 3);
+    assert_eq!(reply.read_int32().expect("accuracy"), 1);
+    acos_parcel::registry::set_process_identity(0, 0);
+}

@@ -4,7 +4,8 @@ use acos_apk::Apk;
 use crate::module::{ModuleConfig, ModuleSpec, Profile};
 use crate::capability_prompts::SETTINGS_ACTIONS;
 use crate::modules::{
-    accessibility, downloads, launcher, media_projection, permissions, settings, wallpaper, webview,
+    accessibility, downloads, launcher, location, media_projection, permissions, settings, wallpaper,
+    webview,
 };
 use crate::permissions::{protection_bits, PermissionStore};
 
@@ -200,6 +201,45 @@ fn choose_media_projection_spec(
     Some(spec)
 }
 
+const MOCK_LOCATION_PERMISSION: &str = "android.permission.ACCESS_MOCK_LOCATION";
+const TEST_PROVIDER_METHODS: &[&str] = &[
+    "addTestProvider",
+    "removeTestProvider",
+    "setTestProviderLocation",
+    "setTestProviderEnabled",
+];
+
+fn dex_test_provider_reference(bytes: &[u8]) -> Option<&'static str> {
+    TEST_PROVIDER_METHODS
+        .iter()
+        .copied()
+        .find(|name| memchr::memmem::find(bytes, name.as_bytes()).is_some())
+}
+
+pub fn location_reason(
+    manifest: &Manifest,
+    dex_reference: Option<&'static str>,
+) -> Option<String> {
+    if manifest
+        .uses_permissions
+        .iter()
+        .any(|used| used.name == MOCK_LOCATION_PERMISSION)
+    {
+        return Some(format!("manifest declares {MOCK_LOCATION_PERMISSION}"));
+    }
+    dex_reference.map(|name| format!("dex references {name}"))
+}
+
+fn choose_location_spec(reason: Option<String>, existing: &[ModuleSpec]) -> Option<ModuleSpec> {
+    let reason = reason?;
+    if existing.iter().any(|spec| spec.id == location::MODULE_ID) {
+        return None;
+    }
+    let mut spec = ModuleSpec::new(location::MODULE_ID, Profile::Scripted);
+    spec.auto = Some(reason);
+    Some(spec)
+}
+
 pub fn choose_auto_specs(
     manifest: &Manifest,
     has_dex_webview: bool,
@@ -323,6 +363,16 @@ fn auto_attach_specs_with(
         .find_map(|dex| dex_media_projection_reference(&dex.bytes));
     if let Some(mut spec) =
         choose_media_projection_spec(media_projection_reason(&manifest, projection_dex), specs)
+    {
+        skip_if_system_apk_missing(&mut spec, &missing);
+        specs.push(spec);
+    }
+    let location_dex = apk
+        .dex_files
+        .iter()
+        .find_map(|dex| dex_test_provider_reference(&dex.bytes));
+    if let Some(mut spec) =
+        choose_location_spec(location_reason(&manifest, location_dex), specs)
     {
         skip_if_system_apk_missing(&mut spec, &missing);
         specs.push(spec);
@@ -655,6 +705,41 @@ mod tests {
         let explicit = vec![ModuleSpec::new(media_projection::MODULE_ID, Profile::Off)];
         assert!(choose_media_projection_spec(
             Some("manifest declares x".into()),
+            &explicit
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn mock_location_permission_or_test_provider_dex_auto_attaches_location() {
+        let mut m = manifest();
+        m.uses_permissions.push(UsesPermission {
+            name: "android.permission.ACCESS_MOCK_LOCATION".into(),
+            max_sdk: None,
+        });
+        let reason = location_reason(&m, None);
+        assert_eq!(
+            reason.as_deref(),
+            Some("manifest declares android.permission.ACCESS_MOCK_LOCATION")
+        );
+        let spec = choose_location_spec(reason, &[]).expect("spec");
+        assert_eq!(spec.id, "location");
+        assert_eq!(spec.profile, Profile::Scripted);
+        assert_eq!(
+            spec.auto.as_deref(),
+            Some("manifest declares android.permission.ACCESS_MOCK_LOCATION")
+        );
+        let plain = manifest();
+        assert_eq!(
+            location_reason(&plain, Some("addTestProvider")).as_deref(),
+            Some("dex references addTestProvider")
+        );
+        assert_eq!(location_reason(&plain, None), None);
+        assert_eq!(dex_test_provider_reference(b"addTestProvider"), Some("addTestProvider"));
+        assert_eq!(dex_test_provider_reference(b"LocationManager"), None);
+        let explicit = vec![ModuleSpec::new("location", Profile::Off)];
+        assert!(choose_location_spec(
+            Some("manifest declares android.permission.ACCESS_MOCK_LOCATION".into()),
             &explicit
         )
         .is_none());

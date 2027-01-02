@@ -279,6 +279,14 @@ pub mod codes {
     pub const IS_AUTOMOTIVE_GNSS_SUSPENDED: u32 = 52;
     /// `void setAutomotiveGnssSuspended(boolean)`.
     pub const SET_AUTOMOTIVE_GNSS_SUSPENDED: u32 = 53;
+    /// `void addTestProvider(String, ProviderProperties, List<String>, String, String)`.
+    pub const ADD_TEST_PROVIDER: u32 = 54;
+    /// `void removeTestProvider(String, String, String)`.
+    pub const REMOVE_TEST_PROVIDER: u32 = 55;
+    /// `void setTestProviderLocation(String, Location, String, String)`.
+    pub const SET_TEST_PROVIDER_LOCATION: u32 = 56;
+    /// `void setTestProviderEnabled(String, boolean, String, String)`.
+    pub const SET_TEST_PROVIDER_ENABLED: u32 = 57;
     /// `LocationTime getGnssTimeMillis()`.
     pub const GET_GNSS_TIME_MILLIS: u32 = 58;
     /// `void sendExtraCommand(String, String, inout Bundle)`.
@@ -316,37 +324,31 @@ pub mod geocode_codes {
 /// `ICancellationSignal.cancel()`.
 pub const CANCELLATION_CANCEL: u32 = 1;
 
-/// `Location` field-presence mask bits (`Location.java:98-108`).
-/// `Location.mFieldsMask` bits (`Location.java:98-108` in this image's
-/// framework dex: `Landroid/location/Location;->writeToParcel` tests exactly
-/// these before writing each optional field).
-///
-/// There is **no** mock bit: this image does not write `isMock()` at all, so a
-/// mock annotation never travels in the parcel (`Fix::mock` stays a module-side
-/// record). Writing one desynchronised every reader — bit 4 is
-/// `HAS_VERTICAL_ACCURACY_MASK`, whose payload is a float.
+/// `Location.mFieldsMask` bits (`Location.java:98-108`).
 pub mod mask {
     pub const ALTITUDE: i32 = 1 << 0;
     pub const SPEED: i32 = 1 << 1;
     pub const BEARING: i32 = 1 << 2;
     pub const ACCURACY: i32 = 1 << 3;
-    pub const VERTICAL_ACCURACY: i32 = 1 << 4;
-    pub const SPEED_ACCURACY: i32 = 1 << 5;
-    pub const BEARING_ACCURACY: i32 = 1 << 6;
-    pub const MSL_ALTITUDE: i32 = 1 << 7;
-    pub const MSL_ALTITUDE_ACCURACY: i32 = 1 << 8;
-    pub const ELAPSED_REALTIME_UNCERTAINTY: i32 = 1 << 9;
+    pub const MOCK: i32 = 1 << 4;
+    pub const VERTICAL_ACCURACY: i32 = 1 << 5;
+    pub const SPEED_ACCURACY: i32 = 1 << 6;
+    pub const BEARING_ACCURACY: i32 = 1 << 7;
+    pub const ELAPSED_REALTIME_UNCERTAINTY: i32 = 1 << 8;
+    pub const MSL_ALTITUDE: i32 = 1 << 9;
+    pub const MSL_ALTITUDE_ACCURACY: i32 = 1 << 10;
     /// Every bit this build writes or reads.
     pub const KNOWN: i32 = ALTITUDE
         | SPEED
         | BEARING
         | ACCURACY
+        | MOCK
         | VERTICAL_ACCURACY
         | SPEED_ACCURACY
         | BEARING_ACCURACY
+        | ELAPSED_REALTIME_UNCERTAINTY
         | MSL_ALTITUDE
-        | MSL_ALTITUDE_ACCURACY
-        | ELAPSED_REALTIME_UNCERTAINTY;
+        | MSL_ALTITUDE_ACCURACY;
 }
 
 /// The four providers an API-34 phone publishes.
@@ -357,7 +359,8 @@ const POWER_USAGE_HIGH: i32 = 3;
 const ACCURACY_FINE: i32 = 1;
 const ACCURACY_COARSE: i32 = 2;
 
-struct ProviderProperties {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderProperties {
     has_network_requirement: bool,
     has_satellite_requirement: bool,
     has_cell_requirement: bool,
@@ -433,6 +436,20 @@ fn write_provider_properties(parcel: &mut Parcel, properties: &ProviderPropertie
     parcel.write_int32(i32::from(properties.has_bearing_support));
     parcel.write_int32(properties.power_usage);
     parcel.write_int32(properties.accuracy);
+}
+
+fn read_provider_properties(parcel: &mut Parcel) -> Result<ProviderProperties> {
+    Ok(ProviderProperties {
+        has_network_requirement: parcel.read_int32()? != 0,
+        has_satellite_requirement: parcel.read_int32()? != 0,
+        has_cell_requirement: parcel.read_int32()? != 0,
+        has_monetary_cost: parcel.read_int32()? != 0,
+        has_altitude_support: parcel.read_int32()? != 0,
+        has_speed_support: parcel.read_int32()? != 0,
+        has_bearing_support: parcel.read_int32()? != 0,
+        power_usage: parcel.read_int32()?,
+        accuracy: parcel.read_int32()?,
+    })
 }
 
 /// The stock Android emulator default fix at the Googleplex.
@@ -756,6 +773,34 @@ pub struct ProviderState {
     pub last: Option<Fix>,
     /// Monotonic counter the module uses to keep stamps increasing.
     pub last_elapsed_ns: i64,
+    /// The real provider's properties when one exists (the built-ins).
+    pub real_properties: Option<ProviderProperties>,
+    /// The active test provider, when the provider is mocked.
+    pub mock: Option<MockProviderState>,
+}
+
+/// A test provider installed by `addTestProvider`.
+#[derive(Clone, Debug)]
+pub struct MockProviderState {
+    /// Test provider allowed state (`setTestProviderEnabled`).
+    pub allowed: bool,
+    /// Provider properties supplied to `addTestProvider`.
+    pub properties: ProviderProperties,
+    /// Package that installed the test provider.
+    pub package: String,
+    /// Attribution tag of the installer.
+    pub attribution_tag: Option<String>,
+    /// Extra attribution tags supplied with the test provider.
+    pub extra_attribution_tags: Vec<String>,
+}
+
+impl ProviderState {
+    fn properties(&self) -> Option<&ProviderProperties> {
+        self.mock
+            .as_ref()
+            .map(|mock| &mock.properties)
+            .or(self.real_properties.as_ref())
+    }
 }
 
 /// The scripted track a `play_track` control op started.
@@ -791,8 +836,8 @@ pub struct LocationState {
     pub location_enabled: bool,
     /// What the caller may receive.
     pub permission: Option<PermissionLevel>,
-    /// Provider state, in [`PROVIDERS`] order.
-    pub providers: BTreeMap<&'static str, ProviderState>,
+    /// Provider state by name.
+    pub providers: BTreeMap<String, ProviderState>,
     /// Live registrations (`ILocationListener` and one-shot callbacks).
     pub registrations: Vec<Registration>,
     /// The scripted geocoder (`None` = the framework's "no geocoder" path).
@@ -850,11 +895,13 @@ impl LocationState {
         let mut providers = BTreeMap::new();
         for name in PROVIDERS {
             providers.insert(
-                name,
+                name.to_string(),
                 ProviderState {
                     enabled: true,
                     last: None,
                     last_elapsed_ns: 0,
+                    real_properties: provider_properties(name),
+                    mock: None,
                 },
             );
         }
@@ -896,6 +943,9 @@ impl LocationState {
         let Some(state) = self.providers.get(name) else {
             return false;
         };
+        if let Some(mock) = &state.mock {
+            return mock.allowed && self.location_enabled;
+        }
         if !state.enabled {
             return false;
         }
@@ -1024,6 +1074,9 @@ pub fn location_value(fix: &Fix) -> crate::value::Parcelable {
     }
     if fix.bearing.is_some() {
         fields |= mask::BEARING;
+    }
+    if fix.mock {
+        fields |= mask::MOCK;
     }
     let optional = |mask_bit: i32, value: Option<ParcelValue>| -> ParcelValue {
         if fields & mask_bit != 0 {
@@ -1230,6 +1283,56 @@ fn expect_float(values: &[ParcelValue], index: usize) -> Result<f32> {
             detail: format!("Location field {index} is not a float: {other:?}"),
         }),
     }
+}
+
+fn mock_fix_from_location(value: &crate::value::Parcelable) -> Result<Option<Fix>> {
+    let Some(values) = value.fields() else {
+        return Ok(None);
+    };
+    let fields = values
+        .get(LOCATION_FIELDS)
+        .and_then(ParcelValue::as_int)
+        .unwrap_or(0);
+    let provider = values
+        .get(LOCATION_PROVIDER)
+        .and_then(ParcelValue::as_str)
+        .map(str::to_string);
+    let time_ms = values
+        .get(LOCATION_TIME)
+        .and_then(ParcelValue::as_long)
+        .unwrap_or(0);
+    let elapsed_realtime_ns = values
+        .get(LOCATION_ELAPSED)
+        .and_then(ParcelValue::as_long)
+        .unwrap_or(0);
+    if provider.is_none() || fields & mask::ACCURACY == 0 || time_ms == 0 || elapsed_realtime_ns == 0
+    {
+        return Ok(None);
+    }
+    Ok(Some(Fix {
+        provider: provider.unwrap_or_default(),
+        latitude: expect_double(values, LOCATION_LATITUDE)?,
+        longitude: expect_double(values, LOCATION_LONGITUDE)?,
+        accuracy: expect_float(values, LOCATION_ACCURACY)?,
+        altitude: if fields & mask::ALTITUDE != 0 {
+            Some(expect_double(values, LOCATION_ALTITUDE)?)
+        } else {
+            None
+        },
+        speed: if fields & mask::SPEED != 0 {
+            Some(expect_float(values, LOCATION_SPEED)?)
+        } else {
+            None
+        },
+        bearing: if fields & mask::BEARING != 0 {
+            Some(expect_float(values, LOCATION_BEARING)?)
+        } else {
+            None
+        },
+        time_ms,
+        elapsed_realtime_ns,
+        mock: true,
+    }))
 }
 
 /// The fill-in `Intent` a `PendingIntent` fix delivery carries.
@@ -1556,6 +1659,14 @@ fn deliver_to_registrations(state: &mut LocationState, stamp: &Stamp, mut fix: F
         ));
         return 0;
     }
+    let route_provider = fix.provider.clone();
+    deliver_to_sinks(state, &route_provider, &fix)
+}
+
+fn deliver_to_sinks(state: &mut LocationState, route_provider: &str, fix: &Fix) -> usize {
+    if !state.provider_enabled(route_provider) {
+        return 0;
+    }
     let permission = state.permission();
     let mut delivered = 0;
     let mut i = 0;
@@ -1566,13 +1677,13 @@ fn deliver_to_registrations(state: &mut LocationState, stamp: &Stamp, mut fix: F
         };
         // gps/network receive their own fixes; fused and passive mirror every
         // provider (the scripted fused stream is the union of all fixes).
-        let interested = provider == fix.provider || provider == "fused" || provider == "passive";
-        let allowed = state.provider_enabled(&fix.provider);
-        if !interested || !allowed {
+        let interested =
+            provider == route_provider || provider == "fused" || provider == "passive";
+        if !interested {
             i += 1;
             continue;
         }
-        let permitted = permit(&fix, permission);
+        let permitted = permit(fix, permission);
         // A `PendingIntent` registration fires the app's `IIntentSender` with the
         // fix as the fill-in `Intent`, exactly like the framework's
         // `LocationPendingIntentTransport`. The fire is a host-side AMS action
@@ -1617,8 +1728,8 @@ fn deliver_to_registrations(state: &mut LocationState, stamp: &Stamp, mut fix: F
     // One-shot callbacks that were waiting for any fix.
     let mut still_waiting = Vec::new();
     for (callback, provider, _) in std::mem::take(&mut state.pending_current) {
-        if provider == fix.provider || provider == "fused" || provider == "passive" {
-            let permitted = permit(&fix, permission);
+        if provider == route_provider || provider == "fused" || provider == "passive" {
+            let permitted = permit(fix, permission);
             state.pending.push(current_delivery(callback, &permitted));
             state.delivered_count += 1;
             if state.delivered.len() == RECORD_CAPACITY {
@@ -1639,6 +1750,58 @@ fn deliver_to_registrations(state: &mut LocationState, stamp: &Stamp, mut fix: F
     }
     state.pending_current = still_waiting;
     delivered
+}
+
+fn notify_mock_provider_enabled(state: &mut LocationState, provider: &str, enabled: bool) {
+    let sinks: Vec<BinderId> = state
+        .registrations
+        .iter()
+        .filter(|registration| registration.provider == provider)
+        .filter_map(|registration| match registration.sink {
+            Sink::Listener(binder) => Some(binder),
+            Sink::Current(_) | Sink::PendingIntent(_) => None,
+        })
+        .collect();
+    for sink in &sinks {
+        state
+            .pending
+            .push(provider_delivery(*sink, provider, enabled));
+    }
+    let senders: Vec<BinderId> = state
+        .registrations
+        .iter()
+        .filter(|registration| registration.provider == provider)
+        .filter_map(|registration| match registration.sink {
+            Sink::PendingIntent(sender) => Some(sender),
+            Sink::Listener(_) | Sink::Current(_) => None,
+        })
+        .collect();
+    for sender in &senders {
+        state.pending_fires.push(PendingFire {
+            sender: *sender,
+            fill_in: provider_enabled_fill_in(enabled),
+        });
+    }
+    state.provider_events.push(json!({
+        "provider": provider,
+        "enabled": enabled,
+        "reason": "mock_location",
+        "listeners": sinks.len(),
+        "pending_intents": senders.len(),
+    }));
+}
+
+fn apply_provider_transition(state: &mut LocationState, provider: &str, old_enabled: bool) {
+    let enabled = state.provider_enabled(provider);
+    if enabled == old_enabled {
+        return;
+    }
+    if !enabled {
+        if let Some(provider_state) = state.providers.get_mut(provider) {
+            provider_state.last = None;
+        }
+    }
+    notify_mock_provider_enabled(state, provider, enabled);
 }
 
 /// `ILocationListener.onLocationChanged(List<Location>, IRemoteCallback)`.
@@ -1798,6 +1961,8 @@ pub struct LocationService {
     /// True once the module filled this node; `false` is the disabled-device
     /// answer a phone publishes with location off (and what a detach restores).
     filled: bool,
+    appops: Option<Arc<Mutex<crate::declared::AppOpsState>>>,
+    permissions: Option<Arc<Mutex<crate::permissions::PermissionStore>>>,
 }
 
 impl LocationService {
@@ -1812,6 +1977,8 @@ impl LocationService {
             stamp: Stamp::new(),
             fire: None,
             filled: false,
+            appops: None,
+            permissions: None,
         }
     }
 
@@ -1825,10 +1992,14 @@ impl LocationService {
         state: Arc<Mutex<LocationState>>,
         stamp: Stamp,
         fire: Option<crate::host::FireSender>,
+        appops: Arc<Mutex<crate::declared::AppOpsState>>,
+        permissions: Arc<Mutex<crate::permissions::PermissionStore>>,
     ) {
         self.state = state;
         self.stamp = stamp;
         self.fire = fire;
+        self.appops = Some(appops);
+        self.permissions = Some(permissions);
         self.filled = true;
     }
 
@@ -1840,6 +2011,39 @@ impl LocationService {
         self.stamp = Stamp::new();
         self.fire = None;
         self.filled = false;
+        self.appops = None;
+        self.permissions = None;
+    }
+
+    fn check_mock_location(&self, package: &str) -> Result<bool> {
+        const OP_MOCK_LOCATION: i32 = 58;
+        let uid = acos_parcel::calling_uid();
+        let uid_i = i32::try_from(uid).unwrap_or(i32::MAX);
+        let store_guard = self
+            .permissions
+            .as_ref()
+            .map(|store| store.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let store = store_guard.as_deref();
+        let mode = match &self.appops {
+            Some(appops) => {
+                let mut state = appops
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mode = state.op_mode(OP_MOCK_LOCATION, uid_i, package, store);
+                state.notes.push((OP_MOCK_LOCATION, uid_i, package.to_string()));
+                mode
+            }
+            None => crate::declared::appops_default_mode(OP_MOCK_LOCATION)
+                .unwrap_or(crate::declared::MODE_ERRORED),
+        };
+        match mode {
+            crate::declared::MODE_ALLOWED => Ok(true),
+            crate::declared::MODE_ERRORED => Err(ServiceError::android(
+                EX_SECURITY,
+                format!("{package} from uid {uid} not allowed to perform MOCK_LOCATION"),
+            )),
+            _ => Ok(false),
+        }
     }
 
     /// Fire every `PendingIntent` delivery queued since the last call.
@@ -2178,7 +2382,7 @@ impl LocationService {
         }
     }
 
-    fn provider_names(&self, enabled_only: bool) -> Vec<&'static str> {
+    fn provider_names(&self, enabled_only: bool) -> Vec<String> {
         let state = self.lock();
         if state.permission() == PermissionLevel::None {
             return Vec::new();
@@ -2186,8 +2390,8 @@ impl LocationService {
         state
             .providers
             .keys()
-            .copied()
             .filter(|name| !enabled_only || state.provider_enabled(name))
+            .cloned()
             .collect()
     }
 
@@ -2222,6 +2426,200 @@ impl LocationService {
         let mut state = self.lock();
         state.last_error = Some(detail.clone());
         ServiceError::android(EX_ILLEGAL_ARGUMENT, detail)
+    }
+
+    fn add_test_provider(
+        &mut self,
+        provider: String,
+        properties: Option<ProviderProperties>,
+        extra_attribution_tags: Vec<String>,
+        package: String,
+        attribution_tag: Option<String>,
+    ) -> Result<()> {
+        if !self.check_mock_location(&package)? {
+            return Ok(());
+        }
+        let Some(properties) = properties else {
+            return Err(self.illegal_argument("invalid null properties".into()));
+        };
+        if provider == "passive" {
+            return Err(self.illegal_argument("Cannot mock the passive provider".into()));
+        }
+        let mut state = self.lock();
+        let old_enabled = state.provider_enabled(&provider);
+        {
+            let entry = state
+                .providers
+                .entry(provider.clone())
+                .or_insert_with(|| ProviderState {
+                    enabled: false,
+                    last: None,
+                    last_elapsed_ns: 0,
+                    real_properties: None,
+                    mock: None,
+                });
+            entry.mock = Some(MockProviderState {
+                allowed: false,
+                properties,
+                package,
+                attribution_tag,
+                extra_attribution_tags,
+            });
+        }
+        apply_provider_transition(&mut state, &provider, old_enabled);
+        drop(state);
+        self.fire_pending();
+        Ok(())
+    }
+
+    fn remove_test_provider(&mut self, provider: &str, package: &str) -> Result<()> {
+        if !self.check_mock_location(package)? {
+            return Ok(());
+        }
+        let mut state = self.lock();
+        let Some(provider_state) = state.providers.get(provider) else {
+            return Ok(());
+        };
+        if provider_state.mock.is_none() {
+            return Ok(());
+        }
+        let old_enabled = state.provider_enabled(provider);
+        let remove_manager = {
+            let provider_state = state
+                .providers
+                .get_mut(provider)
+                .expect("provider exists");
+            provider_state.mock = None;
+            if provider_state
+                .last
+                .as_ref()
+                .is_some_and(|fix| fix.mock)
+            {
+                provider_state.last = None;
+            }
+            provider_state.real_properties.is_none()
+        };
+        if remove_manager {
+            let mut removed_sinks = Vec::new();
+            let mut kept = Vec::new();
+            for registration in state.registrations.drain(..) {
+                if registration.provider == provider {
+                    removed_sinks.push(registration.sink);
+                } else {
+                    kept.push(registration);
+                }
+            }
+            state.registrations = kept;
+            for sink in removed_sinks {
+                match sink {
+                    Sink::Listener(id) | Sink::PendingIntent(id) => {
+                        state.refs.release(id);
+                    }
+                    Sink::Current(_) => {}
+                }
+            }
+            let mut waiting = Vec::new();
+            for item in std::mem::take(&mut state.pending_current) {
+                if item.1 == provider {
+                    state.refs.release(item.0);
+                    state.one_shot.retain(|id| *id != item.0);
+                } else {
+                    waiting.push(item);
+                }
+            }
+            state.pending_current = waiting;
+            state.providers.remove(provider);
+        }
+        apply_provider_transition(&mut state, provider, old_enabled);
+        drop(state);
+        self.fire_pending();
+        Ok(())
+    }
+
+    fn set_test_provider_location(
+        &mut self,
+        provider: &str,
+        location: Option<&crate::value::Parcelable>,
+        package: &str,
+    ) -> Result<()> {
+        if !self.check_mock_location(package)? {
+            return Ok(());
+        }
+        let fix = match location {
+            Some(location) => mock_fix_from_location(location)?,
+            None => None,
+        };
+        let Some(fix) = fix else {
+            return Err(self.illegal_argument(
+                "incomplete location object, missing timestamp or accuracy?".into(),
+            ));
+        };
+        let check = {
+            let state = self.lock();
+            match state.providers.get(provider) {
+                None => Err(format!("provider doesn't exist: {provider}")),
+                Some(provider_state) if provider_state.mock.is_none() => {
+                    Err(format!("{provider} provider is not a test provider"))
+                }
+                Some(_) => Ok(()),
+            }
+        };
+        if let Err(detail) = check {
+            return Err(self.illegal_argument(detail));
+        }
+        let mut state = self.lock();
+        if !state.provider_enabled(provider) {
+            return Ok(());
+        }
+        {
+            let provider_state = state
+                .providers
+                .get_mut(provider)
+                .expect("provider exists");
+            provider_state.last = Some(fix.clone());
+            provider_state.last_elapsed_ns = fix.elapsed_realtime_ns;
+        }
+        deliver_to_sinks(&mut state, provider, &fix);
+        drop(state);
+        self.fire_pending();
+        Ok(())
+    }
+
+    fn set_test_provider_enabled(
+        &mut self,
+        provider: &str,
+        enabled: bool,
+        package: &str,
+    ) -> Result<()> {
+        if !self.check_mock_location(package)? {
+            return Ok(());
+        }
+        let check = {
+            let state = self.lock();
+            match state.providers.get(provider) {
+                None => Err(format!("provider doesn't exist: {provider}")),
+                Some(provider_state) if provider_state.mock.is_none() => {
+                    Err(format!("{provider} provider is not a test provider"))
+                }
+                Some(_) => Ok(()),
+            }
+        };
+        if let Err(detail) = check {
+            return Err(self.illegal_argument(detail));
+        }
+        let mut state = self.lock();
+        let old_enabled = state.provider_enabled(provider);
+        if let Some(mock) = state
+            .providers
+            .get_mut(provider)
+            .and_then(|provider_state| provider_state.mock.as_mut())
+        {
+            mock.allowed = enabled;
+        }
+        apply_provider_transition(&mut state, provider, old_enabled);
+        drop(state);
+        self.fire_pending();
+        Ok(())
     }
 
     /// Read `provider`, `LastLocationRequest`, `packageName`, `attributionTag`.
@@ -2746,39 +3144,47 @@ impl ServiceObject for LocationService {
             }
             // List<String> getAllProviders()
             codes::GET_ALL_PROVIDERS => {
-                let names: Vec<&str> = self.lock().providers.keys().copied().collect();
+                let names: Vec<String> = self.lock().providers.keys().cloned().collect();
+                let refs: Vec<&str> = names.iter().map(String::as_str).collect();
                 write_no_exception(reply);
-                reply.write_string16_array(Some(&names))?;
+                reply.write_string16_array(Some(&refs))?;
             }
             // List<String> getProviders(Criteria, boolean)
             codes::GET_PROVIDERS => {
                 let enabled_only = read_criteria_enabled_only(data)?;
                 let names = self.provider_names(enabled_only);
+                let refs: Vec<&str> = names.iter().map(String::as_str).collect();
                 write_no_exception(reply);
-                reply.write_string16_array(Some(&names))?;
+                reply.write_string16_array(Some(&refs))?;
             }
             // String getBestProvider(Criteria, boolean)
             codes::GET_BEST_PROVIDER => {
                 let enabled_only = read_criteria_enabled_only(data)?;
                 let names = self.provider_names(enabled_only);
-                let best = if names.contains(&"fused") {
-                    Some("fused")
-                } else if names.contains(&"gps") {
-                    Some("gps")
-                } else if names.contains(&"network") {
-                    Some("network")
+                let best = if names.iter().any(|name| name == "fused") {
+                    Some("fused".to_string())
+                } else if names.iter().any(|name| name == "gps") {
+                    Some("gps".to_string())
+                } else if names.iter().any(|name| name == "network") {
+                    Some("network".to_string())
                 } else {
-                    names.first().copied()
+                    names.first().cloned()
                 };
                 write_no_exception(reply);
                 match best {
-                    Some(name) => reply.write_string16(name)?,
+                    Some(name) => reply.write_string16(&name)?,
                     None => reply.write_string16_opt(None)?,
                 }
             }
             codes::GET_PROVIDER_PROPERTIES => {
                 let provider = data.read_string16()?.unwrap_or_else(|| "null".to_string());
-                let Some(properties) = provider_properties(&provider) else {
+                let properties = self
+                    .lock()
+                    .providers
+                    .get(&provider)
+                    .and_then(ProviderState::properties)
+                    .cloned();
+                let Some(properties) = properties else {
                     return Err(self.illegal_argument(format!(
                         "provider \"{provider}\" does not exist"
                     )));
@@ -2812,6 +3218,59 @@ impl ServiceObject for LocationService {
                      acos_service_ctl {module: \"location\", op: \"set_location_enabled\"}"
                         .to_string(),
                 ));
+            }
+            codes::ADD_TEST_PROVIDER => {
+                let provider = data.read_string16()?.unwrap_or_default();
+                let properties_present = data.read_int32()?;
+                let properties = if properties_present == 0 {
+                    None
+                } else {
+                    Some(read_provider_properties(data)?)
+                };
+                let extra_attribution_tags = data
+                    .read_string16_array()?
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|tag| tag.unwrap_or_default())
+                    .collect::<Vec<_>>();
+                let package = data.read_string16()?.unwrap_or_default();
+                let attribution_tag = data.read_string16()?;
+                self.add_test_provider(
+                    provider,
+                    properties,
+                    extra_attribution_tags,
+                    package,
+                    attribution_tag,
+                )?;
+                write_no_exception(reply);
+            }
+            codes::REMOVE_TEST_PROVIDER => {
+                let provider = data.read_string16()?.unwrap_or_default();
+                let package = data.read_string16()?.unwrap_or_default();
+                let _attribution_tag = data.read_string16()?;
+                self.remove_test_provider(&provider, &package)?;
+                write_no_exception(reply);
+            }
+            codes::SET_TEST_PROVIDER_LOCATION => {
+                let provider = data.read_string16()?.unwrap_or_default();
+                let location_present = data.read_int32()?;
+                let location = if location_present == 0 {
+                    None
+                } else {
+                    Some(read_location_value(data)?)
+                };
+                let package = data.read_string16()?.unwrap_or_default();
+                let _attribution_tag = data.read_string16()?;
+                self.set_test_provider_location(&provider, location.as_ref(), &package)?;
+                write_no_exception(reply);
+            }
+            codes::SET_TEST_PROVIDER_ENABLED => {
+                let provider = data.read_string16()?.unwrap_or_default();
+                let enabled = data.read_int32()? != 0;
+                let package = data.read_string16()?.unwrap_or_default();
+                let _attribution_tag = data.read_string16()?;
+                self.set_test_provider_enabled(&provider, enabled, &package)?;
+                write_no_exception(reply);
             }
             // List<GnssAntennaInfo> getGnssAntennaInfos() — no GNSS hardware.
             codes::GET_GNSS_ANTENNA_INFOS => {
@@ -3298,6 +3757,22 @@ impl Module for LocationModule {
             // itself) has no node yet: publish the off node first, then fill it.
             install(host);
         }
+        let appops = match host.appops_state() {
+            Some(state) => state,
+            None => {
+                let state = Arc::new(Mutex::new(crate::declared::AppOpsState::new()));
+                host.set_appops_state(Arc::clone(&state));
+                state
+            }
+        };
+        let permissions = match host.permission_store() {
+            Some(store) => store,
+            None => {
+                let store = Arc::new(Mutex::new(crate::permissions::PermissionStore::new()));
+                host.set_permission_store(Arc::clone(&store));
+                store
+            }
+        };
         let fire = host.pending_intent_fire();
         let service = host
             .dynamic_object_mut(DESCRIPTOR)
@@ -3309,7 +3784,13 @@ impl Module for LocationModule {
                          publishes it and must be attached first"
                     .into(),
             })?;
-        service.fill(Arc::clone(&state), stamp.clone(), fire.clone());
+        service.fill(
+            Arc::clone(&state),
+            stamp.clone(),
+            fire.clone(),
+            appops,
+            permissions,
+        );
         self.state = state;
         self.last_stamp = stamp;
         self.fire = fire;
@@ -3538,10 +4019,10 @@ impl Module for LocationModule {
                     })?;
                 let mut state = self.lock();
                 state.location_enabled = enabled;
-                // gps/network/fused follow the setting; passive does not.
-                let changes: Vec<(&'static str, bool)> = PROVIDERS
-                    .iter()
-                    .map(|name| (*name, state.provider_enabled(name)))
+                let changes: Vec<(String, bool)> = state
+                    .providers
+                    .keys()
+                    .map(|name| (name.clone(), state.provider_enabled(name)))
                     .collect();
                 let mut notified = 0usize;
                 for (name, effective) in changes {
@@ -3557,7 +4038,7 @@ impl Module for LocationModule {
                     for sink in &sinks {
                         state
                             .pending
-                            .push(provider_delivery(*sink, name, effective));
+                            .push(provider_delivery(*sink, &name, effective));
                     }
                     notified += sinks.len();
                     let senders: Vec<BinderId> = state
@@ -3654,15 +4135,20 @@ impl Module for LocationModule {
                 )
             })
             .unwrap_or_else(|| "no fix delivered yet".into());
+        let mut provider_rows: Vec<String> = PROVIDERS
+            .iter()
+            .map(|name| format!("{name}={}", state.provider_enabled(name)))
+            .collect();
+        for name in state.providers.keys() {
+            if !PROVIDERS.contains(&name.as_str()) {
+                provider_rows.push(format!("{name}={}", state.provider_enabled(name)));
+            }
+        }
         report.reason = Some(format!(
             "{} profile: scripted providers ({}), location setting {}, permission {}, \
              {} register(s), {} fix(es) delivered to the app ({last_text}); geocoder {}",
             self.profile,
-            PROVIDERS
-                .iter()
-                .map(|name| format!("{name}={}", state.provider_enabled(name)))
-                .collect::<Vec<_>>()
-                .join(","),
+            provider_rows.join(","),
             if state.location_enabled { "on" } else { "off" },
             state.permission().as_str(),
             state.registrations.len(),
@@ -3703,6 +4189,7 @@ mod tests {
         fix.altitude = Some(12.5);
         fix.speed = Some(3.5);
         fix.bearing = Some(90.0);
+        fix.mock = true;
         let mut parcel = Parcel::new();
         write_location(&mut parcel, &fix).unwrap();
         parcel.set_data_position(0);
@@ -3712,6 +4199,7 @@ mod tests {
         assert_eq!(mask & mask::ALTITUDE, mask::ALTITUDE);
         assert_eq!(mask & mask::SPEED, mask::SPEED);
         assert_eq!(mask & mask::BEARING, mask::BEARING);
+        assert_eq!(mask & mask::MOCK, mask::MOCK);
         assert_eq!(parcel.read_int64().unwrap(), fix.time_ms);
         assert_eq!(parcel.read_int64().unwrap(), fix.elapsed_realtime_ns);
         assert_eq!(parcel.read_double().unwrap(), 37.4220);

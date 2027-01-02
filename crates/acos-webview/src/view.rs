@@ -970,6 +970,7 @@ const ACK_FRAMES: usize = 2;
 /// An ack that took longer than this is worth a line in the broker's log even
 /// when it arrived (the normal case is 1-2 ms).
 const ACK_SLOW: Duration = Duration::from_millis(250);
+pub const HANG_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What the engine confirmed for the input events a call dispatched.
 ///
@@ -4002,6 +4003,11 @@ pub struct View {
     /// Clear the context's cookie store after every response. Held during the
     /// clear, so a restore never races with it.
     discard_cookies: Mutex<bool>,
+    visible: AtomicBool,
+    unresponsive: AtomicBool,
+    js_calls: Mutex<std::collections::HashSet<String>>,
+    js_calls_cv: Condvar,
+    hang_cb: Mutex<Option<Arc<dyn Fn(bool) + Send + Sync>>>,
     pub closed: AtomicBool,
     pub created: Instant,
 }
@@ -4144,6 +4150,11 @@ impl View {
             service_worker_sessions: Mutex::new(Vec::new()),
             request_sessions: Mutex::new(HashMap::new()),
             discard_cookies: Mutex::new(false),
+            visible: AtomicBool::new(true),
+            unresponsive: AtomicBool::new(false),
+            js_calls: Mutex::new(std::collections::HashSet::new()),
+            js_calls_cv: Condvar::new(),
+            hang_cb: Mutex::new(None),
             closed: AtomicBool::new(false),
             created: Instant::now(),
         };
@@ -4392,6 +4403,11 @@ impl View {
             service_worker_sessions: Mutex::new(Vec::new()),
             request_sessions: Mutex::new(HashMap::new()),
             discard_cookies: Mutex::new(false),
+            visible: AtomicBool::new(true),
+            unresponsive: AtomicBool::new(false),
+            js_calls: Mutex::new(std::collections::HashSet::new()),
+            js_calls_cv: Condvar::new(),
+            hang_cb: Mutex::new(None),
             closed: AtomicBool::new(false),
             created: Instant::now(),
         });
@@ -5397,13 +5413,123 @@ impl View {
         Ok(PendingNavigation { call, t0, deadline })
     }
 
+    pub fn set_hang_callback(&self, cb: Arc<dyn Fn(bool) + Send + Sync>) {
+        *self.hang_cb.lock().expect("hang cb") = Some(cb);
+    }
+
+    pub(crate) fn begin_js_call(&self, call_id: &str) {
+        self.js_calls
+            .lock()
+            .expect("js calls")
+            .insert(call_id.to_string());
+    }
+
+    pub(crate) fn end_js_call(&self, call_id: &str) {
+        let mut calls = self.js_calls.lock().expect("js calls");
+        calls.remove(call_id);
+        if calls.is_empty() {
+            self.js_calls_cv.notify_all();
+        }
+    }
+
+    pub(crate) fn clear_js_calls(&self) {
+        self.js_calls.lock().expect("js calls").clear();
+        self.js_calls_cv.notify_all();
+    }
+
+    fn should_report_hang(&self) -> bool {
+        !self.dialog_open.load(Ordering::SeqCst)
+            && self.visible.load(Ordering::SeqCst)
+            && !self.closed.load(Ordering::SeqCst)
+    }
+
+    fn emit_hang(&self, unresponsive: bool) {
+        if unresponsive {
+            self.unresponsive.store(true, Ordering::SeqCst);
+        } else if !self.unresponsive.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        let cb = self.hang_cb.lock().expect("hang cb").clone();
+        if let Some(cb) = cb {
+            cb(unresponsive);
+        }
+    }
+
+    fn wait_js_calls_if_active(&self, deadline: Instant) {
+        let mut calls = self.js_calls.lock().expect("js calls");
+        while !calls.is_empty() && !self.closed.load(Ordering::SeqCst) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let (next, timed_out) = self
+                .js_calls_cv
+                .wait_timeout(calls, left.min(HANG_TIMEOUT))
+                .expect("js calls wait");
+            calls = next;
+            if timed_out.timed_out() && !calls.is_empty() && self.should_report_hang() {
+                drop(calls);
+                self.emit_hang(true);
+                calls = self.js_calls.lock().expect("js calls");
+            }
+        }
+        drop(calls);
+        self.emit_hang(false);
+    }
+
+    fn call_with_hang(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+        let reply = self.send(method, params)?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                self.emit_hang(false);
+                return Err(CdpError::Timeout(timeout, method.to_string()).into());
+            }
+            match reply.wait_shared(left.min(HANG_TIMEOUT)) {
+                Ok(val) => {
+                    self.wait_js_calls_if_active(deadline);
+                    return Ok(val);
+                }
+                Err(CdpError::Timeout(..)) => {
+                    if self.closed.load(Ordering::SeqCst) {
+                        self.emit_hang(false);
+                        return Err(CdpError::PipeClosed.into());
+                    }
+                    if self.should_report_hang() {
+                        self.emit_hang(true);
+                    }
+                }
+                Err(err) => {
+                    self.emit_hang(false);
+                    return Err(err.into());
+                }
+            }
+        }
+    }
+
     fn finish_navigation(&self, pending: PendingNavigation) -> Result<LoadOutcome> {
-        let remaining = pending
-            .deadline
-            .saturating_duration_since(Instant::now());
-        let outcome = match pending.call.slot.wait(remaining) {
-            Some(outcome) => outcome,
-            None => self.nav.timeout(&pending.call, Instant::now()),
+        let outcome = loop {
+            let left = pending.deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                self.emit_hang(false);
+                break self.nav.timeout(&pending.call, Instant::now());
+            }
+            match pending.call.slot.wait(left.min(HANG_TIMEOUT)) {
+                Some(outcome) => {
+                    self.emit_hang(false);
+                    break outcome;
+                }
+                None => {
+                    if self.closed.load(Ordering::SeqCst) {
+                        self.emit_hang(false);
+                        break self.nav.timeout(&pending.call, Instant::now());
+                    }
+                    if self.should_report_hang() {
+                        self.emit_hang(true);
+                    }
+                }
+            }
         };
         match outcome {
             NavOutcome::Loaded { url, title } => {
@@ -5702,7 +5828,8 @@ impl View {
     /// hide/show blanked every later frame); focus and target options change
     /// focus only.
     pub fn set_visibility(&self, visible: bool, window_visible: bool) -> Result<()> {
-        let _ = (visible, window_visible);
+        self.visible
+            .store(visible && window_visible, Ordering::SeqCst);
         Ok(())
     }
 
@@ -7231,7 +7358,7 @@ impl View {
     pub fn scroll(&self, x: f64, y: f64, dx: f64, dy: f64) -> Result<()> {
         // Wheel deltas are CSS pixels too; the wire passes display pixels.
         let d = self.viewport().density;
-        self.call(
+        self.call_with_hang(
             "Input.dispatchMouseEvent",
             json!({"type": "mouseWheel", "x": x / d, "y": y / d, "deltaX": dx / d, "deltaY": dy / d}),
             self.browser.call_timeout,
@@ -7281,7 +7408,7 @@ impl View {
                 } else {
                     ev["type"] = json!("rawKeyDown");
                 }
-                self.call(
+                self.call_with_hang(
                     "Input.dispatchKeyEvent",
                     ev.clone(),
                     self.browser.call_timeout,
@@ -7289,12 +7416,12 @@ impl View {
                 if action == "press" {
                     ev["type"] = json!("keyUp");
                     ev["text"] = json!("");
-                    self.call("Input.dispatchKeyEvent", ev, self.browser.call_timeout)?;
+                    self.call_with_hang("Input.dispatchKeyEvent", ev, self.browser.call_timeout)?;
                 }
             }
             "up" => {
                 ev["type"] = json!("keyUp");
-                self.call("Input.dispatchKeyEvent", ev, self.browser.call_timeout)?;
+                self.call_with_hang("Input.dispatchKeyEvent", ev, self.browser.call_timeout)?;
             }
             other => {
                 return Err(Error::proto(
@@ -7307,7 +7434,7 @@ impl View {
     }
 
     pub fn insert_text(&self, text: &str) -> Result<()> {
-        self.call(
+        self.call_with_hang(
             "Input.insertText",
             json!({"text": text}),
             self.browser.call_timeout,
@@ -8064,6 +8191,7 @@ impl View {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.clear_js_calls();
         self.nav.close();
         self.nav_cv.notify_all();
         let cdp = &self.browser.cdp;
