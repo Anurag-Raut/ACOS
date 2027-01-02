@@ -338,6 +338,7 @@ pub fn observe(args: ObserveArgs) -> ExitCode {
                         session: None,
                         max_nodes: Some(args.max_nodes.unwrap_or(2000).max(1)),
                         include_occluded: false,
+                        ..Default::default()
                     };
                     let shaped = raydo_protocol::reply::shape_tree(&full_tree, None, &opts);
                     let page_nodes = shaped

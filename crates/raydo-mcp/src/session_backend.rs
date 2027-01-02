@@ -1426,6 +1426,7 @@ impl SessionBackend {
                 session: None,
                 max_nodes: Some(max_nodes),
                 include_occluded: false,
+                ..Default::default()
             };
             let shaped = raydo_protocol::reply::shape_tree(&tree_value, None, &opts);
             let page_nodes = shaped.view.as_array().map(Vec::as_slice).unwrap_or(&[]);

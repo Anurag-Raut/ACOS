@@ -28,6 +28,8 @@ HARD_CEILINGS = {
     "mcp_counter_observe_bytes": (4096, "<"),
     "mcp_counter_tree_bytes": (8192, "<"),
     "mcp_counter_tap_bytes": (6144, "<"),
+    "mcp_sequence_total_bytes": (12288, "<"),
+    "mcp_sequence_total_tokens": (3072, "<"),
     "mcp_help_skeleton_bytes": (3072, "<"),
     "mcp_help_max_topic_bytes": (12800, "<="),
 }
@@ -321,6 +323,7 @@ def evaluate_observations(obs):
         ("mcp_counter_observe_bytes", 4096),
         ("mcp_counter_tree_bytes", 8192),
         ("mcp_counter_tap_bytes", 6144),
+        ("mcp_sequence_total_bytes", 12288),
     ):
         value = counter.get(key)
         hard_ok = value is not None and value < ceiling
@@ -331,6 +334,18 @@ def evaluate_observations(obs):
         )
         if not hard_ok:
             failures.append("%s=%r violates < %d" % (key, value, ceiling))
+    seq_bytes = counter.get("mcp_sequence_total_bytes") or 0
+    seq_tokens = counter.get("mcp_sequence_total_tokens")
+    if seq_tokens is None:
+        seq_tokens = int(math.ceil(seq_bytes / 4.0)) if seq_bytes else None
+    seq_tok_ok = seq_tokens is not None and seq_tokens < 3072
+    metrics["mcp_sequence_total_tokens"] = _metric(
+        seq_tokens, "tokens", hard_ceiling=3072, hard_mode="<",
+        hard_ok=seq_tok_ok,
+        method="ceil((launch + observe + tree + tap bytes) / 4)",
+    )
+    if not seq_tok_ok:
+        failures.append("mcp_sequence_total_tokens=%r violates < 3072" % (seq_tokens,))
     launch_bytes = counter.get("mcp_counter_launch_bytes") or 0
     tokens = counter.get("mcp_counter_launch_tokens")
     if tokens is None and launch_bytes:
@@ -458,6 +473,14 @@ def measure_counter(client, apk):
         if tap_result.get("state_changed") is False:
             failures.append("counter tap reported state_changed=false")
         out["mcp_counter_tap_bytes"] = text_bytes(tap)
+        seq_total = (
+            out["mcp_counter_launch_bytes"]
+            + out["mcp_counter_observe_bytes"]
+            + out["mcp_counter_tree_bytes"]
+            + out["mcp_counter_tap_bytes"]
+        )
+        out["mcp_sequence_total_bytes"] = seq_total
+        out["mcp_sequence_total_tokens"] = int(math.ceil(seq_total / 4.0))
     finally:
         try:
             destroy = client.call_tool("raydo_destroy", {"session_id": session_id})

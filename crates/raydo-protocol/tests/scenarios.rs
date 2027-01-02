@@ -195,7 +195,7 @@ fn fixture_scenarios_contain_the_art_reference_strings() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let views = std::fs::read_to_string(workspace.join("scenarios/hello-views.yaml")).unwrap();
     for needle in [
-        "Hello Raydo",
+        "Hello ACOS",
         "Enter your name",
         "Greet",
         "clicks: 0",

@@ -4551,6 +4551,92 @@ done
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn clickable_only_selects_unique_button_over_same_text_title_and_refuses_two_buttons() {
+        let make_node = |id: &str, class: &str, text: &str, clickable: bool, enabled: bool| {
+            let mut n = UiNode::new(id, class, Bounds::new(0, 0, 200, 80))
+                .with_resource_id(format!("com.example:id/{id}"))
+                .with_text(text);
+            n.clickable = clickable;
+            n.enabled = enabled;
+            n.visible = true;
+            n.window = "main".into();
+            n
+        };
+        let t = tree(vec![
+            make_node("title", "android.widget.TextView", "Continue", false, true),
+            make_node("cta", "android.widget.Button", "Continue", true, true),
+        ]);
+        let selector = Selector::by_text("Continue");
+        let describe = json!({"text": "Continue"});
+
+        assert_eq!(
+            resolve_input_node_in(&t, &selector, &describe, false)
+                .unwrap_err()
+                .code(),
+            ErrorCode::AmbiguousSelector
+        );
+        let picked = resolve_input_node_in(&t, &selector, &describe, true).unwrap();
+        assert_eq!(picked.id, "cta");
+
+        let two_buttons = tree(vec![
+            make_node("btn1", "android.widget.Button", "Continue", true, true),
+            make_node("btn2", "android.widget.Button", "Continue", true, true),
+        ]);
+        assert_eq!(
+            resolve_input_node_in(&two_buttons, &selector, &describe, true)
+                .unwrap_err()
+                .code(),
+            ErrorCode::AmbiguousSelector
+        );
+    }
+
+    #[test]
+    fn lean_tap_reply_trims_diagnostics_when_handled_and_keeps_them_on_verbose_or_unhandled() {
+        let base = || {
+            json!({
+                "action": "tap",
+                "accepted": true,
+                "handled": true,
+                "settle": {"mode": "strict", "settled": true, "waited_ms": 12},
+                "input_evidence": {"delivered": true, "acks": [{"seq": 1}]},
+                "evidence": {"frame_seq": 2},
+                "acks": [{"seq": 1, "handled": true}],
+                "modules_summary": {"attached": 1},
+                "target": {
+                    "selector": {"text": "Save"},
+                    "point": [100, 140],
+                    "node": {"id": "n1", "text": "Save", "clickable": true},
+                    "hit": {
+                        "method": "bounds",
+                        "clickable": true,
+                        "node": {"id": "n1", "text": "Save", "clickable": true},
+                        "consumer": {"id": "n1", "text": "Save", "clickable": true}
+                    }
+                }
+            })
+        };
+
+        let mut lean = base();
+        lean_art_result(&mut lean, "raydo_tap", false);
+        assert!(lean.get("input_evidence").is_none());
+        assert!(lean.get("acks").is_none());
+        assert!(lean["target"]["hit"].get("node").is_none());
+        assert!(lean["target"]["hit"].get("consumer").is_none());
+        assert_eq!(lean["target"]["node"]["id"], json!("n1"));
+
+        let mut verbose = base();
+        lean_art_result(&mut verbose, "raydo_tap", true);
+        assert!(verbose.get("input_evidence").is_some());
+        assert!(verbose.get("acks").is_some());
+
+        let mut unhandled = base();
+        unhandled["handled"] = json!(false);
+        lean_art_result(&mut unhandled, "raydo_tap", false);
+        assert!(unhandled.get("input_evidence").is_some());
+        assert!(unhandled.get("acks").is_some());
+    }
+
 
 fn repo_root_for_test() -> std::path::PathBuf {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

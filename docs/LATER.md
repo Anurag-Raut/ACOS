@@ -4,8 +4,7 @@ These items are unscheduled. Validate the expected benefit before implementation
 
 ## Fix long MCP replies in multi-step tasks
 
-**Open.** Let an agent ask what changed, which control it can use, or whether it reached the expected screen.
-The agent switched from MCP to a Python CLI script to filter replies and repeat the same steps on two builds.
+**Done (v0.12.0).** Lean launch and handled action replies trim redundant default/diagnostic fields by default (preserving full diagnostics on `verbose: true` or any failure/unhandled/unsettled action), `raydo_observe_tree` supports `query`, `clickable_only`, and `include_bounds: false` (adding `role` while preserving pagination and truncation flags), `raydo_tap` supports `clickable_only: true` to pick a unique enabled button over a same-text title without silent ambiguity, and `tools/bench/agent_efficiency.py` enforces a sequence-level byte/token ceiling (`mcp_sequence_total_bytes < 12288`, `mcp_sequence_total_tokens < 3072`).
 
 **Observed cost.** One launch, three taps and one tree read returned about 21,750 characters of JSON before client formatting.
 Each tap returned about 2,700 characters. The target alone used 728–749 characters.

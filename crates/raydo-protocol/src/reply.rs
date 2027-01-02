@@ -74,6 +74,12 @@ pub struct TreeShapeOptions {
     pub max_nodes: Option<usize>,
     /// Include nodes covered by a later-drawn opaque sibling subtree.
     pub include_occluded: bool,
+    /// Optional case-insensitive substring filter on text, content_desc, resource_id, or id.
+    pub query: Option<String>,
+    /// Keep only interactive/clickable controls.
+    pub clickable_only: bool,
+    /// Omit `bounds` from compact nodes when true.
+    pub omit_bounds: bool,
 }
 
 impl TreeShapeOptions {
@@ -224,6 +230,81 @@ fn render_compact_view(
     }
 }
 
+fn compact_role(class: &str, clickable: bool) -> &'static str {
+    let leaf = class.rsplit('.').next().unwrap_or(class);
+    match leaf {
+        "EditText" | "AppCompatEditText" | "AutoCompleteTextView" | "TextInputEditText" => "input",
+        "CheckBox" | "AppCompatCheckBox" | "CheckedTextView" => "checkbox",
+        "Switch" | "SwitchCompat" | "SwitchMaterial" | "ToggleButton" => "switch",
+        "RadioButton" | "AppCompatRadioButton" => "radio",
+        "TabView" => "tab",
+        "Button" | "AppCompatButton" | "MaterialButton" | "ImageButton" | "AppCompatImageButton"
+        | "FloatingActionButton" => "button",
+        "ImageView" | "AppCompatImageView" => if clickable { "button" } else { "image" },
+        "RecyclerView" | "ListView" | "ScrollView" | "NestedScrollView" => "list",
+        "TextView" | "AppCompatTextView" | "MaterialTextView" => {
+            if clickable { "button" } else { "text" }
+        }
+        _ => if clickable { "button" } else { "view" },
+    }
+}
+
+fn filter_compact_nodes(
+    mut nodes: Vec<Value>,
+    query: Option<&str>,
+    clickable_only: bool,
+    omit_bounds: bool,
+) -> Vec<Value> {
+    let query_lower = query
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let projected = query_lower.is_some() || clickable_only || omit_bounds;
+    if !projected {
+        return nodes;
+    }
+    nodes.retain(|node| {
+        let Some(map) = node.as_object() else {
+            return false;
+        };
+        if clickable_only
+            && !map
+                .get("clickable")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        {
+            return false;
+        }
+        if let Some(needle) = &query_lower {
+            let matches = ["text", "content_desc", "resource_id", "id"]
+                .iter()
+                .any(|field| {
+                    map.get(*field)
+                        .and_then(Value::as_str)
+                        .is_some_and(|val| val.to_ascii_lowercase().contains(needle))
+                });
+            if !matches {
+                return false;
+            }
+        }
+        true
+    });
+    for node in &mut nodes {
+        if let Some(map) = node.as_object_mut() {
+            let class = map.get("class").and_then(Value::as_str).unwrap_or("");
+            let clickable = map
+                .get("clickable")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            map.insert("role".into(), json!(compact_role(class, clickable)));
+            if omit_bounds {
+                map.remove("bounds");
+            }
+        }
+    }
+    nodes
+}
+
 fn shape_compact_page(
     tree: &Value,
     cursor: usize,
@@ -232,8 +313,16 @@ fn shape_compact_page(
     guest_truncated: bool,
     tree_path: Option<&str>,
     include_occluded: bool,
+    query: Option<&str>,
+    clickable_only: bool,
+    omit_bounds: bool,
 ) -> CompactShape {
-    let all_nodes = compact_nodes_with(tree, include_occluded);
+    let all_nodes = filter_compact_nodes(
+        compact_nodes_with(tree, include_occluded),
+        query,
+        clickable_only,
+        omit_bounds,
+    );
     let uncapped_total = all_nodes.len();
     let requested_max = requested_max.map(|max| max.max(1));
     let max_nodes_truncated = requested_max.is_some_and(|max| uncapped_total > max);
@@ -816,6 +905,9 @@ pub fn shape_tree_with_disk(
         guest_truncated,
         tree_path.as_deref(),
         opts.include_occluded,
+        opts.query.as_deref(),
+        opts.clickable_only,
+        opts.omit_bounds,
     );
     ShapedTree {
         view: page.view,
@@ -1658,6 +1750,9 @@ fn convert_full_tree_for_cap(value: &mut Value) {
             max_nodes,
             guest_truncated,
             tree_path.as_deref(),
+            false,
+            None,
+            false,
             false,
         )
     };
@@ -2520,6 +2615,7 @@ mod tests {
                     session: Some("s_array".to_string()),
                     max_nodes: Some(max_nodes.unwrap_or(2000)),
                     include_occluded: false,
+                    ..Default::default()
                 };
                 assert!(shape_result_tree(&mut envelope, Some(5), &opts));
                 let reduced = enforce_cap(&mut envelope, MAX_REPLY_BYTES);
@@ -3240,5 +3336,66 @@ mod tests {
         );
         assert_eq!(result["artifacts_dir"], json!("/tmp/out-c5"));
         assert_eq!(result["verdict_path"], json!("/tmp/out-c5/verdict.json"));
+    }
+
+    #[test]
+    fn targeted_control_query_filters_adds_role_and_preserves_truncation() {
+        let tree = json!({
+            "truncated": true,
+            "nodes": [
+                {
+                    "id": "n0",
+                    "class": "android.widget.TextView",
+                    "resource_id": "com.example:id/title",
+                    "text": "Save",
+                    "content_desc": "",
+                    "bounds": "[0,0][200,80]",
+                    "visible": true,
+                    "enabled": true,
+                    "clickable": false,
+                    "children": []
+                },
+                {
+                    "id": "n1",
+                    "class": "android.widget.Button",
+                    "resource_id": "com.example:id/save_btn",
+                    "text": "Save",
+                    "content_desc": "",
+                    "bounds": "[0,100][200,180]",
+                    "visible": true,
+                    "enabled": true,
+                    "clickable": true,
+                    "children": []
+                },
+                {
+                    "id": "n2",
+                    "class": "android.widget.Button",
+                    "resource_id": "com.example:id/cancel_btn",
+                    "text": "Cancel",
+                    "content_desc": "",
+                    "bounds": "[0,200][200,280]",
+                    "visible": true,
+                    "enabled": true,
+                    "clickable": true,
+                    "children": []
+                }
+            ]
+        });
+        let opts = TreeShapeOptions {
+            query: Some("save".into()),
+            clickable_only: true,
+            omit_bounds: true,
+            ..Default::default()
+        };
+        let shaped = shape_tree_with_disk(&tree, &tree, Some(1), &opts);
+        assert_eq!(shaped.total, 1);
+        assert!(!shaped.complete);
+        assert_eq!(shaped.truncated_by, Some("guest"));
+        let nodes = shaped.view["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0]["id"], json!("n1"));
+        assert_eq!(nodes[0]["role"], json!("button"));
+        assert_eq!(nodes[0]["clickable"], json!(true));
+        assert!(nodes[0].get("bounds").is_none());
     }
 }

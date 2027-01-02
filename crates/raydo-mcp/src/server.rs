@@ -918,6 +918,18 @@ fn shape_reply_tree(mut value: Value, config: &ServerConfig, args: &Value) -> Va
             .get("include_occluded")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        query: args
+            .get("query")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        clickable_only: args
+            .get("clickable_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        omit_bounds: args
+            .get("include_bounds")
+            .and_then(Value::as_bool)
+            .is_some_and(|include| !include),
     };
     reply::shape_result_tree(&mut value, None, &opts);
     value

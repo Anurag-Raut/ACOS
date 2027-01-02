@@ -909,6 +909,18 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                     "type": "boolean",
                     "description": "Include nodes fully covered by a later-drawn opaque sibling subtree in the compact tree, flagged `occluded:true` (default false: they are omitted and counted in `tree.occluded_hidden`, which always reports the raw occluded node count)."
                 },
+                "query": {
+                    "type": "string",
+                    "description": "Case-insensitive substring filter matching compact nodes by `text`, `content_desc`, `resource_id`, or `id`. Preserves pagination and truncation flags and adds `role` to each returned control."
+                },
+                "clickable_only": {
+                    "type": "boolean",
+                    "description": "Return only clickable controls (default false). Useful to avoid non-clickable titles when looking for buttons or tabs."
+                },
+                "include_bounds": {
+                    "type": "boolean",
+                    "description": "Include `bounds` on each returned compact node (default true). Set `false` to omit coordinates and save tokens."
+                },
                 "settle": {
                     "type": "string", "enum": ["fast", "strict", "content"],
                     "description": "`strict` (default) is the event-settled rule and assertion evidence. \
@@ -980,6 +992,7 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                 "content_desc": {"type": "string", "description": "Node `content_desc` to tap (exact). Prefer it for React Native `accessibilityLabel`s; takes precedence over `text`."},
                 "id": {"type": "string", "description": "Node `resource_id` (or bare local name) to tap; takes precedence over content_desc/text and x/y."},
                 "index": {"type": "integer", "minimum": 0, "description": "Pick the Nth match of the other fields, document order. Use it only when the same label is legitimately repeated."},
+                "clickable_only": {"type": "boolean", "description": "Restrict selector matching to enabled clickable controls (default false). Use this when a title and button share the same label; multiple enabled buttons still return AMBIGUOUS_SELECTOR without tapping."},
                 "bounds": {"type": "string", "description": "Exact screen bounds in the uiautomator form `[left,top][right,bottom]` (pixels). Use it to name one of several nodes that share a label."},
                 "testID": {"type": "string", "description": "React Native testID to tap (resolves to the nearest clickable ancestor); used when `id` and `text` are absent."},
                 "settle": {

@@ -2988,6 +2988,18 @@ fn shape_legacy_tree_reply(
             .get("include_occluded")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        query: args
+            .get("query")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        clickable_only: args
+            .get("clickable_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        omit_bounds: args
+            .get("include_bounds")
+            .and_then(Value::as_bool)
+            .is_some_and(|include| !include),
     };
     if !reply::shape_result_tree(&mut value, None, &opts) {
         return envelope;
@@ -4722,7 +4734,11 @@ fn tap(session: &mut ArtSession, args: &Value) -> Result<Value, BackendError> {
         // picked.
         let resolve_started = std::time::Instant::now();
         let tree = session.ensure_bound_tree()?;
-        let target = resolve_input_node_in(&tree, &selector, &describe)?;
+        let clickable_only = args
+            .get("clickable_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let target = resolve_input_node_in(&tree, &selector, &describe, clickable_only)?;
         let resolve_ms = resolve_started.elapsed().as_millis() as u64;
         session.set_settle_mode(settle);
         session.begin_input();
@@ -4792,7 +4808,11 @@ fn long_press(session: &mut ArtSession, args: &Value) -> Result<Value, BackendEr
     let result = if let Some((selector, describe)) = args_selector(args)? {
         let resolve_started = std::time::Instant::now();
         let tree = session.ensure_bound_tree()?;
-        let target = resolve_input_node_in(&tree, &selector, &describe)?;
+        let clickable_only = args
+            .get("clickable_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let target = resolve_input_node_in(&tree, &selector, &describe, clickable_only)?;
         let resolve_ms = resolve_started.elapsed().as_millis() as u64;
         session.set_settle_mode(settle);
         session.begin_input();
@@ -5080,8 +5100,12 @@ fn resolve_input_node_in(
     tree: &UiTree,
     selector: &Selector,
     describe: &Value,
+    clickable_only: bool,
 ) -> Result<UiNode, BackendError> {
-    let candidates = tree.find_input_candidates(selector);
+    let mut candidates = tree.find_input_candidates(selector);
+    if clickable_only && !candidates.is_empty() {
+        candidates.retain(|node| node.clickable && node.enabled);
+    }
     match candidates.len() {
         1 => return Ok(candidates[0].clone()),
         0 => {}
@@ -7613,6 +7637,10 @@ fn compact_target(target: &Value) -> Value {
             compact.insert(key.to_string(), value.clone());
         }
     }
+    let target_node_id = object
+        .get("node")
+        .and_then(|value| value.get("id"))
+        .and_then(Value::as_str);
     if let Some(node) = object.get("node").filter(|value| value.is_object()) {
         compact.insert("node".to_string(), compact_node_ref(node));
     }
@@ -7626,7 +7654,11 @@ fn compact_target(target: &Value) -> Value {
         for key in ["node", "consumer", "suggest"] {
             match hit.get(key) {
                 Some(value) if value.is_object() => {
-                    compact_hit.insert(key.to_string(), compact_node_ref(value));
+                    let same_as_target = target_node_id.is_some()
+                        && value.get("id").and_then(Value::as_str) == target_node_id;
+                    if !same_as_target || key == "suggest" {
+                        compact_hit.insert(key.to_string(), compact_node_ref(value));
+                    }
                 }
                 Some(value) => {
                     compact_hit.insert(key.to_string(), value.clone());
@@ -7757,6 +7789,35 @@ fn lean_launch_result(result: &mut Value, verbose: bool) {
     }
     object.remove("boot_image");
     object.remove("evidence");
+    object.remove("modules_note");
+    if object.get("events").and_then(Value::as_array).is_some_and(Vec::is_empty) {
+        object.remove("events");
+    }
+    if object.get("extra_apks").and_then(Value::as_array).is_some_and(Vec::is_empty) {
+        object.remove("extra_apks");
+    }
+    if object.get("label").and_then(Value::as_str).is_some_and(str::is_empty) {
+        object.remove("label");
+    }
+    for key in [
+        "engine_frozen",
+        "relaunch",
+        "replaced_guest",
+        "restarted_finished_task",
+        "reused_live_session",
+        "tree_guest_truncated",
+        "tree_max_nodes_truncated",
+        "tree_truncated",
+    ] {
+        if object.get(key).and_then(Value::as_bool) == Some(false) {
+            object.remove(key);
+        }
+    }
+    for key in ["tree_truncated_by", "tree_next_cursor"] {
+        if object.get(key).is_some_and(Value::is_null) {
+            object.remove(key);
+        }
+    }
     if object.get("display").is_some_and(|display| display["requested"].is_null()) {
         object.remove("display");
     }
@@ -7798,6 +7859,26 @@ fn lean_art_result(result: &mut Value, tool: &str, verbose: bool) {
             .filter(|value| value.is_object())
         {
             object.insert("target".into(), compact_target(&target));
+        }
+        if object.get("handled").and_then(Value::as_bool) == Some(true) {
+            for key in [
+                "input_evidence",
+                "evidence",
+                "acks",
+                "modules_summary",
+                "evidence_label",
+                "insets",
+                "animations",
+                "trust",
+            ] {
+                object.remove(key);
+            }
+            if object.get("extra_apks").and_then(Value::as_array).is_some_and(Vec::is_empty) {
+                object.remove("extra_apks");
+            }
+            if object.get("engine_frozen").and_then(Value::as_bool) == Some(false) {
+                object.remove("engine_frozen");
+            }
         }
     }
 }
@@ -8104,6 +8185,18 @@ fn shaped_tree(artifacts: &Path, tree: &UiTree, max_nodes: usize, args: &Value) 
             .get("include_occluded")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        query: args
+            .get("query")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        clickable_only: args
+            .get("clickable_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        omit_bounds: args
+            .get("include_bounds")
+            .and_then(Value::as_bool)
+            .is_some_and(|include| !include),
     };
     let shaped =
         reply::shape_tree_with_disk(&full_value, &full_value, Some(tree.frame.frame_seq), &opts);
